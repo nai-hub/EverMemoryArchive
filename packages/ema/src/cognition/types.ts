@@ -310,6 +310,8 @@ export type AblationResultEntry = ModelAblationResult;
 export interface LiveConversationTurn {
   /** 1-based monotonic turn index in the session trace */
   turnIndex: number;
+  /** 1-based monotonic ordinal in the raw non-compaction session trace (including filtered silent internal turns) */
+  traceOrdinal?: number;
   /** Stable turn identifier, e.g. "session-619e98db#turn-004" */
   turnId: string;
   /** ISO-8601 timestamp when the user message arrived */
@@ -324,6 +326,8 @@ export interface LiveConversationTurn {
   latentOS: string;
   /** Companion's external reply / action text extracted from the emitted <Action>...</Action> tag */
   actionText: string;
+  /** Origin of this turn: real user inbound message vs proactive outbound world event (defaults to "user_inbound") */
+  turnSource?: "user_inbound" | "proactive_outbound";
 }
 
 /**

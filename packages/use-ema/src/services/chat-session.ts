@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { EmaGlobalConfig } from "@prism-shadow/EverMemoryArchive";
 import {
   EMA_WORLD_SKILL_NAME,
@@ -48,8 +49,310 @@ export interface PersonaChatSession {
   messages: PersonaChatMessage[];
 }
 
-export function writeChatSessionAtomic(personaPath: string, chat: PersonaChatSession): void {
+export const DEFAULT_HOT_CHAT_LIMIT = 200;
+
+function getChatArchiveDbPath(personaPath: string): string {
+  return path.join(personaPath, "chat-archive.sqlite");
+}
+
+function archiveOverflowChatMessages(
+  personaPath: string,
+  overflow: PersonaChatMessage[],
+): void {
+  if (overflow.length === 0) return;
+  const archiveDbPath = getChatArchiveDbPath(personaPath);
+  const db = new DatabaseSync(archiveDbPath);
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 3000;
+    `);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS chat_messages_archive (
+          id TEXT PRIMARY KEY,
+          seq INTEGER NOT NULL,
+          role TEXT NOT NULL,
+          speaker TEXT NOT NULL,
+          os TEXT,
+          action TEXT,
+          text TEXT NOT NULL,
+          at_iso TEXT NOT NULL,
+          world TEXT,
+          channel TEXT,
+          sender_id TEXT,
+          sender_name TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_archive_seq
+          ON chat_messages_archive (seq DESC);
+      `);
+      const maxRow = db
+        .prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chat_messages_archive")
+        .get() as { max_seq?: number } | undefined;
+      let nextSeq = Number(maxRow?.max_seq ?? 0) + 1;
+      const insertStmt = db.prepare(`
+        INSERT OR IGNORE INTO chat_messages_archive (
+          id, seq, role, speaker, os, action, text, at_iso, world, channel, sender_id, sender_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const msg of overflow) {
+        const msgId = (msg.id || "").trim() || `msg_${crypto.randomUUID()}`;
+        const res = insertStmt.run(
+          msgId,
+          nextSeq,
+          msg.role,
+          msg.speaker,
+          msg.os ?? null,
+          msg.action ?? null,
+          msg.text,
+          msg.at,
+          msg.world ?? null,
+          msg.channel ?? null,
+          msg.senderId ?? null,
+          msg.senderName ?? null,
+        );
+        if (Number(res.changes ?? 0) > 0) {
+          nextSeq += 1;
+        }
+      }
+      db.exec("COMMIT");
+    } catch (txErr) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw txErr;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export function countArchivedChatMessages(personaPath: string): number {
+  const archiveDbPath = getChatArchiveDbPath(personaPath);
+  if (!fs.existsSync(archiveDbPath)) return 0;
+  const db = new DatabaseSync(archiveDbPath, { readOnly: true });
+  try {
+    const tbl = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_messages_archive'")
+      .get() as { name?: string } | undefined;
+    if (!tbl?.name) return 0;
+    const row = db
+      .prepare("SELECT COUNT(*) AS cnt FROM chat_messages_archive")
+      .get() as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  } finally {
+    db.close();
+  }
+}
+
+export interface ArchivedChatHistoryPage {
+  messages: PersonaChatMessage[];
+  archivedCount: number;
+  remainingCount: number;
+  hasMore: boolean;
+}
+
+export function readArchivedChatHistoryPage(
+  personaPath: string,
+  options?: { offset?: number; limit?: number; beforeId?: string },
+): ArchivedChatHistoryPage {
+  const archiveDbPath = getChatArchiveDbPath(personaPath);
+  if (!fs.existsSync(archiveDbPath)) {
+    return { messages: [], archivedCount: 0, remainingCount: 0, hasMore: false };
+  }
+  const limit =
+    typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.min(500, Math.floor(options.limit))
+      : 50;
+  const offset =
+    typeof options?.offset === "number" && Number.isFinite(options.offset) && options.offset >= 0
+      ? Math.floor(options.offset)
+      : 0;
+  const db = new DatabaseSync(archiveDbPath, { readOnly: true });
+  try {
+    const tbl = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_messages_archive'")
+      .get() as { name?: string } | undefined;
+    if (!tbl?.name) {
+      return { messages: [], archivedCount: 0, remainingCount: 0, hasMore: false };
+    }
+    const countRow = db
+      .prepare("SELECT COUNT(*) AS cnt FROM chat_messages_archive")
+      .get() as { cnt?: number } | undefined;
+    const archivedCount = Number(countRow?.cnt ?? 0);
+    if (archivedCount === 0) {
+      return { messages: [], archivedCount: 0, remainingCount: 0, hasMore: false };
+    }
+
+    const beforeId = typeof options?.beforeId === "string" ? options.beforeId.trim() : "";
+    let rows: Array<Record<string, unknown>> = [];
+    let usedBeforeAnchor = false;
+    if (beforeId) {
+      const anchor = db
+        .prepare(`SELECT seq FROM chat_messages_archive WHERE id = ? LIMIT 1`)
+        .get(beforeId) as { seq?: number } | undefined;
+      if (typeof anchor?.seq === "number" && Number.isFinite(anchor.seq)) {
+        usedBeforeAnchor = true;
+        rows = db
+          .prepare(
+            `SELECT seq, id, role, speaker, os, action, text, at_iso, world, channel, sender_id, sender_name
+             FROM chat_messages_archive
+             WHERE seq < ?
+             ORDER BY seq DESC
+             LIMIT ?`,
+          )
+          .all(anchor.seq, limit) as Array<Record<string, unknown>>;
+      }
+    }
+    if (!usedBeforeAnchor) {
+      rows = db
+        .prepare(
+          `SELECT seq, id, role, speaker, os, action, text, at_iso, world, channel, sender_id, sender_name
+           FROM chat_messages_archive
+           ORDER BY seq DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(limit, offset) as Array<Record<string, unknown>>;
+    }
+    rows.reverse();
+
+    let remainingCount = 0;
+    if (rows.length > 0) {
+      const oldestSeq = Number(rows[0]!.seq);
+      const remRow = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM chat_messages_archive WHERE seq < ?`)
+        .get(oldestSeq) as { cnt?: number } | undefined;
+      remainingCount = Number(remRow?.cnt ?? 0);
+    }
+
+    const messages: PersonaChatMessage[] = rows.map((r) => ({
+      id: String(r.id),
+      role: r.role === "user" ? "user" : "companion",
+      speaker: String(r.speaker),
+      ...(r.os !== null && r.os !== undefined ? { os: String(r.os) } : {}),
+      ...(r.action !== null && r.action !== undefined ? { action: String(r.action) } : {}),
+      text: String(r.text),
+      at: String(r.at_iso),
+      ...(r.world !== null && r.world !== undefined ? { world: String(r.world) } : {}),
+      ...(r.channel !== null && r.channel !== undefined ? { channel: String(r.channel) } : {}),
+      ...(r.sender_id !== null && r.sender_id !== undefined ? { senderId: String(r.sender_id) } : {}),
+      ...(r.sender_name !== null && r.sender_name !== undefined
+        ? { senderName: String(r.sender_name) }
+        : {}),
+    }));
+
+    return {
+      messages,
+      archivedCount,
+      remainingCount,
+      hasMore: remainingCount > 0,
+    };
+  } catch {
+    return { messages: [], archivedCount: 0, remainingCount: 0, hasMore: false };
+  } finally {
+    db.close();
+  }
+}
+
+export function readArchivedChatMessages(
+  personaPath: string,
+  options?: { offset?: number; limit?: number; beforeId?: string },
+): PersonaChatMessage[] {
+  const archiveDbPath = getChatArchiveDbPath(personaPath);
+  if (!fs.existsSync(archiveDbPath)) return [];
+  const limit =
+    typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.min(500, Math.floor(options.limit))
+      : 50;
+  const offset =
+    typeof options?.offset === "number" && Number.isFinite(options.offset) && options.offset >= 0
+      ? Math.floor(options.offset)
+      : 0;
+  const db = new DatabaseSync(archiveDbPath, { readOnly: true });
+  try {
+    const tbl = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_messages_archive'")
+      .get() as { name?: string } | undefined;
+    if (!tbl?.name) return [];
+    const beforeId = typeof options?.beforeId === "string" ? options.beforeId.trim() : "";
+    let rows: Array<Record<string, unknown>> = [];
+    if (beforeId) {
+      const anchor = db
+        .prepare(`SELECT seq FROM chat_messages_archive WHERE id = ? LIMIT 1`)
+        .get(beforeId) as { seq?: number } | undefined;
+      if (typeof anchor?.seq === "number" && Number.isFinite(anchor.seq)) {
+        rows = db
+          .prepare(
+            `SELECT id, role, speaker, os, action, text, at_iso, world, channel, sender_id, sender_name
+             FROM chat_messages_archive
+             WHERE seq < ?
+             ORDER BY seq DESC
+             LIMIT ?`,
+          )
+          .all(anchor.seq, limit) as Array<Record<string, unknown>>;
+      } else {
+        rows = db
+          .prepare(
+            `SELECT id, role, speaker, os, action, text, at_iso, world, channel, sender_id, sender_name
+             FROM chat_messages_archive
+             ORDER BY seq DESC
+             LIMIT ? OFFSET ?`,
+          )
+          .all(limit, offset) as Array<Record<string, unknown>>;
+      }
+    } else {
+      rows = db
+        .prepare(
+          `SELECT id, role, speaker, os, action, text, at_iso, world, channel, sender_id, sender_name
+           FROM chat_messages_archive
+           ORDER BY seq DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(limit, offset) as Array<Record<string, unknown>>;
+    }
+    rows.reverse();
+    return rows.map((r) => ({
+      id: String(r.id),
+      role: r.role === "user" ? "user" : "companion",
+      speaker: String(r.speaker),
+      ...(r.os !== null && r.os !== undefined ? { os: String(r.os) } : {}),
+      ...(r.action !== null && r.action !== undefined ? { action: String(r.action) } : {}),
+      text: String(r.text),
+      at: String(r.at_iso),
+      ...(r.world !== null && r.world !== undefined ? { world: String(r.world) } : {}),
+      ...(r.channel !== null && r.channel !== undefined ? { channel: String(r.channel) } : {}),
+      ...(r.sender_id !== null && r.sender_id !== undefined ? { senderId: String(r.sender_id) } : {}),
+      ...(r.sender_name !== null && r.sender_name !== undefined
+        ? { senderName: String(r.sender_name) }
+        : {}),
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+export function writeChatSessionAtomic(
+  personaPath: string,
+  chat: PersonaChatSession,
+  options?: { hotWindowLimit?: number },
+): void {
   if (!fs.existsSync(personaPath)) return;
+  const rawLimit = options?.hotWindowLimit;
+  const hotWindowLimit =
+    typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit >= 1
+      ? Math.floor(rawLimit)
+      : DEFAULT_HOT_CHAT_LIMIT;
+  if (Array.isArray(chat.messages) && chat.messages.length > hotWindowLimit) {
+    const splitIdx = chat.messages.length - hotWindowLimit;
+    const overflow = chat.messages.slice(0, splitIdx);
+    const hot = chat.messages.slice(splitIdx);
+    archiveOverflowChatMessages(personaPath, overflow);
+    chat.messages = hot;
+  }
   const target = path.join(personaPath, "chat-session.json");
   const tmp = path.join(
     personaPath,
@@ -61,9 +364,9 @@ export function writeChatSessionAtomic(personaPath: string, chat: PersonaChatSes
   } catch (err) {
     try {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-    } catch (err) {
-    warnNonFatal("chat-session", err);
-  }
+    } catch (cleanupErr) {
+      warnNonFatal("chat-session", cleanupErr);
+    }
     throw err;
   }
 }
@@ -130,6 +433,17 @@ export function resetPersonaChatState(
   const personaPath = path.join(personasDir, safeId);
   const seed = getDefaultChatSeed(safeId, personasDir);
   if (fs.existsSync(personaPath)) {
+    const archiveBase = getChatArchiveDbPath(personaPath);
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const candidate = `${archiveBase}${suffix}`;
+      try {
+        if (fs.existsSync(candidate)) {
+          fs.rmSync(candidate, { force: true });
+        }
+      } catch (err) {
+        warnNonFatal("chat-session:reset-archive", err);
+      }
+    }
     writeChatSessionAtomic(personaPath, seed);
   }
   return seed;

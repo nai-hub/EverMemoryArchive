@@ -98,6 +98,7 @@ import {
   type RegisteredWorldPluginEntry,
 } from "./world-contract.js";
 import { createEmaBetaRoutes } from "./routes.js";
+import { getAgentStateDir, toAgentId } from "./shared.js";
 
 export const USE_EMA_PACKAGE = "@local/ema-beta";
 export const USE_EMA_API_PREFIX = "/api/plugins/@local/ema-beta";
@@ -487,8 +488,8 @@ export class EmaBetaPlugin {
               coordinator,
             });
           },
-          onActorWakeupCompleted: (sessionId) => {
-            if (sessionId) {
+          onActorWakeupCompleted: (sessionId, outcome) => {
+            if (sessionId && outcome?.postedProactive) {
               scheduleMicroDreamAfterBatch(personaId, sessionId, latestCfg);
             }
             const storeNow = getOrCreateKernelStore(latestCfg);
@@ -664,7 +665,7 @@ export class EmaBetaPlugin {
               globalCfg: latestCfg,
             },
           );
-          if (res.sessionId) {
+          if (res.sessionId && res.postedProactive) {
             scheduleMicroDreamAfterBatch(personaId, res.sessionId, latestCfg);
           }
           return res;
@@ -1888,6 +1889,483 @@ export class EmaBetaPlugin {
           };
         },
         "Manually trigger an autonomous Open-Loop & Ambient Activity tick (defaults to dryRun: true)",
+      );
+
+      const kernelJson = (status: number, body: Record<string, unknown>) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json", "cache-control": "no-store" },
+        });
+
+      const resolveKernelPersonaId = (
+        rawPersona: string | null | undefined,
+        latestCfg: ReturnType<typeof loadEmaGlobalConfig>,
+      ): { ok: true; personaId: string } | { ok: false; response: Response } => {
+        const personas = listPersonas(latestCfg.personasDir);
+        const validIds = new Set(personas.map((p) => p.id));
+        const explicit = typeof rawPersona === "string" ? rawPersona.trim() : "";
+        if (explicit) {
+          let safeId: string;
+          try {
+            safeId = assertSafeId(explicit, "persona");
+          } catch (err) {
+            return {
+              ok: false,
+              response: kernelJson(400, {
+                ok: false,
+                error: "INVALID_PERSONA_ID",
+                message: err instanceof Error ? err.message : "Invalid personaId.",
+              }),
+            };
+          }
+          if (validIds.has(safeId)) {
+            return { ok: true, personaId: safeId };
+          }
+          const byAgentId = personas.find((p) => toAgentId(p.id) === safeId);
+          if (byAgentId) {
+            return { ok: true, personaId: byAgentId.id };
+          }
+          return {
+            ok: false,
+            response: kernelJson(404, {
+              ok: false,
+              error: "UNKNOWN_PERSONA",
+              message: `Persona "${safeId}" not found.`,
+            }),
+          };
+        }
+        const boundCandidates: Array<string | undefined> = [
+          ...Object.values(latestCfg.world.bindings || {}),
+          latestCfg.world.qqbot?.defaultPersona,
+          ...Object.keys(latestCfg.activities?.personas || {}),
+          ...[...validIds],
+        ];
+        const resolved = boundCandidates.find(
+          (id): id is string =>
+            typeof id === "string" && id.trim().length > 0 && validIds.has(id.trim()),
+        );
+        if (!resolved) {
+          return {
+            ok: false,
+            response: kernelJson(404, {
+              ok: false,
+              error: "UNKNOWN_PERSONA",
+              message: "No persona found.",
+            }),
+          };
+        }
+        return { ok: true, personaId: resolved.trim() };
+      };
+
+      const isKernelPlacePublicForPersona = (
+        place: { placeId: string; isPrivate?: boolean; scope?: string | null; ownerPersonaId?: string | null },
+        personaId: string,
+      ): boolean => {
+        if (place.isPrivate || place.placeId === "private-storage") return false;
+        if (place.scope === "residence" && place.ownerPersonaId && place.ownerPersonaId !== personaId) {
+          return false;
+        }
+        if (place.placeId.startsWith("residence-")) {
+          if (place.ownerPersonaId && place.ownerPersonaId !== personaId) return false;
+          if (!place.ownerPersonaId && place.placeId !== `residence-${personaId}`) return false;
+        }
+        return true;
+      };
+
+      const isKernelActorDisabled = (
+        presenceEnabled: boolean,
+        personaId: string,
+        latestCfg: ReturnType<typeof loadEmaGlobalConfig>,
+      ): boolean => {
+        if (!presenceEnabled) return true;
+        return fs.existsSync(path.join(getAgentStateDir(personaId, latestCfg), ".ema_disabled"));
+      };
+
+      hub.router.serve(
+        "/world/kernel/status",
+        (ctx) => {
+          if (ctx.method !== "GET") {
+            return kernelJson(405, { ok: false, error: "GET required." });
+          }
+          const latestCfg = loadLatestMemCfg();
+          const resolved = resolveKernelPersonaId(
+            ctx.query?.get("persona") ?? ctx.query?.get("personaId"),
+            latestCfg,
+          );
+          if (!resolved.ok) return resolved.response;
+          const personaId = resolved.personaId;
+          const kStore = getOrCreateKernelStore(latestCfg);
+          const snap = kStore.getSnapshot(personaId);
+          const disabled = isKernelActorDisabled(snap.presence.enabled, personaId, latestCfg);
+          const rawVisible = snap.places.filter((p) => isKernelPlacePublicForPersona(p, personaId));
+          const visibleIdSet = new Set(rawVisible.map((p) => p.placeId));
+          const visiblePlaces = rawVisible.map((p) => ({
+            placeId: p.placeId,
+            name: p.name,
+            description: p.description,
+            regionId: p.regionId,
+            scope: p.scope,
+            connections: p.connections.filter((cid) => visibleIdSet.has(cid)),
+          }));
+          const currentPlace =
+            visiblePlaces.find((p) => p.placeId === snap.presence.currentLocationId) ?? null;
+          const currentObjects = currentPlace
+            ? snap.objects
+                .filter((o) => o.placeId === currentPlace.placeId)
+                .map((o) => ({
+                  objectId: o.objectId,
+                  placeId: o.placeId,
+                  name: o.name,
+                  description: o.description,
+                  stateText: o.stateText,
+                  interactionCount: o.interactionCount,
+                }))
+            : [];
+          return kernelJson(200, {
+            ok: true,
+            personaId,
+            currentLocationId: snap.presence.currentLocationId,
+            posture: snap.presence.posture,
+            enabled: !disabled,
+            factToken: snap.presence.factToken,
+            presence: {
+              personaId: snap.presence.personaId,
+              currentLocationId: snap.presence.currentLocationId,
+              posture: snap.presence.posture,
+              enabled: !disabled,
+              factToken: snap.presence.factToken,
+              updatedAt: snap.presence.updatedAt,
+            },
+            currentLocation: currentPlace,
+            visiblePlaces,
+            objects: currentObjects,
+          });
+        },
+        "Read-only deterministic world kernel status (public places & current objects only)",
+      );
+
+      hub.router.serve(
+        "/world/kernel/move",
+        (ctx) => {
+          if (ctx.method !== "POST") {
+            return kernelJson(405, { ok: false, error: "POST required." });
+          }
+          if (!ctx.body || typeof ctx.body !== "object" || Array.isArray(ctx.body)) {
+            return kernelJson(400, { ok: false, error: "JSON object body required." });
+          }
+          const body = ctx.body as Record<string, unknown>;
+          const latestCfg = loadLatestMemCfg();
+          const rawPersona =
+            (typeof body.personaId === "string" && body.personaId) ||
+            (typeof body.persona === "string" && body.persona) ||
+            (typeof body.id === "string" && body.id) ||
+            ctx.query?.get("persona") ||
+            undefined;
+          const resolved = resolveKernelPersonaId(rawPersona, latestCfg);
+          if (!resolved.ok) return resolved.response;
+          const personaId = resolved.personaId;
+
+          const targetLocationId = (
+            (typeof body.placeId === "string" && body.placeId) ||
+            (typeof body.targetLocationId === "string" && body.targetLocationId) ||
+            (typeof body.place === "string" && body.place) ||
+            ""
+          ).trim();
+          if (!targetLocationId) {
+            return kernelJson(400, { ok: false, error: "placeId is required." });
+          }
+
+          const kStore = getOrCreateKernelStore(latestCfg);
+          const initialSnap = kStore.getSnapshot(personaId);
+          if (isKernelActorDisabled(initialSnap.presence.enabled, personaId, latestCfg)) {
+            return kernelJson(409, {
+              ok: false,
+              error: "ACTOR_DISABLED_FAIL_CLOSED",
+              reasonCode: "ACTOR_DISABLED_FAIL_CLOSED",
+              personaId,
+            });
+          }
+          if (initialSnap.presence.posture === "sleeping") {
+            return kernelJson(409, {
+              ok: false,
+              error: "ACTOR_SLEEPING_LOCKED",
+              reasonCode: "ACTOR_SLEEPING_LOCKED",
+              personaId,
+            });
+          }
+
+          const visiblePlaces = kStore
+            .listPlaces({ personaId })
+            .filter((p) => isKernelPlacePublicForPersona(p, personaId));
+          const placeMap = new Map(visiblePlaces.map((p) => [p.placeId, p]));
+          if (!placeMap.has(targetLocationId)) {
+            const allPlaces = kStore.listPlaces({ includePrivate: true });
+            if (
+              targetLocationId === "private-storage" ||
+              allPlaces.some((p) => p.placeId === targetLocationId)
+            ) {
+              return kernelJson(403, {
+                ok: false,
+                error: "FORBIDDEN_PRIVATE_PLACE",
+                reasonCode: "FORBIDDEN_PRIVATE_PLACE",
+                placeId: targetLocationId,
+              });
+            }
+            return kernelJson(404, {
+              ok: false,
+              error: "UNKNOWN_PLACE",
+              reasonCode: "UNKNOWN_PLACE",
+              placeId: targetLocationId,
+            });
+          }
+
+          const startLocationId = initialSnap.presence.currentLocationId;
+          if (startLocationId === targetLocationId) {
+            const loc = placeMap.get(targetLocationId)!;
+            return kernelJson(200, {
+              ok: true,
+              alreadyThere: true,
+              personaId,
+              path: [],
+              receipts: [],
+              currentLocationId: targetLocationId,
+              posture: initialSnap.presence.posture,
+              currentLocation: {
+                placeId: loc.placeId,
+                name: loc.name,
+                description: loc.description,
+                regionId: loc.regionId,
+                scope: loc.scope,
+                connections: loc.connections.filter((cid) => placeMap.has(cid)),
+              },
+              objects: initialSnap.objects,
+              factToken: initialSnap.presence.factToken,
+            });
+          }
+
+          const visited = new Set<string>([startLocationId]);
+          const parent = new Map<string, string>();
+          const queue: string[] = [startLocationId];
+          let found = false;
+          while (queue.length > 0) {
+            const cur = queue.shift()!;
+            if (cur === targetLocationId) {
+              found = true;
+              break;
+            }
+            const place = placeMap.get(cur);
+            if (!place) continue;
+            for (const nextId of place.connections) {
+              if (!placeMap.has(nextId) || visited.has(nextId)) continue;
+              visited.add(nextId);
+              parent.set(nextId, cur);
+              queue.push(nextId);
+            }
+          }
+          if (!found) {
+            return kernelJson(409, {
+              ok: false,
+              error: "NO_PATH_TO_TARGET",
+              reasonCode: "NO_PATH_TO_TARGET",
+              placeId: targetLocationId,
+              factToken: initialSnap.presence.factToken,
+            });
+          }
+
+          const hops: string[] = [];
+          let curr: string | undefined = targetLocationId;
+          while (curr && curr !== startLocationId) {
+            hops.push(curr);
+            curr = parent.get(curr);
+          }
+          hops.reverse();
+
+          const batchId =
+            typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+              ? body.idempotencyKey.trim()
+              : crypto.randomUUID();
+          let expectedFactToken = initialSnap.presence.factToken;
+          const receipts = [];
+          for (let i = 0; i < hops.length; i++) {
+            const hop = hops[i]!;
+            const receipt = kStore.submitIntent({
+              personaId,
+              actionId: `move:${hop}`,
+              targetLocationId: hop,
+              idempotencyKey: `world-kernel-move:${personaId}:${batchId}:${i}:${hop}`,
+              expectedFactToken,
+            });
+            receipts.push(receipt);
+            if (!receipt.accepted) {
+              return kernelJson(409, {
+                ok: false,
+                error: receipt.reasonCode,
+                reasonCode: receipt.reasonCode,
+                path: hops,
+                receipts,
+                factToken: kStore.getSnapshot(personaId).presence.factToken,
+              });
+            }
+            expectedFactToken = receipt.factToken;
+          }
+
+          const afterSnap = kStore.getSnapshot(personaId);
+          const arrivedPlace = placeMap.get(afterSnap.presence.currentLocationId) ?? null;
+          return kernelJson(200, {
+            ok: true,
+            personaId,
+            path: hops,
+            receipts,
+            currentLocationId: afterSnap.presence.currentLocationId,
+            posture: afterSnap.presence.posture,
+            currentLocation: arrivedPlace
+              ? {
+                  placeId: arrivedPlace.placeId,
+                  name: arrivedPlace.name,
+                  description: arrivedPlace.description,
+                  regionId: arrivedPlace.regionId,
+                  scope: arrivedPlace.scope,
+                  connections: arrivedPlace.connections.filter((cid) => placeMap.has(cid)),
+                }
+              : null,
+            objects: afterSnap.objects,
+            factToken: afterSnap.presence.factToken,
+          });
+        },
+        "Move actor along shortest public path via deterministic world kernel",
+      );
+
+      hub.router.serve(
+        "/world/kernel/interact",
+        (ctx) => {
+          if (ctx.method !== "POST") {
+            return kernelJson(405, { ok: false, error: "POST required." });
+          }
+          if (!ctx.body || typeof ctx.body !== "object" || Array.isArray(ctx.body)) {
+            return kernelJson(400, { ok: false, error: "JSON object body required." });
+          }
+          const body = ctx.body as Record<string, unknown>;
+          const latestCfg = loadLatestMemCfg();
+          const rawPersona =
+            (typeof body.personaId === "string" && body.personaId) ||
+            (typeof body.persona === "string" && body.persona) ||
+            (typeof body.id === "string" && body.id) ||
+            ctx.query?.get("persona") ||
+            undefined;
+          const resolved = resolveKernelPersonaId(rawPersona, latestCfg);
+          if (!resolved.ok) return resolved.response;
+          const personaId = resolved.personaId;
+
+          const objectId = (
+            (typeof body.objectId === "string" && body.objectId) ||
+            (typeof body.object === "string" && body.object) ||
+            ""
+          ).trim();
+          if (!objectId) {
+            return kernelJson(400, { ok: false, error: "objectId is required." });
+          }
+          const note =
+            typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+
+          const kStore = getOrCreateKernelStore(latestCfg);
+          const initialSnap = kStore.getSnapshot(personaId);
+          if (isKernelActorDisabled(initialSnap.presence.enabled, personaId, latestCfg)) {
+            return kernelJson(409, {
+              ok: false,
+              error: "ACTOR_DISABLED_FAIL_CLOSED",
+              reasonCode: "ACTOR_DISABLED_FAIL_CLOSED",
+              personaId,
+            });
+          }
+          if (initialSnap.presence.posture === "sleeping") {
+            return kernelJson(409, {
+              ok: false,
+              error: "ACTOR_SLEEPING_LOCKED",
+              reasonCode: "ACTOR_SLEEPING_LOCKED",
+              personaId,
+            });
+          }
+
+          const visiblePlaces = kStore
+            .listPlaces({ personaId })
+            .filter((p) => isKernelPlacePublicForPersona(p, personaId));
+          const placeMap = new Map(visiblePlaces.map((p) => [p.placeId, p]));
+          if (!placeMap.has(initialSnap.presence.currentLocationId)) {
+            return kernelJson(403, {
+              ok: false,
+              error: "FORBIDDEN_PRIVATE_PLACE",
+              reasonCode: "FORBIDDEN_PRIVATE_PLACE",
+              placeId: initialSnap.presence.currentLocationId,
+            });
+          }
+
+          const currentObj = initialSnap.objects.find((o) => o.objectId === objectId);
+          if (!currentObj) {
+            const allObjs = kStore.listObjects(undefined, { includePrivate: true });
+            const anyObj = allObjs.find((o) => o.objectId === objectId);
+            if (!anyObj) {
+              return kernelJson(404, {
+                ok: false,
+                error: "UNKNOWN_OBJECT",
+                reasonCode: "UNKNOWN_OBJECT",
+                objectId,
+              });
+            }
+            if (!placeMap.has(anyObj.placeId)) {
+              return kernelJson(403, {
+                ok: false,
+                error: "FORBIDDEN_PRIVATE_PLACE",
+                reasonCode: "FORBIDDEN_PRIVATE_PLACE",
+                objectId,
+                placeId: anyObj.placeId,
+              });
+            }
+            return kernelJson(409, {
+              ok: false,
+              error: "OBJECT_NOT_IN_CURRENT_LOCATION",
+              reasonCode: "OBJECT_NOT_IN_CURRENT_LOCATION",
+              objectId,
+              objectPlaceId: anyObj.placeId,
+              currentLocationId: initialSnap.presence.currentLocationId,
+            });
+          }
+
+          const idempotencyKey =
+            typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+              ? body.idempotencyKey.trim()
+              : `world-kernel-interact:${personaId}:${crypto.randomUUID()}`;
+          const receipt = kStore.submitIntent({
+            personaId,
+            actionId: `interact:${objectId}`,
+            targetObjectId: objectId,
+            ...(note ? { note } : {}),
+            idempotencyKey,
+            expectedFactToken: initialSnap.presence.factToken,
+          });
+          if (!receipt.accepted) {
+            return kernelJson(409, {
+              ok: false,
+              error: receipt.reasonCode,
+              reasonCode: receipt.reasonCode,
+              receipt,
+              factToken: kStore.getSnapshot(personaId).presence.factToken,
+            });
+          }
+
+          const afterSnap = kStore.getSnapshot(personaId);
+          const updatedObject =
+            afterSnap.objects.find((o) => o.objectId === objectId) ?? receipt.updatedObject ?? null;
+          return kernelJson(200, {
+            ok: true,
+            personaId,
+            receipt,
+            object: updatedObject,
+            currentLocationId: afterSnap.presence.currentLocationId,
+            posture: afterSnap.presence.posture,
+            factToken: afterSnap.presence.factToken,
+          });
+        },
+        "Interact with an object at actor current public location via deterministic world kernel",
       );
     } catch (err) {
       batchSub.dispose();

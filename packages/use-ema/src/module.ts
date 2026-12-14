@@ -74,9 +74,13 @@ import {
   updatePersonaProfile,
 } from "./services/persona-store.js";
 import {
+  DEFAULT_HOT_CHAT_LIMIT,
+  countArchivedChatMessages,
   ensureRegisteredPenguinAgent,
   getPersonaChatState,
   parseCompanionChatReply,
+  readArchivedChatHistoryPage,
+  readArchivedChatMessages,
   resetPersonaChatState,
   writeChatSessionAtomic,
   type PersonaChatMessage,
@@ -84,6 +88,7 @@ import {
 } from "./services/chat-session.js";
 import {
   COMMITMENT_URGENCY_RE,
+  NATURAL_PROACTIVE_UNSUBSCRIBE_RE,
   buildRecentTurnsRecapXml,
   buildUnifiedCompanionContext,
   computeAgentsStylePrefixHash,
@@ -201,9 +206,13 @@ export {
   type PersonaModelConfig,
 } from "./services/persona-store.js";
 export {
+  DEFAULT_HOT_CHAT_LIMIT,
+  countArchivedChatMessages,
   getPersonaChatState,
   parseCompanionChatReply,
+  readArchivedChatMessages,
   resetPersonaChatState,
+  writeChatSessionAtomic,
   type PersonaChatMessage,
   type PersonaChatSession,
 } from "./services/chat-session.js";
@@ -363,6 +372,8 @@ export async function sendPersonaChatMessage(
   reply: PersonaChatMessage;
   replies: PersonaChatMessage[];
   chat: PersonaChatSession;
+  archivedCount: number;
+  hasMoreHistory: boolean;
   model?: { provider: string; modelId: string };
 }> {
   const safeId = assertSafeId(personaId, "persona id");
@@ -438,6 +449,24 @@ export async function sendPersonaChatMessage(
   if (!execLease.admitted || !execLease.tokenId) {
     throw new Error(`EXECUTION_GUARD_BLOCKED: ${execLease.reasonCode}`);
   }
+  try {
+    const activePrefs = kernelStore.getProactivePreferences(safeId);
+    for (const pref of activePrefs) {
+      if (
+        pref.enabled ||
+        pref.pauseReason === "consecutive_unanswered_7d" ||
+        pref.consecutiveUnanswered > 0
+      ) {
+        kernelStore.recordProactiveReplyOutcome(safeId, pref.category, "user_replied", nowMs);
+      }
+    }
+    if (NATURAL_PROACTIVE_UNSUBSCRIBE_RE.test(userMsg.text)) {
+      kernelStore.recordProactiveReplyOutcome(safeId, "life_share", "natural_unsubscribe", nowMs);
+      kernelStore.recordProactiveReplyOutcome(safeId, "thought_share", "natural_unsubscribe", nowMs);
+    }
+  } catch (err) {
+    warnNonFatal("chat-send:proactive-outcome", err);
+  }
   const flowWorld = userMsg.world || "studio";
   const flowChannelId = primaryInput?.partId || defaultStudioChannel;
   const flowState = sharedConversationFlowTracker.recordUserTurn({
@@ -467,7 +496,10 @@ export async function sendPersonaChatMessage(
   const recentTurnsRecap = !targetSessionId
     ? buildRecentTurnsRecapXml(preSendChat.messages, charName, protagonistName, 8)
     : undefined;
-  const unifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveGlobalCfg, nowMs);
+  const unifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveGlobalCfg, nowMs, {
+    queryText: userMsg.text,
+    lastMessageAtIso: preSendAnchor?.at,
+  });
 
   const basePrompt = buildCompanionChatPrompt({
     charName,
@@ -488,6 +520,9 @@ export async function sendPersonaChatMessage(
       : "",
     unifiedCtx.recentMemoryContext
       ? `<RecentMemory>\n${escapeXml(unifiedCtx.recentMemoryContext)}\n</RecentMemory>`
+      : "",
+    unifiedCtx.timeGapContext
+      ? `<TimeGapContext>${escapeXml(unifiedCtx.timeGapContext)}</TimeGapContext>`
       : "",
     recentTurnsRecap || "",
     basePrompt,
@@ -677,10 +712,13 @@ export async function sendPersonaChatMessage(
     }
   }
 
+  const archivedCount = countArchivedChatMessages(path.join(personasDir, safeId));
   return {
     reply: createdMsgs[0],
     replies: createdMsgs,
     chat: latestChat,
+    archivedCount,
+    hasMoreHistory: archivedCount > 0,
     ...(usedModel ? { model: usedModel } : {}),
   };
   });
@@ -1479,10 +1517,68 @@ export async function handleWorkbenchRequest(
       return { status: 404, body: { error: "No persona found." } };
     }
     try {
-      const chat = getPersonaChatState(personaId, personasDir);
-      return { status: 200, body: { success: true, chat } };
+      const safeId = assertSafeId(personaId, "persona id");
+      const chat = getPersonaChatState(safeId, personasDir);
+      const archivedCount = countArchivedChatMessages(path.join(personasDir, safeId));
+      return {
+        status: 200,
+        body: {
+          success: true,
+          chat,
+          archivedCount,
+          hasMoreHistory: archivedCount > 0,
+        },
+      };
     } catch (err: unknown) {
       return { status: 400, body: { error: toErrorMessage(err) } };
+    }
+  }
+
+  // Paginated read-only history lookup from cold chat-archive.sqlite
+  if (req.method === "GET" && routePath === "/persona/chat/history") {
+    const personaId = resolveTargetPersonaId(req.query?.id ?? req.query?.persona, personasDir);
+    if (!personaId) {
+      return { status: 404, body: { ok: false, error: "No persona found." } };
+    }
+    try {
+      const safeId = assertSafeId(personaId, "persona id");
+      const personaPath = path.join(personasDir, safeId);
+      if (!fs.existsSync(personaPath)) {
+        return { status: 404, body: { ok: false, error: `Persona '${safeId}' not found.` } };
+      }
+      const rawLimit = req.query?.limit;
+      const rawOffset = req.query?.offset;
+      const beforeId = typeof req.query?.beforeId === "string" ? req.query.beforeId.trim() : undefined;
+      let limit = 50;
+      if (rawLimit !== undefined && rawLimit !== "") {
+        const parsed = Number(rawLimit);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          return { status: 400, body: { ok: false, error: "limit must be a positive integer." } };
+        }
+        limit = Math.min(500, parsed);
+      }
+      let offset = 0;
+      if (rawOffset !== undefined && rawOffset !== "") {
+        const parsed = Number(rawOffset);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          return { status: 400, body: { ok: false, error: "offset must be a non-negative integer." } };
+        }
+        offset = parsed;
+      }
+      const page = readArchivedChatHistoryPage(personaPath, { offset, limit, beforeId });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          personaId: safeId,
+          messages: page.messages,
+          archivedCount: page.archivedCount,
+          remainingCount: page.remainingCount,
+          hasMore: page.hasMore,
+        },
+      };
+    } catch (err: unknown) {
+      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
     }
   }
 
@@ -1506,7 +1602,7 @@ export async function handleWorkbenchRequest(
       try {
         const chat = resetPersonaChatState(personaId, personasDir);
         sharedConversationFlowTracker.resetChannel("studio", `studio:chat:${chat.personaId}`);
-        return { status: 200, body: { success: true, chat } };
+        return { status: 200, body: { success: true, chat, archivedCount: 0, hasMoreHistory: false } };
       } catch (err: unknown) {
         return { status: 400, body: { error: toErrorMessage(err) } };
       }

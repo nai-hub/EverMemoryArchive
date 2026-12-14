@@ -22,3 +22,12 @@ version: 2026.12.10.1
   ema world post --url "<worldUrl>" /world/<World>/actions/message.post --channel "<Channel>" --message "自然短句"
   ```
 - 等待用户续打时使用 `ema world defer`，绝不使用 shell `sleep`；定时提醒使用 `penguin schedule add`，长后台任务使用 `run_subagent(run_in_background: true)`；准确数字/原文先调用 `ema memory read <sceneId>` 核对。
+
+## 4. 对话中受控世界行动（Kernel 白名单门禁）
+- 在对话中产生真实出行或与当前地点物体互动意图时，可通过 `ema world kernel` 命令在内核白名单门禁下当场行动：
+  ```bash
+  ema world kernel status
+  ema world kernel move --place <placeId>
+  ema world kernel interact --object <objectId> --note "简短真实互动记录"
+  ```
+- **硬边界**：仅限角色当前公开可见地点与物体；角色处于睡眠态（`ACTOR_SLEEPING_LOCKED`）、禁用态（`ACTOR_DISABLED_FAIL_CLOSED`）或试图访问 `private-storage` / 他人私人小屋（`FORBIDDEN_PRIVATE_PLACE`）时将被内核硬拒绝。移动或互动成功后，应严格以返回的新位置、物体状态与 `factToken` 为准回应。

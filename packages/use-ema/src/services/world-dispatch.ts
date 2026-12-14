@@ -36,20 +36,25 @@ import {
   readColdArchiveRecords,
   resolveEffectiveWakeBand,
   saveCognitiveState,
+  selectRelevantMemories,
   startParallelRouteSessionConsolidator,
   syncCompanionAgentState,
   type ActivitySchedulerStatus,
+  type CommonGroundMap,
   type ConversationFlowSnapshot,
   type DeliverIntentOutcome,
   type EmaGlobalConfig,
   type EmaInput,
+  type EpochMemoryIndexItem,
   type IdleWakeupActorSessionInput,
   type IdleWakeupActorSessionOutcome,
   type MicroDreamCoordinatorStatus,
   type ParallelRouteSessionConsolidatorHandle,
+  type ProactiveCategory,
   type ProactiveIntent,
   type QuietPolicyConfig,
   type RouteKey,
+  type SceneMemoryIndexItem,
   type SharedWorldHub,
 } from "@prism-shadow/EverMemoryArchive";
 import {
@@ -199,6 +204,12 @@ export interface UnifiedCompanionContext {
   activeCommitmentsSummary: string;
   fulfilledCommitmentsSummary: string;
   recentMemoryContext: string;
+  timeGapContext: string;
+}
+
+export interface BuildUnifiedCompanionContextOptions {
+  queryText?: string;
+  lastMessageAtIso?: string;
 }
 
 /**
@@ -210,6 +221,7 @@ export function buildUnifiedCompanionContext(
   personasDir: string,
   globalCfg: EmaGlobalConfig,
   nowMs: number = Date.now(),
+  options?: BuildUnifiedCompanionContextOptions,
 ): UnifiedCompanionContext {
   const safeId = assertSafeId(personaId, "persona id");
   const kernelStore = getOrCreateKernelStore(globalCfg);
@@ -221,20 +233,30 @@ export function buildUnifiedCompanionContext(
     storedSleep.timeZone ||
     personaActivityCfg?.quietPolicy?.timeZone ||
     DEFAULT_QUIET_POLICY.timeZone;
-  const dayDate = getLocalTimeParts(nowMs, timeZone).localTimeText.slice(0, 10);
+  const nowLocalTime = getLocalTimeParts(nowMs, timeZone).localTimeText;
+  const dayDate = nowLocalTime.slice(0, 10);
+
+  const placeMap = new Map<string, string>();
+  try {
+    for (const pl of kernelStore.listPlaces({ personaId: safeId })) {
+      placeMap.set(pl.placeId, pl.name);
+    }
+  } catch {
+    // ignore place lookup failure
+  }
+
+  let currentLocationName = "";
+  try {
+    const presence = kernelStore.ensurePresence(safeId);
+    currentLocationName = placeMap.get(presence.currentLocationId) || "";
+  } catch {
+    // ignore presence lookup failure
+  }
 
   let todayPlanSummary = "";
   try {
     const plan = kernelStore.getDailyPlan(safeId, dayDate);
     if (plan && Array.isArray(plan.items) && plan.items.length > 0) {
-      const placeMap = new Map<string, string>();
-      try {
-        for (const pl of kernelStore.listPlaces({ includePrivate: true, personaId: safeId })) {
-          placeMap.set(pl.placeId, pl.name);
-        }
-      } catch {
-        // ignore place lookup failure
-      }
       todayPlanSummary = plan.items
         .slice(0, 8)
         .map((item) => {
@@ -286,32 +308,95 @@ export function buildUnifiedCompanionContext(
     const statePath = path.join(personasDir, safeId, "cognitive-state.json");
     if (fs.existsSync(statePath)) {
       const raw = JSON.parse(fs.readFileSync(statePath, "utf8")) as {
-        memoryIndex?: Array<{ title?: string; summary?: string; rolledUpIntoEpochId?: string }>;
-        softThreads?: Array<{ topic?: string; context?: string }>;
+        memoryIndex?: SceneMemoryIndexItem[];
+        l1MemoryIndex?: EpochMemoryIndexItem[];
+        softThreads?: Array<{ topic: string; context: string }>;
+        commonGround?: CommonGroundMap;
       };
+      const queryText = [options?.queryText, currentLocationName]
+        .map((s) => (typeof s === "string" ? s.trim() : ""))
+        .filter(Boolean)
+        .join(" ");
+      const selected = selectRelevantMemories({
+        memoryIndex: Array.isArray(raw.memoryIndex) ? raw.memoryIndex : [],
+        l1MemoryIndex: Array.isArray(raw.l1MemoryIndex) ? raw.l1MemoryIndex : [],
+        softThreads: Array.isArray(raw.softThreads) ? raw.softThreads : [],
+        commonGround:
+          raw.commonGround && typeof raw.commonGround === "object" ? raw.commonGround : undefined,
+        queryText,
+        maxMemories: 6,
+      });
       const lines: string[] = [];
-      const activeMemories = Array.isArray(raw.memoryIndex)
-        ? raw.memoryIndex.filter((m) => m && !m.rolledUpIntoEpochId).slice(-3)
-        : [];
-      for (const m of activeMemories) {
-        const title = String(m.title || "").replace(/\s+/g, " ").trim().slice(0, 40);
-        const summary = String(m.summary || "").replace(/\s+/g, " ").trim().slice(0, 90);
+      for (const m of selected.memories) {
+        const title = String(m.title || "").replace(/\s+/g, " ").trim().slice(0, 48);
+        const summary = String(m.summary || "").replace(/\s+/g, " ").trim().slice(0, 140);
         if (title || summary) {
-          lines.push(`[记忆] ${title}${title && summary ? ": " : ""}${summary}`);
+          lines.push(`[${m.level} ${m.id}] ${title}${title && summary ? ": " : ""}${summary}`);
         }
       }
-      const threads = Array.isArray(raw.softThreads) ? raw.softThreads.slice(-3) : [];
-      for (const t of threads) {
-        const topic = String(t?.topic || "").replace(/\s+/g, " ").trim().slice(0, 32);
-        const ctx = String(t?.context || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      for (const t of selected.threads) {
+        const topic = String(t?.topic || "").replace(/\s+/g, " ").trim().slice(0, 36);
+        const ctx = String(t?.context || "").replace(/\s+/g, " ").trim().slice(0, 90);
         if (topic || ctx) {
           lines.push(`[线索] ${topic}${topic && ctx ? ": " : ""}${ctx}`);
         }
       }
-      recentMemoryContext = lines.join("\n").slice(0, 650);
+      for (const g of selected.commonGround) {
+        const dim = String(g?.dimension || "").replace(/\s+/g, " ").trim().slice(0, 36);
+        const summary = String(g?.summary || "").replace(/\s+/g, " ").trim().slice(0, 90);
+        if (dim || summary) {
+          lines.push(`[默契] ${dim}${dim && summary ? ": " : ""}${summary}`);
+        }
+      }
+      const maxMemoryContextChars = 1200;
+      const keptLines: string[] = [];
+      let totalLen = 0;
+      for (const line of lines) {
+        if (keptLines.length === 0) {
+          const firstLine = line.length > maxMemoryContextChars ? line.slice(0, maxMemoryContextChars) : line;
+          keptLines.push(firstLine);
+          totalLen = firstLine.length;
+        } else {
+          const nextLen = totalLen + 1 + line.length;
+          if (nextLen > maxMemoryContextChars) break;
+          keptLines.push(line);
+          totalLen = nextLen;
+        }
+      }
+      recentMemoryContext = keptLines.join("\n");
     }
   } catch (err) {
     warnNonFatal("world-dispatch:recentMemoryContext", err);
+  }
+
+  let timeGapContext = "";
+  try {
+    if (options?.lastMessageAtIso) {
+      const prevMs = Date.parse(options.lastMessageAtIso);
+      if (Number.isFinite(prevMs) && nowMs > prevMs) {
+        const prevLocalTime = getLocalTimeParts(prevMs, timeZone).localTimeText;
+        const prevDayDate = prevLocalTime.slice(0, 10);
+        const diffMs = nowMs - prevMs;
+        if (diffMs >= 2 * 3600_000 || prevDayDate !== dayDate) {
+          const totalMinutes = Math.max(1, Math.round(diffMs / 60_000));
+          let gapLabel: string;
+          if (diffMs >= 86_400_000) {
+            const days = Math.floor(diffMs / 86_400_000);
+            const remHours = Math.floor((diffMs % 86_400_000) / 3600_000);
+            gapLabel = remHours > 0 ? `${days}天${remHours}小时` : `${days}天`;
+          } else if (diffMs >= 3600_000) {
+            const hours = Math.floor(diffMs / 3600_000);
+            const remMins = Math.floor((diffMs % 3600_000) / 60_000);
+            gapLabel = remMins > 0 ? `${hours}小时${remMins}分钟` : `${hours}小时`;
+          } else {
+            gapLabel = `${totalMinutes}分钟`;
+          }
+          timeGapContext = `距离上一条对话已过去 ${gapLabel}（上次：${prevLocalTime}，现在：${nowLocalTime}）`;
+        }
+      }
+    }
+  } catch (err) {
+    warnNonFatal("world-dispatch:timeGapContext", err);
   }
 
   return {
@@ -320,6 +405,7 @@ export function buildUnifiedCompanionContext(
     activeCommitmentsSummary,
     fulfilledCommitmentsSummary,
     recentMemoryContext,
+    timeGapContext,
   };
 }
 
@@ -413,7 +499,7 @@ export { buildWorldAgentTurnPrompt, buildWorldDeferElapsedPrompt, buildWorldIdle
  * Penguin Agent Session without polluting `chat-session.json` with a synthetic user message.
  */
 
-const NATURAL_PROACTIVE_UNSUBSCRIBE_RE = /(?:别再发这类|不要再发|少发点这类|停止主动分享|别主动发了)/;
+export const NATURAL_PROACTIVE_UNSUBSCRIBE_RE = /(?:别再发这类|不要再发|少发点这类|停止主动分享|别主动发了)/;
 
 function resolveKernelStoreForDispatch(
   personasDir: string,
@@ -495,6 +581,7 @@ export async function dispatchWorldDeferElapsedToAgentSession(
   replyText: string;
   toolCallsCount: number;
   handledByAgent: true;
+  postedProactive: boolean;
 }> {
   const safeId = assertSafeId(personaId, "persona id");
   return runSerializedPersonaTurn(safeId, async () => {
@@ -623,6 +710,7 @@ export async function dispatchWorldDeferElapsedToAgentSession(
     replyText: res.text,
     toolCallsCount: res.toolCallsCount,
     handledByAgent: true,
+    postedProactive: postedBubbles.length > 0,
   };
   });
 }
@@ -657,6 +745,57 @@ export async function dispatchWorldIdleWakeupToAgentSession(
     (persona?.parsed?.persona as any)?.dataset?.protagonist_character ||
     "主人";
   const projectId = options?.projectId || "default_project";
+  const nowMs = Date.now();
+  const prefCheckNowMs =
+    typeof event.nowMs === "number" && Number.isFinite(event.nowMs) ? event.nowMs : nowMs;
+  const effectiveIdleCfg =
+    options?.globalCfg ??
+    ensureEmaGlobalConfig({
+      dataRoot: options?.runtime?.dataRoot ?? getDataRootOverride() ?? undefined,
+      configPath: options?.runtime?.configPath,
+      personasDir,
+    });
+  const effectiveAppDataDir =
+    options?.globalCfg?.appDataDir ||
+    (options?.runtime?.dataRoot
+      ? path.join(options.runtime.dataRoot, "projects", projectId)
+      : loadEmaGlobalConfig().appDataDir);
+  const agentsMdPath = path.join(effectiveAppDataDir, "agents", chat.agentId, "agent_state", "AGENTS.md");
+  const currentStyleHash = computeAgentsStylePrefixHash(agentsMdPath);
+
+  const targetSessionId =
+    chat.worldRouteSessionId &&
+    currentStyleHash &&
+    chat.worldRouteStyleHash &&
+    chat.worldRouteStyleHash !== currentStyleHash
+      ? undefined
+      : chat.worldRouteSessionId;
+  const idleKernel = getOrCreateKernelStore(effectiveIdleCfg);
+  if (
+    idleKernel.isKillSwitchDisabled("autonomous_cycle") ||
+    idleKernel.isKillSwitchDisabled("proactive_outbound") ||
+    ((event.targetWorld === "qqbot" || event.targetWorld.startsWith("qq")) &&
+      idleKernel.isKillSwitchDisabled("qq_proactive"))
+  ) {
+    throw new Error("KILL_SWITCH_ACTIVE: idle wakeup blocked.");
+  }
+  const idlePrefs = idleKernel.getProactivePreferences(safeId);
+  const blockedPref = idlePrefs.find(
+    (p) =>
+      (p.category === "life_share" || p.category === "user_checkin") &&
+      (!p.enabled || (p.pausedUntilMs !== null && p.pausedUntilMs > prefCheckNowMs)),
+  );
+  if (blockedPref) {
+    return {
+      sessionId: targetSessionId || "",
+      replyText: "",
+      acted: false,
+      postedProactive: false,
+      messagePreview: "",
+      summary: "proactive_preference_blocked",
+    };
+  }
+
   const { baseUrl, token } = resolvePenguinServerConnection(options?.runtime?.dataRoot);
 
   await ensureRegisteredPenguinAgent(
@@ -693,15 +832,7 @@ export async function dispatchWorldIdleWakeupToAgentSession(
   };
 
   const beforeOut = await readLatestOutboundCount();
-  const nowMs = Date.now();
   const explicitWorldUrl = process.env.EMA_WORLD_URL?.trim() || undefined;
-  const effectiveIdleCfg =
-    options?.globalCfg ??
-    ensureEmaGlobalConfig({
-      dataRoot: options?.runtime?.dataRoot ?? getDataRootOverride() ?? undefined,
-      configPath: options?.runtime?.configPath,
-      personasDir,
-    });
   const idleUnifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveIdleCfg, nowMs);
   const eventWithContext = event as IdleWakeupActorSessionInput & {
     interestsTopics?: ReadonlyArray<string>;
@@ -721,35 +852,6 @@ export async function dispatchWorldIdleWakeupToAgentSession(
     explicitWorldUrl,
     safeId,
   );
-  const effectiveAppDataDir =
-    options?.globalCfg?.appDataDir ||
-    (options?.runtime?.dataRoot
-      ? path.join(options.runtime.dataRoot, "projects", projectId)
-      : loadEmaGlobalConfig().appDataDir);
-  const agentsMdPath = path.join(effectiveAppDataDir, "agents", chat.agentId, "agent_state", "AGENTS.md");
-  const currentStyleHash = computeAgentsStylePrefixHash(agentsMdPath);
-
-  const targetSessionId =
-    chat.worldRouteSessionId &&
-    currentStyleHash &&
-    chat.worldRouteStyleHash &&
-    chat.worldRouteStyleHash !== currentStyleHash
-      ? undefined
-      : chat.worldRouteSessionId;
-  const idleKernel = getOrCreateKernelStore(effectiveIdleCfg);
-  if (
-    idleKernel.isKillSwitchDisabled("autonomous_cycle") ||
-    idleKernel.isKillSwitchDisabled("proactive_outbound") ||
-    ((event.targetWorld === "qqbot" || event.targetWorld.startsWith("qq")) &&
-      idleKernel.isKillSwitchDisabled("qq_proactive"))
-  ) {
-    throw new Error("KILL_SWITCH_ACTIVE: idle wakeup blocked.");
-  }
-  const idlePrefs = idleKernel.getProactivePreferences(safeId);
-  const lifePref = idlePrefs.find((p) => p.category === "life_share");
-  if (lifePref && (!lifePref.enabled || (lifePref.pausedUntilMs !== null && lifePref.pausedUntilMs > nowMs))) {
-    throw new Error(`PROACTIVE_PREFERENCE_BLOCKED: ${lifePref.pauseReason || "paused_or_disabled"}`);
-  }
   const idleKey = `world-idle:${safeId}:${event.targetWorld}:${event.targetChannelId}:${(event as { trigger?: string; wakeupKey?: string }).wakeupKey || nowMs}`;
   const idleBudget = idleKernel.tryConsumeTaskBudget({
     naturalKey: idleKey,
@@ -1070,6 +1172,7 @@ export function createCompanionMicroDreamCoordinator(options: {
   targetIndexBytes?: number;
   d1MaxAttempts?: number;
   d1SampleCount?: number;
+  maxSection7L0Count?: number;
   d0MinBatchTurns?: number;
   d0BatchDelayMs?: number;
   idleFlushMs?: number;
@@ -1126,6 +1229,12 @@ export function createCompanionMicroDreamCoordinator(options: {
 
   const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
   const activityStore = options.activityStore;
+  const maxSection7L0Count =
+    typeof options.maxSection7L0Count === "number" &&
+    Number.isFinite(options.maxSection7L0Count) &&
+    options.maxSection7L0Count >= 0
+      ? Math.floor(options.maxSection7L0Count)
+      : 12;
   const engine = new EmaMicroDreamEngine(
     {
       targetCharacter: charName,
@@ -1189,6 +1298,7 @@ export function createCompanionMicroDreamCoordinator(options: {
       targetIndexBytes: options.targetIndexBytes,
       d1MaxAttempts: options.d1MaxAttempts,
       d1SampleCount: options.d1SampleCount,
+      maxSection7L0Count,
       ...(activityStore
         ? {
             getOpenLoopsForScope: (route) =>
@@ -1203,7 +1313,7 @@ export function createCompanionMicroDreamCoordinator(options: {
                 .map((l) => ({ id: l.id, title: l.title, summary: l.summary })),
             onOpenLoopsExtracted: (payload) => {
               activityStore.applyD0OpenLoopDelta(payload);
-              if (payload.extracted.length > 0) {
+              if (payload.extracted.length > 0 || (payload.updates?.length ?? 0) > 0) {
                 options.onOpenLoopsUpdated?.();
               }
             },
@@ -1574,8 +1684,9 @@ export function createCompanionActivityScheduler(options: {
   policy?: Partial<QuietPolicyConfig>;
   heartbeatIntervalMs?: number;
   deliverIntent?: (intent: ProactiveIntent) => Promise<DeliverIntentOutcome>;
-  onActorWakeupCompleted?: (sessionId: string) => void;
+  onActorWakeupCompleted?: (sessionId: string, outcome?: IdleWakeupActorSessionOutcome) => void;
   onQuietHoursTransition?: (event: { inQuietHours: boolean; nowMs: number; isInitialStart: boolean }) => void | Promise<void>;
+  now?: () => number;
 }): EmaActivityScheduler {
   const safeId = assertSafeId(options.personaId, "persona id");
   const persona = getPersona(safeId, options.personasDir, options.globalCfg);
@@ -1661,7 +1772,7 @@ export function createCompanionActivityScheduler(options: {
         },
       );
       if (outcome.sessionId) {
-        options.onActorWakeupCompleted?.(outcome.sessionId);
+        options.onActorWakeupCompleted?.(outcome.sessionId, outcome);
       }
       return outcome;
     },
@@ -1687,6 +1798,49 @@ export function createCompanionActivityScheduler(options: {
     },
     onQuietHoursTransition: options.onQuietHoursTransition,
     deliverIntent: options.deliverIntent,
+    ...(options.now ? { now: options.now } : {}),
+    externalProactiveGate: (nowMs: number) => {
+      try {
+        const kernelStore = getOrCreateKernelStore(options.globalCfg);
+        const presence = kernelStore.ensurePresence(safeId);
+        if (!presence.enabled) {
+          return { allow: false, reason: "actor_disabled" };
+        }
+        const killSwitches = kernelStore.getKillSwitches();
+        if (killSwitches.proactive_outbound) {
+          return { allow: false, reason: "kill_switch:proactive_outbound" };
+        }
+        const isQqRoute =
+          pinnedRoute?.world === "qqbot" ||
+          (typeof pinnedRoute?.world === "string" && pinnedRoute.world.startsWith("qq"));
+        if (isQqRoute && killSwitches.qq_proactive) {
+          return { allow: false, reason: "kill_switch:qq_proactive" };
+        }
+        const prefs = kernelStore.getProactivePreferences(safeId);
+        for (const cat of ["life_share", "user_checkin"] as const) {
+          const pref = prefs.find((p) => p.category === cat);
+          if (
+            pref &&
+            (!pref.enabled || (pref.pausedUntilMs !== null && pref.pausedUntilMs > nowMs))
+          ) {
+            return {
+              allow: false,
+              reason: pref.pauseReason || "proactive_preference_blocked",
+            };
+          }
+        }
+        return { allow: true };
+      } catch (err) {
+        warnNonFatal("world-dispatch:externalProactiveGate", err);
+        return { allow: false, reason: "external_proactive_gate_error" };
+      }
+    },
+    onExternalProactiveDelivered: ({ momentKind, nowMs }) => {
+      const mappedCat: ProactiveCategory =
+        momentKind === "care_checkin" ? "user_checkin" : "life_share";
+      const kernelStore = getOrCreateKernelStore(options.globalCfg);
+      kernelStore.recordProactiveReplyOutcome(safeId, mappedCat, "sent", nowMs);
+    },
   });
 }
 
@@ -1746,7 +1900,11 @@ export async function dispatchWorldInputToAgentSession(
     const kStore = resolveKernelStoreForDispatch(personasDir, options?.globalCfg, options?.runtime);
     const activePrefs = kStore.getProactivePreferences(safeId);
     for (const pref of activePrefs) {
-      if (pref.enabled || pref.pauseReason === "consecutive_unanswered_7d") {
+      if (
+        pref.enabled ||
+        pref.pauseReason === "consecutive_unanswered_7d" ||
+        pref.consecutiveUnanswered > 0
+      ) {
         kStore.recordProactiveReplyOutcome(safeId, pref.category, "user_replied", inboundNowMs);
       }
     }
@@ -1879,7 +2037,11 @@ export async function dispatchWorldInputToAgentSession(
       configPath: options?.runtime?.configPath,
       personasDir,
     });
-  const unifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveInputCfg, nowMs);
+  const lastMessageAtIso = chat.messages[chat.messages.length - 1]?.at;
+  const unifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveInputCfg, nowMs, {
+    queryText: joinedUserText,
+    lastMessageAtIso,
+  });
 
   // When booting a freshly rotated slim session, pass a compact 8-turn cross-channel recap
   // (tagged [QQ] / [网页]) so continuity across channels and persona tone stay 100% intact.
@@ -1896,6 +2058,7 @@ export async function dispatchWorldInputToAgentSession(
     todayPlanSummary: unifiedCtx.todayPlanSummary,
     activeCommitmentsSummary: unifiedCtx.activeCommitmentsSummary,
     recentMemoryContext: unifiedCtx.recentMemoryContext,
+    timeGapContext: unifiedCtx.timeGapContext,
   });
 
   const batchKey = normalizedBatch.map((m) => m.id || String(m.timestamp || nowMs)).join(",");

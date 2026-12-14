@@ -907,6 +907,12 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "S3-PK 全面收口与 S4（Bilibili 外部感知 + 主动决策平面 + QQ 私聊 Canary）执行台账"
+    },
+    {
+      "path": "docs/project/SINGLE_MIND_EXECUTION_PLAN.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "单一真实心智（Single Grounded Mind）记忆/聊天/世界/日程联合重构执行台账（Phase 1-3）"
     }
   ]
 }

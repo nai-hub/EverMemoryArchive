@@ -5252,6 +5252,40 @@ export class EmaBetaWorldKernelStore {
 
   buildContextManifestXml(personaId: string): string {
     const snap = this.getSnapshot(personaId);
+    const regions = snap.regions ?? DEFAULT_WORLD_REGIONS;
+    const regionNameMap = new Map<string, string>(regions.map((r) => [r.regionId, r.name]));
+    const regionOrder: string[] = regions.map((r) => r.regionId);
+    const visiblePlaces = snap.places.filter((p) => {
+      if (p.isPrivate || p.placeId === "private-storage") return false;
+      if (p.scope === "residence" && p.ownerPersonaId && p.ownerPersonaId !== personaId) {
+        return false;
+      }
+      if (p.placeId.startsWith("residence-")) {
+        if (p.ownerPersonaId && p.ownerPersonaId !== personaId) return false;
+        if (!p.ownerPersonaId && p.placeId !== `residence-${personaId}`) return false;
+      }
+      return true;
+    });
+    const placesByRegion = new Map<string, string[]>();
+    for (const place of visiblePlaces) {
+      const regionId = place.regionId || "town";
+      const list = placesByRegion.get(regionId) ?? [];
+      list.push(place.name);
+      placesByRegion.set(regionId, list);
+    }
+    const orderedRegionIds = [
+      ...regionOrder,
+      ...[...placesByRegion.keys()].filter((rid) => !regionOrder.includes(rid)),
+    ];
+    const knownWorldPlaces = orderedRegionIds
+      .map((rid) => {
+        const names = placesByRegion.get(rid);
+        if (!names || names.length === 0) return "";
+        const regionLabel = regionNameMap.get(rid) ?? rid;
+        return `${regionLabel}：${names.join("、")}`;
+      })
+      .filter(Boolean)
+      .join("｜");
     const activeGoals = snap.goals
       .filter((g) => g.status === "active")
       .slice(0, 5)
@@ -5280,12 +5314,13 @@ export class EmaBetaWorldKernelStore {
       `  <Location id="${snap.opportunity.currentLocation.placeId}">${escapeXml(snap.opportunity.currentLocation.name)}</Location>`,
       `  <Posture>${snap.presence.posture}</Posture>`,
       `  <ActorEnabled>${snap.presence.enabled ? "true" : "false"}</ActorEnabled>`,
+      `  <KnownWorldPlaces>${escapeXml(knownWorldPlaces) || "无"}</KnownWorldPlaces>`,
       `  <CurrentLocationObjects>${escapeXml(currentLocationObjects) || "无"}</CurrentLocationObjects>`,
       `  <ActiveGoals>${escapeXml(activeGoals) || "无"}</ActiveGoals>`,
       `  <TodayEvents>${escapeXml(todayEvents) || "今日暂无已提交事件"}</TodayEvents>`,
       `  <RecentCommittedEvents>${escapeXml(recentEvents) || "暂无已提交事件"}</RecentCommittedEvents>`,
       `  <PendingProposals>${escapeXml(pendingProposals) || "无"}</PendingProposals>`,
-      "  <EpistemicBoundary>禁止把未观察到的地点、未接受的 Proposal 或主观想法表述为已发生的现实事实。</EpistemicBoundary>",
+      "  <EpistemicBoundary>禁止把未观察到的地点、未接受的 Proposal、他人私密住所、主观想法或未在 TodayEvents 中记录的出行表述为今天已经发生过的现实事实。</EpistemicBoundary>",
       "</KernelRealityManifest>",
     ].join("\n");
   }

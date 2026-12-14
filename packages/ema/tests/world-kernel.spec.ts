@@ -1860,4 +1860,60 @@ describe("测试版EMA Deterministic World-Actor-Kernel", () => {
     expect(enrichedIdle.indexOf("<FulfilledCommitments>")).toBeGreaterThan(eventCloseIdx);
     expect(enrichedIdle).toContain("已完成约定：去看海并分享海浪声");
   });
+
+  it("builds <KnownWorldPlaces> grouped by region with unlocked/custom places while excluding private-storage and other residences", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      const atoriHome = store.assignTownResidence({ personaId: "atori", displayName: "亚托莉" });
+      const mikaHome = store.assignTownResidence({ personaId: "mika", displayName: "美嘉" });
+
+      const snowPreset = store.unlockOrExpandSlot({
+        slotId: "slot:snow-observatory",
+        personaId: "atori",
+        mode: "preset",
+        idempotencyKey: "k-manifest-snow-preset",
+      });
+      expect(snowPreset.accepted).toBe(true);
+
+      const customTownPlace = store.unlockOrExpandSlot({
+        slotId: "slot:town-exp-1",
+        personaId: "atori",
+        mode: "custom",
+        name: "海风面包坊",
+        description: "刚开张的小镇手工面包店。",
+        idempotencyKey: "k-manifest-town-custom",
+      });
+      expect(customTownPlace.accepted).toBe(true);
+
+      const xml = store.buildContextManifestXml("atori");
+      const knownMatch = xml.match(/<KnownWorldPlaces>([\s\S]*?)<\/KnownWorldPlaces>/);
+      expect(knownMatch).not.toBeNull();
+      const knownLine = knownMatch![1];
+
+      expect(knownLine).toContain("星湾小镇：");
+      expect(knownLine).toContain("北境雪山：");
+      expect(knownLine).toContain("南岸海滨：");
+      expect(knownLine).toContain("｜");
+      expect(knownLine).toContain("客厅");
+      expect(knownLine).toContain("书房与书桌");
+      expect(knownLine).toContain("街角书店");
+      expect(knownLine).toContain("海风面包坊");
+      expect(knownLine).toContain(snowPreset.place!.name);
+      expect(knownLine).toContain(atoriHome.name);
+
+      expect(xml).not.toContain("private-storage");
+      expect(xml).not.toContain("未授权私密储藏室");
+      expect(xml).not.toContain("residence-mika");
+      expect(xml).not.toContain(mikaHome.name);
+
+      const boundaryMatch = xml.match(/<EpistemicBoundary>([\s\S]*?)<\/EpistemicBoundary>/);
+      expect(boundaryMatch).not.toBeNull();
+      expect(boundaryMatch![1]).toContain("未观察到的地点");
+      expect(boundaryMatch![1]).toContain("未接受的 Proposal");
+      expect(boundaryMatch![1]).toContain("他人私密住所");
+      expect(boundaryMatch![1]).toContain("未在 TodayEvents 中记录的出行");
+    } finally {
+      store.close();
+    }
+  });
 });

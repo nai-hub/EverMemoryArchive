@@ -1698,6 +1698,47 @@ export function estimateActiveContextTokensFromTrace(traceJsonlContent: string):
  * Concurrency-safe for parallel Route Sessions: any trailing in-flight user turn that does not
  * yet have a committed assistant text reply or `ema world post` tool call is ignored until it lands.
  */
+function extractTraceToolCallId(payload: any): string | undefined {
+  const raw = payload?.call_id ?? payload?.tool_call_id ?? payload?.id;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
+function isFailedWorldPostToolOutput(output: string, payload?: any): boolean {
+  if (payload && (payload.ok === false || payload.is_error === true || payload.status === "error")) {
+    return true;
+  }
+  const trimmed = output.trim();
+  if (!trimmed) return false;
+  if (
+    /^(?:[45]\d{2})(?:\b|$)/.test(trimmed) ||
+    /\bHTTP(?:\/[\d.]+)?\s+[45]\d{2}\b/i.test(trimmed) ||
+    /\b(?:status(?:\s*code)?|Route error)\s*[:=(]\s*[45]\d{2}\b/i.test(trimmed) ||
+    /\([45]\d{2}\)/.test(trimmed) ||
+    /\b[45]\d{2}\s+(?:Bad Request|Unauthorized|Forbidden|Not Found|Conflict|Unprocessable|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b/i.test(
+      trimmed,
+    ) ||
+    /"ok"\s*:\s*false\b/i.test(trimmed) ||
+    /\bok\s*:\s*false\b/i.test(trimmed) ||
+    /\bError:/i.test(trimmed) ||
+    /\b(?:ACTOR_DISABLED_FAIL_CLOSED|ACTOR_SLEEPING_LOCKED|KILL_SWITCH_ACTIVE)\b/.test(trimmed) ||
+    /\bCommand failed\b/i.test(trimmed) ||
+    /\bExit code:\s*[1-9]\d*/i.test(trimmed)
+  ) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object") {
+      if ((parsed as any).ok === false) return true;
+      if (typeof (parsed as any).status === "number" && (parsed as any).status >= 400) return true;
+      if (typeof (parsed as any).error === "string" && (parsed as any).error.trim()) return true;
+    }
+  } catch {
+    // Non-JSON tool output
+  }
+  return false;
+}
+
 export function parseSessionTraceTurns(
   traceJsonlContent: string,
   options?: {
@@ -1716,11 +1757,14 @@ export function parseSessionTraceTurns(
     .filter(Boolean);
 
   const turns: LiveConversationTurn[] = [];
+  let committedOrdinal = 0;
   let pendingUser: {
     timestamp: string;
     rawText: string;
     toolOutputs: string[];
-    worldPostMessages: string[];
+    worldPostEntries: Array<{ callId?: string; message: string }>;
+    pendingUnidentifiedWorldPost: boolean;
+    hadFailedWorldPost: boolean;
     thinkingChunks: string[];
     textChunks: string[];
   } | null = null;
@@ -1728,7 +1772,9 @@ export function parseSessionTraceTurns(
   const flushPending = () => {
     if (
       !pendingUser ||
-      (pendingUser.textChunks.length === 0 && pendingUser.worldPostMessages.length === 0)
+      (pendingUser.textChunks.length === 0 &&
+        pendingUser.worldPostEntries.length === 0 &&
+        !pendingUser.hadFailedWorldPost)
     ) {
       return;
     }
@@ -1745,42 +1791,72 @@ export function parseSessionTraceTurns(
       return;
     }
 
+    committedOrdinal += 1;
+
+    const isIdleWakeupEvent = /<Event\b[^>]*type=["']idle_wakeup["'][^>]*>/i.test(rawUserText);
+    const isDeferElapsedEvent = /<Event\b[^>]*type=["']defer_elapsed["'][^>]*>/i.test(rawUserText);
+    const isInternalWorldEvent = isIdleWakeupEvent || isDeferElapsedEvent;
+    const worldPostMessages = pendingUser.worldPostEntries.map((e) => e.message);
+
+    // Drop silent internal world events (no successful external message sent) so cooldown/silence/failed-post noise never enters cold archive or D0.
+    if (isInternalWorldEvent && worldPostMessages.length === 0) {
+      pendingUser = null;
+      return;
+    }
+    if (pendingUser.textChunks.length === 0 && worldPostMessages.length === 0) {
+      pendingUser = null;
+      return;
+    }
+
     let sender = defaultSender;
     let channel = defaultChannel;
     let inputText = rawUserText;
+    const turnSource: LiveConversationTurn["turnSource"] = isInternalWorldEvent
+      ? "proactive_outbound"
+      : "user_inbound";
 
-    // Detect QQ Runner wrapper format: [来自 QQ 群 "..." (2000000001) 中 @你的消息]:
-    const qqMatch = rawUserText.match(
-      /^\[来自\s*QQ\s*群\s*"([^"]*)"\s*\((\d+)\)[^\]]*\]:\s*\n发送人:\s*([^\n]+)\n消息内容:\s*([\s\S]*?)(?:\n\n请以伴侣身份[\s\S]*)?$/,
-    );
-    if (qqMatch) {
-      channel = `qq:group:${qqMatch[2]}`;
-      sender = qqMatch[3].trim();
-      inputText = `[QQ群「${qqMatch[1]}」- ${sender}]: ${qqMatch[4].trim()}`;
-    } else {
-      // Detect Web / Channel XML wrapper if present
+    if (isInternalWorldEvent) {
       const chMatch = rawUserText.match(/<Channel>([^<]+)<\/Channel>/i);
       if (chMatch) {
         channel = chMatch[1].trim();
       }
-      const nameMatch = rawUserText.match(/<Name>([^<]+)<\/Name>/i);
-      if (nameMatch) {
-        sender = nameMatch[1].trim();
-      }
-      const msgMatches = [...rawUserText.matchAll(/<Message[^>]*>([\s\S]*?)<\/Message>/gi)];
-      if (msgMatches.length > 0) {
-        inputText = msgMatches
-          .map((m) =>
-            m[1]
-              .replace(/<Attachment[^>]*kind=["'](image|sticker)["'][^>]*\/?>/gi, "[图片]")
-              .replace(/<Attachment[^>]*\/?>/gi, "[附件]")
-              .replace(/\s+/g, " ")
-              .trim(),
-          )
-          .filter(Boolean)
-          .join(" / ");
-      } else if (rawUserText.includes("[RFC-0002 Channel Event]") && pendingUser.toolOutputs.length > 0) {
-        inputText = `[频道消息事件 (${channel})]: ${pendingUser.toolOutputs.join(" ").slice(0, 360)}`;
+      inputText = isIdleWakeupEvent
+        ? `[自主冒泡 (${channel})]`
+        : `[等待后主动回应 (${channel})]`;
+    } else {
+      // Detect QQ Runner wrapper format: [来自 QQ 群 "..." (2000000001) 中 @你的消息]:
+      const qqMatch = rawUserText.match(
+        /^\[来自\s*QQ\s*群\s*"([^"]*)"\s*\((\d+)\)[^\]]*\]:\s*\n发送人:\s*([^\n]+)\n消息内容:\s*([\s\S]*?)(?:\n\n请以伴侣身份[\s\S]*)?$/,
+      );
+      if (qqMatch) {
+        channel = `qq:group:${qqMatch[2]}`;
+        sender = qqMatch[3].trim();
+        inputText = `[QQ群「${qqMatch[1]}」- ${sender}]: ${qqMatch[4].trim()}`;
+      } else {
+        // Detect Web / Channel XML wrapper if present
+        const chMatch = rawUserText.match(/<Channel>([^<]+)<\/Channel>/i);
+        if (chMatch) {
+          channel = chMatch[1].trim();
+        }
+        const nameMatch = rawUserText.match(/<Name>([^<]+)<\/Name>/i);
+        if (nameMatch) {
+          sender = nameMatch[1].trim();
+        }
+        const msgMatches = [...rawUserText.matchAll(/<Message[^>]*>([\s\S]*?)<\/Message>/gi)];
+        if (msgMatches.length > 0) {
+          inputText = msgMatches
+            .map((m) =>
+              m[1]
+                .replace(/<Attachment[^>]*kind=["'](image|sticker)["'][^>]*\/?>/gi, "[图片]")
+                .replace(/<Attachment[^>]*\/?>/gi, "[附件]")
+                .replace(/\s+/g, " ")
+                .trim(),
+            )
+            .filter(Boolean)
+            .join(" / ");
+        } else if (rawUserText.includes("[RFC-0002 Channel Event]") && pendingUser.toolOutputs.length > 0) {
+          inputText = `[频道消息事件 (${channel})]: ${pendingUser.toolOutputs.join(" ").slice(0, 360)}`;
+        }
       }
     }
 
@@ -1791,11 +1867,11 @@ export function parseSessionTraceTurns(
     let latentOS = "";
     let actionText = rawAssistantText;
 
-    if (pendingUser.worldPostMessages.length > 0) {
-      actionText = pendingUser.worldPostMessages.join("\n");
-      if (osTagMatch) {
+    if (worldPostMessages.length > 0) {
+      actionText = worldPostMessages.join("\n");
+      if (osTagMatch && osTagMatch[1].trim()) {
         latentOS = osTagMatch[1].trim();
-      } else if (pendingUser.thinkingChunks.length > 0) {
+      } else if (!isInternalWorldEvent && pendingUser.thinkingChunks.length > 0) {
         latentOS = pendingUser.thinkingChunks
           .join(" ")
           .replace(/\*\*[^*]+\*\*/g, "")
@@ -1803,7 +1879,9 @@ export function parseSessionTraceTurns(
           .trim()
           .slice(0, 260);
       } else {
-        latentOS = "（在心里掂量好语气，直接通过外部世界发了消息过去）";
+        latentOS = isInternalWorldEvent
+          ? "（在心里掂量好语气，主动发了条消息过去）"
+          : "（在心里掂量好语气，直接通过外部世界发了消息过去）";
       }
     } else if (osTagMatch && actionTagMatch) {
       latentOS = osTagMatch[1].trim();
@@ -1830,6 +1908,7 @@ export function parseSessionTraceTurns(
     const turnIndex = turns.length + 1;
     turns.push({
       turnIndex,
+      traceOrdinal: committedOrdinal,
       turnId: `${sessionTag}#turn-${String(turnIndex).padStart(3, "0")}`,
       timestamp: pendingUser.timestamp || new Date().toISOString(),
       sender,
@@ -1837,6 +1916,7 @@ export function parseSessionTraceTurns(
       inputText,
       latentOS,
       actionText,
+      turnSource,
     });
 
     pendingUser = null;
@@ -1871,17 +1951,54 @@ export function parseSessionTraceTurns(
         timestamp: parsed.timestamp || new Date().toISOString(),
         rawText: p.text,
         toolOutputs: [],
-        worldPostMessages: [],
+        worldPostEntries: [],
+        pendingUnidentifiedWorldPost: false,
+        hadFailedWorldPost: false,
         thinkingChunks: [],
         textChunks: [],
       };
     } else if (pendingUser && p.type === "tool_call") {
       const posted = extractEmaWorldPostMessageFromToolCall(p);
       if (posted) {
-        pendingUser.worldPostMessages.push(posted);
+        const callId = extractTraceToolCallId(p);
+        pendingUser.worldPostEntries.push({ ...(callId ? { callId } : {}), message: posted });
+        pendingUser.pendingUnidentifiedWorldPost = !callId;
+      } else {
+        pendingUser.pendingUnidentifiedWorldPost = false;
       }
-    } else if (pendingUser && p.type === "tool_call_output" && typeof p.output === "string") {
-      pendingUser.toolOutputs.push(p.output.replace(/\s+/g, " ").trim());
+    } else if (pendingUser && p.type === "tool_call_output") {
+      const outputStr =
+        typeof p.output === "string"
+          ? p.output
+          : typeof p.text === "string"
+            ? p.text
+            : typeof p.error === "string"
+              ? p.error
+              : "";
+      if (outputStr) {
+        pendingUser.toolOutputs.push(outputStr.replace(/\s+/g, " ").trim());
+      }
+      if (isFailedWorldPostToolOutput(outputStr, p)) {
+        const outputCallId = extractTraceToolCallId(p);
+        if (outputCallId) {
+          const beforeLen = pendingUser.worldPostEntries.length;
+          pendingUser.worldPostEntries = pendingUser.worldPostEntries.filter(
+            (entry) => entry.callId !== outputCallId,
+          );
+          if (pendingUser.worldPostEntries.length < beforeLen) {
+            pendingUser.hadFailedWorldPost = true;
+          }
+        } else if (pendingUser.pendingUnidentifiedWorldPost) {
+          for (let idx = pendingUser.worldPostEntries.length - 1; idx >= 0; idx--) {
+            if (!pendingUser.worldPostEntries[idx].callId) {
+              pendingUser.worldPostEntries.splice(idx, 1);
+              pendingUser.hadFailedWorldPost = true;
+              break;
+            }
+          }
+        }
+      }
+      pendingUser.pendingUnidentifiedWorldPost = false;
     } else if (pendingUser && p.role === "assistant") {
       if (p.type === "thinking" && typeof p.thinking === "string") {
         pendingUser.thinkingChunks.push(p.thinking);

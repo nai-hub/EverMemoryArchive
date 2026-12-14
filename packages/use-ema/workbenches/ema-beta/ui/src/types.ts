@@ -140,6 +140,9 @@ export interface ChatSessionState {
   messages: ChatMessageItem[];
   sessionId?: string | null;
   model?: ChatModelOption | null;
+  readonly archivedCount?: number;
+  readonly hasMoreHistory?: boolean;
+  readonly loadedArchivedOffset?: number;
 }
 
 export interface ArchiveSceneEntry {

@@ -12,7 +12,9 @@ import {
   saveCognitiveState,
 } from "@prism-shadow/EverMemoryArchive";
 import {
+  buildUnifiedCompanionContext,
   closeAllKernelStores,
+  createCompanionActivityScheduler,
   createPersona,
   createUseEmaRoutes,
   dispatchWorldIdleWakeupToAgentSession,
@@ -37,6 +39,7 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
   let createdSessionCount = 0;
   let simulateDelayMs = 0;
   let nextReplyMode: "qq" | "web" | "idle" = "qq";
+  let onMockIdleReply: (() => void) | null = null;
 
   beforeAll(async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ema-unified-chat-sync-"));
@@ -150,7 +153,9 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
                 .join("\n")
             : "";
           capturedPrompts.push({ sessionId: sid, prompt: promptText });
-          const isQqTask = promptText.includes("/world/qqbot/actions/message.post");
+          const isQqTask =
+            !promptText.includes('type="idle_wakeup"') &&
+            promptText.includes("/world/qqbot/actions/message.post");
           const tag = isQqTask ? "qq" : nextReplyMode;
           activeTaskOrder.push(`start:${tag}`);
 
@@ -188,6 +193,7 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
                 })}\n\n`,
               );
             } else if (nextReplyMode === "idle") {
+              onMockIdleReply?.();
               sRes?.write(
                 `data: ${JSON.stringify({
                   origin: [],
@@ -231,6 +237,8 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
     unregisterCompanionDreamNotifier("uni_atori");
     unregisterCompanionDreamNotifier("uni_concurrent");
     unregisterCompanionDreamNotifier("uni_recap");
+    unregisterCompanionDreamNotifier("uni_recall");
+    unregisterCompanionDreamNotifier("uni_proactive_gate");
     if (prevApiUrl === undefined) delete process.env.PENGUIN_API_URL;
     else process.env.PENGUIN_API_URL = prevApiUrl;
     if (prevApiToken === undefined) delete process.env.PENGUIN_API_TOKEN;
@@ -589,5 +597,415 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
     expect(recapPrompt).toContain("在QQ说今晚想吃拉面");
     expect(recapPrompt).toContain('source="[网页]"');
     expect(recapPrompt).toContain("网页这边也记下啦");
+  });
+
+  it("recalls early keyword L0 memory (sceneId), <KnownWorldPlaces>, and cross-day >5h <TimeGapContext> on both QQ and Web", async () => {
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona({ id: "uni_recall", name: "记忆召回测试", owner: "夏生" }, cfg.personasDir, cfg);
+
+    const nowMs = Date.now();
+    const dayStartMs = getLocalTimeParts(nowMs, DEFAULT_QUIET_POLICY.timeZone).dayStartMs;
+    const prevCrossDayMs = Math.min(nowMs - 6 * 3600_000, dayStartMs - 10 * 60_000);
+    const prevCrossDayIso = new Date(prevCrossDayMs).toISOString();
+
+    const statePath = path.join(cfg.personasDir, "uni_recall", "cognitive-state.json");
+    const cogState = loadOrCreateCognitiveState({
+      statePath,
+      agentId: "ema_beta_uni_recall",
+      companionName: "记忆召回测试",
+      protagonistName: "夏生",
+    });
+
+    cogState.memoryIndex.push({
+      sceneId: "scene_ski_early",
+      order: 1,
+      chapter: "ch1",
+      title: "初冬去北岭滑雪场",
+      setting: "snow-mountain",
+      summary: "和夏生第一次去北岭滑雪场试滑单板，摔进雪堆里笑个不停",
+      innerOSArc: "手脚冰凉但心里暖烘烘的",
+      keyFacts: ["北岭滑雪场", "单板初体验"],
+    });
+    for (let i = 2; i <= 12; i++) {
+      cogState.memoryIndex.push({
+        sceneId: `scene_daily_${i}`,
+        order: i,
+        chapter: "ch2",
+        title: `日常琐事第${i}天`,
+        setting: "town",
+        summary: `在小镇便利店买了热饮并整理书桌 (${i})`,
+        innerOSArc: "平静的一天",
+        keyFacts: [`琐事${i}`],
+      });
+    }
+    cogState.l1MemoryIndex.push({
+      epochId: "epoch_winter_1",
+      order: 1,
+      title: "初冬海湾与雪山篇",
+      timeSpan: "ch1-ch2",
+      sourceSceneIds: ["scene_ski_early"],
+      summary: "一起经历过北岭滑雪场与海边散步的冬日记忆",
+      emotionalEvolutionArc: "越来越默契",
+      consolidatedKeyFacts: ["去过北岭滑雪场"],
+    });
+    saveCognitiveState(statePath, cogState);
+
+    const chatPath = path.join(cfg.personasDir, "uni_recall", "chat-session.json");
+    const seedCrossDayHistory = () => {
+      const chat = getPersonaChatState("uni_recall", cfg.personasDir);
+      chat.messages = [
+        {
+          id: "hist-prev-day-1",
+          role: "user",
+          speaker: "player",
+          text: "昨天先睡啦",
+          at: prevCrossDayIso,
+          world: "qqbot",
+          channel: "qqbot:c2c:u1",
+          senderId: "u1",
+          senderName: "夏生",
+        },
+      ];
+      fs.writeFileSync(chatPath, JSON.stringify(chat, null, 2), "utf8");
+    };
+
+    // 1) QQ inbound mentioning "滑雪场" after >5h and cross-day gap
+    seedCrossDayHistory();
+    const qqPromptIdx = capturedPrompts.length;
+    nextReplyMode = "qq";
+    await dispatchWorldInputToAgentSession(
+      "uni_recall",
+      [
+        {
+          id: "qq-recall-1",
+          world: "qqbot",
+          partId: "qqbot:c2c:u1",
+          sender: { id: "u1", name: "夏生" },
+          content: "还记得上次去滑雪场的事吗",
+          timestamp: nowMs,
+        },
+      ],
+      cfg.personasDir,
+      { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+    );
+    const qqPrompt = capturedPrompts[qqPromptIdx].prompt;
+    expect(qqPrompt).toContain("<RecentMemory>");
+    expect(qqPrompt).toContain("scene_ski_early");
+    expect(qqPrompt).toContain("滑雪场");
+    expect(qqPrompt).toContain("<KnownWorldPlaces>");
+    expect(qqPrompt).toContain("<TimeGapContext>");
+    expect(qqPrompt).toContain("距离上一条对话已过去");
+
+    // 2) Web chat mentioning "滑雪场" after >5h and cross-day gap
+    seedCrossDayHistory();
+    const webPromptIdx = capturedPrompts.length;
+    nextReplyMode = "web";
+    await sendPersonaChatMessage("uni_recall", "冬天想再去一次滑雪场", undefined, cfg.personasDir, {
+      globalCfg: cfg,
+      runtime: { dataRoot: tmpRoot },
+    });
+    const webPrompt = capturedPrompts[webPromptIdx].prompt;
+    expect(webPrompt).toContain("<RecentMemory>");
+    expect(webPrompt).toContain("scene_ski_early");
+    expect(webPrompt).toContain("滑雪场");
+    expect(webPrompt).toContain("<KnownWorldPlaces>");
+    expect(webPrompt).toContain("<TimeGapContext>");
+    expect(webPrompt).toContain("距离上一条对话已过去");
+  });
+
+  it("syncs externalProactiveGate (blocks 7d consecutive_unanswered pause) and onExternalProactiveDelivered (updates Kernel consecutiveUnanswered)", async () => {
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona(
+      { id: "uni_proactive_gate", name: "主动总闸测试", owner: "夏生" },
+      cfg.personasDir,
+      cfg,
+    );
+    const fixedNowMs = 1797235200000;
+    cfg.activities = {
+      ...cfg.activities,
+      personas: {
+        ...cfg.activities?.personas,
+        uni_proactive_gate: {
+          world: "qqbot",
+          channelId: "qqbot:c2c:u1",
+          scope: "qqbot:c2c:u1",
+        },
+      },
+    };
+
+    const kernelStore = getOrCreateKernelStore(cfg);
+    kernelStore.ensurePresence("uni_proactive_gate");
+    kernelStore.recordProactiveReplyOutcome(
+      "uni_proactive_gate",
+      "life_share",
+      "unanswered",
+      fixedNowMs - 10_000,
+    );
+    const pausedPref = kernelStore.recordProactiveReplyOutcome(
+      "uni_proactive_gate",
+      "life_share",
+      "unanswered",
+      fixedNowMs - 5_000,
+    );
+    expect(pausedPref.pauseReason).toBe("consecutive_unanswered_7d");
+    expect(pausedPref.pausedUntilMs).toBeGreaterThan(fixedNowMs);
+
+    let mockWorldReplyCount = 0;
+    const mockWorldHub = {
+      router: {
+        read: async (route: string) => {
+          if (route === "/world/qqbot/status") {
+            return { replyCount: mockWorldReplyCount };
+          }
+          return {};
+        },
+      },
+    } as any;
+
+    const scheduler = createCompanionActivityScheduler({
+      personaId: "uni_proactive_gate",
+      personasDir: cfg.personasDir,
+      globalCfg: cfg,
+      runtime: { dataRoot: tmpRoot, worldHub: mockWorldHub },
+      policy: {
+        timeZone: "Asia/Shanghai",
+        quietHoursStartMinute: 0,
+        quietHoursEndMinute: 0,
+        minCooldownMinutes: 90,
+        maxConsecutiveUnanswered: 2,
+      },
+      now: () => fixedNowMs,
+    });
+
+    try {
+      scheduler.recordUserInbound({
+        world: "qqbot",
+        channelId: "qqbot:c2c:u1",
+        scope: "qqbot:c2c:u1",
+        nowMs: fixedNowMs - 2 * 3600_000,
+      });
+
+      // 1) externalProactiveGate intercepts 7d pause with 0 LLM calls
+      const promptCountBeforeBlock = capturedPrompts.length;
+      const blockedRes = await scheduler.runTick({ dryRun: false });
+      expect(blockedRes.policyDecision?.allow).toBe(false);
+      expect(blockedRes.policyDecision?.reason).toBe("consecutive_unanswered_7d");
+      expect(blockedRes.delivered).toBe(false);
+      expect(blockedRes.deliveryOutcome?.status).toBe("abstained");
+      expect(scheduler.getStatus().lastTick?.deliveryStatus).toBe("abstained");
+      expect(capturedPrompts.length).toBe(promptCountBeforeBlock);
+
+      // 2) Web chat user reply resets all proactive categories cleanly
+      nextReplyMode = "web";
+      await sendPersonaChatMessage("uni_proactive_gate", "我回来啦", undefined, cfg.personasDir, {
+        globalCfg: cfg,
+        runtime: { dataRoot: tmpRoot },
+      });
+      const afterResetPref = kernelStore
+        .getProactivePreferences("uni_proactive_gate")
+        .find((p) => p.category === "life_share")!;
+      expect(afterResetPref.consecutiveUnanswered).toBe(0);
+      expect(afterResetPref.pausedUntilMs).toBeNull();
+
+      // 3) Live proactive delivery invokes onExternalProactiveDelivered and updates Kernel consecutiveUnanswered
+      nextReplyMode = "idle";
+      onMockIdleReply = () => {
+        mockWorldReplyCount += 1;
+      };
+      const liveRes = await scheduler.runTick({ dryRun: false });
+      expect(liveRes.policyDecision?.allow).toBe(true);
+      expect(liveRes.delivered).toBe(true);
+
+      const lifeAfterDeliver = kernelStore
+        .getProactivePreferences("uni_proactive_gate")
+        .find((p) => p.category === "life_share")!;
+      expect(lifeAfterDeliver.consecutiveUnanswered).toBe(1);
+    } finally {
+      onMockIdleReply = null;
+      await scheduler.dispose();
+    }
+  });
+
+  it("maps seeking_input to life_share, blocks user_checkin pause symmetrically, and gracefully abstains on direct idle wakeup when life_share is paused", async () => {
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona(
+      { id: "uni_proactive_sym", name: "主动对称闭环测试", owner: "夏生" },
+      cfg.personasDir,
+      cfg,
+    );
+    // 1797235200000 + 3600_000 => seed = 499233 (499233 % 4 === 1 => selectProactiveMoment chooses "seeking_input")
+    const seekingNowMs = 1797235200000 + 3600_000;
+    let currentNowMs = seekingNowMs;
+    cfg.activities = {
+      ...cfg.activities,
+      personas: {
+        ...cfg.activities?.personas,
+        uni_proactive_sym: {
+          world: "qqbot",
+          channelId: "qqbot:c2c:u1",
+          scope: "qqbot:c2c:u1",
+        },
+      },
+    };
+
+    const kernelStore = getOrCreateKernelStore(cfg);
+    kernelStore.ensurePresence("uni_proactive_sym");
+
+    let mockWorldReplyCount = 0;
+    const mockWorldHub = {
+      router: {
+        read: async (route: string) => {
+          if (route === "/world/qqbot/status") {
+            return { replyCount: mockWorldReplyCount };
+          }
+          return {};
+        },
+      },
+    } as any;
+
+    const scheduler = createCompanionActivityScheduler({
+      personaId: "uni_proactive_sym",
+      personasDir: cfg.personasDir,
+      globalCfg: cfg,
+      runtime: { dataRoot: tmpRoot, worldHub: mockWorldHub },
+      policy: {
+        timeZone: "Asia/Shanghai",
+        quietHoursStartMinute: 0,
+        quietHoursEndMinute: 0,
+        minCooldownMinutes: 90,
+        maxConsecutiveUnanswered: 2,
+      },
+      now: () => currentNowMs,
+    });
+
+    try {
+      scheduler.recordUserInbound({
+        world: "qqbot",
+        channelId: "qqbot:c2c:u1",
+        scope: "qqbot:c2c:u1",
+        nowMs: seekingNowMs - 2 * 3600_000,
+      });
+
+      // 1) seeking_input delivery updates life_share.consecutiveUnanswered (NOT social_chat)
+      nextReplyMode = "idle";
+      onMockIdleReply = () => {
+        mockWorldReplyCount += 1;
+      };
+      const seekRes = await scheduler.runTick({ dryRun: false });
+      expect(seekRes.delivered).toBe(true);
+      expect(seekRes.journalEntry?.title).toBe("自主陪伴 · seeking_input");
+
+      const prefsAfterSeek = kernelStore.getProactivePreferences("uni_proactive_sym");
+      const lifeAfterSeek = prefsAfterSeek.find((p) => p.category === "life_share")!;
+      const socialAfterSeek = prefsAfterSeek.find((p) => p.category === "social_chat")!;
+      expect(lifeAfterSeek.consecutiveUnanswered).toBe(1);
+      expect(socialAfterSeek.consecutiveUnanswered).toBe(0);
+
+      // Reset preferences cleanly, then pause ONLY user_checkin (consecutive_unanswered_7d)
+      kernelStore.recordProactiveReplyOutcome("uni_proactive_sym", "life_share", "user_replied", seekingNowMs + 1_000);
+      kernelStore.recordProactiveReplyOutcome("uni_proactive_sym", "user_checkin", "unanswered", seekingNowMs + 2_000);
+      const pausedUserCheckin = kernelStore.recordProactiveReplyOutcome(
+        "uni_proactive_sym",
+        "user_checkin",
+        "unanswered",
+        seekingNowMs + 3_000,
+      );
+      expect(pausedUserCheckin.pauseReason).toBe("consecutive_unanswered_7d");
+
+      const lifeBeforeCheckinBlock = kernelStore
+        .getProactivePreferences("uni_proactive_sym")
+        .find((p) => p.category === "life_share")!;
+      expect(lifeBeforeCheckinBlock.pausedUntilMs).toBeNull();
+
+      // Advance past 180m proactive cooldown so policy reaches externalProactiveGate
+      currentNowMs += 4 * 3600_000;
+      // 2) externalProactiveGate intercepts user_checkin pause with allow: false, 0 LLM calls, status: abstained
+      onMockIdleReply = null;
+      const promptsBeforeCheckinBlock = capturedPrompts.length;
+      const checkinBlockedRes = await scheduler.runTick({ dryRun: false });
+      expect(checkinBlockedRes.policyDecision?.allow).toBe(false);
+      expect(checkinBlockedRes.policyDecision?.reason).toBe("consecutive_unanswered_7d");
+      expect(checkinBlockedRes.delivered).toBe(false);
+      expect(checkinBlockedRes.deliveryOutcome?.status).toBe("abstained");
+      expect(scheduler.getStatus().lastTick?.deliveryStatus).toBe("abstained");
+      expect(capturedPrompts.length).toBe(promptsBeforeCheckinBlock);
+
+      // 3) Direct dispatchWorldIdleWakeupToAgentSession when life_share is paused returns gracefully without throwing
+      kernelStore.recordProactiveReplyOutcome("uni_proactive_sym", "user_checkin", "user_replied", seekingNowMs + 4_000);
+      kernelStore.recordProactiveReplyOutcome("uni_proactive_sym", "life_share", "unanswered", seekingNowMs + 5_000);
+      kernelStore.recordProactiveReplyOutcome("uni_proactive_sym", "life_share", "unanswered", seekingNowMs + 6_000);
+
+      const promptsBeforeDirect = capturedPrompts.length;
+      const directOutcome = await dispatchWorldIdleWakeupToAgentSession(
+        "uni_proactive_sym",
+        {
+          nowMs: seekingNowMs,
+          localTimeText: "2026-12-14 17:00",
+          dayOfWeek: "周一",
+          targetWorld: "qqbot",
+          targetChannelId: "qqbot:c2c:u1",
+          targetScope: "qqbot:c2c:u1",
+          hoursSinceLastUserMessage: 2,
+          canPostProactive: true,
+          policyReason: "manual_test",
+          dueOpenLoops: [],
+          upcomingOpenLoops: [],
+          preview: false,
+        },
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot, worldHub: mockWorldHub } },
+      );
+      expect(directOutcome.postedProactive).toBe(false);
+      expect(directOutcome.acted).toBe(false);
+      expect(directOutcome.replyText).toBe("");
+      expect(directOutcome.messagePreview).toBe("");
+      expect(directOutcome.summary).toBe("proactive_preference_blocked");
+      expect(capturedPrompts.length).toBe(promptsBeforeDirect);
+    } finally {
+      onMockIdleReply = null;
+      await scheduler.dispose();
+    }
+  });
+
+  it("truncates recentMemoryContext on complete line boundaries without slicing mid-line", () => {
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona(
+      { id: "uni_mem_lines", name: "记忆行截断测试", owner: "夏生" },
+      cfg.personasDir,
+      cfg,
+    );
+    const statePath = path.join(cfg.personasDir, "uni_mem_lines", "cognitive-state.json");
+    const cogState = loadOrCreateCognitiveState(statePath);
+    for (let i = 1; i <= 10; i++) {
+      cogState.memoryIndex.push({
+        sceneId: `scene_line_${i}`,
+        order: i,
+        chapter: "ch1",
+        title: `海边测试场景标题编号${i}`,
+        setting: "beach",
+        summary: `这是一段用来测试按行截断边界的完整记忆摘要内容编号${i}，确保任何一条记忆行都不会在结尾处被拦腰截断而丢失完整语义。END_${i}`,
+        innerOSArc: "平静",
+        keyFacts: [`海边${i}`],
+      });
+    }
+    cogState.softThreads ??= [];
+    for (let i = 1; i <= 4; i++) {
+      cogState.softThreads.push({
+        topic: `海边线索话题${i}`,
+        context: `这是一段用来填充超过一千两百字符的线索上下文说明编号${i}，必须完整保留或整行跳过。THREAD_END_${i}`,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    saveCognitiveState(statePath, cogState);
+
+    const ctx = buildUnifiedCompanionContext("uni_mem_lines", cfg.personasDir, cfg, Date.now(), {
+      queryText: "海边",
+    });
+    expect(ctx.recentMemoryContext.length).toBeGreaterThan(0);
+    expect(ctx.recentMemoryContext.length).toBeLessThanOrEqual(1200);
+    const lines = ctx.recentMemoryContext.split("\n");
+    for (const line of lines) {
+      expect(line).toMatch(/(?:END_\d+|THREAD_END_\d+)$/);
+    }
   });
 });

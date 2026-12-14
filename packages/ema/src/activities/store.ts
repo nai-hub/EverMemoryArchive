@@ -174,6 +174,138 @@ function normalizeLoopTitle(title: string): string {
   return stripped || trimmed;
 }
 
+const CARE_TOPIC_SEGMENTER =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter("zh-CN", { granularity: "word" })
+    : null;
+
+const CARE_GENERIC_MULTI_STOP_WORDS = [
+  "轻声回访", "轻声问候", "轻声", "轻轻", "温柔", "回访", "问候", "问问", "问下", "聊聊", "聊一聊", "聊下",
+  "谈谈", "说说", "说下", "看看", "看下", "稍微", "顺便", "记得", "提醒", "关心", "关怀", "跟进", "后续",
+  "确认", "了解", "询问", "打听", "进展", "情况", "状态", "消息",
+  "今天", "今晚", "今早", "今儿", "明天", "明晚", "明早", "后天", "昨天", "昨晚", "周末", "最近",
+  "早上", "上午", "中午", "下午", "傍晚", "晚上", "夜里", "深夜", "凌晨",
+  "等会儿", "等会", "待会儿", "待会", "一会儿", "一会", "一下", "一下子", "到时候", "时候",
+  "怎么样", "怎么", "怎样", "如何", "好不好", "行不行", "可以吗", "顺不顺利", "顺利吗",
+  "开心吗", "累不累", "疼不疼", "甜不甜", "香不香", "好吃吗", "好看吗", "好玩吗",
+  "主人", "用户", "自己", "对方", "我们", "你们", "他们", "她们", "咱们",
+  "静默结束", "静默期", "静默", "冷却期", "冷却中", "冷却",
+  "cooldown_active", "cooldown", "idle_wakeup", "defer_elapsed", "wakeup", "idle", "active",
+  "准备", "打算", "想要", "希望", "应该", "已经", "还没", "还是", "或者", "以及", "关于", "如果", "的话",
+  "可以", "能不能", "要不要", "有没有", "是不是", "做得", "弄得", "搞得", "好了吗", "结束了吗", "开始了吗",
+].sort((a, b) => b.length - a.length);
+
+const CARE_GENERIC_SINGLE_STOP_WORDS = new Set([
+  "问", "聊", "等", "说", "要", "做", "弄", "搞", "在", "的", "地", "得", "了", "着", "过",
+  "吗", "呢", "啊", "呀", "吧", "哦", "嘛", "和", "与", "跟", "或", "及",
+  "去", "来", "看", "想", "会", "能", "把", "被", "给", "让", "对", "向", "从", "到", "为",
+  "也", "都", "还", "就", "再", "又", "很", "太", "真", "好", "这", "那", "每", "某", "后", "前", "中", "时", "下", "小", "大", "点",
+]);
+
+const CARE_SYSTEM_COOLDOWN_NOISE_RE =
+  /静默结束|静默期|冷却期|冷却中|cooldown_active|cooldown|idle_wakeup|defer_elapsed/i;
+
+function extractCareTopicTerms(title: string, summary = ""): Set<string> {
+  const terms = new Set<string>();
+  for (const part of [title, summary]) {
+    if (!part) continue;
+    let s = part.toLowerCase();
+    for (const stop of CARE_GENERIC_MULTI_STOP_WORDS) {
+      if (s.includes(stop)) {
+        s = s.split(stop).join(" ");
+      }
+    }
+    const chunks = s.split(/[\s\p{P}\p{S}]+/u).filter(Boolean);
+    for (const chunk of chunks) {
+      const words = CARE_TOPIC_SEGMENTER
+        ? [...CARE_TOPIC_SEGMENTER.segment(chunk)].filter((x) => x.isWordLike).map((x) => x.segment)
+        : [chunk];
+      let singleRun = "";
+      let fullRun = "";
+      const flushSingle = () => {
+        if (singleRun.length >= 2) {
+          terms.add(singleRun);
+          for (let i = 0; i <= singleRun.length - 2; i += 1) {
+            terms.add(singleRun.slice(i, i + 2));
+          }
+        }
+        singleRun = "";
+      };
+      const flushFull = () => {
+        if (fullRun.length >= 2) {
+          terms.add(fullRun);
+        }
+        fullRun = "";
+      };
+      for (const w of words) {
+        if (w.length === 1 && CARE_GENERIC_SINGLE_STOP_WORDS.has(w)) {
+          flushSingle();
+          flushFull();
+          continue;
+        }
+        if (/^[a-z0-9_]+$/.test(w)) {
+          flushSingle();
+          flushFull();
+          if (w.length >= 2) terms.add(w);
+          continue;
+        }
+        if (w.length >= 2) {
+          flushSingle();
+          terms.add(w);
+          fullRun += w;
+        } else {
+          singleRun += w;
+          fullRun += w;
+        }
+      }
+      flushSingle();
+      flushFull();
+    }
+  }
+  return terms;
+}
+
+function areCareLoopsSemanticallyRelated(
+  a: { title: string; summary: string },
+  b: { title: string; summary: string },
+): boolean {
+  const aAllTerms = extractCareTopicTerms(a.title, a.summary);
+  const bAllTerms = extractCareTopicTerms(b.title, b.summary);
+  if (aAllTerms.size === 0 || bAllTerms.size === 0) return false;
+
+  let sharedAll = 0;
+  for (const term of aAllTerms) {
+    if (bAllTerms.has(term)) sharedAll += 1;
+  }
+  if (sharedAll === 0) return false;
+
+  const overlapAll = sharedAll / Math.min(aAllTerms.size, bAllTerms.size);
+  if (overlapAll >= 0.6) return true;
+
+  const aTitleTerms = extractCareTopicTerms(a.title);
+  const bTitleTerms = extractCareTopicTerms(b.title);
+  let titleAinB = 0;
+  if (aTitleTerms.size > 0) {
+    let hit = 0;
+    for (const term of aTitleTerms) {
+      if (bAllTerms.has(term)) hit += 1;
+    }
+    titleAinB = hit / aTitleTerms.size;
+  }
+  let titleBinA = 0;
+  if (bTitleTerms.size > 0) {
+    let hit = 0;
+    for (const term of bTitleTerms) {
+      if (aAllTerms.has(term)) hit += 1;
+    }
+    titleBinA = hit / bTitleTerms.size;
+  }
+
+  if (titleAinB >= 0.8 && titleBinA >= 0.8) return true;
+  if (Math.max(titleAinB, titleBinA) >= 0.75 && overlapAll >= 0.4) return true;
+  return false;
+}
+
 function mapLoopRow(row: any): OpenLoopRecord {
   const loopKind: OpenLoopKind =
     row.loop_kind === "action_commitment" ? "action_commitment" : "care_followup";
@@ -477,6 +609,7 @@ export class EmaActivityStore {
     sourceRef: string;
     eventTimestampMs: number;
     timeZone?: string;
+    updates?: ReadonlyArray<{ loopId: string; summary?: string; dueInMinutes?: number }>;
     extracted: ReadonlyArray<{
       title: string;
       summary: string;
@@ -520,15 +653,54 @@ export class EmaActivityStore {
         if (Number(res.changes) > 0) resolvedCount += 1;
       }
 
+      let upsertedCount = 0;
+      if (params.updates && params.updates.length > 0) {
+        const updateByIdStmt = this.db.prepare(`
+          UPDATE open_loops
+          SET summary = COALESCE(?, summary),
+              due_at_ms = COALESCE(?, due_at_ms),
+              source_ref = ?,
+              updated_at_ms = ?
+          WHERE id = ? AND world = ? AND channel_id = ? AND scope = ? AND status IN ('open', 'followed_up')
+        `);
+        for (const upd of params.updates) {
+          const loopId = typeof upd.loopId === "string" ? upd.loopId.trim() : "";
+          if (!loopId) continue;
+          const cleanSummary =
+            typeof upd.summary === "string" && upd.summary.trim()
+              ? upd.summary.trim().slice(0, 500)
+              : null;
+          const hasDueMinutes =
+            typeof upd.dueInMinutes === "number" &&
+            Number.isFinite(upd.dueInMinutes) &&
+            upd.dueInMinutes > 0;
+          const dueAtMs = hasDueMinutes
+            ? params.eventTimestampMs + upd.dueInMinutes! * 60_000
+            : null;
+          const res = updateByIdStmt.run(
+            cleanSummary,
+            dueAtMs,
+            params.sourceRef,
+            params.eventTimestampMs,
+            loopId,
+            params.world,
+            params.channelId,
+            params.scope,
+          );
+          if (Number(res.changes) > 0) upsertedCount += 1;
+        }
+      }
+
       const selectActiveRouteLoops = this.db.prepare(`
-        SELECT id, title, dedup_key, due_at_ms, notify_on_complete
+        SELECT id, title, summary, loop_kind, dedup_key, due_at_ms, notify_on_complete
         FROM open_loops
         WHERE world = ? AND channel_id = ? AND scope = ? AND status IN ('open', 'followed_up')
-        ORDER BY updated_at_ms DESC, created_at_ms DESC
+        ORDER BY updated_at_ms DESC, created_at_ms DESC, rowid DESC
       `);
       const updateDedupLoop = this.db.prepare(`
         UPDATE open_loops
-        SET summary = ?,
+        SET title = ?,
+            summary = ?,
             due_at_ms = ?,
             target_day_date = COALESCE(?, target_day_date),
             place_hint = COALESCE(?, place_hint),
@@ -541,7 +713,7 @@ export class EmaActivityStore {
         WHERE id = ?
       `);
 
-      let upsertedCount = 0;
+      let insertedCareFollowup = false;
       for (const draft of params.extracted) {
         const cleanTitle = typeof draft.title === "string" ? draft.title.trim().slice(0, 120) : "";
         const cleanSummary = typeof draft.summary === "string" ? draft.summary.trim().slice(0, 500) : "";
@@ -603,14 +775,33 @@ export class EmaActivityStore {
         ) as Array<{
           id: string;
           title: string;
+          summary: string;
+          loop_kind: string | null;
           dedup_key: string | null;
           due_at_ms: number | null;
           notify_on_complete: number | null;
         }>;
+        const rowKindOf = (r: { loop_kind: string | null }): OpenLoopKind =>
+          r.loop_kind === "action_commitment" ? "action_commitment" : "care_followup";
+
         const matched =
           activeRows.find((r) => r.dedup_key && r.dedup_key === effectiveDedupKey) ??
           (normalizedTitleKey
-            ? activeRows.find((r) => normalizeLoopTitle(String(r.title || "")) === normalizedTitleKey)
+            ? activeRows.find(
+                (r) =>
+                  rowKindOf(r) === loopKind &&
+                  normalizeLoopTitle(String(r.title || "")) === normalizedTitleKey,
+              )
+            : undefined) ??
+          (loopKind === "care_followup"
+            ? activeRows.find(
+                (r) =>
+                  rowKindOf(r) === "care_followup" &&
+                  areCareLoopsSemanticallyRelated(
+                    { title: cleanTitle, summary: cleanSummary },
+                    { title: String(r.title || ""), summary: String(r.summary || "") },
+                  ),
+              )
             : undefined);
 
         if (matched) {
@@ -628,6 +819,7 @@ export class EmaActivityStore {
                 : 0
               : Number(matched.notify_on_complete || 0);
           updateDedupLoop.run(
+            cleanTitle,
             cleanSummary,
             nextDueAtMs,
             targetDayDate,
@@ -657,8 +849,35 @@ export class EmaActivityStore {
             notifyOnComplete: Boolean(draft.notifyOnComplete),
             dedupKey: effectiveDedupKey,
           });
+          if (loopKind === "care_followup") {
+            insertedCareFollowup = true;
+          }
         }
         upsertedCount += 1;
+      }
+
+      if (insertedCareFollowup) {
+        const activeCareRows = this.db
+          .prepare(`
+            SELECT id
+            FROM open_loops
+            WHERE world = ? AND channel_id = ? AND scope = ?
+              AND status IN ('open', 'followed_up')
+              AND COALESCE(loop_kind, 'care_followup') != 'action_commitment'
+            ORDER BY updated_at_ms DESC, created_at_ms DESC, rowid DESC
+          `)
+          .all(params.world, params.channelId, params.scope) as Array<{ id: string }>;
+        if (activeCareRows.length > 5) {
+          const expireExcessStmt = this.db.prepare(`
+            UPDATE open_loops
+            SET status = 'expired', updated_at_ms = ?
+            WHERE id = ? AND status IN ('open', 'followed_up')
+              AND COALESCE(loop_kind, 'care_followup') != 'action_commitment'
+          `);
+          for (const excess of activeCareRows.slice(5)) {
+            expireExcessStmt.run(params.eventTimestampMs, excess.id);
+          }
+        }
       }
 
       this.db
@@ -961,6 +1180,198 @@ export class EmaActivityStore {
       `)
       .run(nowMs, cutoff, cutoff);
     return Number(res.changes);
+  }
+
+  /**
+   * Auditable remediation for duplicate care_followup loops and system-cooldown chatter.
+   * Defaults to `dryRun: true` (read-only analysis, zero writes). Never touches `action_commitment`.
+   */
+  remediateDuplicateCareLoops(options?: { dryRun?: boolean; nowMs?: number }): {
+    dryRun: boolean;
+    scannedCount: number;
+    mergedCount: number;
+    expiredCount: number;
+    preservedCommitmentIds: string[];
+    affectedIds: string[];
+  } {
+    this.assertOpen();
+    const dryRun = options?.dryRun ?? true;
+    const nowMs = options?.nowMs ?? Date.now();
+
+    const analyze = () => {
+      const rows = this.db
+        .prepare(`
+          SELECT id, title, summary, scope, world, channel_id, loop_kind, dedup_key, updated_at_ms, created_at_ms
+          FROM open_loops
+          WHERE status IN ('open', 'followed_up')
+          ORDER BY updated_at_ms DESC, created_at_ms DESC, rowid DESC
+        `)
+        .all() as Array<{
+          id: string;
+          title: string;
+          summary: string;
+          scope: string;
+          world: string;
+          channel_id: string;
+          loop_kind: string | null;
+          dedup_key: string | null;
+          updated_at_ms: number;
+          created_at_ms: number;
+        }>;
+
+      const preservedCommitmentIds: string[] = [];
+      const careByRoute = new Map<string, typeof rows>();
+
+      for (const row of rows) {
+        if (row.loop_kind === "action_commitment") {
+          preservedCommitmentIds.push(String(row.id));
+          continue;
+        }
+        const routeKey = `${row.world}\u0000${row.channel_id}\u0000${row.scope}`;
+        const list = careByRoute.get(routeKey);
+        if (list) list.push(row);
+        else careByRoute.set(routeKey, [row]);
+      }
+
+      const affectedIds: string[] = [];
+
+      for (const routeRows of careByRoute.values()) {
+        // routeRows is already ordered newest-first (updated_at_ms DESC, created_at_ms DESC, rowid DESC)
+        const n = routeRows.length;
+        const meta = routeRows.map((r) => {
+          const title = String(r.title || "");
+          const summary = String(r.summary || "");
+          const normTitle = normalizeLoopTitle(title);
+          const dedupKey = typeof r.dedup_key === "string" && r.dedup_key.trim() ? r.dedup_key.trim() : null;
+          const terms = extractCareTopicTerms(title, summary);
+          const hasNoise = CARE_SYSTEM_COOLDOWN_NOISE_RE.test(`${title} ${summary}`);
+          return { id: String(r.id), title, summary, normTitle, dedupKey, terms, hasNoise };
+        });
+
+        const hasNonNoiseReplacement = meta.some((m) => !m.hasNoise);
+        const pureNoiseIndices = new Set<number>();
+        for (let i = 0; i < n; i += 1) {
+          if (meta[i].hasNoise && meta[i].terms.size === 0) {
+            pureNoiseIndices.add(i);
+          }
+        }
+
+        // Union-find across care loops in the same route
+        const parent = Array.from({ length: n }, (_, i) => i);
+        const find = (x: number): number => {
+          while (parent[x] !== x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+          }
+          return x;
+        };
+        const union = (a: number, b: number) => {
+          const ra = find(a);
+          const rb = find(b);
+          if (ra !== rb) {
+            if (ra < rb) parent[rb] = ra;
+            else parent[ra] = rb;
+          }
+        };
+
+        for (let i = 0; i < n; i += 1) {
+          for (let j = i + 1; j < n; j += 1) {
+            const a = meta[i];
+            const b = meta[j];
+            const samePureNoise = pureNoiseIndices.has(i) && pureNoiseIndices.has(j);
+            const exactDedup = Boolean(a.dedupKey && b.dedupKey && a.dedupKey === b.dedupKey);
+            const sameNormTitle = Boolean(a.normTitle && b.normTitle && a.normTitle === b.normTitle);
+            const semantic = areCareLoopsSemanticallyRelated(
+              { title: a.title, summary: a.summary },
+              { title: b.title, summary: b.summary },
+            );
+            if (samePureNoise || exactDedup || sameNormTitle || semantic) {
+              union(i, j);
+            }
+          }
+        }
+
+        const clusters = new Map<number, number[]>();
+        for (let i = 0; i < n; i += 1) {
+          const root = find(i);
+          const group = clusters.get(root);
+          if (group) group.push(i);
+          else clusters.set(root, [i]);
+        }
+
+        for (const indices of clusters.values()) {
+          const allPureNoise = indices.every((idx) => pureNoiseIndices.has(idx));
+          if (allPureNoise && hasNonNoiseReplacement) {
+            for (const idx of indices) {
+              affectedIds.push(meta[idx].id);
+            }
+            continue;
+          }
+          if (indices.length <= 1) continue;
+          // Prefer keeping the newest non-noise row in the cluster; otherwise keep the newest row overall.
+          const nonNoiseIndices = indices.filter((idx) => !meta[idx].hasNoise);
+          const keeperIdx = nonNoiseIndices.length > 0 ? nonNoiseIndices[0] : indices[0];
+          for (const idx of indices) {
+            if (idx !== keeperIdx) {
+              affectedIds.push(meta[idx].id);
+            }
+          }
+        }
+      }
+
+      return {
+        scannedCount: rows.length,
+        preservedCommitmentIds,
+        affectedIds,
+      };
+    };
+
+    if (dryRun) {
+      const result = analyze();
+      return {
+        dryRun: true,
+        scannedCount: result.scannedCount,
+        mergedCount: result.affectedIds.length,
+        expiredCount: result.affectedIds.length,
+        preservedCommitmentIds: result.preservedCommitmentIds,
+        affectedIds: result.affectedIds,
+      };
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = analyze();
+      let expiredCount = 0;
+      if (result.affectedIds.length > 0) {
+        const expireStmt = this.db.prepare(`
+          UPDATE open_loops
+          SET status = 'expired', updated_at_ms = ?
+          WHERE id = ?
+            AND status IN ('open', 'followed_up')
+            AND COALESCE(loop_kind, 'care_followup') != 'action_commitment'
+        `);
+        for (const id of result.affectedIds) {
+          const res = expireStmt.run(nowMs, id);
+          if (Number(res.changes) > 0) expiredCount += 1;
+        }
+      }
+      this.db.exec("COMMIT");
+      return {
+        dryRun: false,
+        scannedCount: result.scannedCount,
+        mergedCount: expiredCount,
+        expiredCount,
+        preservedCommitmentIds: result.preservedCommitmentIds,
+        affectedIds: result.affectedIds,
+      };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    }
   }
 
   appendJournalEntry(input: {

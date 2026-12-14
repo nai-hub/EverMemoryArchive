@@ -75,6 +75,9 @@ World & Runtime Commands:
   ema world defer --channel <id> [--seconds <n>] [--reason <text>] [--cancel] [--list] [--url <url>]
     Schedule (or cancel/list) a non-blocking, interruptible patience timer for a channel
 
+  ema world kernel <status|move|interact> [--persona <id>] [--place <placeId>] [--object <objectId>] [--note <text>] [--url <url>]
+    Inspect world kernel state or move/interact in the canonical world under kernel gates
+
   ema memo [add|ls|done|reopen|archive|update|rm] [options]
     Manage scoped personal todos, memos, and bookmarks via the hosted EMA Hub
 
@@ -233,6 +236,10 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
     let flagCancel = false;
     let flagList = false;
     let flagWorld: string | undefined;
+    let flagPersona: string | undefined;
+    let flagPlace: string | undefined;
+    let flagObject: string | undefined;
+    let flagNote: string | undefined;
     const positional: string[] = [];
 
     for (let i = 2; i < args.length; i++) {
@@ -296,6 +303,18 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
         flagReason = args[++i];
       } else if (args[i] === "--world" && i + 1 < args.length) {
         flagWorld = args[++i];
+      } else if (args[i] === "--persona" || args[i] === "-p") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --persona requires a persona id.");
+        flagPersona = args[++i];
+      } else if (args[i] === "--place" || args[i] === "--to") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --place requires a placeId.");
+        flagPlace = args[++i];
+      } else if (args[i] === "--object") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --object requires an objectId.");
+        flagObject = args[++i];
+      } else if (args[i] === "--note") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --note requires text.");
+        flagNote = args[++i];
       } else if (args[i] === "--cancel") {
         flagCancel = true;
       } else if (args[i] === "--list") {
@@ -306,6 +325,36 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
         throw new Error(`[EMA World CLI Panic] Unknown flag for 'ema world': ${args[i]}`);
       } else {
         positional.push(args[i]);
+      }
+    }
+
+    if (sub === "kernel") {
+      const kernelSub = (positional[0] ?? "").trim();
+      if (kernelSub !== "status" && kernelSub !== "move" && kernelSub !== "interact") {
+        throw new Error(
+          `[EMA World CLI Panic] Unknown or missing kernel subcommand "${kernelSub || "(none)"}". Use: status | move | interact.`,
+        );
+      }
+      if (kernelSub === "move") {
+        const targetLocationId = (flagPlace ?? "").trim();
+        if (!targetLocationId) {
+          throw new Error(
+            "[EMA World CLI Panic] Missing --place <placeId> for \x27ema world kernel move\x27.",
+          );
+        }
+        if (targetLocationId.toLowerCase() === "private-storage") {
+          throw new Error(
+            "[EMA World CLI Panic] Refusing move to restricted location \x27private-storage\x27.",
+          );
+        }
+      }
+      if (kernelSub === "interact") {
+        const objectId = (flagObject ?? "").trim();
+        if (!objectId) {
+          throw new Error(
+            "[EMA World CLI Panic] Missing --object <objectId> for \x27ema world kernel interact\x27.",
+          );
+        }
       }
     }
 
@@ -730,6 +779,52 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
       });
       console.log(JSON.stringify(result, null, 2));
       return;
+    }
+
+    if (sub === "kernel") {
+      const kernelSub = (positional[0] ?? "").trim();
+      const personaId = (flagPersona ?? agentId ?? "").trim() || undefined;
+      const note = flagNote?.trim() || undefined;
+
+      if (kernelSub === "status") {
+        const query = personaId ? `?persona=${encodeURIComponent(personaId)}` : "";
+        const routePath = `/world/kernel/status${query}`;
+        const result = await requestWorldOverHttp(routePath, { method: "GET" });
+        printWorldCliJson(routePath, result);
+        return;
+      }
+
+      if (kernelSub === "move") {
+        const targetLocationId = (flagPlace ?? "").trim();
+        const routePath = "/world/kernel/move";
+        const result = await requestWorldOverHttp(routePath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(personaId ? { personaId } : {}),
+            targetLocationId,
+            ...(note !== undefined ? { note } : {}),
+          }),
+        });
+        printWorldCliJson(routePath, result);
+        return;
+      }
+
+      if (kernelSub === "interact") {
+        const objectId = (flagObject ?? "").trim();
+        const routePath = "/world/kernel/interact";
+        const result = await requestWorldOverHttp(routePath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(personaId ? { personaId } : {}),
+            objectId,
+            ...(note !== undefined ? { note } : {}),
+          }),
+        });
+        printWorldCliJson(routePath, result);
+        return;
+      }
     }
 
     printEmaCliUsage();

@@ -821,4 +821,490 @@ describe("Track 1: Hardened Open Loops, Quiet Policy & Autonomous Activity Sched
 
     store.dispose();
   });
+
+  it("supports applyD0OpenLoopDelta updates, semantic care_followup clustering, and per-route 5-item cap", () => {
+    const tmp = mkTmpDir();
+    const store = new EmaActivityStore(path.join(tmp, "semantic-dedup.sqlite"));
+    const route = { world: "qqbot", channelId: "qqbot:c2c:owner", scope: "qqbot:c2c:owner" };
+    const otherRoute = { world: "qqbot", channelId: "qqbot:group:g1", scope: "qqbot:group:g1" };
+    const t0 = Date.parse("2026-12-14T10:00:00+08:00");
+
+    // 1) applyD0OpenLoopDelta updates target active loop in-place (summary, dueAtMs, sourceRef, updatedAtMs)
+    const seeded = store.upsertOpenLoop({
+      title: "挑蟹小技巧",
+      summary: "主人打算周末去市场挑蟹",
+      ...route,
+      dueAtMs: t0 + 120 * 60_000,
+      sourceRef: "archive://L0/seed_1",
+      nowMs: t0,
+    });
+    const otherSeeded = store.upsertOpenLoop({
+      title: "跨路由隔离记录",
+      summary: "不应被其他路由 updates 修改",
+      ...otherRoute,
+      sourceRef: "archive://L0/other_seed",
+      nowMs: t0,
+    });
+
+    const updDelta = store.applyD0OpenLoopDelta({
+      batchKey: "batch-upd-1",
+      ...route,
+      sourceRef: "archive://L0/upd_1",
+      eventTimestampMs: t0 + 10 * 60_000,
+      updates: [
+        { loopId: seeded.id, summary: "主人买好螃蟹了，晚上问问清蒸味道", dueInMinutes: 60 },
+        { loopId: otherSeeded.id, summary: "越权修改尝试", dueInMinutes: 10 },
+      ],
+      extracted: [],
+      resolvedLoopIds: [],
+    });
+    expect(updDelta).toEqual({ applied: true, upsertedCount: 1, resolvedCount: 0 });
+    const updatedSeeded = store.getOpenLoop(seeded.id)!;
+    expect(updatedSeeded.summary).toBe("主人买好螃蟹了，晚上问问清蒸味道");
+    expect(updatedSeeded.dueAtMs).toBe(t0 + 70 * 60_000);
+    expect(updatedSeeded.sourceRef).toBe("archive://L0/upd_1");
+    expect(updatedSeeded.updatedAtMs).toBe(t0 + 10 * 60_000);
+    expect(store.getOpenLoop(otherSeeded.id)?.summary).toBe("不应被其他路由 updates 修改");
+
+    // 2) Semantic clustering merges synonymous care_followup topics in the same route
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-piano-1",
+      ...route,
+      sourceRef: "archive://L0/piano_1",
+      eventTimestampMs: t0 + 20 * 60_000,
+      extracted: [
+        {
+          title: "练琴轻声回访",
+          summary: "晚上轻声问问练琴进展",
+          dueInMinutes: 90,
+          loopKind: "care_followup",
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-piano-2",
+      ...route,
+      sourceRef: "archive://L0/piano_2",
+      eventTimestampMs: t0 + 30 * 60_000,
+      extracted: [
+        {
+          title: "轻声问练琴",
+          summary: "稍微问下主人练琴怎么样",
+          dueInMinutes: 120,
+          loopKind: "care_followup",
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+
+    // "晚上露一手" (with 杂炊 in summary) + "晚上聊杂炊进展" also cluster into 1 loop
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-zacui-1",
+      ...route,
+      sourceRef: "archive://L0/zacui_1",
+      eventTimestampMs: t0 + 40 * 60_000,
+      extracted: [
+        {
+          title: "晚上露一手",
+          summary: "晚上要露一手做杂炊，到时候问问味道",
+          dueInMinutes: 180,
+          loopKind: "care_followup",
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-zacui-2",
+      ...route,
+      sourceRef: "archive://L0/zacui_2",
+      eventTimestampMs: t0 + 50 * 60_000,
+      extracted: [
+        {
+          title: "晚上聊杂炊进展",
+          summary: "轻声问问主人杂炊做得怎么样",
+          dueInMinutes: 200,
+          loopKind: "care_followup",
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+
+    // Distinct topics ("拔智齿", "喝奶茶") must NOT falsely merge with each other or with "练琴"
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-distinct-1",
+      ...route,
+      sourceRef: "archive://L0/distinct_1",
+      eventTimestampMs: t0 + 60 * 60_000,
+      extracted: [
+        { title: "拔智齿", summary: "轻声问问主人拔智齿疼不疼", loopKind: "care_followup" },
+        { title: "喝奶茶", summary: "轻声问问主人喝奶茶甜不甜", loopKind: "care_followup" },
+      ],
+      resolvedLoopIds: [],
+    });
+
+    // Same topic on another route stays isolated
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-other-piano",
+      ...otherRoute,
+      sourceRef: "archive://L0/other_piano",
+      eventTimestampMs: t0 + 65 * 60_000,
+      extracted: [
+        { title: "练琴轻声回访", summary: "群聊路由的练琴回访", loopKind: "care_followup" },
+      ],
+      resolvedLoopIds: [],
+    });
+
+    const routeActiveAfterCluster = store.listOpenLoops({ statuses: ["open", "followed_up"], ...route });
+    // 挑蟹 + 练琴(merged) + 杂炊(merged) + 拔智齿 + 喝奶茶 = 5
+    expect(routeActiveAfterCluster).toHaveLength(5);
+    expect(routeActiveAfterCluster.filter((l) => l.title.includes("练琴"))).toHaveLength(1);
+    expect(routeActiveAfterCluster.find((l) => l.title.includes("练琴"))?.summary).toBe("稍微问下主人练琴怎么样");
+    expect(routeActiveAfterCluster.filter((l) => l.title.includes("杂炊"))).toHaveLength(1);
+    expect(routeActiveAfterCluster.find((l) => l.title.includes("杂炊"))?.title).toBe("晚上聊杂炊进展");
+    expect(store.listOpenLoops({ statuses: ["open", "followed_up"], ...otherRoute })).toHaveLength(2);
+
+    // 3) Per-route cap (max 5 active care_followup): inserting a 6th expires the oldest care_followup,
+    //    while action_commitment is never evicted by the care_followup cap.
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-commitment-keep",
+      ...route,
+      sourceRef: "archive://L0/commit_1",
+      eventTimestampMs: t0 + 70 * 60_000,
+      extracted: [
+        {
+          title: "明天拍景分享",
+          summary: "明天去海边拍日出分享照片",
+          loopKind: "action_commitment",
+          dayOffset: 1,
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-cap-6th",
+      ...route,
+      sourceRef: "archive://L0/cap_6",
+      eventTimestampMs: t0 + 80 * 60_000,
+      extracted: [
+        {
+          title: "准备面试",
+          summary: "问问明天面试准备得怎么样",
+          loopKind: "care_followup",
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+
+    const routeActiveAfterCap = store.listOpenLoops({ statuses: ["open", "followed_up"], ...route });
+    const activeCareAfterCap = routeActiveAfterCap.filter((l) => l.loopKind !== "action_commitment");
+    const activeCommitmentsAfterCap = routeActiveAfterCap.filter((l) => l.loopKind === "action_commitment");
+    expect(activeCareAfterCap).toHaveLength(5);
+    expect(activeCommitmentsAfterCap).toHaveLength(1);
+    expect(activeCommitmentsAfterCap[0].title).toBe("明天拍景分享");
+    // Oldest care_followup (seeded "挑蟹小技巧", updated at t0 + 10m) was expired
+    expect(store.getOpenLoop(seeded.id)?.status).toBe("expired");
+
+    store.dispose();
+  });
+
+  it("scheduler runTick automatically calls pruneStaleCareLoops for >48h care_followup while preserving action_commitment", async () => {
+    const tmp = mkTmpDir();
+    const store = new EmaActivityStore(path.join(tmp, "sched-prune.sqlite"));
+    const nowMs = Date.parse("2026-12-14T15:00:00+08:00");
+    const route = { world: "qqbot", channelId: "qqbot:c2c:owner", scope: "qqbot:c2c:owner" };
+
+    store.recordUserInbound({ ...route, nowMs: nowMs - 2 * 3600_000 });
+    const oldUndatedCare = store.upsertOpenLoop({
+      title: "三天前练琴回访",
+      summary: "无截止时间的过期轻关怀",
+      ...route,
+      sourceRef: "archive://L0/old_care",
+      nowMs: nowMs - 60 * 3600_000,
+    });
+    const freshCare = store.upsertOpenLoop({
+      title: "刚约好的喝茶回访",
+      summary: "两小时前的轻关怀",
+      ...route,
+      sourceRef: "archive://L0/fresh_care",
+      nowMs: nowMs - 2 * 3600_000,
+    });
+    const oldCommitment = store.upsertOpenLoop({
+      title: "明天拍景分享",
+      summary: "三天前约好的跨日拍摄承诺",
+      ...route,
+      loopKind: "action_commitment",
+      targetDayDate: "2026-12-15",
+      sourceRef: "archive://L0/old_commit",
+      nowMs: nowMs - 72 * 3600_000,
+    });
+
+    const registry = new EmaActivityRegistry();
+    registry.register({
+      id: "noop_act",
+      name: "noop",
+      evaluate: async () => ({
+        intent: {
+          id: "intent_noop",
+          activityId: "noop_act",
+          kind: "noop",
+          scope: route.scope,
+          world: route.world,
+          channelId: route.channelId,
+          mood: "calm",
+          title: "noop",
+          message: "",
+          diaryNote: "",
+          reason: "nothing_to_send",
+        },
+        metrics: emptyMetrics(),
+      }),
+    });
+
+    const scheduler = new EmaActivityScheduler({
+      store,
+      registry,
+      policy: { timeZone: "Asia/Shanghai", minCooldownMinutes: 90, maxConsecutiveUnanswered: 2 },
+      now: () => nowMs,
+      deliverIntent: async () => ({ status: "abstained", reason: "noop" }),
+    });
+
+    // dryRun tick must NOT prune
+    const dryRes = await scheduler.runTick({ dryRun: true });
+    expect(dryRes.expiredLoopsCount).toBe(0);
+    expect(store.getOpenLoop(oldUndatedCare.id)?.status).toBe("open");
+
+    // Non-read-only tick prunes >48h care_followup and reports accumulated expiredLoopsCount
+    const liveRes = await scheduler.runTick({ dryRun: false });
+    expect(liveRes.expiredLoopsCount).toBe(1);
+    expect(store.getOpenLoop(oldUndatedCare.id)?.status).toBe("expired");
+    expect(store.getOpenLoop(freshCare.id)?.status).toBe("open");
+    expect(store.getOpenLoop(oldCommitment.id)?.status).toBe("open");
+
+    store.dispose();
+  });
+
+  it("remediateDuplicateCareLoops supports dry-run audit, noise/duplicate cleanup, commitment preservation, and idempotent re-runs", () => {
+    const tmp = mkTmpDir();
+    const store = new EmaActivityStore(path.join(tmp, "remediate.sqlite"));
+    const route = { world: "qqbot", channelId: "qqbot:c2c:owner", scope: "qqbot:c2c:owner" };
+    const otherRoute = { world: "qqbot", channelId: "qqbot:group:g2", scope: "qqbot:group:g2" };
+    const baseMs = Date.parse("2026-12-14T12:00:00+08:00");
+
+    // Seed realistic duplicate fixture (bypassing applyD0OpenLoopDelta dedup via upsertOpenLoop)
+    const p1 = store.upsertOpenLoop({
+      title: "练琴轻声回访",
+      summary: "静默结束，轻声问问练琴进展",
+      ...route,
+      sourceRef: "archive://L0/p1",
+      nowMs: baseMs - 40_000,
+    });
+    const p2 = store.upsertOpenLoop({
+      title: "轻声问练琴",
+      summary: "静默期冷却中，稍微问下练琴",
+      ...route,
+      sourceRef: "archive://L0/p2",
+      nowMs: baseMs - 30_000,
+    });
+    const p3 = store.upsertOpenLoop({
+      title: "练琴进度关心",
+      summary: "晚上轻声回访练琴怎么样",
+      ...route,
+      sourceRef: "archive://L0/p3",
+      nowMs: baseMs - 10_000,
+    });
+
+    const z1 = store.upsertOpenLoop({
+      title: "晚上露一手",
+      summary: "晚上要露一手做杂炊，cooldown结束后问问",
+      ...route,
+      sourceRef: "archive://L0/z1",
+      nowMs: baseMs - 25_000,
+    });
+    const z2 = store.upsertOpenLoop({
+      title: "晚上聊杂炊进展",
+      summary: "问问主人杂炊做得怎么样",
+      ...route,
+      sourceRef: "archive://L0/z2",
+      nowMs: baseMs - 5_000,
+    });
+
+    const noiseOnly = store.upsertOpenLoop({
+      title: "静默期回访",
+      summary: "静默结束，cooldown后再问候",
+      ...route,
+      sourceRef: "archive://L0/noise_only",
+      nowMs: baseMs - 20_000,
+    });
+
+    const distinctCare = store.upsertOpenLoop({
+      title: "拔智齿",
+      summary: "问问主人拔智齿疼不疼",
+      ...route,
+      sourceRef: "archive://L0/tooth",
+      nowMs: baseMs - 15_000,
+    });
+
+    const commitment = store.upsertOpenLoop({
+      title: "明天拍景分享",
+      summary: "明天出门去海边拍日出分享照片",
+      ...route,
+      loopKind: "action_commitment",
+      targetDayDate: "2026-12-15",
+      sourceRef: "archive://L0/commit",
+      nowMs: baseMs - 50_000,
+    });
+
+    const otherRouteCare = store.upsertOpenLoop({
+      title: "练琴轻声回访",
+      summary: "另一路由的独立练琴关怀",
+      ...otherRoute,
+      sourceRef: "archive://L0/other_p",
+      nowMs: baseMs - 35_000,
+    });
+
+    // 1. Default dryRun: true -> zero writes, accurate audit report
+    const dryReport = store.remediateDuplicateCareLoops();
+    expect(dryReport.dryRun).toBe(true);
+    expect(dryReport.scannedCount).toBe(9);
+    expect(dryReport.mergedCount).toBe(4);
+    expect(dryReport.expiredCount).toBe(4);
+    expect(dryReport.preservedCommitmentIds).toEqual([commitment.id]);
+    expect(new Set(dryReport.affectedIds)).toEqual(new Set([p1.id, p2.id, z1.id, noiseOnly.id]));
+    // Verify zero DB mutations under dryRun
+    expect(store.countOpenLoops(["open", "followed_up"])).toBe(9);
+    expect(store.getOpenLoop(p1.id)?.status).toBe("open");
+
+    // 2. Apply remediation (dryRun: false)
+    const applyReport = store.remediateDuplicateCareLoops({ dryRun: false, nowMs: baseMs });
+    expect(applyReport.dryRun).toBe(false);
+    expect(applyReport.scannedCount).toBe(9);
+    expect(applyReport.mergedCount).toBe(4);
+    expect(applyReport.expiredCount).toBe(4);
+    expect(applyReport.preservedCommitmentIds).toEqual([commitment.id]);
+
+    expect(store.getOpenLoop(p1.id)?.status).toBe("expired");
+    expect(store.getOpenLoop(p2.id)?.status).toBe("expired");
+    expect(store.getOpenLoop(p3.id)?.status).toBe("open");
+    expect(store.getOpenLoop(z1.id)?.status).toBe("expired");
+    expect(store.getOpenLoop(z2.id)?.status).toBe("open");
+    expect(store.getOpenLoop(noiseOnly.id)?.status).toBe("expired");
+    expect(store.getOpenLoop(distinctCare.id)?.status).toBe("open");
+    expect(store.getOpenLoop(commitment.id)?.status).toBe("open");
+    expect(store.getOpenLoop(otherRouteCare.id)?.status).toBe("open");
+
+    // 3. Re-running remediation is strictly idempotent (0 changes)
+    const rerunReport = store.remediateDuplicateCareLoops({ dryRun: false, nowMs: baseMs + 1000 });
+    expect(rerunReport.mergedCount).toBe(0);
+    expect(rerunReport.expiredCount).toBe(0);
+    expect(rerunReport.affectedIds).toEqual([]);
+    expect(rerunReport.preservedCommitmentIds).toEqual([commitment.id]);
+
+    store.dispose();
+  });
+
+  it("enforces externalProactiveGate and invokes onExternalProactiveDelivered only upon non-read-only delivery commit", async () => {
+    const tmp = mkTmpDir();
+    const store = new EmaActivityStore(path.join(tmp, "external-gate.sqlite"));
+    const registry = new EmaActivityRegistry();
+    const route = { world: "qqbot", channelId: "qqbot:c2c:owner", scope: "qqbot:c2c:owner" };
+    let nowMs = Date.parse("2026-12-14T15:00:00+08:00");
+    store.recordUserInbound({ ...route, nowMs: nowMs - 2 * 3600_000 });
+
+    let gateDecision: { allow: boolean; reason?: string } = {
+      allow: false,
+      reason: "kill_switch:proactive_outbound",
+    };
+    let gateCalls = 0;
+    let shouldPost = false;
+    let shouldThrowInCallback = false;
+    const observedInputs: Array<{ canPostProactive: boolean; policyReason: string }> = [];
+    const deliveredEvents: Array<{ momentKind: string; nowMs: number }> = [];
+
+    const scheduler = new EmaActivityScheduler({
+      store,
+      registry,
+      pinnedRoute: route,
+      policy: { timeZone: "Asia/Shanghai", minCooldownMinutes: 90, maxConsecutiveUnanswered: 2 },
+      now: () => nowMs,
+      externalProactiveGate: () => {
+        gateCalls += 1;
+        return gateDecision;
+      },
+      onExternalProactiveDelivered: (event) => {
+        deliveredEvents.push(event);
+        if (shouldThrowInCallback) {
+          throw new Error("non-fatal callback error");
+        }
+      },
+      runIdleWakeupInActorSession: async (input) => {
+        observedInputs.push({
+          canPostProactive: input.canPostProactive,
+          policyReason: input.policyReason,
+        });
+        return {
+          acted: true,
+          postedProactive: shouldPost,
+          messagePreview: shouldPost ? "下午好呀，刚刚路过街角书店想起你。" : undefined,
+          summary: "逛了一圈",
+        };
+      },
+    });
+
+    // 1) dryRun: true must NOT invoke externalProactiveGate or onExternalProactiveDelivered
+    const dryRes = await scheduler.runTick({ dryRun: true });
+    expect(dryRes.policyDecision?.allow).toBe(true);
+    expect(gateCalls).toBe(0);
+    expect(observedInputs).toHaveLength(0);
+    expect(deliveredEvents).toHaveLength(0);
+
+    // 2) Gate blocks proactive delivery with explicit reason
+    const blockedRes = await scheduler.runTick({ dryRun: false });
+    expect(gateCalls).toBe(1);
+    expect(observedInputs[0]).toEqual({
+      canPostProactive: false,
+      policyReason: "kill_switch:proactive_outbound",
+    });
+    expect(blockedRes.policyDecision).toEqual({
+      allow: false,
+      action: "record_as_diary_only",
+      reason: "kill_switch:proactive_outbound",
+    });
+    expect(blockedRes.delivered).toBe(false);
+    expect(deliveredEvents).toHaveLength(0);
+
+    // 3) Gate blocks without reason -> fallback reason external_proactive_gate_blocked
+    gateDecision = { allow: false };
+    const blockedFallbackRes = await scheduler.runTick({ dryRun: false });
+    expect(observedInputs[1]).toEqual({
+      canPostProactive: false,
+      policyReason: "external_proactive_gate_blocked",
+    });
+    expect(blockedFallbackRes.policyDecision).toEqual({
+      allow: false,
+      action: "record_as_diary_only",
+      reason: "external_proactive_gate_blocked",
+    });
+
+    // 4) preview: true with postedProactive: true must NOT fire onExternalProactiveDelivered
+    gateDecision = { allow: true };
+    shouldPost = true;
+    const previewRes = await scheduler.runTick({ preview: true });
+    expect(previewRes.delivered).toBe(true);
+    expect(deliveredEvents).toHaveLength(0);
+
+    // 5) Live non-read-only tick with delivered === true fires onExternalProactiveDelivered after commit (and tolerates callback throw)
+    shouldThrowInCallback = true;
+    nowMs += 60_000;
+    const liveRes = await scheduler.runTick({ dryRun: false });
+    expect(liveRes.delivered).toBe(true);
+    expect(observedInputs[3]?.canPostProactive).toBe(true);
+    expect(deliveredEvents).toHaveLength(1);
+    expect(deliveredEvents[0]?.nowMs).toBe(nowMs);
+    expect(typeof deliveredEvents[0]?.momentKind).toBe("string");
+    expect(store.getDeliveryStats(nowMs - 86_400_000, nowMs + 86_400_000, route).personaSentTodayCount).toBe(1);
+
+    await scheduler.dispose();
+  });
 });

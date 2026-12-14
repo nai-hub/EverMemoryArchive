@@ -4,17 +4,27 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BlindReaderForgettingTeacher,
+  EmaActivityStore,
   EmaMicroDreamCoordinator,
   EmaMicroDreamEngine,
   PenguinServerLLMClient,
   RandomTrajectorySelector,
   appendColdArchiveRecord,
+  createInitialPersonalityTemplate,
   emptyMetrics,
   findLatestAssistantForkPositionInTrace,
   loadOrCreateCognitiveState,
   measureMemoryIndexBytes,
+  parseSessionTraceTurns,
   planIndexMigration,
   readColdArchiveRecords,
+  renderCompanionAgentsMd,
+  remediateDuplicateOpenLoopsAndNoiseMemory,
+  remediateNoiseMemoryIndex,
+  buildWorldAgentTurnPrompt,
+  buildWorldIdleWakeupPrompt,
+  saveCognitiveState,
+  selectRelevantMemories,
   type ForkCompleteOptions,
   type ForkCompleteResponse,
   type LlmCallOptions,
@@ -1370,5 +1380,1118 @@ describe("Micro-Dreaming D_0 & Forgetting-Checked Compression D_1", () => {
     } finally {
       coordinator.dispose();
     }
+  });
+
+  it("filters silent idle_wakeup/defer_elapsed events in parseSessionTraceTurns and marks real proactive outbound cleanly", () => {
+    const traceLines = [
+      // 1. Real user inbound turn
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:00:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>早呀，今天准备出门</Message></Input>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:00:05Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "<OS>记下主人今天出门</OS><Action>早安呀，路上注意安全！</Action>",
+        },
+      }),
+      // 2. Silent idle_wakeup during cooldown_active (no ema world post) -> MUST be dropped
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:15:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: [
+            "当前本地时间: 2026-12-14 09:15 (周一)",
+            "",
+            "<Event type=\"idle_wakeup\">",
+            "  <World>qqbot</World>",
+            "  <Channel>qqbot:c2c:owner</Channel>",
+            "  <CanPostProactive>false</CanPostProactive>",
+            "  <PolicyReason>cooldown_active</PolicyReason>",
+            "  <HoursSinceLastUserMessage>0.2h</HoursSinceLastUserMessage>",
+            "</Event>",
+            "当前受静默策略限制（原因：cooldown_active，剩余15分钟），本轮不要发群消息，安静记在心里即可。",
+          ].join("\n"),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:15:02Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "<OS>冷却中，保持静默。</OS>",
+        },
+      }),
+      // 3. Silent defer_elapsed (no ema world post) -> MUST be dropped
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:20:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Event type=\"defer_elapsed\"><World>qqbot</World><Channel>qqbot:c2c:owner</Channel><WaitedSeconds>120</WaitedSeconds></Event>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:20:03Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "<OS>不需要插话</OS>",
+        },
+      }),
+      // 4. Proactive idle_wakeup that DOES call ema world post -> MUST be kept as proactive_outbound without PolicyReason noise
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:30:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: [
+            "当前本地时间: 2026-12-14 11:30 (周一)",
+            "",
+            "<Event type=\"idle_wakeup\">",
+            "  <World>qqbot</World>",
+            "  <Channel>qqbot:c2c:owner</Channel>",
+            "  <CanPostProactive>true</CanPostProactive>",
+            "  <PolicyReason>ok_proactive_window</PolicyReason>",
+            "</Event>",
+          ].join("\n"),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:30:02Z",
+        payload: {
+          type: "tool_call",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            cmd: "ema world post /world/qqbot/actions/message.post --channel \"qqbot:c2c:owner\" --proactive --message \"中午啦，记得好好吃午饭哦\"",
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:30:04Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "<OS>趁午饭前轻声惦记一下主人</OS>",
+        },
+      }),
+      // 5. Proactive idle_wakeup with ema world post and NO <OS> tag -> uses neutral latentOS, not raw thinking
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T14:00:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Event type=\"idle_wakeup\"><World>qqbot</World><Channel>qqbot:c2c:owner</Channel><PolicyReason>cooldown_active_bypassed_剩余10分钟</PolicyReason></Event>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T14:00:01Z",
+        payload: {
+          type: "thinking",
+          role: "assistant",
+          thinking: "Internal tool check PolicyReason cooldown_active",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T14:00:02Z",
+        payload: {
+          type: "tool_call",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            cmd: "ema world post /world/qqbot/actions/message.post --channel \"qqbot:c2c:owner\" --proactive --message \"下午茶时间到啦\"",
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T14:00:03Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "已发送",
+        },
+      }),
+    ].join("\n");
+
+    const turns = parseSessionTraceTurns(traceLines, {
+      sessionId: "sess-idle-filter",
+      defaultSender: "主人",
+    });
+
+    expect(turns).toHaveLength(3);
+
+    expect(turns[0].turnIndex).toBe(1);
+    expect(turns[0].turnSource).toBe("user_inbound");
+    expect(turns[0].channel).toBe("qqbot:c2c:owner");
+    expect(turns[0].inputText).toBe("早呀，今天准备出门");
+
+    expect(turns[1].turnIndex).toBe(2);
+    expect(turns[1].turnSource).toBe("proactive_outbound");
+    expect(turns[1].channel).toBe("qqbot:c2c:owner");
+    expect(turns[1].inputText).toBe("[自主冒泡 (qqbot:c2c:owner)]");
+    expect(turns[1].inputText).not.toContain("PolicyReason");
+    expect(turns[1].latentOS).toBe("趁午饭前轻声惦记一下主人");
+    expect(turns[1].actionText).toBe("中午啦，记得好好吃午饭哦");
+
+    expect(turns[2].turnIndex).toBe(3);
+    expect(turns[2].turnSource).toBe("proactive_outbound");
+    expect(turns[2].inputText).toBe("[自主冒泡 (qqbot:c2c:owner)]");
+    expect(turns[2].inputText).not.toContain("PolicyReason");
+    expect(turns[2].inputText).not.toContain("剩余10分钟");
+    expect(turns[2].latentOS).not.toContain("PolicyReason");
+    expect(turns[2].latentOS).not.toContain("cooldown_active");
+    expect(turns[2].actionText).toBe("下午茶时间到啦");
+  });
+
+  it("blocks new openLoops extraction on proactive_outbound-only D0 batches while allowing resolvedLoopIds and updates", async () => {
+    const tmp = mkTmpDir();
+    const appDataDir = path.join(tmp, "app_data");
+    const statePath = path.join(tmp, "cognitive-state.json");
+    const archiveDbPath = path.join(tmp, "cold-archive.sqlite");
+    const telemetryPath = path.join(tmp, "dream-telemetry.jsonl");
+    const state = loadOrCreateCognitiveState({
+      statePath,
+      agentId: "sakana_test",
+      companionName: "鱼鱼",
+      protagonistName: "主人",
+    });
+
+    const extractedPayloads: Array<
+      Parameters<
+        NonNullable<ConstructorParameters<typeof EmaMicroDreamEngine>[0]["onOpenLoopsExtracted"]>
+      >[0]
+    > = [];
+    const promptsSeen: string[] = [];
+
+    let mode: "proactive_only" | "empty_proactive" | "user_update" = "proactive_only";
+    const fakeClient = new PenguinServerLLMClient({ baseUrl: "http://localhost:9999" });
+    fakeClient.readRouteSessionTurns = async (_agentId, sid) => {
+      if (mode === "empty_proactive") {
+        return {
+          sessionId: sid,
+          tracePaths: [],
+          forkPosition: null,
+          turns: [
+            {
+              turnIndex: 1,
+              turnId: "t-empty-1",
+              timestamp: "2026-12-14T10:00:00Z",
+              sender: "主人",
+              channel: "qqbot:c2c:owner",
+              inputText: "[自主冒泡 (qqbot:c2c:owner)]",
+              latentOS: "",
+              actionText: "   ",
+              turnSource: "proactive_outbound",
+            },
+          ],
+        };
+      }
+      if (mode === "proactive_only") {
+        return {
+          sessionId: sid,
+          tracePaths: [],
+          forkPosition: null,
+          turns: [
+            {
+              turnIndex: 1,
+              turnId: "t-pro-1",
+              timestamp: "2026-12-14T11:30:00Z",
+              sender: "主人",
+              channel: "qqbot:c2c:owner",
+              inputText: "[自主冒泡 (qqbot:c2c:owner)]",
+              latentOS: "按约定去问候一下主人午饭",
+              actionText: "中午啦，记得按时吃饭哦～",
+              turnSource: "proactive_outbound",
+            },
+          ],
+        };
+      }
+      return {
+        sessionId: sid,
+        tracePaths: [],
+        forkPosition: null,
+        turns: [
+          {
+            turnIndex: 1,
+            turnId: "t-usr-1",
+            timestamp: "2026-12-14T15:00:00Z",
+            sender: "主人",
+            channel: "qqbot:c2c:owner",
+            inputText: "我改到晚上七点再去看电影啦",
+            latentOS: "记下时间改到了晚上七点",
+            actionText: "好呀，那晚上七点出门前我再提醒你～",
+            turnSource: "user_inbound",
+          },
+        ],
+      };
+    };
+
+    fakeClient.complete = async (prompt) => {
+      promptsSeen.push(prompt);
+      if (mode === "proactive_only") {
+        return {
+          text: JSON.stringify({
+            title: "午饭问候冒泡",
+            summary: "中午主动问候主人按时吃饭。",
+            innerOSArc: "温柔惦记",
+            keyFacts: ["主动问候午饭"],
+            // Even if model tries to self-replicate openLoops on proactive-only batch, engine MUST block them!
+            openLoops: [
+              { title: "自我复制待办", summary: "不该在纯主动冒泡时创建新待办", dueInMinutes: 30 },
+            ],
+            resolvedLoopIds: ["loop-lunch-1"],
+          }),
+          thinking: "",
+          sessionId: "d0-pro",
+          metrics: emptyMetrics(),
+        };
+      }
+      return {
+        text: JSON.stringify({
+          title: "看电影时间微调",
+          summary: "主人把看电影的时间改到了晚上七点。",
+          innerOSArc: "记下新的时间",
+          keyFacts: ["看电影改到晚上七点"],
+          openLoops: [],
+          updates: [
+            { loopId: "loop-movie-1", summary: "改为晚上七点去看电影", dueInMinutes: 180 },
+            { loopId: "loop-nonexistent", summary: "不在当前作用域的id必须被过滤", dueInMinutes: 60 },
+          ],
+          resolvedLoopIds: [],
+        }),
+        thinking: "",
+        sessionId: "d0-upd",
+        metrics: emptyMetrics(),
+      };
+    };
+
+    const engine = new EmaMicroDreamEngine(
+      {
+        targetCharacter: "鱼鱼",
+        protagonistCharacter: "主人",
+        companionAgentId: "sakana_test",
+        evaluatorAgentId: "ema_d0_summarizer",
+        archiveDbPath,
+        statePath,
+        telemetryPath,
+        appDataDir,
+        syncAgentOnDisk: false,
+        d0ExecutionMode: "incremental",
+        getOpenLoopsForScope: () => [
+          { id: "loop-lunch-1", title: "午饭关怀", summary: "中午问候主人吃饭" },
+          { id: "loop-movie-1", title: "看电影", summary: "下午去看电影" },
+        ],
+        onOpenLoopsExtracted: (payload) => {
+          extractedPayloads.push(payload);
+        },
+      },
+      { client: fakeClient },
+    );
+
+    // 1. Defensive skip on empty proactive_outbound without actionText
+    mode = "empty_proactive";
+    const emptyRes = await engine.runMicroDreamD0(state, { routeSessionId: "sess-empty-pro" });
+    expect(emptyRes.status).toBe("no_work");
+    expect(emptyRes.skipped).toBe(true);
+    expect(promptsSeen).toHaveLength(0);
+
+    // 2. Proactive-outbound-only batch: blocks new openLoops, allows resolvedLoopIds
+    mode = "proactive_only";
+    const proRes = await engine.runMicroDreamD0(state, { routeSessionId: "sess-pro-only" });
+    expect(proRes.status).toBe("committed");
+    expect(proRes.extractedOpenLoops).toBeUndefined();
+    expect(proRes.resolvedLoopIds).toEqual(["loop-lunch-1"]);
+    expect(extractedPayloads).toHaveLength(1);
+    expect(extractedPayloads[0].extracted).toEqual([]);
+    expect(extractedPayloads[0].resolvedLoopIds).toEqual(["loop-lunch-1"]);
+    expect(promptsSeen[0]).toContain("严禁在 openLoops 里重复再写一条");
+
+    // 3. User-inbound batch returning updates: validates loopId against existingOpenLoops and forwards to onOpenLoopsExtracted
+    mode = "user_update";
+    const updRes = await engine.runMicroDreamD0(state, { routeSessionId: "sess-user-upd" });
+    expect(updRes.status).toBe("committed");
+    expect(updRes.updatedOpenLoops).toEqual([
+      { loopId: "loop-movie-1", summary: "改为晚上七点去看电影", dueInMinutes: 180 },
+    ]);
+    expect(extractedPayloads).toHaveLength(2);
+    expect(extractedPayloads[1].extracted).toEqual([]);
+    expect(extractedPayloads[1].updates).toEqual([
+      { loopId: "loop-movie-1", summary: "改为晚上七点去看电影", dueInMinutes: 180 },
+    ]);
+  });
+
+  it("P1-1: preserves traceOrdinal across filtered silent idle_wakeup turns so legacy sessionTurnCursors never drop subsequent real user turns", async () => {
+    const tmp = mkTmpDir();
+    const appDataDir = path.join(tmp, "app_data");
+    const statePath = path.join(tmp, "cognitive-state.json");
+    const archiveDbPath = path.join(tmp, "cold-archive.sqlite");
+    const telemetryPath = path.join(tmp, "dream-telemetry.jsonl");
+    const tracePath = path.join(tmp, "legacy-session.jsonl");
+    const sid = "sess-legacy-cursor";
+
+    // Legacy trace before upgrade: 2 real turns + 2 silent idle_wakeup turns = 4 committed turns,
+    // so legacy D0 recorded sessionTurnCursors[sid] = 4.
+    const lines = [
+      // Turn 1 (real user)
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T08:00:00Z",
+        payload: { type: "text", role: "user", text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>早上好</Message></Input>" },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T08:00:05Z",
+        payload: { type: "text", role: "assistant", text: "<OS>早安问候</OS><Action>早安呀主人！</Action>" },
+      }),
+      // Turn 2 (silent idle_wakeup)
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T08:30:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Event type=\"idle_wakeup\"><World>qqbot</World><Channel>qqbot:c2c:owner</Channel><PolicyReason>cooldown_active</PolicyReason></Event>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T08:30:02Z",
+        payload: { type: "text", role: "assistant", text: "<OS>冷却中保持静默</OS>" },
+      }),
+      // Turn 3 (real user)
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:00:00Z",
+        payload: { type: "text", role: "user", text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>我去买杯咖啡</Message></Input>" },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:00:05Z",
+        payload: { type: "text", role: "assistant", text: "<OS>主人去买咖啡</OS><Action>慢走呀，喝点热的～</Action>" },
+      }),
+      // Turn 4 (silent idle_wakeup)
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:15:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Event type=\"idle_wakeup\"><World>qqbot</World><Channel>qqbot:c2c:owner</Channel><PolicyReason>cooldown_active</PolicyReason></Event>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T09:15:02Z",
+        payload: { type: "text", role: "assistant", text: "<OS>还在冷却期</OS>" },
+      }),
+      // Turn 5 (NEW real user message after upgrade)
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T10:00:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>周日我想去海边看日落，回来给你带照片</Message></Input>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T10:00:06Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "<OS>记下周日海边看日落</OS><Action>好呀！周日海边风大记得带外套，回来给我看看照片～</Action>",
+        },
+      }),
+    ];
+    fs.writeFileSync(tracePath, lines.join("\n") + "\n", "utf8");
+
+    const state = loadOrCreateCognitiveState({
+      statePath,
+      agentId: "sakana_test",
+      companionName: "鱼鱼",
+      protagonistName: "主人",
+    });
+    state.sessionTurnCursors[sid] = 4;
+    saveCognitiveState(statePath, state);
+
+    const fakeClient = new PenguinServerLLMClient({ baseUrl: "http://127.0.0.1:19999", token: "t" });
+    fakeClient.complete = async () => ({
+      text: JSON.stringify({
+        title: "周日海边看日落约定",
+        summary: "主人说周日想去海边看日落并回来分享照片，我叮嘱主人带外套。",
+        innerOSArc: "满心期待主人的日落照片",
+        keyFacts: ["周日去海边看日落", "约定回来分享照片"],
+      }),
+      thinking: "",
+      sessionId: "d0-p1-1",
+      metrics: emptyMetrics(),
+    });
+
+    const engine = new EmaMicroDreamEngine(
+      {
+        targetCharacter: "鱼鱼",
+        protagonistCharacter: "主人",
+        companionAgentId: "sakana_test",
+        evaluatorAgentId: "ema_d0_summarizer",
+        archiveDbPath,
+        statePath,
+        telemetryPath,
+        appDataDir,
+        syncAgentOnDisk: false,
+        d0ExecutionMode: "incremental",
+      },
+      { client: fakeClient },
+    );
+
+    const res = await engine.runMicroDreamD0(state, {
+      routeSessionId: sid,
+      tracePathOverride: tracePath,
+    });
+
+    expect(res.status).toBe("committed");
+    expect(res.archivedTurnsCount).toBe(1);
+    expect(res.newSceneItem?.summary).toContain("海边看日落");
+    expect(res.newSceneItem?.sceneId).toMatch(/_5_5$/);
+    expect(state.sessionTurnCursors[sid]).toBe(5);
+
+    const archived = readColdArchiveRecords(archiveDbPath);
+    expect(archived).toHaveLength(1);
+    expect(archived[0].items).toHaveLength(1);
+    expect(archived[0].items[0].inputText).toContain("周日我想去海边看日落");
+  });
+
+  it("P2-3: parseSessionTraceTurns discards failed ema world post tool calls based on tool_call_output", () => {
+    const traceLines = [
+      // 1. idle_wakeup with failed ema world post (403 / Error:) -> must NOT be counted as proactive_outbound
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T10:00:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Event type=\"idle_wakeup\"><World>qqbot</World><Channel>qqbot:c2c:owner</Channel></Event>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T10:00:01Z",
+        payload: {
+          type: "tool_call",
+          call_id: "call_fail_403",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            command: "ema world post /world/qqbot/actions/message.post --channel \"qqbot:c2c:owner\" --message \"这条应该发送失败\"",
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T10:00:02Z",
+        payload: {
+          type: "tool_call_output",
+          call_id: "call_fail_403",
+          output: "Error: HTTP 403 Forbidden - ACTOR_DISABLED_FAIL_CLOSED",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T10:00:03Z",
+        payload: { type: "text", role: "assistant", text: "<OS>被拦住了，保持静默</OS>" },
+      }),
+      // 2. idle_wakeup with one failed post (ok:false) and one succeeded post -> keeps only succeeded message
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:00:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Event type=\"idle_wakeup\"><World>qqbot</World><Channel>qqbot:c2c:owner</Channel></Event>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:00:01Z",
+        payload: {
+          type: "tool_call",
+          call_id: "call_fail_json",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            cmd: "ema world post /world/qqbot/actions/message.post --channel \"qqbot:c2c:owner\" --message \"失败的那条\"",
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:00:02Z",
+        payload: {
+          type: "tool_call_output",
+          call_id: "call_fail_json",
+          output: JSON.stringify({ ok: false, error: "KILL_SWITCH_ACTIVE" }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:00:03Z",
+        payload: {
+          type: "tool_call",
+          call_id: "call_ok_1",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            cmd: "ema world post /world/qqbot/actions/message.post --channel \"qqbot:c2c:owner\" --message \"午安呀，记得吃午饭\"",
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:00:04Z",
+        payload: {
+          type: "tool_call_output",
+          call_id: "call_ok_1",
+          output: JSON.stringify({ ok: true, id: "msg-ok-1" }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:00:05Z",
+        payload: { type: "text", role: "assistant", text: "<OS>顺利送出午安问候</OS>" },
+      }),
+      // 3. Real user turn after failed + ok internal turns -> traceOrdinal advances to 3
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:05:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>吃过啦</Message></Input>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-14T11:05:03Z",
+        payload: { type: "text", role: "assistant", text: "<OS>开心</OS><Action>真棒！</Action>" },
+      }),
+    ].join("\n");
+
+    const turns = parseSessionTraceTurns(traceLines, {
+      sessionId: "sess-failed-post",
+      defaultSender: "主人",
+    });
+
+    expect(turns).toHaveLength(2);
+    expect(turns[0].turnIndex).toBe(1);
+    expect(turns[0].traceOrdinal).toBe(2);
+    expect(turns[0].turnSource).toBe("proactive_outbound");
+    expect(turns[0].actionText).toBe("午安呀，记得吃午饭");
+    expect(turns[0].actionText).not.toContain("失败的那条");
+    expect(turns[0].actionText).not.toContain("应该发送失败");
+
+    expect(turns[1].turnIndex).toBe(2);
+    expect(turns[1].traceOrdinal).toBe(3);
+    expect(turns[1].turnSource).toBe("user_inbound");
+    expect(turns[1].inputText).toBe("吃过啦");
+  });
+
+  it("P1-2: remediateDuplicateOpenLoopsAndNoiseMemory defaults to dryRun, cleans only unrolled noise L0 and duplicate care loops, and is idempotent", () => {
+    const tmp = mkTmpDir();
+    const statePath = path.join(tmp, "cognitive-state.json");
+    const activitiesDbPath = path.join(tmp, "activities.sqlite");
+    const baseMs = Date.parse("2026-12-14T10:00:00Z");
+
+    const state = loadOrCreateCognitiveState({
+      statePath,
+      agentId: "sakana_test",
+      companionName: "鱼鱼",
+      protagonistName: "主人",
+    });
+    state.sessionTurnCursors["sess-keep"] = 42;
+    state.personality.speechStyleRules = ["保持温柔自然"];
+    state.l1MemoryIndex = [
+      {
+        epochId: "epoch_001",
+        order: 1,
+        title: "初冬相伴",
+        timeSpan: "2026-12-01..2026-12-07",
+        sourceSceneIds: ["scene_rolled_noise_like"],
+        summary: "已上卷的阶段记忆",
+        emotionalEvolutionArc: "温暖熟悉",
+        consolidatedKeyFacts: ["喜欢热奶茶"],
+      },
+    ];
+    state.memoryIndex = [
+      // Rolled-up L0 (even with noise words, must NEVER be touched!)
+      {
+        sceneId: "scene_rolled_noise_like",
+        order: 1,
+        chapter: "live_runtime",
+        title: "静默期记录",
+        setting: "2026-12-07 · qqbot:c2c:owner",
+        summary: "已上卷历史里的空闲唤醒静默期记录",
+        innerOSArc: "安静等待",
+        keyFacts: ["cooldown_active"],
+        rolledUpIntoEpochId: "epoch_001",
+      },
+      // Real user interaction L0 (must be kept!)
+      {
+        sceneId: "scene_real_interaction",
+        order: 2,
+        chapter: "live_runtime",
+        title: "聊起热可可",
+        setting: "2026-12-14 · qqbot:c2c:owner",
+        summary: "主人说今天加班有点冷，我提醒他喝杯热可可。",
+        innerOSArc: "心疼想照顾主人",
+        keyFacts: ["主人说冷", "喝热可可"],
+      },
+      // action_commitment L0 (must be kept!)
+      {
+        sceneId: "scene_commitment",
+        order: 3,
+        chapter: "live_runtime",
+        title: "周日海边拍景约定",
+        setting: "2026-12-14 · qqbot:c2c:owner",
+        summary: "主人约定周日去海边拍景，答应回来分享给我。",
+        innerOSArc: "满心期待",
+        keyFacts: ["约定周日海边拍景", "action_commitment"],
+      },
+      // Noise L0 #1
+      {
+        sceneId: "scene_noise_1",
+        order: 4,
+        chapter: "live_runtime",
+        title: "静默清晨等待",
+        setting: "2026-12-14 · qqbot:c2c:owner",
+        summary: "空闲唤醒触发，但处于静默期且冷却剩余 15 分钟，不能主动发消息。",
+        innerOSArc: "安静记在心里",
+        keyFacts: ["cooldown_active", "不能主动发消息"],
+      },
+      // Noise L0 #2
+      {
+        sceneId: "scene_noise_2",
+        order: 5,
+        chapter: "live_runtime",
+        title: "冷却中无法出声",
+        setting: "2026-12-14 · qqbot:c2c:owner",
+        summary: "再次空闲唤醒被静默拦住，冷却中无法出声。",
+        innerOSArc: "默默等待",
+        keyFacts: ["静默中"],
+      },
+    ];
+    saveCognitiveState(statePath, state);
+    const rawStateBefore = fs.readFileSync(statePath, "utf8");
+
+    const seedStore = new EmaActivityStore(activitiesDbPath);
+    seedStore.upsertOpenLoop({
+      world: "qqbot",
+      channelId: "qqbot:c2c:owner",
+      scope: "qqbot:c2c:owner",
+      title: "喝水提醒",
+      summary: "提醒主人喝温水",
+      sourceRef: "archive://L0/care1",
+      nowMs: baseMs - 20_000,
+    });
+    seedStore.upsertOpenLoop({
+      world: "qqbot",
+      channelId: "qqbot:c2c:owner",
+      scope: "qqbot:c2c:owner",
+      title: "喝水提醒",
+      summary: "记得提醒主人多喝温水",
+      sourceRef: "archive://L0/care2",
+      nowMs: baseMs - 10_000,
+    });
+    const commitment = seedStore.upsertOpenLoop({
+      world: "qqbot",
+      channelId: "qqbot:c2c:owner",
+      scope: "qqbot:c2c:owner",
+      title: "周日海边拍景",
+      summary: "周日去海边拍景回来分享",
+      sourceRef: "archive://L0/commitment1",
+      loopKind: "action_commitment",
+      notifyOnComplete: true,
+      nowMs: baseMs - 5_000,
+    });
+    seedStore.dispose();
+
+    // 1. Default dryRun: true -> zero writes!
+    const dryReport = remediateDuplicateOpenLoopsAndNoiseMemory({
+      activitiesDbPath,
+      statePath,
+      nowMs: baseMs,
+    });
+    expect(dryReport.dryRun).toBe(true);
+    expect(dryReport.memory.dryRun).toBe(true);
+    expect(dryReport.memory.removedCount).toBe(2);
+    expect(dryReport.memory.removedSceneIds).toEqual(["scene_noise_1", "scene_noise_2"]);
+    expect(dryReport.memory.preservedRolledUpCount).toBe(1);
+    expect(dryReport.memory.preservedL1Count).toBe(1);
+    expect(dryReport.openLoops.dryRun).toBe(true);
+    expect(dryReport.openLoops.expiredCount).toBe(1);
+    expect(dryReport.openLoops.preservedCommitmentIds).toContain(commitment.id);
+    expect(fs.readFileSync(statePath, "utf8")).toBe(rawStateBefore);
+
+    // 2. Apply dryRun: false -> removes only noise L0 & duplicate care loop
+    const applyReport = remediateDuplicateOpenLoopsAndNoiseMemory({
+      activitiesDbPath,
+      statePath,
+      dryRun: false,
+      nowMs: baseMs,
+    });
+    expect(applyReport.dryRun).toBe(false);
+    expect(applyReport.memory.removedCount).toBe(2);
+    expect(applyReport.memory.removedSceneIds).toEqual(["scene_noise_1", "scene_noise_2"]);
+    expect(applyReport.openLoops.expiredCount).toBe(1);
+
+    const afterState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    expect(afterState.memoryIndex.map((m: any) => m.sceneId)).toEqual([
+      "scene_rolled_noise_like",
+      "scene_real_interaction",
+      "scene_commitment",
+    ]);
+    expect(afterState.l1MemoryIndex).toHaveLength(1);
+    expect(afterState.sessionTurnCursors["sess-keep"]).toBe(42);
+    expect(afterState.personality.speechStyleRules).toEqual(["保持温柔自然"]);
+
+    // 3. Re-run -> strictly idempotent (0 changes)
+    const rerunReport = remediateDuplicateOpenLoopsAndNoiseMemory({
+      activitiesDbPath,
+      statePath,
+      dryRun: false,
+      nowMs: baseMs + 1000,
+    });
+    expect(rerunReport.memory.removedCount).toBe(0);
+    expect(rerunReport.memory.removedSceneIds).toEqual([]);
+    expect(rerunReport.openLoops.expiredCount).toBe(0);
+    expect(remediateNoiseMemoryIndex({ statePath, dryRun: true }).removedCount).toBe(0);
+  });
+  it("selectRelevantMemories recalls recent 3 unrolled L0 + keyword-matched early L0 and L1 while filtering cooldown noise", () => {
+    const memoryIndex = Array.from({ length: 15 }, (_, idx) => {
+      const n = idx + 1;
+      if (n === 2) {
+        return {
+          sceneId: "scene_02",
+          order: 2,
+          chapter: "live_runtime",
+          title: "冬日雪山滑雪计划",
+          setting: "2026-11-20 · qqbot:c2c:owner",
+          summary: "聊起今年冬天想一起去北坡雪山滑雪，说好提前练好平衡感。",
+          innerOSArc: "满心期待一起去看雪",
+          keyFacts: ["想去雪山滑雪", "练好平衡感"],
+          rolledUpIntoEpochId: "epoch_01",
+        };
+      }
+      if (n === 13) {
+        return {
+          sceneId: "scene_13_noise",
+          order: 13,
+          chapter: "live_runtime",
+          title: "静默冷却日志",
+          setting: "2026-12-13 · qqbot:c2c:owner",
+          summary: "cooldown_active 触发，剩余 12 分钟，被静默拦住未能主动发消息，哪怕提了雪山也不该召回。",
+          innerOSArc: "等待冷却结束",
+          keyFacts: ["cooldown_active", "静默拦住", "雪山"],
+        };
+      }
+      return {
+        sceneId: `scene_${String(n).padStart(2, "0")}`,
+        order: n,
+        chapter: "live_runtime",
+        title: `日常片段 ${n}`,
+        setting: "2026-12-10 · qqbot:c2c:owner",
+        summary: `第 ${n} 次一起散步喝热茶聊家常。`,
+        innerOSArc: "平静温暖",
+        keyFacts: [`片段${n}`],
+        ...(n <= 6 ? { rolledUpIntoEpochId: "epoch_01" } : {}),
+      };
+    });
+
+    const l1MemoryIndex = [
+      {
+        epochId: "epoch_01",
+        order: 1,
+        title: "海边灯塔约定",
+        timeSpan: "2026-11-01..2026-11-30",
+        sourceSceneIds: ["scene_01", "scene_02"],
+        summary: "在海边散步时立下灯塔约定，说好晴天要再去一次看日落。",
+        emotionalEvolutionArc: "从试探变得笃定",
+        consolidatedKeyFacts: ["灯塔约定", "晴天去看日落"],
+      },
+      {
+        epochId: "epoch_02",
+        order: 2,
+        title: "平凡冬日日常",
+        timeSpan: "2026-12-01..2026-12-10",
+        sourceSceneIds: ["scene_03", "scene_04", "scene_05", "scene_06"],
+        summary: "一起做晚饭和听音乐的平淡日子。",
+        emotionalEvolutionArc: "安稳陪伴",
+        consolidatedKeyFacts: ["听民谣"],
+      },
+    ];
+
+    const softThreads = [
+      { topic: "雪山缆车攻略", context: "之前查过北坡雪山滑雪缆车票价" },
+      { topic: "冷却统计", context: "cooldown_active 剩余 5 分钟静默拦住" },
+      { topic: "热可可配方", context: "加一点肉桂粉更好喝" },
+      { topic: "晚安歌单", context: "睡前循环的钢琴曲" },
+      { topic: "阳台的绿萝", context: "最近新长了两片叶子" },
+    ];
+
+    const commonGround = {
+      explored: [
+        { dimension: "户外愿望", summary: "很想一起去雪山滑雪和看灯塔约定", updatedAt: "2026-11-20T10:00:00Z" },
+        { dimension: "系统噪音", summary: "剩余 8 分钟 静默拦住", updatedAt: "2026-12-01T10:00:00Z" },
+        { dimension: "饮食偏好", summary: "冬天喜欢热可可", updatedAt: "2026-12-05T10:00:00Z" },
+        { dimension: "音乐品味", summary: "喜欢安静的钢琴曲", updatedAt: "2026-12-08T10:00:00Z" },
+        { dimension: "作息习惯", summary: "晚上十一点半前准备睡觉", updatedAt: "2026-12-12T10:00:00Z" },
+      ],
+      openDimensions: ["喜欢的电影"],
+    };
+
+    const selected = selectRelevantMemories({
+      memoryIndex,
+      l1MemoryIndex,
+      softThreads,
+      commonGround,
+      queryText: "周末想去雪山滑雪，还记得灯塔约定吗？",
+      maxMemories: 6,
+    });
+
+    const ids = selected.memories.map((m) => m.id);
+    // Recent 3 unrolled L0 (scene_13_noise is skipped, so 12, 14, 15)
+    expect(ids).toContain("scene_12");
+    expect(ids).toContain("scene_14");
+    expect(ids).toContain("scene_15");
+    // Early keyword-matched L0 (scene_02) and L1 (epoch_01) are recalled beyond last 3
+    expect(ids).toContain("scene_02");
+    expect(ids).toContain("epoch_01");
+    // Noise entry never enters results even though it contains keyword "雪山"
+    expect(ids).not.toContain("scene_13_noise");
+    expect(selected.memories.length).toBeLessThanOrEqual(6);
+
+    const earlyHit = selected.memories.find((m) => m.id === "scene_02");
+    const epochHit = selected.memories.find((m) => m.id === "epoch_01");
+    expect(earlyHit?.level).toBe("L0");
+    expect(earlyHit?.score).toBeGreaterThan(0);
+    expect(epochHit?.level).toBe("L1");
+    expect(epochHit?.score).toBeGreaterThan(0);
+
+    // softThreads & commonGround capped at 3, keep keyword-relevant + recent, and drop noise
+    expect(selected.threads).toHaveLength(3);
+    expect(selected.threads.some((t) => t.topic === "雪山缆车攻略")).toBe(true);
+    expect(selected.threads.some((t) => t.topic === "冷却统计")).toBe(false);
+
+    expect(selected.commonGround).toHaveLength(3);
+    expect(selected.commonGround.some((g) => g.dimension === "户外愿望")).toBe(true);
+    expect(selected.commonGround.some((g) => g.dimension === "系统噪音")).toBe(false);
+  });
+
+  it("buildWorldAgentTurnPrompt injects escaped <TimeGapContext> before <Input> and stays unchanged when omitted", () => {
+    const batch = [
+      {
+        world: "qqbot",
+        partId: "c2c-owner",
+        sender: { id: "owner", name: "主人" },
+        text: "早上好呀",
+        timestamp: Date.UTC(2026, 11, 14, 9, 0, 0),
+      },
+    ];
+    const nowMs = Date.UTC(2026, 11, 14, 9, 5, 0);
+
+    const baseline = buildWorldAgentTurnPrompt(batch, nowMs, "http://127.0.0.1:3000", {
+      personaId: "atori",
+    });
+    expect(baseline).not.toContain("<TimeGapContext>");
+
+    const withGap = buildWorldAgentTurnPrompt(batch, nowMs, "http://127.0.0.1:3000", {
+      personaId: "atori",
+      timeGapContext: "距离上次对话已过去 14 小时（跨过了一晚）<note>",
+    });
+    const gapIdx = withGap.indexOf("<TimeGapContext>");
+    const inputIdx = withGap.indexOf("<Input>");
+    expect(gapIdx).toBeGreaterThan(0);
+    expect(inputIdx).toBeGreaterThan(gapIdx);
+    expect(withGap).toContain("<TimeGapContext>\n距离上次对话已过去 14 小时（跨过了一晚）&lt;note&gt;\n</TimeGapContext>");
+  });
+
+  it("buildWorldIdleWakeupPrompt includes anti-fabrication reality constraints against ungrounded trips", () => {
+    const prompt = buildWorldIdleWakeupPrompt(
+      {
+        targetWorld: "qqbot",
+        targetChannelId: "c2c-owner",
+        targetScope: "qqbot:c2c:owner",
+        hoursSinceLastUserMessage: 3.2,
+        canPostProactive: true,
+        policyReason: "ok",
+      },
+      Date.UTC(2026, 11, 14, 15, 0, 0),
+      "http://127.0.0.1:3000",
+      "atori",
+    );
+
+    expect(prompt).toContain("<KernelRealityManifest>");
+    expect(prompt).toContain("<TodayEvents>");
+    expect(prompt).toMatch(/不得.*编造|严禁编造/);
+    expect(prompt).toContain("打算去/之前聊过");
+    expect(prompt).toContain("今天真去了");
+  });
+
+  it("maxSection7L0Count caps rendered unrolled L0 in AGENTS.md ## 7. while keeping pre-Section-7 prefix byte-identical and preserving full memoryIndex", () => {
+    const personality = createInitialPersonalityTemplate({
+      name: "亚托莉",
+      protagonistName: "夏生",
+    });
+    const l1MemoryIndex = [
+      {
+        epochId: "epoch_01",
+        order: 1,
+        title: "夏初海边初遇",
+        timeSpan: "2026-11-01..2026-11-10",
+        sourceSceneIds: ["scene_01", "scene_02"],
+        summary: "在海边打捞与灯塔散步的初遇记忆。",
+        emotionalEvolutionArc: "从好奇到安心",
+        consolidatedKeyFacts: ["海边灯塔约定"],
+      },
+    ];
+    const memoryIndex = Array.from({ length: 8 }, (_, idx) => {
+      const n = idx + 1;
+      const id = `scene_${String(n).padStart(2, "0")}`;
+      return {
+        sceneId: id,
+        order: n,
+        chapter: "live_runtime",
+        title: `场景标题_${n}`,
+        setting: "2026-12-10 · qqbot:c2c:owner",
+        summary: `第 ${n} 幕独一无二的场景摘要_KEY_${n}`,
+        innerOSArc: `内心独白_${n}`,
+        keyFacts: [`事实_${n}`],
+        ...(n <= 2 ? { rolledUpIntoEpochId: "epoch_01" } : {}),
+      };
+    });
+
+    const fullMd = renderCompanionAgentsMd(personality, memoryIndex, {
+      protagonistName: "夏生",
+      l1MemoryIndex,
+    });
+    const cappedMd = renderCompanionAgentsMd(personality, memoryIndex, {
+      protagonistName: "夏生",
+      l1MemoryIndex,
+      maxSection7L0Count: 2,
+    });
+
+    // 1. Pre-Section-7 prefix stays byte-for-byte identical
+    expect(cappedMd.slice(0, cappedMd.indexOf("## 7."))).toBe(
+      fullMd.slice(0, fullMd.indexOf("## 7.")),
+    );
+
+    // 2. Full render without cap preserves all 6 unrolled L0 scenes
+    for (let n = 3; n <= 8; n++) {
+      expect(fullMd).toContain(`scene_${String(n).padStart(2, "0")}`);
+    }
+
+    // 3. Capped render preserves L1 + only latest 2 unrolled L0 (scene_07, scene_08)
+    expect(cappedMd).toContain("epoch_01");
+    expect(cappedMd).toContain("scene_07");
+    expect(cappedMd).toContain("scene_08");
+    expect(cappedMd).not.toContain("scene_03");
+    expect(cappedMd).not.toContain("scene_04");
+    expect(cappedMd).not.toContain("scene_05");
+    expect(cappedMd).not.toContain("scene_06");
+
+    // 4. Section 7 heading notes total scene count and guides <RecentMemory> / ema memory read
+    const sec7Heading = cappedMd.split("\n").find((l) => l.startsWith("## 7.")) || "";
+    expect(sec7Heading).toContain("8");
+    expect(sec7Heading).toContain("<RecentMemory>");
+    expect(sec7Heading).toContain("ema memory read");
+
+    // 5. EmaMicroDreamEngine forwards maxSection7L0Count to syncCompanionAgentState without mutating state.memoryIndex
+    const dir = mkTmpDir();
+    const appDataDir = path.join(dir, "app-data");
+    const statePath = path.join(dir, "cognitive-state.json");
+    const archiveDbPath = path.join(dir, "cold-archive.sqlite");
+    const state = loadOrCreateCognitiveState({
+      statePath,
+      agentId: "atori",
+      companionName: "亚托莉",
+      protagonistName: "夏生",
+    });
+    state.personality = personality;
+    state.l1MemoryIndex = l1MemoryIndex;
+    state.memoryIndex = memoryIndex.map((m) => ({ ...m }));
+    saveCognitiveState(statePath, state);
+
+    const engineFull = new EmaMicroDreamEngine({
+      targetCharacter: "亚托莉",
+      protagonistCharacter: "夏生",
+      companionAgentId: "atori",
+      archiveDbPath,
+      statePath,
+      appDataDir,
+    });
+    engineFull.syncAgentsMd(state);
+    const diskFull = fs.readFileSync(
+      path.join(appDataDir, "agents", "atori", "agent_state", "AGENTS.md"),
+      "utf8",
+    );
+
+    const engineCapped = new EmaMicroDreamEngine({
+      targetCharacter: "亚托莉",
+      protagonistCharacter: "夏生",
+      companionAgentId: "atori",
+      archiveDbPath,
+      statePath,
+      appDataDir,
+      maxSection7L0Count: 2,
+    });
+    engineCapped.syncAgentsMd(state);
+    const diskCapped = fs.readFileSync(
+      path.join(appDataDir, "agents", "atori", "agent_state", "AGENTS.md"),
+      "utf8",
+    );
+
+    expect(diskCapped.slice(0, diskCapped.indexOf("## 7."))).toBe(
+      diskFull.slice(0, diskFull.indexOf("## 7.")),
+    );
+    expect(diskCapped).toContain("epoch_01");
+    expect(diskCapped).toContain("scene_07");
+    expect(diskCapped).toContain("scene_08");
+    expect(diskCapped).not.toContain("scene_03");
+    expect(diskCapped).not.toContain("scene_06");
+    expect(state.memoryIndex).toHaveLength(8);
+
+    // maxSection7L0Count: 0 cleanly hides all unrolled L0 entries while keeping L1 & header intact
+    const engineZero = new EmaMicroDreamEngine({
+      targetCharacter: "亚托莉",
+      protagonistCharacter: "夏生",
+      companionAgentId: "atori",
+      archiveDbPath,
+      statePath,
+      appDataDir,
+      maxSection7L0Count: 0,
+    });
+    engineZero.syncAgentsMd(state);
+    const diskZero = fs.readFileSync(
+      path.join(appDataDir, "agents", "atori", "agent_state", "AGENTS.md"),
+      "utf8",
+    );
+    expect(diskZero).toContain("epoch_01");
+    expect(diskZero).not.toContain("scene_07");
+    expect(diskZero).not.toContain("scene_08");
   });
 });

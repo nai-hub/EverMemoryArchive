@@ -1113,10 +1113,13 @@ function mergeUniqueStrings(lists: ReadonlyArray<unknown>, maxItems?: number): s
   return out;
 }
 
+export const DEFAULT_MAX_SECTION7_L0_COUNT = 12;
+
 export function compileAndSyncPersona(
   personaId: string,
   personasDir: string,
   cfg?: EmaGlobalConfig,
+  options?: { maxSection7L0Count?: number },
 ) {
   const details = getPersona(personaId, personasDir, cfg);
   if (!details) {
@@ -1222,8 +1225,13 @@ export function compileAndSyncPersona(
     (Array.isArray(ckpt?.fullTrainedMemoryIndex) && ckpt.fullTrainedMemoryIndex.length > 0 && ckpt.fullTrainedMemoryIndex) ||
     (Array.isArray(ckpt?.allSceneMemoryIndex) && ckpt.allSceneMemoryIndex.length > 0 && ckpt.allSceneMemoryIndex) ||
     [];
-  const memorySummaryLines = rawMemSource
-    .slice(-12)
+  const maxSection7L0Count =
+    typeof options?.maxSection7L0Count === "number" &&
+    Number.isFinite(options.maxSection7L0Count) &&
+    options.maxSection7L0Count >= 0
+      ? Math.floor(options.maxSection7L0Count)
+      : DEFAULT_MAX_SECTION7_L0_COUNT;
+  const memorySummaryLines = (maxSection7L0Count === 0 ? [] : rawMemSource.slice(-maxSection7L0Count))
     .map((m: any, idx: number) => {
       const refId = String(m?.sceneId || m?.id || `mem_${idx + 1}`).trim();
       const title = String(m?.title || m?.chapterTitle || m?.scene || "").trim();

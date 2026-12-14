@@ -207,6 +207,275 @@ export function formatMemoryIndexMarkdown(
   return lines.join("\n");
 }
 
+export interface SelectRelevantMemoriesParams {
+  memoryIndex: SceneMemoryIndexItem[];
+  l1MemoryIndex?: EpochMemoryIndexItem[];
+  softThreads?: Array<{ topic: string; context: string }>;
+  commonGround?: CommonGroundMap;
+  queryText?: string;
+  maxMemories?: number;
+}
+
+export interface RelevantMemoryItem {
+  id: string;
+  level: "L0" | "L1";
+  title: string;
+  summary: string;
+  score: number;
+}
+
+export interface SelectRelevantMemoriesResult {
+  memories: RelevantMemoryItem[];
+  threads: Array<{ topic: string; context: string }>;
+  commonGround: Array<{ dimension: string; summary: string }>;
+}
+
+const INTERNAL_COOLDOWN_NOISE_RE =
+  /(?:cooldown_active|剩余\s*\d+\s*分钟|冷却(?:期|中|约|还有|剩余)\s*\d+\s*分钟|冷却(?:期|中)|静默拦住|静默期|静默中|静默清晨|空闲唤醒|不能主动发消息|无法出声)/i;
+
+function isInternalCooldownNoiseText(text: string): boolean {
+  return INTERNAL_COOLDOWN_NOISE_RE.test(text);
+}
+
+function extractRelevanceTerms(queryText?: string): string[] {
+  if (!queryText || typeof queryText !== "string") return [];
+  const trimmed = queryText.trim();
+  if (!trimmed) return [];
+
+  const terms = new Set<string>();
+  const asciiWords = trimmed.match(/[a-z0-9]{2,}/gi);
+  if (asciiWords) {
+    for (const word of asciiWords) {
+      terms.add(word.toLowerCase());
+    }
+  }
+
+  const cjkRuns = trimmed.match(/[\u4e00-\u9fff]+/g);
+  if (cjkRuns) {
+    for (const run of cjkRuns) {
+      if (run.length < 2) continue;
+      for (let i = 0; i <= run.length - 2; i++) {
+        terms.add(run.slice(i, i + 2));
+      }
+      if (run.length >= 3 && run.length <= 4) {
+        terms.add(run);
+      }
+    }
+  }
+
+  return Array.from(terms);
+}
+
+function scoreWeightedFields(
+  terms: ReadonlyArray<string>,
+  fields: ReadonlyArray<{ text: string; weight: number }>,
+): number {
+  if (terms.length === 0) return 0;
+  let score = 0;
+  for (const field of fields) {
+    const normalized = (field.text || "").toLowerCase();
+    if (!normalized) continue;
+    for (const term of terms) {
+      if (normalized.includes(term)) {
+        score += field.weight + (term.length >= 3 ? 1 : 0);
+      }
+    }
+  }
+  return score;
+}
+
+/**
+ * Pure deterministic (0 model calls) memory relevance selector combining:
+ * 1) Recency anchor: latest 3 unrolled L0 memories;
+ * 2) Query relevance: Chinese bigrams/sub-phrases + ASCII words (>=2 chars) scored
+ *    across all historical L0 (including earlier/rolled-up scenes) and L1 epochs;
+ * 3) Relevance + recency filtering for up to 3 softThreads & 3 commonGround entries;
+ * 4) Exclusion of internal cooldown/silence noise entries.
+ */
+export function selectRelevantMemories(
+  params: SelectRelevantMemoriesParams,
+): SelectRelevantMemoriesResult {
+  const maxMemories =
+    typeof params.maxMemories === "number" && Number.isFinite(params.maxMemories)
+      ? Math.max(0, Math.floor(params.maxMemories))
+      : 6;
+  const terms = extractRelevanceTerms(params.queryText);
+
+  const cleanL0 = (Array.isArray(params.memoryIndex) ? params.memoryIndex : []).filter((item) => {
+    if (!item || typeof item.sceneId !== "string") return false;
+    const combinedText = [
+      item.title || "",
+      item.summary || "",
+      item.innerOSArc || "",
+      ...(Array.isArray(item.keyFacts) ? item.keyFacts : []),
+    ].join(" ");
+    return !isInternalCooldownNoiseText(combinedText);
+  });
+
+  const cleanL1 = (Array.isArray(params.l1MemoryIndex) ? params.l1MemoryIndex : []).filter(
+    (ep) => {
+      if (!ep || typeof ep.epochId !== "string") return false;
+      const combinedText = [
+        ep.title || "",
+        ep.summary || "",
+        ep.emotionalEvolutionArc || "",
+        ...(Array.isArray(ep.consolidatedKeyFacts) ? ep.consolidatedKeyFacts : []),
+      ].join(" ");
+      return !isInternalCooldownNoiseText(combinedText);
+    },
+  );
+
+  const memories: RelevantMemoryItem[] = [];
+  if (maxMemories > 0) {
+    const unrolledL0 = cleanL0.filter((item) => !item.rolledUpIntoEpochId);
+    const recentSlice = unrolledL0.slice(-Math.min(3, maxMemories));
+    const recentSceneIds = new Set<string>();
+
+    for (const item of recentSlice) {
+      recentSceneIds.add(item.sceneId);
+      const relevanceScore = scoreWeightedFields(terms, [
+        { text: item.title || "", weight: 3 },
+        { text: Array.isArray(item.keyFacts) ? item.keyFacts.join(" ") : "", weight: 3 },
+        { text: item.summary || "", weight: 2 },
+        { text: item.innerOSArc || "", weight: 1 },
+      ]);
+      memories.push({
+        id: item.sceneId,
+        level: "L0",
+        title: item.title || "",
+        summary: item.summary || (Array.isArray(item.keyFacts) ? item.keyFacts.join("；") : ""),
+        score: relevanceScore + 1,
+      });
+    }
+
+    const remainingSlots = Math.max(0, maxMemories - memories.length);
+    if (remainingSlots > 0) {
+      interface CandidateEntry {
+        item: RelevantMemoryItem;
+        levelPriority: number;
+        recencyRatio: number;
+      }
+      const candidates: CandidateEntry[] = [];
+      const seenCandidateKeys = new Set<string>();
+
+      for (let i = 0; i < cleanL0.length; i++) {
+        const item = cleanL0[i];
+        if (recentSceneIds.has(item.sceneId)) continue;
+        const dedupKey = "L0:" + item.sceneId;
+        if (seenCandidateKeys.has(dedupKey)) continue;
+        seenCandidateKeys.add(dedupKey);
+
+        const relevanceScore = scoreWeightedFields(terms, [
+          { text: item.title || "", weight: 3 },
+          { text: Array.isArray(item.keyFacts) ? item.keyFacts.join(" ") : "", weight: 3 },
+          { text: item.summary || "", weight: 2 },
+          { text: item.innerOSArc || "", weight: 1 },
+        ]);
+        candidates.push({
+          item: {
+            id: item.sceneId,
+            level: "L0",
+            title: item.title || "",
+            summary: item.summary || (Array.isArray(item.keyFacts) ? item.keyFacts.join("；") : ""),
+            score: relevanceScore,
+          },
+          levelPriority: 0,
+          recencyRatio: (i + 1) / Math.max(1, cleanL0.length),
+        });
+      }
+
+      for (let i = 0; i < cleanL1.length; i++) {
+        const ep = cleanL1[i];
+        const dedupKey = "L1:" + ep.epochId;
+        if (seenCandidateKeys.has(dedupKey)) continue;
+        seenCandidateKeys.add(dedupKey);
+
+        const relevanceScore = scoreWeightedFields(terms, [
+          { text: ep.title || "", weight: 3 },
+          {
+            text: Array.isArray(ep.consolidatedKeyFacts) ? ep.consolidatedKeyFacts.join(" ") : "",
+            weight: 3,
+          },
+          { text: ep.summary || "", weight: 2 },
+          { text: ep.emotionalEvolutionArc || "", weight: 1 },
+        ]);
+        candidates.push({
+          item: {
+            id: ep.epochId,
+            level: "L1",
+            title: ep.title || "",
+            summary:
+              ep.summary ||
+              (Array.isArray(ep.consolidatedKeyFacts) ? ep.consolidatedKeyFacts.join("；") : ""),
+            score: relevanceScore,
+          },
+          levelPriority: 1,
+          recencyRatio: (i + 1) / Math.max(1, cleanL1.length),
+        });
+      }
+
+      candidates.sort((a, b) => {
+        if (b.item.score !== a.item.score) return b.item.score - a.item.score;
+        if (b.levelPriority !== a.levelPriority) return b.levelPriority - a.levelPriority;
+        return b.recencyRatio - a.recencyRatio;
+      });
+
+      for (const candidate of candidates.slice(0, remainingSlots)) {
+        memories.push(candidate.item);
+      }
+    }
+  }
+
+  const cleanThreads = (Array.isArray(params.softThreads) ? params.softThreads : []).filter((t) => {
+    if (!t || typeof t.topic !== "string") return false;
+    return !isInternalCooldownNoiseText((t.topic || "") + " " + (t.context || ""));
+  });
+  const threads = cleanThreads
+    .map((t, idx) => {
+      const rel = scoreWeightedFields(terms, [
+        { text: t.topic || "", weight: 3 },
+        { text: t.context || "", weight: 2 },
+      ]);
+      const recency = (idx + 1) / Math.max(1, cleanThreads.length);
+      return {
+        thread: { topic: t.topic, context: t.context || "" },
+        rankScore: rel + recency,
+      };
+    })
+    .sort((a, b) => b.rankScore - a.rankScore)
+    .slice(0, 3)
+    .map((entry) => entry.thread);
+
+  const rawExplored = Array.isArray(params.commonGround?.explored)
+    ? params.commonGround!.explored
+    : [];
+  const cleanExplored = rawExplored.filter((g) => {
+    if (!g || typeof g.dimension !== "string") return false;
+    return !isInternalCooldownNoiseText((g.dimension || "") + " " + (g.summary || ""));
+  });
+  const commonGround = cleanExplored
+    .map((g, idx) => {
+      const rel = scoreWeightedFields(terms, [
+        { text: g.dimension || "", weight: 3 },
+        { text: g.summary || "", weight: 2 },
+      ]);
+      const recency = (idx + 1) / Math.max(1, cleanExplored.length);
+      return {
+        item: { dimension: g.dimension, summary: g.summary || "" },
+        rankScore: rel + recency,
+      };
+    })
+    .sort((a, b) => b.rankScore - a.rankScore)
+    .slice(0, 3)
+    .map((entry) => entry.item);
+
+  return {
+    memories,
+    threads,
+    commonGround,
+  };
+}
+
 export const PERSONA_STYLE_ANCHOR_ID = "EMA_PERSONA_STYLE_ANCHOR";
 export const PERSONA_STYLE_ANCHOR_START = `<!-- ${PERSONA_STYLE_ANCHOR_ID}_START -->`;
 export const PERSONA_STYLE_ANCHOR_END = `<!-- ${PERSONA_STYLE_ANCHOR_ID}_END -->`;
@@ -337,13 +606,31 @@ export function renderCompanionAgentsMd(
     relationshipPlaybook?: string[];
     softThreads?: Array<{ topic: string; context: string; updatedAt?: string }>;
     commonGround?: CommonGroundMap;
+    maxSection7L0Count?: number;
   },
 ): string {
   const protagonist = options?.protagonistName || "对方";
   const l1MemoryIndex = options?.l1MemoryIndex || [];
-  const activeL0Count = memoryIndex.filter((m) => !m.rolledUpIntoEpochId).length;
-  const totalMemoryDesc =
-    l1MemoryIndex.length > 0
+  const activeL0 = memoryIndex.filter((m) => !m.rolledUpIntoEpochId);
+  const activeL0Count = activeL0.length;
+  const section7L0Cap =
+    typeof options?.maxSection7L0Count === "number" &&
+    Number.isInteger(options.maxSection7L0Count) &&
+    options.maxSection7L0Count >= 0
+      ? options.maxSection7L0Count
+      : undefined;
+  const isSection7Capped = section7L0Cap !== undefined && activeL0Count > section7L0Cap;
+  const renderedL0ForSection7 = isSection7Capped
+    ? section7L0Cap === 0
+      ? []
+      : activeL0.slice(-section7L0Cap)
+    : memoryIndex;
+  const totalSceneCount = memoryIndex.length;
+  const totalMemoryDesc = isSection7Capped
+    ? l1MemoryIndex.length > 0
+      ? `L1 阶段记忆 ${l1MemoryIndex.length} 卷 + L0 仅展示最近 ${section7L0Cap} 幕 / 共 ${totalSceneCount} 个场景记忆（未上卷 ${activeL0Count} 幕；其余历史请查 <RecentMemory> 或调用 ema memory read）`
+      : `仅展示最近 ${section7L0Cap} 幕 / 共 ${totalSceneCount} 个场景记忆（其余历史请查 <RecentMemory> 或调用 ema memory read）`
+    : l1MemoryIndex.length > 0
       ? `L1 阶段记忆 ${l1MemoryIndex.length} 卷 + L0 近期场景记忆 ${activeL0Count} 幕`
       : `共 ${activeL0Count} 个场景记忆`;
 
@@ -426,7 +713,7 @@ ${exemplarsSection}
 以下是你（${personality.name}）与${protagonist}及同伴们共同经历并沉淀的记忆目录（有损索引/地图）。在日常闲聊时可直接参考；标注「私域」的记忆来自私聊场景，在公开群聊中请自行把握分寸、避免直接泄露对方私密内容。
 **原文保真铁律（RFC-0009 \`r_k = retrieve\`）**：每条开头的 \`sceneId\` 均指向不可变冷归档逐字原文。凡涉及精确原话、标语、条文、数字、具体日期或下方索引未逐字写明的重要细节，**严禁凭印象猜测或编造**——必须先按对应的 \`sceneId\` 调用 \`ema memory read <sceneId>\`（若在 L1 阶段汇总中，先调用 \`ema memory epoch <epochId>\` 展开子幕 \`sceneId\`）核对逐字原文后再作答；若原文中确实未提及，直接坦诚说明未提及。
 
-${formatMemoryIndexMarkdown(memoryIndex, l1MemoryIndex)}${chemistrySuffix}
+${formatMemoryIndexMarkdown(renderedL0ForSection7, l1MemoryIndex)}${chemistrySuffix}
 
 ---
 
@@ -460,6 +747,7 @@ export function syncCompanionAgentState(options: {
   personaTomlPath?: string;
   thinkingLevel?: "low" | "medium" | "high" | "xhigh" | "max";
   preserveProtocolBlocks?: boolean;
+  maxSection7L0Count?: number;
 }): { agentsMdPath: string; systemConfigPath: string } {
   const agentId = options.agentId;
   const appDataDir = options.appDataDir || loadEmaGlobalConfig().appDataDir;
@@ -496,6 +784,9 @@ export function syncCompanionAgentState(options: {
     relationshipPlaybook: options.relationshipPlaybook,
     softThreads: options.softThreads,
     commonGround: options.commonGround,
+    ...(options.maxSection7L0Count !== undefined
+      ? { maxSection7L0Count: options.maxSection7L0Count }
+      : {}),
   });
   const disabledMarkerPath = path.join(agentStateDir, ".ema_disabled");
   const finalMdContent = fs.existsSync(disabledMarkerPath)

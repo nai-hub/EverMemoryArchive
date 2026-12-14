@@ -8,6 +8,8 @@ import {
   EmaPersonalMemoStore,
   SimpleEmaRouter,
   ensureEmaGlobalConfig,
+  getLocalTimeParts,
+  readActivityStoreSnapshot,
   loadOrCreateCognitiveState,
   type CompanionCognitiveState,
   type KernelInvalidationHint,
@@ -20,14 +22,22 @@ import { getPersonaChatState } from "../src/services/chat-session.js";
 import {
   executeScheduledDailyStepOrLifeStep,
   generateDailyWorldPlan,
+  triggerDailyJournalShare,
   triggerProactiveWorldShare,
 } from "../src/services/autonomous-life.js";
+import { setWorldAssetImageGenRunnerForTests } from "../src/services/world-asset-gen.js";
 import type { WorkbenchHost } from "../src/shared.js";
+
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
 
 describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive Share -> Auto-Resolution", () => {
   const tempRoots: string[] = [];
 
   afterEach(() => {
+    setWorldAssetImageGenRunnerForTests(null);
     closeAllKernelStores();
     closeAllBudgetLedgers();
     for (const dir of tempRoots.splice(0)) {
@@ -546,5 +556,488 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     const checkStore3 = new EmaActivityStore(activitiesDbPath);
     expect(checkStore3.getOpenLoop(disabledLoop.id)?.status).toBe("followed_up");
     checkStore3.dispose();
+  });
+
+  it("shares cooldown & daily cap with EmaActivityStore and syncs delivered shares back to activities.sqlite", async () => {
+    const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv();
+
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "共享冷却测试角色",
+    });
+
+    const personaDir = path.join(globalCfg.personasDir, "atori");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+    const channelId = "qqbot:c2c:TEST_COMMIT_USER";
+    const route = { world: "qqbot", channelId, scope: channelId };
+    const { dayStartMs, dayEndMs } = getLocalTimeParts(Date.now(), "Asia/Shanghai");
+    const baseMs = dayStartMs + 10 * 3600_000;
+
+    // Seed a committed world event so triggerProactiveWorldShare has an active candidate
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+    const presence = kernelStore.ensurePresence("atori");
+    kernelStore.submitIntent({
+      personaId: "atori",
+      actionId: "action:brew_tea",
+      idempotencyKey: "shared-cd-evt-1",
+      expectedFactToken: presence.factToken,
+      note: "早上在客厅泡了一壶热茶",
+    });
+
+    // Seed an existing ActivityScheduler proactive delivery 20 minutes before baseMs (within 90m cooldown)
+    const firstSentAtMs = baseMs - 20 * 60_000;
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    actStore.commitProactiveDelivery({
+      intentId: "sched_pro_1",
+      world: "qqbot",
+      channelId,
+      scope: channelId,
+      activityId: "actor-session-idle-wakeup",
+      momentKind: "life_snippet",
+      mood: "warm",
+      title: "调度器先行问候",
+      messagePreview: "早上好呀，刚起来泡了杯茶。",
+      diaryNote: "早上好呀，刚起来泡了杯茶。",
+      adapterMessageId: "qq_sched_1",
+      nowMs: firstSentAtMs,
+    });
+    actStore.dispose();
+
+    // 1a) Non-forced triggerProactiveWorldShare within minCooldownMinutes -> blocked by SHARED_COOLDOWN_ACTIVE
+    const blockedNonForce = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: baseMs,
+    });
+    expect(blockedNonForce.status).toBe("abstained");
+    expect(blockedNonForce.reason).toBe("SHARED_COOLDOWN_ACTIVE");
+    expect(postedMessages).toHaveLength(0);
+    expect(capturedPrompts).toHaveLength(0);
+
+    // 1b) Force + respectSchedulerCooldown: true -> also blocked by SHARED_COOLDOWN_ACTIVE
+    const blockedRespectCooldown = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: baseMs + 60_000,
+      force: true,
+      respectSchedulerCooldown: true,
+    });
+    expect(blockedRespectCooldown.status).toBe("abstained");
+    expect(blockedRespectCooldown.reason).toBe("SHARED_COOLDOWN_ACTIVE");
+    expect(postedMessages).toHaveLength(0);
+    expect(capturedPrompts).toHaveLength(0);
+
+    // Simulate user reply after step 1b so targetUnansweredStreak resets to 0 (90m base cooldown)
+    const replyStore = new EmaActivityStore(activitiesDbPath);
+    replyStore.recordUserInbound({ ...route, nowMs: baseMs + 2 * 60_000 });
+    replyStore.dispose();
+
+    // 2) After minCooldownMinutes (95m after firstSentAtMs), triggerProactiveWorldShare delivers
+    //    and syncs back to activities.sqlite (updating targetLastSentAtMs & personaSentTodayCount)
+    const deliverMs = firstSentAtMs + 95 * 60_000;
+    const deliveredShare = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: deliverMs,
+    });
+    expect(deliveredShare.status).toBe("delivered");
+    expect(postedMessages).toHaveLength(1);
+
+    const snapAfterDelivery = readActivityStoreSnapshot(
+      activitiesDbPath,
+      dayStartMs,
+      dayEndMs,
+      route,
+    );
+    expect(snapAfterDelivery.exists).toBe(true);
+    expect(snapAfterDelivery.deliveryStats.personaSentTodayCount).toBe(2);
+    expect(snapAfterDelivery.deliveryStats.targetLastSentAtMs).toBe(deliverMs);
+
+    // 3) Subsequent non-forced share 5 minutes later (with a fresh event) is blocked by the synced cooldown
+    const p2 = kernelStore.ensurePresence("atori");
+    kernelStore.submitIntent({
+      personaId: "atori",
+      actionId: "interact:obj:window-plant",
+      idempotencyKey: "shared-cd-evt-2",
+      expectedFactToken: p2.factToken,
+      note: "顺手给窗台绿植浇了水",
+    });
+    const blockedAfterSync = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: deliverMs + 5 * 60_000,
+    });
+    expect(blockedAfterSync.status).toBe("abstained");
+    expect(blockedAfterSync.reason).toBe("SHARED_COOLDOWN_ACTIVE");
+    expect(postedMessages).toHaveLength(1);
+
+    // 4) Seed deliveries up to dailyProactiveCap (default 4) -> even past cooldown, blocked by SHARED_DAILY_CAP_REACHED
+    const capStore = new EmaActivityStore(activitiesDbPath);
+    capStore.commitProactiveDelivery({
+      intentId: "sched_pro_3",
+      world: "qqbot",
+      channelId,
+      scope: channelId,
+      activityId: "actor-session-idle-wakeup",
+      momentKind: "life_snippet",
+      mood: "warm",
+      title: "下午茶提醒",
+      messagePreview: "下午记得喝口水。",
+      diaryNote: "下午记得喝口水。",
+      adapterMessageId: "qq_sched_3",
+      nowMs: deliverMs + 10 * 60_000,
+    });
+    capStore.commitProactiveDelivery({
+      intentId: "sched_pro_4",
+      world: "qqbot",
+      channelId,
+      scope: channelId,
+      activityId: "actor-session-idle-wakeup",
+      momentKind: "life_snippet",
+      mood: "warm",
+      title: "傍晚散步",
+      messagePreview: "傍晚风很舒服。",
+      diaryNote: "傍晚风很舒服。",
+      adapterMessageId: "qq_sched_4",
+      nowMs: deliverMs + 20 * 60_000,
+    });
+    capStore.dispose();
+
+    const blockedByCap = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: deliverMs + 120 * 60_000,
+    });
+    expect(blockedByCap.status).toBe("abstained");
+    expect(blockedByCap.reason).toBe("SHARED_DAILY_CAP_REACHED");
+    expect(postedMessages).toHaveLength(1);
+  });
+
+  it("blocks both triggerProactiveWorldShare and non-forced triggerDailyJournalShare with SHARED_UNANSWERED_SUPPRESSED when targetUnansweredStreak = 2 across categories", async () => {
+    const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv();
+    let t2iCalls = 0;
+    setWorldAssetImageGenRunnerForTests(async () => {
+      t2iCalls += 1;
+      return {
+        pngBytes: TINY_PNG,
+        provider: "penguin-go",
+        model: "gemini-nano-banana-2.1",
+        costUsd: 0.02,
+      };
+    });
+
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "跨类别连续未回复抑制测试角色",
+    });
+
+    const channelId = "qqbot:c2c:TEST_COMMIT_USER";
+    globalCfg.activities = {
+      personas: {
+        atori: {
+          world: "qqbot",
+          channelId,
+          scope: channelId,
+          quietPolicy: { timeZone: "Asia/Shanghai" },
+        },
+      },
+    };
+
+    const personaDir = path.join(globalCfg.personasDir, "atori");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+    const { dayStartMs, localTimeText } = getLocalTimeParts(Date.now(), "Asia/Shanghai");
+    const dayDate = localTimeText.slice(0, 10);
+    const eveningMs = dayStartMs + 21 * 3600_000;
+
+    // Seed a committed world event so triggerProactiveWorldShare reaches the shared gate
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+    const presence = kernelStore.ensurePresence("atori");
+    kernelStore.submitIntent({
+      personaId: "atori",
+      actionId: "action:brew_tea",
+      idempotencyKey: "unanswered-evt-1",
+      expectedFactToken: presence.factToken,
+      note: "泡了一杯热红茶",
+    });
+
+    // Seed 2 unanswered proactive deliveries across different activity categories (well past 180m cooldown)
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    actStore.commitProactiveDelivery({
+      intentId: "cross_cat_1",
+      world: "qqbot",
+      channelId,
+      scope: channelId,
+      activityId: "actor-session-idle-wakeup",
+      momentKind: "life_snippet",
+      mood: "warm",
+      title: "早安问候",
+      messagePreview: "早上好呀。",
+      diaryNote: "早上好呀。",
+      adapterMessageId: "qq_cross_1",
+      nowMs: eveningMs - 240 * 60_000,
+    });
+    actStore.commitProactiveDelivery({
+      intentId: "cross_cat_2",
+      world: "qqbot",
+      channelId,
+      scope: channelId,
+      activityId: "proactive_world_share",
+      momentKind: "life_snippet",
+      mood: "warm",
+      title: "午后分享",
+      messagePreview: "下午去书店逛了逛。",
+      diaryNote: "下午去书店逛了逛。",
+      adapterMessageId: "qq_cross_2",
+      nowMs: eveningMs - 200 * 60_000,
+    });
+    actStore.dispose();
+
+    const shareRes = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: eveningMs,
+      isQuietHours: false,
+    });
+    expect(shareRes.status).toBe("abstained");
+    expect(shareRes.reason).toBe("SHARED_UNANSWERED_SUPPRESSED");
+    expect(capturedPrompts).toHaveLength(0);
+    expect(postedMessages).toHaveLength(0);
+
+    const journalRes = await triggerDailyJournalShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: eveningMs,
+    });
+    expect(journalRes.status).toBe("abstained");
+    expect(journalRes.reason).toBe("SHARED_UNANSWERED_SUPPRESSED");
+    expect(capturedPrompts).toHaveLength(0);
+    expect(t2iCalls).toBe(0);
+    expect(postedMessages).toHaveLength(0);
+    expect(kernelStore.getDailyJournal("atori", dayDate)).toBeNull();
+  });
+
+  it("enforces exponential backoff (90 * 2 = 180m) at 120m elapsed when targetUnansweredStreak = 1 for both triggerProactiveWorldShare and non-forced triggerDailyJournalShare", async () => {
+    const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv();
+    let t2iCalls = 0;
+    setWorldAssetImageGenRunnerForTests(async () => {
+      t2iCalls += 1;
+      return {
+        pngBytes: TINY_PNG,
+        provider: "penguin-go",
+        model: "gemini-nano-banana-2.1",
+        costUsd: 0.02,
+      };
+    });
+
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "指数退避冷却测试角色",
+    });
+
+    const channelId = "qqbot:c2c:TEST_COMMIT_USER";
+    globalCfg.activities = {
+      personas: {
+        atori: {
+          world: "qqbot",
+          channelId,
+          scope: channelId,
+          quietPolicy: { timeZone: "Asia/Shanghai" },
+        },
+      },
+    };
+
+    const personaDir = path.join(globalCfg.personasDir, "atori");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+    const { dayStartMs, localTimeText } = getLocalTimeParts(Date.now(), "Asia/Shanghai");
+    const dayDate = localTimeText.slice(0, 10);
+    const eveningMs = dayStartMs + 21 * 3600_000;
+
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+    const presence = kernelStore.ensurePresence("atori");
+    kernelStore.submitIntent({
+      personaId: "atori",
+      actionId: "action:brew_tea",
+      idempotencyKey: "backoff-evt-1",
+      expectedFactToken: presence.factToken,
+      note: "在书桌前点亮了台灯",
+    });
+
+    // Seed 1 unanswered delivery 120 minutes before eveningMs (> 90m base cooldown, < 180m backoff)
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    actStore.commitProactiveDelivery({
+      intentId: "backoff_pro_1",
+      world: "qqbot",
+      channelId,
+      scope: channelId,
+      activityId: "actor-session-idle-wakeup",
+      momentKind: "life_snippet",
+      mood: "warm",
+      title: "傍晚小记",
+      messagePreview: "傍晚的晚霞很漂亮。",
+      diaryNote: "傍晚的晚霞很漂亮。",
+      adapterMessageId: "qq_backoff_1",
+      nowMs: eveningMs - 120 * 60_000,
+    });
+    actStore.dispose();
+
+    const shareRes = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: eveningMs,
+      isQuietHours: false,
+    });
+    expect(shareRes.status).toBe("abstained");
+    expect(shareRes.reason).toBe("SHARED_COOLDOWN_ACTIVE");
+    expect(capturedPrompts).toHaveLength(0);
+    expect(postedMessages).toHaveLength(0);
+
+    const journalRes = await triggerDailyJournalShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: eveningMs,
+    });
+    expect(journalRes.status).toBe("abstained");
+    expect(journalRes.reason).toBe("SHARED_COOLDOWN_ACTIVE");
+    expect(capturedPrompts).toHaveLength(0);
+    expect(t2iCalls).toBe(0);
+    expect(postedMessages).toHaveLength(0);
+    expect(kernelStore.getDailyJournal("atori", dayDate)).toBeNull();
+  });
+
+  it("blocks non-forced triggerDailyJournalShare with SHARED_DAILY_CAP_REACHED (0 LLM / 0 t2i, unclaimed lock) when dailyProactiveCap=4 is reached, while force: true without respectSchedulerCooldown succeeds", async () => {
+    const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv({
+      hostTextFn: (prompt) => {
+        if (prompt.includes("每日手账")) {
+          return JSON.stringify({
+            title: "夜晚手账小记",
+            shareText: "今天虽然忙碌，但晚上画了张暖暖的小手账想发给你看看。",
+            imagePrompt: "Warm Japanese watercolor journal illustration of a cozy desk lamp at night",
+          });
+        }
+        return "ok";
+      },
+    });
+    let t2iCalls = 0;
+    setWorldAssetImageGenRunnerForTests(async () => {
+      t2iCalls += 1;
+      return {
+        pngBytes: TINY_PNG,
+        provider: "penguin-go",
+        model: "gemini-nano-banana-2.1",
+        costUsd: 0.02,
+      };
+    });
+
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "每日上限与手工强制放行测试角色",
+    });
+
+    const channelId = "qqbot:c2c:TEST_COMMIT_USER";
+    const route = { world: "qqbot", channelId, scope: channelId };
+    globalCfg.activities = {
+      personas: {
+        atori: {
+          world: "qqbot",
+          channelId,
+          scope: channelId,
+          quietPolicy: { timeZone: "Asia/Shanghai" },
+        },
+      },
+    };
+
+    const personaDir = path.join(globalCfg.personasDir, "atori");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+    const { dayStartMs, localTimeText } = getLocalTimeParts(Date.now(), "Asia/Shanghai");
+    const dayDate = localTimeText.slice(0, 10);
+    const eveningMs = dayStartMs + 21 * 3600_000;
+
+    // Seed 4 deliveries today (dailyProactiveCap = 4) and a user reply so only daily cap triggers
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    for (let i = 1; i <= 4; i += 1) {
+      actStore.commitProactiveDelivery({
+        intentId: `cap_pro_${i}`,
+        world: "qqbot",
+        channelId,
+        scope: channelId,
+        activityId: "actor-session-idle-wakeup",
+        momentKind: "life_snippet",
+        mood: "warm",
+        title: `今日消息${i}`,
+        messagePreview: `第${i}条消息`,
+        diaryNote: `第${i}条消息`,
+        adapterMessageId: `qq_cap_${i}`,
+        nowMs: dayStartMs + (8 + i * 2) * 3600_000,
+      });
+    }
+    actStore.recordUserInbound({ ...route, nowMs: dayStartMs + 17 * 3600_000 });
+    actStore.dispose();
+
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+
+    // 1) Non-forced triggerDailyJournalShare -> blocked by SHARED_DAILY_CAP_REACHED, 0 LLM / 0 t2i, lock unclaimed
+    const blockedRes = await triggerDailyJournalShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: eveningMs,
+    });
+    expect(blockedRes.status).toBe("abstained");
+    expect(blockedRes.reason).toBe("SHARED_DAILY_CAP_REACHED");
+    expect(capturedPrompts).toHaveLength(0);
+    expect(t2iCalls).toBe(0);
+    expect(postedMessages).toHaveLength(0);
+    expect(kernelStore.getDailyJournal("atori", dayDate)).toBeNull();
+
+    // 2) Manual trigger with force: true (without respectSchedulerCooldown) -> still allowed and delivers
+    const forcedRes = await triggerDailyJournalShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: eveningMs + 60_000,
+      force: true,
+      trigger: "manual_test",
+    });
+    expect(forcedRes.status).toBe("delivered");
+    expect(forcedRes.journal?.status).toBe("delivered");
+    expect(capturedPrompts).toHaveLength(1);
+    expect(t2iCalls).toBe(1);
+    expect(postedMessages).toHaveLength(1);
   });
 });

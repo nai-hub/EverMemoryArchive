@@ -7,12 +7,14 @@ import {
   DEFAULT_QUIET_POLICY,
   EmaActivityStore,
   ensureEmaGlobalConfig,
+  evaluateQuietPolicy,
   getLocalTimeParts,
   getOrCreateSharedWorldHub,
   isMinuteInQuietHours,
   authorizeBudgetSpend,
   loadEmaGlobalConfig,
   readActivityCommitmentsSnapshot,
+  readActivityStoreSnapshot,
   readPersonalMemoSnapshot,
   validateBudgetPolicyConfig,
   validateQuietPolicyConfig,
@@ -106,6 +108,7 @@ export interface TriggerProactiveWorldShareOptions {
   projectId?: string;
   channelId?: string;
   force?: boolean;
+  respectSchedulerCooldown?: boolean;
   naturalKey?: string;
   explicitMessage?: string;
   shadowOnly?: boolean;
@@ -653,6 +656,63 @@ function withPersonaActivityStore<T>(
     return fn(actStore);
   } finally {
     actStore.dispose();
+  }
+}
+
+function syncDeliveredShareToActivityStore(
+  safeId: string,
+  personasDir: string,
+  params: {
+    world: string;
+    channelId: string;
+    intentId: string;
+    activityId: string;
+    loopId?: string | null;
+    title: string;
+    messagePreview: string;
+    adapterMessageId?: string | null;
+    nowMs: number;
+  },
+): void {
+  const activitiesDbPath = path.join(personasDir, safeId, "activities.sqlite");
+  const activeStore = getActiveActivityScheduler(safeId)?.store;
+  const payload = {
+    intentId: params.intentId,
+    world: params.world,
+    channelId: params.channelId,
+    scope: params.channelId,
+    activityId: params.activityId,
+    loopId: params.loopId ?? null,
+    momentKind: "life_snippet" as const,
+    mood: "warm",
+    title: params.title,
+    messagePreview: params.messagePreview,
+    diaryNote: params.messagePreview,
+    adapterMessageId: params.adapterMessageId ?? null,
+    nowMs: params.nowMs,
+  };
+  try {
+    if (activeStore) {
+      try {
+        activeStore.commitProactiveDelivery(payload);
+        return;
+      } catch (err) {
+        if (!(err instanceof Error && /closed/i.test(err.message))) {
+          throw err;
+        }
+      }
+    }
+    if (!fs.existsSync(activitiesDbPath)) {
+      return;
+    }
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    try {
+      actStore.commitProactiveDelivery(payload);
+    } finally {
+      actStore.dispose();
+    }
+  } catch (err) {
+    warnNonFatal("proactive-share:sync-activity-store", err);
   }
 }
 
@@ -2203,6 +2263,118 @@ function buildProactiveLifeSharePrompt(options: {
   ].join("\n");
 }
 
+export interface SharedActivitySchedulerGateResult {
+  allow: boolean;
+  reason?: string;
+}
+
+export function checkSharedActivitySchedulerGate(params: {
+  personaId: string;
+  personasDir: string;
+  globalCfg: EmaGlobalConfig;
+  channelId: string;
+  nowMs: number;
+  activityId: string;
+  reason: string;
+  ignoreQuietHours?: boolean;
+}): SharedActivitySchedulerGateResult {
+  const safeId = assertSafeId(params.personaId, "personaId");
+  const channelId = params.channelId.trim();
+  if (!channelId) {
+    return { allow: true };
+  }
+
+  const activeStore = getActiveActivityScheduler(safeId)?.store;
+  const activitiesDbPath = path.join(params.personasDir, safeId, "activities.sqlite");
+  if (!activeStore && !fs.existsSync(activitiesDbPath)) {
+    return { allow: true };
+  }
+
+  const basePolicy: QuietPolicyConfig = validateQuietPolicyConfig({
+    ...DEFAULT_QUIET_POLICY,
+    ...(params.globalCfg.activities?.personas?.[safeId]?.quietPolicy || {}),
+    ...readStoredSleepScheduleOverride(safeId, params.globalCfg),
+  });
+  const effectivePolicy: QuietPolicyConfig = params.ignoreQuietHours
+    ? {
+        ...basePolicy,
+        quietHoursStartMinute: 0,
+        quietHoursEndMinute: 0,
+      }
+    : basePolicy;
+
+  const { dayStartMs, dayEndMs } = getLocalTimeParts(params.nowMs, effectivePolicy.timeZone);
+  const route = { world: "qqbot", channelId, scope: channelId };
+
+  let stats: ReturnType<EmaActivityStore["getDeliveryStats"]> | null = null;
+  try {
+    if (activeStore) {
+      try {
+        stats = activeStore.getDeliveryStats(dayStartMs, dayEndMs, route);
+      } catch (err) {
+        if (!(err instanceof Error && /closed/i.test(err.message))) {
+          throw err;
+        }
+      }
+    }
+    if (!stats && fs.existsSync(activitiesDbPath)) {
+      stats = readActivityStoreSnapshot(
+        activitiesDbPath,
+        dayStartMs,
+        dayEndMs,
+        route,
+      ).deliveryStats;
+    }
+  } catch (err) {
+    warnNonFatal("shared-activity-gate:read-delivery-stats", err);
+  }
+
+  if (!stats) {
+    return { allow: true };
+  }
+
+  const decision = evaluateQuietPolicy({
+    intent: {
+      id: "shared_gate",
+      activityId: params.activityId,
+      kind: "proactive_message",
+      world: "qqbot",
+      channelId,
+      scope: channelId,
+      mood: "warm",
+      title: "",
+      message: "",
+      diaryNote: "",
+      reason: params.reason,
+    },
+    nowMs: params.nowMs,
+    sentTodayCount: stats.personaSentTodayCount,
+    lastSentAtMs: stats.targetLastSentAtMs,
+    consecutiveUnansweredCount: stats.targetUnansweredStreak,
+    lastUserInboundAtMs: stats.targetLastInboundAtMs,
+    policy: effectivePolicy,
+  });
+
+  if (!decision.allow) {
+    let reasonCode = decision.reason;
+    if (decision.reason.startsWith("daily_cap_reached")) {
+      reasonCode = "SHARED_DAILY_CAP_REACHED";
+    } else if (decision.reason.startsWith("cooldown_active")) {
+      reasonCode = "SHARED_COOLDOWN_ACTIVE";
+    } else if (
+      decision.reason.startsWith("unanswered_suppressed") ||
+      decision.reason.startsWith("max_consecutive_unanswered")
+    ) {
+      reasonCode = "SHARED_UNANSWERED_SUPPRESSED";
+    } else if (decision.reason === "quiet_hours") {
+      reasonCode = "QUIET_HOURS_ACTIVE";
+    }
+    return { allow: false, reason: reasonCode };
+  }
+
+  return { allow: true };
+}
+
 /**
  * Proactive QQ Life-Share Engine:
  * Evaluates proactive candidates via the S4-B Decision Plane (preferences, 7d pause, quiet hours,
@@ -2318,6 +2490,31 @@ export async function triggerProactiveWorldShare(
     options.channelId?.trim() || resolveMostRecentQQC2CChannel(effectiveCfg) || "";
   if (!options.shadowOnly && !channelId) {
     return { status: "no_channel", reason: "NO_QQBOT_C2C_CHANNEL" };
+  }
+
+  const shouldCheckSharedCooldown =
+    !options.shadowOnly &&
+    Boolean(channelId) &&
+    (!options.force || options.respectSchedulerCooldown === true);
+  if (shouldCheckSharedCooldown) {
+    const gate = checkSharedActivitySchedulerGate({
+      personaId: safeId,
+      personasDir,
+      globalCfg: effectiveCfg,
+      channelId,
+      nowMs,
+      activityId: "proactive_world_share",
+      reason: "life_share",
+      ignoreQuietHours: options.isQuietHours === false,
+    });
+    if (!gate.allow) {
+      return {
+        status: "abstained",
+        reason: gate.reason,
+        channelId,
+        eventsUsed: todayEvents,
+      };
+    }
   }
 
   const evaluation = kernelStore.evaluateAndRecordProactiveCandidates(safeId, {
@@ -2560,6 +2757,18 @@ export async function triggerProactiveWorldShare(
       writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
       emitKernelInvalidation(kernelStore, safeId, "chat_updated");
 
+      syncDeliveredShareToActivityStore(safeId, personasDir, {
+        world: "qqbot",
+        channelId,
+        intentId: intent.id,
+        activityId: intent.activityId,
+        loopId: fulfilledItemsForPrompt[0]?.loopId ?? null,
+        title: intent.title,
+        messagePreview: message,
+        adapterMessageId: delivery.adapterMessageId ?? null,
+        nowMs,
+      });
+
       if (fulfilledItemsForPrompt.length > 0) {
         try {
           withPersonaActivityStore(safeId, personasDir, (actStore) => {
@@ -2718,6 +2927,7 @@ export interface TriggerDailyJournalShareOptions {
   projectId?: string;
   channelId?: string;
   force?: boolean;
+  respectSchedulerCooldown?: boolean;
   ignoreQuietHours?: boolean;
   nowMs?: number;
   trigger?: "idle_wakeup" | "manual_test";
@@ -3032,6 +3242,29 @@ export async function triggerDailyJournalShare(
       dayDate,
       journal: kernelStore.getDailyJournal(safeId, dayDate),
     };
+  }
+
+  // 7b. Shared ActivityScheduler anti-disturbance gate (before claiming lock / LLM / t2i)
+  if (!options.force || options.respectSchedulerCooldown === true) {
+    const gate = checkSharedActivitySchedulerGate({
+      personaId: safeId,
+      personasDir,
+      globalCfg: effectiveCfg,
+      channelId,
+      nowMs,
+      activityId: "daily_journal_share",
+      reason: "life_share",
+      ignoreQuietHours: Boolean(options.force && options.ignoreQuietHours),
+    });
+    if (!gate.allow) {
+      return {
+        status: "abstained",
+        reason: gate.reason,
+        dayDate,
+        channelId,
+        journal: kernelStore.getDailyJournal(safeId, dayDate),
+      };
+    }
   }
 
   // 8. Atomic daily execution claim (at most once per day)
@@ -3361,6 +3594,18 @@ export async function triggerDailyJournalShare(
       latestChat.updatedAt = deliveredIso;
       writeChatSessionAtomic(personaDir, latestChat);
       emitKernelInvalidation(kernelStore, safeId, "chat_updated");
+
+      syncDeliveredShareToActivityStore(safeId, personasDir, {
+        world: "qqbot",
+        channelId,
+        intentId: intent.id,
+        activityId: intent.activityId,
+        loopId: null,
+        title,
+        messagePreview: shareText,
+        adapterMessageId: delivery.adapterMessageId ?? null,
+        nowMs,
+      });
 
       return {
         status: "delivered",

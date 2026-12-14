@@ -4,7 +4,8 @@
 
 ## 当前治理
 
-- [项目状态](./STATUS.md) — `penguin_ema` 分支已上线 `@local/ema-beta` `v0.3.0`；进入 **S3-PK** 编码前需先建立 `S3_PK_EXECUTION_PLAN.md`
+- [项目状态](./STATUS.md)
+- [单一真实心智联合重构执行计划](./SINGLE_MIND_EXECUTION_PLAN.md) — 记忆、聊天、世界与日程系统联合重构（Phase 1–3） — `penguin_ema` 分支已上线 `@local/ema-beta` `v0.3.0`；进入 **S3-PK** 编码前需先建立 `S3_PK_EXECUTION_PLAN.md`
 - [RB2 v2.0 重基线执行台账](./RB2_EXECUTION_PLAN.md) — 已完成并取得独立 QA GO；S1 isolated zero-paid engineering 已获准
 - [RB2 世界—角色宪法 ADR](../design/rb2-world-actor-constitution-adr.md)
 - [RB2 Decision/Action 契约](../contracts/rb2/decision-action-contracts.md)

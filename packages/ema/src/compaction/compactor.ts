@@ -407,6 +407,7 @@ export class EmaMemoryCompactor {
       boundaryOptions?: BoundaryDetectorOptions;
     },
   ): Promise<CompactionRunResult> {
+    const turnCursor = (t: LiveConversationTurn): number => t.traceOrdinal ?? t.turnIndex;
     const sessionKey = options?.sessionKey || "default";
     const previousCursor = state.sessionTurnCursors[sessionKey] ?? 0;
     const startOrder = state.memoryIndex.length + 1;
@@ -455,7 +456,9 @@ export class EmaMemoryCompactor {
 
       state.memoryIndex.push(compacted.indexItem);
       newL0Items.push(compacted.indexItem);
-      newCursor = Math.max(newCursor, slice.endTurnIndex);
+      const sliceLastTurn = slice.turns[slice.turns.length - 1];
+      const sliceEndCursor = sliceLastTurn ? turnCursor(sliceLastTurn) : slice.endTurnIndex;
+      newCursor = Math.max(newCursor, sliceEndCursor);
       compactedTurnCount += slice.turns.length;
     }
 

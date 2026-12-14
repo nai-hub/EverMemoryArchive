@@ -39,12 +39,14 @@ export interface BoundaryDetectorOptions {
 /**
  * Slices uncompacted `LiveConversationTurn[]` (after `afterCursor`) into episodic windows.
  */
+const turnCursor = (t: LiveConversationTurn): number => t.traceOrdinal ?? t.turnIndex;
+
 export function sliceTurnsIntoEpisodicWindows(
   turns: LiveConversationTurn[],
   afterCursor = 0,
   options: BoundaryDetectorOptions = {},
 ): EpisodicWindowSlice[] {
-  const uncompacted = turns.filter((t) => t.turnIndex > afterCursor);
+  const uncompacted = turns.filter((t) => turnCursor(t) > afterCursor);
   if (uncompacted.length === 0) return [];
 
   const maxTurns = Math.max(1, options.maxTurnsPerWindow ?? 8);
@@ -100,8 +102,8 @@ export function sliceTurnsIntoEpisodicWindows(
       title,
       setting,
       boundaryReason: reason,
-      startTurnIndex: first.turnIndex,
-      endTurnIndex: last.turnIndex,
+      startTurnIndex: turnCursor(first),
+      endTurnIndex: turnCursor(last),
       turns: sliceTurns,
     });
   };

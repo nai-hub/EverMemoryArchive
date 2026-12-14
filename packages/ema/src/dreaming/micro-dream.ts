@@ -14,6 +14,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { EmaActivityStore } from "../activities/store.js";
 import type { OpenLoopKind } from "../activities/types.js";
 import {
   DEFAULT_COMMON_GROUND_DIMENSIONS,
@@ -727,6 +728,8 @@ export interface EmaMicroDreamConfig {
   d1SampleCount?: number;
   /** Minimum average Fact-Teacher score for D_1 acceptance (default: 80). */
   d1PassMinScore?: number;
+  /** Optional cap on unrolled L0 scenes rendered in AGENTS.md Section 7 (omit for full rendering). */
+  maxSection7L0Count?: number;
   /** Model override for single-model D_0 / D_1 (falls back to agent default if omitted). */
   model?: {
     provider?: string;
@@ -773,7 +776,14 @@ export interface EmaMicroDreamConfig {
     eventTimestampMs: number;
     extracted: ReadonlyArray<ExtractedOpenLoopDraft>;
     resolvedLoopIds: ReadonlyArray<string>;
+    updates?: ReadonlyArray<OpenLoopUpdateDraft>;
   }) => void;
+}
+
+export interface OpenLoopUpdateDraft {
+  loopId: string;
+  summary: string;
+  dueInMinutes?: number;
 }
 
 export interface ExtractedOpenLoopDraft {
@@ -799,6 +809,7 @@ export interface MicroDreamD0Result {
   newSceneItem?: SceneMemoryIndexItem;
   extractedOpenLoops?: ExtractedOpenLoopDraft[];
   resolvedLoopIds?: string[];
+  updatedOpenLoops?: OpenLoopUpdateDraft[];
   indexBytesBefore: number;
   indexBytesAfter: number;
   agentsMdSynced: boolean;
@@ -897,6 +908,7 @@ export class EmaMicroDreamEngine {
     model?: EmaMicroDreamConfig["model"];
     d0ExecutionMode: "fork" | "incremental";
     d0Model?: EmaMicroDreamConfig["d0Model"];
+    maxSection7L0Count?: number;
   };
 
   public readonly client: PenguinServerLLMClient;
@@ -949,6 +961,11 @@ export class EmaMicroDreamEngine {
       model: config.model,
       d0ExecutionMode: config.d0ExecutionMode ?? "fork",
       d0Model: config.d0Model,
+      ...(typeof config.maxSection7L0Count === "number" &&
+      Number.isInteger(config.maxSection7L0Count) &&
+      config.maxSection7L0Count >= 0
+        ? { maxSection7L0Count: config.maxSection7L0Count }
+        : {}),
     };
 
     this.client = options?.client || new PenguinServerLLMClient();
@@ -1025,12 +1042,13 @@ export class EmaMicroDreamEngine {
       },
     );
 
+    const turnCursor = (t: LiveConversationTurn): number => t.traceOrdinal ?? t.turnIndex;
     const canonicalSessionId = snapshot.sessionId || routeSessionId;
     const lastCursor =
       state.sessionTurnCursors[canonicalSessionId] ??
       state.sessionTurnCursors[routeSessionId] ??
       0;
-    const newTurns = snapshot.turns.filter((t) => t.turnIndex > lastCursor);
+    const newTurns = snapshot.turns.filter((t) => turnCursor(t) > lastCursor);
     if (newTurns.length === 0) {
       return {
         status: "no_work",
@@ -1047,11 +1065,33 @@ export class EmaMicroDreamEngine {
       };
     }
 
+    const hasUserInbound = newTurns.some((t) => t.turnSource !== "proactive_outbound");
+    const hasProactiveOutboundContent = newTurns.some(
+      (t) => t.turnSource === "proactive_outbound" && Boolean(t.actionText?.trim()),
+    );
+    if (!hasUserInbound && !hasProactiveOutboundContent) {
+      return {
+        status: "no_work",
+        skipped: true,
+        reason: "no_user_inbound_or_outbound_content",
+        routeSessionId: canonicalSessionId,
+        usedFork: false,
+        archivedTurnsCount: 0,
+        indexBytesBefore,
+        indexBytesAfter: indexBytesBefore,
+        agentsMdSynced: false,
+        d1Triggered: false,
+        metrics: emptyMetrics(),
+      };
+    }
+
     const firstTurn = newTurns[0];
     const lastTurn = newTurns[newTurns.length - 1];
     // Deterministic idempotent sceneId independent of `state.memoryIndex.length`
     const sessionTag = canonicalSessionId.replace(/[^a-zA-Z0-9_-]/g, "").slice(-8) || "live";
-    const sceneId = `live_${sessionTag}_${firstTurn.turnIndex}_${lastTurn.turnIndex}`;
+    const firstCursor = turnCursor(firstTurn);
+    const lastCursorValue = turnCursor(lastTurn);
+    const sceneId = `live_${sessionTag}_${firstCursor}_${lastCursorValue}`;
     const archiveId = `arc_${sceneId}`;
     const nextOrder =
       state.memoryIndex.reduce((max, item) => Math.max(max, item.order || 0), 0) + 1;
@@ -1126,7 +1166,7 @@ export class EmaMicroDreamEngine {
       existingOpenLoops.length > 0
         ? [
             ``,
-            `【当前该频道未闭合事件（如本组对话已明确完成/取消/答复结果，请把其 id 填入 resolvedLoopIds）】`,
+            `【当前该频道未闭合事件（如本组对话已明确完成/取消/答复结果，请把其 id 填入 resolvedLoopIds；若只是情况有微调，请填入 updates 更新它）】`,
             ...existingOpenLoops.map((l) => `- [${l.id}] ${l.title}: ${l.summary}`),
           ].join("\n")
         : "";
@@ -1134,9 +1174,15 @@ export class EmaMicroDreamEngine {
     const d0Prompt = singleExplicitScope
       ? [
           `[EMA 后台微做梦 D_0 — 仅整理记忆索引，严禁调用任何工具或发送消息]`,
-          `你刚刚处理完一组新消息（回合 ${firstTurn.turnIndex}..${lastTurn.turnIndex}，频道：${primaryChannel}，冷归档指针：${archiveRef}）。`,
+          `你刚刚处理完一组新消息（回合 ${firstCursor}..${lastCursorValue}，频道：${primaryChannel}，冷归档指针：${archiveRef}）。`,
           `请以「${this.config.targetCharacter}」的第一人称视角，把刚刚这组新互动浓缩成一条极简、高信息密度的 Memory Index 项，要求保留所有关键事实、人物/频道上下文、时间约定、更正与情绪变化，绝不编造；提到关系主角时保持与人设一致的称呼（优先用「${state.protagonistName || "主人"}」，不要生硬改叫「对方」）。`,
           `同时仅基于下方【本组新增轨迹摘要】判断是否有值得后续跟进的「未闭合事件（openLoops）」（没有则填空数组，绝不要混入其他频道的历史）：既包含显式承诺（如「这就去淘歌」，dueInMinutes 填 3~10），也包含低门槛状态关怀（如 ${state.protagonistName || "主人"} 发了「[睡觉觉]/好困/好累/去忙一会儿」，可记 1 条 60~150 分钟后的温柔回访点，方便之后轻声问候）。`,
+          `已经在【当前该频道未闭合事件】中列出的旧牵挂，若只是情况有微调，请填 updates（[{"loopId":"...","summary":"更新后的背景摘要","dueInMinutes":60}]）更新它，**严禁在 openLoops 里重复再写一条**；若已明确完成/取消/收到答复，请把 id 填入 resolvedLoopIds。`,
+          ...(hasUserInbound
+            ? []
+            : [
+                `（注：本组轨迹仅为你主动发出的外部消息、没有用户新入站回复；如刚在主动消息中完成了旧牵挂可填入 resolvedLoopIds 或 updates，但 openLoops 必须留空数组 []。）`,
+              ]),
           `若对话中存在明确的行动约定/明日计划（如「周日出门看风景回来分享」「明早去买蟹」），设 loopKind: "action_commitment"、dayOffset（0=今天, 1=明天, 2..7）、placeHint（如 "outdoor_scenery" / "coast" / "bookshop" 等，可选 actionHint 与 dedupKey）与 notifyOnComplete: true；其余日常关怀沿用 loopKind: "care_followup" + dueInMinutes。`,
           `另外可选提取三项轻社交沉淀（没有就留空，绝不硬凑）：`,
           `- softThreads：随口提过的偏好、正在忙的事、有趣小梗（供之后自然回响，不是硬承诺）；`,
@@ -1148,11 +1194,11 @@ export class EmaMicroDreamEngine {
           existingLoopsHint,
           ``,
           `请严格输出纯 JSON（不要多余文本）：`,
-          `{"title":"12字以内短标题","summary":"120字以内高密度摘要","innerOSArc":"60字以内内心情绪变化","keyFacts":["关键事实/约定/偏好1"],"openLoops":[{"title":"10字以内钩子","summary":"一句具体背景","dueInMinutes":5}],"resolvedLoopIds":[],"softThreads":[{"topic":"短主题","context":"一句背景"}],"commonGroundUpdates":[{"dimension":"维度名","summary":"一句具体了解"}],"chemistryLesson":""}`,
+          `{"title":"12字以内短标题","summary":"120字以内高密度摘要","innerOSArc":"60字以内内心情绪变化","keyFacts":["关键事实/约定/偏好1"],"openLoops":[{"title":"10字以内钩子","summary":"一句具体背景","dueInMinutes":5}],"updates":[{"loopId":"已有事件id","summary":"更新后的背景摘要","dueInMinutes":60}],"resolvedLoopIds":[],"softThreads":[{"topic":"短主题","context":"一句背景"}],"commonGroundUpdates":[{"dimension":"维度名","summary":"一句具体了解"}],"chemistryLesson":""}`,
         ].join("\n")
       : [
           `[EMA 后台微做梦 D_0 — 仅整理记忆索引，严禁调用任何工具或发送消息]`,
-          `你刚刚处理完一组新消息（回合 ${firstTurn.turnIndex}..${lastTurn.turnIndex}，频道：${channels.join(", ") || "direct"}，冷归档指针：${archiveRef}）。`,
+          `你刚刚处理完一组新消息（回合 ${firstCursor}..${lastCursorValue}，频道：${channels.join(", ") || "direct"}，冷归档指针：${archiveRef}）。`,
           `请以「${this.config.targetCharacter}」的第一人称视角，把刚刚这组新互动浓缩成一条极简、高信息密度的 Memory Index 项，要求保留所有关键事实、人物/频道上下文、时间约定、更正与情绪变化，绝不编造。`,
           ``,
           `【本组新增轨迹摘要】`,
@@ -1196,6 +1242,7 @@ export class EmaMicroDreamEngine {
     let keyFacts: string[] = [];
     let extractedOpenLoops: ExtractedOpenLoopDraft[] = [];
     let resolvedLoopIds: string[] = [];
+    let updatedOpenLoops: OpenLoopUpdateDraft[] = [];
     let extractedSoftThreads: Array<{ topic: string; context: string; updatedAt: string }> = [];
     let extractedCommonGround: Array<{ dimension: string; summary: string; updatedAt: string }> = [];
     let chemistryLesson = "";
@@ -1207,6 +1254,7 @@ export class EmaMicroDreamEngine {
         innerOSArc?: unknown;
         keyFacts?: unknown;
         openLoops?: unknown;
+        updates?: unknown;
         resolvedLoopIds?: unknown;
         softThreads?: unknown;
         commonGroundUpdates?: unknown;
@@ -1284,11 +1332,47 @@ export class EmaMicroDreamEngine {
           })
           .slice(0, 4);
       }
+      // Hard gate: proactive-only batches (no user inbound reply) never spawn new openLoops (prevents self-duplication).
+      if (!hasUserInbound) {
+        extractedOpenLoops = [];
+      }
+      const validExistingLoopIds = new Set(existingOpenLoops.map((l) => l.id));
       if (singleExplicitScope && Array.isArray(parsed?.resolvedLoopIds)) {
-        const validIds = new Set(existingOpenLoops.map((l) => l.id));
         resolvedLoopIds = parsed.resolvedLoopIds
           .map((id) => String(id || "").trim())
-          .filter((id) => validIds.has(id));
+          .filter((id) => validExistingLoopIds.has(id));
+      }
+      if (singleExplicitScope && Array.isArray(parsed?.updates)) {
+        const seenUpdateLoopIds = new Set<string>();
+        updatedOpenLoops = parsed.updates
+          .filter(
+            (item: any) =>
+              item &&
+              typeof item === "object" &&
+              typeof item.loopId === "string" &&
+              validExistingLoopIds.has(item.loopId.trim()) &&
+              typeof item.summary === "string" &&
+              item.summary.trim().length > 0,
+          )
+          .map((item: any): OpenLoopUpdateDraft => {
+            const loopId = String(item.loopId).trim();
+            const summary = String(item.summary).trim().slice(0, 300);
+            const hasDue =
+              typeof item.dueInMinutes === "number" &&
+              Number.isFinite(item.dueInMinutes) &&
+              item.dueInMinutes > 0;
+            return {
+              loopId,
+              summary,
+              ...(hasDue ? { dueInMinutes: Math.min(item.dueInMinutes, 14 * 24 * 60) } : {}),
+            };
+          })
+          .filter((item) => {
+            if (seenUpdateLoopIds.has(item.loopId)) return false;
+            seenUpdateLoopIds.add(item.loopId);
+            return true;
+          })
+          .slice(0, 4);
       }
       if (Array.isArray(parsed?.softThreads)) {
         const nowIso = new Date().toISOString();
@@ -1380,7 +1464,9 @@ export class EmaMicroDreamEngine {
     if (
       singleExplicitScope &&
       this.onOpenLoopsExtracted &&
-      (extractedOpenLoops.length > 0 || resolvedLoopIds.length > 0)
+      (extractedOpenLoops.length > 0 ||
+        resolvedLoopIds.length > 0 ||
+        updatedOpenLoops.length > 0)
     ) {
       const parsedEventMs = Date.parse(lastTurn.timestamp);
       const eventTimestampMs = Number.isFinite(parsedEventMs) ? parsedEventMs : Date.now();
@@ -1393,6 +1479,7 @@ export class EmaMicroDreamEngine {
         eventTimestampMs,
         extracted: extractedOpenLoops,
         resolvedLoopIds,
+        ...(updatedOpenLoops.length > 0 ? { updates: updatedOpenLoops } : {}),
       });
     }
 
@@ -1408,7 +1495,10 @@ export class EmaMicroDreamEngine {
         ];
         const nextCursors = {
           ...latest.sessionTurnCursors,
-          [canonicalSessionId]: lastTurn.turnIndex,
+          [canonicalSessionId]: Math.max(
+            latest.sessionTurnCursors[canonicalSessionId] ?? 0,
+            lastCursorValue,
+          ),
         };
         let nextPlaybook = Array.isArray(latest.relationshipPlaybook)
           ? [...latest.relationshipPlaybook]
@@ -1523,6 +1613,7 @@ export class EmaMicroDreamEngine {
       newSceneItem,
       ...(extractedOpenLoops.length > 0 ? { extractedOpenLoops } : {}),
       ...(resolvedLoopIds.length > 0 ? { resolvedLoopIds } : {}),
+      ...(updatedOpenLoops.length > 0 ? { updatedOpenLoops } : {}),
       indexBytesBefore,
       indexBytesAfter,
       agentsMdSynced,
@@ -1886,6 +1977,9 @@ export class EmaMicroDreamEngine {
       protagonistName: state.protagonistName,
       appDataDir: this.config.appDataDir,
       ...(this.config.personaTomlPath ? { personaTomlPath: this.config.personaTomlPath } : {}),
+      ...(this.config.maxSection7L0Count !== undefined
+        ? { maxSection7L0Count: this.config.maxSection7L0Count }
+        : {}),
     });
   }
 }
@@ -2369,4 +2463,177 @@ export class EmaMicroDreamCoordinator {
       this.idleTimer = null;
     }
   }
+}
+
+export interface NoiseMemoryRemediationReport {
+  dryRun: boolean;
+  scannedCount: number;
+  removedCount: number;
+  removedSceneIds: string[];
+  preservedRolledUpCount: number;
+  preservedL1Count: number;
+}
+
+const MEMORY_SILENT_COOLDOWN_NOISE_RE =
+  /(?:空闲唤醒|静默期|静默中|静默清晨|冷却(?:期|中|约|还有|剩余)\s*\d+\s*分钟|冷却(?:期|中)|cooldown_active|不能主动发消息|无法出声|静默拦住)/i;
+const MEMORY_REAL_INTERACTION_SIGNAL_RE =
+  /(?:主人问|主人夸|主人说|主人发来|主人主动|拍景|约定|答应|action_commitment)/i;
+
+function isPureNoiseMemoryItem(item: SceneMemoryIndexItem): boolean {
+  if (item.rolledUpIntoEpochId) return false;
+  const text = [
+    item.title || "",
+    item.summary || "",
+    ...(Array.isArray(item.keyFacts) ? item.keyFacts : []),
+  ].join(" ");
+  return (
+    MEMORY_SILENT_COOLDOWN_NOISE_RE.test(text) &&
+    !MEMORY_REAL_INTERACTION_SIGNAL_RE.test(text)
+  );
+}
+
+/**
+ * Auditable remediation for pure internal silent/cooldown noise entries in unrolled L0 `memoryIndex`.
+ * Defaults to `dryRun: true` (read-only audit, zero writes). Never touches `l1MemoryIndex`,
+ * rolled-up L0 entries, `sessionTurnCursors`, or `personality`.
+ */
+export function remediateNoiseMemoryIndex(options: {
+  statePath: string;
+  dryRun?: boolean;
+}): NoiseMemoryRemediationReport {
+  const dryRun = options.dryRun ?? true;
+  if (!fs.existsSync(options.statePath)) {
+    return {
+      dryRun,
+      scannedCount: 0,
+      removedCount: 0,
+      removedSceneIds: [],
+      preservedRolledUpCount: 0,
+      preservedL1Count: 0,
+    };
+  }
+
+  const parsed = JSON.parse(
+    fs.readFileSync(options.statePath, "utf8"),
+  ) as Partial<CompanionCognitiveState>;
+  const analyze = (stateObj: Partial<CompanionCognitiveState>): {
+    scannedCount: number;
+    removedSceneIds: string[];
+    preservedRolledUpCount: number;
+    preservedL1Count: number;
+  } => {
+    const allL0 = Array.isArray(stateObj?.memoryIndex) ? stateObj.memoryIndex : [];
+    const l1Count = Array.isArray(stateObj?.l1MemoryIndex) ? stateObj.l1MemoryIndex.length : 0;
+    const unrolledL0 = allL0.filter((item) => !item.rolledUpIntoEpochId);
+    const rolledUpCount = allL0.length - unrolledL0.length;
+    const removedSceneIds = unrolledL0
+      .filter(isPureNoiseMemoryItem)
+      .map((item) => item.sceneId);
+    return {
+      scannedCount: unrolledL0.length,
+      removedSceneIds,
+      preservedRolledUpCount: rolledUpCount,
+      preservedL1Count: l1Count,
+    };
+  };
+
+  if (dryRun) {
+    const report = analyze(parsed);
+    return {
+      dryRun: true,
+      scannedCount: report.scannedCount,
+      removedCount: report.removedSceneIds.length,
+      removedSceneIds: report.removedSceneIds,
+      preservedRolledUpCount: report.preservedRolledUpCount,
+      preservedL1Count: report.preservedL1Count,
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || !parsed.personality) {
+    const report = analyze(parsed || {});
+    return {
+      dryRun: false,
+      scannedCount: report.scannedCount,
+      removedCount: 0,
+      removedSceneIds: [],
+      preservedRolledUpCount: report.preservedRolledUpCount,
+      preservedL1Count: report.preservedL1Count,
+    };
+  }
+
+  const { result } = mutateCognitiveStateAtomic(
+    options.statePath,
+    parsed as CompanionCognitiveState,
+    (latest) => {
+      const report = analyze(latest);
+      if (report.removedSceneIds.length === 0) {
+        return {
+          nextState: latest,
+          result: {
+            dryRun: false,
+            scannedCount: report.scannedCount,
+            removedCount: 0,
+            removedSceneIds: [] as string[],
+            preservedRolledUpCount: report.preservedRolledUpCount,
+            preservedL1Count: report.preservedL1Count,
+          },
+        };
+      }
+      const removeSet = new Set(report.removedSceneIds);
+      const nextMemoryIndex = latest.memoryIndex.filter(
+        (item) => Boolean(item.rolledUpIntoEpochId) || !removeSet.has(item.sceneId),
+      );
+      return {
+        nextState: {
+          ...latest,
+          memoryIndex: nextMemoryIndex,
+        },
+        result: {
+          dryRun: false,
+          scannedCount: report.scannedCount,
+          removedCount: report.removedSceneIds.length,
+          removedSceneIds: report.removedSceneIds,
+          preservedRolledUpCount: report.preservedRolledUpCount,
+          preservedL1Count: report.preservedL1Count,
+        },
+      };
+    },
+  );
+  return result;
+}
+
+/**
+ * Combined, isolated, idempotent remediation across `activities.sqlite` duplicate care loops
+ * and `cognitive-state.json` unrolled L0 silent/cooldown noise entries. Defaults to `dryRun: true`.
+ */
+export function remediateDuplicateOpenLoopsAndNoiseMemory(options: {
+  activitiesDbPath: string;
+  statePath: string;
+  dryRun?: boolean;
+  nowMs?: number;
+}): {
+  dryRun: boolean;
+  memory: NoiseMemoryRemediationReport;
+  openLoops: ReturnType<EmaActivityStore["remediateDuplicateCareLoops"]>;
+} {
+  const dryRun = options.dryRun ?? true;
+  const store = new EmaActivityStore(options.activitiesDbPath);
+  let openLoops: ReturnType<EmaActivityStore["remediateDuplicateCareLoops"]>;
+  try {
+    openLoops = store.remediateDuplicateCareLoops({
+      dryRun,
+      ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    });
+  } finally {
+    store.dispose();
+  }
+  const memory = remediateNoiseMemoryIndex({
+    statePath: options.statePath,
+    dryRun,
+  });
+  return {
+    dryRun,
+    memory,
+    openLoops,
+  };
 }

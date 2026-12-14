@@ -38,6 +38,7 @@ import type {
   EmaActivityContribution,
   OpenLoopRecord,
   ProactiveIntent,
+  ProactiveMomentKind,
   ProactiveMomentSelection,
   QuietPolicyConfig,
   QuietPolicyDecision,
@@ -690,6 +691,10 @@ export interface ActivitySchedulerOptions {
   deliverIntent?: (intent: ProactiveIntent) => Promise<DeliverIntentOutcome>;
   /** Hook invoked on startup (if inside quiet hours) and whenever quiet/sleep hours start or end. */
   onQuietHoursTransition?: (event: { inQuietHours: boolean; nowMs: number; isInitialStart: boolean }) => void | Promise<void>;
+  /** Optional unified external proactive gate invoked when local quiet policy allows proactive delivery. */
+  externalProactiveGate?: (nowMs: number) => { allow: boolean; reason?: string };
+  /** Optional callback invoked after a proactive delivery commits in non-read-only actor-session wakeups. */
+  onExternalProactiveDelivered?: (event: { momentKind: ProactiveMomentKind; nowMs: number }) => void;
   /** Clock override for deterministic unit testing. */
   now?: () => number;
 }
@@ -756,6 +761,11 @@ export class EmaActivityScheduler {
   private readonly runIdleWakeupInActorSession?: (
     input: IdleWakeupActorSessionInput,
   ) => Promise<IdleWakeupActorSessionOutcome>;
+  private readonly externalProactiveGate?: (nowMs: number) => { allow: boolean; reason?: string };
+  private readonly onExternalProactiveDelivered?: (event: {
+    momentKind: ProactiveMomentKind;
+    nowMs: number;
+  }) => void;
   private readonly now: () => number;
   private readonly random?: () => number;
 
@@ -801,6 +811,8 @@ export class EmaActivityScheduler {
     this.onQuietHoursTransition = options.onQuietHoursTransition;
     this.deliverIntent = options.deliverIntent;
     this.runIdleWakeupInActorSession = options.runIdleWakeupInActorSession;
+    this.externalProactiveGate = options.externalProactiveGate;
+    this.onExternalProactiveDelivered = options.onExternalProactiveDelivered;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random;
   }
@@ -1084,8 +1096,10 @@ export class EmaActivityScheduler {
         }
       }
 
-      // Read-only ticks (`dryRun` / `preview`) MUST NOT mutate DB (`expireStaleOpenLoops`, counters, journal, deliveries).
-      const expiredLoopsCount = readOnly ? 0 : this.store.expireStaleOpenLoops(startMs);
+      // Read-only ticks (`dryRun` / `preview`) MUST NOT mutate DB (`expireStaleOpenLoops`, `pruneStaleCareLoops`, counters, journal, deliveries).
+      const expiredLoopsCount = readOnly
+        ? 0
+        : this.store.expireStaleOpenLoops(startMs) + this.store.pruneStaleCareLoops(startMs);
       const timeParts = getLocalTimeParts(startMs, this.policy.timeZone);
       const configuredRoute = this.pinnedRoute || options?.targetRoute;
       const initialStats = this.store.getDeliveryStats(
@@ -1154,7 +1168,7 @@ export class EmaActivityScheduler {
           diaryNote: "",
           reason: "actor_session_idle_wakeup",
         };
-        const policyDecision = evaluateQuietPolicy({
+        let policyDecision = evaluateQuietPolicy({
           intent: probeIntent,
           nowMs: startMs,
           sentTodayCount: initialStats.personaSentTodayCount,
@@ -1186,6 +1200,17 @@ export class EmaActivityScheduler {
             delivered: false,
             expiredLoopsCount,
           };
+        }
+
+        if (policyDecision.allow) {
+          const gateRes = this.externalProactiveGate?.(startMs);
+          if (gateRes && gateRes.allow === false) {
+            policyDecision = {
+              allow: false,
+              action: "record_as_diary_only",
+              reason: gateRes.reason || "external_proactive_gate_blocked",
+            };
+          }
         }
 
         const socialCtx = this.getCognitiveSocialContext?.() ?? {};
@@ -1273,6 +1298,14 @@ export class EmaActivityScheduler {
               nowMs: finishedAtMs,
             });
             journalEntry = committed.journalEntry;
+            try {
+              this.onExternalProactiveDelivered?.({
+                momentKind: selectedMoment.kind,
+                nowMs: finishedAtMs,
+              });
+            } catch {
+              // Non-fatal external notification failure
+            }
           }
           this.tickCount += 1;
           this.lastTick = {

@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
@@ -8,6 +9,9 @@ import {
   trainFromConfig,
   managePersonaFromConfig,
   PenguinServerLLMClient,
+  printEmaCliUsage,
+  runEmaCli,
+  USE_EMA_WORLD_ROUTE_PREFIX,
   type LlmCallOptions,
   type LlmCompletionResult,
 } from "../src/index.js";
@@ -240,5 +244,241 @@ describe("Unified Single-TOML Training, Washing & Persona CLI", () => {
     );
     expect(washOut).toContain("EMA Dataset Washer (Single-TOML)");
     expect(washOut).toContain("Washed Scenes:     1");
+  });
+});
+
+describe("ema world kernel <status|move|interact> CLI", () => {
+  const disposables: Array<() => Promise<void> | void> = [];
+  let savedPenguinHome: string | undefined;
+  let savedPenguinApiUrl: string | undefined;
+  let savedPenguinApiToken: string | undefined;
+
+  beforeEach(() => {
+    savedPenguinHome = process.env.PENGUIN_HOME;
+    savedPenguinApiUrl = process.env.PENGUIN_API_URL;
+    savedPenguinApiToken = process.env.PENGUIN_API_TOKEN;
+    delete process.env.PENGUIN_HOME;
+    delete process.env.PENGUIN_API_URL;
+    delete process.env.PENGUIN_API_TOKEN;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (savedPenguinHome === undefined) delete process.env.PENGUIN_HOME;
+    else process.env.PENGUIN_HOME = savedPenguinHome;
+    if (savedPenguinApiUrl === undefined) delete process.env.PENGUIN_API_URL;
+    else process.env.PENGUIN_API_URL = savedPenguinApiUrl;
+    if (savedPenguinApiToken === undefined) delete process.env.PENGUIN_API_TOKEN;
+    else process.env.PENGUIN_API_TOKEN = savedPenguinApiToken;
+    while (disposables.length > 0) {
+      const fn = disposables.pop()!;
+      await fn();
+    }
+  });
+
+  it("documents ema world kernel <status|move|interact> in CLI usage help", () => {
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    });
+    printEmaCliUsage();
+    expect(logs.join("\n")).toContain(
+      "ema world kernel <status|move|interact> [--persona <id>] [--place <placeId>] [--object <objectId>] [--note <text>] [--url <url>]",
+    );
+  });
+
+  it("dispatches status/move/interact to /world/kernel/* with compact & --raw JSON output and rejects invalid inputs", async () => {
+    const requests: Array<{
+      method: string;
+      url: string;
+      auth: string;
+      body: unknown;
+    }> = [];
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const parsedBody = rawBody ? JSON.parse(rawBody) : undefined;
+        requests.push({
+          method: req.method || "",
+          url: req.url || "",
+          auth: req.headers.authorization || "",
+          body: parsedBody,
+        });
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        if (req.url?.startsWith("/world/kernel/status")) {
+          res.end(JSON.stringify({ ok: true, locationId: "home-living-room", enabled: true }));
+          return;
+        }
+        if (req.url === "/world/kernel/move") {
+          res.end(JSON.stringify({ ok: true, movedTo: parsedBody?.targetLocationId }));
+          return;
+        }
+        if (req.url === "/world/kernel/interact") {
+          res.end(JSON.stringify({ ok: true, objectId: parsedBody?.objectId }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: "not_found" }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    disposables.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    });
+
+    // 1. status with --persona -> compact single-line JSON
+    await runEmaCli(["world", "kernel", "status", "--persona", "atori", "--url", baseUrl]);
+    expect(requests.at(-1)).toMatchObject({
+      method: "GET",
+      url: "/world/kernel/status?persona=atori",
+    });
+    expect(logs.at(-1)).toBe(JSON.stringify({ ok: true, locationId: "home-living-room", enabled: true }));
+
+    // 2. status without --persona + --raw -> pretty JSON
+    await runEmaCli(["world", "kernel", "status", "--url", baseUrl, "--raw"]);
+    expect(requests.at(-1)).toMatchObject({
+      method: "GET",
+      url: "/world/kernel/status",
+    });
+    expect(logs.at(-1)).toBe(
+      JSON.stringify({ ok: true, locationId: "home-living-room", enabled: true }, null, 2),
+    );
+
+    // 3. move with --place and --note
+    await runEmaCli([
+      "world",
+      "kernel",
+      "move",
+      "--persona",
+      "atori",
+      "--place",
+      "lighthouse-square",
+      "--note",
+      "去灯塔广场看看海风",
+      "--url",
+      baseUrl,
+    ]);
+    expect(requests.at(-1)).toMatchObject({
+      method: "POST",
+      url: "/world/kernel/move",
+      body: {
+        personaId: "atori",
+        targetLocationId: "lighthouse-square",
+        note: "去灯塔广场看看海风",
+      },
+    });
+
+    // 4. move with --to alias
+    await runEmaCli(["world", "kernel", "move", "--to", "bookshop", "--url", baseUrl]);
+    expect(requests.at(-1)).toMatchObject({
+      method: "POST",
+      url: "/world/kernel/move",
+      body: { targetLocationId: "bookshop" },
+    });
+
+    // 5. interact with --object and --note
+    await runEmaCli([
+      "world",
+      "kernel",
+      "interact",
+      "--persona",
+      "atori",
+      "--object",
+      "obj:piano",
+      "--note",
+      "轻轻试弹一段旋律",
+      "--url",
+      baseUrl,
+    ]);
+    expect(requests.at(-1)).toMatchObject({
+      method: "POST",
+      url: "/world/kernel/interact",
+      body: {
+        personaId: "atori",
+        objectId: "obj:piano",
+        note: "轻轻试弹一段旋律",
+      },
+    });
+
+    // 6. Fail-closed validations MUST reject before making any HTTP requests
+    const countBefore = requests.length;
+    await expect(
+      runEmaCli(["world", "kernel", "move", "--place", "private-storage", "--url", baseUrl]),
+    ).rejects.toThrow(/private-storage/i);
+    await expect(
+      runEmaCli(["world", "kernel", "move", "--place", "PRIVATE-STORAGE", "--url", baseUrl]),
+    ).rejects.toThrow(/private-storage/i);
+    await expect(
+      runEmaCli(["world", "kernel", "move", "--place", "   ", "--url", baseUrl]),
+    ).rejects.toThrow(/--place/);
+    await expect(
+      runEmaCli(["world", "kernel", "interact", "--url", baseUrl]),
+    ).rejects.toThrow(/--object/);
+    await expect(
+      runEmaCli(["world", "kernel", "--url", baseUrl]),
+    ).rejects.toThrow(/status | move | interact/);
+    await expect(
+      runEmaCli(["world", "kernel", "bogus", "--url", baseUrl]),
+    ).rejects.toThrow(/status | move | interact/);
+    expect(requests).toHaveLength(countBefore);
+  });
+
+  it("forwards Authorization Bearer token when connecting to discovered hosted World Hub", async () => {
+    const tmpRoot = fs.mkdtempSync("/tmp/ema-world-kernel-auth-");
+    disposables.push(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    process.env.PENGUIN_HOME = tmpRoot;
+
+    const seen: Array<{ method: string; url: string; auth: string }> = [];
+    const expectedToken = "kernel-hub-secret-token";
+    const prefix = USE_EMA_WORLD_ROUTE_PREFIX;
+
+    const server = http.createServer((req, res) => {
+      seen.push({
+        method: req.method || "",
+        url: req.url || "",
+        auth: req.headers.authorization || "",
+      });
+      if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+        res.statusCode = 401;
+        res.end("unauthorized");
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      if (req.url === `${prefix}/world/routes`) {
+        res.end(JSON.stringify({ routes: [] }));
+        return;
+      }
+      if (req.url === `${prefix}/world/kernel/status?persona=atori`) {
+        res.end(JSON.stringify({ ok: true, personaId: "atori" }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    disposables.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+
+    fs.writeFileSync(path.join(tmpRoot, "server.lock"), JSON.stringify({ host: "127.0.0.1", port }), "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "api-token"), expectedToken, "utf8");
+
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    await runEmaCli(["world", "kernel", "status", "--persona", "atori"]);
+
+    const kernelHit = seen.find((r) => r.url === `${prefix}/world/kernel/status?persona=atori`);
+    expect(kernelHit).toBeDefined();
+    expect(kernelHit?.auth).toBe(`Bearer ${expectedToken}`);
   });
 });
