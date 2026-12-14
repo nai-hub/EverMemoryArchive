@@ -1,0 +1,24 @@
+{
+  "id": "midnight-bakery_backdrop",
+  "name": {
+    "zh": "暖灯面包房",
+    "en": "Warm Bakery"
+  },
+  "type": "decor",
+  "parts": [
+    {
+      "id": "backdrop",
+      "z": -1000,
+      "sprite": {
+        "src": "midnight-bakery-bg.png",
+        "rect": [
+          0,
+          0,
+          1000,
+          563
+        ]
+      }
+    }
+  ],
+  "locked": true
+}

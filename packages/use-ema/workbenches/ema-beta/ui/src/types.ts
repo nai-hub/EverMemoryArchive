@@ -130,6 +130,10 @@ export interface ChatMessageItem {
   at?: string;
   timestamp?: string;
   model?: string;
+  world?: string;
+  channel?: string;
+  senderId?: string;
+  senderName?: string;
 }
 
 export interface ChatSessionState {
@@ -460,4 +464,256 @@ export interface AppState {
   budget: BudgetSummaryPayload | null;
   budgetMode: string;
   activitySummary: Record<string, unknown> | null;
+}
+
+export type DailyJournalStatus = "planned" | "generating" | "delivered" | "skipped" | "failed";
+
+export interface DailyJournalEntry {
+  personaId: string;
+  dayDate: string;
+  scheduledMinute: number;
+  status: DailyJournalStatus | string;
+  title?: string | null;
+  storyText?: string | null;
+  imageFile?: string | null;
+  costUsd?: number | null;
+  channelId?: string | null;
+  reason?: string | null;
+  deliveredAtMs?: number | null;
+  updatedAtMs?: number | null;
+}
+
+export interface DailyJournalImageGenSummary {
+  enabled: boolean;
+  todayUsd: number;
+  countToday: number;
+  maxPerDay: number;
+  dailyCapUsd: number;
+  unitCostUsd: number;
+  monthUsd?: number;
+  monthlyCapUsd?: number;
+  dailyRemainingUsd?: number;
+  monthlyRemainingUsd?: number;
+  dailyPercent?: number;
+  monthPercent?: number;
+  dailyCapped?: boolean;
+  monthlyCapped?: boolean;
+  countCapped?: boolean;
+}
+
+export interface DailyJournalPayload {
+  ok: boolean;
+  personaId: string;
+  todayDate: string;
+  todayJournal: DailyJournalEntry | null;
+  journals: DailyJournalEntry[];
+  imageGenSummary: DailyJournalImageGenSummary;
+}
+
+export interface TopologyUpdatePatch {
+  connect?: [string, string];
+  disconnect?: [string, string];
+  positions?: Record<string, [number, number]>;
+  resetLayout?: boolean;
+}
+
+export interface WorldRegionSummary {
+  regionId: string;
+  name: string;
+  description: string;
+  stylePromptPrefix?: string;
+  weatherBias?: string;
+  overworldX: number;
+  overworldY: number;
+  sortOrder: number;
+  places?: KernelPlaceSummary[];
+  slots?: WorldSlotItem[];
+  discoverableSlots?: WorldSlotItem[];
+  affinityScore?: number;
+}
+
+export interface WorldSlotItem {
+  slotId: string;
+  regionId: string;
+  label: string;
+  slotType: "preset" | "expansion" | "town_lot" | string;
+  overworldX: number;
+  overworldY: number;
+  anchorPlaceId: string;
+  presetPlaceId: string | null;
+  occupiedPlaceId: string | null;
+  occupiedByPersonaId: string | null;
+  status: "locked" | "available" | "occupied" | string;
+  teaser: string;
+}
+
+export interface PresetPlaceCatalogItem {
+  placeId: string;
+  slotId: string;
+  regionId: string;
+  scope: string;
+  name: string;
+  kind: string;
+  description: string;
+  teaser: string;
+  unlockStoryHint: string;
+  tags: string[];
+  presetObjects?: Array<{
+    objectId: string;
+    name: string;
+    description: string;
+    stateText: string;
+  }>;
+  presetActions?: Array<{
+    actionId: string;
+    title: string;
+    posture: string;
+    animId?: string;
+  }>;
+  unlockRule: {
+    matchActionIds?: string[];
+    matchLocationIds?: string[];
+    bilibiliKeywords?: string[];
+    journalKeywords?: string[];
+    targetCount: number;
+  };
+}
+
+export interface ExplorationProgressItem {
+  personaId: string;
+  targetId: string;
+  regionId: string;
+  progressCount: number;
+  targetCount: number;
+  affinityScore: number;
+  lastSignalSource: string;
+  evidenceSummary: string;
+  unlockedAt: number | null;
+  updatedAt: number;
+}
+
+export interface OverworldResidentItem {
+  personaId: string;
+  name: string;
+  currentLocationId: string | null;
+  regionId: string | null;
+  posture: string | null;
+  enabled: boolean;
+  initialized: boolean;
+  residencePlaceId: string | null;
+}
+
+export interface OverworldPayload {
+  ok?: boolean;
+  personaId: string | null;
+  baseImageUrl: string;
+  overworld: {
+    regions: WorldRegionSummary[];
+    places: KernelPlaceSummary[];
+    slots: WorldSlotItem[];
+    discoverableSlots: WorldSlotItem[];
+    explorationProgress: ExplorationProgressItem[];
+    regionAffinities: Record<string, number>;
+    presetCatalog: PresetPlaceCatalogItem[];
+  };
+  residents: OverworldResidentItem[];
+  killSwitches?: Record<string, boolean>;
+}
+
+export interface PlacesCatalogPayload {
+  ok?: boolean;
+  personaId: string | null;
+  regions: WorldRegionSummary[];
+  slots: WorldSlotItem[];
+  presetCatalog: PresetPlaceCatalogItem[];
+  explorationProgress: ExplorationProgressItem[];
+  regionAffinities: Record<string, number>;
+}
+
+export interface KernelPlaceSummary {
+  placeId: string;
+  name: string;
+  kind?: string;
+  description?: string;
+  isPrivate?: boolean;
+  connections?: string[];
+  regionId?: string;
+  slotId?: string | null;
+  scope?: string;
+  ownerPersonaId?: string | null;
+  discoveredBy?: string | null;
+  sourceType?: string;
+}
+
+export interface KernelSnapshot {
+  places?: KernelPlaceSummary[];
+  minimapLayout?: Record<string, [number, number]>;
+  presence: {
+    personaId: string;
+    currentLocationId: string;
+    posture: string;
+    factToken: string;
+    authorityEpoch: number;
+    runtimeGeneration: number;
+    enabled: boolean;
+  };
+  opportunity: {
+    currentLocation: { placeId: string; name: string; description: string };
+    allowedTransitions: Array<{
+      actionId: string;
+      kind: string;
+      label: string;
+      targetLocationId?: string;
+      targetObjectId?: string;
+    }>;
+  };
+  objects?: Array<{
+    objectId: string;
+    placeId: string;
+    name: string;
+    description: string;
+    stateText: string;
+    interactionCount: number;
+    lastInteractedBy?: string;
+    lastInteractedAt?: number;
+  }>;
+  goals: Array<{
+    goalId: string;
+    title: string;
+    status: string;
+    progressCount: number;
+    targetCount: number;
+  }>;
+  proposals: Array<{
+    proposalId: string;
+    title: string;
+    suggestedActionId: string;
+    status: string;
+    rescheduledNote?: string;
+  }>;
+  recentEvents: Array<{
+    eventId: string;
+    summary: string;
+    factToken: string;
+    locationId: string;
+  }>;
+  episodes: Array<{
+    episodeId: string;
+    dayDate: string;
+    title: string;
+    summary: string;
+    surfaces: string[];
+  }>;
+  guardSummary: {
+    totalRecords: number;
+    completed: number;
+    deliveryUnknown: number;
+    leased: number;
+    needsAttentionActivities: number;
+  };
+  regions?: WorldRegionSummary[];
+  slots?: WorldSlotItem[];
+  discoverableSlots?: WorldSlotItem[];
+  explorationProgress?: ExplorationProgressItem[];
+  regionAffinities?: Record<string, number>;
 }

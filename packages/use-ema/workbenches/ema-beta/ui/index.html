@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>测试版EMA · EMA (Beta)</title>
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="./style.css?v=37">
+  <link rel="stylesheet" href="./style.css?v=41">
 </head>
 <body>
   <div class="ema-shell">
@@ -474,6 +474,27 @@
             </div>
           </details>
 
+          <!-- Daily AI-Illustrated Journal & Evening QQ Auto-Share Card -->
+          <details id="kernel-daily-journal-wrap" class="kernel-card kernel-cycle-wrap" open>
+            <summary class="kernel-cycle-summary">
+              <span class="kernel-cycle-summary-title">📔 每日手账与晚间 QQ 分享</span>
+              <span id="kernel-daily-journal-meta" class="kernel-status-pill">待规划</span>
+            </summary>
+            <div class="kernel-journal-body">
+              <div class="kernel-journal-toolbar">
+                <span class="meta-label kernel-journal-desc">每日 20:00 后由角色自定时间，选取今天最有意义的经历生成 AI 配图并发送到 QQ，费用归入生图预算</span>
+                <div class="kernel-journal-controls">
+                  <label class="meta-label" for="input-journal-time">分享时间</label>
+                  <input id="input-journal-time" type="time" min="20:00" class="field-input field-input-sm kernel-journal-time-input" value="20:30" aria-label="晚间手账分享时间（20:00 后）">
+                  <button id="btn-save-journal-time" class="btn btn-secondary btn-sm" type="button">设定时间</button>
+                  <button id="btn-trigger-daily-journal" class="btn btn-primary btn-sm" type="button">立即生成并分享到 QQ</button>
+                </div>
+              </div>
+              <div id="kernel-daily-journal-budget-hint" class="meta-label kernel-journal-budget-hint"></div>
+              <div id="kernel-daily-journal-list" class="kernel-journal-gallery"></div>
+            </div>
+          </details>
+
                     <!-- Dynamic World Expansion + Penguin t2i Auto Texture Generation -->
           <details id="kernel-builder-wrap" class="kernel-card kernel-cycle-wrap">
             <summary class="kernel-cycle-summary">
@@ -489,6 +510,13 @@
                 <div class="kernel-card" style="padding: 12px; display:grid; gap:8px;">
                   <div style="font-weight:600; font-size:13px;">+ 新建地点（自动生成场景背景图）</div>
                   <input id="input-new-place-name" class="field-input field-input-sm" type="text" placeholder="地点名称，例如：海边咖啡馆">
+                  <select id="select-new-place-region" class="field-select-sm" aria-label="所属大世界区域">
+                    <option value="town" selected>所属区域：星湾小镇 (town)</option>
+                    <option value="snow-mountain">所属区域：北境雪山 (snow-mountain)</option>
+                    <option value="meadow">所属区域：向阳平原 (meadow)</option>
+                    <option value="coast">所属区域：南岸海滨 (coast)</option>
+                    <option value="forest">所属区域：静谧林谷 (forest)</option>
+                  </select>
                   <select id="select-new-place-kind" class="field-select-sm" aria-label="地点类型">
                     <option value="outdoor">户外场景（支持昼夜星空与四季天气）</option>
                     <option value="room">室内场景（支持开关灯与夜晚暗度）</option>
@@ -515,6 +543,20 @@
                   </select>
                   <button id="btn-create-world-action" class="btn btn-primary btn-sm" type="button">创建动作并生图</button>
                 </div>
+              </div>
+              <div id="kernel-overworld-catalog-wrap" class="kernel-overworld-catalog-wrap">
+                <div class="kernel-overworld-catalog-header">
+                  <div>
+                    <div class="kernel-overworld-catalog-title">🌍 大世界与预置地点探索库</div>
+                    <div class="meta-label">查看 5 大区域喜好契合度、解锁预置地点（0 生图消耗），或在空白扩建插槽按区域画风建造新地点。</div>
+                  </div>
+                  <div class="kernel-actions-row">
+                    <button id="btn-propose-by-preference" class="btn btn-secondary btn-sm" type="button">✨ 让角色依喜好提议拓展地点</button>
+                    <button id="btn-regenerate-overworld" class="btn btn-secondary btn-sm" type="button">🎨 重绘大世界全景底图</button>
+                  </div>
+                </div>
+                <div id="kernel-region-affinities" class="kernel-region-affinities"></div>
+                <div id="kernel-slot-catalog-list" class="kernel-slot-catalog-list"></div>
               </div>
             </div>
           </details>
@@ -1007,6 +1049,6 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="./dist/app.js?v=33"></script>
+  <script src="./dist/app.js?v=37"></script>
 </body>
 </html>

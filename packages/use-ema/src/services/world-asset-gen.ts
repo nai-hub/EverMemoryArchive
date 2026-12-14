@@ -13,7 +13,7 @@ import {
   type EmaBudgetCategory,
   type EmaGlobalConfig,
 } from "@prism-shadow/EverMemoryArchive";
-import { getDataRootOverride, warnNonFatal, type UseEmaRuntimeOptions } from "../shared.js";
+import { assertSafeId, getDataRootOverride, warnNonFatal, type UseEmaRuntimeOptions } from "../shared.js";
 import { getOrCreateBudgetLedgerForPersona } from "./budget-ledger.js";
 import { resolvePenguinServerConnection } from "./model-catalog.js";
 
@@ -23,6 +23,8 @@ export interface CustomPlaceAssetRecord {
   placeId: string;
   mapId: string;
   kind?: string;
+  regionId?: string;
+  slotId?: string;
   label: string;
   shortLabel: string;
   icon: string;
@@ -65,7 +67,7 @@ export interface CustomWorldAssetsManifest {
 }
 
 export interface ImageGenRunInput {
-  kind: "place" | "object" | "action";
+  kind: "place" | "object" | "action" | "journal";
   prompt: string;
   aspectRatio: "1:1" | "16:9";
   provider?: string;
@@ -363,6 +365,9 @@ export interface AutoGenerateWorldAssetInput {
   placeId?: string;
   mapId?: string;
   placeKind?: string;
+  regionId?: string;
+  slotId?: string;
+  regionStylePrefix?: string;
   posture?: string;
   personaId?: string;
   personasDir: string;
@@ -387,9 +392,11 @@ export function buildImagePromptForEntity(input: AutoGenerateWorldAssetInput): {
   aspectRatio: "1:1" | "16:9";
 } {
   if (input.kind === "place") {
+    const prefix = input.regionStylePrefix?.trim();
+    const basePrompt = `Warm cozy isometric pixel-art storybook game interior or town scene background, soft hand-painted details, clean warm palette, NO characters, NO people, NO UI text. Scene: ${input.title}. ${input.description || ""}`.trim();
     return {
       aspectRatio: "16:9",
-      prompt: `Warm cozy isometric pixel-art storybook game interior or town scene background, soft hand-painted details, clean warm palette, NO characters, NO people, NO UI text. Scene: ${input.title}. ${input.description || ""}`.trim(),
+      prompt: prefix ? `${prefix}. ${basePrompt}` : basePrompt,
     };
   }
   if (input.kind === "object") {
@@ -408,6 +415,8 @@ export async function registerCustomPlaceInManifest(input: {
   placeId: string;
   mapId: string;
   kind?: string;
+  regionId?: string;
+  slotId?: string;
   label: string;
   globalCfg: EmaGlobalConfig;
   bgFile?: string;
@@ -418,10 +427,14 @@ export async function registerCustomPlaceInManifest(input: {
   return withAssetGenLock(customRoot, async () => {
     const manifest = loadCustomWorldManifest(customRoot);
     const existing = manifest.places[input.placeId];
+    const regionId = input.regionId ?? existing?.regionId;
+    const slotId = input.slotId ?? existing?.slotId;
     manifest.places[input.placeId] = {
       placeId: input.placeId,
       mapId: input.mapId,
       kind: input.kind || existing?.kind || "outdoor",
+      ...(regionId ? { regionId } : {}),
+      ...(slotId ? { slotId } : {}),
       label: input.label,
       shortLabel: input.label.slice(0, 12),
       icon: "🗺️",
@@ -565,10 +578,15 @@ export async function generateAndRegisterWorldAsset(
     const now = Date.now();
     if (input.kind === "place") {
       const mapId = input.mapId || slug;
+      const existingPlace = manifest.places[input.entityId];
+      const regionId = input.regionId ?? existingPlace?.regionId;
+      const slotId = input.slotId ?? existingPlace?.slotId;
       manifest.places[input.entityId] = {
         placeId: input.entityId,
         mapId,
-        kind: input.placeKind || manifest.places[input.entityId]?.kind || "outdoor",
+        kind: input.placeKind || existingPlace?.kind || "outdoor",
+        ...(regionId ? { regionId } : {}),
+        ...(slotId ? { slotId } : {}),
         label: input.title,
         shortLabel: input.title.slice(0, 12),
         icon: "🗺️",
@@ -620,6 +638,462 @@ export async function generateAndRegisterWorldAsset(
       height: dims.height,
       costUsd: actualCostUsd,
       manifest,
+    };
+  });
+}
+
+
+export interface GenerateOverworldBaseAssetInput {
+  styleHint?: string;
+  personaId?: string;
+  personasDir: string;
+  globalCfg: EmaGlobalConfig;
+  runtime?: UseEmaRuntimeOptions;
+}
+
+export interface GenerateOverworldBaseAssetResult {
+  generated: boolean;
+  assetUrl: string;
+  width?: number;
+  height?: number;
+  costUsd: number;
+  skippedReason?: string;
+  budgetDecision?: BudgetAuthorizationDecision;
+}
+
+async function postProcessOverworldBasePng(
+  rawPng: Buffer,
+  destPath: string,
+): Promise<{ width: number; height: number }> {
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const suffix = crypto.randomUUID();
+  const tmpIn = `${destPath}.raw.${suffix}.png`;
+  const tmpOut = `${destPath}.tmp.${suffix}.png`;
+  fs.writeFileSync(tmpIn, rawPng);
+
+  const pyScript = `
+import sys
+from PIL import Image, ImageOps
+
+src, dst = sys.argv[1], sys.argv[2]
+im = Image.open(src).convert("RGB")
+im = ImageOps.fit(im, (1280, 720), method=Image.Resampling.LANCZOS)
+q = im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+q.save(dst, format="PNG", optimize=True)
+print(f"{im.size[0]}x{im.size[1]}")
+`;
+
+  try {
+    const { stdout } = await execFileAsync("python3", ["-c", pyScript, tmpIn, tmpOut], {
+      timeout: 30_000,
+    });
+    const m = stdout.trim().match(/^(\d+)x(\d+)$/);
+    if (m && fs.existsSync(tmpOut)) {
+      fs.renameSync(tmpOut, destPath);
+      return { width: Number(m[1]), height: Number(m[2]) };
+    }
+  } catch (err) {
+    warnNonFatal("world-asset-gen:overworld-pil-fallback", err);
+  } finally {
+    fs.rmSync(tmpIn, { force: true });
+    fs.rmSync(tmpOut, { force: true });
+  }
+
+  // Pure-Node fallback
+  if (rawPng.length < 24 || rawPng.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
+    throw new Error("Generated overworld image is not a valid PNG payload.");
+  }
+  const w = rawPng.readUInt32BE(16);
+  const h = rawPng.readUInt32BE(20);
+  const fallbackTmp = `${destPath}.fallback.${crypto.randomUUID()}.png`;
+  try {
+    fs.writeFileSync(fallbackTmp, rawPng);
+    fs.renameSync(fallbackTmp, destPath);
+  } finally {
+    fs.rmSync(fallbackTmp, { force: true });
+  }
+  return { width: w > 0 ? w : 1280, height: h > 0 ? h : 720 };
+}
+
+export async function generateOverworldBaseAsset(
+  input: GenerateOverworldBaseAssetInput,
+): Promise<GenerateOverworldBaseAssetResult> {
+  const assetUrl = "/api/plugins/@local/ema-beta/assets/overworld/overworld-base.png";
+  const customRoot = resolveCustomAssetsRoot(input.globalCfg);
+  return withAssetGenLock(customRoot, async () => {
+    const latestCfg = (() => {
+      try {
+        return loadEmaGlobalConfig(input.globalCfg.configPath);
+      } catch {
+        return input.globalCfg;
+      }
+    })();
+    const policy = validateBudgetPolicyConfig(latestCfg.budget);
+    const ledger: EmaBudgetLedger =
+      (input.personaId ? getOrCreateBudgetLedgerForPersona(input.personaId, input.personasDir) : null) ??
+      getOrCreateSystemImageBudgetLedger(input.globalCfg);
+
+    if (!policy.imageGenEnabled) {
+      return {
+        generated: false,
+        assetUrl,
+        costUsd: 0,
+        skippedReason: "image_gen_disabled",
+      };
+    }
+
+    const estimatedUsd = policy.imageGenUnitCostUsd;
+    const decision = authorizeBudgetSpend(
+      {
+        track: "image_gen",
+        category: "image_gen_place",
+        world: "world_assets",
+        itemId: "overworld-base",
+        estimatedUsd,
+        trigger: "user_request",
+      },
+      policy,
+      ledger,
+    );
+    if (!decision.allow) {
+      return {
+        generated: false,
+        assetUrl,
+        costUsd: 0,
+        skippedReason: decision.reason,
+        budgetDecision: decision,
+      };
+    }
+
+    const runner: ImageGenRunner =
+      globalImageGenRunnerOverride ??
+      ((input.runtime as { imageGenRunner?: ImageGenRunner } | undefined)?.imageGenRunner) ??
+      runPenguinT2iImageGen;
+
+    const hint = input.styleHint?.trim();
+    const prompt = [
+      hint ? `${hint}.` : "",
+      "Warm cozy hand-painted storybook RPG overhead overworld map illustration, bird's-eye scenic landscape connecting five regions: snowy alpine ridge in the north, sunlit wildflower meadow in the east, cozy coastal bay town in the center, calm southern ocean bay with piers, and quiet misty cedar forest valley in the west.",
+      "Soft watercolor and pixel-storybook texture, clean natural pathways, NO text, NO labels, NO icons, NO UI elements, NO characters.",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    let runOut: ImageGenRunResult;
+    try {
+      runOut = await runner({
+        kind: "place",
+        prompt,
+        aspectRatio: "16:9",
+        provider: policy.imageGenProvider,
+        model: policy.imageGenModel,
+        dataRoot: input.runtime?.dataRoot,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnNonFatal("world-asset-gen:overworld-t2i-failed", err);
+      return {
+        generated: false,
+        assetUrl,
+        costUsd: 0,
+        skippedReason: `t2i_error:${msg}`,
+        budgetDecision: decision,
+      };
+    }
+
+    const destPath = path.join(customRoot, "overworld", "overworld-base.png");
+    let dims: { width: number; height: number };
+    try {
+      dims = await postProcessOverworldBasePng(runOut.pngBytes, destPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        generated: false,
+        assetUrl,
+        costUsd: 0,
+        skippedReason: `image_postprocess_error:${msg}`,
+        budgetDecision: decision,
+      };
+    }
+
+    const actualCostUsd =
+      typeof runOut.costUsd === "number" && runOut.costUsd >= 0
+        ? runOut.costUsd
+        : estimatedUsd;
+
+    ledger.recordSpend({
+      track: "image_gen",
+      category: "image_gen_place",
+      world: "world_assets",
+      itemId: "overworld-base",
+      provider: runOut.provider,
+      model: runOut.model,
+      promptTokens: runOut.promptTokens ?? 0,
+      responseTokens: runOut.responseTokens ?? 0,
+      costUsd: actualCostUsd,
+      summary: "重绘大世界地图底图",
+      trigger: "user_request",
+    });
+
+    return {
+      generated: true,
+      assetUrl,
+      width: dims.width,
+      height: dims.height,
+      costUsd: actualCostUsd,
+      budgetDecision: decision,
+    };
+  });
+}
+
+const JOURNAL_DAY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_QQ_IMAGE_BYTES = 4 * 1024 * 1024;
+
+export interface GenerateJournalIllustrationInput {
+  personaId: string;
+  dayDate: string;
+  title: string;
+  imagePrompt: string;
+  personasDir: string;
+  globalCfg: EmaGlobalConfig;
+  runtime?: UseEmaRuntimeOptions;
+  trigger?: "idle_wakeup" | "manual_test";
+  nowMs?: number;
+}
+
+export type GenerateJournalIllustrationResult =
+  | {
+      generated: true;
+      fileName: string;
+      filePath: string;
+      width: number;
+      height: number;
+      sizeBytes: number;
+      costUsd: number;
+      provider: string;
+      model: string;
+      budgetDecision: BudgetAuthorizationDecision;
+    }
+  | {
+      generated: false;
+      costUsd: 0;
+      skippedReason: string;
+      budgetDecision?: BudgetAuthorizationDecision;
+    };
+
+async function postProcessJournalPng(
+  rawPng: Buffer,
+  destPath: string,
+): Promise<{ width: number; height: number; sizeBytes: number }> {
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const suffix = crypto.randomUUID();
+  const tmpIn = `${destPath}.raw.${suffix}.png`;
+  const tmpOut = `${destPath}.tmp.${suffix}.png`;
+  fs.writeFileSync(tmpIn, rawPng);
+
+  const pyScript = `
+import os, sys
+from PIL import Image, ImageOps
+
+src, dst = sys.argv[1], sys.argv[2]
+im = Image.open(src).convert("RGB")
+im = ImageOps.fit(im, (768, 768), method=Image.Resampling.LANCZOS)
+im.save(dst, format="PNG", optimize=True)
+if os.path.getsize(dst) >= 4 * 1024 * 1024:
+    q = im.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    q.save(dst, format="PNG", optimize=True)
+if os.path.getsize(dst) >= 4 * 1024 * 1024:
+    im_small = im.resize((512, 512), Image.Resampling.LANCZOS).quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    im_small.save(dst, format="PNG", optimize=True)
+final_im = Image.open(dst)
+print(f"{final_im.size[0]}x{final_im.size[1]}:{os.path.getsize(dst)}")
+`;
+
+  try {
+    const { stdout } = await execFileAsync("python3", ["-c", pyScript, tmpIn, tmpOut], {
+      timeout: 30_000,
+    });
+    const m = stdout.trim().match(/^(\d+)x(\d+):(\d+)$/);
+    if (m && fs.existsSync(tmpOut)) {
+      const sizeBytes = Number(m[3]);
+      if (sizeBytes >= MAX_QQ_IMAGE_BYTES) {
+        throw new Error("Generated journal PNG exceeds 4 MiB QQ upload limit.");
+      }
+      fs.renameSync(tmpOut, destPath);
+      return { width: Number(m[1]), height: Number(m[2]), sizeBytes };
+    }
+  } catch (err) {
+    warnNonFatal("world-asset-gen:journal-pil-fallback", err);
+  } finally {
+    fs.rmSync(tmpIn, { force: true });
+    fs.rmSync(tmpOut, { force: true });
+  }
+
+  // Pure-Node fallback when python3/PIL is unavailable: verify strict PNG magic & atomic rename
+  if (rawPng.length < 24 || rawPng.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
+    throw new Error("Generated journal image is not a valid PNG payload.");
+  }
+  if (rawPng.byteLength >= MAX_QQ_IMAGE_BYTES) {
+    throw new Error("Generated journal PNG exceeds 4 MiB QQ upload limit without PIL compression.");
+  }
+  const w = rawPng.readUInt32BE(16);
+  const h = rawPng.readUInt32BE(20);
+  if (w <= 0 || h <= 0) {
+    throw new Error("Generated journal PNG has invalid IHDR dimensions.");
+  }
+  const fallbackTmp = `${destPath}.fallback.${crypto.randomUUID()}.png`;
+  try {
+    fs.writeFileSync(fallbackTmp, rawPng);
+    fs.renameSync(fallbackTmp, destPath);
+  } finally {
+    fs.rmSync(fallbackTmp, { force: true });
+  }
+  return { width: w, height: h, sizeBytes: rawPng.byteLength };
+}
+
+export async function generateJournalIllustration(
+  input: GenerateJournalIllustrationInput,
+): Promise<GenerateJournalIllustrationResult> {
+  const safeId = assertSafeId(input.personaId, "personaId");
+  const dayDate = input.dayDate.trim();
+  if (!JOURNAL_DAY_DATE_RE.test(dayDate)) {
+    throw new Error(`Invalid journal dayDate: '${input.dayDate}'`);
+  }
+
+  return withAssetGenLock(`journal-budget:${safeId}`, async () => {
+    const latestCfg = (() => {
+      try {
+        return loadEmaGlobalConfig(input.globalCfg.configPath);
+      } catch {
+        return input.globalCfg;
+      }
+    })();
+    const policy = validateBudgetPolicyConfig(latestCfg.budget);
+
+    const ledger = getOrCreateBudgetLedgerForPersona(safeId, input.personasDir);
+    if (!ledger) {
+      return {
+        generated: false,
+        costUsd: 0,
+        skippedReason: "persona_dir_not_found",
+      };
+    }
+
+    const estimatedUsd = policy.imageGenUnitCostUsd;
+    const decision = authorizeBudgetSpend(
+      {
+        track: "image_gen",
+        category: "image_gen_journal",
+        world: "qqbot",
+        itemId: `journal:${dayDate}`,
+        estimatedUsd,
+        trigger: input.trigger ?? "idle_wakeup",
+        ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+      },
+      policy,
+      ledger,
+    );
+    if (!decision.allow) {
+      return {
+        generated: false,
+        costUsd: 0,
+        skippedReason: decision.reason,
+        budgetDecision: decision,
+      };
+    }
+
+    const runner: ImageGenRunner =
+      globalImageGenRunnerOverride ??
+      ((input.runtime as { imageGenRunner?: ImageGenRunner } | undefined)?.imageGenRunner) ??
+      runPenguinT2iImageGen;
+
+    const cleanPrompt = (input.imagePrompt || "").trim() || `Warm hand-painted Japanese storybook journal illustration: ${input.title}`;
+    const finalPrompt = cleanPrompt.includes("NO text")
+      ? cleanPrompt
+      : `${cleanPrompt}. Warm hand-painted Japanese slice-of-life watercolor journal illustration, soft cozy lighting, NO text, NO watermark.`;
+
+    let runOut: ImageGenRunResult;
+    try {
+      runOut = await runner({
+        kind: "journal",
+        prompt: finalPrompt,
+        aspectRatio: "1:1",
+        provider: policy.imageGenProvider,
+        model: policy.imageGenModel,
+        dataRoot: input.runtime?.dataRoot,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnNonFatal("world-asset-gen:journal-t2i-failed", err);
+      return {
+        generated: false,
+        costUsd: 0,
+        skippedReason: `t2i_error:${msg}`,
+        budgetDecision: decision,
+      };
+    }
+
+    const journalsDir = path.resolve(input.personasDir, safeId, "journals");
+    const fileName = `${dayDate}.png`;
+    const destPath = path.resolve(journalsDir, fileName);
+    if (!destPath.startsWith(journalsDir + path.sep)) {
+      throw new Error("Invalid journal illustration destination path.");
+    }
+
+    let dims: { width: number; height: number; sizeBytes: number };
+    try {
+      dims = await postProcessJournalPng(runOut.pngBytes, destPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        generated: false,
+        costUsd: 0,
+        skippedReason: `image_postprocess_error:${msg}`,
+        budgetDecision: decision,
+      };
+    }
+
+    if (dims.sizeBytes >= MAX_QQ_IMAGE_BYTES) {
+      fs.rmSync(destPath, { force: true });
+      return {
+        generated: false,
+        costUsd: 0,
+        skippedReason: "image_exceeds_qq_limit",
+        budgetDecision: decision,
+      };
+    }
+
+    const actualCostUsd =
+      typeof runOut.costUsd === "number" && runOut.costUsd > 0
+        ? runOut.costUsd
+        : estimatedUsd;
+
+    ledger.recordSpend({
+      track: "image_gen",
+      category: "image_gen_journal",
+      world: "qqbot",
+      itemId: `journal:${dayDate}`,
+      provider: runOut.provider,
+      model: runOut.model,
+      promptTokens: runOut.promptTokens ?? 0,
+      responseTokens: runOut.responseTokens ?? 0,
+      costUsd: actualCostUsd,
+      summary: `每日手账配图：${(input.title || dayDate).slice(0, 80)}`,
+      trigger: input.trigger ?? "idle_wakeup",
+      ...(input.nowMs !== undefined ? { createdAtMs: input.nowMs } : {}),
+    });
+
+    return {
+      generated: true,
+      fileName,
+      filePath: destPath,
+      width: dims.width,
+      height: dims.height,
+      sizeBytes: dims.sizeBytes,
+      costUsd: actualCostUsd,
+      provider: runOut.provider,
+      model: runOut.model,
+      budgetDecision: decision,
     };
   });
 }

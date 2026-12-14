@@ -37,6 +37,7 @@ const CATEGORY_COLORS: Record<string, string> = {
   image_gen_object: "#ec4899",
   image_gen_action: "#f97316",
   image_gen_manual: "#a855f7",
+  image_gen_journal: "#f43f5e",
 };
 
 function getCategoryColor(category: string): string {
@@ -93,6 +94,7 @@ export const BUDGET_CATEGORY_LABELS: Record<string, string> = {
   image_gen_object: "新物品贴图",
   image_gen_action: "新动作贴图",
   image_gen_manual: "状态贴图补绘",
+  image_gen_journal: "每日手账配图",
 };
 
 function humanizeLedgerTitle(entry: BudgetLedgerEntry): string {

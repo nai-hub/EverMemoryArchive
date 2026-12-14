@@ -6,8 +6,11 @@
  */
 
 import type { LlmCallMetrics } from "../cognition/types.js";
+import type { EmaAttachment } from "../interfaces.js";
 
 export type OpenLoopStatus = "open" | "followed_up" | "resolved" | "expired";
+
+export type OpenLoopKind = "care_followup" | "action_commitment";
 
 export interface OpenLoopRecord {
   id: string;
@@ -23,6 +26,15 @@ export interface OpenLoopRecord {
   updatedAtMs: number;
   followUpCount: number;
   lastFollowedUpAtMs: number | null;
+  loopKind?: OpenLoopKind;
+  targetDayDate?: string | null;
+  placeHint?: string | null;
+  actionHint?: string | null;
+  notifyOnComplete?: boolean;
+  dedupKey?: string | null;
+  fulfilledEventId?: string | null;
+  fulfilledAtMs?: number | null;
+  fulfilledSummary?: string | null;
 }
 
 export type DreamJournalKind =
@@ -126,6 +138,8 @@ export interface ProactiveIntent {
   message: string;
   diaryNote: string;
   reason: string;
+  /** Optional media attachment (e.g. daily journal illustration) delivered alongside the proactive message. */
+  attachment?: EmaAttachment;
   /** Optional organic self-paced delay (minutes) before glancing at the channel next. */
   nextCheckMinutes?: number;
 }

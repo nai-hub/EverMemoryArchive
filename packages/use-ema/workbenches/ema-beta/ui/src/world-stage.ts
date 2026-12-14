@@ -1,4 +1,13 @@
 import { apiUrl } from "./state.js";
+import type {
+  ExplorationProgressItem,
+  OverworldPayload,
+  OverworldResidentItem,
+  PresetPlaceCatalogItem,
+  TopologyUpdatePatch,
+  WorldRegionSummary,
+  WorldSlotItem,
+} from "./types.js";
 
 export type WorldMapId =
   | "living"
@@ -49,6 +58,7 @@ export const FURNITURE_KERNEL_OBJECT_MAP: Record<string, string> = {
 };
 
 export interface WorldSceneSnapshotInput {
+  minimapLayout?: Record<string, [number, number]>;
   places?: Array<{
     placeId: string;
     name: string;
@@ -56,7 +66,18 @@ export interface WorldSceneSnapshotInput {
     description?: string;
     isPrivate?: boolean;
     connections?: string[];
+    regionId?: string;
+    slotId?: string | null;
+    scope?: string;
+    ownerPersonaId?: string | null;
+    discoveredBy?: string | null;
+    sourceType?: string;
   }>;
+  regions?: WorldRegionSummary[];
+  slots?: WorldSlotItem[];
+  discoverableSlots?: WorldSlotItem[];
+  explorationProgress?: ExplorationProgressItem[];
+  regionAffinities?: Record<string, number>;
   presence: {
     personaId: string;
     currentLocationId: string;
@@ -1975,6 +1996,15 @@ export interface WorldStageCallbacks {
   onInteractObject: (objectId: string) => Promise<boolean>;
   onTriggerTransition?: (actionId: string) => Promise<boolean>;
   onNotify?: (msg: string) => void;
+  onUpdateTopology?: (patch: TopologyUpdatePatch) => Promise<void>;
+  onExpandSlot?: (input: {
+    slotId: string;
+    mode: "preset" | "custom";
+    name?: string;
+    kind?: string;
+    description?: string;
+  }) => Promise<void>;
+  onJumpToBuilder?: (slotId?: string) => void;
 }
 
 const POSTURE_LABELS: Record<string, string> = {
@@ -2076,7 +2106,19 @@ export class WorldStageController {
 
   private viewedMapId: WorldMapId = "living";
   private viewedPlaceId: string = "home-living-room";
+  private viewMode: "topology" | "overworld" = "topology";
+  private selectedRegionFilter: string = "all";
+  private overworldData: OverworldPayload | null = null;
+  private selectedOverworldSlotId: string | null = null;
+  private overworldCacheBust = Date.now();
+  private expandingSlotId: string | null = null;
   private minimapCollapsed = false;
+  private editingTopology = false;
+  private isDraggingTopology = false;
+  private topologyUpdateInFlight = false;
+  private pendingSnapshotDuringDrag: WorldSceneSnapshotInput | null = null;
+  private pendingOverworldRenderDuringDrag = false;
+  private activeDragCleanup: (() => void) | null = null;
   private dynamicMaps: WorldMapDef[] = [];
   private placeThumbs: Record<string, string> = {
     "home-living-room": "thumb-living.png",
@@ -2152,6 +2194,13 @@ export class WorldStageController {
 
   public unmount(): void {
     this.mounted = false;
+    if (this.activeDragCleanup) {
+      this.activeDragCleanup();
+      this.activeDragCleanup = null;
+    }
+    this.isDraggingTopology = false;
+    this.pendingSnapshotDuringDrag = null;
+    this.pendingOverworldRenderDuringDrag = false;
     this.clearAnimTimer();
     this.activeCharSvg = null;
     this.activeActionDef = null;
@@ -2164,12 +2213,17 @@ export class WorldStageController {
   }
 
   public setSnapshot(snap: WorldSceneSnapshotInput | null): void {
+    if (this.isDraggingTopology) {
+      this.pendingSnapshotDuringDrag = snap;
+      return;
+    }
     this.snapshot = snap;
     const pid = snap?.presence?.personaId || null;
     const locId = snap?.presence?.currentLocationId || null;
     const factToken = snap?.presence?.factToken || null;
     let forceRefreshBehavior = false;
     if (pid !== this.lastPersonaId) {
+      const hadPrevPersona = this.lastPersonaId !== null;
       this.lastPersonaId = pid;
       this.lastLocationId = locId;
       this.lastFactToken = factToken;
@@ -2178,6 +2232,11 @@ export class WorldStageController {
       this.lastInteractedFurnitureId = "";
       this.behaviorThought = "";
       forceRefreshBehavior = true;
+      if (hadPrevPersona) {
+        this.cache.clear();
+        this.errorByMap.clear();
+        this.selectedOverworldSlotId = null;
+      }
     } else if (locId && locId !== this.lastLocationId) {
       this.lastLocationId = locId;
       this.lastFactToken = factToken;
@@ -2238,6 +2297,45 @@ export class WorldStageController {
       this.renderStageOnly();
       this.renderControls();
       void this.ensureMapLoaded(mapId);
+    }
+  }
+
+  public setOverworldData(data: OverworldPayload | null): void {
+    this.overworldData = data;
+    if (data?.overworld?.places) {
+      for (const pl of data.overworld.places) {
+        if (pl.placeId.startsWith("residence-") && !this.placeThumbs[pl.placeId]) {
+          this.placeThumbs[pl.placeId] = "thumb-cottage.png";
+        }
+      }
+    }
+    if (this.isDraggingTopology) {
+      this.pendingOverworldRenderDuringDrag = true;
+      return;
+    }
+    if (this.mounted) {
+      this.renderTabs();
+    }
+  }
+
+  public bumpOverworldImageVersion(): void {
+    this.overworldCacheBust = Date.now();
+    if (this.isDraggingTopology) {
+      this.pendingOverworldRenderDuringDrag = true;
+      return;
+    }
+    if (this.mounted) {
+      this.renderTabs();
+    }
+  }
+
+  public setViewMode(mode: "topology" | "overworld"): void {
+    this.viewMode = mode;
+    if (mode === "overworld") {
+      this.editingTopology = false;
+    }
+    if (this.mounted) {
+      this.renderTabs();
     }
   }
 
@@ -2378,7 +2476,11 @@ export class WorldStageController {
     if (this.mounted) this.renderStageOnly();
 
     try {
-      const res = await fetch(apiUrl(`/kernel/world-scene?map=${encodeURIComponent(mapId)}`));
+      const pid = this.snapshot?.presence?.personaId;
+      const scenePath = pid
+        ? `/kernel/world-scene?map=${encodeURIComponent(mapId)}&personaId=${encodeURIComponent(pid)}`
+        : `/kernel/world-scene?map=${encodeURIComponent(mapId)}`;
+      const res = await fetch(apiUrl(scenePath));
       const data = (await res.json().catch(() => ({}))) as WorldScenePayload & {
         error?: string | { message?: string; code?: string };
       };
@@ -2425,13 +2527,36 @@ export class WorldStageController {
 
   private getActiveMapDef(): WorldMapDef {
     const list = this.getMapList();
-    return list.find((m) => m.id === this.viewedMapId) || list[0];
+    const found = list.find((m) => m.id === this.viewedMapId);
+    if (found) return found;
+    if (this.viewedMapId.startsWith("residence-")) {
+      return this.resolveMapForPlace(this.viewedMapId);
+    }
+    return list[0];
   }
 
   private resolveMapForPlace(placeId: string): WorldMapDef {
     const normalized = placeId === "kitchen" ? "home-living-room" : placeId;
     const list = this.getMapList();
-    return list.find((m) => m.kernelPlaceId === normalized) || list.find((m) => m.id === placeId) || list[0];
+    const matched = list.find((m) => m.kernelPlaceId === normalized) || list.find((m) => m.id === placeId);
+    if (matched) return matched;
+    if (placeId.startsWith("residence-")) {
+      const placeObj =
+        this.snapshot?.places?.find((pl) => pl.placeId === placeId) ||
+        this.overworldData?.overworld?.places?.find((pl) => pl.placeId === placeId);
+      if (!this.placeThumbs[placeId]) {
+        this.placeThumbs[placeId] = "thumb-cottage.png";
+      }
+      const label = placeObj?.name || "居民小屋";
+      return {
+        id: placeId,
+        kernelPlaceId: placeId,
+        label,
+        shortLabel: label.slice(0, 12),
+        icon: "🏡",
+      };
+    }
+    return list[0];
   }
 
   private isAtoriSleeping(): boolean {
@@ -2447,6 +2572,73 @@ export class WorldStageController {
     return false;
   }
 
+  private cloneSnapshotForOptimisticTopology(
+    snap: WorldSceneSnapshotInput | null,
+  ): WorldSceneSnapshotInput | null {
+    if (!snap) return null;
+    return {
+      ...snap,
+      minimapLayout: snap.minimapLayout ? { ...snap.minimapLayout } : undefined,
+      places: Array.isArray(snap.places)
+        ? snap.places.map((pl) => ({
+            ...pl,
+            connections: Array.isArray(pl.connections) ? [...pl.connections] : undefined,
+          }))
+        : undefined,
+    };
+  }
+
+  private applyOptimisticTopologyPatch(patch: TopologyUpdatePatch): void {
+    if (!this.snapshot) return;
+    if (patch.resetLayout) {
+      this.snapshot.minimapLayout = {};
+    } else if (patch.positions) {
+      const nextLayout = { ...(this.snapshot.minimapLayout || {}) };
+      for (const [pid, pt] of Object.entries(patch.positions)) {
+        nextLayout[pid] = [pt[0], pt[1]];
+      }
+      this.snapshot.minimapLayout = nextLayout;
+    }
+    if (patch.connect && Array.isArray(this.snapshot.places)) {
+      const [a, b] = patch.connect;
+      for (const pl of this.snapshot.places) {
+        const conns = Array.isArray(pl.connections) ? [...pl.connections] : [];
+        if (pl.placeId === a && !conns.includes(b)) conns.push(b);
+        if (pl.placeId === b && !conns.includes(a)) conns.push(a);
+        pl.connections = conns;
+      }
+    }
+    if (patch.disconnect && Array.isArray(this.snapshot.places)) {
+      const [a, b] = patch.disconnect;
+      for (const pl of this.snapshot.places) {
+        if (!Array.isArray(pl.connections)) continue;
+        if (pl.placeId === a) pl.connections = pl.connections.filter((c) => c !== b);
+        if (pl.placeId === b) pl.connections = pl.connections.filter((c) => c !== a);
+      }
+    }
+  }
+
+  private async commitTopologyUpdate(patch: TopologyUpdatePatch): Promise<void> {
+    if (!this.callbacks.onUpdateTopology) {
+      this.callbacks.onNotify?.("当前页面未接入拓扑保存接口");
+      return;
+    }
+    const prevSnapshot = this.cloneSnapshotForOptimisticTopology(this.snapshot);
+    this.topologyUpdateInFlight = true;
+    this.pendingSnapshotDuringDrag = null;
+    this.pendingOverworldRenderDuringDrag = false;
+    this.applyOptimisticTopologyPatch(patch);
+    if (this.mounted) this.renderTabs();
+    try {
+      await this.callbacks.onUpdateTopology(patch);
+    } catch {
+      this.snapshot = prevSnapshot;
+    } finally {
+      this.topologyUpdateInFlight = false;
+      if (this.mounted) this.renderTabs();
+    }
+  }
+
   private resolveLocationDisplayName(placeId: string): string {
     if (placeId === "kitchen") return "Atori的家 · 厨房与餐台";
     const def = this.getMapList().find((m) => m.kernelPlaceId === placeId);
@@ -2454,23 +2646,95 @@ export class WorldStageController {
     if (this.snapshot?.opportunity?.currentLocation?.placeId === placeId) {
       return this.snapshot.opportunity.currentLocation.name;
     }
+    const snapPlace = this.snapshot?.places?.find((pl) => pl.placeId === placeId);
+    if (snapPlace?.name) return snapPlace.name;
+    const ovPlace = this.overworldData?.overworld?.places?.find((pl) => pl.placeId === placeId);
+    if (ovPlace?.name) return ovPlace.name;
+    const presetItem = this.overworldData?.overworld?.presetCatalog?.find((p) => p.placeId === placeId);
+    if (presetItem?.name) return presetItem.name;
     return placeId;
+  }
+
+  private getRegionDefinitions(): Array<{ regionId: string; name: string; overworldX: number; overworldY: number; description: string }> {
+    const rawRegions = this.overworldData?.overworld?.regions || this.snapshot?.regions;
+    if (Array.isArray(rawRegions) && rawRegions.length > 0) {
+      return rawRegions.map((r) => ({
+        regionId: r.regionId,
+        name: r.name,
+        overworldX: Number.isFinite(Number(r.overworldX)) ? Number(r.overworldX) : 50,
+        overworldY: Number.isFinite(Number(r.overworldY)) ? Number(r.overworldY) : 50,
+        description: r.description || "",
+      }));
+    }
+    return [
+      { regionId: "town", name: "星湾小镇", overworldX: 50, overworldY: 52, description: "温暖安静的海湾小镇中心" },
+      { regionId: "snow-mountain", name: "北境雪山", overworldX: 50, overworldY: 16, description: "澄澈冷冽的北方雪岭" },
+      { regionId: "meadow", name: "向阳平原", overworldX: 82, overworldY: 48, description: "阳光充沛的东侧草坡与花田" },
+      { regionId: "coast", name: "南岸海滨", overworldX: 50, overworldY: 84, description: "海风吹拂的南方港湾与灯塔堤岸" },
+      { regionId: "forest", name: "静谧林谷", overworldX: 18, overworldY: 48, description: "被高大杉树与苔藓覆盖的西侧林谷" },
+    ];
+  }
+
+  private inferRegionIdForPlace(place: { placeId: string; regionId?: string }): string {
+    if (place.regionId) return place.regionId;
+    if (place.placeId === "seaside-pier") return "coast";
+    if (place.placeId === "snow-observatory") return "snow-mountain";
+    if (place.placeId === "meadow-greenhouse") return "meadow";
+    if (place.placeId === "forest-station") return "forest";
+    return "town";
+  }
+
+  private getSlotProgressText(slot: WorldSlotItem): { count: number; target: number; storyHint: string } {
+    const progressList =
+      this.overworldData?.overworld?.explorationProgress ||
+      this.snapshot?.explorationProgress ||
+      [];
+    const presetCatalog = this.overworldData?.overworld?.presetCatalog || [];
+    const presetEntry: PresetPlaceCatalogItem | undefined = slot.presetPlaceId
+      ? presetCatalog.find((p) => p.placeId === slot.presetPlaceId)
+      : undefined;
+    const progressEntry = slot.presetPlaceId
+      ? progressList.find((ep) => ep.targetId === slot.presetPlaceId)
+      : undefined;
+    const count = progressEntry?.progressCount ?? 0;
+    const target = progressEntry?.targetCount ?? presetEntry?.unlockRule?.targetCount ?? 3;
+    const storyHint = presetEntry?.unlockStoryHint || "";
+    return { count, target, storyHint };
   }
 
   private renderTabs(): void {
     const tabsEl = document.getElementById("world-map-tabs");
     if (!tabsEl) return;
+    if (this.activeDragCleanup) {
+      this.activeDragCleanup();
+      this.activeDragCleanup = null;
+    }
+
+    const currentPersonaId = this.snapshot?.presence?.personaId || "";
     const currentPlaceId = this.snapshot?.presence?.currentLocationId || "";
     const mapList = this.getMapList();
+    const residents: OverworldResidentItem[] = Array.isArray(this.overworldData?.residents)
+      ? this.overworldData.residents
+      : [];
+    const residentById = new Map(residents.map((r) => [r.personaId, r]));
+    const activeResidentName =
+      residentById.get(currentPersonaId)?.name ||
+      (currentPersonaId && currentPersonaId !== "atori" ? currentPersonaId : "Atori");
 
     // Build public place list from Kernel snapshot (fallback to default topology if snapshot not yet loaded)
-    const fallbackPlaces: Array<{ placeId: string; name: string; connections: string[] }> = [
-      { placeId: "study-desk", name: "卧室书房", connections: ["home-living-room"] },
-      { placeId: "kitchen", name: "厨房餐台", connections: ["home-living-room"] },
-      { placeId: "balcony", name: "花园阳台", connections: ["home-living-room"] },
-      { placeId: "home-living-room", name: "客厅", connections: ["study-desk", "kitchen", "balcony", "lighthouse-square"] },
-      { placeId: "lighthouse-square", name: "灯塔广场", connections: ["home-living-room", "bookshop"] },
-      { placeId: "bookshop", name: "街角书店", connections: ["lighthouse-square"] },
+    const fallbackPlaces: Array<{
+      placeId: string;
+      name: string;
+      connections: string[];
+      regionId?: string;
+      scope?: string;
+    }> = [
+      { placeId: "study-desk", name: "卧室书房", connections: ["home-living-room"], regionId: "town" },
+      { placeId: "kitchen", name: "厨房餐台", connections: ["home-living-room"], regionId: "town" },
+      { placeId: "balcony", name: "花园阳台", connections: ["home-living-room"], regionId: "town" },
+      { placeId: "home-living-room", name: "客厅", connections: ["study-desk", "kitchen", "balcony", "lighthouse-square"], regionId: "town" },
+      { placeId: "lighthouse-square", name: "灯塔广场", connections: ["home-living-room", "bookshop"], regionId: "town" },
+      { placeId: "bookshop", name: "街角书店", connections: ["lighthouse-square"], regionId: "town" },
     ];
 
     const rawPlaces = Array.isArray(this.snapshot?.places) && this.snapshot.places.length > 0
@@ -2478,28 +2742,464 @@ export class WorldStageController {
       : fallbackPlaces;
 
     // Ensure every map in mapList has a node even if places list lags behind
-    const placeMap = new Map<string, { placeId: string; name: string; connections: string[] }>();
+    const placeMap = new Map<string, {
+      placeId: string;
+      name: string;
+      connections: string[];
+      regionId: string;
+      scope?: string;
+    }>();
     for (const pl of rawPlaces) {
+      if (pl.placeId.startsWith("residence-") && !this.placeThumbs[pl.placeId]) {
+        this.placeThumbs[pl.placeId] = "thumb-cottage.png";
+      }
       placeMap.set(pl.placeId, {
         placeId: pl.placeId,
         name: pl.name,
         connections: Array.isArray(pl.connections) ? pl.connections : [],
+        regionId: this.inferRegionIdForPlace(pl),
+        scope: pl.scope,
       });
     }
     for (const m of mapList) {
       if (!placeMap.has(m.kernelPlaceId)) {
+        if (m.kernelPlaceId.startsWith("residence-") && !this.placeThumbs[m.kernelPlaceId]) {
+          this.placeThumbs[m.kernelPlaceId] = "thumb-cottage.png";
+        }
         placeMap.set(m.kernelPlaceId, {
           placeId: m.kernelPlaceId,
           name: m.shortLabel || m.label,
           connections: ["home-living-room"],
+          regionId: this.inferRegionIdForPlace({ placeId: m.kernelPlaceId, regionId: (m as WorldMapDef & { regionId?: string }).regionId }),
+          scope: (m as WorldMapDef & { scope?: string }).scope,
         });
       }
     }
 
+    const shortLabelForPlace = (pl: { placeId: string; name: string }): string =>
+      pl.placeId === "home-living-room"
+        ? "客厅"
+        : pl.placeId === "study-desk"
+          ? "卧室书房"
+          : pl.placeId === "balcony"
+            ? "花园阳台"
+            : pl.placeId === "kitchen"
+              ? "厨房餐台"
+              : pl.placeId === "lighthouse-square"
+                ? "灯塔广场"
+                : pl.placeId === "bookshop"
+                  ? "街角书店"
+                  : pl.name;
+
+    const activeMapDef = this.getActiveMapDef();
+    const activePlaceFocus =
+      this.viewedPlaceId && this.resolveMapForPlace(this.viewedPlaceId).id === this.viewedMapId
+        ? this.viewedPlaceId
+        : activeMapDef.kernelPlaceId;
+
+    const curLocName = currentPlaceId ? this.resolveLocationDisplayName(currentPlaceId) : "未选择角色";
+    const regions = this.getRegionDefinitions();
+    const affinities =
+      this.overworldData?.overworld?.regionAffinities ||
+      this.snapshot?.regionAffinities ||
+      {};
+    const allSlots: WorldSlotItem[] =
+      this.overworldData?.overworld?.slots ||
+      this.snapshot?.slots ||
+      [];
+
+    // View-mode switcher + header controls
+    const viewSwitchHtml = `
+      <div class="world-view-mode-switch" role="group" aria-label="世界视图切换">
+        <button
+          type="button"
+          id="btn-view-mode-overworld"
+          class="world-minimap-toggle ${this.viewMode === "overworld" ? "is-mode-active" : ""}"
+          aria-pressed="${this.viewMode === "overworld" ? "true" : "false"}"
+        >🌍 大世界总览</button>
+        <button
+          type="button"
+          id="btn-view-mode-topology"
+          class="world-minimap-toggle ${this.viewMode === "topology" ? "is-mode-active" : ""}"
+          aria-pressed="${this.viewMode === "topology" ? "true" : "false"}"
+        >🗺️ 区域/小镇拓扑</button>
+      </div>`;
+
+    const resetBtnHtml =
+      this.viewMode === "topology" && this.editingTopology && !this.minimapCollapsed
+        ? `<button type="button" class="world-minimap-toggle is-reset" id="btn-reset-minimap-layout" ${this.topologyUpdateInFlight ? "disabled" : ""}>重置布局</button>`
+        : "";
+
+    const editBtnHtml =
+      this.viewMode === "topology"
+        ? `<button
+            type="button"
+            class="world-minimap-toggle ${this.editingTopology ? "is-editing-active" : ""}"
+            id="btn-edit-minimap-topology"
+            aria-pressed="${this.editingTopology ? "true" : "false"}"
+            ${this.topologyUpdateInFlight ? "disabled" : ""}
+          >${this.editingTopology ? "✓ 完成编辑" : "✎ 编辑拓扑"}</button>`
+        : "";
+
+    const compactStripHtml = this.minimapCollapsed
+      ? `<div class="world-minimap-strip">${Array.from(placeMap.values())
+          .map((pl) => {
+            const mapDef = this.resolveMapForPlace(pl.placeId);
+            const isSelected = pl.placeId === activePlaceFocus;
+            const isHere = Boolean(currentPlaceId) && pl.placeId === currentPlaceId;
+            return `<button type="button" role="tab" aria-selected="${isSelected ? "true" : "false"}" class="world-map-tab ${isSelected ? "is-active" : ""}" data-world-map-tab="${escHtml(mapDef.id)}" data-place-id="${escHtml(pl.placeId)}"><span>${escHtml(mapDef.icon || "🗺️")}</span><span>${escHtml(pl.name)}</span>${isHere ? `<span class="world-tab-here-badge">● ${escHtml(activeResidentName)}</span>` : ""}</button>`;
+          })
+          .join("")}</div>`
+      : "";
+
+    // =========================================================================
+    // VIEW MODE 1: OVERWORLD MAP
+    // =========================================================================
+    if (this.viewMode === "overworld") {
+      const rawBaseUrl =
+        this.overworldData?.baseImageUrl ||
+        "/api/plugins/@local/ema-beta/assets/overworld/overworld-base.png";
+      const bgSrc = `${rawBaseUrl}${rawBaseUrl.includes("?") ? "&" : "?"}t=${this.overworldCacheBust}`;
+
+      const REGION_BADGE_POS: Record<string, [number, number]> = {
+        town: [50, 37],
+        "snow-mountain": [31, 15],
+        meadow: [82, 30],
+        coast: [50, 72],
+        forest: [18, 30],
+      };
+      const regionBadgesHtml = regions
+        .map((r) => {
+          const ovRegion = this.overworldData?.overworld?.regions?.find((item) => item.regionId === r.regionId);
+          const unlockedCount = ovRegion?.places?.length ??
+            Array.from(placeMap.values()).filter((pl) => pl.regionId === r.regionId).length;
+          const affinityScore = affinities[r.regionId] ?? ovRegion?.affinityScore ?? 0;
+          const [bx, by] = REGION_BADGE_POS[r.regionId] || [r.overworldX, Math.max(10, r.overworldY - 12)];
+          return `
+            <button
+              type="button"
+              class="world-overworld-region-badge"
+              style="left:${bx}%;top:${by}%;"
+              data-overworld-region="${escHtml(r.regionId)}"
+              title="${escHtml(r.name)}：${escHtml(r.description)}（点击筛选该区域拓扑）"
+            >
+              <span class="world-overworld-region-name">${escHtml(r.name)}</span>
+              <span class="world-overworld-region-meta">契合 ${affinityScore} · ${unlockedCount} 处</span>
+            </button>`;
+        })
+        .join("");
+
+      const slotsHtml = allSlots
+        .map((slot) => {
+          const isOccupied = slot.status === "occupied" && Boolean(slot.occupiedPlaceId);
+          const isTownLot = slot.slotType === "town_lot";
+          const isPreset = slot.slotType === "preset";
+          const isSelected = this.selectedOverworldSlotId === slot.slotId;
+
+          let statusClass = "is-available";
+          let iconText = "+";
+          let labelText = slot.label;
+          let metaText = "";
+
+          if (isTownLot) {
+            if (isOccupied) {
+              statusClass = "is-town-lot is-occupied";
+              iconText = "🏡";
+              const occupant = slot.occupiedByPersonaId ? residentById.get(slot.occupiedByPersonaId) : undefined;
+              labelText = occupant ? `${occupant.name}的小屋` : slot.label;
+            } else {
+              statusClass = "is-town-lot is-available is-compact-lot";
+              iconText = "🏡";
+              labelText = "";
+            }
+          } else if (isOccupied && slot.occupiedPlaceId) {
+            statusClass = "is-occupied";
+            iconText = "📍";
+            const pl = placeMap.get(slot.occupiedPlaceId);
+            labelText = pl?.name || slot.label;
+          } else if (isPreset) {
+            statusClass = "is-locked";
+            iconText = "🌫️";
+            const prog = this.getSlotProgressText(slot);
+            metaText = `${prog.count}/${prog.target}`;
+          } else {
+            statusClass = "is-available";
+            iconText = "+";
+          }
+
+          return `
+            <button
+              type="button"
+              class="world-overworld-slot ${statusClass} ${isSelected ? "is-selected" : ""}"
+              style="left:${slot.overworldX}%;top:${slot.overworldY}%;"
+              data-overworld-slot="${escHtml(slot.slotId)}"
+              title="${escHtml(slot.label)} — ${escHtml(slot.teaser)}"
+            >
+              <span class="world-overworld-slot-icon" aria-hidden="true">${iconText}</span>
+              ${labelText ? `<span class="world-overworld-slot-label">${escHtml(labelText)}</span>` : ""}
+              ${metaText ? `<span class="world-overworld-slot-progress">${escHtml(metaText)}</span>` : ""}
+            </button>`;
+        })
+        .join("");
+
+      const enabledResidents = residents.filter((r) => r.enabled);
+      const slotByOccupiedPlaceId = new Map<string, WorldSlotItem>();
+      for (const s of allSlots) {
+        if (s.occupiedPlaceId) slotByOccupiedPlaceId.set(s.occupiedPlaceId, s);
+      }
+      const regionById = new Map(regions.map((r) => [r.regionId, r]));
+      const anchorGroups = new Map<string, OverworldResidentItem[]>();
+      const residentAnchors = new Map<string, { x: number; y: number; key: string }>();
+
+      for (const res of enabledResidents) {
+        const matchedSlot = res.currentLocationId ? slotByOccupiedPlaceId.get(res.currentLocationId) : undefined;
+        const matchedRegion = regionById.get(res.regionId || "town") || regionById.get("town");
+        const baseX = matchedSlot ? matchedSlot.overworldX : (matchedRegion?.overworldX ?? 50);
+        const baseY = matchedSlot ? matchedSlot.overworldY : (matchedRegion?.overworldY ?? 52);
+        const key = `${Math.round(baseX)},${Math.round(baseY)}`;
+        residentAnchors.set(res.personaId, { x: baseX, y: baseY, key });
+        const grp = anchorGroups.get(key) || [];
+        grp.push(res);
+        anchorGroups.set(key, grp);
+      }
+
+      const residentsHtml = enabledResidents
+        .map((res) => {
+          const anchor = residentAnchors.get(res.personaId) || { x: 50, y: 52, key: "50,52" };
+          const grp = anchorGroups.get(anchor.key) || [res];
+          const idx = grp.findIndex((item) => item.personaId === res.personaId);
+          const spreadOffsets: Array<[number, number]> = [
+            [0, 12],
+            [11, 12],
+            [-11, 12],
+            [0, 18],
+            [12, 18],
+            [-12, 18],
+          ];
+          const [dx, dy] = spreadOffsets[idx % spreadOffsets.length] || [0, -4.5];
+          const rx = Math.min(94, Math.max(6, anchor.x + dx));
+          const ry = Math.min(92, Math.max(8, anchor.y + dy));
+          const isCurrent = res.personaId === currentPersonaId;
+          const locName = res.currentLocationId ? this.resolveLocationDisplayName(res.currentLocationId) : "待命中";
+          return `
+            <button
+              type="button"
+              class="world-overworld-resident ${isCurrent ? "is-current" : ""}"
+              style="left:${rx.toFixed(1)}%;top:${ry.toFixed(1)}%;"
+              data-overworld-resident-loc="${escHtml(res.currentLocationId || "")}"
+              title="${escHtml(res.name)} · 当前在「${escHtml(locName)}」"
+            >
+              <span class="world-overworld-resident-dot" aria-hidden="true">${escHtml(res.name.slice(0, 1))}</span>
+              <span class="world-overworld-resident-name">${escHtml(res.name)}</span>
+              <span class="world-overworld-resident-loc">@ ${escHtml(locName)}</span>
+            </button>`;
+        })
+        .join("");
+
+      const selectedSlot = this.selectedOverworldSlotId
+        ? allSlots.find((s) => s.slotId === this.selectedOverworldSlotId) || null
+        : null;
+      let inspectorHtml = "";
+      if (selectedSlot && !this.minimapCollapsed) {
+        const regName = regionById.get(selectedSlot.regionId)?.name || selectedSlot.regionId;
+        const isOccupied = selectedSlot.status === "occupied" && Boolean(selectedSlot.occupiedPlaceId);
+        const isPreset = selectedSlot.slotType === "preset";
+        const isExpansion = selectedSlot.slotType === "expansion";
+        const isTownLot = selectedSlot.slotType === "town_lot";
+        const prog = isPreset ? this.getSlotProgressText(selectedSlot) : null;
+        const occupantName = selectedSlot.occupiedByPersonaId
+          ? residentById.get(selectedSlot.occupiedByPersonaId)?.name || selectedSlot.occupiedByPersonaId
+          : "";
+        const canEnterOccupied = Boolean(isOccupied && selectedSlot.occupiedPlaceId && placeMap.has(selectedSlot.occupiedPlaceId));
+
+        let actionHtml = "";
+        if (isPreset && !isOccupied) {
+          actionHtml = `<button type="button" class="btn btn-primary btn-sm" id="btn-overworld-unlock-slot" data-slot-id="${escHtml(selectedSlot.slotId)}" ${this.expandingSlotId === selectedSlot.slotId ? "disabled" : ""}>${this.expandingSlotId === selectedSlot.slotId ? "解锁中..." : "🔓 解锁该地点"}</button>`;
+        } else if (isExpansion && !isOccupied) {
+          actionHtml = `<button type="button" class="btn btn-primary btn-sm" id="btn-overworld-jump-builder" data-slot-id="${escHtml(selectedSlot.slotId)}">🧱 跳转至区域扩建栏</button>`;
+        } else if (canEnterOccupied && selectedSlot.occupiedPlaceId) {
+          actionHtml = `<button type="button" class="btn btn-primary btn-sm" id="btn-overworld-enter-place" data-place-id="${escHtml(selectedSlot.occupiedPlaceId)}">🚪 进入该地点</button>`;
+        }
+
+        inspectorHtml = `
+          <div class="world-overworld-inspector" role="region" aria-label="大世界插槽详情">
+            <div class="world-overworld-inspector-main">
+              <div class="world-overworld-inspector-head">
+                <strong>${escHtml(selectedSlot.label)}</strong>
+                <span class="kernel-mini-tag">${escHtml(regName)}</span>
+                ${prog ? `<span class="kernel-mini-tag is-tier">探索进度 ${prog.count}/${prog.target}</span>` : ""}
+                ${isTownLot && occupantName ? `<span class="kernel-mini-tag">归属 ${escHtml(occupantName)}</span>` : ""}
+              </div>
+              <div class="world-overworld-inspector-desc">${escHtml(selectedSlot.teaser)}${prog?.storyHint ? ` · 线索：${escHtml(prog.storyHint)}` : ""}</div>
+            </div>
+            <div class="world-overworld-inspector-actions">
+              ${actionHtml}
+              <button type="button" class="world-minimap-toggle" id="btn-overworld-close-inspector" aria-label="关闭提示">×</button>
+            </div>
+          </div>`;
+      }
+
+      const overworldBodyHtml = !this.minimapCollapsed
+        ? `
+          <div class="world-overworld-canvas" aria-label="大世界总览地图">
+            <img class="world-overworld-bg" src="${escHtml(bgSrc)}" alt="大世界全景底图" draggable="false" />
+            <div class="world-overworld-scrim" aria-hidden="true"></div>
+            ${regionBadgesHtml}
+            ${slotsHtml}
+            ${residentsHtml}
+          </div>
+          ${inspectorHtml}`
+        : compactStripHtml;
+
+      tabsEl.className = "world-minimap-host";
+      tabsEl.innerHTML = `
+        <div class="world-minimap-shell ${this.minimapCollapsed ? "is-collapsed" : ""} is-overworld">
+          <div class="world-minimap-header">
+            <div class="world-minimap-title-group">
+              <span>🌍 大世界总览</span>
+              <span class="world-minimap-sub">· ${escHtml(activeResidentName)} 当前在「${escHtml(curLocName)}」</span>
+            </div>
+            <div class="world-minimap-actions">
+              ${viewSwitchHtml}
+              <button type="button" class="world-minimap-toggle" id="btn-toggle-minimap">
+                ${this.minimapCollapsed ? "展开大世界总览" : "收起为紧凑列表"}
+              </button>
+            </div>
+          </div>
+          ${overworldBodyHtml}
+        </div>`;
+
+      document.getElementById("btn-view-mode-overworld")?.addEventListener("click", () => {
+        this.setViewMode("overworld");
+      });
+      document.getElementById("btn-view-mode-topology")?.addEventListener("click", () => {
+        this.setViewMode("topology");
+      });
+      document.getElementById("btn-toggle-minimap")?.addEventListener("click", () => {
+        this.minimapCollapsed = !this.minimapCollapsed;
+        this.renderTabs();
+      });
+
+      tabsEl.querySelectorAll<HTMLButtonElement>("[data-overworld-region]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const rid = btn.getAttribute("data-overworld-region") || "all";
+          this.selectedRegionFilter = rid;
+          this.viewMode = "topology";
+          this.renderTabs();
+        });
+      });
+
+      tabsEl.querySelectorAll<HTMLButtonElement>("[data-overworld-slot]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const slotId = btn.getAttribute("data-overworld-slot") || "";
+          const slot = allSlots.find((s) => s.slotId === slotId);
+          if (!slot) return;
+          if (slot.status === "occupied" && slot.occupiedPlaceId && placeMap.has(slot.occupiedPlaceId)) {
+            const mDef = this.resolveMapForPlace(slot.occupiedPlaceId);
+            this.selectedOverworldSlotId = null;
+            this.selectMap(mDef.id, true, slot.occupiedPlaceId);
+            return;
+          }
+          this.selectedOverworldSlotId = this.selectedOverworldSlotId === slotId ? null : slotId;
+          this.renderTabs();
+        });
+      });
+
+      tabsEl.querySelectorAll<HTMLButtonElement>("[data-overworld-resident-loc]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const locId = btn.getAttribute("data-overworld-resident-loc") || "";
+          if (!locId || !placeMap.has(locId)) {
+            this.callbacks.onNotify?.("该居民当前所在地点为专属或未公开空间");
+            return;
+          }
+          const mDef = this.resolveMapForPlace(locId);
+          this.selectMap(mDef.id, true, locId);
+        });
+      });
+
+      document.getElementById("btn-overworld-close-inspector")?.addEventListener("click", () => {
+        this.selectedOverworldSlotId = null;
+        this.renderTabs();
+      });
+
+      document.getElementById("btn-overworld-unlock-slot")?.addEventListener("click", async () => {
+        const btn = document.getElementById("btn-overworld-unlock-slot") as HTMLButtonElement | null;
+        const slotId = btn?.getAttribute("data-slot-id") || "";
+        if (!slotId || !this.callbacks.onExpandSlot || this.expandingSlotId) return;
+        this.expandingSlotId = slotId;
+        this.renderTabs();
+        try {
+          await this.callbacks.onExpandSlot({ slotId, mode: "preset" });
+          this.selectedOverworldSlotId = null;
+        } finally {
+          this.expandingSlotId = null;
+          if (this.mounted) this.renderTabs();
+        }
+      });
+
+      document.getElementById("btn-overworld-jump-builder")?.addEventListener("click", () => {
+        const btn = document.getElementById("btn-overworld-jump-builder") as HTMLButtonElement | null;
+        const slotId = btn?.getAttribute("data-slot-id") || undefined;
+        this.callbacks.onJumpToBuilder?.(slotId);
+      });
+
+      document.getElementById("btn-overworld-enter-place")?.addEventListener("click", () => {
+        const btn = document.getElementById("btn-overworld-enter-place") as HTMLButtonElement | null;
+        const pid = btn?.getAttribute("data-place-id") || "";
+        if (!pid || !placeMap.has(pid)) return;
+        const mDef = this.resolveMapForPlace(pid);
+        this.selectMap(mDef.id, true, pid);
+      });
+
+      tabsEl.querySelectorAll<HTMLButtonElement>("[data-world-map-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-world-map-tab") as WorldMapId | null;
+          const pid = btn.getAttribute("data-place-id") || undefined;
+          if (id) this.selectMap(id, true, pid);
+        });
+      });
+      return;
+    }
+
+    // =========================================================================
+    // VIEW MODE 2: TOPOLOGY MINIMAP (with Region Filter & Fog Discoverable Nodes)
+    // =========================================================================
+    const visiblePlaceMap = new Map<string, {
+      placeId: string;
+      name: string;
+      connections: string[];
+      regionId: string;
+      scope?: string;
+    }>();
+    for (const [pid, pl] of placeMap.entries()) {
+      if (this.selectedRegionFilter === "all" || pl.regionId === this.selectedRegionFilter) {
+        visiblePlaceMap.set(pid, pl);
+      }
+    }
+
+    // Collect discoverable preset fog slots (filtered by selected region)
+    const rawDiscoverable: WorldSlotItem[] = [];
+    const seenDiscIds = new Set<string>();
+    const addDiscSlot = (s: WorldSlotItem) => {
+      if (!s || seenDiscIds.has(s.slotId)) return;
+      if (s.slotType !== "preset" || s.status === "occupied") return;
+      if (this.selectedRegionFilter !== "all" && s.regionId !== this.selectedRegionFilter) return;
+      seenDiscIds.add(s.slotId);
+      rawDiscoverable.push(s);
+    };
+    for (const s of (this.overworldData?.overworld?.discoverableSlots || this.snapshot?.discoverableSlots || [])) {
+      addDiscSlot(s);
+    }
+    for (const s of allSlots) {
+      addDiscSlot(s);
+    }
+
     // Curated non-overlapping positions (percentage 0..100) for core topology
-    const extraPlaceCount = Array.from(placeMap.keys()).filter(
-      (id) => !["study-desk", "kitchen", "balcony", "home-living-room", "lighthouse-square", "bookshop"].includes(id),
-    ).length;
+    const coreIds = ["study-desk", "kitchen", "balcony", "home-living-room", "lighthouse-square", "bookshop"];
+    const extraPlaceCount =
+      this.selectedRegionFilter === "all"
+        ? Array.from(visiblePlaceMap.keys()).filter((id) => !coreIds.includes(id)).length + rawDiscoverable.length
+        : Math.max(0, visiblePlaceMap.size + rawDiscoverable.length - 4);
     const totalRows = Math.max(2, 2 + Math.ceil(Math.max(0, extraPlaceCount - 2) / 4));
     const canvasHeightPx = totalRows * 108;
     const svgViewHeight = totalRows * 150;
@@ -2524,52 +3224,108 @@ export class WorldStageController {
       }
     }
 
+    const ALL_GRID_SLOTS: Array<[number, number]> = [];
+    for (let r = 0; r < totalRows; r++) {
+      for (const cx of [12, 37, 63, 88]) {
+        ALL_GRID_SLOTS.push([cx, rowY(r)]);
+      }
+    }
+
     const coords = new Map<string, [number, number]>();
     const occupied = new Set<string>();
     const markOccupied = (pt: [number, number]) => occupied.add(`${pt[0]},${pt[1]}`);
 
-    for (const [pid, pt] of Object.entries(FIXED_COORDS)) {
-      if (placeMap.has(pid)) {
-        coords.set(pid, pt);
+    if (this.selectedRegionFilter === "all") {
+      // 1. Prefer server-persisted custom minimapLayout coordinates when present
+      const customLayout = this.snapshot?.minimapLayout;
+      if (customLayout && typeof customLayout === "object") {
+        for (const [pid, rawPt] of Object.entries(customLayout)) {
+          if (!visiblePlaceMap.has(pid) || !Array.isArray(rawPt) || rawPt.length !== 2) continue;
+          const rx = Number(rawPt[0]);
+          const ry = Number(rawPt[1]);
+          if (!Number.isFinite(rx) || !Number.isFinite(ry)) continue;
+          const pt: [number, number] = [
+            Math.min(96, Math.max(4, Number(rx.toFixed(1)))),
+            Math.min(94, Math.max(6, Number(ry.toFixed(1)))),
+          ];
+          coords.set(pid, pt);
+          markOccupied(pt);
+        }
+      }
+
+      // 2. Fallback to curated FIXED_COORDS for remaining core places
+      for (const [pid, pt] of Object.entries(FIXED_COORDS)) {
+        if (visiblePlaceMap.has(pid) && !coords.has(pid)) {
+          coords.set(pid, pt);
+          markOccupied(pt);
+        }
+      }
+
+      // 3. Fallback to EXTRA_SLOTS for dynamic places
+      let extraIdx = 0;
+      for (const pl of visiblePlaceMap.values()) {
+        if (coords.has(pl.placeId)) continue;
+        const parentPt = pl.connections.map((c) => coords.get(c)).find(Boolean);
+        let chosen: [number, number] | null = null;
+        const freeSlots = EXTRA_SLOTS.filter((slot) => !occupied.has(`${slot[0]},${slot[1]}`));
+        if (parentPt && freeSlots.length > 0) {
+          freeSlots.sort((a, b) => {
+            const da = (a[0] - parentPt[0]) ** 2 + (a[1] - parentPt[1]) ** 2;
+            const db = (b[0] - parentPt[0]) ** 2 + (b[1] - parentPt[1]) ** 2;
+            return da - db;
+          });
+          chosen = freeSlots[0];
+        } else if (freeSlots.length > 0) {
+          chosen = freeSlots[0];
+        } else {
+          chosen = [12 + ((extraIdx * 25) % 76), rowY(totalRows - 1)];
+          extraIdx += 1;
+        }
+        coords.set(pl.placeId, chosen);
+        markOccupied(chosen);
+      }
+    } else {
+      // Filtered region layout: cleanly pack region places starting from top row
+      let idx = 0;
+      for (const pl of visiblePlaceMap.values()) {
+        const pt = ALL_GRID_SLOTS[idx] || [12 + ((idx * 25) % 76), rowY(totalRows - 1)];
+        coords.set(pl.placeId, pt);
         markOccupied(pt);
+        idx += 1;
       }
     }
 
-    let extraIdx = 0;
-    for (const pl of placeMap.values()) {
-      if (coords.has(pl.placeId)) continue;
-      const parentPt = pl.connections.map((c) => coords.get(c)).find(Boolean);
-      let chosen: [number, number] | null = null;
-      const freeSlots = EXTRA_SLOTS.filter((slot) => !occupied.has(`${slot[0]},${slot[1]}`));
-      if (parentPt && freeSlots.length > 0) {
+    // Assign coordinates for discoverable fog nodes after unlocked nodes
+    const discoverableCoords = new Map<string, [number, number]>();
+    let discFallbackIdx = 0;
+    const candidateFogSlots = this.selectedRegionFilter === "all" ? EXTRA_SLOTS : ALL_GRID_SLOTS;
+    for (const slot of rawDiscoverable) {
+      const anchorPt = coords.get(slot.anchorPlaceId);
+      const freeSlots = candidateFogSlots.filter((pt) => !occupied.has(`${pt[0]},${pt[1]}`));
+      let chosen: [number, number];
+      if (anchorPt && freeSlots.length > 0) {
         freeSlots.sort((a, b) => {
-          const da = (a[0] - parentPt[0]) ** 2 + (a[1] - parentPt[1]) ** 2;
-          const db = (b[0] - parentPt[0]) ** 2 + (b[1] - parentPt[1]) ** 2;
+          const da = (a[0] - anchorPt[0]) ** 2 + (a[1] - anchorPt[1]) ** 2;
+          const db = (b[0] - anchorPt[0]) ** 2 + (b[1] - anchorPt[1]) ** 2;
           return da - db;
         });
         chosen = freeSlots[0];
       } else if (freeSlots.length > 0) {
         chosen = freeSlots[0];
       } else {
-        chosen = [12 + ((extraIdx * 25) % 76), rowY(totalRows - 1)];
-        extraIdx += 1;
+        chosen = [12 + ((discFallbackIdx * 25) % 76), rowY(totalRows - 1)];
+        discFallbackIdx += 1;
       }
-      coords.set(pl.placeId, chosen);
+      discoverableCoords.set(slot.slotId, chosen);
       markOccupied(chosen);
     }
-
-    const activeMapDef = this.getActiveMapDef();
-    const activePlaceFocus =
-      this.viewedPlaceId && this.resolveMapForPlace(this.viewedPlaceId).id === this.viewedMapId
-        ? this.viewedPlaceId
-        : activeMapDef.kernelPlaceId;
 
     // Build deduplicated bidirectional edges using activePlaceFocus
     const edgeSet = new Set<string>();
     const edges: Array<{ a: string; b: string; highlighted: boolean }> = [];
-    for (const pl of placeMap.values()) {
+    for (const pl of visiblePlaceMap.values()) {
       for (const target of pl.connections) {
-        if (!placeMap.has(target) || target === pl.placeId) continue;
+        if (!visiblePlaceMap.has(target) || target === pl.placeId) continue;
         const key = [pl.placeId, target].sort().join("<->");
         if (edgeSet.has(key)) continue;
         edgeSet.add(key);
@@ -2582,112 +3338,577 @@ export class WorldStageController {
       }
     }
 
+    const toSvgY = (yPct: number): string => ((yPct / 100) * svgViewHeight).toFixed(1);
+
     const svgLines = edges
       .map((e) => {
         const p1 = coords.get(e.a);
         const p2 = coords.get(e.b);
         if (!p1 || !p2) return "";
-        return `<line class="world-minimap-edge ${e.highlighted ? "is-highlighted" : ""}" x1="${p1[0] * 10}" y1="${((p1[1] / 100) * svgViewHeight).toFixed(1)}" x2="${p2[0] * 10}" y2="${((p2[1] / 100) * svgViewHeight).toFixed(1)}" />`;
+        return `<line class="world-minimap-edge ${e.highlighted ? "is-highlighted" : ""}" data-edge-a="${escHtml(e.a)}" data-edge-b="${escHtml(e.b)}" x1="${(p1[0] * 10).toFixed(1)}" y1="${toSvgY(p1[1])}" x2="${(p2[0] * 10).toFixed(1)}" y2="${toSvgY(p2[1])}" />`;
       })
       .join("");
 
-    const charPinSrc = assetUrl(this.characterThumb || "thumb-atori-pin.png");
+    const discoverableSvgLines = rawDiscoverable
+      .map((slot) => {
+        const p1 = discoverableCoords.get(slot.slotId);
+        const p2 = coords.get(slot.anchorPlaceId);
+        if (!p1 || !p2) return "";
+        return `<line class="world-minimap-edge is-discoverable-edge" data-discoverable-edge="${escHtml(slot.slotId)}" x1="${(p1[0] * 10).toFixed(1)}" y1="${toSvgY(p1[1])}" x2="${(p2[0] * 10).toFixed(1)}" y2="${toSvgY(p2[1])}" />`;
+      })
+      .join("");
 
-    const nodesHtml = Array.from(placeMap.values())
+    const edgeRemoveButtonsHtml = this.editingTopology
+      ? edges
+          .map((e) => {
+            const p1 = coords.get(e.a);
+            const p2 = coords.get(e.b);
+            if (!p1 || !p2) return "";
+            const midX = ((p1[0] + p2[0]) / 2).toFixed(1);
+            const midY = ((p1[1] + p2[1]) / 2).toFixed(1);
+            const nameA = shortLabelForPlace(visiblePlaceMap.get(e.a) || { placeId: e.a, name: e.a });
+            const nameB = shortLabelForPlace(visiblePlaceMap.get(e.b) || { placeId: e.b, name: e.b });
+            return `<button type="button" class="world-minimap-edge-remove" data-disconnect-a="${escHtml(e.a)}" data-disconnect-b="${escHtml(e.b)}" style="left:${midX}%;top:${midY}%;" title="断开「${escHtml(nameA)}」与「${escHtml(nameB)}」的连接" aria-label="断开 ${escHtml(nameA)} 与 ${escHtml(nameB)} 的连接" ${this.topologyUpdateInFlight ? "disabled" : ""}>×</button>`;
+          })
+          .join("")
+      : "";
+
+    const charPinSrc = assetUrl(this.characterThumb || "thumb-atori-pin.png");
+    const otherResidentsByPlace = new Map<string, OverworldResidentItem[]>();
+    for (const r of residents) {
+      if (!r.enabled || r.personaId === currentPersonaId || !r.currentLocationId) continue;
+      const list = otherResidentsByPlace.get(r.currentLocationId) || [];
+      list.push(r);
+      otherResidentsByPlace.set(r.currentLocationId, list);
+    }
+
+    const nodesHtml = Array.from(visiblePlaceMap.values())
       .map((pl) => {
         const pt = coords.get(pl.placeId) || [50, 50];
         const mapDef = this.resolveMapForPlace(pl.placeId);
         const isSelected = pl.placeId === activePlaceFocus;
         const isHere = Boolean(currentPlaceId) && pl.placeId === currentPlaceId;
-        const thumbFile = this.placeThumbs[pl.placeId];
-        const shortName =
-          pl.placeId === "home-living-room"
-            ? "客厅"
-            : pl.placeId === "study-desk"
-              ? "卧室书房"
-              : pl.placeId === "balcony"
-                ? "花园阳台"
-                : pl.placeId === "kitchen"
-                  ? "厨房餐台"
-                  : pl.placeId === "lighthouse-square"
-                    ? "灯塔广场"
-                    : pl.placeId === "bookshop"
-                      ? "街角书店"
-                      : pl.name;
+        const fullPlace = placeMap.get(pl.placeId) || pl;
+        const publicConnectionCount = fullPlace.connections.filter(
+          (target) => target !== pl.placeId && placeMap.has(target),
+        ).length;
+        const isIsolated = publicConnectionCount === 0;
+        const thumbFile =
+          this.placeThumbs[pl.placeId] ||
+          (pl.placeId.startsWith("residence-") ? "thumb-cottage.png" : undefined);
+        const shortName = shortLabelForPlace(pl);
 
         const thumbHtml = thumbFile
-          ? `<img class="world-minimap-thumb" src="${escHtml(assetUrl(thumbFile))}" alt="${escHtml(shortName)}" loading="lazy">`
+          ? `<img class="world-minimap-thumb" src="${escHtml(assetUrl(thumbFile))}" alt="${escHtml(shortName)}" loading="lazy" draggable="false">`
           : `<div class="world-minimap-thumb-fallback" aria-hidden="true">${escHtml(mapDef.icon || "🗺️")}</div>`;
 
         const actorPinHtml = isHere
-          ? `<span class="world-minimap-actor-pin" title="Atori 当前在「${escHtml(shortName)}」"><img src="${escHtml(charPinSrc)}" alt="Atori"></span>`
+          ? `<span class="world-minimap-actor-pin" title="${escHtml(activeResidentName)} 当前在「${escHtml(shortName)}」"><img src="${escHtml(charPinSrc)}" alt="${escHtml(activeResidentName)}" draggable="false"></span>`
           : "";
+
+        const otherResidents = pl.scope === "residence" ? [] : (otherResidentsByPlace.get(pl.placeId) || []);
+        const otherResidentsHtml = otherResidents.length > 0
+          ? `<span class="world-minimap-other-residents" title="${escHtml(otherResidents.map((r) => r.name).join("、"))} 当前在这里">${otherResidents
+              .slice(0, 3)
+              .map((r) => `<span class="world-minimap-resident-chip">${escHtml(r.name.slice(0, 2))}</span>`)
+              .join("")}${otherResidents.length > 3 ? `<span class="world-minimap-resident-chip">+${otherResidents.length - 3}</span>` : ""}</span>`
+          : "";
+
+        const isolatedBadgeHtml = isIsolated
+          ? `<span class="world-minimap-isolated-badge ${otherResidents.length > 0 ? "has-residents-above" : ""}" title="该地点当前未与任何公开地点连通">未连通</span>`
+          : "";
+
+        const canDragNodePositions = this.editingTopology && this.selectedRegionFilter === "all";
+        const nodeClass = [
+          "world-minimap-node",
+          isSelected ? "is-active" : "",
+          isHere ? "has-atori" : "",
+          isIsolated ? "is-isolated" : "",
+          canDragNodePositions ? "is-editable" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        if (this.editingTopology) {
+          return `
+            <div
+              role="group"
+              tabindex="0"
+              class="${nodeClass}"
+              style="left:${pt[0]}%;top:${pt[1]}%;"
+              data-place-id="${escHtml(pl.placeId)}"
+              aria-label="${escHtml(shortName)}（${canDragNodePositions ? "拖动调整位置" : "区域筛选已锁定拖动"}）"
+              title="${canDragNodePositions ? `按住拖动调整「${escHtml(pl.name)}」位置 · 从右侧圆点拖向其他节点连线` : "按区域筛选时已锁定节点拖动，请切回「全部」后拖动位置；仍可从右侧圆点拖向其他节点连线"}"
+            >
+              ${actorPinHtml}
+              ${otherResidentsHtml}
+              ${isolatedBadgeHtml}
+              <span class="world-minimap-thumb-wrap">${thumbHtml}</span>
+              <span class="world-minimap-label">${escHtml(shortName)}</span>
+              <button
+                type="button"
+                class="world-minimap-port"
+                data-port-place-id="${escHtml(pl.placeId)}"
+                title="从「${escHtml(shortName)}」拖向另一节点建立连接"
+                aria-label="从 ${escHtml(shortName)} 拖动连线"
+                ${this.topologyUpdateInFlight ? "disabled" : ""}
+              >⊕</button>
+            </div>`;
+        }
 
         return `
           <button
             type="button"
             role="tab"
             aria-selected="${isSelected ? "true" : "false"}"
-            class="world-minimap-node ${isSelected ? "is-active" : ""} ${isHere ? "has-atori" : ""}"
+            class="${nodeClass}"
             style="left:${pt[0]}%;top:${pt[1]}%;"
             data-world-map-tab="${escHtml(mapDef.id)}"
             data-place-id="${escHtml(pl.placeId)}"
-            title="${escHtml(pl.name)}${isHere ? "（Atori 当前在这里）" : " · 点击切换视角"}"
+            title="${escHtml(pl.name)}${isHere ? `（${escHtml(activeResidentName)} 当前在这里）` : " · 点击切换视角"}"
           >
             ${actorPinHtml}
+            ${otherResidentsHtml}
+            ${isolatedBadgeHtml}
             <span class="world-minimap-thumb-wrap">${thumbHtml}</span>
             <span class="world-minimap-label">${escHtml(shortName)}</span>
           </button>`;
       })
       .join("");
 
-    const compactStripHtml = this.minimapCollapsed
-      ? `<div class="world-minimap-strip">${Array.from(placeMap.values())
-          .map((pl) => {
-            const mapDef = this.resolveMapForPlace(pl.placeId);
-            const isSelected = pl.placeId === activePlaceFocus;
-            const isHere = Boolean(currentPlaceId) && pl.placeId === currentPlaceId;
-            return `<button type="button" role="tab" aria-selected="${isSelected ? "true" : "false"}" class="world-map-tab ${isSelected ? "is-active" : ""}" data-world-map-tab="${escHtml(mapDef.id)}" data-place-id="${escHtml(pl.placeId)}"><span>${escHtml(mapDef.icon || "🗺️")}</span><span>${escHtml(pl.name)}</span>${isHere ? '<span class="world-tab-here-badge">● Atori</span>' : ""}</button>`;
-          })
+    const discoverableNodesHtml = rawDiscoverable
+      .map((slot) => {
+        const pt = discoverableCoords.get(slot.slotId);
+        if (!pt) return "";
+        const prog = this.getSlotProgressText(slot);
+        return `
+          <button
+            type="button"
+            class="world-minimap-node is-discoverable"
+            style="left:${pt[0]}%;top:${pt[1]}%;"
+            data-discoverable-slot-id="${escHtml(slot.slotId)}"
+            title="未解锁地点「${escHtml(slot.label)}」· ${escHtml(slot.teaser)}"
+          >
+            <span class="world-minimap-fog-badge">🔒 ${prog.count}/${prog.target}</span>
+            <span class="world-minimap-thumb-wrap">
+              <span class="world-minimap-thumb-fallback is-fog" aria-hidden="true">🌫️</span>
+            </span>
+            <span class="world-minimap-label">${escHtml(slot.label)}</span>
+          </button>`;
+      })
+      .join("");
+
+    const regionFilterPills: Array<{ id: string; label: string }> = [
+      { id: "all", label: "全部" },
+      ...regions.map((r) => ({ id: r.regionId, label: r.name })),
+    ];
+    const regionFilterBarHtml = !this.minimapCollapsed
+      ? `<div class="world-region-filter-bar" role="group" aria-label="按大世界区域过滤">${regionFilterPills
+          .map(
+            (pill) =>
+              `<button type="button" class="world-region-pill ${this.selectedRegionFilter === pill.id ? "is-active" : ""}" data-region-filter="${escHtml(pill.id)}">${escHtml(pill.label)}</button>`,
+          )
           .join("")}</div>`
       : "";
 
-    const curLocName = currentPlaceId ? this.resolveLocationDisplayName(currentPlaceId) : "未选择角色";
+    const emptyRegionNoteHtml =
+      !this.minimapCollapsed && visiblePlaceMap.size === 0 && rawDiscoverable.length === 0
+        ? `<div class="world-minimap-empty-region">该区域暂无已解锁地点，可切换「大世界总览」或前往下方「大世界与预置地点探索库」解锁。</div>`
+        : "";
+
+    const editHintHtml =
+      this.editingTopology && !this.minimapCollapsed
+        ? `<div class="world-minimap-edit-hint" role="note">${
+            this.selectedRegionFilter === "all"
+              ? "拖动节点调整位置 · 从节点圆点拖向另一节点连线 · 点击连线 × 断开（虚线迷雾节点需先解锁）"
+              : "按区域筛选时已锁定节点拖动，请切回「全部」后拖动位置；仍可点击断线或拖线连接"
+          }</div>`
+        : "";
+
     tabsEl.className = "world-minimap-host";
     tabsEl.innerHTML = `
-      <div class="world-minimap-shell ${this.minimapCollapsed ? "is-collapsed" : ""}">
+      <div class="world-minimap-shell ${this.minimapCollapsed ? "is-collapsed" : ""} ${this.editingTopology ? "is-editing" : ""}">
         <div class="world-minimap-header">
           <div class="world-minimap-title-group">
             <span>🗺️ 世界拓扑小地图</span>
-            <span class="world-minimap-sub">· Atori 当前在「${escHtml(curLocName)}」</span>
+            <span class="world-minimap-sub">· ${escHtml(activeResidentName)} 当前在「${escHtml(curLocName)}」</span>
           </div>
-          <button type="button" class="world-minimap-toggle" id="btn-toggle-minimap">
-            ${this.minimapCollapsed ? "展开拓扑小地图" : "收起为紧凑列表"}
-          </button>
+          <div class="world-minimap-actions">
+            ${viewSwitchHtml}
+            ${resetBtnHtml}
+            ${editBtnHtml}
+            <button type="button" class="world-minimap-toggle" id="btn-toggle-minimap">
+              ${this.minimapCollapsed ? "展开拓扑小地图" : "收起为紧凑列表"}
+            </button>
+          </div>
         </div>
-        <div class="world-minimap-canvas" style="height:${canvasHeightPx}px;" aria-label="世界地点拓扑小地图">
+        ${regionFilterBarHtml}
+        ${editHintHtml}
+        ${emptyRegionNoteHtml}
+        <div class="world-minimap-canvas ${this.editingTopology ? "is-editing" : ""}" style="height:${canvasHeightPx}px;" aria-label="世界地点拓扑小地图">
           <svg class="world-minimap-edges" viewBox="0 0 1000 ${svgViewHeight}" preserveAspectRatio="none" aria-hidden="true">
             ${svgLines}
+            ${discoverableSvgLines}
           </svg>
+          ${edgeRemoveButtonsHtml}
           ${nodesHtml}
+          ${discoverableNodesHtml}
         </div>
         ${compactStripHtml}
       </div>`;
 
+    document.getElementById("btn-view-mode-overworld")?.addEventListener("click", () => {
+      this.setViewMode("overworld");
+    });
+    document.getElementById("btn-view-mode-topology")?.addEventListener("click", () => {
+      this.setViewMode("topology");
+    });
+
+    tabsEl.querySelectorAll<HTMLButtonElement>("[data-region-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rid = btn.getAttribute("data-region-filter") || "all";
+        if (this.isDraggingTopology) return;
+        this.selectedRegionFilter = rid;
+        this.renderTabs();
+      });
+    });
+
+    tabsEl.querySelectorAll<HTMLButtonElement>(".world-minimap-node.is-discoverable").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const slotId = btn.getAttribute("data-discoverable-slot-id") || "";
+        const slot = rawDiscoverable.find((s) => s.slotId === slotId);
+        if (!slot) return;
+        const prog = this.getSlotProgressText(slot);
+        const hint = prog.storyHint ? `（${prog.storyHint}）` : "";
+        this.callbacks.onNotify?.(`🔒 ${slot.label} 尚未解锁（进度 ${prog.count}/${prog.target}）：${slot.teaser}${hint}`);
+      });
+    });
+
     document.getElementById("btn-toggle-minimap")?.addEventListener("click", () => {
       this.minimapCollapsed = !this.minimapCollapsed;
+      if (this.minimapCollapsed) {
+        this.editingTopology = false;
+      }
       this.renderTabs();
     });
 
-    tabsEl.querySelectorAll<HTMLButtonElement>("[data-world-map-tab]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.getAttribute("data-world-map-tab") as WorldMapId | null;
-        const pid = btn.getAttribute("data-place-id") || undefined;
-        if (id) this.selectMap(id, true, pid);
+    document.getElementById("btn-edit-minimap-topology")?.addEventListener("click", () => {
+      if (this.minimapCollapsed) {
+        this.minimapCollapsed = false;
+        this.editingTopology = true;
+      } else {
+        this.editingTopology = !this.editingTopology;
+      }
+      this.renderTabs();
+    });
+
+    document.getElementById("btn-reset-minimap-layout")?.addEventListener("click", () => {
+      if (this.topologyUpdateInFlight) return;
+      void this.commitTopologyUpdate({ resetLayout: true });
+    });
+
+    if (!this.editingTopology) {
+      tabsEl.querySelectorAll<HTMLButtonElement>("[data-world-map-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-world-map-tab") as WorldMapId | null;
+          const pid = btn.getAttribute("data-place-id") || undefined;
+          if (id) this.selectMap(id, true, pid);
+        });
+      });
+      return;
+    }
+
+    // Bind topology editing interactions when in edit mode
+    const canvasEl = tabsEl.querySelector<HTMLElement>(".world-minimap-canvas");
+    const svgEl = tabsEl.querySelector<SVGSVGElement>(".world-minimap-edges");
+    if (!canvasEl || !svgEl) return;
+
+    const clamp = (val: number, min: number, max: number): number => Math.min(max, Math.max(min, val));
+    const round1 = (val: number): number => Math.round(val * 10) / 10;
+
+    const flushPendingSnapshotIfAny = () => {
+      if (this.pendingSnapshotDuringDrag) {
+        const queued = this.pendingSnapshotDuringDrag;
+        this.pendingSnapshotDuringDrag = null;
+        this.pendingOverworldRenderDuringDrag = false;
+        this.setSnapshot(queued);
+        return;
+      }
+      if (this.pendingOverworldRenderDuringDrag) {
+        this.pendingOverworldRenderDuringDrag = false;
+        if (this.mounted) {
+          this.renderTabs();
+        }
+      }
+    };
+
+    // Gesture 3: Click midpoint × button to disconnect two places
+    tabsEl.querySelectorAll<HTMLButtonElement>(".world-minimap-edge-remove").forEach((btn) => {
+      btn.addEventListener("pointerdown", (ev) => {
+        ev.stopPropagation();
+      });
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (this.topologyUpdateInFlight) return;
+        const a = btn.getAttribute("data-disconnect-a") || "";
+        const b = btn.getAttribute("data-disconnect-b") || "";
+        if (!a || !b || a === b) return;
+        void this.commitTopologyUpdate({ disconnect: [a, b] });
       });
     });
-  }
 
+    // Gesture 2: Drag from .world-minimap-port to connect to another node
+    tabsEl.querySelectorAll<HTMLButtonElement>(".world-minimap-port").forEach((portBtn) => {
+      portBtn.addEventListener("pointerdown", (ev) => {
+        if (this.topologyUpdateInFlight) return;
+        if (ev.pointerType === "mouse" && ev.button !== 0) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+
+        const fromPlaceId = portBtn.getAttribute("data-port-place-id") || "";
+        if (!fromPlaceId) return;
+        const canvasRect = canvasEl.getBoundingClientRect();
+        if (canvasRect.width <= 0 || canvasRect.height <= 0) return;
+
+        const fromNode = portBtn.closest<HTMLElement>(".world-minimap-node");
+        const portRect = portBtn.getBoundingClientRect();
+        const originX = clamp(
+          ((portRect.left + portRect.width / 2 - canvasRect.left) / canvasRect.width) * 100,
+          0,
+          100,
+        );
+        const originY = clamp(
+          ((portRect.top + portRect.height / 2 - canvasRect.top) / canvasRect.height) * 100,
+          0,
+          100,
+        );
+
+        const previewLine = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        previewLine.setAttribute("class", "world-minimap-edge-preview");
+        previewLine.setAttribute("x1", (originX * 10).toFixed(1));
+        previewLine.setAttribute("y1", toSvgY(originY));
+        previewLine.setAttribute("x2", (originX * 10).toFixed(1));
+        previewLine.setAttribute("y2", toSvgY(originY));
+        svgEl.appendChild(previewLine);
+
+        this.isDraggingTopology = true;
+        fromNode?.classList.add("is-connecting-source");
+
+        const activePointerId = ev.pointerId;
+        let hoveredTargetPlaceId: string | null = null;
+        let hoveredTargetEl: HTMLElement | null = null;
+        const allNodes = Array.from(tabsEl.querySelectorAll<HTMLElement>(".world-minimap-node[data-place-id]"));
+
+        const updateHoverTarget = (clientX: number, clientY: number) => {
+          let nextTargetEl: HTMLElement | null = null;
+          let nextTargetId: string | null = null;
+          const pad = 6;
+          for (const node of allNodes) {
+            const pid = node.getAttribute("data-place-id") || "";
+            if (!pid || pid === fromPlaceId) continue;
+            const rect = node.getBoundingClientRect();
+            if (
+              clientX >= rect.left - pad &&
+              clientX <= rect.right + pad &&
+              clientY >= rect.top - pad &&
+              clientY <= rect.bottom + pad
+            ) {
+              nextTargetEl = node;
+              nextTargetId = pid;
+              break;
+            }
+          }
+          if (hoveredTargetEl && hoveredTargetEl !== nextTargetEl) {
+            hoveredTargetEl.classList.remove("is-drop-target");
+          }
+          hoveredTargetEl = nextTargetEl;
+          hoveredTargetPlaceId = nextTargetId;
+          if (hoveredTargetEl) {
+            hoveredTargetEl.classList.add("is-drop-target");
+          }
+        };
+
+        const onPointerMove = (moveEv: PointerEvent) => {
+          if (moveEv.pointerId !== activePointerId) return;
+          updateHoverTarget(moveEv.clientX, moveEv.clientY);
+          const targetPt = hoveredTargetPlaceId ? coords.get(hoveredTargetPlaceId) : null;
+          const curX = targetPt
+            ? targetPt[0]
+            : clamp(((moveEv.clientX - canvasRect.left) / canvasRect.width) * 100, 0, 100);
+          const curY = targetPt
+            ? targetPt[1]
+            : clamp(((moveEv.clientY - canvasRect.top) / canvasRect.height) * 100, 0, 100);
+          previewLine.setAttribute("x2", (curX * 10).toFixed(1));
+          previewLine.setAttribute("y2", toSvgY(curY));
+        };
+
+        const cleanup = () => {
+          window.removeEventListener("pointermove", onPointerMove);
+          window.removeEventListener("pointerup", onPointerUp);
+          window.removeEventListener("pointercancel", onPointerCancel);
+          previewLine.remove();
+          fromNode?.classList.remove("is-connecting-source");
+          hoveredTargetEl?.classList.remove("is-drop-target");
+          this.isDraggingTopology = false;
+          if (this.activeDragCleanup === cleanup) {
+            this.activeDragCleanup = null;
+          }
+        };
+
+        const finish = (cancelled: boolean, endEv?: PointerEvent) => {
+          if (endEv && endEv.pointerId !== activePointerId) return;
+          if (!cancelled && endEv) {
+            updateHoverTarget(endEv.clientX, endEv.clientY);
+          }
+          const targetPlaceId = !cancelled ? hoveredTargetPlaceId : null;
+          cleanup();
+          if (targetPlaceId && targetPlaceId !== fromPlaceId) {
+            const existingConns = placeMap.get(fromPlaceId)?.connections || [];
+            if (existingConns.includes(targetPlaceId)) {
+              this.callbacks.onNotify?.("这两个地点已经连通了");
+              flushPendingSnapshotIfAny();
+              return;
+            }
+            void this.commitTopologyUpdate({ connect: [fromPlaceId, targetPlaceId] });
+          } else {
+            flushPendingSnapshotIfAny();
+          }
+        };
+
+        const onPointerUp = (upEv: PointerEvent) => finish(false, upEv);
+        const onPointerCancel = (cancelEv: PointerEvent) => finish(true, cancelEv);
+
+        this.activeDragCleanup = cleanup;
+        window.addEventListener("pointermove", onPointerMove);
+        window.addEventListener("pointerup", onPointerUp);
+        window.addEventListener("pointercancel", onPointerCancel);
+      });
+    });
+
+    // Gesture 1: Drag node card to reposition (clamped to [6, 94] x [10, 90])
+    if (this.selectedRegionFilter === "all") {
+    tabsEl.querySelectorAll<HTMLElement>(".world-minimap-node.is-editable").forEach((nodeEl) => {
+      nodeEl.addEventListener("pointerdown", (ev) => {
+        if (this.topologyUpdateInFlight || this.selectedRegionFilter !== "all") return;
+        if (ev.pointerType === "mouse" && ev.button !== 0) return;
+        const targetEl = ev.target as HTMLElement | null;
+        if (targetEl?.closest(".world-minimap-port, .world-minimap-edge-remove")) return;
+
+        ev.preventDefault();
+        const placeId = nodeEl.getAttribute("data-place-id") || "";
+        if (!placeId) return;
+        const startPt = coords.get(placeId);
+        if (!startPt) return;
+        const canvasRect = canvasEl.getBoundingClientRect();
+        if (canvasRect.width <= 0 || canvasRect.height <= 0) return;
+
+        const startClientX = ev.clientX;
+        const startClientY = ev.clientY;
+        const startX = startPt[0];
+        const startY = startPt[1];
+        let currentX = startX;
+        let currentY = startY;
+        let hasMoved = false;
+        const activePointerId = ev.pointerId;
+
+        this.isDraggingTopology = true;
+
+        const connectedLines = Array.from(svgEl.querySelectorAll<SVGLineElement>(".world-minimap-edge")).filter(
+          (line) =>
+            line.getAttribute("data-edge-a") === placeId ||
+            line.getAttribute("data-edge-b") === placeId,
+        );
+        const connectedRemoveBtns = Array.from(
+          tabsEl.querySelectorAll<HTMLButtonElement>(".world-minimap-edge-remove"),
+        ).filter(
+          (btn) =>
+            btn.getAttribute("data-disconnect-a") === placeId ||
+            btn.getAttribute("data-disconnect-b") === placeId,
+        );
+
+        const updateConnectedEdgesDom = () => {
+          for (const line of connectedLines) {
+            const ea = line.getAttribute("data-edge-a") || "";
+            const eb = line.getAttribute("data-edge-b") || "";
+            const pa = coords.get(ea);
+            const pb = coords.get(eb);
+            if (!pa || !pb) continue;
+            line.setAttribute("x1", (pa[0] * 10).toFixed(1));
+            line.setAttribute("y1", toSvgY(pa[1]));
+            line.setAttribute("x2", (pb[0] * 10).toFixed(1));
+            line.setAttribute("y2", toSvgY(pb[1]));
+          }
+          for (const btn of connectedRemoveBtns) {
+            const ea = btn.getAttribute("data-disconnect-a") || "";
+            const eb = btn.getAttribute("data-disconnect-b") || "";
+            const pa = coords.get(ea);
+            const pb = coords.get(eb);
+            if (!pa || !pb) continue;
+            btn.style.left = `${((pa[0] + pb[0]) / 2).toFixed(1)}%`;
+            btn.style.top = `${((pa[1] + pb[1]) / 2).toFixed(1)}%`;
+          }
+        };
+
+        const onPointerMove = (moveEv: PointerEvent) => {
+          if (moveEv.pointerId !== activePointerId) return;
+          const dxPx = moveEv.clientX - startClientX;
+          const dyPx = moveEv.clientY - startClientY;
+          if (!hasMoved) {
+            if (Math.hypot(dxPx, dyPx) < 4) return;
+            hasMoved = true;
+            nodeEl.classList.add("is-dragging");
+          }
+          currentX = round1(clamp(startX + (dxPx / canvasRect.width) * 100, 6, 94));
+          currentY = round1(clamp(startY + (dyPx / canvasRect.height) * 100, 10, 90));
+          nodeEl.style.left = `${currentX}%`;
+          nodeEl.style.top = `${currentY}%`;
+          coords.set(placeId, [currentX, currentY]);
+          updateConnectedEdgesDom();
+        };
+
+        const cleanup = () => {
+          window.removeEventListener("pointermove", onPointerMove);
+          window.removeEventListener("pointerup", onPointerUp);
+          window.removeEventListener("pointercancel", onPointerCancel);
+          nodeEl.classList.remove("is-dragging");
+          this.isDraggingTopology = false;
+          if (this.activeDragCleanup === cleanup) {
+            this.activeDragCleanup = null;
+          }
+        };
+
+        const finish = (cancelled: boolean, endEv?: PointerEvent) => {
+          if (endEv && endEv.pointerId !== activePointerId) return;
+          cleanup();
+          if (!cancelled && hasMoved && (currentX !== startX || currentY !== startY)) {
+            void this.commitTopologyUpdate({
+              positions: {
+                [placeId]: [currentX, currentY],
+              },
+            });
+          } else {
+            if (cancelled && hasMoved) {
+              coords.set(placeId, [startX, startY]);
+              nodeEl.style.left = `${startX}%`;
+              nodeEl.style.top = `${startY}%`;
+              updateConnectedEdgesDom();
+            }
+            flushPendingSnapshotIfAny();
+          }
+        };
+
+        const onPointerUp = (upEv: PointerEvent) => finish(false, upEv);
+        const onPointerCancel = (cancelEv: PointerEvent) => finish(true, cancelEv);
+
+        this.activeDragCleanup = cleanup;
+        window.addEventListener("pointermove", onPointerMove);
+        window.addEventListener("pointerup", onPointerUp);
+        window.addEventListener("pointercancel", onPointerCancel);
+      });
+    });
+    }
+  }
   private resolveActionDef(payload: WorldScenePayload, animId: string): ActionDef | null {
     const animList: ActionDef[] = [];
     if (Array.isArray(payload.actions)) animList.push(...payload.actions);

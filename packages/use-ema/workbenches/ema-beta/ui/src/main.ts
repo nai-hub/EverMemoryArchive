@@ -37,7 +37,11 @@ import {
   switchArchiveTab,
 } from "./archive.js";
 import { renderWorldCatalog } from "./worlds.js";
-import { bindKernelControls } from "./kernel.js";
+import {
+  bindKernelControls,
+  saveDailyJournalSchedule,
+  triggerDailyJournalNow,
+} from "./kernel.js";
 import { initAvatarCropper } from "./cropper.js";
 import {
   flushBudgetAutoSave,
@@ -52,6 +56,20 @@ import type { ArchiveTab, SessionFilter } from "./types.js";
 
 document.addEventListener("DOMContentLoaded", () => {
   bindKernelControls();
+  document.getElementById("btn-save-journal-time")?.addEventListener("click", () => {
+    void saveDailyJournalSchedule();
+  });
+  document.getElementById("btn-trigger-daily-journal")?.addEventListener("click", () => {
+    void triggerDailyJournalNow();
+  });
+  document.getElementById("input-journal-time")?.addEventListener("keydown", (e) => {
+    const ke = e as KeyboardEvent;
+    if (ke.isComposing || ke.keyCode === 229) return;
+    if (ke.key === "Enter") {
+      ke.preventDefault();
+      void saveDailyJournalSchedule();
+    }
+  });
   // Top workflow step navigation
   document.querySelectorAll(".wf-step").forEach((btn) => {
     btn.addEventListener("click", () => {

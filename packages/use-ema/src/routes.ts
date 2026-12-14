@@ -302,6 +302,12 @@ export function createEmaBetaRoutes(deps: EmaBetaRoutesDeps = {}): Hono {
     );
 
     const status = (res.status ?? 200) as 200;
+    if (res.bytes !== undefined) {
+      return new Response(new Uint8Array(res.bytes), {
+        status,
+        headers: res.headers,
+      });
+    }
     if (res.headers) {
       for (const [k, v] of Object.entries(res.headers)) {
         c.header(k, v);

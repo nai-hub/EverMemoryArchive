@@ -5,16 +5,20 @@ import { fileURLToPath } from "node:url";
 import {
   EmaBetaWorldKernelStore,
   KILL_SWITCH_KEYS,
+  PRESET_UNLOCKABLE_PLACES,
   PROACTIVE_CATEGORIES,
   getLocalTimeParts,
   inspectLegacyEjsonSnapshot,
   isMinuteInQuietHours,
+  loadEmaGlobalConfig,
+  validateBudgetPolicyConfig,
   validateQuietPolicyConfig,
   type EmaGlobalConfig,
   type GoalStatus,
   type KillSwitchKey,
   type ProactiveCategory,
   type SharedWorldHub,
+  type WorldRegionId,
 } from "@prism-shadow/EverMemoryArchive";
 import {
   assertSafeId,
@@ -27,6 +31,7 @@ import {
 } from "../shared.js";
 import {
   ACTOR_DISABLED_BANNER,
+  extractPersonaRegionHintKeywords,
   getPersona,
   listPersonas,
   resolveTargetPersonaId,
@@ -41,13 +46,16 @@ import {
   getLifeRhythmRescheduler,
   readPersonaLifeRhythmConfig,
   resolveEffectivePersonaSleepPolicy,
+  resolveOrPlanDailyJournalTime,
   runAutonomousWorldCycle,
   savePersonaLifeRhythmConfig,
   syncActorSleepScheduleTransition,
+  triggerDailyJournalShare,
   triggerProactiveWorldShare,
   type AutonomousWorldChoiceInput,
 } from "../services/autonomous-life.js";
 import { getActiveActivityScheduler } from "../services/world-dispatch.js";
+import { getOrCreateBudgetLedgerForPersona } from "../services/budget-ledger.js";
 import {
   runBilibiliSensingTurn,
   type BilibiliSenseMode,
@@ -56,6 +64,7 @@ import {
 import {
   closeSystemImageBudgetLedgers,
   generateAndRegisterWorldAsset,
+  generateOverworldBaseAsset,
   loadCustomWorldManifest,
   registerCustomPlaceInManifest,
   resolveCustomAssetsRoot,
@@ -165,6 +174,175 @@ export interface KernelWorldRouteContext {
   worldHub?: SharedWorldHub;
 }
 
+
+interface RawPresenceRow {
+  persona_id: string;
+  current_location_id: string;
+  posture: string;
+  enabled: number;
+}
+
+function readAllPresenceRowsReadOnly(store: EmaBetaWorldKernelStore): Map<string, RawPresenceRow> {
+  const result = new Map<string, RawPresenceRow>();
+  const db = (store as unknown as {
+    db?: { prepare: (sql: string) => { all: (...args: unknown[]) => unknown[] } };
+  }).db;
+  if (!db) return result;
+  try {
+    const rows = db
+      .prepare("SELECT persona_id, current_location_id, posture, enabled FROM actor_presence")
+      .all() as RawPresenceRow[];
+    for (const r of rows) {
+      if (r && typeof r.persona_id === "string") {
+        result.set(r.persona_id, r);
+      }
+    }
+  } catch {
+    // ignore read-only fallback
+  }
+  return result;
+}
+
+function markExpansionProposalAccepted(
+  store: EmaBetaWorldKernelStore,
+  personaId: string,
+  proposalId: string,
+): boolean {
+  const db = (store as unknown as {
+    db?: { prepare: (sql: string) => { run: (...args: unknown[]) => unknown } };
+  }).db;
+  if (!db) return false;
+  db.prepare("UPDATE s3_proposals SET status = 'accepted', updated_at = ? WHERE persona_id = ? AND proposal_id = ?").run(
+    Date.now(),
+    personaId,
+    proposalId,
+  );
+  return true;
+}
+
+function checkWorldEvolutionGate(opts: {
+  store: EmaBetaWorldKernelStore;
+  globalCfg: EmaGlobalConfig;
+  safePid?: string;
+  checkDisabled?: boolean;
+  checkSleeping?: boolean;
+  killSwitches?: KillSwitchKey[];
+}): WorkbenchResponse | null {
+  const {
+    store,
+    globalCfg,
+    safePid,
+    checkDisabled = true,
+    checkSleeping = true,
+    killSwitches = [],
+  } = opts;
+  const preSnap = safePid ? store.getSnapshot(safePid) : undefined;
+  if (safePid && preSnap) {
+    if (checkDisabled) {
+      const disabledMarker = fs.existsSync(
+        path.join(getAgentStateDir(safePid, globalCfg), ".ema_disabled"),
+      );
+      if (!preSnap.presence.enabled || disabledMarker) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: "ACTOR_DISABLED_FAIL_CLOSED",
+            reasonCode: "ACTOR_DISABLED_FAIL_CLOSED",
+            snapshot: preSnap,
+          },
+        };
+      }
+    }
+    if (checkSleeping && preSnap.presence.posture === "sleeping") {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: "ACTOR_SLEEPING_LOCKED",
+          reasonCode: "ACTOR_SLEEPING_LOCKED",
+          snapshot: preSnap,
+        },
+      };
+    }
+  }
+  for (const ks of killSwitches) {
+    if (store.isKillSwitchDisabled(ks)) {
+      const code = `KILL_SWITCH_ACTIVE:${ks}`;
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: code,
+          reasonCode: code,
+          ...(preSnap ? { snapshot: preSnap } : {}),
+        },
+      };
+    }
+  }
+  return null;
+}
+
+function extractStringLeaves(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || out.length >= 80 || value == null) return;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed) out.push(trimmed.slice(0, 300));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      extractStringLeaves(item, out, depth + 1);
+      if (out.length >= 80) break;
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    for (const val of Object.values(value as Record<string, unknown>)) {
+      extractStringLeaves(val, out, depth + 1);
+      if (out.length >= 80) break;
+    }
+  }
+}
+
+function collectPersonaAffinityKeywords(
+  persona: ReturnType<typeof getPersona>,
+  extraKeywords?: unknown,
+): string[] {
+  const keywords: string[] = [];
+  if (Array.isArray(extraKeywords)) {
+    for (const item of extraKeywords) {
+      if (typeof item === "string" && item.trim()) {
+        keywords.push(item.trim());
+      }
+    }
+  }
+  if (!persona) return keywords;
+  if (persona.profile.summary) keywords.push(persona.profile.summary);
+  if (persona.profile.archetype) keywords.push(persona.profile.archetype);
+  if (persona.profile.tone) keywords.push(persona.profile.tone);
+  extractStringLeaves(persona.profile.traits, keywords);
+  extractStringLeaves(persona.parsed?.persona, keywords);
+  if (persona.personaToml) {
+    keywords.push(persona.personaToml.slice(0, 2000));
+  }
+  const ckptPath = path.join(persona.path, "trained-checkpoint.json");
+  if (fs.existsSync(ckptPath)) {
+    try {
+      const ckpt = JSON.parse(fs.readFileSync(ckptPath, "utf8")) as Record<string, unknown>;
+      extractStringLeaves(ckpt.personality ?? ckpt.trainedPersonality, keywords);
+      extractStringLeaves(ckpt.interests ?? ckpt.hobbies ?? ckpt.tags, keywords);
+      if (typeof ckpt.overallSummary === "string") keywords.push(ckpt.overallSummary);
+      if (Array.isArray(ckpt.retainedMemoryIndex)) {
+        extractStringLeaves(ckpt.retainedMemoryIndex.slice(0, 12), keywords);
+      }
+    } catch {
+      // ignore malformed checkpoint
+    }
+  }
+  return keywords;
+}
+
 export async function handleKernelWorldRoute(
   ctx: KernelWorldRouteContext,
 ): Promise<WorkbenchResponse | null> {
@@ -198,6 +376,366 @@ export async function handleKernelWorldRoute(
         revision: store.getRevision(),
         killSwitches: store.getKillSwitches(),
         proactivePreferences: store.getProactivePreferences(safePid),
+      },
+    };
+  }
+
+
+  if (req.method === "GET" && routePath === "/kernel/overworld") {
+    const rawPid =
+      typeof req.query?.id === "string" && req.query.id.trim()
+        ? req.query.id
+        : typeof req.query?.personaId === "string" && req.query.personaId.trim()
+          ? req.query.personaId
+          : undefined;
+    const resolvedPid = resolveTargetPersonaId(rawPid, personasDir);
+    const safePid = resolvedPid ? assertSafeId(resolvedPid, "personaId") : null;
+    const presenceRows = readAllPresenceRowsReadOnly(store);
+    const allPlaces = store.listPlaces();
+    const placeById = new Map(allPlaces.map((pl) => [pl.placeId, pl]));
+
+    const residents = listPersonas(personasDir).map((p) => {
+      const row = presenceRows.get(p.id);
+      const disabledMarker = fs.existsSync(path.join(getAgentStateDir(p.id, globalCfg), ".ema_disabled"));
+      const ownedResidence = allPlaces.find(
+        (pl) => pl.scope === "residence" && pl.ownerPersonaId === p.id,
+      );
+      const residencePlaceId =
+        ownedResidence?.placeId ?? (p.id === "atori" ? "home-living-room" : null);
+      const currentLocationId = row
+        ? String(row.current_location_id)
+        : residencePlaceId;
+      const curPlace = currentLocationId ? placeById.get(currentLocationId) : undefined;
+      return {
+        personaId: p.id,
+        name: p.fullName || p.name || p.id,
+        currentLocationId: currentLocationId ?? null,
+        regionId: curPlace?.regionId ?? (ownedResidence?.regionId ?? null),
+        posture: row ? String(row.posture) : null,
+        enabled: row ? Boolean(row.enabled) && !disabledMarker : !disabledMarker,
+        initialized: Boolean(row),
+        residencePlaceId,
+      };
+    });
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        personaId: safePid,
+        baseImageUrl: "/api/plugins/@local/ema-beta/assets/overworld/overworld-base.png",
+        overworld: store.getOverworldSummary(safePid ?? undefined),
+        residents,
+        killSwitches: store.getKillSwitches(),
+      },
+    };
+  }
+
+  if (req.method === "GET" && routePath === "/kernel/places/catalog") {
+    const rawPid =
+      typeof req.query?.id === "string" && req.query.id.trim()
+        ? req.query.id
+        : typeof req.query?.personaId === "string" && req.query.personaId.trim()
+          ? req.query.personaId
+          : undefined;
+    const resolvedPid = resolveTargetPersonaId(rawPid, personasDir);
+    const safePid = resolvedPid ? assertSafeId(resolvedPid, "personaId") : null;
+    const overworld = store.getOverworldSummary(safePid ?? undefined);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        personaId: safePid,
+        regions: overworld.regions,
+        slots: overworld.slots,
+        presetCatalog: overworld.presetCatalog,
+        explorationProgress: overworld.explorationProgress,
+        regionAffinities: overworld.regionAffinities,
+      },
+    };
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/places/expand") {
+    const body = (req.body || {}) as {
+      personaId?: string;
+      id?: string;
+      slotId?: string;
+      mode?: "preset" | "custom";
+      placeId?: string;
+      name?: string;
+      kind?: string;
+      description?: string;
+      autoGenerateAsset?: boolean;
+      idempotencyKey?: string;
+    };
+    const slotId = typeof body.slotId === "string" ? body.slotId.trim() : "";
+    if (!slotId) {
+      return { status: 400, body: { ok: false, error: "slotId is required." } };
+    }
+    if (slotId === "private-storage" || body.placeId?.trim() === "private-storage") {
+      return {
+        status: 403,
+        body: { ok: false, error: "FORBIDDEN_PRIVATE_PLACE", reasonCode: "FORBIDDEN_PRIVATE_PLACE" },
+      };
+    }
+    const personaId = resolveTargetPersonaId(body.personaId || body.id, personasDir);
+    if (!personaId) {
+      return { status: 400, body: { ok: false, error: "personaId is required." } };
+    }
+    const safePid = assertSafeId(personaId, "personaId");
+    if (!getPersona(safePid, personasDir, globalCfg)) {
+      return { status: 404, body: { ok: false, error: `Persona "${safePid}" not found.` } };
+    }
+
+    const gateBlocked = checkWorldEvolutionGate({
+      store,
+      globalCfg,
+      safePid,
+      checkDisabled: true,
+      checkSleeping: true,
+      killSwitches: ["world_evolution"],
+    });
+    if (gateBlocked) return gateBlocked;
+
+    const targetSlot = store.listSlots().find((s) => s.slotId === slotId);
+    const mode: "preset" | "custom" =
+      body.mode === "preset" || body.mode === "custom"
+        ? body.mode
+        : targetSlot?.slotType === "preset" && targetSlot.presetPlaceId
+          ? "preset"
+          : "custom";
+
+    const result = store.unlockOrExpandSlot({
+      slotId,
+      personaId: safePid,
+      mode,
+      placeId: body.placeId?.trim() || undefined,
+      name: body.name?.trim() || undefined,
+      kind: body.kind?.trim() || undefined,
+      description: body.description?.trim() || undefined,
+      source: "api",
+      idempotencyKey: body.idempotencyKey?.trim() || undefined,
+    });
+
+    if (!result.accepted || !result.place) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: result.reasonCode,
+          reasonCode: result.reasonCode,
+          result,
+          overworld: store.getOverworldSummary(safePid),
+          snapshot: store.getSnapshot(safePid),
+        },
+      };
+    }
+
+    const place = result.place;
+    const mapId = mode === "preset" ? place.placeId : slugifyAssetId(place.placeId, "place");
+    const regionId = (place.regionId || targetSlot?.regionId || "town") as WorldRegionId;
+    const region = store.listRegions().find((r) => r.regionId === regionId);
+
+    let assetGen: Record<string, unknown> = {
+      generated: false,
+      skippedReason: mode === "preset" ? "preset_builtin_asset" : "auto_disabled_by_request",
+    };
+
+    if (mode === "custom") {
+      if (body.autoGenerateAsset !== false && !result.replayed) {
+        assetGen = (await generateAndRegisterWorldAsset({
+          kind: "place",
+          entityId: place.placeId,
+          mapId,
+          placeKind: place.kind,
+          regionId,
+          slotId: place.slotId || slotId,
+          regionStylePrefix: region?.stylePromptPrefix,
+          title: place.name,
+          description: place.description,
+          personaId: safePid,
+          personasDir,
+          globalCfg,
+          runtime,
+        })) as unknown as Record<string, unknown>;
+      }
+      if (!assetGen.generated) {
+        await registerCustomPlaceInManifest({
+          placeId: place.placeId,
+          mapId,
+          kind: place.kind,
+          regionId,
+          slotId: place.slotId || slotId,
+          label: place.name,
+          globalCfg,
+        });
+      }
+    }
+
+    return {
+      status: 200,
+      body: {
+        ok: result.accepted,
+        result,
+        place,
+        mapId,
+        assetGen,
+        overworld: store.getOverworldSummary(safePid),
+        snapshot: store.getSnapshot(safePid),
+      },
+    };
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/places/propose-by-preference") {
+    const body = (req.body || {}) as {
+      id?: string;
+      personaId?: string;
+      regionId?: string;
+      preferMode?: "preset" | "expansion" | "any";
+      keywords?: string[];
+    };
+    const personaId = resolveTargetPersonaId(body.personaId || body.id, personasDir);
+    if (!personaId) {
+      return { status: 400, body: { ok: false, error: "personaId is required." } };
+    }
+    const safePid = assertSafeId(personaId, "personaId");
+    const persona = getPersona(safePid, personasDir, globalCfg);
+    if (!persona) {
+      return { status: 404, body: { ok: false, error: `Persona "${safePid}" not found.` } };
+    }
+
+    const gateBlocked = checkWorldEvolutionGate({
+      store,
+      globalCfg,
+      safePid,
+      checkDisabled: true,
+      checkSleeping: true,
+      killSwitches: ["world_evolution"],
+    });
+    if (gateBlocked) return gateBlocked;
+
+    const keywords = Array.from(new Set([
+      ...extractPersonaRegionHintKeywords(safePid, personasDir, globalCfg),
+      ...collectPersonaAffinityKeywords(persona, body.keywords),
+    ]));
+    const affinities = store.computePersonaRegionAffinities(safePid, keywords);
+    const allDiscoverable = store.listDiscoverableSlots(
+      body.regionId ? (body.regionId.trim() as WorldRegionId) : undefined,
+    );
+    const filteredSlots = allDiscoverable.filter((s) => {
+      if (body.preferMode === "preset") return s.slotType === "preset";
+      if (body.preferMode === "expansion") return s.slotType === "expansion";
+      return s.slotType === "preset" || s.slotType === "expansion";
+    });
+    const candidates = filteredSlots.length > 0 ? filteredSlots : allDiscoverable;
+    if (candidates.length === 0) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: "NO_AVAILABLE_EXPANSION_SLOT",
+          reasonCode: "NO_AVAILABLE_EXPANSION_SLOT",
+          affinities,
+          snapshot: store.getSnapshot(safePid),
+        },
+      };
+    }
+
+    const progressMap = new Map(
+      store.listExplorationProgress(safePid).map((ep) => [ep.targetId, ep]),
+    );
+    const pendingByAction = new Map(
+      store
+        .listProposals(safePid)
+        .filter((pr) => pr.status === "pending" && pr.suggestedActionId.startsWith("expand:"))
+        .map((pr) => [pr.suggestedActionId, pr]),
+    );
+
+    const ranked = [...candidates].sort((a, b) => {
+      const aHasPending = pendingByAction.has(`expand:${a.slotId}`) ? 1 : 0;
+      const bHasPending = pendingByAction.has(`expand:${b.slotId}`) ? 1 : 0;
+      if (aHasPending !== bHasPending) return aHasPending - bHasPending;
+      const scoreA =
+        (affinities[a.regionId] ?? 0) * 10 +
+        (a.slotType === "preset" ? 2 : 0) +
+        ((a.presetPlaceId ? progressMap.get(a.presetPlaceId)?.progressCount : 0) ?? 0);
+      const scoreB =
+        (affinities[b.regionId] ?? 0) * 10 +
+        (b.slotType === "preset" ? 2 : 0) +
+        ((b.presetPlaceId ? progressMap.get(b.presetPlaceId)?.progressCount : 0) ?? 0);
+      return scoreB - scoreA;
+    });
+
+    const chosenSlot = ranked[0]!;
+    const actionId = `expand:${chosenSlot.slotId}`;
+    const region = store.listRegions().find((r) => r.regionId === chosenSlot.regionId);
+    const presetEntry = chosenSlot.presetPlaceId
+      ? PRESET_UNLOCKABLE_PLACES.find((pr) => pr.placeId === chosenSlot.presetPlaceId)
+      : undefined;
+
+    const existingPending = pendingByAction.get(actionId);
+    const proposal =
+      existingPending ??
+      store.createProposal({
+        personaId: safePid,
+        title: presetEntry
+          ? `探索并解锁「${presetEntry.name}」`
+          : `在「${region?.name ?? chosenSlot.regionId}」开辟「${chosenSlot.label}」`,
+        suggestedActionId: actionId,
+        targetLocationId: chosenSlot.anchorPlaceId,
+        reason: presetEntry
+          ? `${presetEntry.teaser}（契合「${region?.name ?? chosenSlot.regionId}」偏好评分 ${affinities[chosenSlot.regionId] ?? 0}）`
+          : `${chosenSlot.teaser}（契合「${region?.name ?? chosenSlot.regionId}」偏好评分 ${affinities[chosenSlot.regionId] ?? 0}）`,
+      });
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        proposal,
+        slot: chosenSlot,
+        affinities,
+        snapshot: store.getSnapshot(safePid),
+      },
+    };
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/overworld/regenerate") {
+    const body = (req.body || {}) as {
+      id?: string;
+      personaId?: string;
+      styleHint?: string;
+    };
+    const rawPid =
+      typeof body.personaId === "string" && body.personaId.trim()
+        ? body.personaId
+        : typeof body.id === "string" && body.id.trim()
+          ? body.id
+          : undefined;
+    const resolvedPid = resolveTargetPersonaId(rawPid, personasDir);
+    const safePid = resolvedPid ? assertSafeId(resolvedPid, "personaId") : undefined;
+    const gateBlocked = checkWorldEvolutionGate({
+      store,
+      globalCfg,
+      safePid,
+      checkDisabled: Boolean(safePid),
+      checkSleeping: Boolean(safePid),
+      killSwitches: ["image_gen", "world_evolution"],
+    });
+    if (gateBlocked) return gateBlocked;
+
+    const result = await generateOverworldBaseAsset({
+      styleHint: typeof body.styleHint === "string" ? body.styleHint.trim() : undefined,
+      personaId: safePid,
+      personasDir,
+      globalCfg,
+      runtime,
+    });
+    return {
+      status: result.generated ? 200 : 409,
+      body: {
+        ok: result.generated,
+        ...result,
       },
     };
   }
@@ -572,6 +1110,7 @@ export async function handleKernelWorldRoute(
       decision?: "accept" | "reject" | "reschedule";
       rescheduledNote?: string;
       idempotencyKey?: string;
+      autoGenerateAsset?: boolean;
     };
     const personaId = resolveTargetPersonaId(body.id || body.personaId, personasDir);
     if (!personaId || !body.proposalId || !body.decision) {
@@ -581,6 +1120,33 @@ export async function handleKernelWorldRoute(
       };
     }
     const safePid = assertSafeId(personaId, "personaId");
+    const disabledGate = checkWorldEvolutionGate({
+      store,
+      globalCfg,
+      safePid,
+      checkDisabled: true,
+      checkSleeping: false,
+    });
+    if (disabledGate) return disabledGate;
+
+    const existingProposal = store
+      .listProposals(safePid)
+      .find((pr) => pr.proposalId === body.proposalId);
+    if (
+      body.decision === "accept" &&
+      existingProposal?.suggestedActionId.startsWith("expand:")
+    ) {
+      const expandGate = checkWorldEvolutionGate({
+        store,
+        globalCfg,
+        safePid,
+        checkDisabled: true,
+        checkSleeping: true,
+        killSwitches: ["world_evolution"],
+      });
+      if (expandGate) return expandGate;
+    }
+
     try {
       const outcome = store.respondProposal({
         personaId: safePid,
@@ -589,6 +1155,105 @@ export async function handleKernelWorldRoute(
         rescheduledNote: body.rescheduledNote,
         idempotencyKey: body.idempotencyKey,
       });
+
+      if (
+        body.decision === "accept" &&
+        outcome.proposal.suggestedActionId.startsWith("expand:")
+      ) {
+        const slotId = outcome.proposal.suggestedActionId.slice(7).trim();
+        const targetSlot = store.listSlots().find((s) => s.slotId === slotId);
+        const mode: "preset" | "custom" =
+          targetSlot?.slotType === "preset" && targetSlot.presetPlaceId ? "preset" : "custom";
+        const expandIdemKey = body.idempotencyKey
+          ? `${body.idempotencyKey}:expand`
+          : `proposal:${outcome.proposal.proposalId}:expand`;
+        const expandResult = store.unlockOrExpandSlot({
+          slotId,
+          personaId: safePid,
+          mode,
+          ...(mode === "custom"
+            ? {
+                name: targetSlot?.label || outcome.proposal.title,
+                description: outcome.proposal.reason,
+              }
+            : {}),
+          source: "proposal",
+          idempotencyKey: expandIdemKey,
+        });
+
+        if (!expandResult.accepted) {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error: expandResult.reasonCode,
+              reasonCode: expandResult.reasonCode,
+              ...outcome,
+              expandResult,
+              snapshot: store.getSnapshot(safePid),
+            },
+          };
+        }
+
+        if (outcome.proposal.status !== "accepted") {
+          markExpansionProposalAccepted(store, safePid, outcome.proposal.proposalId);
+        }
+        const updatedProposal =
+          store.listProposals(safePid).find((pr) => pr.proposalId === outcome.proposal.proposalId) ??
+          { ...outcome.proposal, status: "accepted" as const };
+
+        let assetGen: Record<string, unknown> | undefined;
+        if (mode === "custom" && expandResult.place && !expandResult.replayed) {
+          const place = expandResult.place;
+          const mapId = slugifyAssetId(place.placeId, "place");
+          const regionId = (place.regionId || targetSlot?.regionId || "town") as WorldRegionId;
+          const region = store.listRegions().find((r) => r.regionId === regionId);
+          if (body.autoGenerateAsset !== false) {
+            assetGen = (await generateAndRegisterWorldAsset({
+              kind: "place",
+              entityId: place.placeId,
+              mapId,
+              placeKind: place.kind,
+              regionId,
+              slotId,
+              regionStylePrefix: region?.stylePromptPrefix,
+              title: place.name,
+              description: place.description,
+              personaId: safePid,
+              personasDir,
+              globalCfg,
+              runtime,
+            })) as unknown as Record<string, unknown>;
+          } else {
+            assetGen = { generated: false, skippedReason: "auto_disabled_by_request" };
+          }
+          if (!assetGen.generated) {
+            await registerCustomPlaceInManifest({
+              placeId: place.placeId,
+              mapId,
+              kind: place.kind,
+              regionId,
+              slotId,
+              label: place.name,
+              globalCfg,
+            });
+          }
+        }
+
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            ...outcome,
+            proposal: updatedProposal,
+            expandResult,
+            ...(assetGen ? { assetGen } : {}),
+            overworld: store.getOverworldSummary(safePid),
+            snapshot: store.getSnapshot(safePid),
+          },
+        };
+      }
+
       return {
         status: 200,
         body: { ok: true, ...outcome, snapshot: store.getSnapshot(safePid) },
@@ -707,20 +1372,109 @@ export async function handleKernelWorldRoute(
     if (!WORLD_SCENE_MAP_ID_RE.test(mapId)) {
       return { status: 400, body: { ok: false, error: "Invalid mapId." } };
     }
+    const rawPid =
+      typeof req.query?.id === "string" && req.query.id.trim()
+        ? req.query.id.trim()
+        : typeof req.query?.personaId === "string" && req.query.personaId.trim()
+          ? req.query.personaId.trim()
+          : undefined;
+    const resolvedPid = resolveTargetPersonaId(rawPid, personasDir);
+    const safePid = resolvedPid ? assertSafeId(resolvedPid, "personaId") : null;
+
     const assetsRoot = resolveWorldAssetsRoot();
     if (!assetsRoot) {
       return { status: 404, body: { ok: false, error: "World assets directory not found." } };
     }
     const realAssetsRoot = fs.realpathSync(assetsRoot);
     const mapsIndexPath = path.join(realAssetsRoot, "maps", "index.json");
+    type RawMapEntry = {
+      id?: string;
+      kernelPlaceId?: string;
+      label?: string;
+      shortLabel?: string;
+      icon?: string;
+      regionId?: string;
+      unlockable?: boolean;
+      template?: boolean;
+      unlocked?: boolean;
+      scope?: string;
+    };
     const rawMapsIndex = fs.existsSync(mapsIndexPath)
-      ? readJsonFile<{ maps?: Array<{ id?: string; kernelPlaceId?: string; label?: string; shortLabel?: string; icon?: string }> } & Record<string, unknown>>(mapsIndexPath)
+      ? readJsonFile<{ maps?: RawMapEntry[] } & Record<string, unknown>>(mapsIndexPath)
       : { maps: [] };
-    const baseMaps = Array.isArray(rawMapsIndex.maps) ? [...rawMapsIndex.maps] : [];
+    const rawIndexMaps = Array.isArray(rawMapsIndex.maps) ? rawMapsIndex.maps : [];
     const customRoot = resolveCustomAssetsRoot(globalCfg);
     const manifest = loadCustomWorldManifest(customRoot);
 
+    const visiblePlaces = safePid
+      ? store.listPlaces({ personaId: safePid })
+      : store
+          .listPlaces()
+          .filter((pl) => pl.scope !== "residence" && !pl.placeId.startsWith("residence-"));
+    const visiblePlaceIds = new Set(visiblePlaces.map((pl) => pl.placeId));
+    const slotsByPresetPlaceId = new Map(
+      store
+        .listSlots()
+        .filter((s) => s.presetPlaceId)
+        .map((s) => [s.presetPlaceId!, s]),
+    );
+
+    const requestedMapEntry = rawIndexMaps.find((m) => m.id === mapId);
+    const targetPresetPlaceId = requestedMapEntry?.kernelPlaceId || mapId;
+    const presetEntry = PRESET_UNLOCKABLE_PLACES.find((pr) => pr.placeId === targetPresetPlaceId);
+    if (presetEntry) {
+      const slot = slotsByPresetPlaceId.get(presetEntry.placeId);
+      if (!slot || slot.status !== "occupied") {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            error: "PLACE_LOCKED",
+            reasonCode: "PLACE_LOCKED",
+            slotId: slot?.slotId ?? presetEntry.slotId,
+            placeId: presetEntry.placeId,
+            teaser: slot?.teaser || presetEntry.teaser,
+          },
+        };
+      }
+    }
+    if (mapId.startsWith("residence-")) {
+      if (!safePid) {
+        return {
+          status: 403,
+          body: { ok: false, error: "FORBIDDEN_PRIVATE_PLACE", reasonCode: "FORBIDDEN_PRIVATE_PLACE" },
+        };
+      }
+      const resPlace = store.getPlace(mapId);
+      if (
+        resPlace &&
+        resPlace.scope === "residence" &&
+        resPlace.ownerPersonaId &&
+        resPlace.ownerPersonaId !== safePid
+      ) {
+        return {
+          status: 403,
+          body: { ok: false, error: "FORBIDDEN_PRIVATE_PLACE", reasonCode: "FORBIDDEN_PRIVATE_PLACE" },
+        };
+      }
+    }
+
+    const baseMaps: RawMapEntry[] = [];
+    for (const m of rawIndexMaps) {
+      if (!m || !m.id || m.template === true || m.id === "cottage") continue;
+      const kpId = m.kernelPlaceId || m.id;
+      const slot = slotsByPresetPlaceId.get(kpId);
+      if (m.unlockable || slot) {
+        const isUnlocked = slot ? slot.status === "occupied" : visiblePlaceIds.has(kpId);
+        if (!isUnlocked || !visiblePlaceIds.has(kpId)) continue;
+        baseMaps.push({ ...m, unlocked: true });
+      } else {
+        baseMaps.push({ ...m, unlocked: true });
+      }
+    }
+
     for (const cp of Object.values(manifest.places)) {
+      if (!visiblePlaceIds.has(cp.placeId)) continue;
       if (!baseMaps.some((m) => m.id === cp.mapId)) {
         baseMaps.push({
           id: cp.mapId,
@@ -728,15 +1482,36 @@ export async function handleKernelWorldRoute(
           label: cp.label,
           shortLabel: cp.shortLabel,
           icon: cp.icon || "🗺️",
+          ...(cp.regionId ? { regionId: cp.regionId } : {}),
+          unlocked: true,
         });
       }
     }
+
+    for (const rp of visiblePlaces) {
+      if (!safePid || !rp.placeId.startsWith("residence-")) continue;
+      if (!baseMaps.some((m) => m.id === rp.placeId)) {
+        baseMaps.push({
+          id: rp.placeId,
+          kernelPlaceId: rp.placeId,
+          label: rp.name,
+          shortLabel: rp.name.slice(0, 12),
+          icon: "🏡",
+          regionId: rp.regionId || "town",
+          scope: "residence",
+          unlocked: true,
+        });
+      }
+    }
+
     const mapsIndex = { ...rawMapsIndex, maps: baseMaps };
     const matchedCustomPlace = Object.values(manifest.places).find((p) => p.mapId === mapId);
+    const residencePlace = mapId.startsWith("residence-") ? store.getPlace(mapId) : null;
 
     const allowedBuiltinIds = new Set(
-      (Array.isArray(rawMapsIndex.maps) ? rawMapsIndex.maps : [])
-        .map((m) => (m && typeof m.id === "string" ? m.id : ""))
+      rawIndexMaps
+        .filter((m) => m && typeof m.id === "string" && !m.template && m.id !== "cottage")
+        .map((m) => m.id!)
         .filter(Boolean),
     );
 
@@ -744,7 +1519,26 @@ export async function handleKernelWorldRoute(
     let background: Record<string, unknown>;
     const furniture: unknown[] = [];
 
-    if (allowedBuiltinIds.has(mapId)) {
+    if (residencePlace) {
+      const cottageDir = path.join(realAssetsRoot, "maps", "cottage");
+      const scenePath = path.join(cottageDir, "scene.json");
+      const backgroundPath = path.join(cottageDir, "background.json");
+      if (!fs.existsSync(scenePath) || !fs.existsSync(backgroundPath)) {
+        return { status: 404, body: { ok: false, error: "Cottage template not found." } };
+      }
+      scene = readJsonFile<Record<string, unknown>>(scenePath);
+      scene.id = mapId;
+      scene.name = { zh: residencePlace.name };
+      background = readJsonFile<Record<string, unknown>>(backgroundPath);
+      const furnitureIds = Array.isArray(scene.furniture) ? scene.furniture : [];
+      for (const fid of furnitureIds) {
+        if (typeof fid !== "string" || !WORLD_SCENE_FURNITURE_ID_RE.test(fid)) continue;
+        const fPath = path.join(cottageDir, "furniture", `${fid}.json`);
+        if (fs.existsSync(fPath)) {
+          furniture.push(readJsonFile(fPath));
+        }
+      }
+    } else if (allowedBuiltinIds.has(mapId)) {
       const mapDir = path.join(realAssetsRoot, "maps", mapId);
       const scenePath = path.join(mapDir, "scene.json");
       const backgroundPath = path.join(mapDir, "background.json");
@@ -839,6 +1633,7 @@ export async function handleKernelWorldRoute(
     }
 
     const targetKernelPlaceId =
+      residencePlace?.placeId ||
       matchedCustomPlace?.placeId ||
       baseMaps.find((m) => m.id === mapId)?.kernelPlaceId ||
       "";
@@ -907,7 +1702,22 @@ export async function handleKernelWorldRoute(
       kitchen: "thumb-kitchen.png",
       "lighthouse-square": "thumb-lighthouse-square.png",
       bookshop: "thumb-bookshop.png",
+      "seaside-pier": "thumb-seaside-pier.png",
+      "snow-observatory": "thumb-snow-observatory.png",
+      "meadow-greenhouse": "thumb-meadow-greenhouse.png",
+      "forest-station": "thumb-forest-station.png",
+      "cat-cafe": "thumb-cat-cafe.png",
+      "midnight-bakery": "thumb-midnight-bakery.png",
+      cottage: "thumb-cottage.png",
     };
+    for (const vp of visiblePlaces) {
+      if (vp.placeId.startsWith("residence-")) {
+        placeThumbs[vp.placeId] = "thumb-cottage.png";
+      }
+    }
+    if (residencePlace) {
+      placeThumbs[residencePlace.placeId] = "thumb-cottage.png";
+    }
     for (const cp of Object.values(manifest.places)) {
       const thumb = cp.thumbFile || cp.bgFile;
       if (thumb) {
@@ -974,7 +1784,7 @@ export async function handleKernelWorldRoute(
       };
     }
 
-    const publicPlaces = store.listPlaces();
+    const publicPlaces = store.listPlaces({ personaId: safePid });
     const placeMap = new Map(publicPlaces.map((p) => [p.placeId, p]));
     if (!placeMap.has(targetLocationId)) {
       return {
@@ -1092,6 +1902,8 @@ export async function handleKernelWorldRoute(
       kind?: string;
       description?: string;
       connections?: string[];
+      regionId?: string;
+      slotId?: string;
       autoGenerateAsset?: boolean;
       personaId?: string;
       id?: string;
@@ -1112,6 +1924,10 @@ export async function handleKernelWorldRoute(
     }
     const mapId = slugifyAssetId(rawPlaceId, "place");
     const placeId = rawPlaceId;
+    const rawRegionId = typeof body.regionId === "string" ? body.regionId.trim() : "";
+    const rawSlotId = typeof body.slotId === "string" ? body.slotId.trim() : "";
+    const region = rawRegionId ? store.listRegions().find((r) => r.regionId === rawRegionId) : undefined;
+    const effectiveRegionId = region?.regionId ?? (rawRegionId ? (rawRegionId as WorldRegionId) : undefined);
     const description = (typeof body.description === "string" && body.description.trim()) || `温柔舒适的新地点「${name}」。`;
     const place = store.upsertPlace({
       placeId,
@@ -1119,6 +1935,8 @@ export async function handleKernelWorldRoute(
       kind: typeof body.kind === "string" ? body.kind.trim() : "outdoor",
       description,
       connections: Array.isArray(body.connections) ? body.connections : ["home-living-room"],
+      ...(effectiveRegionId ? { regionId: effectiveRegionId } : {}),
+      ...(rawSlotId ? { slotId: rawSlotId } : {}),
     });
     const personaId = resolveTargetPersonaId(body.personaId || body.id, personasDir);
 
@@ -1129,6 +1947,9 @@ export async function handleKernelWorldRoute(
         entityId: place.placeId,
         mapId,
         placeKind: place.kind,
+        ...(effectiveRegionId ? { regionId: effectiveRegionId } : {}),
+        ...(rawSlotId ? { slotId: rawSlotId } : {}),
+        ...(region?.stylePromptPrefix ? { regionStylePrefix: region.stylePromptPrefix } : {}),
         title: place.name,
         description: place.description,
         personaId: personaId || undefined,
@@ -1142,6 +1963,8 @@ export async function handleKernelWorldRoute(
         placeId: place.placeId,
         mapId,
         kind: place.kind,
+        ...(effectiveRegionId ? { regionId: effectiveRegionId } : {}),
+        ...(rawSlotId ? { slotId: rawSlotId } : {}),
         label: place.name,
         globalCfg,
       });
@@ -1157,6 +1980,139 @@ export async function handleKernelWorldRoute(
         snapshot,
       },
     };
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/topology") {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return { status: 400, body: { ok: false, error: "Request body must be a JSON object." } };
+    }
+    const body = req.body as Record<string, unknown>;
+    if (body.personaId !== undefined && typeof body.personaId !== "string") {
+      return { status: 400, body: { ok: false, error: "personaId must be a string." } };
+    }
+    if (body.id !== undefined && typeof body.id !== "string") {
+      return { status: 400, body: { ok: false, error: "id must be a string." } };
+    }
+    if (body.resetLayout !== undefined && typeof body.resetLayout !== "boolean") {
+      return { status: 400, body: { ok: false, error: "resetLayout must be a boolean." } };
+    }
+
+    const parsePairParam = (val: unknown): [string, string] | null => {
+      if (
+        !Array.isArray(val) ||
+        val.length !== 2 ||
+        typeof val[0] !== "string" ||
+        typeof val[1] !== "string" ||
+        !val[0].trim() ||
+        !val[1].trim()
+      ) {
+        return null;
+      }
+      return [val[0].trim(), val[1].trim()];
+    };
+
+    let connect: [string, string] | undefined;
+    if (body.connect !== undefined) {
+      const parsed = parsePairParam(body.connect);
+      if (!parsed) {
+        return {
+          status: 400,
+          body: { ok: false, error: "connect must be a 2-tuple of non-empty placeId strings." },
+        };
+      }
+      connect = parsed;
+    }
+
+    let disconnect: [string, string] | undefined;
+    if (body.disconnect !== undefined) {
+      const parsed = parsePairParam(body.disconnect);
+      if (!parsed) {
+        return {
+          status: 400,
+          body: { ok: false, error: "disconnect must be a 2-tuple of non-empty placeId strings." },
+        };
+      }
+      disconnect = parsed;
+    }
+
+    let positions: Record<string, [number, number]> | undefined;
+    if (body.positions !== undefined) {
+      if (!body.positions || typeof body.positions !== "object" || Array.isArray(body.positions)) {
+        return {
+          status: 400,
+          body: { ok: false, error: "positions must be an object mapping placeId to [x, y]." },
+        };
+      }
+      positions = Object.create(null) as Record<string, [number, number]>;
+      for (const [rawPid, coords] of Object.entries(body.positions as Record<string, unknown>)) {
+        const pid = rawPid.trim();
+        if (
+          !pid ||
+          !Array.isArray(coords) ||
+          coords.length !== 2 ||
+          typeof coords[0] !== "number" ||
+          !Number.isFinite(coords[0]) ||
+          typeof coords[1] !== "number" ||
+          !Number.isFinite(coords[1])
+        ) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: `Invalid coordinates for place '${rawPid}'; expected finite [x, y].`,
+            },
+          };
+        }
+        Object.defineProperty(positions, pid, {
+          value: [coords[0], coords[1]],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+
+    let safePid: string | null = null;
+    try {
+      const rawPid =
+        (typeof body.personaId === "string" && body.personaId.trim()) ||
+        (typeof body.id === "string" && body.id.trim()) ||
+        "";
+      const resolved = resolveTargetPersonaId(rawPid, personasDir);
+      if (resolved) {
+        safePid = assertSafeId(resolved, "personaId");
+      }
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
+    }
+
+    try {
+      const result = store.updateWorldTopology({
+        connect,
+        disconnect,
+        positions,
+        resetLayout: body.resetLayout === true,
+      });
+      const snapshot = safePid ? store.getSnapshot(safePid) : null;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          places: result.places,
+          minimapLayout: result.minimapLayout,
+          snapshot,
+        },
+      };
+    } catch (err) {
+      const msg = toErrorMessage(err);
+      if (msg === "FORBIDDEN_PRIVATE_PLACE") {
+        return { status: 403, body: { ok: false, error: msg } };
+      }
+      if (msg === "UNKNOWN_PLACE") {
+        return { status: 404, body: { ok: false, error: msg } };
+      }
+      return { status: 400, body: { ok: false, error: msg } };
+    }
   }
 
   if (req.method === "POST" && routePath === "/kernel/objects") {
@@ -1594,6 +2550,251 @@ export async function handleKernelWorldRoute(
         usedModel: res.usedModel,
         plan: res.plan,
         snapshot: store.getSnapshot(safePid),
+      },
+    };
+  }
+
+  // ---- Daily AI-Illustrated Journal & Evening QQ Share ----
+  if (req.method === "GET" && routePath === "/kernel/daily-journal") {
+    const rawPid = (req.query?.personaId || req.query?.id || "").trim();
+    let safePid: string;
+    try {
+      const resolved = resolveTargetPersonaId(rawPid, personasDir);
+      if (!resolved) {
+        return { status: 400, body: { ok: false, error: "personaId is required." } };
+      }
+      safePid = assertSafeId(resolved, "personaId");
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
+    }
+    const rawLimit = Number(req.query?.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(60, Math.floor(rawLimit)) : 14;
+    const policy = resolveEffectivePersonaSleepPolicy(safePid, globalCfg);
+    const todayDate = getLocalTimeParts(Date.now(), policy.timeZone).localTimeText.slice(0, 10);
+    const todayJournal = store.getDailyJournal(safePid, todayDate);
+    const journals = store.listDailyJournals(safePid, limit);
+
+    const latestCfg = (() => {
+      try {
+        return loadEmaGlobalConfig(globalCfg.configPath);
+      } catch {
+        return globalCfg;
+      }
+    })();
+    const budgetPolicy = validateBudgetPolicyConfig(latestCfg.budget);
+    const ledger = getOrCreateBudgetLedgerForPersona(safePid, personasDir);
+    const imageGenSummary = ledger
+      ? ledger.getSummary(budgetPolicy).imageGen
+      : {
+          enabled: budgetPolicy.imageGenEnabled,
+          todayUsd: 0,
+          monthUsd: 0,
+          countToday: 0,
+          maxPerDay: budgetPolicy.maxImageGenPerDay,
+          dailyCapUsd: budgetPolicy.imageGenDailyCapUsd,
+          monthlyCapUsd: budgetPolicy.imageGenMonthlyCapUsd,
+          dailyRemainingUsd: budgetPolicy.imageGenDailyCapUsd,
+          monthlyRemainingUsd: budgetPolicy.imageGenMonthlyCapUsd,
+          dailyPercent: 0,
+          monthPercent: 0,
+          dailyCapped: false,
+          monthlyCapped: false,
+          countCapped: false,
+          unitCostUsd: budgetPolicy.imageGenUnitCostUsd,
+          todayBreakdown: [],
+          monthBreakdown: [],
+        };
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        personaId: safePid,
+        todayDate,
+        todayJournal,
+        journals,
+        imageGenSummary,
+      },
+    };
+  }
+
+  if (req.method === "GET" && routePath === "/kernel/journal/image") {
+    const rawPid = (req.query?.personaId || req.query?.id || "").trim();
+    let safePid: string;
+    try {
+      const resolved = rawPid || resolveTargetPersonaId("", personasDir) || "";
+      if (!resolved) {
+        return { status: 400, body: { ok: false, error: "personaId is required." } };
+      }
+      safePid = assertSafeId(resolved, "personaId");
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
+    }
+
+    const rawFile = (req.query?.file || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}(?:-[a-z0-9-]+)?\.png$/.test(rawFile)) {
+      return { status: 400, body: { ok: false, error: "Invalid journal image file name." } };
+    }
+
+    const journalsDir = path.resolve(personasDir, safePid, "journals");
+    if (!fs.existsSync(journalsDir)) {
+      return { status: 404, body: { ok: false, error: "Journal image not found." } };
+    }
+    let realRoot: string;
+    let realCandidate: string;
+    try {
+      realRoot = fs.realpathSync(journalsDir);
+      const candidate = path.resolve(realRoot, rawFile);
+      realCandidate = fs.realpathSync(candidate);
+    } catch {
+      return { status: 404, body: { ok: false, error: "Journal image not found." } };
+    }
+    if (!realCandidate.startsWith(realRoot + path.sep)) {
+      return { status: 403, body: { ok: false, error: "Forbidden journal image path." } };
+    }
+    try {
+      if (!fs.statSync(realCandidate).isFile()) {
+        return { status: 404, body: { ok: false, error: "Journal image not found." } };
+      }
+      const bytes = fs.readFileSync(realCandidate);
+      return {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          "cache-control": "private, max-age=300",
+        },
+        bytes: new Uint8Array(bytes),
+      };
+    } catch (err) {
+      return { status: 500, body: { ok: false, error: toErrorMessage(err) } };
+    }
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/daily-journal/trigger") {
+    const body = (req.body || {}) as {
+      id?: string;
+      personaId?: string;
+      force?: boolean;
+      ignoreQuietHours?: boolean;
+      channelId?: string;
+      nowMs?: number;
+      provider?: string;
+      modelId?: string;
+      projectId?: string;
+      explicitDraft?: { title?: string; shareText?: string; imagePrompt?: string };
+    };
+    let safePid: string;
+    try {
+      const resolved = resolveTargetPersonaId(body.personaId || body.id, personasDir);
+      if (!resolved) {
+        return { status: 400, body: { ok: false, error: "personaId is required." } };
+      }
+      safePid = assertSafeId(resolved, "personaId");
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
+    }
+
+    try {
+      const res = await triggerDailyJournalShare(safePid, {
+        personasDir,
+        globalCfg,
+        runtime,
+        worldHub: worldHub ?? runtime?.worldHub,
+        host,
+        provider: body.provider,
+        modelId: body.modelId,
+        projectId: body.projectId,
+        channelId: body.channelId,
+        force: body.force !== undefined ? Boolean(body.force) : true,
+        ignoreQuietHours: body.ignoreQuietHours === true,
+        nowMs: typeof body.nowMs === "number" && Number.isFinite(body.nowMs) ? body.nowMs : undefined,
+        trigger: "manual_test",
+        explicitDraft: body.explicitDraft,
+      });
+      if (res.status === "abstained" && res.reason === "actor_disabled") {
+        return {
+          status: 409,
+          body: { ok: false, error: "ACTOR_DISABLED_FAIL_CLOSED", ...res },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: res.status === "delivered",
+          ...res,
+        },
+      };
+    } catch (err) {
+      return { status: 500, body: { ok: false, error: toErrorMessage(err) } };
+    }
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/daily-journal/schedule") {
+    const body = (req.body || {}) as { id?: string; personaId?: string; time?: string };
+    let safePid: string;
+    try {
+      const resolved = resolveTargetPersonaId(body.personaId || body.id, personasDir);
+      if (!resolved) {
+        return { status: 400, body: { ok: false, error: "personaId is required." } };
+      }
+      safePid = assertSafeId(resolved, "personaId");
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
+    }
+
+    if (body.time === undefined) {
+      const planned = resolveOrPlanDailyJournalTime(safePid, { globalCfg });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          personaId: safePid,
+          journal: planned,
+          timeLabel: planned.timeLabel,
+        },
+      };
+    }
+
+    if (typeof body.time !== "string") {
+      return { status: 400, body: { ok: false, error: "time must be an HH:MM string." } };
+    }
+    const m = /^(\d{1,2}):(\d{2})$/.exec(body.time.trim());
+    if (!m) {
+      return { status: 400, body: { ok: false, error: "Invalid time format; expected HH:MM." } };
+    }
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+      return { status: 400, body: { ok: false, error: "Invalid HH:MM hour or minute." } };
+    }
+    const minute = hh * 60 + mm;
+    if (minute < 1200) {
+      return {
+        status: 400,
+        body: { ok: false, error: "Daily journal schedule time must be >= 20:00." },
+      };
+    }
+    const policy = resolveEffectivePersonaSleepPolicy(safePid, globalCfg);
+    if (isMinuteInQuietHours(minute, policy.quietHoursStartMinute, policy.quietHoursEndMinute)) {
+      return {
+        status: 400,
+        body: { ok: false, error: "Daily journal schedule time cannot be inside quiet hours." },
+      };
+    }
+
+    const updated = resolveOrPlanDailyJournalTime(safePid, {
+      globalCfg,
+      preferredMinute: minute,
+      forceUpdate: true,
+      reason: "user_schedule",
+    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        personaId: safePid,
+        journal: updated,
+        timeLabel: updated.timeLabel,
       },
     };
   }

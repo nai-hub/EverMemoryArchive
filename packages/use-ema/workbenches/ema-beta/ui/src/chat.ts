@@ -21,6 +21,28 @@ let pendingFullChatAfterReveal: ChatSessionState | null = null;
 let pendingRevealTargetPersonaId = "";
 let pendingRevealSeq = 0;
 let activeSendSeq = 0;
+let pendingSseSyncAfterReveal = false;
+let sseSyncAbortController: AbortController | null = null;
+let sseSyncInFlightPersonaId: string | null = null;
+let sseSyncQueuedPersonaId: string | null = null;
+
+function getMessageSourceKind(m: ChatMessageItem | undefined): "qq" | "web" | "" {
+  if (!m) return "";
+  if (m.world === "qqbot" || m.channel?.startsWith("qqbot:")) return "qq";
+  if (m.world === "studio") return "web";
+  return "";
+}
+
+function renderMessageSourceBadge(m: ChatMessageItem): string {
+  const kind = getMessageSourceKind(m);
+  if (kind === "qq") {
+    return `<span class="msg-source-badge is-qq">${escapeHtml("QQ")}</span>`;
+  }
+  if (kind === "web") {
+    return `<span class="msg-source-badge is-web">${escapeHtml("网页")}</span>`;
+  }
+  return "";
+}
 
 function restoreSendButtonState(): void {
   state.chatSending = false;
@@ -53,6 +75,12 @@ export function invalidatePendingChatActivity(): void {
   cancelPendingChatReveal();
   state.chatRequestSeq += 1;
   activeSendSeq = 0;
+  pendingSseSyncAfterReveal = false;
+  sseSyncQueuedPersonaId = null;
+  if (sseSyncAbortController) {
+    sseSyncAbortController.abort();
+    sseSyncAbortController = null;
+  }
   if (state.chatAbortController) {
     state.chatAbortController.abort();
     state.chatAbortController = null;
@@ -77,12 +105,80 @@ export async function loadChatSession(personaId: string): Promise<void> {
     const data = await res.json();
     if (reqSeq !== state.chatRequestSeq || state.currentId !== personaId) return;
     if (res.ok && data.chat) {
+      if (!state.chatSending && activeRevealTimers.length === 0) {
+        pendingSseSyncAfterReveal = false;
+      }
       state.chat = data.chat;
       renderUseChatStream();
     }
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") return;
     // Non-fatal
+  }
+}
+
+export async function syncChatSessionFromSse(personaId: string): Promise<void> {
+  if (!personaId || state.currentId !== personaId) return;
+  if (state.chatSending || activeRevealTimers.length > 0) {
+    pendingSseSyncAfterReveal = true;
+    return;
+  }
+  if (sseSyncInFlightPersonaId === personaId) {
+    sseSyncQueuedPersonaId = personaId;
+    return;
+  }
+
+  if (sseSyncAbortController) {
+    sseSyncAbortController.abort();
+  }
+  const controller = new AbortController();
+  sseSyncAbortController = controller;
+  sseSyncInFlightPersonaId = personaId;
+  const seqSnapshot = state.chatRequestSeq;
+
+  try {
+    const res = await fetch(apiUrl(`persona/chat?id=${encodeURIComponent(personaId)}`), {
+      signal: controller.signal,
+    });
+    const data = await res.json();
+    if (state.currentId !== personaId) return;
+    if (state.chatSending || activeRevealTimers.length > 0 || state.chatRequestSeq !== seqSnapshot) {
+      if (state.chatSending || activeRevealTimers.length > 0) {
+        pendingSseSyncAfterReveal = true;
+      }
+      return;
+    }
+    if (res.ok && data.chat) {
+      const nextChat = data.chat as ChatSessionState;
+      const prevMessages = Array.isArray(state.chat?.messages) ? state.chat.messages : [];
+      const nextMessages = Array.isArray(nextChat.messages) ? nextChat.messages : [];
+      const prevLast = prevMessages.length > 0 ? prevMessages[prevMessages.length - 1] : undefined;
+      const nextLast = nextMessages.length > 0 ? nextMessages[nextMessages.length - 1] : undefined;
+      const changed =
+        !state.chat ||
+        prevMessages.length !== nextMessages.length ||
+        (prevLast?.id ?? "") !== (nextLast?.id ?? "") ||
+        (prevLast?.at ?? "") !== (nextLast?.at ?? "");
+      if (changed) {
+        state.chat = nextChat;
+        renderUseChatStream();
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
+    // Non-fatal
+  } finally {
+    if (sseSyncAbortController === controller) {
+      sseSyncAbortController = null;
+    }
+    if (sseSyncInFlightPersonaId === personaId) {
+      sseSyncInFlightPersonaId = null;
+    }
+    const queued = sseSyncQueuedPersonaId;
+    sseSyncQueuedPersonaId = null;
+    if (queued && queued === state.currentId) {
+      void syncChatSessionFromSse(queued);
+    }
   }
 }
 
@@ -101,12 +197,14 @@ export function renderUseChatStream(options?: { enteringMsgIndex?: number }): vo
   stream.innerHTML = messages
     .map((m, idx) => {
       const enteringClass = idx === enteringMsgIndex ? "is-entering" : "";
+      const sourceBadge = renderMessageSourceBadge(m);
       if (m.role === "user") {
         const userClasses = ["msg-row", "user", enteringClass].filter(Boolean).join(" ");
         return `
           <div class="${userClasses}">
             <div class="msg-content">
               <div class="msg-bubble">${escapeHtml(m.text)}</div>
+              ${sourceBadge ? `<div class="msg-user-meta">${sourceBadge}</div>` : ""}
             </div>
           </div>
         `;
@@ -116,9 +214,13 @@ export function renderUseChatStream(options?: { enteringMsgIndex?: number }): vo
       const showOs = state.showOsByDefault || (Boolean(msgId) && state.expandedOsIds.has(msgId));
       const prevMsg = idx > 0 ? messages[idx - 1] : undefined;
       const nextMsg = idx + 1 < messages.length ? messages[idx + 1] : undefined;
-      const isContinuation = isCompanionRole(prevMsg) && !hasOs;
+      const sourceKind = getMessageSourceKind(m);
+      const isContinuation =
+        isCompanionRole(prevMsg) && !hasOs && getMessageSourceKind(prevMsg) === sourceKind;
       const hasNextContinuation =
-        isCompanionRole(nextMsg) && !Boolean(nextMsg?.os && nextMsg.os.trim());
+        isCompanionRole(nextMsg) &&
+        !Boolean(nextMsg?.os && nextMsg.os.trim()) &&
+        getMessageSourceKind(nextMsg) === sourceKind;
       const rowClasses = [
         "msg-row",
         "companion",
@@ -142,6 +244,7 @@ export function renderUseChatStream(options?: { enteringMsgIndex?: number }): vo
                 ? ""
                 : `<div class="msg-meta">
               <span class="msg-speaker">${escapeHtml(charName)}</span>
+              ${sourceBadge}
               ${
                 hasOs
                   ? `<button class="msg-os-toggle" data-toggle-os="${escapeHtml(m.id)}" type="button">${
@@ -199,6 +302,7 @@ export async function sendChatMessage(rawText: string): Promise<void> {
       speaker: "player",
       text,
       at: new Date().toISOString(),
+      world: "studio",
     });
     renderUseChatStream();
   }
@@ -273,6 +377,10 @@ export async function sendChatMessage(rawText: string): Promise<void> {
             };
           }
           renderUseChatStream({ enteringMsgIndex: baseCount + step });
+          if (isFinalStep && pendingSseSyncAfterReveal && !state.chatSending) {
+            pendingSseSyncAfterReveal = false;
+            void syncChatSessionFromSse(targetPersonaId);
+          }
         }, step * BUBBLE_REVEAL_INTERVAL_MS);
         activeRevealTimers.push(timer);
       }
@@ -293,6 +401,10 @@ export async function sendChatMessage(rawText: string): Promise<void> {
     if (state.currentId === targetPersonaId && state.chatRequestSeq === startChatSeq) {
       activeSendSeq = 0;
       restoreSendButtonState();
+      if (pendingSseSyncAfterReveal && activeRevealTimers.length === 0) {
+        pendingSseSyncAfterReveal = false;
+        void syncChatSessionFromSse(targetPersonaId);
+      }
     }
   }
 }

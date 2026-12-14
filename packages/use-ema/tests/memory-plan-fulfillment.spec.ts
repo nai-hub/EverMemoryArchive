@@ -1,0 +1,550 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  EmaActivityStore,
+  EmaPersonalMemoStore,
+  SimpleEmaRouter,
+  ensureEmaGlobalConfig,
+  loadOrCreateCognitiveState,
+  type CompanionCognitiveState,
+  type KernelInvalidationHint,
+  type SharedWorldHub,
+} from "@prism-shadow/EverMemoryArchive";
+import { createEmaBetaRoutes } from "../src/routes.js";
+import { closeAllKernelStores, getOrCreateKernelStore } from "../src/routes/kernel-world.js";
+import { closeAllBudgetLedgers } from "../src/services/budget-ledger.js";
+import { getPersonaChatState } from "../src/services/chat-session.js";
+import {
+  executeScheduledDailyStepOrLifeStep,
+  generateDailyWorldPlan,
+  triggerProactiveWorldShare,
+} from "../src/services/autonomous-life.js";
+import type { WorkbenchHost } from "../src/shared.js";
+
+describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive Share -> Auto-Resolution", () => {
+  const tempRoots: string[] = [];
+
+  afterEach(() => {
+    closeAllKernelStores();
+    closeAllBudgetLedgers();
+    for (const dir of tempRoots.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function setupEnv(options?: { failHost?: boolean; hostTextFn?: (prompt: string) => string }) {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ema-commit-flow-"));
+    tempRoots.push(dataRoot);
+    const globalCfg = ensureEmaGlobalConfig({ dataRoot });
+
+    fs.mkdirSync(path.dirname(globalCfg.world.qqbot!.dbPath), { recursive: true });
+    const qdb = new DatabaseSync(globalCfg.world.qqbot!.dbPath);
+    qdb.exec(`
+      CREATE TABLE IF NOT EXISTS channels (
+        channel_id TEXT PRIMARY KEY,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    qdb.prepare(`INSERT INTO channels (channel_id, updated_at) VALUES (?, ?)`).run(
+      "qqbot:c2c:TEST_COMMIT_USER",
+      Date.now(),
+    );
+    qdb.close();
+
+    const postedMessages: Array<{ channelId: string; message: string; proactive?: boolean }> = [];
+    const router = new SimpleEmaRouter();
+    router.serve("/world/qqbot/actions/message.post", async (ctx) => {
+      const body = (ctx.body || {}) as { channelId?: string; message?: string; proactive?: boolean };
+      postedMessages.push({
+        channelId: String(body.channelId || ""),
+        message: String(body.message || ""),
+        proactive: body.proactive,
+      });
+      return { ok: true, id: `qq_commit_msg_${postedMessages.length}` };
+    });
+
+    const worldHub = {
+      router,
+      dispose: () => {},
+    } as unknown as SharedWorldHub;
+
+    const capturedPrompts: string[] = [];
+    let currentFailHost = Boolean(options?.failHost);
+    let customHostFn = options?.hostTextFn;
+
+    const host: WorkbenchHost = {
+      createSession: async () => ({ sessionId: `sess_${capturedPrompts.length + 1}` }),
+      run: async (_sid, inputs) => {
+        capturedPrompts.push(inputs[0]?.text || "");
+        return { sessionId: `sess_${capturedPrompts.length}`, queued: true };
+      },
+      sessionResult: async () => {
+        if (currentFailHost) {
+          return { status: "failed", text: "", error: "simulated_llm_failure" };
+        }
+        const lastPrompt = capturedPrompts[capturedPrompts.length - 1] || "";
+        const text = customHostFn
+          ? customHostFn(lastPrompt)
+          : lastPrompt.includes("主动 QQ 日常分享")
+            ? "刚才按约出门去灯塔广场吹了吹风，海风好舒服呀，回来就想第一时间跟你说！"
+            : JSON.stringify({
+                plan: [
+                  { time: "08:30", placeId: "kitchen", actionId: "action:brew_tea", note: "早上先泡一杯热茶" },
+                  { time: "14:00", placeId: "bookshop", actionId: "action:read_book", note: "下午去书店看会书" },
+                ],
+              });
+        return { status: "completed", text, error: null };
+      },
+    };
+
+    const app = createEmaBetaRoutes({ dataRoot, worldHub, host });
+    return {
+      dataRoot,
+      globalCfg,
+      worldHub,
+      host,
+      app,
+      postedMessages,
+      capturedPrompts,
+      setFailHost: (v: boolean) => {
+        currentFailHost = v;
+      },
+      setHostTextFn: (fn: (prompt: string) => string) => {
+        customHostFn = fn;
+      },
+    };
+  }
+
+  async function reqJson(
+    app: ReturnType<typeof createEmaBetaRoutes>,
+    method: string,
+    subPath: string,
+    body?: unknown,
+  ) {
+    const res = await app.request(`http://localhost/api/plugins/@local/ema-beta${subPath}`, {
+      method,
+      headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = (await res.json()) as Record<string, any>;
+    return { status: res.status, data };
+  }
+
+  it("completes the full Saturday commitment -> Sunday plan (LLM + fallback) -> execution -> fulfilled -> QQ share + chat_updated SSE -> resolved lifecycle", async () => {
+    const {
+      globalCfg,
+      worldHub,
+      host,
+      app,
+      postedMessages,
+      capturedPrompts,
+      setFailHost,
+      setHostTextFn,
+    } = setupEnv();
+
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "高性能测试角色",
+    });
+
+    const personaDir = path.join(globalCfg.personasDir, "atori");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+    const saturdayMs = Date.parse("2026-12-12T16:00:00+08:00");
+    const sundayMorningMs = Date.parse("2026-12-13T08:15:00+08:00");
+    const sundayDayMs = Date.parse("2026-12-13T10:30:00+08:00");
+
+    // Seed cognitive-state.json with memoryIndex & softThreads + personal-memo.sqlite
+    const cogState = loadOrCreateCognitiveState(path.join(personaDir, "cognitive-state.json"), {
+      agentId: "ema_beta_atori",
+      protagonistName: "主人",
+    });
+    const patchedState: CompanionCognitiveState = {
+      ...cogState,
+      memoryIndex: [
+        {
+          sceneId: "sc_old",
+          order: 1,
+          chapter: "日常",
+          title: "更早的记忆",
+          setting: "客厅",
+          summary: "不应出现在最近5条里的旧记忆",
+          innerOSArc: "平静",
+          keyFacts: [],
+        },
+        ...Array.from({ length: 5 }, (_, idx) => ({
+          sceneId: `sc_${idx + 1}`,
+          order: idx + 2,
+          chapter: "周末",
+          title: `周六记忆${idx + 1}`,
+          setting: "QQ聊天",
+          summary: `周六聊到想在晴天出去看风景第${idx + 1}段`,
+          innerOSArc: "期待",
+          keyFacts: ["周日出门看风景"],
+        })),
+      ],
+      softThreads: [
+        { topic: "更早线索", context: "不应注入的旧线索", updatedAt: "2026-12-10T10:00:00+08:00" },
+        { topic: "海边风向标", context: "约定看看广场上的夜光风向标", updatedAt: "2026-12-12T15:00:00+08:00" },
+        { topic: "周日天气", context: "周日听说会放晴", updatedAt: "2026-12-12T15:10:00+08:00" },
+        { topic: "拍照约定", context: "出门回来后跟主人聊聊感受", updatedAt: "2026-12-12T15:20:00+08:00" },
+        { topic: "热茶余温", context: "出门前记得喝点水", updatedAt: "2026-12-12T15:30:00+08:00" },
+      ],
+      updatedAt: new Date(saturdayMs).toISOString(),
+    };
+    fs.writeFileSync(path.join(personaDir, "cognitive-state.json"), JSON.stringify(patchedState, null, 2));
+
+    const memoStore = new EmaPersonalMemoStore(path.join(personaDir, "personal-memo.sqlite"));
+    memoStore.addItem({
+      kind: "todo",
+      title: "带小相机出门",
+      content: "周日看风景时顺手拍下海边晨光",
+      scope: "qqbot:c2c:TEST_COMMIT_USER",
+    });
+    memoStore.dispose();
+
+    // 1) Saturday: applyD0OpenLoopDelta writes Sunday action_commitment + undated active commitment
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    const deltaRes = actStore.applyD0OpenLoopDelta({
+      batchKey: "sat-commit-batch-1",
+      world: "qqbot",
+      channelId: "qqbot:c2c:TEST_COMMIT_USER",
+      scope: "qqbot:c2c:TEST_COMMIT_USER",
+      sourceRef: "archive://L0/sat_chat_1",
+      eventTimestampMs: saturdayMs,
+      extracted: [
+        {
+          title: "周日出门看风景",
+          summary: "周日天气好的时候去户外看海景吹吹风",
+          loopKind: "action_commitment",
+          dayOffset: 1, // 2026-12-13 (Sunday)
+          placeHint: "outdoor_scenery",
+          actionHint: "散步看风景",
+          notifyOnComplete: true,
+        },
+        {
+          title: "抽空翻看新书目录",
+          summary: "有空的时候顺路去书店看看新书",
+          loopKind: "action_commitment",
+          placeHint: "bookshop",
+          actionHint: "逛书店",
+          notifyOnComplete: true,
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    expect(deltaRes.applied).toBe(true);
+    const commitments = actStore.listActionCommitments();
+    expect(commitments).toHaveLength(2);
+    const sundayCommitment = commitments.find((c) => c.targetDayDate === "2026-12-13")!;
+    const undatedCommitment = commitments.find((c) => c.targetDayDate === null)!;
+    expect(sundayCommitment).toBeDefined();
+    expect(undatedCommitment).toBeDefined();
+    actStore.dispose();
+
+    // 2a) Sunday morning LLM path: prompt injects commitments + memories, safety net auto-fills omitted commitmentId
+    const llmPlanRes = await generateDailyWorldPlan("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      host,
+      nowMs: sundayMorningMs,
+    });
+    expect(llmPlanRes.ok).toBe(true);
+    expect(llmPlanRes.usedModel).toBe(true);
+    expect(capturedPrompts).toHaveLength(1);
+    const planPrompt = capturedPrompts[0]!;
+    expect(planPrompt).toContain("### 今日待履约的约定");
+    expect(planPrompt).toContain("### 近期聊天记忆与软线索");
+    expect(planPrompt).toContain(`commitmentId="${sundayCommitment.id}"`);
+    expect(planPrompt).toContain(`commitmentId="${undatedCommitment.id}"`);
+    expect(planPrompt).toContain("lighthouse-square");
+    expect(planPrompt).toContain("周六记忆1");
+    expect(planPrompt).toContain("周六记忆5");
+    expect(planPrompt).not.toContain("不应出现在最近5条里的旧记忆");
+    expect(planPrompt).toContain("海边风向标");
+    expect(planPrompt).not.toContain("不应注入的旧线索");
+    expect(planPrompt).toContain("带小相机出门");
+
+    const sundayItemInLlmPlan = llmPlanRes.plan!.items.find(
+      (it) => it.commitmentId === sundayCommitment.id,
+    );
+    expect(sundayItemInLlmPlan).toBeDefined();
+    expect(sundayItemInLlmPlan!.status).toBe("pending");
+    expect(sundayItemInLlmPlan!.notifyOnComplete).toBe(true);
+    expect(["seaside-pier", "lighthouse-square", "balcony"]).toContain(sundayItemInLlmPlan!.placeId);
+    expect(
+      llmPlanRes.plan!.items.some(
+        (it) => it.commitmentId === undatedCommitment.id && it.status === "pending",
+      ),
+    ).toBe(true);
+
+    // 2b) Sunday fallback path: even when LLM fails, fallback plan includes outdoor scenery commitment
+    setFailHost(true);
+    const fbPlanRes = await generateDailyWorldPlan("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      host,
+      nowMs: sundayMorningMs,
+      force: true,
+    });
+    expect(fbPlanRes.ok).toBe(true);
+    expect(fbPlanRes.usedModel).toBe(false);
+    const sundayItemInFb = fbPlanRes.plan!.items.find(
+      (it) => it.commitmentId === sundayCommitment.id,
+    );
+    expect(sundayItemInFb).toBeDefined();
+    expect(sundayItemInFb!.status).toBe("pending");
+    expect(sundayItemInFb!.notifyOnComplete).toBe(true);
+    expect(["seaside-pier", "lighthouse-square", "balcony"]).toContain(sundayItemInFb!.placeId);
+
+    // 2c) LLM path where LLM explicitly preserves commitmentId and explicitItems passthrough
+    setFailHost(false);
+    setHostTextFn((p) => {
+      if (p.includes("主动 QQ 日常分享")) {
+        return "我刚才照着昨晚答应你的，去灯塔广场散步看风景了，海风吹过来特别舒服！";
+      }
+      return JSON.stringify({
+        plan: [
+          {
+            time: "08:15",
+            placeId: "lighthouse-square",
+            actionId: "action:stroll_square",
+            note: "履行约定去灯塔广场散步看海景",
+            commitmentId: sundayCommitment.id,
+            notifyOnComplete: true,
+          },
+        ],
+      });
+    });
+
+    const explicitLlmRes = await generateDailyWorldPlan("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      host,
+      nowMs: sundayMorningMs,
+      force: true,
+    });
+    expect(explicitLlmRes.ok).toBe(true);
+    expect(explicitLlmRes.plan!.items[0]?.commitmentId).toBe(sundayCommitment.id);
+    expect(explicitLlmRes.plan!.items[0]?.placeId).toBe("lighthouse-square");
+
+    // 3) Sunday execution -> fulfilled -> QQ share -> chat-session.json + chat_updated SSE -> resolved
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+    const invalidations: KernelInvalidationHint[] = [];
+    const unsubscribe = kernelStore.onInvalidate((hint) => {
+      invalidations.push(hint);
+    });
+
+    try {
+      expect(kernelStore.ensurePresence("atori").currentLocationId).toBe("home-living-room");
+
+      const stepRes = executeScheduledDailyStepOrLifeStep("atori", {
+        globalCfg,
+        personasDir: globalCfg.personasDir,
+        worldHub,
+        host,
+        nowMs: sundayDayMs,
+      });
+      expect(stepRes.ok).toBe(true);
+      expect(stepRes.reason).toBe("daily_plan_executed");
+      expect(stepRes.snapshot.opportunity.currentLocation.placeId).toBe("lighthouse-square");
+      expect(stepRes.commitmentSharePromise).toBeDefined();
+
+      // Immediately after execution (before share resolves), activities.sqlite is fulfilled ("followed_up")
+      const midStore = new EmaActivityStore(activitiesDbPath);
+      const midLoop = midStore.getOpenLoop(sundayCommitment.id)!;
+      expect(midLoop.status).toBe("followed_up");
+      expect(midLoop.fulfilledAtMs).toBe(sundayDayMs);
+      expect(midLoop.fulfilledEventId).toBeTruthy();
+      midStore.dispose();
+
+      // Await proactive share completion
+      const shareRes = await stepRes.commitmentSharePromise!;
+      expect(shareRes).toBeDefined();
+      expect((shareRes as any).status).toBe("delivered");
+      expect(postedMessages).toHaveLength(1);
+      expect(postedMessages[0]!.channelId).toBe("qqbot:c2c:TEST_COMMIT_USER");
+      expect(postedMessages[0]!.message).toContain("灯塔广场");
+
+      // Share prompt injected the fulfilled commitment
+      const sharePrompt = capturedPrompts[capturedPrompts.length - 1]!;
+      expect(sharePrompt).toContain("### 今日刚刚兑现的约定");
+      expect(sharePrompt).toContain("灯塔广场");
+
+      // Unified chat-session.json updated
+      const chat = getPersonaChatState("atori", globalCfg.personasDir);
+      expect(
+        chat.messages.some(
+          (m) =>
+            m.world === "qqbot" &&
+            m.channel === "qqbot:c2c:TEST_COMMIT_USER" &&
+            m.text.includes("灯塔广场"),
+        ),
+      ).toBe(true);
+
+      // SSE chat_updated invalidation emitted
+      expect(
+        invalidations.some((h) => h.personaId === "atori" && h.reason === "chat_updated"),
+      ).toBe(true);
+
+      // Finally resolved in activities.sqlite
+      const finalStore = new EmaActivityStore(activitiesDbPath);
+      const finalLoop = finalStore.getOpenLoop(sundayCommitment.id)!;
+      expect(finalLoop.status).toBe("resolved");
+      finalStore.dispose();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("strictly abstains commitmentSharePromise during quietHours or when actor is disabled, preserving fulfilled status for later wakeup share", async () => {
+    const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv({
+      hostTextFn: () => "昨晚半夜出门看了看风景，今早醒来第一件事就想分享给你！",
+    });
+
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "测试角色",
+    });
+
+    const personaDir = path.join(globalCfg.personasDir, "atori");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+    const saturdayMs = Date.parse("2026-12-12T16:00:00+08:00");
+    const sundayQuietMs = Date.parse("2026-12-13T23:45:00+08:00");
+    const mondayMorningMs = Date.parse("2026-12-14T09:15:00+08:00");
+
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    actStore.applyD0OpenLoopDelta({
+      batchKey: "quiet-commit-batch-1",
+      world: "qqbot",
+      channelId: "qqbot:c2c:TEST_COMMIT_USER",
+      scope: "qqbot:c2c:TEST_COMMIT_USER",
+      sourceRef: "archive://L0/quiet_1",
+      eventTimestampMs: saturdayMs,
+      extracted: [
+        {
+          title: "去阳台看看夜色",
+          summary: "周日去阳台吹吹风看夜色",
+          loopKind: "action_commitment",
+          dayOffset: 1,
+          placeHint: "balcony",
+          notifyOnComplete: true,
+        },
+        {
+          title: "去广场看看风向标",
+          summary: "另一条待测试禁用门禁的约定",
+          loopKind: "action_commitment",
+          dayOffset: 2,
+          placeHint: "lighthouse-square",
+          notifyOnComplete: true,
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    const loops = actStore.listActionCommitments();
+    const quietLoop = loops.find((l) => l.targetDayDate === "2026-12-13")!;
+    const disabledLoop = loops.find((l) => l.targetDayDate === "2026-12-14")!;
+    actStore.dispose();
+
+    // explicitItems passthrough of commitmentId + notifyOnComplete
+    const planRes = await generateDailyWorldPlan("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: Date.parse("2026-12-13T09:00:00+08:00"),
+      explicitItems: [
+        {
+          time: "10:00",
+          placeId: "balcony",
+          actionId: "interact:obj:rattan-chair",
+          note: "在阳台藤椅上看看风景",
+          commitmentId: quietLoop.id,
+          notifyOnComplete: true,
+        },
+      ],
+    });
+    expect(planRes.ok).toBe(true);
+    expect(planRes.plan?.items[0]?.commitmentId).toBe(quietLoop.id);
+    expect(planRes.plan?.items[0]?.notifyOnComplete).toBe(true);
+
+    // 4a) Execute during quietHours (with ignoreQuietHours on step so activity runs, share still blocked!)
+    const quietStep = executeScheduledDailyStepOrLifeStep("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: sundayQuietMs,
+      ignoreQuietHours: true,
+    });
+    expect(quietStep.ok).toBe(true);
+    expect(quietStep.commitmentSharePromise).toBeDefined();
+
+    const quietShareRes = await quietStep.commitmentSharePromise!;
+    expect((quietShareRes as any).status).toBe("abstained");
+    expect((quietShareRes as any).reason).toBe("QUIET_HOURS_ACTIVE");
+    expect(postedMessages).toHaveLength(0);
+
+    // Commitment stays fulfilled ("followed_up"), NOT resolved
+    const checkStore1 = new EmaActivityStore(activitiesDbPath);
+    const afterQuiet = checkStore1.getOpenLoop(quietLoop.id)!;
+    expect(afterQuiet.status).toBe("followed_up");
+    expect(afterQuiet.fulfilledAtMs).toBe(sundayQuietMs);
+    checkStore1.dispose();
+
+    // Later on Monday morning without explicit commitmentContext, triggerProactiveWorldShare picks up onlyFulfilled & resolves it
+    const morningShare = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: mondayMorningMs,
+    });
+    expect(morningShare.status).toBe("delivered");
+    expect(postedMessages).toHaveLength(1);
+    expect(capturedPrompts[capturedPrompts.length - 1]).toContain("### 今日刚刚兑现的约定");
+
+    const checkStore2 = new EmaActivityStore(activitiesDbPath);
+    expect(checkStore2.getOpenLoop(quietLoop.id)?.status).toBe("resolved");
+
+    // 4b) Disabled actor blocks proactive share & preserves fulfilled status
+    checkStore2.markCommitmentFulfilled(disabledLoop.id, {
+      eventId: "evt_disabled_1",
+      summary: "看了灯塔广场风向标",
+      nowMs: mondayMorningMs + 60_000,
+    });
+    checkStore2.dispose();
+
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+    kernelStore.setActorEnabled("atori", false);
+
+    const disabledShare = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: mondayMorningMs + 120_000,
+      force: true,
+      commitmentContext: {
+        loopId: disabledLoop.id,
+        title: disabledLoop.title,
+        fulfilledSummary: "看了灯塔广场风向标",
+      },
+    });
+    expect(disabledShare.status).toBe("abstained");
+    expect(disabledShare.reason).toBe("actor_disabled");
+    expect(postedMessages).toHaveLength(1);
+
+    const checkStore3 = new EmaActivityStore(activitiesDbPath);
+    expect(checkStore3.getOpenLoop(disabledLoop.id)?.status).toBe("followed_up");
+    checkStore3.dispose();
+  });
+});

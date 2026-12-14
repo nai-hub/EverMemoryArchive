@@ -57,7 +57,7 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
     const snapRes = await app.request(`${prefix}/kernel/snapshot?id=beta_rei`);
     expect(snapRes.status).toBe(200);
     const snapJson = (await snapRes.json()) as any;
-    expect(snapJson.snapshot.presence.currentLocationId).toBe("home-living-room");
+    expect(snapJson.snapshot.presence.currentLocationId).toBe("residence-beta-rei");
     const factToken = snapJson.snapshot.presence.factToken;
 
     const goalRes = await app.request(`${prefix}/kernel/goals`, {
@@ -74,8 +74,8 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         id: "beta_rei",
-        actionId: "move:study-desk",
-        targetLocationId: "study-desk",
+        actionId: "move:bookshop",
+        targetLocationId: "bookshop",
         goalId,
         idempotencyKey: "k-1",
         expectedFactToken: factToken,
@@ -86,7 +86,7 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
     expect(intentRes.status).toBe(200);
     expect(intentJson.receipt.accepted).toBe(true);
     expect(intentJson.receipt.forgedAttemptIgnored).toBe(true);
-    expect(intentJson.snapshot.presence.currentLocationId).toBe("study-desk");
+    expect(intentJson.snapshot.presence.currentLocationId).toBe("bookshop");
     expect(intentJson.snapshot.goals[0].progressCount).toBe(1);
     expect(intentJson.snapshot.episodes.length).toBe(1);
 
@@ -317,8 +317,8 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
           id: "auto_hina",
           cycleKey: "step-seq-1",
           explicitChoices: [
-            { actionId: "move:study-desk", targetLocationId: "study-desk" },
-            { actionId: "interact:obj:journal-book", note: "写下今天散步后记" },
+            { actionId: "move:lighthouse-square", targetLocationId: "lighthouse-square" },
+            { actionId: "interact:obj:lighthouse-vane", note: "写下今天散步后记" },
           ],
         }),
       });
@@ -327,9 +327,9 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
       expect(cycleJson.ok).toBe(true);
       expect(cycleJson.choicesApplied).toBe(2);
       expect(cycleJson.authorityDelta).toBe(2);
-      expect(cycleJson.snapshot.presence.currentLocationId).toBe("study-desk");
+      expect(cycleJson.snapshot.presence.currentLocationId).toBe("lighthouse-square");
       const journalObj = cycleJson.snapshot.objects.find(
-        (o: any) => o.objectId === "obj:journal-book",
+        (o: any) => o.objectId === "obj:lighthouse-vane",
       );
       expect(journalObj.stateText).toBe("写下今天散步后记");
       expect(journalObj.interactionCount).toBe(1);
@@ -615,7 +615,7 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
     });
     expect(createRes.status).toBe(200);
 
-    // Move first from default home-living-room -> study-desk
+    // Move first from residence-move-tester -> lighthouse-square -> home-living-room -> study-desk
     const toDeskRes = await app.request(`${prefix}/kernel/move-to`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -624,7 +624,7 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
     expect(toDeskRes.status).toBe(200);
     const toDeskJson = (await toDeskRes.json()) as any;
     expect(toDeskJson.ok).toBe(true);
-    expect(toDeskJson.path).toEqual(["study-desk"]);
+    expect(toDeskJson.path).toEqual(["lighthouse-square", "home-living-room", "study-desk"]);
     expect(toDeskJson.snapshot.presence.currentLocationId).toBe("study-desk");
 
     // Multi-hop study-desk -> bookshop

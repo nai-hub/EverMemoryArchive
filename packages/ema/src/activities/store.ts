@@ -13,9 +13,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { getLocalTimeParts } from "./quiet-policy.js";
 import type {
   DreamJournalEntry,
   DreamJournalKind,
+  OpenLoopKind,
   OpenLoopRecord,
   OpenLoopStatus,
   ProactiveDeliveryRecord,
@@ -130,6 +132,35 @@ function openActivitiesDb(dbPath: string): DatabaseSync {
     if (!delCols.some((c) => c.name === "moment_kind")) {
       db.exec(`ALTER TABLE proactive_deliveries ADD COLUMN moment_kind TEXT`);
     }
+
+    // Idempotent migration: add action_commitment & dedup/fulfillment columns to `open_loops`
+    const loopCols = new Set(
+      (db.prepare(`PRAGMA table_info(open_loops)`).all() as Array<{ name?: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const loopMigrations: Array<[string, string]> = [
+      ["loop_kind", "TEXT NOT NULL DEFAULT 'care_followup'"],
+      ["target_day_date", "TEXT"],
+      ["place_hint", "TEXT"],
+      ["action_hint", "TEXT"],
+      ["notify_on_complete", "INTEGER NOT NULL DEFAULT 0"],
+      ["dedup_key", "TEXT"],
+      ["fulfilled_event_id", "TEXT"],
+      ["fulfilled_at_ms", "INTEGER"],
+      ["fulfilled_summary", "TEXT"],
+    ];
+    for (const [col, def] of loopMigrations) {
+      if (!loopCols.has(col)) {
+        db.exec(`ALTER TABLE open_loops ADD COLUMN ${col} ${def}`);
+      }
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_open_loops_kind_day
+        ON open_loops(loop_kind, status, target_day_date);
+      CREATE INDEX IF NOT EXISTS idx_open_loops_dedup
+        ON open_loops(world, channel_id, scope, status, dedup_key);
+    `);
   } catch (err) {
     db.close();
     throw err;
@@ -137,7 +168,15 @@ function openActivitiesDb(dbPath: string): DatabaseSync {
   return db;
 }
 
+function normalizeLoopTitle(title: string): string {
+  const trimmed = title.trim().toLowerCase();
+  const stripped = trimmed.replace(/[\s\p{P}\p{S}]+/gu, "");
+  return stripped || trimmed;
+}
+
 function mapLoopRow(row: any): OpenLoopRecord {
+  const loopKind: OpenLoopKind =
+    row.loop_kind === "action_commitment" ? "action_commitment" : "care_followup";
   return {
     id: String(row.id),
     title: String(row.title),
@@ -153,6 +192,15 @@ function mapLoopRow(row: any): OpenLoopRecord {
     followUpCount: Number(row.follow_up_count || 0),
     lastFollowedUpAtMs:
       typeof row.last_followed_up_at_ms === "number" ? row.last_followed_up_at_ms : null,
+    loopKind,
+    targetDayDate: typeof row.target_day_date === "string" ? row.target_day_date : null,
+    placeHint: typeof row.place_hint === "string" ? row.place_hint : null,
+    actionHint: typeof row.action_hint === "string" ? row.action_hint : null,
+    notifyOnComplete: Number(row.notify_on_complete || 0) === 1,
+    dedupKey: typeof row.dedup_key === "string" ? row.dedup_key : null,
+    fulfilledEventId: typeof row.fulfilled_event_id === "string" ? row.fulfilled_event_id : null,
+    fulfilledAtMs: typeof row.fulfilled_at_ms === "number" ? row.fulfilled_at_ms : null,
+    fulfilledSummary: typeof row.fulfilled_summary === "string" ? row.fulfilled_summary : null,
   };
 }
 
@@ -317,10 +365,18 @@ export class EmaActivityStore {
     dueAtMs?: number | null;
     sourceRef: string;
     nowMs?: number;
+    loopKind?: OpenLoopKind;
+    targetDayDate?: string | null;
+    placeHint?: string | null;
+    actionHint?: string | null;
+    notifyOnComplete?: boolean;
+    dedupKey?: string | null;
   }): OpenLoopRecord {
     this.assertOpen();
     const nowMs = input.nowMs ?? Date.now();
     const normalizedTitle = input.title.trim().slice(0, 120);
+    const loopKind: OpenLoopKind =
+      input.loopKind === "action_commitment" ? "action_commitment" : "care_followup";
     // Include sourceRef in deterministic ID so same-title NEW events don't collide with resolved ones,
     // while replaying the exact same D_0 sourceRef remains strictly idempotent!
     const id =
@@ -345,18 +401,46 @@ export class EmaActivityStore {
       );
     }
 
+    const targetDayDate =
+      typeof input.targetDayDate === "string" && input.targetDayDate.trim()
+        ? input.targetDayDate.trim().slice(0, 32)
+        : null;
+    const placeHint =
+      typeof input.placeHint === "string" && input.placeHint.trim()
+        ? input.placeHint.trim().slice(0, 80)
+        : null;
+    const actionHint =
+      typeof input.actionHint === "string" && input.actionHint.trim()
+        ? input.actionHint.trim().slice(0, 120)
+        : null;
+    const notifyOnComplete = input.notifyOnComplete ? 1 : 0;
+    const dedupKey =
+      typeof input.dedupKey === "string" && input.dedupKey.trim()
+        ? input.dedupKey.trim().toLowerCase().slice(0, 120)
+        : null;
+
     this.db
       .prepare(`
         INSERT INTO open_loops (
           id, title, summary, scope, world, channel_id, status, due_at_ms,
-          source_ref, created_at_ms, updated_at_ms, follow_up_count, last_followed_up_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 0, NULL)
+          source_ref, created_at_ms, updated_at_ms, follow_up_count, last_followed_up_at_ms,
+          loop_kind, target_day_date, place_hint, action_hint, notify_on_complete, dedup_key
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           summary = excluded.summary,
           due_at_ms = COALESCE(excluded.due_at_ms, open_loops.due_at_ms),
           source_ref = excluded.source_ref,
-          updated_at_ms = excluded.updated_at_ms
+          updated_at_ms = excluded.updated_at_ms,
+          loop_kind = excluded.loop_kind,
+          target_day_date = COALESCE(excluded.target_day_date, open_loops.target_day_date),
+          place_hint = COALESCE(excluded.place_hint, open_loops.place_hint),
+          action_hint = COALESCE(excluded.action_hint, open_loops.action_hint),
+          notify_on_complete = CASE
+            WHEN excluded.notify_on_complete = 1 THEN 1
+            ELSE open_loops.notify_on_complete
+          END,
+          dedup_key = COALESCE(excluded.dedup_key, open_loops.dedup_key)
       `)
       .run(
         id,
@@ -369,6 +453,12 @@ export class EmaActivityStore {
         input.sourceRef,
         nowMs,
         nowMs,
+        loopKind,
+        targetDayDate,
+        placeHint,
+        actionHint,
+        notifyOnComplete,
+        dedupKey,
       );
 
     const row = this.db.prepare(`SELECT * FROM open_loops WHERE id = ?`).get(id);
@@ -386,7 +476,20 @@ export class EmaActivityStore {
     scope: string;
     sourceRef: string;
     eventTimestampMs: number;
-    extracted: ReadonlyArray<{ title: string; summary: string; dueInMinutes?: number }>;
+    timeZone?: string;
+    extracted: ReadonlyArray<{
+      title: string;
+      summary: string;
+      dueInMinutes?: number;
+      loopKind?: OpenLoopKind;
+      dayOffset?: number;
+      targetDayDate?: string | null;
+      placeHint?: string | null;
+      actionHint?: string | null;
+      notifyOnComplete?: boolean;
+      dedupKey?: string | null;
+      timeZone?: string;
+    }>;
     resolvedLoopIds: ReadonlyArray<string>;
   }): { applied: boolean; upsertedCount: number; resolvedCount: number } {
     this.assertOpen();
@@ -417,24 +520,144 @@ export class EmaActivityStore {
         if (Number(res.changes) > 0) resolvedCount += 1;
       }
 
+      const selectActiveRouteLoops = this.db.prepare(`
+        SELECT id, title, dedup_key, due_at_ms, notify_on_complete
+        FROM open_loops
+        WHERE world = ? AND channel_id = ? AND scope = ? AND status IN ('open', 'followed_up')
+        ORDER BY updated_at_ms DESC, created_at_ms DESC
+      `);
+      const updateDedupLoop = this.db.prepare(`
+        UPDATE open_loops
+        SET summary = ?,
+            due_at_ms = ?,
+            target_day_date = COALESCE(?, target_day_date),
+            place_hint = COALESCE(?, place_hint),
+            action_hint = COALESCE(?, action_hint),
+            notify_on_complete = ?,
+            dedup_key = ?,
+            loop_kind = ?,
+            source_ref = ?,
+            updated_at_ms = ?
+        WHERE id = ?
+      `);
+
       let upsertedCount = 0;
       for (const draft of params.extracted) {
-        const dueAtMs =
+        const cleanTitle = typeof draft.title === "string" ? draft.title.trim().slice(0, 120) : "";
+        const cleanSummary = typeof draft.summary === "string" ? draft.summary.trim().slice(0, 500) : "";
+        if (!cleanTitle || !cleanSummary) continue;
+
+        const loopKind: OpenLoopKind =
+          draft.loopKind === "action_commitment" ? "action_commitment" : "care_followup";
+        const hasExplicitDueMinutes =
           typeof draft.dueInMinutes === "number" &&
           Number.isFinite(draft.dueInMinutes) &&
-          draft.dueInMinutes > 0
-            ? params.eventTimestampMs + draft.dueInMinutes * 60_000
+          draft.dueInMinutes > 0;
+        const dueAtMs =
+          hasExplicitDueMinutes
+            ? params.eventTimestampMs + draft.dueInMinutes! * 60_000
             : null;
-        this.upsertOpenLoop({
-          title: draft.title,
-          summary: draft.summary,
-          scope: params.scope,
-          world: params.world,
-          channelId: params.channelId,
-          dueAtMs,
-          sourceRef: params.sourceRef,
-          nowMs: params.eventTimestampMs,
-        });
+
+        const effectiveTimeZone =
+          (typeof draft.timeZone === "string" && draft.timeZone.trim()) ||
+          (typeof params.timeZone === "string" && params.timeZone.trim()) ||
+          "Asia/Shanghai";
+
+        let targetDayDate: string | null = null;
+        if (
+          typeof draft.dayOffset === "number" &&
+          Number.isFinite(draft.dayOffset) &&
+          draft.dayOffset >= 0 &&
+          draft.dayOffset <= 14
+        ) {
+          const offsetDays = Math.floor(draft.dayOffset);
+          targetDayDate = getLocalTimeParts(
+            params.eventTimestampMs + offsetDays * 86_400_000,
+            effectiveTimeZone,
+          ).localTimeText.slice(0, 10);
+        } else if (
+          typeof draft.targetDayDate === "string" &&
+          /^\d{4}-\d{2}-\d{2}$/.test(draft.targetDayDate.trim())
+        ) {
+          targetDayDate = draft.targetDayDate.trim();
+        }
+
+        const placeHint =
+          typeof draft.placeHint === "string" && draft.placeHint.trim()
+            ? draft.placeHint.trim().slice(0, 80)
+            : null;
+        const actionHint =
+          typeof draft.actionHint === "string" && draft.actionHint.trim()
+            ? draft.actionHint.trim().slice(0, 120)
+            : null;
+        const normalizedTitleKey = normalizeLoopTitle(cleanTitle);
+        const effectiveDedupKey =
+          typeof draft.dedupKey === "string" && draft.dedupKey.trim()
+            ? draft.dedupKey.trim().toLowerCase().slice(0, 120)
+            : `${loopKind}:${normalizedTitleKey}`;
+
+        const activeRows = selectActiveRouteLoops.all(
+          params.world,
+          params.channelId,
+          params.scope,
+        ) as Array<{
+          id: string;
+          title: string;
+          dedup_key: string | null;
+          due_at_ms: number | null;
+          notify_on_complete: number | null;
+        }>;
+        const matched =
+          activeRows.find((r) => r.dedup_key && r.dedup_key === effectiveDedupKey) ??
+          (normalizedTitleKey
+            ? activeRows.find((r) => normalizeLoopTitle(String(r.title || "")) === normalizedTitleKey)
+            : undefined);
+
+        if (matched) {
+          const nextDueAtMs = hasExplicitDueMinutes
+            ? dueAtMs
+            : loopKind === "action_commitment"
+              ? null
+              : typeof matched.due_at_ms === "number"
+                ? matched.due_at_ms
+                : null;
+          const nextNotify =
+            typeof draft.notifyOnComplete === "boolean"
+              ? draft.notifyOnComplete
+                ? 1
+                : 0
+              : Number(matched.notify_on_complete || 0);
+          updateDedupLoop.run(
+            cleanSummary,
+            nextDueAtMs,
+            targetDayDate,
+            placeHint,
+            actionHint,
+            nextNotify,
+            effectiveDedupKey,
+            loopKind,
+            params.sourceRef,
+            params.eventTimestampMs,
+            matched.id,
+          );
+        } else {
+          this.upsertOpenLoop({
+            title: cleanTitle,
+            summary: cleanSummary,
+            scope: params.scope,
+            world: params.world,
+            channelId: params.channelId,
+            dueAtMs,
+            sourceRef: params.sourceRef,
+            nowMs: params.eventTimestampMs,
+            loopKind,
+            targetDayDate,
+            placeHint,
+            actionHint,
+            notifyOnComplete: Boolean(draft.notifyOnComplete),
+            dedupKey: effectiveDedupKey,
+          });
+        }
         upsertedCount += 1;
       }
 
@@ -627,6 +850,116 @@ export class EmaActivityStore {
           )
       `)
       .run(nowMs, overdueCutoff, cutoff);
+    return Number(res.changes);
+  }
+
+  listActionCommitments(options?: {
+    targetDayDate?: string;
+    statuses?: OpenLoopStatus[];
+    includeUndated?: boolean;
+    onlyFulfilled?: boolean;
+    limit?: number;
+  }): OpenLoopRecord[] {
+    this.assertOpen();
+    const clauses: string[] = [`loop_kind = 'action_commitment'`];
+    const params: any[] = [];
+
+    if (options?.statuses && options.statuses.length > 0) {
+      clauses.push(`status IN (${options.statuses.map(() => "?").join(",")})`);
+      params.push(...options.statuses);
+    } else if (!options?.onlyFulfilled) {
+      clauses.push(`status IN ('open', 'followed_up')`);
+    }
+
+    if (options?.targetDayDate) {
+      if (options.includeUndated) {
+        clauses.push(`(target_day_date = ? OR target_day_date IS NULL)`);
+        params.push(options.targetDayDate);
+      } else {
+        clauses.push(`target_day_date = ?`);
+        params.push(options.targetDayDate);
+      }
+    } else if (options?.includeUndated === false) {
+      clauses.push(`target_day_date IS NOT NULL`);
+    }
+
+    if (options?.onlyFulfilled) {
+      clauses.push(`fulfilled_at_ms IS NOT NULL`);
+    }
+
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM open_loops
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY CASE WHEN target_day_date IS NULL THEN 1 ELSE 0 END ASC,
+                 COALESCE(target_day_date, '') ASC,
+                 created_at_ms ASC
+        LIMIT ?
+      `)
+      .all(...params, limit);
+    return rows.map(mapLoopRow);
+  }
+
+  markCommitmentFulfilled(
+    loopId: string,
+    params: { eventId?: string | null; summary?: string | null; nowMs?: number },
+  ): boolean {
+    this.assertOpen();
+    const nowMs = params.nowMs ?? Date.now();
+    const eventId =
+      typeof params.eventId === "string" && params.eventId.trim()
+        ? params.eventId.trim().slice(0, 120)
+        : null;
+    const summary =
+      typeof params.summary === "string" && params.summary.trim()
+        ? params.summary.trim().slice(0, 500)
+        : null;
+    const res = this.db
+      .prepare(`
+        UPDATE open_loops
+        SET fulfilled_event_id = ?,
+            fulfilled_at_ms = ?,
+            fulfilled_summary = ?,
+            status = 'followed_up',
+            updated_at_ms = ?
+        WHERE id = ?
+          AND loop_kind = 'action_commitment'
+          AND status IN ('open', 'followed_up')
+      `)
+      .run(eventId, nowMs, summary, nowMs, loopId);
+    return Number(res.changes) > 0;
+  }
+
+  resolveCommitmentById(loopId: string, nowMs = Date.now()): boolean {
+    this.assertOpen();
+    const res = this.db
+      .prepare(`
+        UPDATE open_loops
+        SET status = 'resolved', updated_at_ms = ?
+        WHERE id = ?
+          AND loop_kind = 'action_commitment'
+          AND status IN ('open', 'followed_up')
+      `)
+      .run(nowMs, loopId);
+    return Number(res.changes) > 0;
+  }
+
+  pruneStaleCareLoops(nowMs = Date.now(), maxCareAgeMs = 48 * 3600_000): number {
+    this.assertOpen();
+    const cutoff = nowMs - maxCareAgeMs;
+    const res = this.db
+      .prepare(`
+        UPDATE open_loops
+        SET status = 'expired', updated_at_ms = ?
+        WHERE status IN ('open', 'followed_up')
+          AND COALESCE(loop_kind, 'care_followup') != 'action_commitment'
+          AND (
+            (due_at_ms IS NOT NULL AND due_at_ms < ?)
+            OR (due_at_ms IS NULL AND updated_at_ms < ?)
+          )
+      `)
+      .run(nowMs, cutoff, cutoff);
     return Number(res.changes);
   }
 
@@ -1164,6 +1497,57 @@ export function readActivityStoreSnapshot(
   }
 }
 
+/**
+ * Strictly read-only snapshot of active `action_commitment` Open Loops:
+ * - Never creates a DB file if missing;
+ * - Opens existing DB with `{ readOnly: true }` inside a single `BEGIN` snapshot (no DDL/WAL writes);
+ * - Safely returns `[]` on legacy DBs that have not yet migrated `loop_kind`.
+ */
+export function readActivityCommitmentsSnapshot(
+  dbPath: string,
+  options?: { targetDayDate?: string; limit?: number },
+): OpenLoopRecord[] {
+  if (dbPath !== ":memory:" && !fs.existsSync(dbPath)) {
+    return [];
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec("BEGIN");
+    const cols = db
+      .prepare(`PRAGMA table_info(open_loops)`)
+      .all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === "loop_kind")) {
+      db.exec("COMMIT");
+      return [];
+    }
+    const clauses: string[] = [
+      `loop_kind = 'action_commitment'`,
+      `status IN ('open', 'followed_up')`,
+    ];
+    const params: any[] = [];
+    if (options?.targetDayDate) {
+      clauses.push(`target_day_date = ?`);
+      params.push(options.targetDayDate);
+    }
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+    const rows = db
+      .prepare(`
+        SELECT * FROM open_loops
+        WHERE ${clauses.join(" AND ")}
+        ORDER BY CASE WHEN target_day_date IS NULL THEN 1 ELSE 0 END ASC,
+                 COALESCE(target_day_date, '') ASC,
+                 created_at_ms ASC
+        LIMIT ?
+      `)
+      .all(...params, limit)
+      .map(mapLoopRow);
+    db.exec("COMMIT");
+    return rows;
+  } finally {
+    db.close();
+  }
+}
+
 export interface FullActivityBackupData {
   readonly exists: boolean;
   readonly openLoops: OpenLoopRecord[];
@@ -1259,8 +1643,10 @@ export function restoreFullActivityBackup(
         INSERT OR REPLACE INTO open_loops (
           id, title, summary, scope, world, channel_id,
           due_at_ms, status, follow_up_count, last_followed_up_at_ms,
-          source_ref, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          source_ref, created_at_ms, updated_at_ms,
+          loop_kind, target_day_date, place_hint, action_hint, notify_on_complete,
+          dedup_key, fulfilled_event_id, fulfilled_at_ms, fulfilled_summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const l of data.openLoops ?? []) {
         const id = typeof l.id === "string" && l.id.trim() ? l.id.trim() : `loop_${crypto.randomBytes(6).toString("hex")}`;
@@ -1286,6 +1672,29 @@ export function restoreFullActivityBackup(
           typeof l.createdAtMs === "number" && Number.isFinite(l.createdAtMs) ? Math.floor(l.createdAtMs) : nowMs;
         const updatedAtMs =
           typeof l.updatedAtMs === "number" && Number.isFinite(l.updatedAtMs) ? Math.floor(l.updatedAtMs) : createdAtMs;
+        const loopKind: OpenLoopKind =
+          l.loopKind === "action_commitment" ? "action_commitment" : "care_followup";
+        const targetDayDate =
+          typeof l.targetDayDate === "string" && l.targetDayDate.trim() ? l.targetDayDate.trim() : null;
+        const placeHint =
+          typeof l.placeHint === "string" && l.placeHint.trim() ? l.placeHint.trim() : null;
+        const actionHint =
+          typeof l.actionHint === "string" && l.actionHint.trim() ? l.actionHint.trim() : null;
+        const notifyOnComplete = l.notifyOnComplete ? 1 : 0;
+        const dedupKey =
+          typeof l.dedupKey === "string" && l.dedupKey.trim() ? l.dedupKey.trim() : null;
+        const fulfilledEventId =
+          typeof l.fulfilledEventId === "string" && l.fulfilledEventId.trim()
+            ? l.fulfilledEventId.trim()
+            : null;
+        const fulfilledAtMs =
+          typeof l.fulfilledAtMs === "number" && Number.isFinite(l.fulfilledAtMs)
+            ? Math.floor(l.fulfilledAtMs)
+            : null;
+        const fulfilledSummary =
+          typeof l.fulfilledSummary === "string" && l.fulfilledSummary.trim()
+            ? l.fulfilledSummary.trim()
+            : null;
         insertLoop.run(
           id,
           title,
@@ -1300,6 +1709,15 @@ export function restoreFullActivityBackup(
           sourceRef,
           createdAtMs,
           updatedAtMs,
+          loopKind,
+          targetDayDate,
+          placeHint,
+          actionHint,
+          notifyOnComplete,
+          dedupKey,
+          fulfilledEventId,
+          fulfilledAtMs,
+          fulfilledSummary,
         );
         restoredOpenLoops += 1;
       }

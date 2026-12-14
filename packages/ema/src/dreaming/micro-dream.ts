@@ -14,6 +14,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import type { OpenLoopKind } from "../activities/types.js";
 import {
   DEFAULT_COMMON_GROUND_DIMENSIONS,
   type CommonGroundMap,
@@ -770,7 +771,7 @@ export interface EmaMicroDreamConfig {
     channelId: string;
     sourceRef: string;
     eventTimestampMs: number;
-    extracted: ReadonlyArray<{ title: string; summary: string; dueInMinutes?: number }>;
+    extracted: ReadonlyArray<ExtractedOpenLoopDraft>;
     resolvedLoopIds: ReadonlyArray<string>;
   }) => void;
 }
@@ -779,6 +780,13 @@ export interface ExtractedOpenLoopDraft {
   title: string;
   summary: string;
   dueInMinutes?: number;
+  loopKind?: OpenLoopKind;
+  dayOffset?: number;
+  targetDayDate?: string | null;
+  placeHint?: string | null;
+  actionHint?: string | null;
+  notifyOnComplete?: boolean;
+  dedupKey?: string | null;
 }
 
 export interface MicroDreamD0Result {
@@ -1129,6 +1137,7 @@ export class EmaMicroDreamEngine {
           `你刚刚处理完一组新消息（回合 ${firstTurn.turnIndex}..${lastTurn.turnIndex}，频道：${primaryChannel}，冷归档指针：${archiveRef}）。`,
           `请以「${this.config.targetCharacter}」的第一人称视角，把刚刚这组新互动浓缩成一条极简、高信息密度的 Memory Index 项，要求保留所有关键事实、人物/频道上下文、时间约定、更正与情绪变化，绝不编造；提到关系主角时保持与人设一致的称呼（优先用「${state.protagonistName || "主人"}」，不要生硬改叫「对方」）。`,
           `同时仅基于下方【本组新增轨迹摘要】判断是否有值得后续跟进的「未闭合事件（openLoops）」（没有则填空数组，绝不要混入其他频道的历史）：既包含显式承诺（如「这就去淘歌」，dueInMinutes 填 3~10），也包含低门槛状态关怀（如 ${state.protagonistName || "主人"} 发了「[睡觉觉]/好困/好累/去忙一会儿」，可记 1 条 60~150 分钟后的温柔回访点，方便之后轻声问候）。`,
+          `若对话中存在明确的行动约定/明日计划（如「周日出门看风景回来分享」「明早去买蟹」），设 loopKind: "action_commitment"、dayOffset（0=今天, 1=明天, 2..7）、placeHint（如 "outdoor_scenery" / "coast" / "bookshop" 等，可选 actionHint 与 dedupKey）与 notifyOnComplete: true；其余日常关怀沿用 loopKind: "care_followup" + dueInMinutes。`,
           `另外可选提取三项轻社交沉淀（没有就留空，绝不硬凑）：`,
           `- softThreads：随口提过的偏好、正在忙的事、有趣小梗（供之后自然回响，不是硬承诺）；`,
           `- commonGroundUpdates：从对话中新了解到的 ${state.protagonistName || "主人"} 生活维度（维度参考：作息与日常节奏/喜欢的音乐与曲风/日常饮食与小确幸/放松解压方式/最近在忙的事/爱看的作品与梗）；`,
@@ -1223,15 +1232,56 @@ export class EmaMicroDreamEngine {
               typeof item.summary === "string" &&
               item.summary.trim(),
           )
-          .map((item: any) => ({
-            title: String(item.title).trim().slice(0, 80),
-            summary: String(item.summary).trim().slice(0, 300),
-            ...(typeof item.dueInMinutes === "number" &&
-            Number.isFinite(item.dueInMinutes) &&
-            item.dueInMinutes > 0
-              ? { dueInMinutes: Math.min(item.dueInMinutes, 14 * 24 * 60) }
-              : {}),
-          }))
+          .map((item: any): ExtractedOpenLoopDraft => {
+            const loopKind: OpenLoopKind | undefined =
+              item.loopKind === "action_commitment"
+                ? "action_commitment"
+                : item.loopKind === "care_followup"
+                  ? "care_followup"
+                  : undefined;
+            const dayOffset =
+              typeof item.dayOffset === "number" &&
+              Number.isFinite(item.dayOffset) &&
+              item.dayOffset >= 0 &&
+              item.dayOffset <= 14
+                ? Math.floor(item.dayOffset)
+                : undefined;
+            const targetDayDate =
+              typeof item.targetDayDate === "string" &&
+              /^\d{4}-\d{2}-\d{2}$/.test(item.targetDayDate.trim())
+                ? item.targetDayDate.trim()
+                : undefined;
+            const placeHint =
+              typeof item.placeHint === "string" && item.placeHint.trim()
+                ? item.placeHint.trim().slice(0, 80)
+                : undefined;
+            const actionHint =
+              typeof item.actionHint === "string" && item.actionHint.trim()
+                ? item.actionHint.trim().slice(0, 120)
+                : undefined;
+            const notifyOnComplete =
+              typeof item.notifyOnComplete === "boolean" ? item.notifyOnComplete : undefined;
+            const dedupKey =
+              typeof item.dedupKey === "string" && item.dedupKey.trim()
+                ? item.dedupKey.trim().slice(0, 120)
+                : undefined;
+            return {
+              title: String(item.title).trim().slice(0, 80),
+              summary: String(item.summary).trim().slice(0, 300),
+              ...(typeof item.dueInMinutes === "number" &&
+              Number.isFinite(item.dueInMinutes) &&
+              item.dueInMinutes > 0
+                ? { dueInMinutes: Math.min(item.dueInMinutes, 14 * 24 * 60) }
+                : {}),
+              ...(loopKind ? { loopKind } : {}),
+              ...(dayOffset !== undefined ? { dayOffset } : {}),
+              ...(targetDayDate ? { targetDayDate } : {}),
+              ...(placeHint ? { placeHint } : {}),
+              ...(actionHint ? { actionHint } : {}),
+              ...(notifyOnComplete !== undefined ? { notifyOnComplete } : {}),
+              ...(dedupKey ? { dedupKey } : {}),
+            };
+          })
           .slice(0, 4);
       }
       if (singleExplicitScope && Array.isArray(parsed?.resolvedLoopIds)) {
@@ -1922,6 +1972,7 @@ export class EmaMicroDreamCoordinator {
   private d0Queued = false;
   private d0QueuedCount = 0;
   private pendingBatchNotifications = 0;
+  private urgentBatchPending = false;
   private d0DebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private routeSessionId: string | null = null;
@@ -2031,7 +2082,7 @@ export class EmaMicroDreamCoordinator {
     }
   }
 
-  notifyBatchProcessed(routeSessionId: string): void {
+  notifyBatchProcessed(routeSessionId: string, options?: { urgent?: boolean }): void {
     if (this.disposed || !routeSessionId || this.isActorDisabled()) return;
 
     // P2-1: Flush any buffered tail turns for a previous session before switching buffer to new routeSessionId
@@ -2039,6 +2090,7 @@ export class EmaMicroDreamCoordinator {
       const staleSessionId = this.pendingD0SessionId;
       this.clearD0DebounceTimer();
       this.pendingBatchNotifications = 0;
+      this.urgentBatchPending = false;
       this.pendingD0SessionId = null;
       void this.triggerD0(staleSessionId, { explicitSessionOnly: true });
     }
@@ -2046,11 +2098,15 @@ export class EmaMicroDreamCoordinator {
     this.activityGeneration += 1;
     this.routeSessionId = routeSessionId;
     this.pendingBatchNotifications += 1;
+    if (options?.urgent) {
+      this.urgentBatchPending = true;
+    }
     this.scheduleIdleFlush();
 
     if (this.pendingBatchNotifications >= this.d0MinBatchTurns) {
       this.clearD0DebounceTimer();
       this.pendingBatchNotifications = 0;
+      this.urgentBatchPending = false;
       this.pendingD0SessionId = routeSessionId;
       if (this.d0Queued) {
         return;
@@ -2062,15 +2118,19 @@ export class EmaMicroDreamCoordinator {
     this.pendingD0SessionId = routeSessionId;
     this.clearD0DebounceTimer();
     const targetSid = routeSessionId;
+    const delayMs = this.urgentBatchPending
+      ? Math.min(this.d0BatchDelayMs, 4000)
+      : this.d0BatchDelayMs;
     this.d0DebounceTimer = setTimeout(() => {
       this.d0DebounceTimer = null;
       if (this.disposed || this.isActorDisabled()) return;
       this.pendingBatchNotifications = 0;
+      this.urgentBatchPending = false;
       if (this.d0Queued) {
         return;
       }
       void this.triggerD0(targetSid);
-    }, this.d0BatchDelayMs);
+    }, delayMs);
     this.d0DebounceTimer.unref?.();
   }
 
@@ -2104,6 +2164,7 @@ export class EmaMicroDreamCoordinator {
         this.d0Queued = this.d0QueuedCount > 0;
         this.clearD0DebounceTimer();
         this.pendingBatchNotifications = 0;
+        this.urgentBatchPending = false;
         const sid = this.pendingD0SessionId || targetSessionId;
         this.pendingD0SessionId = null;
         return this.executeD0Run(sid, options);
@@ -2194,6 +2255,7 @@ export class EmaMicroDreamCoordinator {
           this.clearD0DebounceTimer();
           const pendingSid = this.pendingD0SessionId || this.routeSessionId;
           this.pendingBatchNotifications = 0;
+          this.urgentBatchPending = false;
           this.pendingD0SessionId = null;
           if (pendingSid) {
             await this.executeD0Run(pendingSid);
@@ -2300,6 +2362,7 @@ export class EmaMicroDreamCoordinator {
     this.d0QueuedCount = 0;
     this.d0Queued = false;
     this.pendingBatchNotifications = 0;
+    this.urgentBatchPending = false;
     this.clearD0DebounceTimer();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);

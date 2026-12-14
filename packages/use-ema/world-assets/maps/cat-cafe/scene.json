@@ -1,0 +1,86 @@
+{
+  "id": "cat-cafe",
+  "name": {
+    "zh": "街角猫咪咖啡馆",
+    "en": "Corner Cat Cafe"
+  },
+  "isOutdoor": false,
+  "roomLight": {
+    "mode": "prop",
+    "prop": "customRoomLight"
+  },
+  "room": {
+    "cols": 12,
+    "rows": 10,
+    "wallHeight": 260,
+    "canvas": [
+      1000,
+      563
+    ],
+    "margin": {
+      "x": 24,
+      "top": 4
+    },
+    "projection": 0.375,
+    "camera": {
+      "mode": "fixed"
+    }
+  },
+  "background": "background.json",
+  "spots": {
+    "center": {
+      "fx": 6.0,
+      "fy": 5.8
+    }
+  },
+  "spawn": {
+    "fx": 6.0,
+    "fy": 5.8
+  },
+  "furniture": [
+    "cat-cafe_backdrop"
+  ],
+  "controls": [
+    {
+      "kind": "toggle",
+      "key": "customRoomLight",
+      "label": {
+        "zh": "猫咖暖灯",
+        "en": "Cafe light"
+      },
+      "variants": {
+        "on": {
+          "zh": "💡 猫咖暖灯：开"
+        },
+        "off": {
+          "zh": "🌙 猫咖暖灯：熄灯"
+        }
+      }
+    },
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:cat-cushion",
+      "label": {
+        "zh": "摸摸窗边猫窝软垫",
+        "en": "Cat Cushion"
+      }
+    },
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:coffee-bar",
+      "label": {
+        "zh": "在手冲吧台泡咖啡",
+        "en": "Coffee Bar"
+      }
+    },
+    {
+      "kind": "reset",
+      "label": {
+        "zh": "回到中间",
+        "en": "Back to centre"
+      }
+    }
+  ],
+  "characterScale": 0.9,
+  "characterHeight": 195
+}

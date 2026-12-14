@@ -1,0 +1,24 @@
+{
+  "id": "seaside-pier_backdrop",
+  "name": {
+    "zh": "海滨木栈道",
+    "en": "Seaside Pier"
+  },
+  "type": "decor",
+  "parts": [
+    {
+      "id": "backdrop",
+      "z": -1000,
+      "sprite": {
+        "src": "seaside-pier-bg.png",
+        "rect": [
+          0,
+          0,
+          1000,
+          563
+        ]
+      }
+    }
+  ],
+  "locked": true
+}

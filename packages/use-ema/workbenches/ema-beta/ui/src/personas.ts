@@ -475,6 +475,8 @@ export async function loadPersona(personaId: string): Promise<void> {
       if (reqSeq !== state.personaRequestSeq || state.currentId !== personaId) return;
     } else if (state.step === "create" && state.identityMode !== "create") {
       void loadLifeRhythmSummary();
+    } else if (state.step === "kernel") {
+      void loadKernelSnapshot();
     }
     await Promise.all([loadPersonaModel(personaId), loadChatSession(personaId)]);
     if (reqSeq !== state.personaRequestSeq || state.currentId !== personaId) return;

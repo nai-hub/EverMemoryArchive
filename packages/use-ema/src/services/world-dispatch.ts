@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import { ensureEmaGlobalConfig } from "@prism-shadow/EverMemoryArchive";
 import * as fs from "node:fs";
@@ -30,6 +31,7 @@ import {
   loadOrCreateCognitiveState,
   measureMemoryIndexBytes,
   mutateCognitiveStateAtomic,
+  readActivityCommitmentsSnapshot,
   readActivityStoreSnapshot,
   readColdArchiveRecords,
   resolveEffectiveWakeBand,
@@ -78,9 +80,278 @@ import {
   getPersonaChatState,
   parseCompanionChatReply,
   writeChatSessionAtomic,
+  type PersonaChatMessage,
 } from "./chat-session.js";
 
 export const sharedConversationFlowTracker = new EmaConversationFlowTracker();
+
+export const COMMITMENT_URGENCY_RE =
+  /(?:明天|后天|周[一二三四五六日天]|周末|下周|记得|答应|约定|别忘|看风景|出去玩|回来.*说|分享给我)/;
+
+const companionTurnChains = new Map<string, Promise<unknown>>();
+const activeTurnPersonas = new AsyncLocalStorage<Set<string>>();
+
+/**
+ * Serializes foreground turns (QQ inbound, Web Studio chat, defer wakeups, idle wakeups)
+ * per persona so concurrent turns never race on `chat-session.json` or `worldRouteSessionId`.
+ * Reentrant within the same async execution chain via `AsyncLocalStorage`.
+ */
+export function runSerializedPersonaTurn<T>(
+  personaId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const safeId = assertSafeId(personaId, "persona id");
+  const currentSet = activeTurnPersonas.getStore();
+  if (currentSet?.has(safeId)) {
+    return fn();
+  }
+  const prev = companionTurnChains.get(safeId) ?? Promise.resolve();
+  const runWithStore = () => {
+    const nextSet = new Set(currentSet);
+    nextSet.add(safeId);
+    return activeTurnPersonas.run(nextSet, fn);
+  };
+  const task = prev.catch(() => {}).then(runWithStore);
+  const settled = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  companionTurnChains.set(safeId, settled);
+  void settled.then(() => {
+    if (companionTurnChains.get(safeId) === settled) {
+      companionTurnChains.delete(safeId);
+    }
+  });
+  return task;
+}
+
+export type CompanionDreamNotifier = (sessionId: string, opts?: { urgent?: boolean }) => void;
+
+const companionDreamNotifiers = new Map<string, CompanionDreamNotifier>();
+export type CompanionDreamNotifierFactory = (personaId: string, sessionId: string, opts?: { urgent?: boolean }) => void;
+let defaultDreamNotifierFactory: CompanionDreamNotifierFactory | null = null;
+
+export function registerDefaultDreamNotifierFactory(fn: CompanionDreamNotifierFactory | null): void {
+  defaultDreamNotifierFactory = fn;
+}
+
+export function registerCompanionDreamNotifier(
+  personaId: string,
+  fn: CompanionDreamNotifier,
+): void {
+  const safeId = assertSafeId(personaId, "persona id");
+  companionDreamNotifiers.set(safeId, fn);
+}
+
+export function unregisterCompanionDreamNotifier(personaId: string): void {
+  try {
+    const safeId = assertSafeId(personaId, "persona id");
+    companionDreamNotifiers.delete(safeId);
+  } catch {
+    // ignore invalid id on cleanup
+  }
+}
+
+export function notifyCompanionTurnForDreaming(
+  personaId: string,
+  sessionId: string,
+  opts?: { urgent?: boolean },
+): void {
+  if (!sessionId || !sessionId.trim()) return;
+  try {
+    const safeId = assertSafeId(personaId, "persona id");
+    const notifier = companionDreamNotifiers.get(safeId);
+    if (notifier) {
+      notifier(sessionId, opts);
+    } else if (defaultDreamNotifierFactory) {
+      defaultDreamNotifierFactory(safeId, sessionId, opts);
+    }
+  } catch (err) {
+    warnNonFatal("world-dispatch:notifyCompanionTurnForDreaming", err);
+  }
+}
+
+export function emitChatUpdatedInvalidation(
+  personaId: string,
+  globalCfg: EmaGlobalConfig,
+): number | undefined {
+  const safeId = assertSafeId(personaId, "persona id");
+  try {
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+    const presence = kernelStore.ensurePresence(safeId);
+    const queueFn = (
+      kernelStore as unknown as {
+        queueInvalidation?: (p: string, factToken: string, reason: string) => number;
+      }
+    ).queueInvalidation;
+    if (typeof queueFn === "function") {
+      return queueFn.call(kernelStore, safeId, presence.factToken, "chat_updated");
+    }
+  } catch (err) {
+    warnNonFatal("world-dispatch:emitChatUpdatedInvalidation", err);
+  }
+  return undefined;
+}
+
+export interface UnifiedCompanionContext {
+  kernelManifestXml: string;
+  todayPlanSummary: string;
+  activeCommitmentsSummary: string;
+  fulfilledCommitmentsSummary: string;
+  recentMemoryContext: string;
+}
+
+/**
+ * Pure local read-only context builder shared by QQ inbound, Web Studio chat, and idle wakeups.
+ * Zero model calls and never modifies `AGENTS.md` (preserving prompt KV Cache).
+ */
+export function buildUnifiedCompanionContext(
+  personaId: string,
+  personasDir: string,
+  globalCfg: EmaGlobalConfig,
+  nowMs: number = Date.now(),
+): UnifiedCompanionContext {
+  const safeId = assertSafeId(personaId, "persona id");
+  const kernelStore = getOrCreateKernelStore(globalCfg);
+  const kernelManifestXml = kernelStore.buildContextManifestXml(safeId);
+
+  const storedSleep = readStoredSleepScheduleOverride(safeId, globalCfg);
+  const personaActivityCfg = globalCfg.activities?.personas?.[safeId];
+  const timeZone =
+    storedSleep.timeZone ||
+    personaActivityCfg?.quietPolicy?.timeZone ||
+    DEFAULT_QUIET_POLICY.timeZone;
+  const dayDate = getLocalTimeParts(nowMs, timeZone).localTimeText.slice(0, 10);
+
+  let todayPlanSummary = "";
+  try {
+    const plan = kernelStore.getDailyPlan(safeId, dayDate);
+    if (plan && Array.isArray(plan.items) && plan.items.length > 0) {
+      const placeMap = new Map<string, string>();
+      try {
+        for (const pl of kernelStore.listPlaces({ includePrivate: true, personaId: safeId })) {
+          placeMap.set(pl.placeId, pl.name);
+        }
+      } catch {
+        // ignore place lookup failure
+      }
+      todayPlanSummary = plan.items
+        .slice(0, 8)
+        .map((item) => {
+          const placeLabel = placeMap.get(item.placeId) || item.placeId;
+          const timeLabel = (item.timeLabel || "").trim();
+          const base = timeLabel ? `${timeLabel} ${placeLabel}` : placeLabel;
+          return `${base}(${item.status})`;
+        })
+        .join("; ");
+    }
+  } catch (err) {
+    warnNonFatal("world-dispatch:todayPlanSummary", err);
+  }
+
+  let activeCommitmentsSummary = "";
+  let fulfilledCommitmentsSummary = "";
+  try {
+    const activitiesDbPath = path.join(personasDir, safeId, "activities.sqlite");
+    const commitments = readActivityCommitmentsSnapshot(activitiesDbPath, { limit: 12 });
+    if (commitments.length > 0) {
+      activeCommitmentsSummary = commitments
+        .slice(0, 8)
+        .map((c) => {
+          const tag = c.status === "followed_up" ? "已履约待分享" : "待履约";
+          const dayTag = c.targetDayDate ? ` [${c.targetDayDate}]` : "";
+          const detail = (c.fulfilledSummary || c.summary || "").replace(/\s+/g, " ").trim().slice(0, 80);
+          return `[${tag}]${dayTag} ${c.title}: ${detail}`;
+        })
+        .join("\n");
+      const fulfilled = commitments.filter(
+        (c) => c.fulfilledAtMs != null && c.status === "followed_up",
+      );
+      if (fulfilled.length > 0) {
+        fulfilledCommitmentsSummary = fulfilled
+          .slice(0, 6)
+          .map((c) => {
+            const detail = (c.fulfilledSummary || c.summary || "").replace(/\s+/g, " ").trim().slice(0, 100);
+            return `${c.title}: ${detail}`;
+          })
+          .join("\n");
+      }
+    }
+  } catch (err) {
+    warnNonFatal("world-dispatch:commitmentsSummary", err);
+  }
+
+  let recentMemoryContext = "";
+  try {
+    const statePath = path.join(personasDir, safeId, "cognitive-state.json");
+    if (fs.existsSync(statePath)) {
+      const raw = JSON.parse(fs.readFileSync(statePath, "utf8")) as {
+        memoryIndex?: Array<{ title?: string; summary?: string; rolledUpIntoEpochId?: string }>;
+        softThreads?: Array<{ topic?: string; context?: string }>;
+      };
+      const lines: string[] = [];
+      const activeMemories = Array.isArray(raw.memoryIndex)
+        ? raw.memoryIndex.filter((m) => m && !m.rolledUpIntoEpochId).slice(-3)
+        : [];
+      for (const m of activeMemories) {
+        const title = String(m.title || "").replace(/\s+/g, " ").trim().slice(0, 40);
+        const summary = String(m.summary || "").replace(/\s+/g, " ").trim().slice(0, 90);
+        if (title || summary) {
+          lines.push(`[记忆] ${title}${title && summary ? ": " : ""}${summary}`);
+        }
+      }
+      const threads = Array.isArray(raw.softThreads) ? raw.softThreads.slice(-3) : [];
+      for (const t of threads) {
+        const topic = String(t?.topic || "").replace(/\s+/g, " ").trim().slice(0, 32);
+        const ctx = String(t?.context || "").replace(/\s+/g, " ").trim().slice(0, 80);
+        if (topic || ctx) {
+          lines.push(`[线索] ${topic}${topic && ctx ? ": " : ""}${ctx}`);
+        }
+      }
+      recentMemoryContext = lines.join("\n").slice(0, 650);
+    }
+  } catch (err) {
+    warnNonFatal("world-dispatch:recentMemoryContext", err);
+  }
+
+  return {
+    kernelManifestXml,
+    todayPlanSummary,
+    activeCommitmentsSummary,
+    fulfilledCommitmentsSummary,
+    recentMemoryContext,
+  };
+}
+
+function formatMessageSourceTag(m: PersonaChatMessage): string {
+  const w = (m.world || "").trim().toLowerCase();
+  if (w === "qqbot" || m.channel?.startsWith("qqbot:")) return "[QQ]";
+  if (!w || w === "studio" || w === "web") return "[网页]";
+  return `[${m.world}]`;
+}
+
+export function buildRecentTurnsRecapXml(
+  messages: ReadonlyArray<PersonaChatMessage>,
+  charName: string,
+  protagonistName: string,
+  limit = 8,
+): string | undefined {
+  if (!Array.isArray(messages) || messages.length === 0) return undefined;
+  const recent = messages.slice(-Math.max(1, limit));
+  if (recent.length === 0) return undefined;
+  return [
+    `<RecentTurns note="刚完成会话衔接或上下文瘦身，以下为最近几轮跨渠道双边衔接记忆">`,
+    ...recent.map((m) => {
+      const sourceTag = formatMessageSourceTag(m);
+      const speakerLabel =
+        m.role === "companion"
+          ? charName
+          : normalizeFriendlySpeakerName(m.senderName, m.senderId, protagonistName);
+      return `  <Turn source="${escapeXml(sourceTag)}" speaker="${escapeXml(speakerLabel)}">${escapeXml((m.text || "").slice(0, 140))}</Turn>`;
+    }),
+    `</RecentTurns>`,
+  ].join("\n");
+}
 
 const OPAQUE_HEX_OPENID_RE = /^[0-9a-fA-F]{24,}$/;
 
@@ -226,6 +497,7 @@ export async function dispatchWorldDeferElapsedToAgentSession(
   handledByAgent: true;
 }> {
   const safeId = assertSafeId(personaId, "persona id");
+  return runSerializedPersonaTurn(safeId, async () => {
   assertKernelActorEnabled(safeId, personasDir, options?.globalCfg, options?.runtime);
   const chat = getPersonaChatState(safeId, personasDir);
   const persona = getPersona(safeId, personasDir, options?.globalCfg);
@@ -328,6 +600,14 @@ export async function dispatchWorldDeferElapsedToAgentSession(
     latestChat.updatedAt = sentIso;
     writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
     if (postedBubbles.length > 0) {
+      const effectiveDeferCfg =
+        options?.globalCfg ??
+        ensureEmaGlobalConfig({
+          dataRoot: options?.runtime?.dataRoot ?? getDataRootOverride() ?? undefined,
+          configPath: options?.runtime?.configPath,
+          personasDir,
+        });
+      emitChatUpdatedInvalidation(safeId, effectiveDeferCfg);
       sharedConversationFlowTracker.recordCompanionTurn({
         world: event.world || "qqbot",
         channelId: event.channelId,
@@ -344,6 +624,7 @@ export async function dispatchWorldDeferElapsedToAgentSession(
     toolCallsCount: res.toolCallsCount,
     handledByAgent: true,
   };
+  });
 }
 
 /**
@@ -363,6 +644,7 @@ export async function dispatchWorldIdleWakeupToAgentSession(
   },
 ): Promise<IdleWakeupActorSessionOutcome & { sessionId: string; replyText: string }> {
   const safeId = assertSafeId(personaId, "persona id");
+  return runSerializedPersonaTurn(safeId, async () => {
   assertKernelActorEnabled(safeId, personasDir, options?.globalCfg, options?.runtime);
   const chat = getPersonaChatState(safeId, personasDir);
   const persona = getPersona(safeId, personasDir, options?.globalCfg);
@@ -413,7 +695,32 @@ export async function dispatchWorldIdleWakeupToAgentSession(
   const beforeOut = await readLatestOutboundCount();
   const nowMs = Date.now();
   const explicitWorldUrl = process.env.EMA_WORLD_URL?.trim() || undefined;
-  const prompt = buildWorldIdleWakeupPrompt(event, nowMs, explicitWorldUrl, safeId);
+  const effectiveIdleCfg =
+    options?.globalCfg ??
+    ensureEmaGlobalConfig({
+      dataRoot: options?.runtime?.dataRoot ?? getDataRootOverride() ?? undefined,
+      configPath: options?.runtime?.configPath,
+      personasDir,
+    });
+  const idleUnifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveIdleCfg, nowMs);
+  const eventWithContext = event as IdleWakeupActorSessionInput & {
+    interestsTopics?: ReadonlyArray<string>;
+    kernelManifestXml?: string;
+    todayPlanSummary?: string;
+    fulfilledCommitmentsSummary?: string;
+  };
+  const prompt = buildWorldIdleWakeupPrompt(
+    {
+      ...eventWithContext,
+      kernelManifestXml: eventWithContext.kernelManifestXml ?? idleUnifiedCtx.kernelManifestXml,
+      todayPlanSummary: eventWithContext.todayPlanSummary ?? idleUnifiedCtx.todayPlanSummary,
+      fulfilledCommitmentsSummary:
+        eventWithContext.fulfilledCommitmentsSummary ?? idleUnifiedCtx.fulfilledCommitmentsSummary,
+    },
+    nowMs,
+    explicitWorldUrl,
+    safeId,
+  );
   const effectiveAppDataDir =
     options?.globalCfg?.appDataDir ||
     (options?.runtime?.dataRoot
@@ -429,14 +736,6 @@ export async function dispatchWorldIdleWakeupToAgentSession(
     chat.worldRouteStyleHash !== currentStyleHash
       ? undefined
       : chat.worldRouteSessionId;
-
-  const effectiveIdleCfg =
-    options?.globalCfg ??
-    ensureEmaGlobalConfig({
-      dataRoot: options?.runtime?.dataRoot,
-      configPath: options?.runtime?.configPath,
-      personasDir,
-    });
   const idleKernel = getOrCreateKernelStore(effectiveIdleCfg);
   if (
     idleKernel.isKillSwitchDisabled("autonomous_cycle") ||
@@ -516,13 +815,16 @@ export async function dispatchWorldIdleWakeupToAgentSession(
     }
     latestChat.updatedAt = sentIso;
     writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
-    if (postedBubbles.length > 0 && event.targetWorld && event.targetChannelId) {
-      sharedConversationFlowTracker.recordCompanionTurn({
-        world: event.targetWorld,
-        channelId: event.targetChannelId,
-        texts: postedBubbles,
-        nowMs: Date.now(),
-      });
+    if (postedBubbles.length > 0) {
+      emitChatUpdatedInvalidation(safeId, effectiveIdleCfg);
+      if (event.targetWorld && event.targetChannelId) {
+        sharedConversationFlowTracker.recordCompanionTurn({
+          world: event.targetWorld,
+          channelId: event.targetChannelId,
+          texts: postedBubbles,
+          nowMs: Date.now(),
+        });
+      }
     }
   }
 
@@ -560,6 +862,7 @@ export async function dispatchWorldIdleWakeupToAgentSession(
     summary: cleanSummary,
     toolCallsCount: res.toolCallsCount,
   };
+  });
 }
 
 /**
@@ -1073,6 +1376,7 @@ export async function deliverProactiveIntentToWorld(
   worldHub: SharedWorldHub,
   personasDir = getPersonasDir(),
   globalCfg?: EmaGlobalConfig,
+  nowMs = Date.now(),
 ): Promise<DeliverIntentOutcome> {
   let safeId: string;
   let safeWorld: string;
@@ -1112,7 +1416,7 @@ export async function deliverProactiveIntentToWorld(
   const deliverPref = deliverKernel.getProactivePreferences(safeId).find((p) => p.category === prefCat);
   if (
     deliverPref &&
-    (!deliverPref.enabled || (deliverPref.pausedUntilMs !== null && deliverPref.pausedUntilMs > Date.now()))
+    (!deliverPref.enabled || (deliverPref.pausedUntilMs !== null && deliverPref.pausedUntilMs > nowMs))
   ) {
     return { status: "abstained", reason: deliverPref.pauseReason || "proactive_preference_blocked" };
   }
@@ -1128,7 +1432,7 @@ export async function deliverProactiveIntentToWorld(
   }
 
   const text = intent.message.trim();
-  if (!text) {
+  if (!text && !intent.attachment) {
     return { status: "abstained", reason: "empty_proactive_message" };
   }
 
@@ -1152,6 +1456,7 @@ export async function deliverProactiveIntentToWorld(
         actorId: `actor:${safeId}`,
         actorName: charName,
         proactive: true,
+        ...(intent.attachment ? { attachment: intent.attachment } : {}),
       }),
     });
 
@@ -1411,8 +1716,8 @@ export async function dispatchWorldInputToAgentSession(
   handledByAgent: true;
 }> {
   const safeId = assertSafeId(personaId, "persona id");
-  assertKernelActorEnabled(safeId, personasDir, options?.globalCfg, options?.runtime);
   if (batch.length === 0) {
+    assertKernelActorEnabled(safeId, personasDir, options?.globalCfg, options?.runtime);
     return {
       personaId: safeId,
       sessionId: "",
@@ -1433,6 +1738,8 @@ export async function dispatchWorldInputToAgentSession(
       );
     }
   }
+  return runSerializedPersonaTurn(safeId, async () => {
+  assertKernelActorEnabled(safeId, personasDir, options?.globalCfg, options?.runtime);
   const inboundNowMs = Date.now();
   const rawJoinedText = batch.map((m) => m.content || "").join(" ").trim();
   try {
@@ -1565,30 +1872,30 @@ export async function dispatchWorldInputToAgentSession(
     };
   });
 
-  // When booting a freshly rotated slim session, pass a compact 6-turn bilateral recap (including
-  // the companion's own recent voice!) so continuity and persona tone stay 100% intact.
-  const recentTurnsRecap =
-    !targetSessionId && Array.isArray(chat.messages) && chat.messages.length > 0
-      ? [
-          `<RecentTurns note="刚完成空闲上下文瘦身，以下为最近几轮双边衔接记忆">`,
-          ...chat.messages
-            .slice(-6)
-            .map((m) => {
-              const speakerLabel =
-                m.role === "companion"
-                  ? charName
-                  : normalizeFriendlySpeakerName(m.senderName, m.senderId, protagonistName);
-              return `  <Turn speaker="${escapeXml(speakerLabel)}">${escapeXml((m.text || "").slice(0, 140))}</Turn>`;
-            }),
-          `</RecentTurns>`,
-        ].join("\n")
-      : undefined;
+  const effectiveInputCfg =
+    options?.globalCfg ??
+    ensureEmaGlobalConfig({
+      dataRoot: options?.runtime?.dataRoot ?? getDataRootOverride() ?? undefined,
+      configPath: options?.runtime?.configPath,
+      personasDir,
+    });
+  const unifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveInputCfg, nowMs);
+
+  // When booting a freshly rotated slim session, pass a compact 8-turn cross-channel recap
+  // (tagged [QQ] / [网页]) so continuity across channels and persona tone stay 100% intact.
+  const recentTurnsRecap = !targetSessionId
+    ? buildRecentTurnsRecapXml(chat.messages, charName, protagonistName, 8)
+    : undefined;
 
   const prompt = buildWorldAgentTurnPrompt(normalizedBatch, nowMs, explicitWorldUrl, {
     inlineImagesCount: inlineImageUrls.length,
     personaId: safeId,
     flowState,
     recentTurnsRecap,
+    kernelManifestXml: unifiedCtx.kernelManifestXml,
+    todayPlanSummary: unifiedCtx.todayPlanSummary,
+    activeCommitmentsSummary: unifiedCtx.activeCommitmentsSummary,
+    recentMemoryContext: unifiedCtx.recentMemoryContext,
   });
 
   const batchKey = normalizedBatch.map((m) => m.id || String(m.timestamp || nowMs)).join(",");
@@ -1658,6 +1965,7 @@ export async function dispatchWorldInputToAgentSession(
   }
   latestChat.updatedAt = nowIso;
   writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
+  emitChatUpdatedInvalidation(safeId, effectiveInputCfg);
   if (postedReplyBubbles.length > 0) {
     sharedConversationFlowTracker.recordCompanionTurn({
       world: primaryWorld,
@@ -1692,5 +2000,6 @@ export async function dispatchWorldInputToAgentSession(
     toolCallsCount: res.toolCallsCount,
     handledByAgent: true,
   };
+  });
 }
 

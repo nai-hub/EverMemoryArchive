@@ -1,6 +1,31 @@
-import { apiUrl, fmtClock, showError, showToast, state, toErrorMessage } from "./state.js";
+import {
+  CURRENT_PROJECT_ID,
+  apiUrl,
+  escapeHtml,
+  fmtClock,
+  fmtMinutesToHHMM,
+  fmtRmbApprox,
+  fmtUsd,
+  showError,
+  showToast,
+  state,
+  toErrorMessage,
+} from "./state.js";
+import type {
+  DailyJournalEntry,
+  DailyJournalPayload,
+  ExplorationProgressItem,
+  KernelSnapshot,
+  OverworldPayload,
+  PlacesCatalogPayload,
+  PresetPlaceCatalogItem,
+  TopologyUpdatePatch,
+  WorldRegionSummary,
+  WorldSlotItem,
+} from "./types.js";
 import { WorldStageController } from "./world-stage.js";
 import { loadBudgetSummary } from "./budget.js";
+import { syncChatSessionFromSse } from "./chat.js";
 
 interface KernelWorldObject {
   objectId: string;
@@ -77,63 +102,7 @@ interface KernelSnapshotPayload {
   revision?: number;
   killSwitches?: Record<string, boolean>;
   proactivePreferences?: KernelProactivePreference[];
-  snapshot: {
-    places?: Array<{ placeId: string; name: string; isPrivate?: boolean }>;
-    presence: {
-      personaId: string;
-      currentLocationId: string;
-      posture: string;
-      factToken: string;
-      authorityEpoch: number;
-      runtimeGeneration: number;
-      enabled: boolean;
-    };
-    opportunity: {
-      currentLocation: { placeId: string; name: string; description: string };
-      allowedTransitions: Array<{
-        actionId: string;
-        kind: string;
-        label: string;
-        targetLocationId?: string;
-        targetObjectId?: string;
-      }>;
-    };
-    objects?: KernelWorldObject[];
-    goals: Array<{
-      goalId: string;
-      title: string;
-      status: string;
-      progressCount: number;
-      targetCount: number;
-    }>;
-    proposals: Array<{
-      proposalId: string;
-      title: string;
-      suggestedActionId: string;
-      status: string;
-      rescheduledNote?: string;
-    }>;
-    recentEvents: Array<{
-      eventId: string;
-      summary: string;
-      factToken: string;
-      locationId: string;
-    }>;
-    episodes: Array<{
-      episodeId: string;
-      dayDate: string;
-      title: string;
-      summary: string;
-      surfaces: string[];
-    }>;
-    guardSummary: {
-      totalRecords: number;
-      completed: number;
-      deliveryUnknown: number;
-      leased: number;
-      needsAttentionActivities: number;
-    };
-  } | null;
+  snapshot: KernelSnapshot | null;
 }
 
 const KILL_SWITCH_ITEMS: Array<{
@@ -151,6 +120,7 @@ const KILL_SWITCH_ITEMS: Array<{
   { key: "proactive_candidate", label: "主动候选评估", desc: "筛选与生成主动分享候选", defaultDisabled: false },
   { key: "qq_group_observer", label: "QQ 群主动观察", desc: "默认锁定·禁群聊主动发言", defaultDisabled: true },
   { key: "dreaming", label: "记忆做梦整理", desc: "D0/D1 记忆巩固与归纳", defaultDisabled: false },
+  { key: "image_gen", label: "AI 生图总闸", desc: "控制手账配图与世界自动生图开关", defaultDisabled: false },
   { key: "sse", label: "SSE 实时推送", desc: "内核无效化自动刷新", defaultDisabled: false },
 ];
 
@@ -178,6 +148,15 @@ let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let sseReconnectAttempts = 0;
 let snapshotRefreshInFlight = false;
 let snapshotRefreshQueued = false;
+let dailyJournalAbortController: AbortController | null = null;
+let dailyJournalRequestSeq = 0;
+let kernelSnapshotRequestSeq = 0;
+let dailyJournalData: DailyJournalPayload | null = null;
+let dailyJournalTriggerPersonaId: string | null = null;
+let dailyJournalSchedulePersonaId: string | null = null;
+let latestOverworld: OverworldPayload | null = null;
+let latestPlacesCatalog: PlacesCatalogPayload | null = null;
+let expandingCatalogSlotId: string | null = null;
 
 const worldStage = new WorldStageController({
   onMoveTo: async (targetLocationId: string) => {
@@ -192,6 +171,15 @@ const worldStage = new WorldStageController({
   onNotify: (msg: string) => {
     showToast(msg);
   },
+  onUpdateTopology: async (patch: TopologyUpdatePatch) => {
+    await updateKernelTopology(patch);
+  },
+  onExpandSlot: async (input) => {
+    await expandWorldSlot(input);
+  },
+  onJumpToBuilder: (slotId?: string) => {
+    jumpToOverworldCatalog(slotId);
+  },
 });
 
 function esc(text: string): string {
@@ -199,7 +187,8 @@ function esc(text: string): string {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 async function kernelFetch<T>(subPath: string, init?: RequestInit): Promise<T> {
@@ -337,6 +326,14 @@ function connectKernelStream(force = false): void {
 
     if (matchesCurrentPersona && isKernelViewActive()) {
       scheduleSnapshotRefresh();
+    }
+
+    if (
+      matchesCurrentPersona &&
+      state.currentId &&
+      (payload.reason === "chat_updated" || payload.reason === "proactive_outcome_recorded")
+    ) {
+      void syncChatSessionFromSse(state.currentId);
     }
   });
 
@@ -1237,8 +1234,860 @@ async function loadSleepSchedule(): Promise<void> {
   }
 }
 
-export async function loadKernelSnapshot(): Promise<void> {
+
+function formatClockHHMM(ms: number | null | undefined, fallbackMinute?: number): string {
+  if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) {
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return `${hh}:${mm}`;
+    }
+  }
+  return fmtMinutesToHHMM(fallbackMinute ?? 20 * 60 + 30);
+}
+
+function getJournalStatusMeta(entry: DailyJournalEntry | null): {
+  pillText: string;
+  toneClass: "" | "is-ok" | "is-warn" | "is-err";
+  cardBadge: string;
+} {
+  if (!entry) {
+    return { pillText: "待规划（20:00 后）", toneClass: "", cardBadge: "待规划" };
+  }
+  const timeStr = fmtMinutesToHHMM(entry.scheduledMinute);
+  switch (entry.status) {
+    case "delivered": {
+      const sentAt = formatClockHHMM(entry.deliveredAtMs, entry.scheduledMinute);
+      return {
+        pillText: `今日已发送 · ${sentAt}`,
+        toneClass: "is-ok",
+        cardBadge: `已发送 · ${sentAt}`,
+      };
+    }
+    case "generating":
+      return { pillText: "生成中...", toneClass: "is-warn", cardBadge: "生成中..." };
+    case "skipped":
+      return { pillText: "已跳过", toneClass: "is-warn", cardBadge: "已跳过" };
+    case "failed":
+      return { pillText: "分享失败", toneClass: "is-err", cardBadge: "分享失败" };
+    case "planned":
+    default:
+      return {
+        pillText: `今晚 ${timeStr} 自动分享`,
+        toneClass: "",
+        cardBadge: `今晚 ${timeStr} 计划`,
+      };
+  }
+}
+
+function syncDailyJournalActionButtons(): void {
+  const triggerBtn = document.getElementById("btn-trigger-daily-journal") as HTMLButtonElement | null;
+  const saveTimeBtn = document.getElementById("btn-save-journal-time") as HTMLButtonElement | null;
+  const timeInput = document.getElementById("input-journal-time") as HTMLInputElement | null;
+  const hasPersona = Boolean(state.currentId);
+  const todayStatus =
+    dailyJournalData && dailyJournalData.personaId === state.currentId
+      ? dailyJournalData.todayJournal?.status
+      : undefined;
+
+  const isScheduleBusy =
+    dailyJournalSchedulePersonaId !== null && dailyJournalSchedulePersonaId === state.currentId;
+  const isTriggerBusy =
+    dailyJournalTriggerPersonaId !== null && dailyJournalTriggerPersonaId === state.currentId;
+
+  if (saveTimeBtn) {
+    saveTimeBtn.disabled = !hasPersona || isScheduleBusy;
+  }
+  if (timeInput) {
+    timeInput.disabled = !hasPersona || isScheduleBusy;
+  }
+  if (triggerBtn) {
+    if (!hasPersona) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "立即生成并分享到 QQ";
+      triggerBtn.title = "请先创建或选择一位角色";
+    } else if (isTriggerBusy) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "生成并发送中...";
+      triggerBtn.title = "正在选取今日经历并生成手账配图...";
+    } else if (todayStatus === "delivered") {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "今日手账已分享到 QQ";
+      triggerBtn.title = "每日一次手账分享已完成，明天 20:00 后会再为你准备新的一张";
+    } else if (todayStatus === "generating") {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "手账生成中...";
+      triggerBtn.title = "正在后台生成手账配图...";
+    } else {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = "立即生成并分享到 QQ";
+      triggerBtn.title = "立即选取今天最有意义的经历生成 AI 配图并发送到 QQ";
+    }
+  }
+}
+
+function renderDailyJournal(
+  data: DailyJournalPayload | null,
+  mode: "ready" | "loading" | "empty" | "error" = "ready",
+  errorMsg?: string,
+): void {
+  const metaEl = document.getElementById("kernel-daily-journal-meta");
+  const listEl = document.getElementById("kernel-daily-journal-list");
+  const hintEl = document.getElementById("kernel-daily-journal-budget-hint");
+  const timeInput = document.getElementById("input-journal-time") as HTMLInputElement | null;
+
+  syncDailyJournalActionButtons();
+
+  if (!listEl) return;
+
+  if (mode === "empty" || (!data && mode === "ready")) {
+    if (metaEl) {
+      metaEl.classList.remove("is-ok", "is-warn", "is-err");
+      metaEl.textContent = "未选择角色";
+    }
+    if (hintEl) hintEl.textContent = "";
+    listEl.innerHTML = `<div class="kernel-empty-state">请先创建或选择一位角色以查看每日配图手账。</div>`;
+    return;
+  }
+
+  if (mode === "loading") {
+    if (metaEl) {
+      metaEl.classList.remove("is-ok", "is-warn", "is-err");
+      metaEl.textContent = "加载中...";
+    }
+    if (hintEl) hintEl.textContent = "";
+    listEl.innerHTML = `<div class="kernel-empty-state">正在读取每日手账与配图记录...</div>`;
+    return;
+  }
+
+  if (mode === "error") {
+    if (metaEl) {
+      metaEl.classList.remove("is-ok", "is-warn");
+      metaEl.classList.add("is-err");
+      metaEl.textContent = "加载失败";
+    }
+    if (hintEl) hintEl.textContent = "";
+    listEl.innerHTML = `<div class="kernel-empty-state is-error">加载每日手账失败：${escapeHtml(errorMsg || "未知错误")}</div>`;
+    return;
+  }
+
+  if (!data) return;
+
+  const statusMeta = getJournalStatusMeta(data.todayJournal);
+  if (metaEl) {
+    metaEl.classList.remove("is-ok", "is-warn", "is-err");
+    if (statusMeta.toneClass) metaEl.classList.add(statusMeta.toneClass);
+    metaEl.textContent = statusMeta.pillText;
+  }
+
+  if (timeInput && document.activeElement !== timeInput) {
+    timeInput.value = data.todayJournal
+      ? fmtMinutesToHHMM(data.todayJournal.scheduledMinute)
+      : "20:30";
+  }
+
+  if (hintEl) {
+    const s = data.imageGenSummary;
+    if (s) {
+      const enabledText = s.enabled ? "" : "（生图预算总开关未开启） · ";
+      hintEl.textContent = `${enabledText}生图预算：今日已用 ${fmtUsd(s.todayUsd)} (${fmtRmbApprox(s.todayUsd)}) / 日上限 ${fmtUsd(s.dailyCapUsd)} · 今日配图 ${s.countToday}/${s.maxPerDay} 张`;
+    } else {
+      hintEl.textContent = "";
+    }
+  }
+
+  const entries: DailyJournalEntry[] = Array.isArray(data.journals) ? [...data.journals] : [];
+  const hasTodayInList = entries.some((j) => j.dayDate === data.todayDate);
+  if (!hasTodayInList) {
+    if (data.todayJournal) {
+      entries.unshift(data.todayJournal);
+    } else if (data.todayDate) {
+      entries.unshift({
+        personaId: data.personaId,
+        dayDate: data.todayDate,
+        scheduledMinute: 20 * 60 + 30,
+        status: "planned",
+        title: "今日手账 · 待晚间绘制",
+        storyText: "20:00 后角色会自主挑一个安静的时刻，选取今天最有意义的一件事生成配图手账并发送到 QQ。",
+      });
+    }
+  }
+
+  if (entries.length === 0) {
+    listEl.innerHTML = `<div class="kernel-empty-state">暂时还没有手账记录，今晚 20:00 后会自动为你准备第一张手账。</div>`;
+    return;
+  }
+
+  const placeholderSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="12" cy="12" r="3.2"/><path d="M7.5 5l1.2-2h6.6l1.2 2"/></svg>`;
+
+  listEl.innerHTML = entries
+    .map((entry) => {
+      const isToday = entry.dayDate === data.todayDate;
+      const entryMeta = getJournalStatusMeta(entry);
+      const hasImage = Boolean(entry.imageFile);
+      const timeStr = fmtMinutesToHHMM(entry.scheduledMinute);
+      const imgUrl = hasImage
+        ? apiUrl(
+            `kernel/journal/image?personaId=${encodeURIComponent(data.personaId)}&file=${encodeURIComponent(entry.imageFile || "")}`,
+          )
+        : "";
+      const titleText =
+        entry.title ||
+        (entry.status === "delivered"
+          ? "今日手账"
+          : entry.status === "generating"
+            ? "手账绘制中..."
+            : entry.status === "skipped"
+              ? "今日手账已跳过"
+              : entry.status === "failed"
+                ? "今日手账未完成"
+                : "今晚的手账约定");
+      const storyText =
+        entry.storyText ||
+        (entry.status === "skipped"
+          ? `因条件或预算限制已跳过（${entry.reason || "skipped"}）。`
+          : entry.status === "failed"
+            ? `生成或发送失败（${entry.reason || "failed"}）。`
+            : entry.status === "generating"
+              ? "正在回想今天最值得纪念的瞬间并绘制配图..."
+              : `预定今晚 ${timeStr} 自动选取今日经历生成配图并发送至 QQ。`);
+      const costVal = Number(entry.costUsd || 0);
+      const costBadge =
+        costVal > 0
+          ? `<span class="kernel-journal-cost-tag" title="归入 image_gen_journal 预算">${escapeHtml(fmtUsd(costVal))} · ${escapeHtml(fmtRmbApprox(costVal))}</span>`
+          : "";
+      const toneTagClass =
+        entryMeta.toneClass === "is-ok"
+          ? "is-ok"
+          : entryMeta.toneClass === "is-warn" || entryMeta.toneClass === "is-err"
+            ? "is-warn"
+            : "";
+      const channelLabel = entry.channelId
+        ? entry.channelId.startsWith("qqbot")
+          ? "QQ 私聊"
+          : entry.channelId
+        : "晚间自动分享";
+      const placeholderCaption =
+        entry.status === "generating"
+          ? "正在绘制手账插画..."
+          : entry.status === "skipped"
+            ? `已跳过：${entry.reason || "预算或开关限制"}`
+            : entry.status === "failed"
+              ? `生成失败：${entry.reason || "请稍后重试"}`
+              : `今晚 ${timeStr} 自动绘制配图`;
+
+      return `<article class="kernel-journal-card${hasImage ? "" : " is-placeholder"}">
+        <div class="kernel-journal-photo-wrap">
+          ${
+            hasImage
+              ? `<img class="kernel-journal-photo" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(`${entry.dayDate} ${titleText}`)}" loading="lazy">`
+              : `<div class="kernel-journal-photo-placeholder">${placeholderSvg}<span>${escapeHtml(placeholderCaption)}</span></div>`
+          }
+        </div>
+        <div class="kernel-journal-card-body">
+          <div class="kernel-journal-card-head">
+            <span class="kernel-journal-date">${escapeHtml(entry.dayDate)}${isToday ? " · 今天" : ""}</span>
+            <div class="kernel-journal-badges">
+              ${costBadge}
+              <span class="kernel-mini-tag ${toneTagClass}">${escapeHtml(entryMeta.cardBadge)}</span>
+            </div>
+          </div>
+          <div class="kernel-journal-title">${escapeHtml(titleText)}</div>
+          <p class="kernel-journal-story">${escapeHtml(storyText)}</p>
+          <div class="kernel-journal-foot">
+            <span>${escapeHtml(channelLabel)}</span>
+            <span>${escapeHtml(entry.deliveredAtMs ? `发送于 ${formatClockHHMM(entry.deliveredAtMs, entry.scheduledMinute)}` : `计划 ${timeStr}`)}</span>
+          </div>
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  listEl.querySelectorAll<HTMLImageElement>("img.kernel-journal-photo").forEach((img) => {
+    img.addEventListener("error", () => {
+      const wrap = img.parentElement;
+      if (!wrap) return;
+      wrap.innerHTML = `<div class="kernel-journal-photo-placeholder">${placeholderSvg}<span>配图暂时无法加载</span></div>`;
+    });
+  });
+}
+
+export async function loadDailyJournal(targetPersonaId = state.currentId): Promise<void> {
+  if (!targetPersonaId || (state.currentId && targetPersonaId !== state.currentId)) {
+    return;
+  }
+  if (dailyJournalAbortController) {
+    dailyJournalAbortController.abort();
+    dailyJournalAbortController = null;
+  }
+  const reqSeq = ++dailyJournalRequestSeq;
+
+  const controller = new AbortController();
+  dailyJournalAbortController = controller;
+  if (!dailyJournalData || dailyJournalData.personaId !== targetPersonaId) {
+    renderDailyJournal(null, "loading");
+  }
+
+  try {
+    const res = await fetch(
+      apiUrl(`kernel/daily-journal?personaId=${encodeURIComponent(targetPersonaId)}&limit=14`),
+      { signal: controller.signal },
+    );
+    const data = (await res.json().catch(() => ({}))) as DailyJournalPayload & { error?: string };
+    if (reqSeq !== dailyJournalRequestSeq || state.currentId !== targetPersonaId) return;
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    dailyJournalData = data;
+    renderDailyJournal(data, "ready");
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
+    if (reqSeq !== dailyJournalRequestSeq || state.currentId !== targetPersonaId) return;
+    renderDailyJournal(null, "error", toErrorMessage(err));
+  } finally {
+    if (dailyJournalAbortController === controller) {
+      dailyJournalAbortController = null;
+    }
+  }
+}
+
+export async function saveDailyJournalSchedule(): Promise<void> {
   const pid = state.currentId;
+  if (!pid) {
+    showError("请先创建或选择一位角色");
+    return;
+  }
+  if (dailyJournalSchedulePersonaId === pid) return;
+  const timeInput = document.getElementById("input-journal-time") as HTMLInputElement | null;
+  const timeVal = timeInput?.value.trim() || "";
+  const m = /^(\d{1,2}):(\d{2})$/.exec(timeVal);
+  if (!m) {
+    showError("请选择有效的晚间时间（HH:MM）");
+    return;
+  }
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || hh * 60 + mm < 20 * 60) {
+    showError("每日手账晚间分享时间需设定在 20:00 及以后");
+    return;
+  }
+  const normalizedTime = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+
+  dailyJournalSchedulePersonaId = pid;
+  syncDailyJournalActionButtons();
+  try {
+    const res = await kernelFetch<{
+      ok?: boolean;
+      personaId?: string;
+      journal?: DailyJournalEntry;
+      timeLabel?: string;
+    }>("/kernel/daily-journal/schedule", {
+      method: "POST",
+      body: JSON.stringify({ personaId: pid, time: normalizedTime }),
+    });
+    if (state.currentId !== pid) return;
+    showToast(`已设定今日手账晚间分享时间：${res.timeLabel || normalizedTime}`);
+    await loadDailyJournal(pid);
+  } catch (err) {
+    if (state.currentId !== pid) return;
+    showError(`设定分享时间失败：${toErrorMessage(err)}`);
+  } finally {
+    if (dailyJournalSchedulePersonaId === pid) {
+      dailyJournalSchedulePersonaId = null;
+    }
+    if (state.currentId === pid) {
+      syncDailyJournalActionButtons();
+    }
+  }
+}
+
+async function updateKernelTopology(patch: TopologyUpdatePatch): Promise<void> {
+  const pid = state.currentId;
+  try {
+    const res = await kernelFetch<{
+      ok?: boolean;
+      places?: KernelSnapshot["places"];
+      minimapLayout?: Record<string, [number, number]>;
+      snapshot?: KernelSnapshot | null;
+    }>("/kernel/topology", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(pid ? { personaId: pid } : {}),
+        ...patch,
+      }),
+    });
+    if (res.snapshot) {
+      renderSnapshot(res.snapshot);
+    } else if (latestSnapshot) {
+      renderSnapshot({
+        ...latestSnapshot,
+        ...(Array.isArray(res.places) ? { places: res.places } : {}),
+        ...(res.minimapLayout !== undefined ? { minimapLayout: res.minimapLayout } : {}),
+      });
+    } else if (pid) {
+      await loadKernelSnapshot();
+    }
+    if (patch.resetLayout) {
+      showToast("已重置小地图节点布局");
+    } else if (patch.connect) {
+      showToast("已建立地点双向连接");
+    } else if (patch.disconnect) {
+      showToast("已断开地点连接");
+    }
+  } catch (err) {
+    showError(`更新世界拓扑失败：${toErrorMessage(err)}`);
+    throw err;
+  }
+}
+
+function formatDailyJournalFailureReason(reason?: string, error?: string, status?: string): string {
+  const code = (reason || error || "").trim();
+  if (!code) {
+    return `未能生成并分享今日手账（${status || "未知原因"}）`;
+  }
+  if (code === "NO_QQBOT_C2C_CHANNEL") {
+    return "未能分享到 QQ：尚未发现可用的 QQ 私聊渠道，请先在「World」绑定 QQ 机器人并向角色发送一条私聊消息后再试";
+  }
+  if (code === "QUIET_HOURS_ACTIVE") {
+    return "当前处于夜间静默时段，手账自动分享已暂停";
+  }
+  if (code === "actor_disabled" || code === "ACTOR_DISABLED_FAIL_CLOSED") {
+    return "当前角色已停用（保护锁定中），请先启用角色后再试";
+  }
+  if (code === "ACTOR_SLEEPING_LOCKED") {
+    return "角色正在安睡中，醒来后再生成今日手账";
+  }
+  if (code === "kill_switch_blocked") {
+    return "「主动外发总闸」「QQ 主动私聊」或「AI 生图总闸」已关闭，请先开启对应开关";
+  }
+  if (code === "CATEGORY_DISABLED") {
+    return "「日常分享」主动偏好已关闭或处于暂停状态";
+  }
+  if (code === "BEFORE_20_00") {
+    return "尚未到达晚间 20:00 分享时段";
+  }
+  if (code === "already_delivered_today" || code === "already_claimed") {
+    return "今日手账已生成或正在分享中";
+  }
+  if (code === "image_gen_disabled") {
+    return "AI 生图功能未开启，请在「预算管理」启用生图后再试";
+  }
+  if (code.startsWith("image_gen_count_cap_reached")) {
+    const detail = code.split(":")[1];
+    return detail
+      ? `今日 AI 生图次数已达上限（${detail}），无法继续生成手账配图`
+      : "今日 AI 生图次数已达上限，无法继续生成手账配图";
+  }
+  if (code.startsWith("image_gen_daily_cap_reached")) {
+    return "今日 AI 生图预算已达上限，无法继续生成手账配图";
+  }
+  if (code.startsWith("image_gen_monthly_cap_reached")) {
+    return "本月 AI 生图预算已达上限，无法继续生成手账配图";
+  }
+  if (code.startsWith("task_budget_blocked")) {
+    const detail = code.split(":").slice(1).join(":");
+    return detail
+      ? `今日手账/自主任务预算配额不足（${detail}），请稍后或调整预算后再试`
+      : "今日手账/自主任务预算配额已达上限，暂时无法触发";
+  }
+  if (code.startsWith("execution_guard_blocked")) {
+    return "手账任务并发保护拦截中，请稍后再试";
+  }
+  if (code === "persona_dir_not_found") {
+    return "未找到当前角色档案目录，请重新选择角色后再试";
+  }
+  if (code === "image_exceeds_qq_limit") {
+    return "生成的手账配图体积超出 QQ 发送限制";
+  }
+  if (code.startsWith("t2i_error")) {
+    return "手账配图生成服务调用失败，请检查生图模型配置与额度";
+  }
+  if (code.startsWith("image_postprocess_error")) {
+    return "手账配图后处理失败，请稍后重试";
+  }
+  return `未能完成手账分享：${code}`;
+}
+
+export async function triggerDailyJournalNow(): Promise<void> {
+  const pid = state.currentId;
+  if (!pid) {
+    showError("请先创建或选择一位角色");
+    return;
+  }
+  if (dailyJournalTriggerPersonaId === pid) return;
+  if (dailyJournalData?.personaId === pid && dailyJournalData.todayJournal?.status === "delivered") {
+    showToast("今日手账已经分享到 QQ 了");
+    syncDailyJournalActionButtons();
+    return;
+  }
+
+  dailyJournalTriggerPersonaId = pid;
+  syncDailyJournalActionButtons();
+  try {
+    const rawRes = await fetch(apiUrl("/kernel/daily-journal/trigger"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        personaId: pid,
+        force: true,
+        projectId: CURRENT_PROJECT_ID,
+      }),
+    });
+    const res = (await rawRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      status?: string;
+      reason?: string;
+      error?: string;
+      journal?: DailyJournalEntry | null;
+    };
+    if (state.currentId !== pid) return;
+    if (rawRes.ok && (res.ok === true || res.status === "delivered")) {
+      showToast("今日配图手账已生成并分享到 QQ");
+    } else if (res.status === "abstained" && res.reason === "already_delivered_today") {
+      showToast("今日手账已经分享到 QQ 了");
+    } else {
+      showError(
+        formatDailyJournalFailureReason(
+          res.reason,
+          typeof res.error === "string" ? res.error : (!rawRes.ok ? `HTTP ${rawRes.status}` : undefined),
+          res.status,
+        ),
+      );
+    }
+    await Promise.all([loadDailyJournal(pid), loadBudgetSummary({ silent: true })]);
+  } catch (err) {
+    if (state.currentId !== pid) return;
+    showError(`触发每日手账失败：${toErrorMessage(err)}`);
+    await Promise.all([loadDailyJournal(pid), loadBudgetSummary({ silent: true })]);
+  } finally {
+    if (dailyJournalTriggerPersonaId === pid) {
+      dailyJournalTriggerPersonaId = null;
+    }
+    if (state.currentId === pid) {
+      syncDailyJournalActionButtons();
+    }
+  }
+}
+
+function jumpToOverworldCatalog(slotId?: string): void {
+  const wrap = document.getElementById("kernel-builder-wrap") as HTMLDetailsElement | null;
+  if (wrap) wrap.open = true;
+  const target = slotId
+    ? document.querySelector<HTMLElement>(`[data-catalog-slot-id="${CSS.escape(slotId)}"]`)
+    : document.getElementById("kernel-overworld-catalog-wrap");
+  if (target) {
+    const reduceMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" });
+    target.classList.add("is-highlighted");
+    setTimeout(() => target.classList.remove("is-highlighted"), 1400);
+    const inputEl = target.querySelector<HTMLInputElement>("input[type=\"text\"]");
+    if (inputEl) inputEl.focus();
+  }
+}
+
+async function expandWorldSlot(input: {
+  slotId: string;
+  mode: "preset" | "custom";
+  name?: string;
+  kind?: string;
+  description?: string;
+}): Promise<void> {
+  if (!state.currentId) {
+    showError("请先创建或选择一位角色");
+    return;
+  }
+  const statusEl = document.getElementById("kernel-builder-status");
+  if (statusEl) {
+    statusEl.textContent = input.mode === "preset"
+      ? "正在解锁预置地点..."
+      : "正在建造新地点并按区域画风生成贴图...";
+  }
+  expandingCatalogSlotId = input.slotId;
+  renderOverworldCatalog();
+  try {
+    const res = await kernelFetch<{
+      ok?: boolean;
+      mapId?: string;
+      place?: { placeId: string; name: string };
+      assetGen?: { generated?: boolean; skippedReason?: string };
+      overworld?: OverworldPayload["overworld"];
+      snapshot?: KernelSnapshotPayload["snapshot"];
+    }>("/kernel/places/expand", {
+      method: "POST",
+      body: JSON.stringify({
+        personaId: state.currentId,
+        slotId: input.slotId,
+        mode: input.mode,
+        ...(input.name ? { name: input.name } : {}),
+        ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.description ? { description: input.description } : {}),
+      }),
+    });
+    if (res.snapshot) {
+      renderSnapshot(res.snapshot);
+    }
+    if (res.overworld && latestOverworld) {
+      latestOverworld = { ...latestOverworld, overworld: res.overworld };
+      worldStage.setOverworldData(latestOverworld);
+    }
+    worldStage.invalidateMapCache();
+    await Promise.all([loadKernelSnapshot(), loadBudgetSummary({ silent: true })]);
+    if (res.mapId) {
+      worldStage.selectMap(res.mapId, true, res.place?.placeId);
+    }
+    const placeName = res.place?.name || input.name || input.slotId;
+    const msg =
+      input.mode === "preset"
+        ? `已解锁地点「${placeName}」（0 生图消耗）`
+        : res.assetGen?.generated
+          ? `已建造「${placeName}」并按区域画风生成贴图`
+          : `已建造「${placeName}」（未生图：${res.assetGen?.skippedReason || "skipped"}）`;
+    if (statusEl) statusEl.textContent = msg;
+    showToast(msg);
+  } catch (err) {
+    const msg = toErrorMessage(err);
+    if (statusEl) statusEl.textContent = `扩建失败：${msg}`;
+    showError(`地点解锁/扩建失败：${msg}`);
+    throw err;
+  } finally {
+    expandingCatalogSlotId = null;
+    renderOverworldCatalog();
+  }
+}
+
+function renderOverworldCatalog(): void {
+  const affinitiesEl = document.getElementById("kernel-region-affinities");
+  const listEl = document.getElementById("kernel-slot-catalog-list");
+  if (!affinitiesEl || !listEl) return;
+
+  const regions: WorldRegionSummary[] =
+    latestPlacesCatalog?.regions ||
+    latestOverworld?.overworld?.regions ||
+    latestSnapshot?.regions ||
+    [];
+  const slots: WorldSlotItem[] =
+    latestPlacesCatalog?.slots ||
+    latestOverworld?.overworld?.slots ||
+    latestSnapshot?.slots ||
+    [];
+  const presetCatalog: PresetPlaceCatalogItem[] =
+    latestPlacesCatalog?.presetCatalog ||
+    latestOverworld?.overworld?.presetCatalog ||
+    [];
+  const progressList: ExplorationProgressItem[] =
+    latestPlacesCatalog?.explorationProgress ||
+    latestOverworld?.overworld?.explorationProgress ||
+    latestSnapshot?.explorationProgress ||
+    [];
+  const affinities: Record<string, number> =
+    latestPlacesCatalog?.regionAffinities ||
+    latestOverworld?.overworld?.regionAffinities ||
+    latestSnapshot?.regionAffinities ||
+    {};
+
+  const regionNameById = new Map(regions.map((r) => [r.regionId, r.name]));
+  const presetByPlaceId = new Map(presetCatalog.map((item) => [item.placeId, item]));
+  const progressByTarget = new Map(progressList.map((ep) => [ep.targetId, ep]));
+  const residentById = new Map((latestOverworld?.residents || []).map((r) => [r.personaId, r]));
+  const visiblePlaceById = new Map((latestSnapshot?.places || []).map((pl) => [pl.placeId, pl]));
+
+  if (regions.length === 0) {
+    affinitiesEl.innerHTML = `<span class="meta-label">区域契合度将在加载轻世界后显示</span>`;
+  } else {
+    affinitiesEl.innerHTML = regions
+      .map((r) => {
+        const score = affinities[r.regionId] ?? r.affinityScore ?? 0;
+        const unlockedCount =
+          r.places?.length ??
+          (latestSnapshot?.places || []).filter((pl) => (pl.regionId || "town") === r.regionId && !pl.isPrivate).length;
+        return `
+          <div class="kernel-region-affinity-chip" title="${esc(r.description)}">
+            <span class="kernel-region-affinity-name">${esc(r.name)}</span>
+            <span class="kernel-region-affinity-score kernel-tabular">契合 ${score}</span>
+            <span class="meta-label">${unlockedCount} 处</span>
+          </div>`;
+      })
+      .join("");
+  }
+
+  if (slots.length === 0) {
+    listEl.innerHTML = `<div class="kernel-empty-state">暂无大世界插槽数据，请先选择或创建角色后刷新快照。</div>`;
+    return;
+  }
+
+  const presetSlots = slots.filter((s) => s.slotType === "preset");
+  const expansionSlots = slots.filter((s) => s.slotType === "expansion");
+  const townLots = slots.filter((s) => s.slotType === "town_lot");
+  const orderedSlots = [...presetSlots, ...expansionSlots, ...townLots];
+
+  listEl.innerHTML = orderedSlots
+    .map((slot) => {
+      const regName = regionNameById.get(slot.regionId) || slot.regionId;
+      const isOccupied = slot.status === "occupied" && Boolean(slot.occupiedPlaceId);
+      const isBusy = expandingCatalogSlotId === slot.slotId;
+
+      if (slot.slotType === "preset") {
+        const preset = slot.presetPlaceId ? presetByPlaceId.get(slot.presetPlaceId) : undefined;
+        const prog = slot.presetPlaceId ? progressByTarget.get(slot.presetPlaceId) : undefined;
+        const count = prog?.progressCount ?? 0;
+        const target = prog?.targetCount ?? preset?.unlockRule?.targetCount ?? 3;
+        const pct = Math.min(100, Math.round((count / Math.max(1, target)) * 100));
+        const title = preset?.name || slot.label;
+        const desc = isOccupied ? (preset?.description || slot.teaser) : slot.teaser;
+        const enterPlaceId = slot.occupiedPlaceId || slot.presetPlaceId || "";
+        const enterMapId = enterPlaceId;
+
+        return `
+          <div class="kernel-slot-card ${isOccupied ? "is-unlocked" : "is-locked"}" data-catalog-slot-id="${esc(slot.slotId)}">
+            <div class="kernel-slot-card-head">
+              <div>
+                <div class="kernel-slot-card-title">${esc(title)}</div>
+                <div class="kernel-slot-card-tags">
+                  <span class="kernel-mini-tag">${esc(regName)}</span>
+                  <span class="kernel-mini-tag ${isOccupied ? "is-ok" : "is-tier"}">${isOccupied ? "已解锁" : `待探索 ${count}/${target}`}</span>
+                </div>
+              </div>
+            </div>
+            <div class="kernel-slot-card-desc">${esc(desc)}</div>
+            ${!isOccupied && preset?.unlockStoryHint ? `<div class="meta-label">线索：${esc(preset.unlockStoryHint)}</div>` : ""}
+            ${
+              !isOccupied
+                ? `<div class="kernel-slot-progress-bar" aria-hidden="true"><div class="kernel-slot-progress-fill" style="width:${pct}%;"></div></div>`
+                : ""
+            }
+            <div class="kernel-slot-card-actions">
+              ${
+                isOccupied
+                  ? `<button type="button" class="btn btn-secondary btn-sm" data-catalog-enter-place="${esc(enterPlaceId)}" data-catalog-enter-map="${esc(enterMapId)}">🚪 进入地点</button>`
+                  : `<button type="button" class="btn btn-primary btn-sm" data-catalog-unlock-slot="${esc(slot.slotId)}" ${isBusy ? "disabled" : ""}>${isBusy ? "解锁中..." : "🔓 立即解锁"}</button>`
+              }
+            </div>
+          </div>`;
+      }
+
+      if (slot.slotType === "expansion") {
+        const occupiedPlace = slot.occupiedPlaceId ? visiblePlaceById.get(slot.occupiedPlaceId) : undefined;
+        const enterPlaceId = slot.occupiedPlaceId || "";
+        return `
+          <div class="kernel-slot-card ${isOccupied ? "is-unlocked" : "is-expansion"}" data-catalog-slot-id="${esc(slot.slotId)}">
+            <div class="kernel-slot-card-head">
+              <div>
+                <div class="kernel-slot-card-title">${isOccupied ? esc(occupiedPlace?.name || slot.label) : `+ ${esc(slot.label)}`}</div>
+                <div class="kernel-slot-card-tags">
+                  <span class="kernel-mini-tag">${esc(regName)}</span>
+                  <span class="kernel-mini-tag ${isOccupied ? "is-ok" : ""}">${isOccupied ? "已扩建" : "空白扩建插槽"}</span>
+                </div>
+              </div>
+            </div>
+            <div class="kernel-slot-card-desc">${esc(isOccupied ? (occupiedPlace?.description || slot.teaser) : slot.teaser)}</div>
+            ${
+              isOccupied
+                ? `<div class="kernel-slot-card-actions"><button type="button" class="btn btn-secondary btn-sm" data-catalog-enter-place="${esc(enterPlaceId)}" data-catalog-enter-map="${esc(enterPlaceId)}">🚪 进入地点</button></div>`
+                : `<div class="kernel-slot-expand-form">
+                    <input type="text" class="field-input field-input-sm" data-exp-name="${esc(slot.slotId)}" placeholder="新地点名称（如：林间木屋茶室）" aria-label="${esc(slot.label)} 新地点名称">
+                    <select class="field-select-sm" data-exp-kind="${esc(slot.slotId)}" aria-label="${esc(slot.label)} 场景类型">
+                      <option value="outdoor">户外场景</option>
+                      <option value="room">室内场景</option>
+                    </select>
+                    <input type="text" class="field-input field-input-sm" data-exp-desc="${esc(slot.slotId)}" placeholder="场景描述（将结合「${esc(regName)}」画风生图）" aria-label="${esc(slot.label)} 场景描述">
+                    <button type="button" class="btn btn-primary btn-sm" data-catalog-build-slot="${esc(slot.slotId)}" ${isBusy ? "disabled" : ""}>${isBusy ? "建造生图中..." : "🧱 填装建造并生图"}</button>
+                  </div>`
+            }
+          </div>`;
+      }
+
+      // town_lot
+      const occupant = slot.occupiedByPersonaId ? residentById.get(slot.occupiedByPersonaId) : undefined;
+      const occupantLabel = occupant ? occupant.name : (slot.occupiedByPersonaId || "");
+      const canEnterLot = Boolean(isOccupied && slot.occupiedPlaceId && visiblePlaceById.has(slot.occupiedPlaceId));
+      return `
+        <div class="kernel-slot-card is-town-lot ${isOccupied ? "is-unlocked" : ""}" data-catalog-slot-id="${esc(slot.slotId)}">
+          <div class="kernel-slot-card-head">
+            <div>
+              <div class="kernel-slot-card-title">🏡 ${esc(slot.label)}</div>
+              <div class="kernel-slot-card-tags">
+                <span class="kernel-mini-tag">${esc(regName)}</span>
+                <span class="kernel-mini-tag ${isOccupied ? "is-ok" : ""}">${isOccupied ? `已归属：${esc(occupantLabel)}` : "空闲宅基地"}</span>
+              </div>
+            </div>
+          </div>
+          <div class="kernel-slot-card-desc">${esc(slot.teaser)}</div>
+          ${
+            canEnterLot && slot.occupiedPlaceId
+              ? `<div class="kernel-slot-card-actions"><button type="button" class="btn btn-secondary btn-sm" data-catalog-enter-place="${esc(slot.occupiedPlaceId)}" data-catalog-enter-map="${esc(slot.occupiedPlaceId)}">🚪 拜访小屋</button></div>`
+              : ""
+          }
+        </div>`;
+    })
+    .join("");
+
+  listEl.querySelectorAll<HTMLButtonElement>("[data-catalog-enter-place]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.getAttribute("data-catalog-enter-place") || "";
+      const mid = btn.getAttribute("data-catalog-enter-map") || pid;
+      if (!mid) return;
+      worldStage.selectMap(mid, true, pid);
+      const stageWrap = document.getElementById("kernel-world-stage-wrap");
+      if (stageWrap) {
+        const reduceMotion =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        stageWrap.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+      }
+    });
+  });
+
+  listEl.querySelectorAll<HTMLButtonElement>("[data-catalog-unlock-slot]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const slotId = btn.getAttribute("data-catalog-unlock-slot") || "";
+      if (!slotId || expandingCatalogSlotId) return;
+      void expandWorldSlot({ slotId, mode: "preset" });
+    });
+  });
+
+  listEl.querySelectorAll<HTMLInputElement>("[data-exp-name], [data-exp-desc]").forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const slotId = inp.getAttribute("data-exp-name") || inp.getAttribute("data-exp-desc") || "";
+        const buildBtn = listEl.querySelector<HTMLButtonElement>(`[data-catalog-build-slot="${CSS.escape(slotId)}"]`);
+        buildBtn?.click();
+      }
+    });
+  });
+
+  listEl.querySelectorAll<HTMLButtonElement>("[data-catalog-build-slot]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const slotId = btn.getAttribute("data-catalog-build-slot") || "";
+      if (!slotId || expandingCatalogSlotId) return;
+      const nameEl = listEl.querySelector<HTMLInputElement>(`[data-exp-name="${CSS.escape(slotId)}"]`);
+      const kindEl = listEl.querySelector<HTMLSelectElement>(`[data-exp-kind="${CSS.escape(slotId)}"]`);
+      const descEl = listEl.querySelector<HTMLInputElement>(`[data-exp-desc="${CSS.escape(slotId)}"]`);
+      const name = nameEl?.value.trim() || "";
+      if (!name) {
+        showError("请先填写要建造的新地点名称");
+        nameEl?.focus();
+        return;
+      }
+      void expandWorldSlot({
+        slotId,
+        mode: "custom",
+        name,
+        kind: kindEl?.value || "outdoor",
+        description: descEl?.value.trim() || undefined,
+      });
+    });
+  });
+}
+
+export async function loadKernelSnapshot(): Promise<void> {
+  const targetPid = state.currentId;
+  const pid = targetPid;
+  const reqSeq = ++kernelSnapshotRequestSeq;
   if (pid !== lastRenderedPersonaId) {
     lastRenderedPersonaId = pid || null;
     renderBilibiliResult(null);
@@ -1254,12 +2103,17 @@ export async function loadKernelSnapshot(): Promise<void> {
     }
     const cycleWrap = document.getElementById("kernel-cycle-wrap") as HTMLDetailsElement | null;
     if (cycleWrap) cycleWrap.style.display = "none";
+    dailyJournalData = null;
+    renderDailyJournal(null, pid ? "loading" : "empty");
   }
 
   const query = pid ? `?id=${encodeURIComponent(pid)}` : "";
+  const catalogQuery = pid ? `?personaId=${encodeURIComponent(pid)}` : "";
   try {
-    const [payload] = await Promise.all([
+    const [payload, overworldRes, catalogRes] = await Promise.all([
       kernelFetch<KernelSnapshotPayload>(`/kernel/snapshot${query}`),
+      kernelFetch<OverworldPayload>(`/kernel/overworld${query}`).catch(() => null),
+      kernelFetch<PlacesCatalogPayload>(`/kernel/places/catalog${catalogQuery}`).catch(() => null),
       pid ? loadProactiveAudit(pid) : Promise.resolve().then(() => {
         renderProactivePreferences([]);
         renderProactiveAudit(null);
@@ -1267,7 +2121,10 @@ export async function loadKernelSnapshot(): Promise<void> {
       pid ? loadSleepSchedule() : Promise.resolve(),
       pid ? loadLifeRhythm() : Promise.resolve(),
       pid ? loadDailyPlan() : Promise.resolve(),
+      pid ? loadDailyJournal(pid) : Promise.resolve().then(() => renderDailyJournal(null, "empty")),
     ]);
+
+    if (reqSeq !== kernelSnapshotRequestSeq || (targetPid && state.currentId !== targetPid)) return;
 
     if (typeof payload.revision === "number") {
       latestRevision = payload.revision;
@@ -1283,9 +2140,14 @@ export async function loadKernelSnapshot(): Promise<void> {
     if (Array.isArray(payload.proactivePreferences)) {
       renderProactivePreferences(payload.proactivePreferences);
     }
+    latestOverworld = overworldRes;
+    latestPlacesCatalog = catalogRes;
+    worldStage.setOverworldData(latestOverworld);
     renderSnapshot(payload.snapshot);
+    renderOverworldCatalog();
     connectKernelStream();
   } catch (err) {
+    if (reqSeq !== kernelSnapshotRequestSeq || (targetPid && state.currentId !== targetPid)) return;
     showError(`加载轻世界失败：${toErrorMessage(err)}`);
   }
 }
@@ -1518,11 +2380,28 @@ async function updateGoalStatus(goalId: string, status: string): Promise<void> {
 async function respondProposal(proposalId: string, decision: "accept" | "reject" | "reschedule"): Promise<void> {
   if (!state.currentId) return;
   try {
-    const res = await kernelFetch<{ snapshot: KernelSnapshotPayload["snapshot"] }>("/kernel/proposals/respond", {
+    const res = await kernelFetch<{
+      snapshot: KernelSnapshotPayload["snapshot"];
+      expandResult?: { accepted?: boolean; place?: { placeId: string; name: string } };
+      overworld?: OverworldPayload["overworld"];
+    }>("/kernel/proposals/respond", {
       method: "POST",
       body: JSON.stringify({ id: state.currentId, proposalId, decision }),
     });
     renderSnapshot(res.snapshot);
+    if (res.overworld && latestOverworld) {
+      latestOverworld = { ...latestOverworld, overworld: res.overworld };
+      worldStage.setOverworldData(latestOverworld);
+    }
+    if (res.expandResult?.accepted) {
+      worldStage.invalidateMapCache();
+      await Promise.all([loadKernelSnapshot(), loadBudgetSummary({ silent: true })]);
+      if (res.expandResult.place?.name) {
+        showToast(`已接受扩建提案并解锁「${res.expandResult.place.name}」`);
+      }
+    } else {
+      renderOverworldCatalog();
+    }
   } catch (err) {
     showError(toErrorMessage(err));
   }
@@ -1533,6 +2412,8 @@ export function bindKernelControls(): void {
   renderBilibiliResult(null);
   renderProactivePreferences([]);
   renderProactiveAudit(null);
+  renderDailyJournal(null, state.currentId ? "loading" : "empty");
+  renderOverworldCatalog();
   worldStage.mount();
   connectKernelStream();
 
@@ -1549,6 +2430,7 @@ export function bindKernelControls(): void {
 
   document.getElementById("btn-create-world-place")?.addEventListener("click", async () => {
     const nameEl = document.getElementById("input-new-place-name") as HTMLInputElement | null;
+    const regionEl = document.getElementById("select-new-place-region") as HTMLSelectElement | null;
     const descEl = document.getElementById("input-new-place-desc") as HTMLInputElement | null;
     const kindEl = document.getElementById("select-new-place-kind") as HTMLSelectElement | null;
     const btn = document.getElementById("btn-create-world-place") as HTMLButtonElement | null;
@@ -1569,6 +2451,7 @@ export function bindKernelControls(): void {
         method: "POST",
         body: JSON.stringify({
           name,
+          regionId: regionEl?.value || "town",
           kind: kindEl?.value || "outdoor",
           description: descEl?.value.trim() || undefined,
           personaId: state.currentId,
@@ -1579,6 +2462,7 @@ export function bindKernelControls(): void {
       if (res.snapshot) renderSnapshot(res.snapshot);
       worldStage.invalidateMapCache();
       if (res.mapId) worldStage.selectMap(res.mapId, true);
+      void loadKernelSnapshot();
       void loadBudgetSummary({ silent: true });
       const genText = res.assetGen?.generated
         ? "已生成地点场景贴图并计入生图预算"
@@ -1590,6 +2474,82 @@ export function bindKernelControls(): void {
       showError(`创建地点失败：${toErrorMessage(err)}`);
     } finally {
       if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-propose-by-preference")?.addEventListener("click", async () => {
+    if (!state.currentId) {
+      showError("请先创建或选择一位角色");
+      return;
+    }
+    const btn = document.getElementById("btn-propose-by-preference") as HTMLButtonElement | null;
+    const prevText = btn?.textContent || "✨ 让角色依喜好提议拓展地点";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "分析喜好中...";
+    }
+    setBuilderStatus("正在结合角色性格与区域契合度生成拓展提议...");
+    try {
+      const res = await kernelFetch<{
+        ok?: boolean;
+        proposal?: { title?: string; reason?: string };
+        snapshot?: KernelSnapshotPayload["snapshot"];
+      }>("/kernel/places/propose-by-preference", {
+        method: "POST",
+        body: JSON.stringify({ personaId: state.currentId }),
+      });
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      await loadKernelSnapshot();
+      const title = res.proposal?.title || "新的地点拓展提案";
+      setBuilderStatus(`已生成偏好提议：${title}`);
+      showToast(`角色提出了新建议：${title}（可在下方提案列表中接受）`);
+    } catch (err) {
+      const msg = toErrorMessage(err);
+      setBuilderStatus(`生成喜好提议失败：${msg}`);
+      showError(`生成喜好提议失败：${msg}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+    }
+  });
+
+  document.getElementById("btn-regenerate-overworld")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-regenerate-overworld") as HTMLButtonElement | null;
+    const prevText = btn?.textContent || "🎨 重绘大世界全景底图";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "重绘底图中...";
+    }
+    setBuilderStatus("正在调用 Penguin t2i 重绘大世界全景底图...");
+    try {
+      const res = await kernelFetch<{
+        ok?: boolean;
+        generated?: boolean;
+        skippedReason?: string;
+        costUsd?: number;
+      }>("/kernel/overworld/regenerate", {
+        method: "POST",
+        body: JSON.stringify({ personaId: state.currentId || undefined }),
+      });
+      worldStage.bumpOverworldImageVersion();
+      await Promise.all([loadKernelSnapshot(), loadBudgetSummary({ silent: true })]);
+      const msg = res.generated
+        ? "已重绘大世界全景底图并计入生图预算"
+        : `大世界底图未更新（${res.skippedReason || "skipped"}）`;
+      setBuilderStatus(msg);
+      showToast(msg);
+    } catch (err) {
+      const msg = toErrorMessage(err);
+      setBuilderStatus(`重绘大世界底图失败：${msg}`);
+      showError(`重绘大世界底图失败：${msg}`);
+      void loadBudgetSummary({ silent: true });
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
     }
   });
 

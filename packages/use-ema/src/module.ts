@@ -83,7 +83,14 @@ import {
   type PersonaChatSession,
 } from "./services/chat-session.js";
 import {
+  COMMITMENT_URGENCY_RE,
+  buildRecentTurnsRecapXml,
+  buildUnifiedCompanionContext,
   computeAgentsStylePrefixHash,
+  emitChatUpdatedInvalidation,
+  getActiveActivityScheduler,
+  notifyCompanionTurnForDreaming,
+  runSerializedPersonaTurn,
   sharedConversationFlowTracker,
 } from "./services/world-dispatch.js";
 export {
@@ -102,8 +109,15 @@ export {
   runAutonomousWorldCycle,
   syncActorSleepScheduleTransition,
   unregisterLifeRhythmRescheduler,
+  resolveEveningJournalWindow,
+  resolveOrPlanDailyJournalTime,
+  triggerDailyJournalShare,
   triggerProactiveWorldShare,
   type AutonomousWorldChoiceInput,
+  type ResolveDailyJournalTimeOptions,
+  type ResolveDailyJournalTimeResult,
+  type TriggerDailyJournalShareOptions,
+  type TriggerDailyJournalShareResult,
   type RunAutonomousWorldCycleOptions,
   type RunAutonomousWorldCycleResult,
   type TriggerProactiveWorldShareOptions,
@@ -135,6 +149,12 @@ export {
   type WorkbenchResponse,
 } from "./shared.js";
 export {
+  generateJournalIllustration,
+  setWorldAssetImageGenRunnerForTests,
+  type GenerateJournalIllustrationInput,
+  type GenerateJournalIllustrationResult,
+} from "./services/world-asset-gen.js";
+export {
   closeAllBudgetLedgers,
   getOrCreateBudgetLedgerForPersona,
   recordSessionBudgetSpend,
@@ -161,6 +181,7 @@ export {
   buildMinimalD0SystemConfigYaml,
   compileAndSyncPersona,
   ensureMinimalD0EvaluatorAgentSync,
+  extractPersonaRegionHintKeywords,
   createPersona,
   getPersona,
   getPersonaModelConfig,
@@ -187,11 +208,21 @@ export {
   type PersonaChatSession,
 } from "./services/chat-session.js";
 export {
+  COMMITMENT_URGENCY_RE,
   attachCompanionParallelConsolidator,
+  buildRecentTurnsRecapXml,
+  buildUnifiedCompanionContext,
   computeAgentsStylePrefixHash,
   createCompanionActivityScheduler,
+  emitChatUpdatedInvalidation,
+  getActiveActivityScheduler,
+  notifyCompanionTurnForDreaming,
   registerActiveActivityScheduler,
+  registerCompanionDreamNotifier,
+  registerDefaultDreamNotifierFactory,
+  runSerializedPersonaTurn,
   unregisterActiveActivityScheduler,
+  unregisterCompanionDreamNotifier,
   createCompanionMicroDreamCoordinator,
   deliverProactiveIntentToWorld,
   dispatchWorldDeferElapsedToAgentSession,
@@ -201,6 +232,7 @@ export {
   readCompanionActivityStatusSnapshot,
   readCompanionDreamStatusSnapshot,
   sharedConversationFlowTracker,
+  type UnifiedCompanionContext,
 } from "./services/world-dispatch.js";
 
 function formatLocalTimeContext(nowMs: number = Date.now()): string {
@@ -334,6 +366,7 @@ export async function sendPersonaChatMessage(
   model?: { provider: string; modelId: string };
 }> {
   const safeId = assertSafeId(personaId, "persona id");
+  return runSerializedPersonaTurn(safeId, async () => {
   const preSendChat = getPersonaChatState(safeId, personasDir);
   const preSendAnchor = preSendChat.messages[preSendChat.messages.length - 1];
   const preSendCount = preSendChat.messages.length;
@@ -386,7 +419,16 @@ export async function sendPersonaChatMessage(
     invariants && Object.prototype.hasOwnProperty.call(invariants, "no_stage_brackets"),
   );
   const omitStageBrackets = hasNoStageBrackets || !hasExplicitStageBrackets;
-  const effectiveGlobalCfg = options?.globalCfg ?? loadEmaGlobalConfig();
+  const protagonistName =
+    persona?.profile?.owner ||
+    (persona?.parsed?.persona as any)?.dataset?.protagonist_character ||
+    "主人";
+  const effectiveGlobalCfg =
+    options?.globalCfg ??
+    resolveEmaConfig({
+      ...options?.runtime,
+      personasDir,
+    });
   const kernelStore = getOrCreateKernelStore(effectiveGlobalCfg);
   const kernelPresence = kernelStore.ensurePresence(safeId);
   if (!kernelPresence.enabled) {
@@ -404,17 +446,54 @@ export async function sendPersonaChatMessage(
     text: userMsg.text,
     nowMs,
   });
-  const kernelManifestXml = kernelStore.buildContextManifestXml(safeId);
+
+  const projectId = options?.projectId || "default_project";
+  const isHostMode = Boolean(host?.createSession && host?.run && host?.sessionResult);
+  const effectiveAppDataDir =
+    effectiveGlobalCfg.appDataDir ||
+    (options?.runtime?.dataRoot
+      ? path.join(options.runtime.dataRoot, "projects", projectId)
+      : loadEmaGlobalConfig().appDataDir);
+  const agentsMdPath = path.join(effectiveAppDataDir, "agents", preSendChat.agentId, "agent_state", "AGENTS.md");
+  const currentStyleHash = isHostMode ? undefined : computeAgentsStylePrefixHash(agentsMdPath);
+  const targetSessionId = isHostMode
+    ? preSendChat.hostSessionId
+    : preSendChat.worldRouteSessionId &&
+        currentStyleHash &&
+        preSendChat.worldRouteStyleHash &&
+        preSendChat.worldRouteStyleHash !== currentStyleHash
+      ? undefined
+      : preSendChat.worldRouteSessionId;
+  const recentTurnsRecap = !targetSessionId
+    ? buildRecentTurnsRecapXml(preSendChat.messages, charName, protagonistName, 8)
+    : undefined;
+  const unifiedCtx = buildUnifiedCompanionContext(safeId, personasDir, effectiveGlobalCfg, nowMs);
+
   const basePrompt = buildCompanionChatPrompt({
     charName,
-    history: priorHistory,
+    history: recentTurnsRecap ? [] : priorHistory,
     currentBatch: incomingBatch,
     noStageBrackets: omitStageBrackets,
     stageBrackets: hasExplicitStageBrackets && !hasNoStageBrackets,
     flowState,
     nowMs,
   });
-  const prompt = `${kernelManifestXml}\n\n${basePrompt}`;
+  const prompt = [
+    unifiedCtx.kernelManifestXml,
+    unifiedCtx.todayPlanSummary
+      ? `<TodayPlan>\n${escapeXml(unifiedCtx.todayPlanSummary)}\n</TodayPlan>`
+      : "",
+    unifiedCtx.activeCommitmentsSummary
+      ? `<ActiveCommitments>\n${escapeXml(unifiedCtx.activeCommitmentsSummary)}\n</ActiveCommitments>`
+      : "",
+    unifiedCtx.recentMemoryContext
+      ? `<RecentMemory>\n${escapeXml(unifiedCtx.recentMemoryContext)}\n</RecentMemory>`
+      : "",
+    recentTurnsRecap || "",
+    basePrompt,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 
   let rawModelOutput = "";
   let usedModel: { provider: string; modelId: string } | undefined;
@@ -443,7 +522,6 @@ export async function sendPersonaChatMessage(
       throw new Error("Host session timed out waiting for completion");
     }
   } else {
-    const projectId = options?.projectId || "default_project";
     const { baseUrl, token } = resolvePenguinServerConnection(options?.runtime?.dataRoot);
 
     await ensureRegisteredPenguinAgent(
@@ -465,21 +543,7 @@ export async function sendPersonaChatMessage(
     let provider = resolvedModel.provider;
     let modelId = resolvedModel.modelId;
     usedModel = { provider, modelId };
-
-    const effectiveAppDataDir =
-      options?.globalCfg?.appDataDir ||
-      (options?.runtime?.dataRoot
-        ? path.join(options.runtime.dataRoot, "projects", projectId)
-        : loadEmaGlobalConfig().appDataDir);
-    const agentsMdPath = path.join(effectiveAppDataDir, "agents", preSendChat.agentId, "agent_state", "AGENTS.md");
-    const currentStyleHash = computeAgentsStylePrefixHash(agentsMdPath);
-    const targetSessionId =
-      preSendChat.worldRouteSessionId &&
-      currentStyleHash &&
-      preSendChat.worldRouteStyleHash &&
-      preSendChat.worldRouteStyleHash !== currentStyleHash
-        ? undefined
-        : preSendChat.worldRouteSessionId;
+    const latestStyleHash = computeAgentsStylePrefixHash(agentsMdPath) ?? currentStyleHash;
 
     // Single-Actor Execution Invariant: Studio Web Chat runs inside the companion's ONE persistent
     // `actor.session` (`worldRouteSessionId`) with full tool access (ema memory read, ema world, etc.).
@@ -501,8 +565,8 @@ export async function sendPersonaChatMessage(
     }
     if (res.sessionId) {
       nextRouteSessionId = res.sessionId;
-      if (currentStyleHash) {
-        nextRouteStyleHash = currentStyleHash;
+      if (latestStyleHash) {
+        nextRouteStyleHash = latestStyleHash;
       }
     }
     rawModelOutput = res.text;
@@ -543,6 +607,8 @@ export async function sendPersonaChatMessage(
     ...(idx === 0 && parsed.action ? { action: parsed.action } : {}),
     text: bubbleText,
     at: replyAt,
+    world: flowWorld,
+    channel: flowChannelId,
   }));
 
   const latestChat = getPersonaChatState(safeId, personasDir);
@@ -577,6 +643,21 @@ export async function sendPersonaChatMessage(
     if (fs.existsSync(personaPath)) {
       writeChatSessionAtomic(personaPath, latestChat);
     }
+    emitChatUpdatedInvalidation(safeId, effectiveGlobalCfg);
+    try {
+      getActiveActivityScheduler(safeId)?.recordUserInbound({
+        world: flowWorld,
+        channelId: flowChannelId,
+        scope: flowChannelId,
+        nowMs,
+      });
+    } catch (err) {
+      warnNonFatal("chat-send:activity-inbound", err);
+    }
+    const isUrgent = COMMITMENT_URGENCY_RE.test(userMsg.text);
+    if (nextRouteSessionId) {
+      notifyCompanionTurnForDreaming(safeId, nextRouteSessionId, { urgent: isUrgent });
+    }
     sharedConversationFlowTracker.recordCompanionTurn({
       world: flowWorld,
       channelId: flowChannelId,
@@ -602,6 +683,7 @@ export async function sendPersonaChatMessage(
     chat: latestChat,
     ...(usedModel ? { model: usedModel } : {}),
   };
+  });
 }
 
 /**
@@ -1284,6 +1366,16 @@ export async function handleWorkbenchRequest(
           runtime,
           projectId,
         );
+        if (res.persona.id !== "atori") {
+          try {
+            getOrCreateKernelStore(globalCfg).assignTownResidence({
+              personaId: res.persona.id,
+              displayName: charName,
+            });
+          } catch (err: unknown) {
+            warnNonFatal("persona-create:assignTownResidence", err);
+          }
+        }
       }
       return { status: 200, body: res };
     } catch (err: unknown) {

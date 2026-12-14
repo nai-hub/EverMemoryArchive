@@ -28,6 +28,7 @@ export const KILL_SWITCH_KEYS = [
   "qq_group_observer",
   "world_evolution",
   "dreaming",
+  "image_gen",
   "sse",
 ] as const;
 
@@ -37,6 +38,7 @@ export type TaskBudgetType =
   | "subjective_review"
   | "proactive_candidate"
   | "autonomous_life"
+  | "daily_journal"
   | "recovery";
 
 export interface TaskBudgetCaps {
@@ -72,6 +74,14 @@ export const TASK_BUDGET_CAPS: Record<TaskBudgetType, TaskBudgetCaps> = {
     outputTokens: 8000,
     retrievalTokens: 16000,
     contextItems: 192,
+  },
+  daily_journal: {
+    textAttempts: 2,
+    embeddingAttempts: 0,
+    inputTokens: 16000,
+    outputTokens: 4000,
+    retrievalTokens: 0,
+    contextItems: 4,
   },
   recovery: {
     textAttempts: 0,
@@ -244,6 +254,132 @@ export interface MultiParticipantJointActivityResult {
 }
 
 
+export const WORLD_REGION_IDS = [
+  "town",
+  "snow-mountain",
+  "meadow",
+  "coast",
+  "forest",
+] as const;
+
+export type WorldRegionId = (typeof WORLD_REGION_IDS)[number];
+export type WorldPlaceScope = "residence" | "town_public" | "region_spot";
+export type WorldPlaceSourceType = "builtin" | "preset_unlockable" | "custom";
+export type WorldSlotType = "preset" | "expansion" | "town_lot";
+export type WorldSlotStatus = "locked" | "available" | "occupied";
+
+export interface WorldRegion {
+  regionId: WorldRegionId;
+  name: string;
+  description: string;
+  stylePromptPrefix: string;
+  weatherBias: string;
+  overworldX: number;
+  overworldY: number;
+  sortOrder: number;
+}
+
+export interface WorldSlot {
+  slotId: string;
+  regionId: WorldRegionId;
+  label: string;
+  slotType: WorldSlotType;
+  overworldX: number;
+  overworldY: number;
+  anchorPlaceId: string;
+  presetPlaceId: string | null;
+  occupiedPlaceId: string | null;
+  occupiedByPersonaId: string | null;
+  status: WorldSlotStatus;
+  teaser: string;
+}
+
+export interface PresetUnlockRule {
+  matchActionIds?: string[];
+  matchLocationIds?: string[];
+  bilibiliKeywords?: string[];
+  journalKeywords?: string[];
+  targetCount: number;
+}
+
+export interface PresetPlaceObjectSeed {
+  objectId: string;
+  name: string;
+  description: string;
+  stateText: string;
+}
+
+export interface PresetPlaceActionSeed {
+  actionId: string;
+  title: string;
+  posture: ActorPosture;
+  animId?: string;
+}
+
+export interface PresetPlaceCatalogEntry {
+  placeId: string;
+  slotId: string;
+  regionId: WorldRegionId;
+  scope: WorldPlaceScope;
+  name: string;
+  kind: string;
+  description: string;
+  teaser: string;
+  unlockStoryHint: string;
+  tags: string[];
+  presetObjects: PresetPlaceObjectSeed[];
+  presetActions?: PresetPlaceActionSeed[];
+  unlockRule: PresetUnlockRule;
+}
+
+export interface PersonaExplorationProgressEntry {
+  personaId: string;
+  targetId: string;
+  regionId: WorldRegionId;
+  progressCount: number;
+  targetCount: number;
+  affinityScore: number;
+  lastSignalSource: string;
+  evidenceSummary: string;
+  unlockedAt: number | null;
+  updatedAt: number;
+}
+
+export interface OverworldRegionSummary extends WorldRegion {
+  places: WorldPlace[];
+  slots: WorldSlot[];
+  discoverableSlots: WorldSlot[];
+  affinityScore: number;
+}
+
+export interface OverworldSummary {
+  regions: OverworldRegionSummary[];
+  places: WorldPlace[];
+  slots: WorldSlot[];
+  discoverableSlots: WorldSlot[];
+  explorationProgress: PersonaExplorationProgressEntry[];
+  regionAffinities: Record<WorldRegionId, number>;
+  presetCatalog: PresetPlaceCatalogEntry[];
+}
+
+export interface UnlockOrExpandSlotResult {
+  accepted: boolean;
+  replayed: boolean;
+  reasonCode: string;
+  slot?: WorldSlot;
+  place?: WorldPlace;
+  event?: KernelCommittedEvent;
+  episode?: KernelSharedEpisode;
+  knowledge?: KernelKnowledgeEntry;
+}
+
+export interface AdvanceExplorationResult {
+  skipped: boolean;
+  skipReason?: string;
+  updated: PersonaExplorationProgressEntry[];
+  unlocked: Array<{ slot: WorldSlot; place: WorldPlace }>;
+}
+
 export interface WorldPlace {
   placeId: string;
   name: string;
@@ -251,6 +387,12 @@ export interface WorldPlace {
   description: string;
   isPrivate: boolean;
   connections: string[];
+  regionId?: string;
+  slotId?: string | null;
+  scope?: WorldPlaceScope;
+  ownerPersonaId?: string | null;
+  discoveredBy?: string | null;
+  sourceType?: WorldPlaceSourceType;
 }
 
 export interface DailyPlanItem {
@@ -264,6 +406,8 @@ export interface DailyPlanItem {
   rejectReason?: string;
   executedAt?: number;
   receiptFactToken?: string;
+  commitmentId?: string;
+  notifyOnComplete?: boolean;
 }
 
 export interface DailyPlanRecord {
@@ -275,6 +419,27 @@ export interface DailyPlanRecord {
   source: "llm" | "fallback";
   createdAt: number;
   updatedAt: number;
+}
+
+export type DailyJournalStatus = "planned" | "generating" | "delivered" | "skipped" | "failed";
+
+export interface DailyJournalRecord {
+  personaId: string;
+  dayDate: string;
+  scheduledMinute: number;
+  status: DailyJournalStatus;
+  title: string;
+  storyText: string;
+  imagePrompt: string;
+  imageFile: string;
+  costUsd: number;
+  channelId: string;
+  messageId: string;
+  sourceSummary: string;
+  reason: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  deliveredAtMs: number | null;
 }
 
 export interface CustomWorldAction {
@@ -457,6 +622,7 @@ export interface ExecutionLeaseResult {
 
 export interface KernelSnapshot {
   places: WorldPlace[];
+  minimapLayout?: Record<string, [number, number]>;
   presence: ActorPresence;
   opportunity: DecisionOpportunity;
   objects: WorldObject[];
@@ -474,7 +640,537 @@ export interface KernelSnapshot {
     leased: number;
     needsAttentionActivities: number;
   };
+  regions?: WorldRegion[];
+  slots?: WorldSlot[];
+  discoverableSlots?: WorldSlot[];
+  explorationProgress?: PersonaExplorationProgressEntry[];
+  regionAffinities?: Record<string, number>;
 }
+
+export const DEFAULT_WORLD_REGIONS: WorldRegion[] = [
+  {
+    regionId: "town",
+    name: "星湾小镇",
+    description: "温暖安静的海湾小镇中心，起居小屋、书店与街角店铺彼此相邻。",
+    stylePromptPrefix: "warm coastal-adjacent small town architecture, cozy lantern-lit streets, wooden bookshops and brick houses",
+    weatherBias: "mild",
+    overworldX: 50,
+    overworldY: 52,
+    sortOrder: 0,
+  },
+  {
+    regionId: "snow-mountain",
+    name: "北境雪山",
+    description: "澄澈冷冽的北方雪岭，松林覆雪，夜空格外通透。",
+    stylePromptPrefix: "crisp alpine snow ridge, frosted pine trees, warm cedar cabin lights against clear twilight snow",
+    weatherBias: "snowy",
+    overworldX: 50,
+    overworldY: 16,
+    sortOrder: 1,
+  },
+  {
+    regionId: "meadow",
+    name: "向阳平原",
+    description: "阳光充沛的东侧草坡与花田，微风里带着青草与花香。",
+    stylePromptPrefix: "sunlit rolling wildflower meadow, gentle breeze, pastoral glasshouse and warm golden daylight",
+    weatherBias: "sunny",
+    overworldX: 82,
+    overworldY: 48,
+    sortOrder: 2,
+  },
+  {
+    regionId: "coast",
+    name: "南岸海滨",
+    description: "海风吹拂的南方港湾与灯塔堤岸，日夜都能听见温和的浪声。",
+    stylePromptPrefix: "breezy southern harbor boardwalk, gentle sea mist, weathered wooden pier and lighthouse beacon",
+    weatherBias: "breezy",
+    overworldX: 50,
+    overworldY: 84,
+    sortOrder: 3,
+  },
+  {
+    regionId: "forest",
+    name: "静谧林谷",
+    description: "被高大杉树与苔藓覆盖的西侧林谷，林间隐约延伸着旧电车轨道。",
+    stylePromptPrefix: "quiet moss-carpeted woodland valley, dappled sunlight through tall cedars, vintage forest tram stop",
+    weatherBias: "misty",
+    overworldX: 18,
+    overworldY: 48,
+    sortOrder: 4,
+  },
+];
+
+export const DEFAULT_WORLD_SLOTS: WorldSlot[] = [
+  {
+    slotId: "slot:town-cat-cafe",
+    regionId: "town",
+    label: "街角猫咪咖啡馆",
+    slotType: "preset",
+    overworldX: 44,
+    overworldY: 56,
+    anchorPlaceId: "bookshop",
+    presetPlaceId: "cat-cafe",
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "书店转角飘着烘豆与猫薄荷的气息，似乎快要开张一家小咖啡馆。",
+  },
+  {
+    slotId: "slot:town-bakery",
+    regionId: "town",
+    label: "深夜面包房",
+    slotType: "preset",
+    overworldX: 56,
+    overworldY: 56,
+    anchorPlaceId: "lighthouse-square",
+    presetPlaceId: "midnight-bakery",
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "靠近广场的小巷夜晚常有暖黄灯光和麦香隐约透出。",
+  },
+  {
+    slotId: "slot:town-exp-1",
+    regionId: "town",
+    label: "小镇自由拓展空地",
+    slotType: "expansion",
+    overworldX: 43,
+    overworldY: 47,
+    anchorPlaceId: "home-living-room",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "小镇边缘一处安静的空屋，等待随心意布置成新的去处。",
+  },
+  {
+    slotId: "slot:town-lot-1",
+    regionId: "town",
+    label: "星湾街1号宅基地",
+    slotType: "town_lot",
+    overworldX: 46,
+    overworldY: 49,
+    anchorPlaceId: "lighthouse-square",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "面向广场的小巧单间小屋空位。",
+  },
+  {
+    slotId: "slot:town-lot-2",
+    regionId: "town",
+    label: "星湾街2号宅基地",
+    slotType: "town_lot",
+    overworldX: 54,
+    overworldY: 49,
+    anchorPlaceId: "lighthouse-square",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "紧邻书店与灯塔广场的安静小屋空位。",
+  },
+  {
+    slotId: "slot:town-lot-3",
+    regionId: "town",
+    label: "星湾街3号宅基地",
+    slotType: "town_lot",
+    overworldX: 47,
+    overworldY: 54,
+    anchorPlaceId: "lighthouse-square",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "带有小窗台的街角小屋空位。",
+  },
+  {
+    slotId: "slot:town-lot-4",
+    regionId: "town",
+    label: "星湾街4号宅基地",
+    slotType: "town_lot",
+    overworldX: 53,
+    overworldY: 54,
+    anchorPlaceId: "lighthouse-square",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "背靠微风小巷的温馨小屋空位。",
+  },
+  {
+    slotId: "slot:coast-pier",
+    regionId: "coast",
+    label: "南岸海风栈桥",
+    slotType: "preset",
+    overworldX: 55,
+    overworldY: 88,
+    anchorPlaceId: "lighthouse-square",
+    presetPlaceId: "seaside-pier",
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "顺着灯塔广场向南走，木栈桥正伸向温柔拍岸的海浪。",
+  },
+  {
+    slotId: "slot:coast-exp-1",
+    regionId: "coast",
+    label: "海岸拓展空地",
+    slotType: "expansion",
+    overworldX: 44,
+    overworldY: 86,
+    anchorPlaceId: "lighthouse-square",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "礁石滩旁一块平坦的木台，适合开辟新的海边角落。",
+  },
+  {
+    slotId: "slot:snow-observatory",
+    regionId: "snow-mountain",
+    label: "雪岭观星台",
+    slotType: "preset",
+    overworldX: 50,
+    overworldY: 12,
+    anchorPlaceId: "home-living-room",
+    presetPlaceId: "snow-observatory",
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "听说北境雪山高处有一座能看清银河与初雪的小木屋观星台。",
+  },
+  {
+    slotId: "slot:snow-exp-1",
+    regionId: "snow-mountain",
+    label: "雪山拓展空地",
+    slotType: "expansion",
+    overworldX: 57,
+    overworldY: 19,
+    anchorPlaceId: "snow-observatory",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "松林雪坡上的避风平台，可搭建热饮驿站或雪景小筑。",
+  },
+  {
+    slotId: "slot:meadow-greenhouse",
+    regionId: "meadow",
+    label: "向阳玻璃花房",
+    slotType: "preset",
+    overworldX: 85,
+    overworldY: 44,
+    anchorPlaceId: "balcony",
+    presetPlaceId: "meadow-greenhouse",
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "东边平原的风常带着青草与花香，阳光下好像反光着一座玻璃屋顶。",
+  },
+  {
+    slotId: "slot:meadow-exp-1",
+    regionId: "meadow",
+    label: "平原拓展空地",
+    slotType: "expansion",
+    overworldX: 84,
+    overworldY: 54,
+    anchorPlaceId: "meadow-greenhouse",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "开满野花的缓坡草坪，很适合搭起野餐亭或画架角。",
+  },
+  {
+    slotId: "slot:forest-station",
+    regionId: "forest",
+    label: "林间无人站",
+    slotType: "preset",
+    overworldX: 15,
+    overworldY: 45,
+    anchorPlaceId: "bookshop",
+    presetPlaceId: "forest-station",
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "西侧密林深处偶尔传来旧电车的铃铛声，似乎藏着一座无人小站。",
+  },
+  {
+    slotId: "slot:forest-exp-1",
+    regionId: "forest",
+    label: "林谷拓展空地",
+    slotType: "expansion",
+    overworldX: 20,
+    overworldY: 55,
+    anchorPlaceId: "forest-station",
+    presetPlaceId: null,
+    occupiedPlaceId: null,
+    occupiedByPersonaId: null,
+    status: "available",
+    teaser: "杉树林旁覆着青苔的林间空地，可以开辟成木屋茶亭。",
+  },
+];
+
+export const PRESET_UNLOCKABLE_PLACES: PresetPlaceCatalogEntry[] = [
+  {
+    placeId: "seaside-pier",
+    slotId: "slot:coast-pier",
+    regionId: "coast",
+    scope: "region_spot",
+    name: "海风栈桥",
+    kind: "outdoor",
+    description: "伸向南岸海湾的木质长栈桥，海风带着咸味掠过栏杆，尽头可以望见远处的潮汐线。",
+    teaser: "顺着灯塔广场向南走，木栈桥正伸向温柔拍岸的海浪。",
+    unlockStoryHint: "多次在广场漫步看海或留意海边风物时，会自然走上这条栈桥。",
+    tags: ["海风", "散步", "看海", "黄昏"],
+    presetObjects: [
+      {
+        objectId: "obj:pier-telescope",
+        name: "栈桥望远镜",
+        description: "架在栈桥尽头的黄铜投币望远镜，镜片擦得十分明亮。",
+        stateText: "镜头朝向南方海平线",
+      },
+      {
+        objectId: "obj:pier-lantern",
+        name: "防风渔灯",
+        description: "挂在木桩顶端的铁艺防风玻璃灯，傍晚会亮起暖橘色微光。",
+        stateText: "灯芯安静守候在玻璃罩里",
+      },
+    ],
+    presetActions: [
+      {
+        actionId: "action:watch_tide",
+        title: "在栈桥边听潮看海",
+        posture: "resting",
+        animId: "watch_tide",
+      },
+    ],
+    unlockRule: {
+      matchActionIds: ["action:stroll_square"],
+      matchLocationIds: ["lighthouse-square", "balcony"],
+      bilibiliKeywords: ["海", "浪", "海边", "码头", "渔港", "栈桥", "沙滩"],
+      journalKeywords: ["海", "浪", "灯塔", "海风"],
+      targetCount: 2,
+    },
+  },
+  {
+    placeId: "snow-observatory",
+    slotId: "slot:snow-observatory",
+    regionId: "snow-mountain",
+    scope: "region_spot",
+    name: "雪岭观星台",
+    kind: "outdoor",
+    description: "北境雪山半山腰的木构观星台，屋檐挂着冰晶，屋里生着小火炉，推窗就能看到整片雪夜星空。",
+    teaser: "听说北境雪山高处有一座能看清银河与初雪的小木屋观星台。",
+    unlockStoryHint: "反复记下夜色感想或关注雪景与星空题材时，就会发现通往雪岭的小径。",
+    tags: ["雪景", "星空", "壁炉", "安静"],
+    presetObjects: [
+      {
+        objectId: "obj:snow-fireplace",
+        name: "松木小壁炉",
+        description: "观星台木屋内砌着石砖的小壁炉，散发着干燥温暖的松木香。",
+        stateText: "余烬微暖，炉台干净整洁",
+      },
+      {
+        objectId: "obj:star-chart",
+        name: "铜框星图仪",
+        description: "标注着四季星座轨迹的旋转黄铜星盘。",
+        stateText: "指针正停在冬夜猎户座方向",
+      },
+    ],
+    presetActions: [
+      {
+        actionId: "action:stargaze_snow",
+        title: "在雪岭木屋夜观星象",
+        posture: "resting",
+        animId: "stargaze_snow",
+      },
+    ],
+    unlockRule: {
+      matchActionIds: ["action:journal"],
+      matchLocationIds: ["balcony"],
+      bilibiliKeywords: ["雪", "冰", "滑雪", "冬", "星空", "极光", "观星", "雪山"],
+      journalKeywords: ["雪", "星空", "冰", "冬夜"],
+      targetCount: 2,
+    },
+  },
+  {
+    placeId: "meadow-greenhouse",
+    slotId: "slot:meadow-greenhouse",
+    regionId: "meadow",
+    scope: "region_spot",
+    name: "玻璃花房",
+    kind: "garden",
+    description: "向阳平原边缘通透的拱顶玻璃花房，里面种满了香草、蕨类与四季常开的小花。",
+    teaser: "东边平原的风常带着青草与花香，阳光下好像反光着一座玻璃屋顶。",
+    unlockStoryHint: "经常打理日常角落、照料绿植或关注园艺花草时，便会循着花香找到这座花房。",
+    tags: ["花草", "阳光", "园艺", "治愈"],
+    presetObjects: [
+      {
+        objectId: "obj:watering-can",
+        name: "铜嘴洒水壶",
+        description: "放在花架旁的细长嘴红铜洒水壶。",
+        stateText: "壶身映着玻璃顶棚洒下的阳光",
+      },
+      {
+        objectId: "obj:herb-shelf",
+        name: "香草培育架",
+        description: "摆着迷迭香、薄荷与洋甘菊的三层木架。",
+        stateText: "叶片翠绿饱满，飘着淡淡清香",
+      },
+    ],
+    presetActions: [
+      {
+        actionId: "action:tend_flowers",
+        title: "在玻璃花房修剪浇花",
+        posture: "organizing",
+        animId: "tend_flowers",
+      },
+    ],
+    unlockRule: {
+      matchActionIds: ["action:tidy_room"],
+      matchLocationIds: ["balcony"],
+      bilibiliKeywords: ["花", "草", "园艺", "多肉", "野餐", "草原", "植物", "花房"],
+      journalKeywords: ["花", "绿植", "阳光", "青草"],
+      targetCount: 2,
+    },
+  },
+  {
+    placeId: "forest-station",
+    slotId: "slot:forest-station",
+    regionId: "forest",
+    scope: "region_spot",
+    name: "林间无人站",
+    kind: "outdoor",
+    description: "静谧林谷深处的木质旧电车站台，站牌有些褪色，林风穿过杉树梢时像在低声哼歌。",
+    teaser: "西侧密林深处偶尔传来旧电车的铃铛声，似乎藏着一座无人小站。",
+    unlockStoryHint: "流连书店旅行随笔或对森林铁道产生兴趣时，会在小径尽头遇见这座无人站。",
+    tags: ["森林", "电车", "铁道", "怀旧"],
+    presetObjects: [
+      {
+        objectId: "obj:station-clock",
+        name: "复古站台挂钟",
+        description: "悬在木质雨棚下的双面白色圆盘老挂钟。",
+        stateText: "秒针缓慢而平稳地走动着",
+      },
+      {
+        objectId: "obj:wooden-timetable",
+        name: "木质时刻牌",
+        description: "用粉笔手写着林谷电车班次与沿途站点的小木牌。",
+        stateText: "字迹略微褪色但依然清晰可辨",
+      },
+    ],
+    presetActions: [
+      {
+        actionId: "action:listen_forest",
+        title: "在无人站台静听林风",
+        posture: "resting",
+        animId: "listen_forest",
+      },
+    ],
+    unlockRule: {
+      matchActionIds: ["action:stroll_square"],
+      matchLocationIds: ["bookshop"],
+      bilibiliKeywords: ["森林", "电车", "铁道", "树林", "散步", "火车", "无人站"],
+      journalKeywords: ["森林", "树", "电车", "车站"],
+      targetCount: 2,
+    },
+  },
+  {
+    placeId: "cat-cafe",
+    slotId: "slot:town-cat-cafe",
+    regionId: "town",
+    scope: "town_public",
+    name: "街角猫咪咖啡馆",
+    kind: "shop",
+    description: "书店旁暖融融的小咖啡馆，木地板上卧着几只不怕生的花猫，空气里飘着手冲咖啡香。",
+    teaser: "书店转角飘着烘豆与猫薄荷的气息，似乎快要开张一家小咖啡馆。",
+    unlockStoryHint: "常在书店附近散步泡茶，或关注猫咪与咖啡生活时，会顺路推开这扇木门。",
+    tags: ["猫咪", "咖啡", "治愈", "小镇"],
+    presetObjects: [
+      {
+        objectId: "obj:cat-cushion",
+        name: "窗边猫窝软垫",
+        description: "铺在采光最好的飘窗上的厚实针织猫窝。",
+        stateText: "一只橘白花猫正蜷在上面打盹",
+      },
+      {
+        objectId: "obj:coffee-bar",
+        name: "手冲咖啡吧台",
+        description: "摆着铜壶、磨豆机与手绘菜单的原木吧台。",
+        stateText: "温水壶冒着淡淡白雾，豆香柔和",
+      },
+    ],
+    presetActions: [
+      {
+        actionId: "action:pet_cats",
+        title: "在猫咖喝咖啡撸猫",
+        posture: "resting",
+        animId: "pet_cats",
+      },
+    ],
+    unlockRule: {
+      matchActionIds: ["action:brew_tea"],
+      matchLocationIds: ["bookshop"],
+      bilibiliKeywords: ["猫", "猫咪", "咖啡", "甜点", "下午茶", "猫咖"],
+      journalKeywords: ["猫", "咖啡", "下午茶", "甜点"],
+      targetCount: 2,
+    },
+  },
+  {
+    placeId: "midnight-bakery",
+    slotId: "slot:town-bakery",
+    regionId: "town",
+    scope: "town_public",
+    name: "深夜面包房",
+    kind: "shop",
+    description: "只在暮色后点亮暖黄招牌的小面包房，橱窗里常摆着刚出炉的可颂、贝果和黄油餐包。",
+    teaser: "靠近广场的小巷夜晚常有暖黄灯光和麦香隐约透出。",
+    unlockStoryHint: "喜欢在厨房准备茶点或在夜晚留意烘焙美味时，会被麦香引到这里。",
+    tags: ["面包", "烘焙", "夜宵", "麦香"],
+    presetObjects: [
+      {
+        objectId: "obj:bread-oven",
+        name: "石窑烤炉",
+        description: "砖砌的小型面包窑炉，余温让整间屋子都暖洋洋的。",
+        stateText: "炉门半掩，透出柔和麦香与余温",
+      },
+      {
+        objectId: "obj:pastry-counter",
+        name: "玻璃面包橱窗",
+        description: "垫着牛皮纸的木质分层陈列柜。",
+        stateText: "摆着几盘金黄酥脆的新鲜可颂",
+      },
+    ],
+    presetActions: [
+      {
+        actionId: "action:bake_bread",
+        title: "在面包房闻香挑选面包",
+        posture: "organizing",
+        animId: "bake_bread",
+      },
+    ],
+    unlockRule: {
+      matchActionIds: ["action:brew_tea"],
+      matchLocationIds: ["kitchen", "lighthouse-square"],
+      bilibiliKeywords: ["面包", "烘焙", "蛋糕", "美食", "夜宵", "烤", "甜品"],
+      journalKeywords: ["面包", "点心", "烘焙", "可颂"],
+      targetCount: 2,
+    },
+  },
+];
+
+const DEFAULT_BUILTIN_PLACE_IDS = new Set([
+  "home-living-room",
+  "study-desk",
+  "kitchen",
+  "balcony",
+  "bookshop",
+  "lighthouse-square",
+  "private-storage",
+]);
 
 const DEFAULT_PLACES: WorldPlace[] = [
   {
@@ -484,6 +1180,12 @@ const DEFAULT_PLACES: WorldPlace[] = [
     description: "日常共同生活的客厅，光线柔和，书桌和沙发都在视野内。",
     isPrivate: false,
     connections: ["study-desk", "kitchen", "balcony", "lighthouse-square"],
+    regionId: "town",
+    slotId: null,
+    scope: "residence",
+    ownerPersonaId: null,
+    discoveredBy: null,
+    sourceType: "builtin",
   },
   {
     placeId: "study-desk",
@@ -492,6 +1194,12 @@ const DEFAULT_PLACES: WorldPlace[] = [
     description: "摆着台灯、笔记本和未读完的短篇书。",
     isPrivate: false,
     connections: ["home-living-room"],
+    regionId: "town",
+    slotId: null,
+    scope: "residence",
+    ownerPersonaId: null,
+    discoveredBy: null,
+    sourceType: "builtin",
   },
   {
     placeId: "kitchen",
@@ -500,6 +1208,12 @@ const DEFAULT_PLACES: WorldPlace[] = [
     description: "可以泡茶或准备简单点心的小厨房。",
     isPrivate: false,
     connections: ["home-living-room"],
+    regionId: "town",
+    slotId: null,
+    scope: "residence",
+    ownerPersonaId: null,
+    discoveredBy: null,
+    sourceType: "builtin",
   },
   {
     placeId: "balcony",
@@ -508,6 +1222,12 @@ const DEFAULT_PLACES: WorldPlace[] = [
     description: "通风安静的阳台，能看到街区灯光和天气变化。",
     isPrivate: false,
     connections: ["home-living-room"],
+    regionId: "town",
+    slotId: null,
+    scope: "residence",
+    ownerPersonaId: null,
+    discoveredBy: null,
+    sourceType: "builtin",
   },
   {
     placeId: "lighthouse-square",
@@ -516,6 +1236,12 @@ const DEFAULT_PLACES: WorldPlace[] = [
     description: "街区中心的开放广场，可以散步和观察天气。",
     isPrivate: false,
     connections: ["home-living-room", "bookshop"],
+    regionId: "coast",
+    slotId: null,
+    scope: "town_public",
+    ownerPersonaId: null,
+    discoveredBy: null,
+    sourceType: "builtin",
   },
   {
     placeId: "bookshop",
@@ -524,6 +1250,12 @@ const DEFAULT_PLACES: WorldPlace[] = [
     description: "安静的独立书店，适合挑选下一本想读的书。",
     isPrivate: false,
     connections: ["lighthouse-square"],
+    regionId: "town",
+    slotId: null,
+    scope: "town_public",
+    ownerPersonaId: null,
+    discoveredBy: null,
+    sourceType: "builtin",
   },
   {
     placeId: "private-storage",
@@ -532,6 +1264,12 @@ const DEFAULT_PLACES: WorldPlace[] = [
     description: "受权限隔离的私密空间，不可由模型随意到达或枚举。",
     isPrivate: true,
     connections: ["home-living-room"],
+    regionId: "town",
+    slotId: null,
+    scope: "residence",
+    ownerPersonaId: null,
+    discoveredBy: null,
+    sourceType: "builtin",
   },
 ];
 
@@ -729,6 +1467,36 @@ function escapeXml(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
+const MAX_PUBLIC_WORLD_PLACES = 30;
+const MAX_TOTAL_WORLD_PLACES = 50;
+
+const REGION_AFFINITY_KEYWORDS: Record<WorldRegionId, string[]> = {
+  "snow-mountain": ["雪", "冰", "滑", "冬", "寒", "星空", "极光", "观星", "snow", "ski", "ice"],
+  coast: ["海", "湾", "滩", "港", "浪", "灯塔", "栈桥", "潮", "码头", "coast", "sea", "beach", "pier"],
+  forest: ["林", "森", "木", "电车", "树", "铁道", "无人站", "forest", "wood", "tram"],
+  meadow: ["花", "草", "原", "田", "绿植", "花房", "园艺", "阳光", "meadow", "flower", "greenhouse"],
+  town: ["镇", "书店", "咖啡", "面包", "猫", "客厅", "书房", "广场", "town", "bookshop", "cafe", "bakery"],
+};
+
+function normalizeRegionId(raw: unknown): WorldRegionId {
+  if (typeof raw === "string" && (WORLD_REGION_IDS as readonly string[]).includes(raw)) {
+    return raw as WorldRegionId;
+  }
+  return "town";
+}
+
+function inferRegionIdFromText(name: string, fallbackId = ""): WorldRegionId {
+  const match = (text: string): WorldRegionId | null => {
+    if (!text) return null;
+    if (/(雪|冰|滑|snow|ski|ice)/i.test(text)) return "snow-mountain";
+    if (/(海|湾|滩|港|coast|sea|beach|pier|harbor)/i.test(text)) return "coast";
+    if (/(林|森|木|电车|forest|wood|tram|station)/i.test(text)) return "forest";
+    if (/(花|草|原|田|meadow|flower|field|greenhouse)/i.test(text)) return "meadow";
+    return null;
+  };
+  return match(name) ?? match(fallbackId) ?? "town";
+}
+
 export class EmaBetaWorldKernelStore {
   private readonly db: DatabaseSync;
   private readonly invalidationListeners = new Set<(hint: KernelInvalidationHint) => void>();
@@ -750,10 +1518,19 @@ export class EmaBetaWorldKernelStore {
     for (const ddl of [
       "ALTER TABLE proactive_preferences ADD COLUMN awaiting_reply INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE proactive_preferences ADD COLUMN last_sent_at_ms INTEGER",
+      "ALTER TABLE world_places ADD COLUMN region_id TEXT NOT NULL DEFAULT 'town'",
+      "ALTER TABLE world_places ADD COLUMN slot_id TEXT",
+      "ALTER TABLE world_places ADD COLUMN scope TEXT NOT NULL DEFAULT 'town_public'",
+      "ALTER TABLE world_places ADD COLUMN owner_persona_id TEXT",
+      "ALTER TABLE world_places ADD COLUMN discovered_by TEXT",
+      "ALTER TABLE world_places ADD COLUMN source_type TEXT NOT NULL DEFAULT 'builtin'",
     ]) {
       try { this.db.exec(ddl); } catch {}
     }
+    this.seedDefaultRegions();
+    this.seedDefaultSlots();
     this.seedDefaultPlaces();
+    this.backfillWorldModel();
     this.seedDefaultObjects();
   }
 
@@ -763,13 +1540,59 @@ export class EmaBetaWorldKernelStore {
 
   private initSchema(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS world_regions (
+        region_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        style_prompt_prefix TEXT NOT NULL,
+        weather_bias TEXT NOT NULL,
+        overworld_x REAL NOT NULL,
+        overworld_y REAL NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS world_slots (
+        slot_id TEXT PRIMARY KEY,
+        region_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        slot_type TEXT NOT NULL,
+        overworld_x REAL NOT NULL,
+        overworld_y REAL NOT NULL,
+        anchor_place_id TEXT NOT NULL,
+        preset_place_id TEXT,
+        occupied_place_id TEXT,
+        occupied_by_persona_id TEXT,
+        status TEXT NOT NULL,
+        teaser TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE TABLE IF NOT EXISTS persona_exploration_progress (
+        persona_id TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        region_id TEXT NOT NULL,
+        progress_count INTEGER NOT NULL DEFAULT 0,
+        target_count INTEGER NOT NULL DEFAULT 1,
+        affinity_score REAL NOT NULL DEFAULT 0,
+        last_signal_source TEXT NOT NULL DEFAULT '',
+        evidence_summary TEXT NOT NULL DEFAULT '',
+        unlocked_at INTEGER,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (persona_id, target_id)
+      );
+
       CREATE TABLE IF NOT EXISTS world_places (
         place_id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         kind TEXT NOT NULL,
         description TEXT NOT NULL,
         is_private INTEGER NOT NULL DEFAULT 0,
-        connections_json TEXT NOT NULL
+        connections_json TEXT NOT NULL,
+        region_id TEXT NOT NULL DEFAULT 'town',
+        slot_id TEXT,
+        scope TEXT NOT NULL DEFAULT 'town_public',
+        owner_persona_id TEXT,
+        discovered_by TEXT,
+        source_type TEXT NOT NULL DEFAULT 'builtin'
       );
 
       CREATE TABLE IF NOT EXISTS world_objects (
@@ -994,13 +1817,80 @@ export class EmaBetaWorldKernelStore {
         shadow_only INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS daily_journals (
+        persona_id TEXT NOT NULL,
+        day_date TEXT NOT NULL,
+        scheduled_minute INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        story_text TEXT NOT NULL DEFAULT '',
+        image_prompt TEXT NOT NULL DEFAULT '',
+        image_file TEXT NOT NULL DEFAULT '',
+        cost_usd REAL NOT NULL DEFAULT 0,
+        channel_id TEXT NOT NULL DEFAULT '',
+        message_id TEXT NOT NULL DEFAULT '',
+        source_summary TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        delivered_at_ms INTEGER,
+        PRIMARY KEY (persona_id, day_date)
+      );
     `);
+  }
+
+  private seedDefaultRegions(): void {
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO world_regions (
+        region_id, name, description, style_prompt_prefix, weather_bias, overworld_x, overworld_y, sort_order
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of DEFAULT_WORLD_REGIONS) {
+      stmt.run(
+        r.regionId,
+        r.name,
+        r.description,
+        r.stylePromptPrefix,
+        r.weatherBias,
+        r.overworldX,
+        r.overworldY,
+        r.sortOrder,
+      );
+    }
+  }
+
+  private seedDefaultSlots(): void {
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO world_slots (
+        slot_id, region_id, label, slot_type, overworld_x, overworld_y,
+        anchor_place_id, preset_place_id, occupied_place_id, occupied_by_persona_id, status, teaser
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const s of DEFAULT_WORLD_SLOTS) {
+      stmt.run(
+        s.slotId,
+        s.regionId,
+        s.label,
+        s.slotType,
+        s.overworldX,
+        s.overworldY,
+        s.anchorPlaceId,
+        s.presetPlaceId,
+        s.occupiedPlaceId,
+        s.occupiedByPersonaId,
+        s.status,
+        s.teaser,
+      );
+    }
   }
 
   private seedDefaultPlaces(): void {
     const stmt = this.db.prepare(`
-      INSERT OR IGNORE INTO world_places (place_id, name, kind, description, is_private, connections_json)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO world_places (
+        place_id, name, kind, description, is_private, connections_json,
+        region_id, slot_id, scope, owner_persona_id, discovered_by, source_type
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const p of DEFAULT_PLACES) {
       stmt.run(
@@ -1010,8 +1900,73 @@ export class EmaBetaWorldKernelStore {
         p.description,
         p.isPrivate ? 1 : 0,
         JSON.stringify(p.connections),
+        p.regionId ?? "town",
+        p.slotId ?? null,
+        p.scope ?? "town_public",
+        p.ownerPersonaId ?? null,
+        p.discoveredBy ?? null,
+        p.sourceType ?? "builtin",
       );
     }
+  }
+
+  private backfillWorldModel(): void {
+    this.runInTx(() => {
+      // Backfill 7 default places cleanly without touching connections_json or owner_persona_id.
+      this.db
+        .prepare(
+          `UPDATE world_places
+           SET region_id = 'town', scope = 'residence', source_type = 'builtin'
+           WHERE place_id IN ('home-living-room', 'study-desk', 'kitchen', 'balcony')`,
+        )
+        .run();
+      this.db
+        .prepare(
+          `UPDATE world_places
+           SET region_id = 'town', scope = 'town_public', source_type = 'builtin'
+           WHERE place_id = 'bookshop'`,
+        )
+        .run();
+      this.db
+        .prepare(
+          `UPDATE world_places
+           SET region_id = 'coast', scope = 'town_public', source_type = 'builtin'
+           WHERE place_id = 'lighthouse-square'`,
+        )
+        .run();
+      this.db
+        .prepare(
+          `UPDATE world_places
+           SET region_id = 'town', scope = 'residence', source_type = 'builtin', is_private = 1
+           WHERE place_id = 'private-storage'`,
+        )
+        .run();
+
+      // Migrate legacy user custom places idempotently while preserving connections_json and minimap_layout.
+      const legacyCustomRows = this.db
+        .prepare(
+          `SELECT place_id, name FROM world_places
+           WHERE place_id NOT IN (
+             'home-living-room', 'study-desk', 'kitchen', 'balcony',
+             'bookshop', 'lighthouse-square', 'private-storage'
+           )
+             AND source_type = 'builtin'
+             AND slot_id IS NULL`,
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      const updateLegacyStmt = this.db.prepare(
+        `UPDATE world_places
+         SET source_type = 'custom', scope = 'region_spot', region_id = ?
+         WHERE place_id = ?`,
+      );
+      for (const row of legacyCustomRows) {
+        const placeId = String(row.place_id);
+        const name = String(row.name || "");
+        const inferredRegion = inferRegionIdFromText(name, placeId);
+        updateLegacyStmt.run(inferredRegion, placeId);
+      }
+    });
   }
 
   private seedDefaultObjects(): void {
@@ -1119,23 +2074,255 @@ export class EmaBetaWorldKernelStore {
     return nextRevision;
   }
 
-  listPlaces(options?: { includePrivate?: boolean }): WorldPlace[] {
-    const includePrivate = options?.includePrivate ?? false;
+  private mapPlace(r: Record<string, unknown>): WorldPlace {
+    return {
+      placeId: String(r.place_id),
+      name: String(r.name),
+      kind: String(r.kind),
+      description: String(r.description),
+      isPrivate: Number(r.is_private) === 1,
+      connections: JSON.parse(String(r.connections_json || "[]")) as string[],
+      regionId: normalizeRegionId(r.region_id),
+      slotId: r.slot_id !== null && r.slot_id !== undefined ? String(r.slot_id) : null,
+      scope: (r.scope ? String(r.scope) : "town_public") as WorldPlaceScope,
+      ownerPersonaId:
+        r.owner_persona_id !== null && r.owner_persona_id !== undefined
+          ? String(r.owner_persona_id)
+          : null,
+      discoveredBy:
+        r.discovered_by !== null && r.discovered_by !== undefined
+          ? String(r.discovered_by)
+          : null,
+      sourceType: (r.source_type ? String(r.source_type) : "builtin") as WorldPlaceSourceType,
+    };
+  }
+
+  private mapRegion(r: Record<string, unknown>): WorldRegion {
+    return {
+      regionId: normalizeRegionId(r.region_id),
+      name: String(r.name),
+      description: String(r.description),
+      stylePromptPrefix: String(r.style_prompt_prefix),
+      weatherBias: String(r.weather_bias),
+      overworldX: Number(r.overworld_x),
+      overworldY: Number(r.overworld_y),
+      sortOrder: Number(r.sort_order ?? 0),
+    };
+  }
+
+  private mapSlot(r: Record<string, unknown>): WorldSlot {
+    return {
+      slotId: String(r.slot_id),
+      regionId: normalizeRegionId(r.region_id),
+      label: String(r.label),
+      slotType: String(r.slot_type) as WorldSlotType,
+      overworldX: Number(r.overworld_x),
+      overworldY: Number(r.overworld_y),
+      anchorPlaceId: String(r.anchor_place_id),
+      presetPlaceId:
+        r.preset_place_id !== null && r.preset_place_id !== undefined
+          ? String(r.preset_place_id)
+          : null,
+      occupiedPlaceId:
+        r.occupied_place_id !== null && r.occupied_place_id !== undefined
+          ? String(r.occupied_place_id)
+          : null,
+      occupiedByPersonaId:
+        r.occupied_by_persona_id !== null && r.occupied_by_persona_id !== undefined
+          ? String(r.occupied_by_persona_id)
+          : null,
+      status: String(r.status) as WorldSlotStatus,
+      teaser: String(r.teaser ?? ""),
+    };
+  }
+
+  private mapExplorationProgress(r: Record<string, unknown>): PersonaExplorationProgressEntry {
+    return {
+      personaId: String(r.persona_id),
+      targetId: String(r.target_id),
+      regionId: normalizeRegionId(r.region_id),
+      progressCount: Number(r.progress_count ?? 0),
+      targetCount: Number(r.target_count ?? 1),
+      affinityScore: Number(r.affinity_score ?? 0),
+      lastSignalSource: String(r.last_signal_source ?? ""),
+      evidenceSummary: String(r.evidence_summary ?? ""),
+      unlockedAt:
+        r.unlocked_at !== null && r.unlocked_at !== undefined ? Number(r.unlocked_at) : null,
+      updatedAt: Number(r.updated_at ?? 0),
+    };
+  }
+
+  listRegions(): WorldRegion[] {
     const rows = this.db
-      .prepare(
-        `SELECT place_id, name, kind, description, is_private, connections_json FROM world_places ORDER BY place_id`,
-      )
+      .prepare(`SELECT * FROM world_regions ORDER BY sort_order ASC, region_id ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRegion(r));
+  }
+
+  listSlots(options?: { regionId?: WorldRegionId; slotType?: WorldSlotType; status?: WorldSlotStatus }): WorldSlot[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM world_slots ORDER BY region_id ASC, slot_id ASC`)
       .all() as Array<Record<string, unknown>>;
     return rows
-      .filter((r) => includePrivate || Number(r.is_private) === 0)
-      .map((r) => ({
-        placeId: String(r.place_id),
-        name: String(r.name),
-        kind: String(r.kind),
-        description: String(r.description),
-        isPrivate: Number(r.is_private) === 1,
-        connections: JSON.parse(String(r.connections_json)) as string[],
-      }));
+      .map((r) => this.mapSlot(r))
+      .filter((s) => (!options?.regionId || s.regionId === options.regionId))
+      .filter((s) => (!options?.slotType || s.slotType === options.slotType))
+      .filter((s) => (!options?.status || s.status === options.status));
+  }
+
+  listDiscoverableSlots(regionId?: WorldRegionId): WorldSlot[] {
+    return this.listSlots({ regionId, status: "available" }).filter(
+      (s) => s.slotType !== "town_lot",
+    );
+  }
+
+  listExplorationProgress(personaId: string): PersonaExplorationProgressEntry[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM persona_exploration_progress
+         WHERE persona_id = ?
+         ORDER BY updated_at DESC, target_id ASC`,
+      )
+      .all(personaId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapExplorationProgress(r));
+  }
+
+  listPlaces(options?: { includePrivate?: boolean; personaId?: string; regionId?: WorldRegionId }): WorldPlace[] {
+    const includePrivate = options?.includePrivate ?? false;
+    const personaId = options?.personaId;
+    const regionId = options?.regionId;
+    const rows = this.db
+      .prepare(`SELECT * FROM world_places ORDER BY place_id`)
+      .all() as Array<Record<string, unknown>>;
+    const allPlaces = rows.map((r) => this.mapPlace(r));
+    const isVisibleToViewer = (p: WorldPlace): boolean => {
+      if (!includePrivate && p.isPrivate) return false;
+      if (personaId !== undefined) {
+        if (p.scope === "residence" && p.ownerPersonaId && p.ownerPersonaId !== personaId) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const visibleIds = new Set(allPlaces.filter(isVisibleToViewer).map((p) => p.placeId));
+    return allPlaces
+      .filter((p) => visibleIds.has(p.placeId))
+      .filter((p) => !regionId || p.regionId === regionId)
+      .map((p) =>
+        personaId !== undefined
+          ? { ...p, connections: p.connections.filter((cid) => visibleIds.has(cid)) }
+          : p,
+      );
+  }
+
+  resolvePlaceHintToCandidatePlaces(personaId: string, placeHint: string): WorldPlace[] {
+    const cleanHint = sanitizeBoundedNote(placeHint, 120);
+    const hint = cleanHint.toLowerCase();
+    if (!hint) return [];
+
+    const safePlaces = this.listPlaces({ personaId }).filter((p) => {
+      if (p.isPrivate || p.placeId === "private-storage") return false;
+      if (p.scope === "residence" && p.ownerPersonaId && p.ownerPersonaId !== personaId) {
+        return false;
+      }
+      if (p.placeId.startsWith("residence-")) {
+        if (p.ownerPersonaId && p.ownerPersonaId !== personaId) return false;
+        if (!p.ownerPersonaId && p.placeId !== `residence-${personaId}`) return false;
+      }
+      return true;
+    });
+
+    if (/^(?:private-storage|residence-[a-z0-9-]+)$/i.test(hint)) {
+      const exactOnly = safePlaces.filter((p) => p.placeId.toLowerCase() === hint);
+      return exactOnly;
+    }
+
+    const isSnowHint = /(雪|冰|冬|寒|观星|极光|snow|ice|winter|ski)/i.test(hint);
+    const isCoastHint = /(海|湾|滩|港|浪|潮|码头|栈桥|灯塔|coast|sea|beach|pier|harbor|lighthouse)/i.test(hint);
+    const isMeadowHint = /(花|草|原|田|园艺|花房|meadow|flower|greenhouse|garden)/i.test(hint);
+    const isForestHint = /(林|森|树|电车|铁道|无人站|forest|wood|tram)/i.test(hint);
+    const isBookHint = /(书|书店|阅读|book|bookshop|read)/i.test(hint);
+    const isOutdoorSceneryHint =
+      /(outdoor_scenery|outdoor|scenery|风景|看海|散步|户外|出门|逛逛|兜风|吹风|walk|stroll|view)/i.test(hint);
+    const isKitchenHint = /(厨房|茶|点心|喝茶|做饭|咖啡|面包|kitchen|tea|cafe|bakery)/i.test(hint);
+    const isBalconyHint = /(阳台|风铃|藤椅|balcony)/i.test(hint);
+    const isHomeHint = /(客厅|家里|回家|小屋|living|home|residence)/i.test(hint);
+    const isStudyHint = /(书房|书桌|手账|study|desk)/i.test(hint);
+
+    const scopeOrder = (p: WorldPlace): number => {
+      if (p.scope === "region_spot") return 0;
+      if (p.scope === "town_public") return 1;
+      return 2;
+    };
+
+    const scored: Array<{ place: WorldPlace; score: number }> = [];
+    for (const p of safePlaces) {
+      let score = 0;
+      const pidLower = p.placeId.toLowerCase();
+      const nameLower = p.name.toLowerCase();
+      const descLower = p.description.toLowerCase();
+      const regionLower = (p.regionId || "").toLowerCase();
+      const combined = `${p.placeId} ${p.name} ${p.description}`;
+
+      if (pidLower === hint) score += 1000;
+      if (nameLower === hint) score += 500;
+      if (regionLower && regionLower === hint) score += 260;
+      if (pidLower.includes(hint)) score += 120;
+      if (nameLower.includes(hint)) score += 100;
+      if (descLower.includes(hint)) score += 40;
+
+      if (isSnowHint) {
+        if (p.regionId === "snow-mountain") score += 220;
+      }
+      if (isCoastHint) {
+        if (p.regionId === "coast") score += 220;
+        if (p.scope === "region_spot" && p.regionId === "coast") score += 30;
+      }
+      if (isMeadowHint) {
+        if (p.regionId === "meadow") score += 220;
+      }
+      if (isForestHint) {
+        if (p.regionId === "forest") score += 220;
+      }
+      if (isBookHint) {
+        if (p.placeId === "bookshop") score += 260;
+        else if (p.placeId === "study-desk") score += 120;
+        else if (/(书|读|book|read)/i.test(combined)) score += 80;
+      }
+      if (isOutdoorSceneryHint) {
+        if (p.scope === "region_spot") score += 200;
+        else if (p.placeId === "lighthouse-square") score += 180;
+        else if (p.placeId === "balcony" || p.kind === "outdoor_home" || p.kind === "outdoor") score += 150;
+      }
+      if (isKitchenHint) {
+        if (p.placeId === "kitchen") score += 220;
+        if (/(厨房|茶|点心|咖啡|面包|kitchen|tea|cafe|bakery)/i.test(combined)) score += 80;
+      }
+      if (isBalconyHint && p.placeId === "balcony") {
+        score += 220;
+      }
+      if (isHomeHint) {
+        if (p.placeId === `residence-${personaId}`) score += 240;
+        else if (p.placeId === "home-living-room") score += 200;
+      }
+      if (isStudyHint && p.placeId === "study-desk") {
+        score += 220;
+      }
+
+      if (score > 0) {
+        scored.push({ place: p, score });
+      }
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const sa = scopeOrder(a.place);
+      const sb = scopeOrder(b.place);
+      if (sa !== sb) return sa - sb;
+      return a.place.placeId.localeCompare(b.place.placeId);
+    });
+
+    return scored.map((entry) => entry.place);
   }
 
   getMeta(key: string): string | null {
@@ -1156,19 +2343,10 @@ export class EmaBetaWorldKernelStore {
 
   getPlace(placeId: string): WorldPlace | null {
     const row = this.db
-      .prepare(
-        `SELECT place_id, name, kind, description, is_private, connections_json FROM world_places WHERE place_id = ?`,
-      )
+      .prepare(`SELECT * FROM world_places WHERE place_id = ?`)
       .get(placeId) as Record<string, unknown> | undefined;
     if (!row) return null;
-    return {
-      placeId: String(row.place_id),
-      name: String(row.name),
-      kind: String(row.kind),
-      description: String(row.description),
-      isPrivate: Number(row.is_private) === 1,
-      connections: JSON.parse(String(row.connections_json)) as string[],
-    };
+    return this.mapPlace(row);
   }
 
   private mapObject(row: Record<string, unknown>): WorldObject {
@@ -1220,6 +2398,8 @@ export class EmaBetaWorldKernelStore {
       placeId?: string;
       actionId?: string;
       note?: string;
+      commitmentId?: string;
+      notifyOnComplete?: boolean;
     }>,
     metadata?: { model?: string; source?: "llm" | "fallback"; replace?: boolean },
   ): DailyPlanRecord {
@@ -1230,7 +2410,7 @@ export class EmaBetaWorldKernelStore {
       }
 
       const publicPlaces = new Map(
-        this.listPlaces().map((pl) => [pl.placeId, pl]),
+        this.listPlaces({ personaId }).map((pl) => [pl.placeId, pl]),
       );
       const customActions = new Map(
         this.listCustomActions().map((ca) => [ca.actionId, ca]),
@@ -1249,6 +2429,9 @@ export class EmaBetaWorldKernelStore {
         const mm = String(rawMin % 60).padStart(2, "0");
         const timeLabel = hh + ":" + mm;
         const note = sanitizeBoundedNote(raw.note, 100) || actionId;
+        const commitmentId = sanitizeBoundedNote(raw.commitmentId, 120);
+        const notifyOnComplete =
+          typeof raw.notifyOnComplete === "boolean" ? raw.notifyOnComplete : undefined;
 
         let status: DailyPlanItem["status"] = "pending";
         let rejectReason: string | undefined;
@@ -1295,6 +2478,8 @@ export class EmaBetaWorldKernelStore {
           note,
           status,
           ...(rejectReason ? { rejectReason } : {}),
+          ...(commitmentId ? { commitmentId } : {}),
+          ...(notifyOnComplete !== undefined ? { notifyOnComplete } : {}),
         });
       }
 
@@ -1375,6 +2560,228 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
+  private mapDailyJournal(r: Record<string, unknown>): DailyJournalRecord {
+    return {
+      personaId: String(r.persona_id),
+      dayDate: String(r.day_date),
+      scheduledMinute: Number(r.scheduled_minute),
+      status: String(r.status) as DailyJournalStatus,
+      title: String(r.title || ""),
+      storyText: String(r.story_text || ""),
+      imagePrompt: String(r.image_prompt || ""),
+      imageFile: String(r.image_file || ""),
+      costUsd: Number(r.cost_usd || 0),
+      channelId: String(r.channel_id || ""),
+      messageId: String(r.message_id || ""),
+      sourceSummary: String(r.source_summary || ""),
+      reason: String(r.reason || ""),
+      createdAtMs: Number(r.created_at_ms),
+      updatedAtMs: Number(r.updated_at_ms),
+      deliveredAtMs:
+        r.delivered_at_ms !== null && r.delivered_at_ms !== undefined
+          ? Number(r.delivered_at_ms)
+          : null,
+    };
+  }
+
+  getDailyJournal(personaId: string, dayDate: string): DailyJournalRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM daily_journals WHERE persona_id = ? AND day_date = ?`)
+      .get(personaId, dayDate) as Record<string, unknown> | undefined;
+    return row ? this.mapDailyJournal(row) : null;
+  }
+
+  listDailyJournals(personaId: string, limit = 14): DailyJournalRecord[] {
+    const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM daily_journals WHERE persona_id = ? ORDER BY day_date DESC LIMIT ?`,
+      )
+      .all(personaId, boundedLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDailyJournal(r));
+  }
+
+  upsertDailyJournalSchedule(
+    personaId: string,
+    dayDate: string,
+    scheduledMinute: number,
+    reason = "",
+    nowMs = Date.now(),
+  ): DailyJournalRecord {
+    const clampedMin = Math.max(0, Math.min(1439, Math.round(scheduledMinute)));
+    return this.runInTx(() => {
+      const existing = this.getDailyJournal(personaId, dayDate);
+      if (existing) {
+        if (existing.status === "generating" || existing.status === "delivered") {
+          return existing;
+        }
+        const nextReason = reason.trim() || existing.reason;
+        this.db
+          .prepare(
+            `UPDATE daily_journals
+             SET scheduled_minute = ?, reason = ?, updated_at_ms = ?
+             WHERE persona_id = ? AND day_date = ?`,
+          )
+          .run(clampedMin, nextReason, nowMs, personaId, dayDate);
+        return this.getDailyJournal(personaId, dayDate)!;
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO daily_journals (
+             persona_id, day_date, scheduled_minute, status, reason, created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, 'planned', ?, ?, ?)`,
+        )
+        .run(personaId, dayDate, clampedMin, reason.trim(), nowMs, nowMs);
+      return this.getDailyJournal(personaId, dayDate)!;
+    });
+  }
+
+  claimDailyJournalExecution(
+    personaId: string,
+    dayDate: string,
+    nowMs = Date.now(),
+  ): { claimed: boolean; record: DailyJournalRecord | null; reason?: string } {
+    return this.runInTx(() => {
+      const existing = this.getDailyJournal(personaId, dayDate);
+      if (existing) {
+        if (existing.status === "delivered") {
+          return { claimed: false, record: existing, reason: "already_delivered_today" };
+        }
+        if (
+          existing.status === "generating" &&
+          nowMs - existing.updatedAtMs < 10 * 60_000
+        ) {
+          return { claimed: false, record: existing, reason: "already_generating" };
+        }
+        this.db
+          .prepare(
+            `UPDATE daily_journals
+             SET status = 'generating', reason = '', updated_at_ms = ?
+             WHERE persona_id = ? AND day_date = ?`,
+          )
+          .run(nowMs, personaId, dayDate);
+        return { claimed: true, record: this.getDailyJournal(personaId, dayDate) };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO daily_journals (
+             persona_id, day_date, scheduled_minute, status, created_at_ms, updated_at_ms
+           ) VALUES (?, ?, 1200, 'generating', ?, ?)`,
+        )
+        .run(personaId, dayDate, nowMs, nowMs);
+      return { claimed: true, record: this.getDailyJournal(personaId, dayDate) };
+    });
+  }
+
+  completeDailyJournal(
+    personaId: string,
+    dayDate: string,
+    patch: {
+      title: string;
+      storyText: string;
+      imagePrompt: string;
+      imageFile: string;
+      costUsd: number;
+      channelId: string;
+      messageId: string;
+      sourceSummary: string;
+      deliveredAtMs: number;
+    },
+  ): DailyJournalRecord | null {
+    return this.runInTx(() => {
+      const existing = this.getDailyJournal(personaId, dayDate);
+      if (!existing) return null;
+      const deliveredAtMs = Math.floor(patch.deliveredAtMs);
+      this.db
+        .prepare(
+          `UPDATE daily_journals
+           SET status = 'delivered',
+               title = ?,
+               story_text = ?,
+               image_prompt = ?,
+               image_file = ?,
+               cost_usd = ?,
+               channel_id = ?,
+               message_id = ?,
+               source_summary = ?,
+               reason = '',
+               updated_at_ms = ?,
+               delivered_at_ms = ?
+           WHERE persona_id = ? AND day_date = ?`,
+        )
+        .run(
+          patch.title,
+          patch.storyText,
+          patch.imagePrompt,
+          patch.imageFile,
+          Number.isFinite(patch.costUsd) ? Math.max(0, patch.costUsd) : 0,
+          patch.channelId,
+          patch.messageId,
+          patch.sourceSummary,
+          deliveredAtMs,
+          deliveredAtMs,
+          personaId,
+          dayDate,
+        );
+      const presence = this.ensurePresence(personaId);
+      this.queueInvalidation(personaId, presence.factToken, "daily_journal_delivered");
+      return this.getDailyJournal(personaId, dayDate);
+    });
+  }
+
+  failDailyJournal(
+    personaId: string,
+    dayDate: string,
+    status: "failed" | "skipped",
+    reason: string,
+    extra?: {
+      title?: string;
+      storyText?: string;
+      imagePrompt?: string;
+      imageFile?: string;
+      costUsd?: number;
+    },
+  ): DailyJournalRecord | null {
+    return this.runInTx(() => {
+      const existing = this.getDailyJournal(personaId, dayDate);
+      if (!existing) return null;
+      if (existing.status === "delivered") {
+        return existing;
+      }
+      const now = Date.now();
+      this.db
+        .prepare(
+          `UPDATE daily_journals
+           SET status = ?,
+               reason = ?,
+               title = COALESCE(?, title),
+               story_text = COALESCE(?, story_text),
+               image_prompt = COALESCE(?, image_prompt),
+               image_file = COALESCE(?, image_file),
+               cost_usd = COALESCE(?, cost_usd),
+               updated_at_ms = ?
+           WHERE persona_id = ? AND day_date = ? AND status != 'delivered'`,
+        )
+        .run(
+          status,
+          reason,
+          extra?.title ?? null,
+          extra?.storyText ?? null,
+          extra?.imagePrompt ?? null,
+          extra?.imageFile ?? null,
+          extra?.costUsd !== undefined && Number.isFinite(extra.costUsd)
+            ? Math.max(0, extra.costUsd)
+            : null,
+          now,
+          personaId,
+          dayDate,
+        );
+      return this.getDailyJournal(personaId, dayDate);
+    });
+  }
+
   listCustomActions(): CustomWorldAction[] {
     const rows = this.db
       .prepare(`SELECT * FROM custom_world_actions ORDER BY created_at ASC, action_id ASC`)
@@ -1396,6 +2803,12 @@ export class EmaBetaWorldKernelStore {
     description: string;
     connections?: string[];
     isPrivate?: boolean;
+    regionId?: WorldRegionId | string;
+    slotId?: string | null;
+    scope?: WorldPlaceScope;
+    ownerPersonaId?: string | null;
+    discoveredBy?: string | null;
+    sourceType?: WorldPlaceSourceType;
   }): WorldPlace {
     const placeId = input.placeId.trim();
     if (!placeId || !/^[a-z0-9-]+$/.test(placeId)) {
@@ -1406,40 +2819,1135 @@ export class EmaBetaWorldKernelStore {
       throw new Error("FORBIDDEN_PRIVATE_PLACE");
     }
     const connections = Array.from(
-      new Set((input.connections && input.connections.length ? input.connections : ["home-living-room"]).map((c) => c.trim()).filter(Boolean)),
+      new Set(
+        (input.connections && input.connections.length ? input.connections : ["home-living-room"])
+          .map((c) => c.trim())
+          .filter((c) => Boolean(c) && c !== placeId),
+      ),
     );
+    for (const cid of connections) {
+      const target = this.getPlace(cid);
+      if (cid === "private-storage" || target?.isPrivate) {
+        throw new Error("FORBIDDEN_PRIVATE_PLACE");
+      }
+    }
+    const cleanName = input.name.trim().slice(0, 60);
+    const regionId: WorldRegionId =
+      input.regionId !== undefined
+        ? normalizeRegionId(input.regionId)
+        : existing?.regionId !== undefined
+          ? normalizeRegionId(existing.regionId)
+          : inferRegionIdFromText(cleanName, placeId);
+    const slotId = input.slotId !== undefined ? input.slotId : (existing?.slotId ?? null);
+    const scope: WorldPlaceScope =
+      input.scope ??
+      existing?.scope ??
+      (DEFAULT_BUILTIN_PLACE_IDS.has(placeId)
+        ? placeId === "bookshop" || placeId === "lighthouse-square"
+          ? "town_public"
+          : "residence"
+        : "region_spot");
+    const ownerPersonaId =
+      input.ownerPersonaId !== undefined
+        ? input.ownerPersonaId
+        : (existing?.ownerPersonaId ?? null);
+    const discoveredBy =
+      input.discoveredBy !== undefined ? input.discoveredBy : (existing?.discoveredBy ?? null);
+    const sourceType: WorldPlaceSourceType =
+      input.sourceType ??
+      existing?.sourceType ??
+      (DEFAULT_BUILTIN_PLACE_IDS.has(placeId) ? "builtin" : "custom");
+
     this.runInTx(() => {
       this.db
         .prepare(
-          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO world_places (
+             place_id, name, kind, description, is_private, connections_json,
+             region_id, slot_id, scope, owner_persona_id, discovered_by, source_type
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(place_id) DO UPDATE SET
              name = excluded.name,
              kind = excluded.kind,
              description = excluded.description,
-             connections_json = excluded.connections_json`,
+             connections_json = excluded.connections_json,
+             region_id = excluded.region_id,
+             slot_id = excluded.slot_id,
+             scope = excluded.scope,
+             owner_persona_id = excluded.owner_persona_id,
+             discovered_by = excluded.discovered_by,
+             source_type = excluded.source_type`,
         )
         .run(
           placeId,
-          input.name.trim().slice(0, 60),
+          cleanName,
           (input.kind || "outdoor").trim().slice(0, 40),
           input.description.trim().slice(0, 220),
-          input.isPrivate ? 1 : 0,
+          0,
           JSON.stringify(connections),
+          regionId,
+          slotId,
+          scope,
+          ownerPersonaId,
+          discoveredBy,
+          sourceType,
         );
-      if (!input.isPrivate) {
-        for (const neighborId of connections) {
-          const neighbor = this.getPlace(neighborId);
-          if (neighbor && !neighbor.isPrivate && !neighbor.connections.includes(placeId)) {
-            const nextConns = [...neighbor.connections, placeId];
-            this.db
-              .prepare(`UPDATE world_places SET connections_json = ? WHERE place_id = ?`)
-              .run(JSON.stringify(nextConns), neighborId);
-          }
+      for (const neighborId of connections) {
+        const neighbor = this.getPlace(neighborId);
+        if (neighbor && !neighbor.isPrivate && !neighbor.connections.includes(placeId)) {
+          const nextConns = [...neighbor.connections, placeId];
+          this.db
+            .prepare(`UPDATE world_places SET connections_json = ? WHERE place_id = ?`)
+            .run(JSON.stringify(nextConns), neighborId);
         }
       }
     });
     return this.getPlace(placeId)!;
+  }
+
+  getMinimapLayout(): Record<string, [number, number]> {
+    const raw = this.getMeta("minimap_layout");
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, [number, number]> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (
+          typeof k === "string" &&
+          k.trim() &&
+          Array.isArray(v) &&
+          v.length === 2 &&
+          typeof v[0] === "number" &&
+          Number.isFinite(v[0]) &&
+          typeof v[1] === "number" &&
+          Number.isFinite(v[1])
+        ) {
+          out[k] = [v[0], v[1]];
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  updateWorldTopology(input: {
+    connect?: [string, string];
+    disconnect?: [string, string];
+    positions?: Record<string, [number, number]>;
+    resetLayout?: boolean;
+  }): { ok: true; places: WorldPlace[]; minimapLayout: Record<string, [number, number]> } {
+    const assertPublicPlace = (rawId: unknown): WorldPlace => {
+      if (typeof rawId !== "string") {
+        throw new Error("UNKNOWN_PLACE");
+      }
+      const id = rawId.trim();
+      if (id === "private-storage") {
+        throw new Error("FORBIDDEN_PRIVATE_PLACE");
+      }
+      if (!id) {
+        throw new Error("UNKNOWN_PLACE");
+      }
+      const place = this.getPlace(id);
+      if (!place) {
+        throw new Error("UNKNOWN_PLACE");
+      }
+      if (place.isPrivate) {
+        throw new Error("FORBIDDEN_PRIVATE_PLACE");
+      }
+      return place;
+    };
+
+    const parsePair = (pair: unknown): [string, string] => {
+      if (
+        !Array.isArray(pair) ||
+        pair.length !== 2 ||
+        typeof pair[0] !== "string" ||
+        typeof pair[1] !== "string"
+      ) {
+        throw new Error("INVALID_TOPOLOGY_INPUT");
+      }
+      const a = pair[0].trim();
+      const b = pair[1].trim();
+      assertPublicPlace(a);
+      assertPublicPlace(b);
+      if (a === b) {
+        throw new Error("SELF_LOOP_NOT_ALLOWED");
+      }
+      return [a, b];
+    };
+
+    const validatedPositions: Record<string, [number, number]> | undefined =
+      input.positions !== undefined ? {} : undefined;
+    if (input.positions !== undefined) {
+      if (
+        !input.positions ||
+        typeof input.positions !== "object" ||
+        Array.isArray(input.positions)
+      ) {
+        throw new Error("INVALID_TOPOLOGY_INPUT");
+      }
+      for (const [rawPid, coords] of Object.entries(input.positions)) {
+        const pid = rawPid.trim();
+        assertPublicPlace(pid);
+        if (
+          !Array.isArray(coords) ||
+          coords.length !== 2 ||
+          typeof coords[0] !== "number" ||
+          !Number.isFinite(coords[0]) ||
+          typeof coords[1] !== "number" ||
+          !Number.isFinite(coords[1])
+        ) {
+          throw new Error("INVALID_POSITION_COORDS");
+        }
+        const x = Math.min(95, Math.max(5, coords[0]));
+        const y = Math.min(92, Math.max(8, coords[1]));
+        validatedPositions![pid] = [x, y];
+      }
+    }
+
+    const connectPair = input.connect !== undefined ? parsePair(input.connect) : undefined;
+    const disconnectPair =
+      input.disconnect !== undefined ? parsePair(input.disconnect) : undefined;
+
+    return this.runInTx(() => {
+      const keepPublicConnections = (conns: string[]): string[] =>
+        conns.filter((id) => {
+          if (id === "private-storage") return false;
+          const p = this.getPlace(id);
+          return Boolean(p && !p.isPrivate);
+        });
+
+      if (connectPair) {
+        const [aId, bId] = connectPair;
+        const placeA = assertPublicPlace(aId);
+        const placeB = assertPublicPlace(bId);
+        const nextA = Array.from(new Set([...keepPublicConnections(placeA.connections), bId]));
+        const nextB = Array.from(new Set([...keepPublicConnections(placeB.connections), aId]));
+        this.db
+          .prepare("UPDATE world_places SET connections_json = ? WHERE place_id = ?")
+          .run(JSON.stringify(nextA), aId);
+        this.db
+          .prepare("UPDATE world_places SET connections_json = ? WHERE place_id = ?")
+          .run(JSON.stringify(nextB), bId);
+      }
+
+      if (disconnectPair) {
+        const [aId, bId] = disconnectPair;
+        const placeA = assertPublicPlace(aId);
+        const placeB = assertPublicPlace(bId);
+        const nextA = Array.from(
+          new Set(keepPublicConnections(placeA.connections).filter((id) => id !== bId)),
+        );
+        const nextB = Array.from(
+          new Set(keepPublicConnections(placeB.connections).filter((id) => id !== aId)),
+        );
+        this.db
+          .prepare("UPDATE world_places SET connections_json = ? WHERE place_id = ?")
+          .run(JSON.stringify(nextA), aId);
+        this.db
+          .prepare("UPDATE world_places SET connections_json = ? WHERE place_id = ?")
+          .run(JSON.stringify(nextB), bId);
+      }
+
+      if (input.resetLayout === true || validatedPositions !== undefined) {
+        const nextLayout: Record<string, [number, number]> =
+          input.resetLayout === true ? {} : this.getMinimapLayout();
+        if (validatedPositions) {
+          for (const [pid, coords] of Object.entries(validatedPositions)) {
+            nextLayout[pid] = coords;
+          }
+        }
+        this.setMeta("minimap_layout", JSON.stringify(nextLayout));
+      }
+
+      this.queueInvalidation("*", "global", "topology_updated");
+
+      return {
+        ok: true as const,
+        places: this.listPlaces(),
+        minimapLayout: this.getMinimapLayout(),
+      };
+    });
+  }
+
+  private resolveSafeAnchorPlaceId(anchorPlaceId: string, regionId: WorldRegionId): string {
+    const candidate = this.getPlace(anchorPlaceId);
+    if (candidate && !candidate.isPrivate && !candidate.ownerPersonaId) {
+      return candidate.placeId;
+    }
+    const sameRegionRow = this.db
+      .prepare(
+        `SELECT place_id FROM world_places
+         WHERE region_id = ? AND is_private = 0 AND owner_persona_id IS NULL
+         ORDER BY place_id ASC LIMIT 1`,
+      )
+      .get(regionId) as Record<string, unknown> | undefined;
+    if (sameRegionRow?.place_id) {
+      return String(sameRegionRow.place_id);
+    }
+    const lighthouse = this.getPlace("lighthouse-square");
+    if (lighthouse && !lighthouse.isPrivate) {
+      return "lighthouse-square";
+    }
+    return "home-living-room";
+  }
+
+  private countPublicPlaces(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) as cnt FROM world_places
+         WHERE is_private = 0 AND scope != 'residence'`,
+      )
+      .get() as Record<string, unknown>;
+    return Number(row?.cnt ?? 0);
+  }
+
+  private countTotalNonPrivatePlaces(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) as cnt FROM world_places WHERE is_private = 0`)
+      .get() as Record<string, unknown>;
+    return Number(row?.cnt ?? 0);
+  }
+
+  assignTownResidence(input: {
+    personaId: string;
+    displayName?: string;
+    preferredRegionId?: WorldRegionId;
+  }): WorldPlace {
+    const personaId = input.personaId.trim();
+    if (!personaId) {
+      throw new Error("personaId is required");
+    }
+
+    return this.runInTx(() => {
+      const existingRow = this.db
+        .prepare(
+          `SELECT * FROM world_places
+           WHERE scope = 'residence' AND owner_persona_id = ? AND is_private = 0
+           LIMIT 1`,
+        )
+        .get(personaId) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        return this.mapPlace(existingRow);
+      }
+
+      if (this.countTotalNonPrivatePlaces() >= MAX_TOTAL_WORLD_PLACES) {
+        throw new Error("WORLD_TOTAL_PLACE_CAP_REACHED");
+      }
+
+      const rawSlug = personaId
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+      const hash8 = crypto.createHash("sha256").update(personaId).digest("hex").slice(0, 8);
+      const baseSlug = rawSlug || hash8;
+      let placeId = `residence-${baseSlug}`;
+      const clash = this.getPlace(placeId);
+      if (clash && clash.ownerPersonaId !== personaId) {
+        placeId = `residence-${baseSlug}-${hash8.slice(0, 4)}`;
+      }
+
+      let slotRow = this.db
+        .prepare(
+          `SELECT * FROM world_slots
+           WHERE slot_type = 'town_lot' AND status = 'available'
+           ORDER BY slot_id ASC LIMIT 1`,
+        )
+        .get() as Record<string, unknown> | undefined;
+
+      let slotId: string;
+      if (slotRow) {
+        slotId = String(slotRow.slot_id);
+      } else {
+        const lotRows = this.db
+          .prepare(`SELECT slot_id FROM world_slots WHERE slot_type = 'town_lot'`)
+          .all() as Array<Record<string, unknown>>;
+        let maxNum = 4;
+        for (const lr of lotRows) {
+          const m = /^slot:town-lot-(\d+)$/.exec(String(lr.slot_id));
+          if (m) {
+            maxNum = Math.max(maxNum, Number(m[1]));
+          }
+        }
+        const nextNum = maxNum + 1;
+        slotId = `slot:town-lot-${nextNum}`;
+        const ox = 42 + ((nextNum * 5) % 16);
+        const oy = 46 + ((nextNum * 3) % 12);
+        this.db
+          .prepare(
+            `INSERT INTO world_slots (
+               slot_id, region_id, label, slot_type, overworld_x, overworld_y,
+               anchor_place_id, preset_place_id, occupied_place_id, occupied_by_persona_id, status, teaser
+             ) VALUES (?, 'town', ?, 'town_lot', ?, ?, 'lighthouse-square', NULL, NULL, NULL, 'available', ?)`,
+          )
+          .run(
+            slotId,
+            `星湾街${nextNum}号宅基地`,
+            ox,
+            oy,
+            "新划出的小镇单间小屋空位。",
+          );
+      }
+
+      const displayLabel = sanitizeBoundedNote(input.displayName, 24) || personaId;
+      const connections: string[] = [];
+      for (const candidate of ["lighthouse-square", "bookshop"]) {
+        const p = this.getPlace(candidate);
+        if (p && !p.isPrivate) {
+          connections.push(candidate);
+        }
+      }
+      if (connections.length === 0) {
+        connections.push("home-living-room");
+      }
+
+      const residence = this.upsertPlace({
+        placeId,
+        name: `${displayLabel}的小屋`,
+        kind: "room",
+        description: `属于${displayLabel}的星湾小镇轻量单间小屋，窗边摆着暖灯与小书桌。`,
+        connections,
+        regionId: "town",
+        slotId,
+        scope: "residence",
+        ownerPersonaId: personaId,
+        discoveredBy: personaId,
+        sourceType: "builtin",
+      });
+
+      this.db
+        .prepare(
+          `UPDATE world_slots
+           SET status = 'occupied', occupied_place_id = ?, occupied_by_persona_id = ?
+           WHERE slot_id = ?`,
+        )
+        .run(residence.placeId, personaId, slotId);
+
+      this.upsertObject({
+        objectId: `obj:${residence.placeId}-lamp`,
+        placeId: residence.placeId,
+        name: "暖光小台灯",
+        description: `${displayLabel}床头旁柔和的暖黄小台灯。`,
+        stateText: "散发着温柔的暖光",
+      });
+      this.upsertObject({
+        objectId: `obj:${residence.placeId}-desk`,
+        placeId: residence.placeId,
+        name: "靠窗小书桌",
+        description: "摆着水杯和笔记本的木质小书桌。",
+        stateText: "桌面收拾得整整齐齐",
+      });
+
+      const now = Date.now();
+      const presenceRow = this.db
+        .prepare(`SELECT * FROM actor_presence WHERE persona_id = ?`)
+        .get(personaId) as Record<string, unknown> | undefined;
+      const eventCountRow = this.db
+        .prepare(`SELECT COUNT(*) as cnt FROM committed_events WHERE persona_id = ?`)
+        .get(personaId) as Record<string, unknown>;
+      const eventCount = Number(eventCountRow?.cnt ?? 0);
+
+      let notifyToken: string;
+      if (!presenceRow) {
+        notifyToken = newToken("fact");
+        this.db
+          .prepare(
+            `INSERT INTO actor_presence (
+               persona_id, current_location_id, posture, fact_token, authority_epoch, runtime_generation, enabled, updated_at
+             ) VALUES (?, ?, 'idle', ?, 1, 1, 1, ?)`,
+          )
+          .run(personaId, residence.placeId, notifyToken, now);
+        this.upsertKnowledge(
+          personaId,
+          `place:${residence.placeId}`,
+          `入住了属于自己的「${residence.name}」：${residence.description}`,
+          "observed",
+          notifyToken,
+        );
+      } else if (
+        String(presenceRow.current_location_id) === "home-living-room" &&
+        eventCount === 0
+      ) {
+        notifyToken = newToken("fact");
+        this.db
+          .prepare(
+            `UPDATE actor_presence
+             SET current_location_id = ?, fact_token = ?, updated_at = ?
+             WHERE persona_id = ?`,
+          )
+          .run(residence.placeId, notifyToken, now, personaId);
+        this.upsertKnowledge(
+          personaId,
+          `place:${residence.placeId}`,
+          `入住了属于自己的「${residence.name}」：${residence.description}`,
+          "observed",
+          notifyToken,
+        );
+      } else {
+        notifyToken = String(presenceRow.fact_token);
+        this.upsertKnowledge(
+          personaId,
+          `place:${residence.placeId}`,
+          `在星湾小镇分得了一间「${residence.name}」：${residence.description}`,
+          "reported",
+          notifyToken,
+        );
+      }
+
+      this.queueInvalidation(personaId, notifyToken, "residence_assigned");
+      return residence;
+    });
+  }
+
+  resolveSleepLocationId(personaId: string): string {
+    const row = this.db
+      .prepare(
+        `SELECT place_id FROM world_places
+         WHERE scope = 'residence' AND owner_persona_id = ? AND is_private = 0
+         LIMIT 1`,
+      )
+      .get(personaId) as Record<string, unknown> | undefined;
+    return row?.place_id ? String(row.place_id) : "study-desk";
+  }
+
+  computePersonaRegionAffinities(
+    personaId: string,
+    hintKeywords?: string[],
+  ): Record<WorldRegionId, number> {
+    const scores: Record<WorldRegionId, number> = {
+      town: 0,
+      "snow-mountain": 0,
+      meadow: 0,
+      coast: 0,
+      forest: 0,
+    };
+
+    const scoreText = (text: string, weight = 1): void => {
+      if (!text) return;
+      const lower = text.toLowerCase();
+      for (const regionId of WORLD_REGION_IDS) {
+        const keywords = REGION_AFFINITY_KEYWORDS[regionId];
+        for (const kw of keywords) {
+          if (lower.includes(kw.toLowerCase())) {
+            scores[regionId] += weight;
+          }
+        }
+      }
+    };
+
+    const placeRegionMap = new Map<string, WorldRegionId>();
+    for (const p of this.listPlaces({ personaId })) {
+      if (p.regionId) {
+        placeRegionMap.set(p.placeId, normalizeRegionId(p.regionId));
+      }
+    }
+
+    const eventRows = this.db
+      .prepare(
+        `SELECT summary, location_id FROM committed_events
+         WHERE persona_id = ?
+         ORDER BY occurred_at DESC, rowid DESC
+         LIMIT 100`,
+      )
+      .all(personaId) as Array<Record<string, unknown>>;
+    for (const row of eventRows) {
+      const locId = String(row.location_id || "");
+      const locRegion = placeRegionMap.get(locId);
+      if (locRegion) {
+        scores[locRegion] += 1;
+      }
+      scoreText(String(row.summary || ""), 1);
+    }
+
+    const knowledgeRows = this.db
+      .prepare(`SELECT topic_key, statement FROM actor_knowledge WHERE persona_id = ?`)
+      .all(personaId) as Array<Record<string, unknown>>;
+    for (const row of knowledgeRows) {
+      scoreText(`${String(row.topic_key || "")} ${String(row.statement || "")}`, 1);
+    }
+
+    if (hintKeywords && hintKeywords.length > 0) {
+      for (const kw of hintKeywords) {
+        scoreText(String(kw || ""), 2);
+      }
+    }
+
+    return scores;
+  }
+
+  advanceExplorationProgress(
+    personaId: string,
+    signal: {
+      source: "intent" | "bilibili" | "journal";
+      actionId?: string;
+      locationId?: string;
+      text?: string;
+      nowMs?: number;
+    },
+  ): AdvanceExplorationResult {
+    return this.runInTx(() => {
+      const presence = this.ensurePresence(personaId);
+      if (!presence.enabled) {
+        return { skipped: true, skipReason: "ACTOR_DISABLED_FAIL_CLOSED", updated: [], unlocked: [] };
+      }
+      if (presence.posture === "sleeping") {
+        return { skipped: true, skipReason: "ACTOR_SLEEPING_LOCKED", updated: [], unlocked: [] };
+      }
+
+      const nowMs = signal.nowMs ?? Date.now();
+      const dayDate = dayString(nowMs);
+      const signalText = sanitizeBoundedNote(signal.text, 240);
+      const lowerText = signalText.toLowerCase();
+      const affinities = this.computePersonaRegionAffinities(
+        personaId,
+        signalText ? [signalText] : undefined,
+      );
+
+      const slotsById = new Map(this.listSlots().map((s) => [s.slotId, s]));
+      const autoUnlockMetaKey = `auto_unlock_count:${personaId}:${dayDate}`;
+      let todayAutoUnlockCount = Number(this.getMeta(autoUnlockMetaKey) || "0") || 0;
+
+      const updated: PersonaExplorationProgressEntry[] = [];
+      const unlocked: Array<{ slot: WorldSlot; place: WorldPlace }> = [];
+
+      for (const preset of PRESET_UNLOCKABLE_PLACES) {
+        const slot = slotsById.get(preset.slotId);
+        if (!slot || slot.status === "occupied") {
+          continue;
+        }
+        if (this.getPlace(preset.placeId)) {
+          continue;
+        }
+
+        const rule = preset.unlockRule;
+        let matched = false;
+        if (signal.source === "intent") {
+          if (signal.actionId && rule.matchActionIds?.includes(signal.actionId)) {
+            matched = true;
+          }
+          if (signal.locationId && rule.matchLocationIds?.includes(signal.locationId)) {
+            matched = true;
+          }
+          if (
+            !matched &&
+            lowerText &&
+            [...(rule.bilibiliKeywords ?? []), ...(rule.journalKeywords ?? []), ...preset.tags].some(
+              (kw) => lowerText.includes(kw.toLowerCase()),
+            )
+          ) {
+            matched = true;
+          }
+        } else if (signal.source === "bilibili") {
+          if (
+            lowerText &&
+            [...(rule.bilibiliKeywords ?? []), ...preset.tags].some((kw) =>
+              lowerText.includes(kw.toLowerCase()),
+            )
+          ) {
+            matched = true;
+          }
+        } else if (signal.source === "journal") {
+          if (
+            lowerText &&
+            [...(rule.journalKeywords ?? []), ...(rule.bilibiliKeywords ?? []), ...preset.tags].some(
+              (kw) => lowerText.includes(kw.toLowerCase()),
+            )
+          ) {
+            matched = true;
+          }
+        }
+
+        if (!matched) {
+          continue;
+        }
+
+        const existingRow = this.db
+          .prepare(
+            `SELECT * FROM persona_exploration_progress WHERE persona_id = ? AND target_id = ?`,
+          )
+          .get(personaId, preset.placeId) as Record<string, unknown> | undefined;
+
+        const prevProgress = existingRow ? Number(existingRow.progress_count ?? 0) : 0;
+        const targetCount = Math.max(1, rule.targetCount);
+        const nextProgress = Math.min(targetCount, prevProgress + 1);
+        const affinityScore = affinities[preset.regionId] ?? 0;
+        const evidenceSummary =
+          signalText ||
+          [signal.actionId, signal.locationId].filter(Boolean).join(" @ ") ||
+          signal.source;
+
+        let unlockedAt: number | null =
+          existingRow && existingRow.unlocked_at !== null && existingRow.unlocked_at !== undefined
+            ? Number(existingRow.unlocked_at)
+            : null;
+
+        this.db
+          .prepare(
+            `INSERT INTO persona_exploration_progress (
+               persona_id, target_id, region_id, progress_count, target_count, affinity_score,
+               last_signal_source, evidence_summary, unlocked_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(persona_id, target_id) DO UPDATE SET
+               progress_count = excluded.progress_count,
+               target_count = excluded.target_count,
+               affinity_score = excluded.affinity_score,
+               last_signal_source = excluded.last_signal_source,
+               evidence_summary = excluded.evidence_summary,
+               unlocked_at = COALESCE(persona_exploration_progress.unlocked_at, excluded.unlocked_at),
+               updated_at = excluded.updated_at`,
+          )
+          .run(
+            personaId,
+            preset.placeId,
+            preset.regionId,
+            nextProgress,
+            targetCount,
+            affinityScore,
+            signal.source,
+            evidenceSummary.slice(0, 120),
+            unlockedAt,
+            nowMs,
+          );
+
+        if (
+          unlockedAt === null &&
+          nextProgress >= targetCount &&
+          !this.isKillSwitchDisabled("world_evolution") &&
+          todayAutoUnlockCount < 1 &&
+          this.countPublicPlaces() < MAX_PUBLIC_WORLD_PLACES
+        ) {
+          const res = this.unlockOrExpandSlot({
+            slotId: preset.slotId,
+            personaId,
+            mode: "preset",
+            placeId: preset.placeId,
+            source: signal.source,
+            nowMs,
+          });
+          if (res.accepted && res.slot && res.place) {
+            unlockedAt = nowMs;
+            todayAutoUnlockCount += 1;
+            this.setMeta(autoUnlockMetaKey, String(todayAutoUnlockCount));
+            this.db
+              .prepare(
+                `UPDATE persona_exploration_progress
+                 SET unlocked_at = ?, updated_at = ?
+                 WHERE persona_id = ? AND target_id = ?`,
+              )
+              .run(nowMs, nowMs, personaId, preset.placeId);
+            unlocked.push({ slot: res.slot, place: res.place });
+          }
+        }
+
+        const savedRow = this.db
+          .prepare(
+            `SELECT * FROM persona_exploration_progress WHERE persona_id = ? AND target_id = ?`,
+          )
+          .get(personaId, preset.placeId) as Record<string, unknown>;
+        updated.push(this.mapExplorationProgress(savedRow));
+      }
+
+      return {
+        skipped: false,
+        updated,
+        unlocked,
+      };
+    });
+  }
+
+  unlockOrExpandSlot(input: {
+    slotId: string;
+    personaId: string;
+    mode: "preset" | "custom";
+    placeId?: string;
+    name?: string;
+    kind?: string;
+    description?: string;
+    source?: string;
+    idempotencyKey?: string;
+    nowMs?: number;
+  }): UnlockOrExpandSlotResult {
+    return this.runInTx(() => {
+      const slotId = input.slotId.trim();
+      const personaId = input.personaId.trim();
+      const nowMs = input.nowMs ?? Date.now();
+      const presence = this.ensurePresence(personaId);
+
+      const payloadDigest = stableDigest({
+        kind: "unlock_slot",
+        slotId,
+        personaId,
+        mode: input.mode,
+        placeId: input.placeId?.trim() ?? null,
+        name: input.name?.trim() ?? null,
+        placeKind: input.kind?.trim() ?? null,
+        description: input.description?.trim() ?? null,
+        source: input.source?.trim() ?? null,
+      });
+
+      if (input.idempotencyKey) {
+        const existingReceipt = this.db
+          .prepare(`SELECT * FROM commit_receipts WHERE idempotency_key = ?`)
+          .get(input.idempotencyKey) as Record<string, unknown> | undefined;
+        if (existingReceipt) {
+          if (String(existingReceipt.payload_digest) !== payloadDigest) {
+            return {
+              accepted: false,
+              replayed: false,
+              reasonCode: "IDEMPOTENCY_PAYLOAD_CONFLICT",
+            };
+          }
+          const stored = JSON.parse(
+            String(existingReceipt.receipt_json),
+          ) as UnlockOrExpandSlotResult;
+          return { ...stored, replayed: true };
+        }
+      }
+
+      if (slotId === "private-storage" || input.placeId?.trim() === "private-storage") {
+        return { accepted: false, replayed: false, reasonCode: "FORBIDDEN_PRIVATE_PLACE" };
+      }
+      if (!presence.enabled) {
+        return { accepted: false, replayed: false, reasonCode: "ACTOR_DISABLED_FAIL_CLOSED" };
+      }
+      if (presence.posture === "sleeping") {
+        return { accepted: false, replayed: false, reasonCode: "ACTOR_SLEEPING_LOCKED" };
+      }
+      if (this.isKillSwitchDisabled("world_evolution")) {
+        return {
+          accepted: false,
+          replayed: false,
+          reasonCode: "KILL_SWITCH_ACTIVE:world_evolution",
+        };
+      }
+
+      const slotRow = this.db
+        .prepare(`SELECT * FROM world_slots WHERE slot_id = ?`)
+        .get(slotId) as Record<string, unknown> | undefined;
+      if (!slotRow) {
+        return { accepted: false, replayed: false, reasonCode: "UNKNOWN_SLOT" };
+      }
+      const slot = this.mapSlot(slotRow);
+      if (slot.slotType === "town_lot") {
+        return {
+          accepted: false,
+          replayed: false,
+          reasonCode: "INVALID_SLOT_TYPE_FOR_UNLOCK",
+          slot,
+        };
+      }
+      if (slot.status === "locked") {
+        return { accepted: false, replayed: false, reasonCode: "SLOT_LOCKED", slot };
+      }
+      if (slot.status === "occupied") {
+        return {
+          accepted: false,
+          replayed: false,
+          reasonCode: "SLOT_ALREADY_OCCUPIED",
+          slot,
+        };
+      }
+
+      if (this.countPublicPlaces() >= MAX_PUBLIC_WORLD_PLACES) {
+        return {
+          accepted: false,
+          replayed: false,
+          reasonCode: "WORLD_PUBLIC_PLACE_CAP_REACHED",
+          slot,
+        };
+      }
+
+      const region = this.listRegions().find((r) => r.regionId === slot.regionId);
+      const regionName = region?.name ?? slot.regionId;
+      const safeAnchorId = this.resolveSafeAnchorPlaceId(slot.anchorPlaceId, slot.regionId);
+
+      let targetPlaceId: string;
+      let placeName: string;
+      let placeKind: string;
+      let placeDescription: string;
+      let placeScope: WorldPlaceScope;
+      let sourceType: WorldPlaceSourceType;
+      let presetEntry: PresetPlaceCatalogEntry | undefined;
+
+      if (input.mode === "preset") {
+        presetEntry = PRESET_UNLOCKABLE_PLACES.find((p) => p.placeId === slot.presetPlaceId);
+        if (!presetEntry) {
+          return {
+            accepted: false,
+            replayed: false,
+            reasonCode: "PRESET_NOT_FOUND_FOR_SLOT",
+            slot,
+          };
+        }
+        if (input.placeId && input.placeId.trim() !== presetEntry.placeId) {
+          return {
+            accepted: false,
+            replayed: false,
+            reasonCode: "PRESET_PLACE_MISMATCH",
+            slot,
+          };
+        }
+        targetPlaceId = presetEntry.placeId;
+        placeName = presetEntry.name;
+        placeKind = presetEntry.kind;
+        placeDescription = presetEntry.description;
+        placeScope = presetEntry.scope;
+        sourceType = "preset_unlockable";
+      } else {
+        const cleanName = sanitizeBoundedNote(input.name, 60);
+        if (!cleanName) {
+          return {
+            accepted: false,
+            replayed: false,
+            reasonCode: "INVALID_CUSTOM_PLACE_NAME",
+            slot,
+          };
+        }
+        const rawPlaceId = input.placeId?.trim();
+        if (rawPlaceId) {
+          if (!/^[a-z0-9-]+$/.test(rawPlaceId)) {
+            return {
+              accepted: false,
+              replayed: false,
+              reasonCode: "INVALID_PLACE_ID",
+              slot,
+            };
+          }
+          targetPlaceId = rawPlaceId;
+        } else {
+          const derived = slot.slotId
+            .replace(/^slot:/, "")
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, "-")
+            .replace(/^-+|-+$/g, "");
+          targetPlaceId = derived || `custom-${newToken("pl").slice(3)}`;
+        }
+        if (this.getPlace(targetPlaceId)) {
+          return {
+            accepted: false,
+            replayed: false,
+            reasonCode: "PLACE_ID_ALREADY_EXISTS",
+            slot,
+          };
+        }
+        placeName = cleanName;
+        placeKind = sanitizeBoundedNote(input.kind, 40) || "outdoor";
+        placeDescription =
+          sanitizeBoundedNote(input.description, 220) ||
+          `${cleanName}，位于${regionName}的新发现去处。`;
+        placeScope = slot.regionId === "town" ? "town_public" : "region_spot";
+        sourceType = "custom";
+      }
+
+      const place = this.upsertPlace({
+        placeId: targetPlaceId,
+        name: placeName,
+        kind: placeKind,
+        description: placeDescription,
+        connections: [safeAnchorId],
+        regionId: slot.regionId,
+        slotId: slot.slotId,
+        scope: placeScope,
+        ownerPersonaId: null,
+        discoveredBy: personaId,
+        sourceType,
+      });
+
+      if (presetEntry) {
+        for (const obj of presetEntry.presetObjects) {
+          this.upsertObject({
+            objectId: obj.objectId,
+            placeId: place.placeId,
+            name: obj.name,
+            description: obj.description,
+            stateText: obj.stateText,
+          });
+        }
+        for (const act of presetEntry.presetActions ?? []) {
+          this.upsertCustomAction({
+            actionId: act.actionId,
+            title: act.title,
+            posture: act.posture,
+            allowedLocations: [place.placeId],
+            animId: act.animId,
+          });
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE world_slots
+           SET status = 'occupied', occupied_place_id = ?, occupied_by_persona_id = ?
+           WHERE slot_id = ?`,
+        )
+        .run(place.placeId, personaId, slot.slotId);
+      const updatedSlot = this.mapSlot(
+        this.db
+          .prepare(`SELECT * FROM world_slots WHERE slot_id = ?`)
+          .get(slot.slotId) as Record<string, unknown>,
+      );
+
+      const knowledge = this.upsertKnowledge(
+        personaId,
+        `place:${place.placeId}`,
+        `在「${regionName}」解锁并知道了新地点「${place.name}」：${place.description}`,
+        "reported",
+        presence.factToken,
+      );
+
+      const summary = `在「${regionName}」解锁了新地点「${place.name}」`;
+      const event: KernelCommittedEvent = {
+        eventId: newToken("evt"),
+        personaId,
+        kind: "place_unlocked",
+        summary,
+        locationId: place.placeId,
+        factToken: presence.factToken,
+        authorityEpoch: presence.authorityEpoch,
+        occurredAt: nowMs,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO committed_events (
+             event_id, persona_id, kind, summary, location_id, fact_token, authority_epoch, activity_id, goal_id, occurred_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+        )
+        .run(
+          event.eventId,
+          event.personaId,
+          event.kind,
+          event.summary,
+          event.locationId,
+          event.factToken,
+          event.authorityEpoch,
+          event.occurredAt,
+        );
+
+      const dayDate = dayString(nowMs);
+      const naturalKey = `episode:${personaId}:${dayDate}:place_unlocked:${place.placeId}`;
+      const surfaces = ["chat", "scene", "life_moment"];
+      const existingEp = this.db
+        .prepare(`SELECT * FROM shared_episodes WHERE natural_key = ?`)
+        .get(naturalKey) as Record<string, unknown> | undefined;
+      let episode: KernelSharedEpisode;
+      if (existingEp) {
+        this.db
+          .prepare(
+            `UPDATE shared_episodes SET summary = ?, fact_token = ?, updated_at = ? WHERE natural_key = ?`,
+          )
+          .run(summary, presence.factToken, nowMs, naturalKey);
+        episode = {
+          episodeId: String(existingEp.episode_id),
+          naturalKey,
+          personaId,
+          dayDate,
+          title: String(existingEp.title),
+          summary,
+          surfaces: JSON.parse(String(existingEp.surfaces_json)) as string[],
+          factToken: presence.factToken,
+          createdAt: Number(existingEp.created_at),
+          updatedAt: nowMs,
+        };
+      } else {
+        episode = {
+          episodeId: newToken("ep"),
+          naturalKey,
+          personaId,
+          dayDate,
+          title: `发现新地点：${place.name}`,
+          summary,
+          surfaces,
+          factToken: presence.factToken,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        this.db
+          .prepare(
+            `INSERT INTO shared_episodes (
+               episode_id, natural_key, persona_id, day_date, title, summary, surfaces_json, fact_token, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            episode.episodeId,
+            episode.naturalKey,
+            episode.personaId,
+            episode.dayDate,
+            episode.title,
+            episode.summary,
+            JSON.stringify(episode.surfaces),
+            episode.factToken,
+            episode.createdAt,
+            episode.updatedAt,
+          );
+      }
+
+      const result: UnlockOrExpandSlotResult = {
+        accepted: true,
+        replayed: false,
+        reasonCode: "PLACE_UNLOCKED",
+        slot: updatedSlot,
+        place,
+        event,
+        episode,
+        knowledge,
+      };
+
+      if (input.idempotencyKey) {
+        this.db
+          .prepare(
+            `INSERT INTO commit_receipts (
+               receipt_id, persona_id, idempotency_key, payload_digest, receipt_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            newToken("rcpt"),
+            personaId,
+            input.idempotencyKey,
+            payloadDigest,
+            JSON.stringify(result),
+            nowMs,
+          );
+      }
+
+      this.queueInvalidation(personaId, presence.factToken, "place_unlocked");
+      return result;
+    });
+  }
+
+  getOverworldSummary(personaId?: string): OverworldSummary {
+    const regions = this.listRegions();
+    const places = this.listPlaces(personaId ? { personaId } : undefined);
+    const slots = this.listSlots();
+    const discoverableSlots = this.listDiscoverableSlots();
+    const explorationProgress = personaId ? this.listExplorationProgress(personaId) : [];
+    const regionAffinities: Record<WorldRegionId, number> = personaId
+      ? this.computePersonaRegionAffinities(personaId)
+      : {
+          town: 0,
+          "snow-mountain": 0,
+          meadow: 0,
+          coast: 0,
+          forest: 0,
+        };
+
+    const regionSummaries: OverworldRegionSummary[] = regions.map((r) => ({
+      ...r,
+      places: places.filter((p) => (p.regionId ?? "town") === r.regionId),
+      slots: slots.filter((s) => s.regionId === r.regionId),
+      discoverableSlots: discoverableSlots.filter((s) => s.regionId === r.regionId),
+      affinityScore: regionAffinities[r.regionId] ?? 0,
+    }));
+
+    return {
+      regions: regionSummaries,
+      places,
+      slots,
+      discoverableSlots,
+      explorationProgress,
+      regionAffinities,
+      presetCatalog: PRESET_UNLOCKABLE_PLACES,
+    };
   }
 
   upsertObject(input: {
@@ -1513,26 +4021,30 @@ export class EmaBetaWorldKernelStore {
     return this.listCustomActions().find((a) => a.actionId === actionId)!;
   }
 
-  listObjects(placeId?: string, options?: { includePrivate?: boolean }): WorldObject[] {
+  listObjects(placeId?: string, options?: { includePrivate?: boolean; personaId?: string }): WorldObject[] {
     const includePrivate = options?.includePrivate ?? false;
+    const personaId = options?.personaId;
     const rows = (
       placeId
         ? this.db
             .prepare(
               `SELECT o.* FROM world_objects o
                JOIN world_places p ON p.place_id = o.place_id
-               WHERE o.place_id = ? AND (? = 1 OR p.is_private = 0)
+               WHERE o.place_id = ?
+                 AND (? = 1 OR p.is_private = 0)
+                 AND (? IS NULL OR p.scope != 'residence' OR p.owner_persona_id IS NULL OR p.owner_persona_id = ?)
                ORDER BY o.object_id`,
             )
-            .all(placeId, includePrivate ? 1 : 0)
+            .all(placeId, includePrivate ? 1 : 0, personaId ?? null, personaId ?? null)
         : this.db
             .prepare(
               `SELECT o.* FROM world_objects o
                JOIN world_places p ON p.place_id = o.place_id
                WHERE (? = 1 OR p.is_private = 0)
+                 AND (? IS NULL OR p.scope != 'residence' OR p.owner_persona_id IS NULL OR p.owner_persona_id = ?)
                ORDER BY o.object_id`,
             )
-            .all(includePrivate ? 1 : 0)
+            .all(includePrivate ? 1 : 0, personaId ?? null, personaId ?? null)
     ) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapObject(r));
   }
@@ -1929,7 +4441,15 @@ export class EmaBetaWorldKernelStore {
 
     for (const neighborId of currentLocation.connections) {
       const neighbor = this.getPlace(neighborId);
-      if (neighbor && !neighbor.isPrivate) {
+      if (
+        neighbor &&
+        !neighbor.isPrivate &&
+        !(
+          neighbor.scope === "residence" &&
+          neighbor.ownerPersonaId &&
+          neighbor.ownerPersonaId !== personaId
+        )
+      ) {
         allowed.push({
           actionId: `move:${neighbor.placeId}`,
           kind: "move",
@@ -1939,8 +4459,17 @@ export class EmaBetaWorldKernelStore {
       }
     }
 
+    const isOwnResidence =
+      currentLocation.scope === "residence" && currentLocation.ownerPersonaId === personaId;
+
     for (const [actionId, meta] of Object.entries(ACTIVITY_META)) {
-      if (!meta.allowedLocations || meta.allowedLocations.includes(currentLocation.placeId)) {
+      const allowSleepOrWakeInResidence =
+        isOwnResidence && (actionId === "action:sleep" || actionId === "action:wake_up");
+      if (
+        !meta.allowedLocations ||
+        meta.allowedLocations.includes(currentLocation.placeId) ||
+        allowSleepOrWakeInResidence
+      ) {
         allowed.push({
           actionId,
           kind: "activity",
@@ -2138,7 +4667,13 @@ export class EmaBetaWorldKernelStore {
 
       if (matched.kind === "move" && matched.targetLocationId) {
         const dest = this.getPlace(matched.targetLocationId);
-        if (!dest || dest.isPrivate) {
+        if (
+          !dest ||
+          dest.isPrivate ||
+          (dest.scope === "residence" &&
+            dest.ownerPersonaId &&
+            dest.ownerPersonaId !== input.personaId)
+        ) {
           return this.failReceipt(
             presence,
             input.idempotencyKey,
@@ -2433,6 +4968,13 @@ export class EmaBetaWorldKernelStore {
         ...(updatedPlace ? { updatedPlace } : {}),
         createdAt: now,
       };
+      this.advanceExplorationProgress(input.personaId, {
+        source: "intent",
+        actionId: matched.actionId,
+        locationId: nextLocationId,
+        text: sanitizeBoundedNote(input.note, 120) || summary,
+        nowMs: now,
+      });
       this.saveReceipt(receipt, payloadDigest);
       this.queueInvalidation(input.personaId, nextToken, eventKind);
       return receipt;
@@ -2614,7 +5156,7 @@ export class EmaBetaWorldKernelStore {
   }
 
   getSnapshot(personaId: string): KernelSnapshot {
-    const places = this.listPlaces();
+    const places = this.listPlaces({ personaId });
     const presence = this.ensurePresence(personaId);
     const opportunity = this.computeDecisionOpportunity(personaId);
     const goals = this.listGoals(personaId);
@@ -2628,8 +5170,8 @@ export class EmaBetaWorldKernelStore {
     ).map((r) => this.mapActivity(r));
     const objects = opportunity.currentLocation.isPrivate
       ? []
-      : this.listObjects(opportunity.currentLocation.placeId);
-    const allPublicObjects = this.listObjects();
+      : this.listObjects(opportunity.currentLocation.placeId, { personaId });
+    const allPublicObjects = this.listObjects(undefined, { personaId });
     const recentEvents = (
       this.db
         .prepare(
@@ -2673,8 +5215,16 @@ export class EmaBetaWorldKernelStore {
       )
       .get(personaId) as Record<string, unknown>;
 
+    const minimapLayout = this.getMinimapLayout();
+    const regions = this.listRegions();
+    const slots = this.listSlots();
+    const discoverableSlots = this.listDiscoverableSlots();
+    const explorationProgress = this.listExplorationProgress(personaId);
+    const regionAffinities = this.computePersonaRegionAffinities(personaId);
+
     return {
       places,
+      minimapLayout,
       presence,
       opportunity,
       objects,
@@ -2692,6 +5242,11 @@ export class EmaBetaWorldKernelStore {
         leased: byStatus.get("leased") ?? 0,
         needsAttentionActivities: Number(needsRow?.cnt ?? 0),
       },
+      regions,
+      slots,
+      discoverableSlots,
+      explorationProgress,
+      regionAffinities,
     };
   }
 
@@ -2977,29 +5532,31 @@ export class EmaBetaWorldKernelStore {
             costUsd: 0,
             updatedAt: now,
           };
-      if (actorCur.textAttempts + dText > 6) {
-        return {
-          allowed: false,
-          reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts",
-          ledger: current,
-          actorDaily: actorCur,
-        };
-      }
-      if (actorCur.inputTokens + dIn > 64000) {
-        return {
-          allowed: false,
-          reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:inputTokens",
-          ledger: current,
-          actorDaily: actorCur,
-        };
-      }
-      if (actorCur.outputTokens + dOut > 8000) {
-        return {
-          allowed: false,
-          reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:outputTokens",
-          ledger: current,
-          actorDaily: actorCur,
-        };
+      if (input.taskType !== "daily_journal") {
+        if (actorCur.textAttempts + dText > 6) {
+          return {
+            allowed: false,
+            reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts",
+            ledger: current,
+            actorDaily: actorCur,
+          };
+        }
+        if (actorCur.inputTokens + dIn > 64000) {
+          return {
+            allowed: false,
+            reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:inputTokens",
+            ledger: current,
+            actorDaily: actorCur,
+          };
+        }
+        if (actorCur.outputTokens + dOut > 8000) {
+          return {
+            allowed: false,
+            reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:outputTokens",
+            ledger: current,
+            actorDaily: actorCur,
+          };
+        }
       }
 
       // 3. World/day cap (text <= min(6 * activeActors, 20))
@@ -3030,7 +5587,7 @@ export class EmaBetaWorldKernelStore {
             costUsd: 0,
             updatedAt: now,
           };
-      if (worldCur.textAttempts + dText > worldTextCap) {
+      if (input.taskType !== "daily_journal" && worldCur.textAttempts + dText > worldTextCap) {
         return {
           allowed: false,
           reasonCode: "WORLD_DAILY_BUDGET_EXCEEDED:textAttempts",
@@ -3323,6 +5880,11 @@ export class EmaBetaWorldKernelStore {
         knowledge,
         createdAt: now,
       };
+      this.advanceExplorationProgress(input.personaId, {
+        source: "bilibili",
+        text: `${cleanTitle} ${cleanSummary}`,
+        nowMs: now,
+      });
       this.saveReceipt(receipt, payloadDigest);
       this.queueInvalidation(input.personaId, nextToken, "recordBilibiliSensing");
       return receipt;

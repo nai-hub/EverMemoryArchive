@@ -1,15 +1,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_WORLD_REGIONS,
+  DEFAULT_WORLD_SLOTS,
   EMA_APP_ID,
   EmaBetaWorldKernelStore,
+  PRESET_UNLOCKABLE_PLACES,
   EmaMicroDreamCoordinator,
   EmaMicroDreamEngine,
   KILL_SWITCH_KEYS,
   PenguinServerLLMClient,
   inspectLegacyEjsonSnapshot,
+  buildWorldAgentTurnPrompt,
+  buildWorldIdleWakeupPrompt,
   loadOrCreateCognitiveState,
   resolveEmaPluginDataDir,
   type KernelInvalidationHint,
@@ -888,5 +894,970 @@ describe("测试版EMA Deterministic World-Actor-Kernel", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("supports daily_journals migration, atomic claimDailyJournalExecution lock, complete/fail, and daily idempotency", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ema-journal-kernel-"));
+    const dbPath = path.join(tmpDir, "world-kernel.sqlite");
+    try {
+      const store1 = new EmaBetaWorldKernelStore(dbPath);
+      const t0 = 1_700_000_000_000;
+
+      // 1. Upsert initial schedule
+      const planned = store1.upsertDailyJournalSchedule("atori", "2026-12-11", 1235, "evening_auto", t0);
+      expect(planned.status).toBe("planned");
+      expect(planned.scheduledMinute).toBe(1235);
+
+      // Update schedule while still planned
+      const rescheduled = store1.upsertDailyJournalSchedule("atori", "2026-12-11", 1260, "user_rescheduled", t0 + 1000);
+      expect(rescheduled.scheduledMinute).toBe(1260);
+      expect(rescheduled.reason).toBe("user_rescheduled");
+
+      // 2. Claim execution atomically -> generating
+      const c1 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 2000);
+      expect(c1.claimed).toBe(true);
+      expect(c1.record?.status).toBe("generating");
+
+      // Concurrent claim within 10 minutes is rejected with already_generating
+      const c2 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 2000 + 60_000);
+      expect(c2.claimed).toBe(false);
+      expect(c2.reason).toBe("already_generating");
+
+      // Schedule update cannot overwrite generating state
+      const noOverwrite = store1.upsertDailyJournalSchedule("atori", "2026-12-11", 1300, "ignored", t0 + 70_000);
+      expect(noOverwrite.scheduledMinute).toBe(1260);
+      expect(noOverwrite.status).toBe("generating");
+
+      // Stale generating lock (> 10 minutes) can be reclaimed, and failDailyJournal records skipped/failed
+      const c3 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 2000 + 11 * 60_000);
+      expect(c3.claimed).toBe(true);
+
+      const skipped = store1.failDailyJournal("atori", "2026-12-11", "skipped", "image_gen_daily_cap_reached", {
+        title: "今日小记",
+      });
+      expect(skipped?.status).toBe("skipped");
+      expect(skipped?.reason).toBe("image_gen_daily_cap_reached");
+
+      // Re-claim after skipped -> allowed -> completeDailyJournal
+      const c4 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 800_000);
+      expect(c4.claimed).toBe(true);
+      const hints: KernelInvalidationHint[] = [];
+      store1.onInvalidate((h) => hints.push(h));
+
+      const delivered = store1.completeDailyJournal("atori", "2026-12-11", {
+        title: "窗台绿植的新芽",
+        storyText: "今天给窗台上的绿植浇水时发现又冒出了嫩绿的新芽，晚上顺手画成了手账。",
+        imagePrompt: "warm cozy japanese journal illustration",
+        imageFile: "2026-12-11.png",
+        costUsd: 0.02,
+        channelId: "qqbot:c2c:U1",
+        messageId: "msg_123",
+        sourceSummary: "事件1条",
+        deliveredAtMs: t0 + 810_000,
+      });
+      expect(delivered?.status).toBe("delivered");
+      expect(delivered?.imageFile).toBe("2026-12-11.png");
+      expect(delivered?.deliveredAtMs).toBe(t0 + 810_000);
+      expect(hints.some((h) => h.reason === "daily_journal_delivered")).toBe(true);
+
+      // Once delivered, neither claim nor failDailyJournal nor schedule update can overwrite
+      const c5 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 900_000);
+      expect(c5.claimed).toBe(false);
+      expect(c5.reason).toBe("already_delivered_today");
+      const failAfter = store1.failDailyJournal("atori", "2026-12-11", "failed", "should_not_overwrite");
+      expect(failAfter?.status).toBe("delivered");
+
+      // Earlier day entry for listDailyJournals ordering
+      store1.upsertDailyJournalSchedule("atori", "2026-12-10", 1215, "prev", t0 - 86_400_000);
+      store1.close();
+
+      // Reopen DB to verify migration idempotency and persistence
+      const store2 = new EmaBetaWorldKernelStore(dbPath);
+      const list = store2.listDailyJournals("atori", 14);
+      expect(list.map((j) => j.dayDate)).toEqual(["2026-12-11", "2026-12-10"]);
+      expect(store2.getDailyJournal("atori", "2026-12-11")?.title).toBe("窗台绿植的新芽");
+      store2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows daily_journal budget when actorCur.textAttempts === 6 and worldTextCap is full while keeping daytime caps intact", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      // Exhaust all 6 actor daily textAttempts via daytime autonomous_life + proactive_candidate
+      const day = "2026-12-11";
+      const autoRes = store.tryConsumeTaskBudget({
+        naturalKey: "daytime:auto:1",
+        taskType: "autonomous_life",
+        personaId: "atori",
+        dayDate: day,
+        activeActorsCount: 1,
+        delta: { textAttempts: 4, inputTokens: 4000, outputTokens: 800, costUsd: 0.02 },
+      });
+      expect(autoRes.allowed).toBe(true);
+
+      const proRes = store.tryConsumeTaskBudget({
+        naturalKey: "daytime:pro:1",
+        taskType: "proactive_candidate",
+        personaId: "atori",
+        dayDate: day,
+        activeActorsCount: 1,
+        delta: { textAttempts: 2, inputTokens: 2000, outputTokens: 400, costUsd: 0.01 },
+      });
+      expect(proRes.allowed).toBe(true);
+      expect(proRes.actorDaily?.textAttempts).toBe(6);
+
+      // Subsequent proactive_candidate is STILL blocked by ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts
+      const blockedPro = store.tryConsumeTaskBudget({
+        naturalKey: "daytime:pro:2",
+        taskType: "proactive_candidate",
+        personaId: "atori",
+        dayDate: day,
+        activeActorsCount: 1,
+        delta: { textAttempts: 1, inputTokens: 1000, outputTokens: 200 },
+      });
+      expect(blockedPro.allowed).toBe(false);
+      expect(blockedPro.reasonCode).toBe("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
+
+      // Evening daily_journal STILL succeeds even when actorCur.textAttempts === 6 and worldTextCap === 6
+      const journalRes = store.tryConsumeTaskBudget({
+        naturalKey: "daily-journal:atori:2026-12-11",
+        taskType: "daily_journal",
+        personaId: "atori",
+        dayDate: day,
+        activeActorsCount: 1,
+        delta: { textAttempts: 1, inputTokens: 1400, outputTokens: 320, contextItems: 1, costUsd: 0.015 },
+      });
+      expect(journalRes.allowed).toBe(true);
+      expect(journalRes.reasonCode).toBe("ADMITTED");
+      expect(journalRes.actorDaily?.inputTokens).toBe(7400);
+      expect(journalRes.actorDaily?.outputTokens).toBe(1520);
+      expect(journalRes.actorDaily?.costUsd).toBeCloseTo(0.045, 6);
+
+      // daily_journal itself still respects its own task lifetime cap (textAttempts <= 2)
+      const journalRetry = store.tryConsumeTaskBudget({
+        naturalKey: "daily-journal:atori:2026-12-11",
+        taskType: "daily_journal",
+        personaId: "atori",
+        dayDate: day,
+        activeActorsCount: 1,
+        delta: { textAttempts: 1, inputTokens: 1400, outputTokens: 320 },
+      });
+      expect(journalRetry.allowed).toBe(true);
+
+      const journalExceed = store.tryConsumeTaskBudget({
+        naturalKey: "daily-journal:atori:2026-12-11",
+        taskType: "daily_journal",
+        personaId: "atori",
+        dayDate: day,
+        activeActorsCount: 1,
+        delta: { textAttempts: 1 },
+      });
+      expect(journalExceed.allowed).toBe(false);
+      expect(journalExceed.reasonCode).toBe("TASK_BUDGET_EXCEEDED:textAttempts");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("supports updateWorldTopology bidirectional connect/disconnect, clamped minimapLayout persistence, and private/self-loop guards", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ema-topology-test-"));
+    const dbPath = path.join(tmpDir, "kernel.sqlite");
+    try {
+      const store1 = new EmaBetaWorldKernelStore(dbPath);
+      const hints: KernelInvalidationHint[] = [];
+      store1.onInvalidate((h) => hints.push(h));
+
+      // Reject private-storage, unknown place, and self-loop
+      expect(() => store1.updateWorldTopology({ connect: ["home-living-room", "private-storage"] })).toThrow(
+        "FORBIDDEN_PRIVATE_PLACE",
+      );
+      expect(() => store1.updateWorldTopology({ disconnect: ["private-storage", "home-living-room"] })).toThrow(
+        "FORBIDDEN_PRIVATE_PLACE",
+      );
+      expect(() => store1.updateWorldTopology({ positions: { "private-storage": [50, 50] } })).toThrow(
+        "FORBIDDEN_PRIVATE_PLACE",
+      );
+      expect(() => store1.updateWorldTopology({ connect: ["home-living-room", "missing-place"] })).toThrow(
+        "UNKNOWN_PLACE",
+      );
+      expect(() => store1.updateWorldTopology({ connect: ["study-desk", "study-desk"] })).toThrow(
+        "SELF_LOOP_NOT_ALLOWED",
+      );
+
+      // Connect study-desk <-> balcony + set clamped positions
+      const res1 = store1.updateWorldTopology({
+        connect: ["study-desk", "balcony"],
+        positions: {
+          "study-desk": [120, -10],
+          balcony: [2, 99],
+          kitchen: [40, 55],
+        },
+      });
+      expect(res1.ok).toBe(true);
+      const study1 = res1.places.find((p) => p.placeId === "study-desk")!;
+      const balcony1 = res1.places.find((p) => p.placeId === "balcony")!;
+      expect(study1.connections).toContain("balcony");
+      expect(balcony1.connections).toContain("study-desk");
+      expect(res1.minimapLayout).toEqual({
+        "study-desk": [95, 8],
+        balcony: [5, 92],
+        kitchen: [40, 55],
+      });
+      expect(hints.some((h) => h.reason === "topology_updated")).toBe(true);
+
+      // Deduplicated repeat connect + partial position merge
+      const res2 = store1.updateWorldTopology({
+        connect: ["study-desk", "balcony"],
+        positions: {
+          "home-living-room": [50, 50],
+        },
+      });
+      const study2 = res2.places.find((p) => p.placeId === "study-desk")!;
+      expect(study2.connections.filter((id) => id === "balcony")).toHaveLength(1);
+      expect(res2.minimapLayout).toEqual({
+        "study-desk": [95, 8],
+        balcony: [5, 92],
+        kitchen: [40, 55],
+        "home-living-room": [50, 50],
+      });
+      store1.close();
+
+      // Reopen DB to verify persistence in getSnapshot().minimapLayout and places
+      const store2 = new EmaBetaWorldKernelStore(dbPath);
+      const snap2 = store2.getSnapshot("atori");
+      expect(snap2.minimapLayout).toEqual({
+        "study-desk": [95, 8],
+        balcony: [5, 92],
+        kitchen: [40, 55],
+        "home-living-room": [50, 50],
+      });
+      expect(snap2.places.find((p) => p.placeId === "study-desk")?.connections).toContain("balcony");
+
+      // Disconnect + resetLayout
+      const res3 = store2.updateWorldTopology({
+        disconnect: ["study-desk", "balcony"],
+        resetLayout: true,
+      });
+      expect(res3.places.find((p) => p.placeId === "study-desk")?.connections).not.toContain("balcony");
+      expect(res3.places.find((p) => p.placeId === "balcony")?.connections).not.toContain("study-desk");
+      expect(res3.minimapLayout).toEqual({});
+      expect(store2.getSnapshot("atori").minimapLayout).toEqual({});
+      store2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates legacy SQLite DB idempotently and backfills default and custom places without losing connections or minimapLayout", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ema-legacy-migrate-"));
+    const dbPath = path.join(tmpDir, "legacy-kernel.sqlite");
+    try {
+      // Simulate pre-Phase-1 legacy schema (world_places without region/slot/scope/owner/source columns)
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE world_places (
+          place_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          description TEXT NOT NULL,
+          is_private INTEGER NOT NULL DEFAULT 0,
+          connections_json TEXT NOT NULL
+        );
+        CREATE TABLE kernel_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
+      legacyDb
+        .prepare(
+          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("home-living-room", "客厅", "home", "旧版客厅", 0, JSON.stringify(["study-desk", "snow-lodge"]));
+      legacyDb
+        .prepare(
+          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("lighthouse-square", "不打烊的灯塔广场", "square", "旧版广场", 0, JSON.stringify(["home-living-room", "harbor-walk"]));
+      legacyDb
+        .prepare(
+          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("snow-lodge", "北坡雪屋滑雪场", "outdoor", "看雪的木屋", 0, JSON.stringify(["home-living-room"]));
+      legacyDb
+        .prepare(
+          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("harbor-walk", "南湾渔港长堤", "outdoor", "听海风的堤岸", 0, JSON.stringify(["lighthouse-square"]));
+      legacyDb
+        .prepare(
+          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("pine-tram", "杉木森林电车站", "outdoor", "林间小站", 0, JSON.stringify(["home-living-room"]));
+      legacyDb
+        .prepare(
+          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("daisy-hill", "向日葵花田坡", "outdoor", "开满野花", 0, JSON.stringify(["home-living-room"]));
+      legacyDb
+        .prepare(
+          `INSERT INTO world_places (place_id, name, kind, description, is_private, connections_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("old-tea-alley", "旧街角茶室", "shop", "安静小茶室", 0, JSON.stringify(["home-living-room"]));
+      legacyDb
+        .prepare(`INSERT INTO kernel_meta (key, value) VALUES ('minimap_layout', ?)`)
+        .run(JSON.stringify({ "snow-lodge": [48, 18], "old-tea-alley": [52, 55] }));
+      legacyDb.close();
+
+      const store1 = new EmaBetaWorldKernelStore(dbPath);
+      const places1 = store1.listPlaces();
+
+      // Default 7 places backfilled cleanly; ownerPersonaId stays NULL for default residence rooms
+      const living = places1.find((p) => p.placeId === "home-living-room")!;
+      expect(living.regionId).toBe("town");
+      expect(living.scope).toBe("residence");
+      expect(living.ownerPersonaId).toBeNull();
+      expect(living.sourceType).toBe("builtin");
+      expect(living.connections).toEqual(["study-desk", "snow-lodge"]);
+
+      const square = places1.find((p) => p.placeId === "lighthouse-square")!;
+      expect(square.regionId).toBe("coast");
+      expect(square.scope).toBe("town_public");
+      expect(square.connections).toEqual(["home-living-room", "harbor-walk"]);
+
+      // Custom legacy places inferred into regions while preserving connections & minimapLayout
+      const snowLodge = places1.find((p) => p.placeId === "snow-lodge")!;
+      expect(snowLodge.sourceType).toBe("custom");
+      expect(snowLodge.scope).toBe("region_spot");
+      expect(snowLodge.regionId).toBe("snow-mountain");
+      expect(snowLodge.connections).toEqual(["home-living-room"]);
+
+      expect(places1.find((p) => p.placeId === "harbor-walk")?.regionId).toBe("coast");
+      expect(places1.find((p) => p.placeId === "pine-tram")?.regionId).toBe("forest");
+      expect(places1.find((p) => p.placeId === "daisy-hill")?.regionId).toBe("meadow");
+      expect(places1.find((p) => p.placeId === "old-tea-alley")?.regionId).toBe("town");
+      expect(store1.getMinimapLayout()).toEqual({ "snow-lodge": [48, 18], "old-tea-alley": [52, 55] });
+
+      // Manually adjust one custom place's regionId, reopen DB, and verify migration is idempotent
+      store1.upsertPlace({
+        placeId: "old-tea-alley",
+        name: "旧街角茶室",
+        description: "安静小茶室",
+        connections: ["home-living-room"],
+        regionId: "meadow",
+      });
+      store1.close();
+
+      const store2 = new EmaBetaWorldKernelStore(dbPath);
+      expect(store2.getPlace("old-tea-alley")?.regionId).toBe("meadow");
+      expect(store2.getPlace("snow-lodge")?.connections).toEqual(["home-living-room"]);
+      expect(store2.getMinimapLayout()).toEqual({ "snow-lodge": [48, 18], "old-tea-alley": [52, 55] });
+      store2.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("seeds 5 regions, default slots, preset catalog, and enforces deterministic exploration with 1-per-day auto-unlock cap", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      expect(DEFAULT_WORLD_REGIONS).toHaveLength(5);
+      expect(PRESET_UNLOCKABLE_PLACES).toHaveLength(6);
+
+      const summary0 = store.getOverworldSummary("atori");
+      expect(summary0.regions.map((r) => r.regionId)).toEqual([
+        "town",
+        "snow-mountain",
+        "meadow",
+        "coast",
+        "forest",
+      ]);
+      expect(summary0.slots).toHaveLength(DEFAULT_WORLD_SLOTS.length);
+      expect(summary0.discoverableSlots.every((s) => s.slotType !== "town_lot" && s.status === "available")).toBe(true);
+
+      const day1 = 1_765_440_000_000; // 2025-12-11 UTC+8 daytime
+
+      // Signal 1: bilibili coastal video advances seaside-pier to 1/2 (not yet unlocked)
+      const bili1 = store.recordBilibiliObservation({
+        personaId: "atori",
+        bvid: "BV1Sea001",
+        title: "南岸海风码头慢直播",
+        author: "海风电台",
+        evidenceTier: "title_only",
+        summary: "海浪拍打着木栈桥",
+        idempotencyKey: "exp-bili-1",
+      });
+      expect(bili1.accepted).toBe(true);
+
+      const progAfter1 = store.listExplorationProgress("atori").find((p) => p.targetId === "seaside-pier");
+      expect(progAfter1?.progressCount).toBe(1);
+      expect(progAfter1?.targetCount).toBe(2);
+      expect(progAfter1?.unlockedAt).toBeNull();
+      expect(store.getPlace("seaside-pier")).toBeNull();
+
+      // Signal 2: journal coastal reflection unlocks seaside-pier on day1 (auto unlock #1)
+      const adv2 = store.advanceExplorationProgress("atori", {
+        source: "journal",
+        text: "傍晚想起灯塔广场外的海风和浪声",
+        nowMs: day1,
+      });
+      expect(adv2.skipped).toBe(false);
+      expect(adv2.unlocked).toHaveLength(1);
+      expect(adv2.unlocked[0]?.place.placeId).toBe("seaside-pier");
+      expect(store.getPlace("seaside-pier")?.regionId).toBe("coast");
+      expect(store.getPlace("seaside-pier")?.sourceType).toBe("preset_unlockable");
+      expect(store.listObjects("seaside-pier")).toHaveLength(2);
+      expect(store.listCustomActions().some((a) => a.actionId === "action:watch_tide")).toBe(true);
+
+      // Signal 3 & 4 on the SAME day1: cat-cafe reaches 2/2 progress, but daily auto-unlock cap (=1) prevents 2nd auto-unlock today
+      const adv3 = store.advanceExplorationProgress("atori", {
+        source: "bilibili",
+        text: "巷口猫咪咖啡馆的手冲咖啡",
+        nowMs: day1 + 1000,
+      });
+      expect(adv3.unlocked).toHaveLength(0);
+
+      const adv4 = store.advanceExplorationProgress("atori", {
+        source: "journal",
+        text: "好想再去猫咪咖啡馆撸猫喝下午茶",
+        nowMs: day1 + 2000,
+      });
+      expect(adv4.unlocked).toHaveLength(0);
+      const catProgDay1 = store.listExplorationProgress("atori").find((p) => p.targetId === "cat-cafe");
+      expect(catProgDay1?.progressCount).toBe(2);
+      expect(catProgDay1?.unlockedAt).toBeNull();
+      expect(store.getPlace("cat-cafe")).toBeNull();
+
+      // Next day (day1 + 86_400_000): new matching signal auto-unlocks cat-cafe
+      const advNextDay = store.advanceExplorationProgress("atori", {
+        source: "journal",
+        text: "第二天依然惦记着猫咪咖啡馆的甜点",
+        nowMs: day1 + 86_400_000,
+      });
+      expect(advNextDay.unlocked).toHaveLength(1);
+      expect(advNextDay.unlocked[0]?.place.placeId).toBe("cat-cafe");
+
+      // Deterministic 0-LLM region affinity scoring reflects coastal & town signals
+      const affinities = store.computePersonaRegionAffinities("atori", ["雪山"]);
+      expect(affinities.coast).toBeGreaterThan(0);
+      expect(affinities["snow-mountain"]).toBeGreaterThanOrEqual(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("blocks exploration and slot unlock fail-closed under world_evolution kill switch, disabled actor, or sleeping posture", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      // 1. world_evolution kill switch blocks unlockOrExpandSlot and prevents auto-unlock in advanceExplorationProgress
+      store.setKillSwitch("world_evolution", true);
+      const killBlocked = store.unlockOrExpandSlot({
+        slotId: "slot:town-cat-cafe",
+        personaId: "atori",
+        mode: "preset",
+      });
+      expect(killBlocked.accepted).toBe(false);
+      expect(killBlocked.reasonCode).toBe("KILL_SWITCH_ACTIVE:world_evolution");
+
+      const adv1 = store.advanceExplorationProgress("atori", {
+        source: "bilibili",
+        text: "滑雪与北境雪山星空",
+      });
+      const adv2 = store.advanceExplorationProgress("atori", {
+        source: "journal",
+        text: "想在雪夜观星",
+      });
+      expect(adv1.unlocked).toHaveLength(0);
+      expect(adv2.unlocked).toHaveLength(0);
+      expect(store.getPlace("snow-observatory")).toBeNull();
+
+      store.setKillSwitch("world_evolution", false);
+
+      // 2. Sleeping actor is skipped/blocked
+      const opp0 = store.computeDecisionOpportunity("atori");
+      const toStudy = store.submitIntent({
+        personaId: "atori",
+        actionId: "move:study-desk",
+        targetLocationId: "study-desk",
+        idempotencyKey: "k-sleep-move",
+        expectedFactToken: opp0.factToken,
+      });
+      const sleeping = store.submitIntent({
+        personaId: "atori",
+        actionId: "action:sleep",
+        idempotencyKey: "k-sleep-now",
+        expectedFactToken: toStudy.factToken,
+      });
+      expect(sleeping.accepted).toBe(true);
+
+      const sleepAdv = store.advanceExplorationProgress("atori", {
+        source: "journal",
+        text: "花房",
+      });
+      expect(sleepAdv.skipped).toBe(true);
+      expect(sleepAdv.skipReason).toBe("ACTOR_SLEEPING_LOCKED");
+
+      const sleepUnlock = store.unlockOrExpandSlot({
+        slotId: "slot:meadow-greenhouse",
+        personaId: "atori",
+        mode: "preset",
+      });
+      expect(sleepUnlock.accepted).toBe(false);
+      expect(sleepUnlock.reasonCode).toBe("ACTOR_SLEEPING_LOCKED");
+
+      // 3. Disabled actor is skipped/blocked
+      store.setActorEnabled("atori", false);
+      const disabledAdv = store.advanceExplorationProgress("atori", {
+        source: "journal",
+        text: "森林电车",
+      });
+      expect(disabledAdv.skipped).toBe(true);
+      expect(disabledAdv.skipReason).toBe("ACTOR_DISABLED_FAIL_CLOSED");
+
+      const disabledUnlock = store.unlockOrExpandSlot({
+        slotId: "slot:forest-station",
+        personaId: "atori",
+        mode: "preset",
+      });
+      expect(disabledUnlock.accepted).toBe(false);
+      expect(disabledUnlock.reasonCode).toBe("ACTOR_DISABLED_FAIL_CLOSED");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("assigns isolated town residences, supports sleep/wake_up inside own residence, and shares public spots across actors", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      // Assign residence for new persona sora -> places sora inside her residence
+      const soraHome = store.assignTownResidence({ personaId: "sora", displayName: "空" });
+      expect(soraHome.placeId).toBe("residence-sora");
+      expect(soraHome.scope).toBe("residence");
+      expect(soraHome.ownerPersonaId).toBe("sora");
+      expect(soraHome.regionId).toBe("town");
+      expect(soraHome.connections).toContain("lighthouse-square");
+      expect(soraHome.connections).toContain("bookshop");
+      expect(store.listObjects(soraHome.placeId)).toHaveLength(2);
+      expect(store.resolveSleepLocationId("sora")).toBe("residence-sora");
+      expect(store.resolveSleepLocationId("atori")).toBe("study-desk");
+
+      // Idempotent repeat returns same residence
+      const soraHomeAgain = store.assignTownResidence({ personaId: "sora", displayName: "空" });
+      expect(soraHomeAgain.placeId).toBe("residence-sora");
+      expect(store.ensurePresence("sora").currentLocationId).toBe("residence-sora");
+
+      // Sora can sleep & wake_up inside her own residence
+      const soraOpp0 = store.computeDecisionOpportunity("sora");
+      expect(soraOpp0.allowedTransitions.some((t) => t.actionId === "action:sleep")).toBe(true);
+      const soraSleep = store.submitIntent({
+        personaId: "sora",
+        actionId: "action:sleep",
+        idempotencyKey: "sora-sleep-1",
+        expectedFactToken: soraOpp0.factToken,
+      });
+      expect(soraSleep.accepted).toBe(true);
+      expect(store.ensurePresence("sora").posture).toBe("sleeping");
+
+      const soraWake = store.submitIntent({
+        personaId: "sora",
+        actionId: "action:wake_up",
+        idempotencyKey: "sora-wake-1",
+        expectedFactToken: soraSleep.factToken,
+      });
+      expect(soraWake.accepted).toBe(true);
+      expect(store.ensurePresence("sora").posture).toBe("idle");
+
+      // Actor with existing committed events does NOT get forcibly teleported when assigned a residence
+      const atoriOpp0 = store.computeDecisionOpportunity("atori");
+      const atoriAct = store.submitIntent({
+        personaId: "atori",
+        actionId: "move:lighthouse-square",
+        targetLocationId: "lighthouse-square",
+        idempotencyKey: "atori-move-square",
+        expectedFactToken: atoriOpp0.factToken,
+      });
+      expect(atoriAct.accepted).toBe(true);
+      const atoriHome = store.assignTownResidence({ personaId: "atori", displayName: "亚托莉" });
+      expect(atoriHome.placeId).toBe("residence-atori");
+      expect(store.ensurePresence("atori").currentLocationId).toBe("lighthouse-square");
+
+      // Cross-actor visibility isolation: atori cannot see or move into residence-sora
+      const atoriVisiblePlaces = store.listPlaces({ personaId: "atori" });
+      expect(atoriVisiblePlaces.some((p) => p.placeId === "residence-sora")).toBe(false);
+      expect(atoriVisiblePlaces.some((p) => p.placeId === "residence-atori")).toBe(true);
+      const atoriSquare = atoriVisiblePlaces.find((p) => p.placeId === "lighthouse-square")!;
+      expect(atoriSquare.connections).not.toContain("residence-sora");
+      expect(atoriSquare.connections).toContain("residence-atori");
+      expect(store.listObjects(undefined, { personaId: "atori" }).some((o) => o.placeId === "residence-sora")).toBe(false);
+
+      const atoriOppSquare = store.computeDecisionOpportunity("atori");
+      expect(atoriOppSquare.allowedTransitions.some((t) => t.targetLocationId === "residence-sora")).toBe(false);
+      const trespass = store.submitIntent({
+        personaId: "atori",
+        actionId: "move:residence-sora",
+        targetLocationId: "residence-sora",
+        idempotencyKey: "atori-trespass",
+        expectedFactToken: atoriOppSquare.factToken,
+      });
+      expect(trespass.accepted).toBe(false);
+
+      // Shared unlocked public spots are visible to ALL actors
+      const unlockRes = store.unlockOrExpandSlot({
+        slotId: "slot:coast-pier",
+        personaId: "atori",
+        mode: "preset",
+        idempotencyKey: "unlock-pier-shared",
+      });
+      expect(unlockRes.accepted).toBe(true);
+      expect(store.listPlaces({ personaId: "sora" }).some((p) => p.placeId === "seaside-pier")).toBe(true);
+      expect(store.getSnapshot("sora").places.some((p) => p.placeId === "seaside-pier")).toBe(true);
+
+      // Overflow beyond 4 town_lot slots deterministically allocates slot:town-lot-5
+      const r3 = store.assignTownResidence({ personaId: "yuna" });
+      const r4 = store.assignTownResidence({ personaId: "minato" });
+      const r5 = store.assignTownResidence({ personaId: "ren" });
+      expect(r3.slotId).toBe("slot:town-lot-3");
+      expect(r4.slotId).toBe("slot:town-lot-4");
+      expect(r5.slotId).toBe("slot:town-lot-5");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("allocates conflict-free town-lot slots and residences sequentially for 7+ actors (P1-1 regression)", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      const assignedSlots = new Set<string>();
+      const assignedPlaces = new Set<string>();
+      for (let i = 1; i <= 7; i += 1) {
+        const personaId = `char${i}`;
+        const res = store.assignTownResidence({ personaId, displayName: `角色${i}` });
+        expect(res.slotId).toBe(`slot:town-lot-${i}`);
+        expect(res.placeId).toBe(`residence-${personaId}`);
+        expect(res.scope).toBe("residence");
+        expect(res.ownerPersonaId).toBe(personaId);
+        expect(assignedSlots.has(res.slotId!)).toBe(false);
+        expect(assignedPlaces.has(res.placeId)).toBe(false);
+        assignedSlots.add(res.slotId!);
+        assignedPlaces.add(res.placeId);
+      }
+      expect(assignedSlots.size).toBe(7);
+      expect(assignedPlaces.size).toBe(7);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("never allows private-storage to be unlocked, occupied, or connected", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      const unlockPrivSlot = store.unlockOrExpandSlot({
+        slotId: "private-storage",
+        personaId: "atori",
+        mode: "custom",
+        name: "黑入储藏室",
+      });
+      expect(unlockPrivSlot.accepted).toBe(false);
+      expect(unlockPrivSlot.reasonCode).toBe("FORBIDDEN_PRIVATE_PLACE");
+
+      const unlockPrivPlace = store.unlockOrExpandSlot({
+        slotId: "slot:town-exp-1",
+        personaId: "atori",
+        mode: "custom",
+        placeId: "private-storage",
+        name: "覆盖私密储藏室",
+      });
+      expect(unlockPrivPlace.accepted).toBe(false);
+      expect(unlockPrivPlace.reasonCode).toBe("FORBIDDEN_PRIVATE_PLACE");
+
+      expect(() =>
+        store.upsertPlace({
+          placeId: "new-spot",
+          name: "新地点",
+          description: "尝试连向私密空间",
+          connections: ["private-storage"],
+        }),
+      ).toThrow("FORBIDDEN_PRIVATE_PLACE");
+
+      expect(() =>
+        store.updateWorldTopology({ connect: ["home-living-room", "private-storage"] }),
+      ).toThrow("FORBIDDEN_PRIVATE_PLACE");
+
+      expect(store.getPlace("private-storage")?.isPrivate).toBe(true);
+      expect(store.listPlaces().some((p) => p.placeId === "private-storage")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("enforces unlockOrExpandSlot idempotency, safe anchor fallback, and region metadata in getSnapshot", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      // slot:snow-exp-1 has anchorPlaceId="snow-observatory" which is not unlocked yet -> falls back to lighthouse-square
+      const expanded1 = store.unlockOrExpandSlot({
+        slotId: "slot:snow-exp-1",
+        personaId: "atori",
+        mode: "custom",
+        name: "雪松热饮亭",
+        description: "雪坡旁供应热可可的小木亭。",
+        idempotencyKey: "k-expand-snow-1",
+      });
+      expect(expanded1.accepted).toBe(true);
+      expect(expanded1.replayed).toBe(false);
+      expect(expanded1.slot?.status).toBe("occupied");
+      expect(expanded1.slot?.occupiedPlaceId).toBe("snow-exp-1");
+      expect(expanded1.place?.regionId).toBe("snow-mountain");
+      expect(expanded1.place?.scope).toBe("region_spot");
+      expect(expanded1.place?.sourceType).toBe("custom");
+      expect(expanded1.place?.connections).toContain("lighthouse-square");
+      expect(expanded1.event?.kind).toBe("place_unlocked");
+
+      // Idempotent replay with same idempotencyKey & payload succeeds with replayed=true
+      const replayed = store.unlockOrExpandSlot({
+        slotId: "slot:snow-exp-1",
+        personaId: "atori",
+        mode: "custom",
+        name: "雪松热饮亭",
+        description: "雪坡旁供应热可可的小木亭。",
+        idempotencyKey: "k-expand-snow-1",
+      });
+      expect(replayed.accepted).toBe(true);
+      expect(replayed.replayed).toBe(true);
+
+      // Conflicting payload with same idempotencyKey fails closed
+      const conflict = store.unlockOrExpandSlot({
+        slotId: "slot:snow-exp-1",
+        personaId: "atori",
+        mode: "custom",
+        name: "不同名称",
+        idempotencyKey: "k-expand-snow-1",
+      });
+      expect(conflict.accepted).toBe(false);
+      expect(conflict.reasonCode).toBe("IDEMPOTENCY_PAYLOAD_CONFLICT");
+
+      // Re-unlocking occupied slot with a new key fails with SLOT_ALREADY_OCCUPIED
+      const occupiedFail = store.unlockOrExpandSlot({
+        slotId: "slot:snow-exp-1",
+        personaId: "atori",
+        mode: "custom",
+        name: "重复占用",
+        idempotencyKey: "k-expand-snow-2",
+      });
+      expect(occupiedFail.accepted).toBe(false);
+      expect(occupiedFail.reasonCode).toBe("SLOT_ALREADY_OCCUPIED");
+
+      // Snapshot exposes regions, slots, discoverableSlots, explorationProgress, regionAffinities
+      const snap = store.getSnapshot("atori");
+      expect(snap.regions).toHaveLength(5);
+      expect(snap.slots?.some((s) => s.slotId === "slot:snow-exp-1" && s.status === "occupied")).toBe(true);
+      expect(snap.discoverableSlots?.some((s) => s.slotId === "slot:snow-exp-1")).toBe(false);
+      expect(snap.regionAffinities).toBeDefined();
+      expect(snap.recentEvents.some((e) => e.kind === "place_unlocked")).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("persists and reads back commitmentId and notifyOnComplete in adjudicateAndSaveDailyPlan while staying backward compatible", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      const saved = store.adjudicateAndSaveDailyPlan("atori", "2026-12-14", [
+        {
+          scheduledMinute: 600,
+          placeId: "lighthouse-square",
+          actionId: "action:stroll_square",
+          note: "去灯塔广场散步看海",
+          commitmentId: "  cmt_sea_01\n\t ",
+          notifyOnComplete: true,
+        },
+        {
+          scheduledMinute: 720,
+          placeId: "bookshop",
+          actionId: "action:read_book",
+          note: "旧格式无承诺字段活动",
+          commitmentId: "   ",
+        },
+      ]);
+
+      expect(saved.items).toHaveLength(2);
+      expect(saved.items[0]?.commitmentId).toBe("cmt_sea_01");
+      expect(saved.items[0]?.notifyOnComplete).toBe(true);
+      expect(saved.items[1]?.commitmentId).toBeUndefined();
+      expect(saved.items[1]?.notifyOnComplete).toBeUndefined();
+
+      const reloaded = store.getDailyPlan("atori", "2026-12-14");
+      expect(reloaded?.items[0]?.commitmentId).toBe("cmt_sea_01");
+      expect(reloaded?.items[0]?.notifyOnComplete).toBe(true);
+      expect(reloaded?.items[1]?.commitmentId).toBeUndefined();
+
+      const completed = store.markDailyPlanItemCompleted(
+        "atori",
+        "2026-12-14",
+        saved.items[0]!.itemId,
+        "fact_commit_01",
+      );
+      expect(completed?.items[0]?.status).toBe("completed");
+      expect(completed?.items[0]?.commitmentId).toBe("cmt_sea_01");
+      expect(completed?.items[0]?.notifyOnComplete).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("resolves place hints deterministically to visible public/own places and excludes private-storage and other residences", () => {
+    const store = new EmaBetaWorldKernelStore(":memory:");
+    try {
+      store.assignTownResidence({ personaId: "atori", displayName: "亚托莉" });
+      store.assignTownResidence({ personaId: "mika", displayName: "美嘉" });
+
+      // Unlock one region_spot on coast, snow, meadow, forest
+      store.unlockOrExpandSlot({
+        slotId: "slot:coast-pier",
+        personaId: "atori",
+        mode: "preset",
+        idempotencyKey: "k-hint-coast",
+      });
+      store.unlockOrExpandSlot({
+        slotId: "slot:snow-observatory",
+        personaId: "atori",
+        mode: "preset",
+        idempotencyKey: "k-hint-snow",
+      });
+      store.unlockOrExpandSlot({
+        slotId: "slot:meadow-greenhouse",
+        personaId: "atori",
+        mode: "preset",
+        idempotencyKey: "k-hint-meadow",
+      });
+      store.unlockOrExpandSlot({
+        slotId: "slot:forest-station",
+        personaId: "atori",
+        mode: "preset",
+        idempotencyKey: "k-hint-forest",
+      });
+
+      const outdoor = store.resolvePlaceHintToCandidatePlaces("atori", "outdoor_scenery");
+      const outdoorIds = outdoor.map((p) => p.placeId);
+      expect(outdoorIds).toContain("lighthouse-square");
+      expect(outdoorIds).toContain("balcony");
+      expect(outdoorIds).toContain("seaside-pier");
+      expect(outdoorIds).not.toContain("private-storage");
+      expect(outdoorIds).not.toContain("residence-mika");
+
+      const seaPlaces = store.resolvePlaceHintToCandidatePlaces("atori", "海");
+      expect(seaPlaces.map((p) => p.placeId)).toEqual(
+        expect.arrayContaining(["seaside-pier", "lighthouse-square"]),
+      );
+      expect(seaPlaces.every((p) => p.regionId === "coast")).toBe(true);
+
+      const snowPlaces = store.resolvePlaceHintToCandidatePlaces("atori", "雪");
+      expect(snowPlaces[0]?.placeId).toBe("snow-observatory");
+
+      const meadowPlaces = store.resolvePlaceHintToCandidatePlaces("atori", "花");
+      expect(meadowPlaces[0]?.placeId).toBe("meadow-greenhouse");
+
+      const forestPlaces = store.resolvePlaceHintToCandidatePlaces("atori", "林");
+      expect(forestPlaces[0]?.placeId).toBe("forest-station");
+
+      const bookPlaces = store.resolvePlaceHintToCandidatePlaces("atori", "书");
+      expect(bookPlaces[0]?.placeId).toBe("bookshop");
+
+      const exactKitchen = store.resolvePlaceHintToCandidatePlaces("atori", "kitchen");
+      expect(exactKitchen[0]?.placeId).toBe("kitchen");
+
+      expect(store.resolvePlaceHintToCandidatePlaces("atori", "private-storage")).toEqual([]);
+      expect(store.resolvePlaceHintToCandidatePlaces("atori", "residence-mika")).toEqual([]);
+      expect(store.resolvePlaceHintToCandidatePlaces("mika", "residence-mika")[0]?.placeId).toBe(
+        "residence-mika",
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it("injects unified reality, plan, commitment, and memory context into world-turn prompts without breaking legacy output", () => {
+    const sampleBatch = [
+      {
+        id: "msg-1",
+        world: "qqbot",
+        partId: "group-1",
+        sender: { id: "user-1", name: "小明" },
+        text: "今天去哪玩啦",
+        timestamp: Date.UTC(2026, 11, 14, 10, 0, 0),
+      },
+    ];
+    const nowMs = Date.UTC(2026, 11, 14, 10, 5, 0);
+
+    // Backward compatible when new optional fields are omitted
+    const legacyTurnPrompt = buildWorldAgentTurnPrompt(sampleBatch, nowMs, "http://127.0.0.1:3000", {
+      personaId: "atori",
+    });
+    expect(legacyTurnPrompt).not.toContain("<KernelRealityManifest>");
+    expect(legacyTurnPrompt).not.toContain("<TodayPlan>");
+    expect(legacyTurnPrompt).not.toContain("<ActiveCommitments>");
+    expect(legacyTurnPrompt).not.toContain("<RecentMemory>");
+
+    const enrichedTurnPrompt = buildWorldAgentTurnPrompt(sampleBatch, nowMs, "http://127.0.0.1:3000", {
+      personaId: "atori",
+      kernelManifestXml: "<KernelRealityManifest>\n  <Location id=\"seaside-pier\">海滨栈桥</Location>\n</KernelRealityManifest>",
+      todayPlanSummary: "10:00 海滨栈桥散步（已完成）",
+      activeCommitmentsSummary: "答应对方下午带一张海边照片回来 <tag>",
+      recentMemoryContext: "昨天约定好今天去看海",
+    });
+    const inputIdx = enrichedTurnPrompt.indexOf("<Input>");
+    expect(inputIdx).toBeGreaterThan(0);
+    expect(enrichedTurnPrompt.indexOf("<KernelRealityManifest>")).toBeLessThan(inputIdx);
+    expect(enrichedTurnPrompt.indexOf("<TodayPlan>")).toBeLessThan(inputIdx);
+    expect(enrichedTurnPrompt.indexOf("<ActiveCommitments>")).toBeLessThan(inputIdx);
+    expect(enrichedTurnPrompt.indexOf("<RecentMemory>")).toBeLessThan(inputIdx);
+    expect(enrichedTurnPrompt).toContain("&lt;tag&gt;");
+    expect(enrichedTurnPrompt).toContain("昨天约定好今天去看海");
+
+    const legacyIdle = buildWorldIdleWakeupPrompt(
+      {
+        targetWorld: "qqbot",
+        targetChannelId: "group-1",
+        targetScope: "group:group-1",
+        hoursSinceLastUserMessage: 2.5,
+        canPostProactive: true,
+        policyReason: "ok",
+      },
+      nowMs,
+      "http://127.0.0.1:3000",
+      "atori",
+    );
+    expect(legacyIdle).not.toContain("<TodayPlan>");
+    expect(legacyIdle).not.toContain("<FulfilledCommitments>");
+
+    const enrichedIdle = buildWorldIdleWakeupPrompt(
+      {
+        targetWorld: "qqbot",
+        targetChannelId: "group-1",
+        targetScope: "group:group-1",
+        hoursSinceLastUserMessage: 2.5,
+        canPostProactive: true,
+        policyReason: "ok",
+        kernelManifestXml: "<KernelRealityManifest>\n  <Location id=\"seaside-pier\">海滨栈桥</Location>\n</KernelRealityManifest>",
+        todayPlanSummary: "10:00 在海滨栈桥吹风看海（已完成）",
+        fulfilledCommitmentsSummary: "已完成约定：去看海并分享海浪声",
+      },
+      nowMs,
+      "http://127.0.0.1:3000",
+      "atori",
+    );
+    const eventCloseIdx = enrichedIdle.indexOf("</Event>");
+    expect(eventCloseIdx).toBeGreaterThan(0);
+    expect(enrichedIdle.indexOf("<KernelRealityManifest>")).toBeGreaterThan(eventCloseIdx);
+    expect(enrichedIdle.indexOf("<TodayPlan>")).toBeGreaterThan(eventCloseIdx);
+    expect(enrichedIdle.indexOf("<FulfilledCommitments>")).toBeGreaterThan(eventCloseIdx);
+    expect(enrichedIdle).toContain("已完成约定：去看海并分享海浪声");
   });
 });

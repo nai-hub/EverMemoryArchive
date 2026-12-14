@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BlindReaderForgettingTeacher,
   EmaMicroDreamCoordinator,
@@ -30,6 +30,7 @@ function mkTmpDir(): string {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   while (tmpDirs.length > 0) {
     const dir = tmpDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1202,6 +1203,170 @@ describe("Micro-Dreaming D_0 & Forgetting-Checked Compression D_1", () => {
       const d1Record = telemetryLines.find((r) => r.kind === "D1");
       expect(d1Record?.provider).toBe("penguin-go");
       expect(d1Record?.modelId).toBe("deepseek-flash");
+    } finally {
+      coordinator.dispose();
+    }
+  });
+
+  it("extracts action_commitment fields on single-scope batches, preserves mixed-scope isolation, and accelerates D0 via urgent notifyBatchProcessed", async () => {
+    const tmp = mkTmpDir();
+    const appDataDir = path.join(tmp, "app_data");
+    const traceSingle = path.join(tmp, "sess-act-single_001.jsonl");
+    const traceMixed = path.join(tmp, "sess-act-mixed_001.jsonl");
+
+    const writeTrace = (filePath: string, entries: Array<{ user: string; assistant: string }>) => {
+      const lines = [
+        JSON.stringify({ type: "event_msg", payload: { type: "session_meta" } }),
+        ...entries.flatMap((e, idx) => [
+          JSON.stringify({
+            type: "model_msg",
+            timestamp: `2026-12-12T12:0${idx}:00Z`,
+            origin: [],
+            payload: { type: "text", role: "user", text: e.user },
+          }),
+          JSON.stringify({
+            type: "model_msg",
+            timestamp: `2026-12-12T12:0${idx}:05Z`,
+            origin: [],
+            payload: { type: "text", role: "assistant", text: e.assistant },
+          }),
+        ]),
+      ];
+      fs.writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+    };
+
+    writeTrace(traceSingle, [
+      {
+        user: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>周日我想出门看风景，你去逛逛回来跟我分享呀</Message></Input>",
+        assistant: "<OS>好耶，周日出门逛逛</OS><Action>好呀，我周日去海边看风景再回来跟你说！</Action>",
+      },
+    ]);
+    writeTrace(traceMixed, [
+      {
+        user: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>私聊约定明早去买蟹</Message></Input>",
+        assistant: "<OS>记下</OS><Action>好</Action>",
+      },
+      {
+        user: "<Input><Channel>qqbot:group:g1</Channel><Name>群友</Name><Message>群里聊聊</Message></Input>",
+        assistant: "<OS>回应</OS><Action>哈哈</Action>",
+      },
+    ]);
+
+    const promptsSeen: string[] = [];
+    const extractedPayloads: Array<Parameters<NonNullable<ConstructorParameters<typeof EmaMicroDreamEngine>[0]["onOpenLoopsExtracted"]>>[0]> = [];
+
+    const fakeClient = new PenguinServerLLMClient({ baseUrl: "http://localhost:9999" });
+    fakeClient.resolveRouteSession = async (_agentId, sid) => ({
+      agentId: "sakana_test",
+      sessionId: sid,
+      tracePath: sid === "sess-act-single" ? traceSingle : traceMixed,
+    });
+    fakeClient.complete = async (prompt) => {
+      promptsSeen.push(prompt);
+      return {
+        text: JSON.stringify({
+          title: "周日看风景之约",
+          summary: "约定周日出门看风景并回来分享见闻。",
+          innerOSArc: "满怀期待",
+          keyFacts: ["周日出门看风景"],
+          openLoops: [
+            {
+              title: "周日出门看风景",
+              summary: "周日出门去海边看风景回来分享",
+              loopKind: "action_commitment",
+              dayOffset: 1,
+              placeHint: "coast",
+              actionHint: "看海拍照",
+              notifyOnComplete: true,
+              dedupKey: "sunday-coast-walk",
+            },
+          ],
+          resolvedLoopIds: [],
+        }),
+        thinking: "",
+        sessionId: "d0-act",
+        metrics: emptyMetrics(),
+      };
+    };
+
+    const statePath = path.join(tmp, "cognitive-state.json");
+    const archiveDbPath = path.join(tmp, "cold-archive.sqlite");
+    const telemetryPath = path.join(tmp, "dream-telemetry.jsonl");
+    const state = loadOrCreateCognitiveState({
+      statePath,
+      agentId: "sakana_test",
+      companionName: "鱼鱼",
+      protagonistName: "主人",
+    });
+
+    const engine = new EmaMicroDreamEngine(
+      {
+        targetCharacter: "鱼鱼",
+        protagonistCharacter: "主人",
+        companionAgentId: "sakana_test",
+        evaluatorAgentId: "ema_d0_summarizer",
+        archiveDbPath,
+        statePath,
+        telemetryPath,
+        appDataDir,
+        syncAgentOnDisk: false,
+        d0ExecutionMode: "incremental",
+        onOpenLoopsExtracted: (payload) => {
+          extractedPayloads.push(payload);
+        },
+      },
+      { client: fakeClient },
+    );
+
+    // 1. Mixed-scope batch still blocks openLoops extraction (no cross-channel leak)
+    const mixedRes = await engine.runMicroDreamD0(state, {
+      routeSessionId: "sess-act-mixed",
+      tracePathOverride: traceMixed,
+    });
+    expect(mixedRes.status).toBe("committed");
+    expect(mixedRes.extractedOpenLoops).toBeUndefined();
+    expect(extractedPayloads).toHaveLength(0);
+    expect(promptsSeen[0]).not.toContain("action_commitment");
+
+    // 2. Urgent coordinator notification fires D0 within <= 4000ms despite 60s d0BatchDelayMs & d0MinBatchTurns=4
+    vi.useFakeTimers();
+    let d0Completed = false;
+    const coordinator = new EmaMicroDreamCoordinator({
+      engine,
+      state,
+      d0MinBatchTurns: 4,
+      d0BatchDelayMs: 60_000,
+      idleFlushMs: 120_000,
+      refreshSessionOnIdle: false,
+      onD0: () => {
+        d0Completed = true;
+      },
+    });
+
+    try {
+      coordinator.notifyBatchProcessed("sess-act-single", { urgent: true });
+      await vi.advanceTimersByTimeAsync(3900);
+      expect(d0Completed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(200);
+      await Promise.resolve();
+      expect(d0Completed).toBe(true);
+
+      expect(promptsSeen[1]).toContain("action_commitment");
+      expect(promptsSeen[1]).toContain("dayOffset");
+      expect(extractedPayloads).toHaveLength(1);
+      expect(extractedPayloads[0].extracted).toEqual([
+        {
+          title: "周日出门看风景",
+          summary: "周日出门去海边看风景回来分享",
+          loopKind: "action_commitment",
+          dayOffset: 1,
+          placeHint: "coast",
+          actionHint: "看海拍照",
+          notifyOnComplete: true,
+          dedupKey: "sunday-coast-walk",
+        },
+      ]);
     } finally {
       coordinator.dispose();
     }

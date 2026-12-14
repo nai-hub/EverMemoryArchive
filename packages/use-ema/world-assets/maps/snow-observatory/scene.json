@@ -1,0 +1,67 @@
+{
+  "id": "snow-observatory",
+  "name": {
+    "zh": "雪岭观星台",
+    "en": "Snow Observatory"
+  },
+  "isOutdoor": true,
+  "room": {
+    "cols": 12,
+    "rows": 10,
+    "wallHeight": 260,
+    "canvas": [
+      1000,
+      563
+    ],
+    "margin": {
+      "x": 24,
+      "top": 4
+    },
+    "projection": 0.375,
+    "camera": {
+      "mode": "fixed"
+    }
+  },
+  "background": "background.json",
+  "spots": {
+    "center": {
+      "fx": 6.0,
+      "fy": 5.8
+    }
+  },
+  "spawn": {
+    "fx": 6.0,
+    "fy": 5.8
+  },
+  "furniture": [
+    "snow-observatory_backdrop",
+    "snow-observatory_weather"
+  ],
+  "controls": [
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:snow-fireplace",
+      "label": {
+        "zh": "在松木小壁炉烤手",
+        "en": "Fireplace"
+      }
+    },
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:star-chart",
+      "label": {
+        "zh": "转动铜框星图仪",
+        "en": "Star Chart"
+      }
+    },
+    {
+      "kind": "reset",
+      "label": {
+        "zh": "回到中间",
+        "en": "Back to centre"
+      }
+    }
+  ],
+  "characterScale": 0.9,
+  "characterHeight": 195
+}

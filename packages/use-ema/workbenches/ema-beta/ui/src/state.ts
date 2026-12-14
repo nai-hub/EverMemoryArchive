@@ -117,7 +117,8 @@ export function escapeHtml(str: unknown): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 export function byId<T extends HTMLElement = HTMLElement>(id: string): T | null {

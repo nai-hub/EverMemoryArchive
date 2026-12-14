@@ -50,6 +50,7 @@ import {
   type SharedWorldHub,
 } from "@prism-shadow/EverMemoryArchive";
 import {
+  COMMITMENT_URGENCY_RE,
   assertSafeId,
   setDataRootOverride,
   closeAllBudgetLedgers,
@@ -66,7 +67,11 @@ import {
   readCompanionActivityStatusSnapshot,
   readCompanionDreamStatusSnapshot,
   registerActiveActivityScheduler,
+  registerCompanionDreamNotifier,
+  registerDefaultDreamNotifierFactory,
+  runSerializedPersonaTurn,
   unregisterActiveActivityScheduler,
+  unregisterCompanionDreamNotifier,
   executeScheduledDailyStepOrLifeStep,
   readPersonaLifeRhythmConfig,
   registerLifeRhythmRescheduler,
@@ -416,8 +421,9 @@ export class EmaBetaPlugin {
       getAudioTranscriber: getSttTranscriber,
     });
 
-    // Per-persona serialized foreground queue, non-blocking D_0/D_1 Micro-Dream & Autonomous Activity schedulers
-    const companionChains = new Map<string, Promise<unknown>>();
+    // Per-persona non-blocking D_0/D_1 Micro-Dream & Autonomous Activity schedulers (serialized via shared runSerializedPersonaTurn)
+    let pluginDisposed = false;
+    const registeredDreamNotifiers = new Set<string>();
     const microDreamCoordinators = new Map<string, EmaMicroDreamCoordinator>();
     const activitySchedulers = new Map<string, EmaActivityScheduler>();
     const personalMemoStores = new Map<string, { dbPath: string; store: EmaPersonalMemoStore }>();
@@ -567,10 +573,27 @@ export class EmaBetaPlugin {
       personaId: string,
       sessionId: string,
       latestCfg: ReturnType<typeof loadEmaGlobalConfig>,
+      opts?: { urgent?: boolean },
     ) => {
       if (!sessionId) return;
       const coordinator = getOrCreateMicroDreamCoordinator(personaId, latestCfg);
-      coordinator?.notifyBatchProcessed(sessionId);
+      coordinator?.notifyBatchProcessed(sessionId, opts);
+    };
+
+    const ensureDreamNotifierRegistered = (personaId: string) => {
+      if (pluginDisposed || registeredDreamNotifiers.has(personaId)) return;
+      registeredDreamNotifiers.add(personaId);
+      registerCompanionDreamNotifier(personaId, (sessionId, opts) => {
+        if (pluginDisposed) return;
+        const freshCfg = (() => {
+          try {
+            return loadEmaGlobalConfig(emaConfig.configPath);
+          } catch {
+            return emaConfig;
+          }
+        })();
+        scheduleMicroDreamAfterBatch(personaId, sessionId, freshCfg, opts);
+      });
     };
 
     const resolveTargetPersona = (
@@ -620,37 +643,32 @@ export class EmaBetaPlugin {
         const resolved = resolveTargetPersona(entry.world, preferred);
         if (!resolved) return;
         const { personaId, latestCfg } = resolved;
-        const prev = companionChains.get(personaId) ?? Promise.resolve();
-        const task = prev
-          .catch(() => {})
-          .then(async () => {
-            // Re-check inside serialized chain: skip wakeup if real inbound arrived on this exact (world, channel).
-            if (
-              inputBatcher.peekPending({ world: entry.world, partId: entry.channelId }).length > 0
-            ) {
-              return;
-            }
-            const res = await dispatchWorldDeferElapsedToAgentSession(
-              personaId,
-              {
-                world: entry.world,
-                channelId: entry.channelId,
-                waitedSeconds: entry.seconds,
-                reason: entry.reason,
-              },
-              latestCfg.personasDir,
-              {
-                runtime: { dataRoot, configPath: emaConfig.configPath, worldHub: this.worldHub },
-                globalCfg: latestCfg,
-              },
-            );
-            if (res.sessionId) {
-              scheduleMicroDreamAfterBatch(personaId, res.sessionId, latestCfg);
-            }
-            return res;
-          });
-        companionChains.set(personaId, task);
-        await task;
+        await runSerializedPersonaTurn(personaId, async () => {
+          // Re-check inside serialized chain: skip wakeup if real inbound arrived on this exact (world, channel).
+          if (
+            inputBatcher.peekPending({ world: entry.world, partId: entry.channelId }).length > 0
+          ) {
+            return;
+          }
+          const res = await dispatchWorldDeferElapsedToAgentSession(
+            personaId,
+            {
+              world: entry.world,
+              channelId: entry.channelId,
+              waitedSeconds: entry.seconds,
+              reason: entry.reason,
+            },
+            latestCfg.personasDir,
+            {
+              runtime: { dataRoot, configPath: emaConfig.configPath, worldHub: this.worldHub },
+              globalCfg: latestCfg,
+            },
+          );
+          if (res.sessionId) {
+            scheduleMicroDreamAfterBatch(personaId, res.sessionId, latestCfg);
+          }
+          return res;
+        });
       },
     });
 
@@ -667,71 +685,74 @@ export class EmaBetaPlugin {
       const { personaId, latestCfg } = resolved;
       channelLastPersona.set(routeTupleKey(first.world, first.partId), personaId);
       deferManager.cancel(first.partId, first.world);
-      const prev = companionChains.get(personaId) ?? Promise.resolve();
-      const task = prev
-        .catch(() => {})
-        .then(async () => {
-          // If the originating World supports pre-dispatch WS media enrichment (e.g. OneBot 11
-          // Universal WebSocket `get_group_msg_history`), enrich any unattached `<faceType=4>` now.
-          let enrichedBatch: ReadonlyArray<EmaInput> = batch;
-          const worldInst = this.mountedWorlds.get(first.world) as
-            | (EmaWorld & {
-                ensureBatchFacesEnriched?: (b: ReadonlyArray<EmaInput>) => Promise<EmaInput[]>;
-              })
-            | undefined;
-          if (worldInst?.ensureBatchFacesEnriched) {
-            try {
-              enrichedBatch = await worldInst.ensureBatchFacesEnriched(batch);
-            } catch {
-              // Non-fatal: proceed with original batch
-            }
-          }
-          // Record per-route inbound watermark safely (never block or fail foreground chat on SQLite error).
+      await runSerializedPersonaTurn(personaId, async () => {
+        ensureDreamNotifierRegistered(personaId);
+        // If the originating World supports pre-dispatch WS media enrichment (e.g. OneBot 11
+        // Universal WebSocket `get_group_msg_history`), enrich any unattached `<faceType=4>` now.
+        let enrichedBatch: ReadonlyArray<EmaInput> = batch;
+        const worldInst = this.mountedWorlds.get(first.world) as
+          | (EmaWorld & {
+              ensureBatchFacesEnriched?: (b: ReadonlyArray<EmaInput>) => Promise<EmaInput[]>;
+            })
+          | undefined;
+        if (worldInst?.ensureBatchFacesEnriched) {
           try {
-            const activityScheduler = getOrCreateActivityScheduler(personaId, latestCfg, {
-              startTimer: true,
+            enrichedBatch = await worldInst.ensureBatchFacesEnriched(batch);
+          } catch {
+            // Non-fatal: proceed with original batch
+          }
+        }
+        // Record per-route inbound watermark safely (never block or fail foreground chat on SQLite error).
+        try {
+          const activityScheduler = getOrCreateActivityScheduler(personaId, latestCfg, {
+            startTimer: true,
+          });
+          const uniqueRoutes = new Map<string, { world: string; channelId: string; nowMs: number }>();
+          for (const item of enrichedBatch) {
+            const key = `${item.world}|${item.partId}`;
+            const ts = typeof item.timestamp === "number" && Number.isFinite(item.timestamp) ? item.timestamp : Date.now();
+            const prev = uniqueRoutes.get(key);
+            if (!prev || ts > prev.nowMs) {
+              uniqueRoutes.set(key, { world: item.world, channelId: item.partId, nowMs: ts });
+            }
+          }
+          for (const r of uniqueRoutes.values()) {
+            activityScheduler?.recordUserInbound({
+              world: r.world,
+              channelId: r.channelId,
+              scope: r.channelId,
+              nowMs: r.nowMs,
             });
-            const uniqueRoutes = new Map<string, { world: string; channelId: string; nowMs: number }>();
-            for (const item of enrichedBatch) {
-              const key = `${item.world}|${item.partId}`;
-              const ts = typeof item.timestamp === "number" && Number.isFinite(item.timestamp) ? item.timestamp : Date.now();
-              const prev = uniqueRoutes.get(key);
-              if (!prev || ts > prev.nowMs) {
-                uniqueRoutes.set(key, { world: item.world, channelId: item.partId, nowMs: ts });
-              }
-            }
-            for (const r of uniqueRoutes.values()) {
-              activityScheduler?.recordUserInbound({
-                world: r.world,
-                channelId: r.channelId,
-                scope: r.channelId,
-                nowMs: r.nowMs,
-              });
-            }
-          } catch (err) {
-            console.warn(
-              `[EmaBetaPlugin] Non-fatal activity inbound watermark error:`,
-              err instanceof Error ? err.message : String(err),
-            );
           }
-
-          const res = await dispatchWorldInputToAgentSession(
-            personaId,
-            enrichedBatch,
-            latestCfg.personasDir,
-            {
-              runtime: { dataRoot, configPath: emaConfig.configPath, worldHub: this.worldHub },
-              globalCfg: latestCfg,
-              mediaScratchpad,
-            },
+        } catch (err) {
+          console.warn(
+            `[EmaBetaPlugin] Non-fatal activity inbound watermark error:`,
+            err instanceof Error ? err.message : String(err),
           );
-          if (res.sessionId) {
-            scheduleMicroDreamAfterBatch(personaId, res.sessionId, latestCfg);
-          }
-          return res;
-        });
-      companionChains.set(personaId, task);
-      await task;
+        }
+
+        const res = await dispatchWorldInputToAgentSession(
+          personaId,
+          enrichedBatch,
+          latestCfg.personasDir,
+          {
+            runtime: { dataRoot, configPath: emaConfig.configPath, worldHub: this.worldHub },
+            globalCfg: latestCfg,
+            mediaScratchpad,
+          },
+        );
+        if (res.sessionId) {
+          const joinedUserText = enrichedBatch.map((m) => m.content || "").join(" ").trim();
+          const isUrgent = COMMITMENT_URGENCY_RE.test(joinedUserText);
+          scheduleMicroDreamAfterBatch(
+            personaId,
+            res.sessionId,
+            latestCfg,
+            isUrgent ? { urgent: true } : undefined,
+          );
+        }
+        return res;
+      });
     });
 
     // Replay any pending/crashed items left in input-batcher.sqlite from a previous run.
@@ -1979,7 +2000,6 @@ export class EmaBetaPlugin {
     for (const p of listPersonas(emaConfig.personasDir)) {
       startupActivityPersonas.add(p.id);
     }
-    let pluginDisposed = false;
     const registeredLifePersonas = new Set<string>();
     const lifeLoopTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -2047,10 +2067,24 @@ export class EmaBetaPlugin {
       scheduleNext(existingNext ? undefined : 25_000);
     };
 
+    registerDefaultDreamNotifierFactory((pid: string, sid: string, opts?: { urgent?: boolean }) => {
+      if (pluginDisposed) return;
+      const freshCfg = (() => {
+        try {
+          return loadEmaGlobalConfig(emaConfig.configPath);
+        } catch {
+          return emaConfig;
+        }
+      })();
+      if (!getOrCreateKernelStore(freshCfg).ensurePresence(pid).enabled) return;
+      ensureDreamNotifierRegistered(pid);
+      scheduleMicroDreamAfterBatch(pid, sid, freshCfg, opts);
+    });
     const bootKernelStore = getOrCreateKernelStore(emaConfig);
     for (const pid of startupActivityPersonas) {
       if (bootKernelStore.ensurePresence(pid).enabled) {
         getOrCreateActivityScheduler(pid, emaConfig, { startTimer: true });
+        ensureDreamNotifierRegistered(pid);
         registeredLifePersonas.add(pid);
         registerLifeRhythmRescheduler(pid, () => {
           if (pluginDisposed) return;
@@ -2069,6 +2103,7 @@ export class EmaBetaPlugin {
 
     effect(() => {
       pluginDisposed = true;
+      registerDefaultDreamNotifierFactory(null);
       try {
         batchSub.dispose();
         deferManager.dispose();
@@ -2099,6 +2134,10 @@ export class EmaBetaPlugin {
           unregisterLifeRhythmRescheduler(pid);
         }
         registeredLifePersonas.clear();
+        for (const pid of registeredDreamNotifiers) {
+          unregisterCompanionDreamNotifier(pid);
+        }
+        registeredDreamNotifiers.clear();
         for (const entry of personalMemoStores.values()) {
           try {
             entry.store.dispose();

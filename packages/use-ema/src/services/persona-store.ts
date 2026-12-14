@@ -1851,3 +1851,153 @@ export function ensureMinimalD0EvaluatorAgentSync(
     ? EMA_D0_SUMMARIZER_AGENT_ID
     : "default_agent";
 }
+
+
+const REGION_HINT_MAX_KEYWORDS = 64;
+const REGION_HINT_MAX_FRAGMENT_LEN = 240;
+const REGION_HINT_SPLIT_RE = /[,，、;；。！？!?\r\n]+/;
+
+/**
+ * Pure in-memory read-only helper that extracts bounded keyword fragments
+ * from a persona's `persona.toml` (summary, traits, tone) and optional
+ * `cognitive-state.json` for deterministic 0-LLM region affinity scoring.
+ * Never accesses secrets/vault or invokes any model.
+ */
+export function extractPersonaRegionHintKeywords(
+  personaId: string,
+  personasDir?: string,
+  globalCfg?: EmaGlobalConfig,
+): string[] {
+  const trimmedId = typeof personaId === "string" ? personaId.trim() : "";
+  if (!trimmedId || !SAFE_SEGMENT_RE.test(trimmedId)) {
+    return [];
+  }
+
+  let resolvedPersonasDir: string;
+  try {
+    resolvedPersonasDir = personasDir || globalCfg?.personasDir || getPersonasDir();
+  } catch {
+    return [];
+  }
+  const personaPath = path.join(resolvedPersonasDir, trimmedId);
+  if (!fs.existsSync(personaPath)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const keywords: string[] = [];
+
+  const pushFragments = (raw: unknown): void => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    for (const part of trimmed.split(REGION_HINT_SPLIT_RE)) {
+      if (keywords.length >= REGION_HINT_MAX_KEYWORDS) return;
+      const frag = part.trim().slice(0, REGION_HINT_MAX_FRAGMENT_LEN);
+      if (!frag || seen.has(frag)) continue;
+      seen.add(frag);
+      keywords.push(frag);
+    }
+  };
+
+  const pushTraitValues = (raw: unknown): void => {
+    if (typeof raw === "string") {
+      pushFragments(raw);
+    } else if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (keywords.length >= REGION_HINT_MAX_KEYWORDS) break;
+        pushFragments(item);
+      }
+    } else if (raw && typeof raw === "object") {
+      for (const val of Object.values(raw as Record<string, unknown>)) {
+        if (keywords.length >= REGION_HINT_MAX_KEYWORDS) break;
+        pushFragments(val);
+      }
+    }
+  };
+
+  const personaTomlPath = path.join(personaPath, "persona.toml");
+  if (fs.existsSync(personaTomlPath)) {
+    try {
+      const stat = fs.lstatSync(personaTomlPath);
+      if (stat.isFile() && stat.size <= 1024 * 1024) {
+        const parsed = parseToml(fs.readFileSync(personaTomlPath, "utf-8")) as Record<string, any>;
+        const pBlock = parsed?.persona && typeof parsed.persona === "object" ? parsed.persona : {};
+        const speechBlock =
+          parsed?.speech_style && typeof parsed.speech_style === "object" ? parsed.speech_style : {};
+
+        pushFragments(pBlock.summary);
+        pushTraitValues(pBlock.traits ?? parsed?.traits);
+        pushFragments(speechBlock.tone ?? pBlock.tone);
+      }
+    } catch {
+      // ignore malformed persona.toml cleanly
+    }
+  }
+
+  const cogPath = path.join(personaPath, "cognitive-state.json");
+  if (keywords.length < REGION_HINT_MAX_KEYWORDS && fs.existsSync(cogPath)) {
+    try {
+      const stat = fs.lstatSync(cogPath);
+      if (stat.isFile() && stat.size <= 4 * 1024 * 1024) {
+        const cog = readJsonSafe(cogPath);
+        if (cog && typeof cog === "object" && !Array.isArray(cog)) {
+          const pers =
+            cog.personality && typeof cog.personality === "object" ? cog.personality : null;
+          if (pers) {
+            pushFragments(pers.coreIdentity);
+            pushTraitValues(pers.emotionalDynamics);
+            pushTraitValues(pers.behavioralHabits);
+          }
+          pushTraitValues(cog.relationshipPlaybook);
+
+          if (Array.isArray(cog.softThreads)) {
+            for (const thread of cog.softThreads.slice(-6)) {
+              if (keywords.length >= REGION_HINT_MAX_KEYWORDS) break;
+              if (thread && typeof thread === "object") {
+                pushFragments((thread as Record<string, unknown>).topic);
+                pushFragments((thread as Record<string, unknown>).context);
+              }
+            }
+          }
+
+          const explored = cog.commonGround?.explored;
+          if (Array.isArray(explored)) {
+            for (const item of explored.slice(-8)) {
+              if (keywords.length >= REGION_HINT_MAX_KEYWORDS) break;
+              if (item && typeof item === "object") {
+                pushFragments((item as Record<string, unknown>).dimension);
+                pushFragments((item as Record<string, unknown>).summary);
+              }
+            }
+          }
+
+          if (Array.isArray(cog.memoryIndex)) {
+            for (const mem of cog.memoryIndex.slice(-20)) {
+              if (keywords.length >= REGION_HINT_MAX_KEYWORDS) break;
+              if (mem && typeof mem === "object") {
+                pushFragments((mem as Record<string, unknown>).title);
+                pushFragments((mem as Record<string, unknown>).summary);
+                pushFragments((mem as Record<string, unknown>).content);
+              }
+            }
+          }
+
+          if (Array.isArray(cog.l1MemoryIndex)) {
+            for (const ep of cog.l1MemoryIndex.slice(-10)) {
+              if (keywords.length >= REGION_HINT_MAX_KEYWORDS) break;
+              if (ep && typeof ep === "object") {
+                pushFragments((ep as Record<string, unknown>).title);
+                pushFragments((ep as Record<string, unknown>).summary);
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable cognitive-state.json cleanly
+    }
+  }
+
+  return keywords;
+}

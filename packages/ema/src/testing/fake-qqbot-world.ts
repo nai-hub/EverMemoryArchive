@@ -23,6 +23,7 @@ export interface FakeQqBotOutboundMessage {
   voiceText?: string;
   emotion?: string;
   proactive?: boolean;
+  attachment?: EmaAttachment;
   atMs: number;
   atIso: string;
 }
@@ -151,8 +152,9 @@ export class FakeQqBotWorld extends EmaWorld {
                 ? body.reply_to_msg_id
                 : undefined;
           const proactive = Boolean(body.proactive);
+          const attachment = body.attachment && typeof body.attachment === "object" && !Array.isArray(body.attachment) ? (body.attachment as EmaAttachment) : undefined;
 
-          if (!message && !voiceText) {
+          if (!message && !voiceText && !attachment) {
             return { ok: false, error: "message or voice is required" };
           }
 
@@ -166,6 +168,7 @@ export class FakeQqBotWorld extends EmaWorld {
             ...(voiceText ? { voiceText } : {}),
             ...(emotion ? { emotion } : {}),
             ...(proactive ? { proactive } : {}),
+            ...(attachment ? { attachment } : {}),
             atMs,
             atIso: new Date(atMs).toISOString(),
           };

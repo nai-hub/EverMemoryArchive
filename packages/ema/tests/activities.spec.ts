@@ -18,6 +18,7 @@ import {
   isMinuteInQuietHours,
   loadEmaGlobalConfig,
   loadOrCreateCognitiveState,
+  readActivityCommitmentsSnapshot,
   readActivityStoreSnapshot,
   updateEmaActivitiesPersonaSection,
   type DeliverIntentOutcome,
@@ -620,5 +621,204 @@ describe("Track 1: Hardened Open Loops, Quiet Policy & Autonomous Activity Sched
     });
     expect(selfPlan.reason).toBe("self_paced");
     expect(selfPlan.delayMs).toBe(135 * 60_000);
+  });
+
+  it("supports action_commitment cross-day dayOffset, same-topic dedup updates, fulfillment lifecycle, care pruning, and read-only commitment snapshots", async () => {
+    const tmp = mkTmpDir();
+    const dbPath = path.join(tmp, "commitments.sqlite");
+
+    // 1. Read-only snapshot on missing DB returns [] and never creates a file
+    expect(readActivityCommitmentsSnapshot(dbPath)).toEqual([]);
+    expect(fs.existsSync(dbPath)).toBe(false);
+
+    // 2. Legacy DB without loop_kind column returns [] gracefully on read-only snapshot
+    const { DatabaseSync } = await import("node:sqlite");
+    const legacyDbPath = path.join(tmp, "legacy.sqlite");
+    const legacyDb = new DatabaseSync(legacyDbPath);
+    legacyDb.exec(`
+      CREATE TABLE open_loops (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        world TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        due_at_ms INTEGER,
+        source_ref TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        follow_up_count INTEGER NOT NULL DEFAULT 0,
+        last_followed_up_at_ms INTEGER
+      );
+    `);
+    legacyDb.close();
+    expect(readActivityCommitmentsSnapshot(legacyDbPath)).toEqual([]);
+
+    // Opening legacy DB with EmaActivityStore performs idempotent column migration
+    const migratedStore = new EmaActivityStore(legacyDbPath);
+    migratedStore.upsertOpenLoop({
+      title: "旧数据关怀",
+      summary: "旧表兼容测试",
+      world: "qqbot",
+      channelId: "qqbot:c2c:owner",
+      scope: "qqbot:c2c:owner",
+      sourceRef: "archive://L0/legacy",
+    });
+    expect(migratedStore.listOpenLoops()).toHaveLength(1);
+    migratedStore.dispose();
+
+    const store = new EmaActivityStore(dbPath);
+    const route = { world: "qqbot", channelId: "qqbot:c2c:owner", scope: "qqbot:c2c:owner" };
+    const otherRoute = { world: "qqbot", channelId: "qqbot:group:g2", scope: "qqbot:group:g2" };
+    // Saturday 2026-12-12 20:00 Asia/Shanghai
+    const saturdayMs = Date.parse("2026-12-12T20:00:00+08:00");
+
+    // 3. Extract action_commitment with dayOffset: 1 -> Sunday 2026-12-13, dueAtMs stays null
+    const firstDelta = store.applyD0OpenLoopDelta({
+      batchKey: "batch-sat-1",
+      ...route,
+      sourceRef: "archive://L0/sat_1",
+      eventTimestampMs: saturdayMs,
+      extracted: [
+        {
+          title: "周日出门看风景",
+          summary: "周日去海边看风景并拍照分享",
+          loopKind: "action_commitment",
+          dayOffset: 1,
+          placeHint: "coast",
+          actionHint: "散步拍照",
+          notifyOnComplete: true,
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    expect(firstDelta).toEqual({ applied: true, upsertedCount: 1, resolvedCount: 0 });
+
+    const sundayLoops = store.listActionCommitments({ targetDayDate: "2026-12-13" });
+    expect(sundayLoops).toHaveLength(1);
+    expect(sundayLoops[0].loopKind).toBe("action_commitment");
+    expect(sundayLoops[0].targetDayDate).toBe("2026-12-13");
+    expect(sundayLoops[0].dueAtMs).toBeNull();
+    expect(sundayLoops[0].placeHint).toBe("coast");
+    expect(sundayLoops[0].actionHint).toBe("散步拍照");
+    expect(sundayLoops[0].notifyOnComplete).toBe(true);
+    expect(sundayLoops[0].dedupKey).toBe("action_commitment:周日出门看风景");
+
+    // 4. Same-topic dedup update (same normalized title with punctuation, new sourceRef) refreshes in-place
+    const secondDelta = store.applyD0OpenLoopDelta({
+      batchKey: "batch-sat-2",
+      ...route,
+      sourceRef: "archive://L0/sat_2",
+      eventTimestampMs: saturdayMs + 10 * 60_000,
+      extracted: [
+        {
+          title: "周日 出门看风景！",
+          summary: "周日一早去东澳岛海岸看日出并分享照片",
+          loopKind: "action_commitment",
+          dayOffset: 1,
+          placeHint: "outdoor_scenery",
+          actionHint: "拍日出照片",
+          notifyOnComplete: true,
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    expect(secondDelta.applied).toBe(true);
+    expect(store.listActionCommitments()).toHaveLength(1);
+    const updated = store.getOpenLoop(sundayLoops[0].id)!;
+    expect(updated.summary).toBe("周日一早去东澳岛海岸看日出并分享照片");
+    expect(updated.placeHint).toBe("outdoor_scenery");
+    expect(updated.actionHint).toBe("拍日出照片");
+    expect(updated.updatedAtMs).toBe(saturdayMs + 10 * 60_000);
+
+    // Explicit dedupKey update also merges even with a different title, while another route stays isolated
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-sat-3",
+      ...route,
+      sourceRef: "archive://L0/sat_3",
+      eventTimestampMs: saturdayMs + 20 * 60_000,
+      extracted: [
+        {
+          title: "东澳岛海岸行程",
+          summary: "确认周日带相机去东澳岛看风景",
+          loopKind: "action_commitment",
+          dayOffset: 1,
+          dedupKey: "action_commitment:周日出门看风景",
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    expect(store.listActionCommitments()).toHaveLength(1);
+    expect(store.getOpenLoop(sundayLoops[0].id)?.summary).toBe("确认周日带相机去东澳岛看风景");
+
+    store.applyD0OpenLoopDelta({
+      batchKey: "batch-other-route",
+      ...otherRoute,
+      sourceRef: "archive://L0/other_1",
+      eventTimestampMs: saturdayMs + 20 * 60_000,
+      extracted: [
+        {
+          title: "周日出门看风景",
+          summary: "群里约的另一个行程",
+          loopKind: "action_commitment",
+          dayOffset: 1,
+        },
+      ],
+      resolvedLoopIds: [],
+    });
+    expect(store.listActionCommitments()).toHaveLength(2);
+
+    // Read-only snapshot reflects active commitments for targetDayDate without mutating DB
+    const roSnap = readActivityCommitmentsSnapshot(dbPath, { targetDayDate: "2026-12-13" });
+    expect(roSnap).toHaveLength(2);
+
+    // 5. Fulfillment lifecycle: markCommitmentFulfilled -> onlyFulfilled query -> resolveCommitmentById
+    const sundayMs = Date.parse("2026-12-13T10:30:00+08:00");
+    expect(
+      store.markCommitmentFulfilled(sundayLoops[0].id, {
+        eventId: "world_evt_sun_1",
+        summary: "在东澳岛拍到了好看的海岸晨光",
+        nowMs: sundayMs,
+      }),
+    ).toBe(true);
+    const fulfilledLoop = store.getOpenLoop(sundayLoops[0].id)!;
+    expect(fulfilledLoop.status).toBe("followed_up");
+    expect(fulfilledLoop.fulfilledEventId).toBe("world_evt_sun_1");
+    expect(fulfilledLoop.fulfilledAtMs).toBe(sundayMs);
+    expect(fulfilledLoop.fulfilledSummary).toBe("在东澳岛拍到了好看的海岸晨光");
+
+    const onlyFulfilled = store.listActionCommitments({ onlyFulfilled: true });
+    expect(onlyFulfilled).toHaveLength(1);
+    expect(onlyFulfilled[0].id).toBe(sundayLoops[0].id);
+
+    expect(store.resolveCommitmentById(sundayLoops[0].id, sundayMs + 60_000)).toBe(true);
+    expect(store.getOpenLoop(sundayLoops[0].id)?.status).toBe("resolved");
+    expect(readActivityCommitmentsSnapshot(dbPath, { targetDayDate: "2026-12-13" })).toHaveLength(1);
+
+    // 6. pruneStaleCareLoops cleans care_followup > 48h but keeps action_commitment intact;
+    //    expireStaleOpenLoops preserves its 14-day default for undated care loops.
+    const oldCare = store.upsertOpenLoop({
+      title: "两天前早睡关怀",
+      summary: "提醒早点休息",
+      ...route,
+      sourceRef: "archive://L0/care_old",
+      nowMs: saturdayMs - 50 * 3600_000,
+    });
+    const recentCare = store.upsertOpenLoop({
+      title: "刚刚喝水关怀",
+      summary: "记得喝水",
+      ...route,
+      sourceRef: "archive://L0/care_new",
+      nowMs: saturdayMs - 2 * 3600_000,
+    });
+    expect(store.expireStaleOpenLoops(saturdayMs)).toBe(0); // undated < 14d untouched
+    expect(store.pruneStaleCareLoops(saturdayMs)).toBe(1); // > 48h care_followup expired
+    expect(store.getOpenLoop(oldCare.id)?.status).toBe("expired");
+    expect(store.getOpenLoop(recentCare.id)?.status).toBe("open");
+    // The unresolved action_commitment on otherRoute remains open!
+    expect(store.listActionCommitments({ statuses: ["open"] })).toHaveLength(1);
+
+    store.dispose();
   });
 });

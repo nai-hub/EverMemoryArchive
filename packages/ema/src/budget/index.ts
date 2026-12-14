@@ -36,6 +36,7 @@ export type EmaBudgetCategory =
   | "image_gen_place"
   | "image_gen_object"
   | "image_gen_action"
+  | "image_gen_journal"
   | "image_gen_manual";
 
 export type EmaMediaModality = "metadata_only" | "frames" | "audio_clip" | "audio_full";

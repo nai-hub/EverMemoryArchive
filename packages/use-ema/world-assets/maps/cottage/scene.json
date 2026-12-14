@@ -1,0 +1,70 @@
+{
+  "id": "cottage",
+  "name": {
+    "zh": "小镇小屋",
+    "en": "Town Cottage"
+  },
+  "isOutdoor": false,
+  "roomLight": {
+    "mode": "prop",
+    "prop": "customRoomLight"
+  },
+  "room": {
+    "cols": 12,
+    "rows": 10,
+    "wallHeight": 260,
+    "canvas": [
+      1000,
+      563
+    ],
+    "margin": {
+      "x": 24,
+      "top": 4
+    },
+    "projection": 0.375,
+    "camera": {
+      "mode": "fixed"
+    }
+  },
+  "background": "background.json",
+  "spots": {
+    "center": {
+      "fx": 6.0,
+      "fy": 5.8
+    }
+  },
+  "spawn": {
+    "fx": 6.0,
+    "fy": 5.8
+  },
+  "furniture": [
+    "cottage_backdrop"
+  ],
+  "controls": [
+    {
+      "kind": "toggle",
+      "key": "customRoomLight",
+      "label": {
+        "zh": "小屋台灯",
+        "en": "Cottage light"
+      },
+      "variants": {
+        "on": {
+          "zh": "💡 小屋台灯：开"
+        },
+        "off": {
+          "zh": "🌙 小屋台灯：熄灯"
+        }
+      }
+    },
+    {
+      "kind": "reset",
+      "label": {
+        "zh": "回到中间",
+        "en": "Back to centre"
+      }
+    }
+  ],
+  "characterScale": 0.9,
+  "characterHeight": 195
+}

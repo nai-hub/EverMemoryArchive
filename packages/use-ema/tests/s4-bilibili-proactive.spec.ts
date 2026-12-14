@@ -342,8 +342,8 @@ describe("S4-A Bilibili Sensing, S4-B Proactive Decision Plane & S3-PK-4/6 Integ
           id: "s4b_sora",
           cycleKey: "s4b-cycle-1",
           explicitChoices: [
-            { actionId: "move:study-desk", targetLocationId: "study-desk" },
-            { actionId: "interact:obj:journal-book", note: "把今天雨天散步写进了手账本" },
+            { actionId: "move:lighthouse-square", targetLocationId: "lighthouse-square" },
+            { actionId: "interact:obj:lighthouse-vane", note: "把今天雨天散步写进了手账本" },
           ],
         }),
       });
@@ -551,8 +551,8 @@ describe("S4-A Bilibili Sensing, S4-B Proactive Decision Plane & S3-PK-4/6 Integ
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           id: "pk6_mio",
-          actionId: "move:study-desk",
-          targetLocationId: "study-desk",
+          actionId: "move:lighthouse-square",
+          targetLocationId: "lighthouse-square",
           idempotencyKey: "sse-k1",
           expectedFactToken: snapJson.snapshot.presence.factToken,
           note: secretNote,
