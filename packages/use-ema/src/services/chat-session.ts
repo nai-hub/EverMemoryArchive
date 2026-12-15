@@ -546,6 +546,62 @@ export function parseCompanionChatReply(
   };
 }
 
+const inFlightAgentRegistrations = new Map<string, Promise<void>>();
+
+function healCompanionSystemConfigOnDisk(
+  agentStateDir: string,
+  charName: string,
+  agentsRootDir: string | null,
+): boolean {
+  try {
+    for (const sub of ["hooks", "memory/user", "tools"]) {
+      fs.mkdirSync(path.join(agentStateDir, sub), { recursive: true });
+    }
+    const targetYaml = path.join(agentStateDir, "system_config.yaml");
+    if (fs.existsSync(targetYaml)) return true;
+
+    const templateCandidates: string[] = [];
+    if (agentsRootDir) {
+      templateCandidates.push(
+        path.join(agentsRootDir, "default_agent", "agent_state", "system_config.yaml"),
+        path.join(agentsRootDir, "ema_beta_agent", "agent_state", "system_config.yaml"),
+      );
+    }
+    const existingTemplate = templateCandidates.find((p) => fs.existsSync(p));
+    if (existingTemplate) {
+      let yaml = fs.readFileSync(existingTemplate, "utf8");
+      if (/^name:\s*.*$/m.test(yaml)) {
+        yaml = yaml.replace(/^name:\s*.*$/m, `name: ${charName.replace(/[\r\n]/g, " ")}`);
+      } else {
+        yaml += `\nname: ${charName.replace(/[\r\n]/g, " ")}\n`;
+      }
+      fs.writeFileSync(targetYaml, yaml, "utf8");
+      patchCompanionSystemConfigYaml(targetYaml, charName);
+      return true;
+    }
+
+    const fallbackYaml = [
+      "version: 1",
+      "kernel_version: 2026-11-26",
+      "system_prompt: |",
+      "  You are PenguinHarness, an agent that completes the user's requests.",
+      "compaction:",
+      "  mode: discard",
+      "memory:",
+      "  enabled: false",
+      `name: ${charName.replace(/[\r\n]/g, " ")}`,
+      "author: user",
+      "",
+    ].join("\n");
+    fs.writeFileSync(targetYaml, fallbackYaml, "utf8");
+    patchCompanionSystemConfigYaml(targetYaml, charName);
+    return true;
+  } catch (err) {
+    warnNonFatal("chat-session:healCompanionSystemConfigOnDisk", err);
+    return false;
+  }
+}
+
 export async function ensureRegisteredPenguinAgent(
   personaId: string,
   charName: string,
@@ -558,67 +614,76 @@ export async function ensureRegisteredPenguinAgent(
   const agentId = toAgentId(safeId);
   const { baseUrl, token } = resolvePenguinServerConnection(runtime?.dataRoot);
   const agentRootDir = globalCfg ? path.join(globalCfg.appDataDir, "agents", agentId) : null;
-  const agentSystemConfigFile = agentRootDir
-    ? path.join(agentRootDir, "agent_state", "system_config.yaml")
-    : null;
-  const agentAlreadyValid = Boolean(agentSystemConfigFile && fs.existsSync(agentSystemConfigFile));
-
-  if (!agentAlreadyValid) {
-    if (agentRootDir && fs.existsSync(agentRootDir)) {
-      try {
-        fs.rmSync(agentRootDir, { recursive: true, force: true });
-      } catch (err) {
-    warnNonFatal("chat-session", err);
+  const lockKey = `${projectId}::${agentId}::${agentRootDir || baseUrl}`;
+  const existingInFlight = inFlightAgentRegistrations.get(lockKey);
+  if (existingInFlight) {
+    await existingInFlight;
+    return;
   }
-    }
-    try {
-      const createAgentReq = () =>
-        fetch(`${baseUrl}/api/projects/${encodeURIComponent(projectId)}/agents`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            ...(token ? { authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({ agentId, name: charName, defaultPlugins: false }),
-          signal: AbortSignal.timeout(4000),
-        });
-      const createRes = await createAgentReq();
-      if (createRes.status === 409) {
-        await fetch(
-          `${baseUrl}/api/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentId)}`,
+
+  const task = (async () => {
+    const agentSystemConfigFile = agentRootDir
+      ? path.join(agentRootDir, "agent_state", "system_config.yaml")
+      : null;
+    const agentAlreadyValid = Boolean(agentSystemConfigFile && fs.existsSync(agentSystemConfigFile));
+
+    if (!agentAlreadyValid && baseUrl !== "http://127.0.0.1:0") {
+      try {
+        const createRes = await fetch(
+          `${baseUrl}/api/projects/${encodeURIComponent(projectId)}/agents`,
           {
-            method: "DELETE",
-            headers: token ? { authorization: `Bearer ${token}` } : {},
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(token ? { authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({ agentId, name: charName, defaultPlugins: false }),
             signal: AbortSignal.timeout(4000),
           },
-        ).catch(() => {});
-        await createAgentReq();
-      }
-    } catch (err) {
-    warnNonFatal("chat-session", err);
-  }
-  }
-
-  if (globalCfg) {
-    const agentStateDir = getAgentStateDir(safeId, globalCfg);
-    const agentAgentsMd = path.join(agentStateDir, "AGENTS.md");
-    const agentWorldSkill = path.join(agentStateDir, "skills", EMA_WORLD_SKILL_NAME, "SKILL.md");
-    const agentSysCfg = path.join(agentStateDir, "system_config.yaml");
-    const needsAgentsSync =
-      !fs.existsSync(agentAgentsMd) || fs.statSync(agentAgentsMd).size === 0;
-    const needsSkillSync = !fs.existsSync(agentWorldSkill);
-    const sysCfgText = fs.existsSync(agentSysCfg) ? fs.readFileSync(agentSysCfg, "utf8") : "";
-    const needsSysPromptPatch =
-      Boolean(sysCfgText) &&
-      (sysCfgText.includes("You are PenguinHarness, an agent that completes") ||
-        /compaction:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+mode:\s*summarize\b/.test(sysCfgText) ||
-        /^memory:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+enabled:\s*true\b/m.test(sysCfgText));
-    if (needsAgentsSync || needsSkillSync || needsSysPromptPatch) {
-      try {
-        compileAndSyncPersona(safeId, personasDir, globalCfg);
+        );
+        // Self-heal if Penguin DB reports 409 agent_exists while system_config.yaml is missing on disk
+        if (createRes.status === 409 && globalCfg && agentSystemConfigFile && !fs.existsSync(agentSystemConfigFile)) {
+          healCompanionSystemConfigOnDisk(
+            getAgentStateDir(safeId, globalCfg),
+            charName,
+            path.join(globalCfg.appDataDir, "agents"),
+          );
+        }
       } catch (err) {
-    warnNonFatal("chat-session", err);
-  }
+        warnNonFatal("chat-session", err);
+      }
+    }
+
+    if (globalCfg) {
+      const agentStateDir = getAgentStateDir(safeId, globalCfg);
+      const agentAgentsMd = path.join(agentStateDir, "AGENTS.md");
+      const agentWorldSkill = path.join(agentStateDir, "skills", EMA_WORLD_SKILL_NAME, "SKILL.md");
+      const agentSysCfg = path.join(agentStateDir, "system_config.yaml");
+      const needsAgentsSync =
+        !fs.existsSync(agentAgentsMd) || fs.statSync(agentAgentsMd).size === 0;
+      const needsSkillSync = !fs.existsSync(agentWorldSkill);
+      const sysCfgText = fs.existsSync(agentSysCfg) ? fs.readFileSync(agentSysCfg, "utf8") : "";
+      const needsSysPromptPatch =
+        Boolean(sysCfgText) &&
+        (sysCfgText.includes("You are PenguinHarness, an agent that completes") ||
+          /compaction:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+mode:\s*summarize\b/.test(sysCfgText) ||
+          /^memory:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+enabled:\s*true\b/m.test(sysCfgText));
+      if (needsAgentsSync || needsSkillSync || needsSysPromptPatch) {
+        try {
+          compileAndSyncPersona(safeId, personasDir, globalCfg);
+        } catch (err) {
+          warnNonFatal("chat-session", err);
+        }
+      }
+    }
+  })();
+
+  inFlightAgentRegistrations.set(lockKey, task);
+  try {
+    await task;
+  } finally {
+    if (inFlightAgentRegistrations.get(lockKey) === task) {
+      inFlightAgentRegistrations.delete(lockKey);
     }
   }
 }

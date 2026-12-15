@@ -81,3 +81,8 @@
 | **Phase 1** | `completed` | 过滤静默 `idle_wakeup` (`traceOrdinal` 防游标倒挂)、纯 `proactive_outbound` 禁新 `openLoops`、`updates` 更新、语义聚类去重、48h 自动清理与 `remediateDuplicateOpenLoopsAndNoiseMemory` 均已实现 | **GO** (`P0=0, P1=0`) | `atori` 隔离副本验证通过（清除7噪音记忆+4重复待办，0误伤） |
 | **Phase 2** | `completed` | 统一主动门禁（`checkSharedActivitySchedulerGate` + `externalProactiveGate`/`onExternalProactiveDelivered` 对称闭合）、`<KnownWorldPlaces>` 全景地点与隔离、`selectRelevantMemories`（L0+L1近因+关键词）与 `<TimeGapContext>` 均已落地 | **GO** (`P0=0, P1=0, P2=0`) | 单元与跨包集成测试 305+81 全通过 |
 | **Phase 3** | `completed` | `ema world kernel status|move|interact` 与 `/world/kernel/*` 门禁路由、`maxSection7L0Count` 紧缩稳定、`chat-archive.sqlite` 200 条热冷归档与 `beforeId` 游标分页同步均已落地 | **GO** (`P0=0, P1=0`) | 已通过全量包构建、Playwright 验证与 Ops 基线核对 |
+
+### 后续稳定性加固（`@local/ema-beta` `v0.7.9`–`v0.7.10`，2026-12-15）
+
+- **问题修复**：消除 `ensureRegisteredPenguinAgent` 无锁并发 + `fs.rmSync` 删配置导致的 `409 agent_exists / 404 agent_not_found` 死锁，补充 `healCompanionSystemConfigOnDisk` 自愈与 `inFlightAgentRegistrations` 并发合并；加固 `resolvePenguinServerConnection` 在隔离 `dataRoot` 下屏蔽继承的 `localhost:7364` 环境变量，阻断测试向线上服务写测试 Agent。
+- **线上恢复**：已恢复 `ema_beta_atori` `system_config.yaml` 并确认实时接口 `200` 与会话创建 `201` 正常；85/85 `@local/ema-beta` 用例与 309 `packages/ema` 用例全通过。

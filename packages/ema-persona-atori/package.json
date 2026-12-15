@@ -1,6 +1,6 @@
 {
   "name": "@local/ema-persona-atori",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Built-in EMA (Beta) character card plugin: Atori (亚托莉, ATRI -My Dear Moments-), registered via EmaBetaPlugin.personas contribution slot.",
   "keywords": [
     "penguin-plugin",

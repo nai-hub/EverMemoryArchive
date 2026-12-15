@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
   getDataRootOverride,
@@ -66,18 +67,26 @@ export function resolvePenguinServerConnection(dataRoot?: string): {
   token: string;
 } {
   const root = dataRoot ?? getDataRootOverride() ?? process.env.PENGUIN_HOME;
+  const defaultPenguinRoot = path.resolve(os.homedir(), ".penguin", "data");
+  const isIsolatedRoot = Boolean(root && path.resolve(root) !== defaultPenguinRoot);
+
   let baseUrl = process.env.PENGUIN_API_URL || "";
   let token = process.env.PENGUIN_API_TOKEN || "";
 
+  if (isIsolatedRoot && /^https?:\/\/(?:localhost|127\.0\.0\.1):7364\/?$/i.test(baseUrl.trim())) {
+    baseUrl = "";
+    token = "";
+  }
+
   if (root) {
     const lockPath = path.join(root, "server.lock");
-    if (!baseUrl && fs.existsSync(lockPath)) {
+    if (fs.existsSync(lockPath)) {
       try {
         const lock = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as {
           port?: number;
           host?: string;
         };
-        if (lock?.port) {
+        if (lock?.port && (!baseUrl || isIsolatedRoot)) {
           baseUrl = `http://localhost:${lock.port}`;
         }
       } catch (err) {
@@ -85,7 +94,7 @@ export function resolvePenguinServerConnection(dataRoot?: string): {
       }
     }
     const tokenPath = path.join(root, "api-token");
-    if (!token && fs.existsSync(tokenPath)) {
+    if (fs.existsSync(tokenPath) && (!token || isIsolatedRoot)) {
       try {
         token = fs.readFileSync(tokenPath, "utf-8").trim();
       } catch (err) {
@@ -94,8 +103,9 @@ export function resolvePenguinServerConnection(dataRoot?: string): {
     }
   }
 
+  const fallbackBaseUrl = isIsolatedRoot ? "http://127.0.0.1:0" : "http://localhost:7364";
   return {
-    baseUrl: (baseUrl || "http://localhost:7364").replace(/\/+$/, ""),
+    baseUrl: (baseUrl || fallbackBaseUrl).replace(/\/+$/, ""),
     token: token.trim(),
   };
 }

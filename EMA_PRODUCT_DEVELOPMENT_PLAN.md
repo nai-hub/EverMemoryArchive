@@ -1,13 +1,13 @@
 # EverMemoryArchive（EMA）世界—角色共同生活开发计划
 
 - **文档状态：** Canonical / 唯一有效开发计划
-- **计划版本：** 2.3
-- **生效日期：** 2026-12-10
+- **计划版本：** 2.4
+- **生效日期：** 2026-12-15
 - **适用范围：** 产品、Runtime/AI、Life/World、Penguin Workbench、水平世界渠道、数据与运维、QA
 - **运行载体：** PenguinHarness 内核混合插件（`@local/ema-beta`，`penguin_ema` 分支；与插件市场 `@penguinharness/use-ema` 严格隔离）。旧独立 Next.js/MongoDB 服务已停服并归档至只读备份，`.ema_dev/runtime` 原地保留只读
-- **产品阶段：** Stage A、S0/W0A、RB2 及旧栈 S1–S3 隔离工程已完成；新 Penguin 内核版已落地 RB2 + S0–S3 核心确定性底座（`EmaBetaWorldKernelStore` / `ExecutionGuard` / Workbench「轻世界」），当前进入 **S3 内核收口（S3-PK）**，S4 尚未启动
-- **当前实施许可：** 允许在 `penguin_ema` 分支与隔离 `PENGUIN_HOME` 沙盒中开展 S3-PK 收口研发及受控线上 `@local/ema-beta` 插件发布；外部渠道主动外发（S7）与多角色（S10）继续 NO-GO
-- **权威声明：** 本文自 v2.2 升级为 v2.3，保留全部产品原则、三权分立宪法与 S0–S10 主线，并新增“异世界交流窗口”与情绪价值定位、有界世界演进、Bilibili 只读外部感知、QQ 主交互及双轨/演进/多角色预算规范；此前归档材料只保留历史依据，不提供实施授权
+- **产品阶段：** Stage A、S0–S4（S3-PK、S4-A Bilibili 只读感知、S4-B 主动决策平面与 QQ 私聊 Canary）已完成并在 `@local/ema-beta` `v0.7.10` 运行；同步超前交付了大世界 5 生态分区与预置可解锁地点库（Phase 1–3）、每日 AI 配图手账、QQ/网页聊天统一后端及「单一真实心智（Single Grounded Mind）」Phase 1–3；下一步推进 **线上存量噪音净化与角色卡 RSI 深训 → S5（W3 真实可转移 Item）→ S6–S7 → S10（多角色偶遇）**
+- **当前实施许可：** 允许在 `penguin_ema` 分支与隔离 `PENGUIN_HOME` 沙盒中推进 **S5（W3 真实 Item/Placement/Container）研发、受控的存量记忆/待办净化与 `atori` 角色卡 RSI 深训**，并受控发布 `@local/ema-beta`；外部高风险写操作（`bilibili_write`、`qq_group_observer`）、第二私聊渠道主动外发（S7）、W4B 真实购买与多角色偶遇互动（S10/W8）继续 NO-GO
+- **权威声明：** 本文自 v2.3 升级为 v2.4（2026-12-15），保留全部产品原则、三权分立宪法与 S0–S10 主线，并将 S3-PK、S4、大世界 5 区骨架、QQ/网页统一后端及「单一真实心智」Phase 1–3 的实际交付状态与后续 S5–S10 演进路线对齐；此前归档材料只保留历史依据，不提供实施授权
 - **核心裁决：** EMA 是一个通往“异世界”的交流窗口：可信且有界演进的活世界提供现实与可能性；LLM 角色作为生活在其中的“异世界的朋友”形成意志、新思想、动态人格与情绪陪伴；确定性内核在预算与安全上界内将意志提交为经历。模型拥有受约束的选择作者身份，不拥有事实、权限或提交权
 
 ---
@@ -1123,6 +1123,21 @@ W8/S10 未批准前，多 participant 请求在模型和责任创建前拒绝，
 
 每阶段同时包含产品旅程和技术底座；只完成领域实体或 UI 不算完成。
 
+### 8.0 当前交付进度与后续演进路线（v2.4 对齐）
+
+截至 **2026-12-15（`@local/ema-beta` `v0.7.10`）**，实际工程交付与后续主线如下：
+
+| 里程碑 / 模块 | 当前状态 | 关键交付与后续动作 |
+|---|---|---|
+| **S0–S3 / S3-PK** | **已完成（QA GO）** | 确定性轻世界内核（`world-kernel.sqlite`）、`ExecutionGuard`、7 维任务预算、11 项 Kill Switch、SSE 无效化推送、睡眠作息与 `ACTOR_SLEEPING_LOCKED` 硬锁（台账：`docs/project/S3_PK_EXECUTION_PLAN.md`）。 |
+| **S4（S4-A / S4-B）** | **已完成（QA GO）** | Bilibili 只读四级证据感知与 `leisure` 零用钱轨；主动决策平面（Shadow / 7 天退避 / 退订 / QQ 私聊 Canary）与每日 20:00 后 AI 配图手账（`daily_journals`）（台账：`docs/project/S4_EXECUTION_PLAN.md`）。 |
+| **大世界 5 区与拓展库（Phase 1–3）** | **已完成（QA GO）** | 内置 `overworld-base.png` 与 5 大生态分区（小镇/雪山/平原/海滨/林谷）、6 个预置可解锁地点分层资产、角色喜好亲和度探索、新角色入住分配小屋（`assignTownResidence`）与双层拓扑编辑器。 |
+| **单一真实心智与聊天统一（Phase 1–3）** | **已完成（QA GO）** | QQ 与网页聊天共用串行后端、会话历史与实时 SSE 同步；跨日 `action_commitment` 接入晨间日程并闭环分享核销；`traceOrdinal` 过滤静默巡检、语义聚类去重与 48h 清理；`<KnownWorldPlaces>` + 动态检索 `<RecentMemory>` + `<TimeGapContext>`；`ema world kernel` 受控对话行动；`chat-archive.sqlite` 热冷归档；`ensureRegisteredPenguinAgent` 并发自愈与测试环境隔离（台账：`docs/project/SINGLE_MIND_EXECUTION_PLAN.md`）。 |
+| **近期优先（Ops & 角色质量）** | **待用户拍板执行** | ① 对线上 `atori` 执行经隔离副本 dry-run 证明的存量噪音记忆（7 条）与重复待办（4 条）一次性清理；② 基于公开设定或用户提供语料扩充 `atori` 多场景剧本并跑完整 `pnpm wash` → `pnpm train`（RSI 演化）后无损套用至当前 `atori`。 |
+| **S5（W3 真实物品深度）** | **下一步工程规划** | 在现有静态可交互 `WorldObject` 基础上补齐可转移 `Item / Placement / Container`（一个 item 一个 placement、双实例 take 竞争、容器观察态）与自主探索长期体验观测。 |
+| **S6–S7（跨周连续性与渠道扩展）** | **后续阶段** | 深化多步骤共同约定（Proposal/Invitation/Hold），并在单独审批下按需评估微信私聊等第二渠道（`bilibili_write` 与 `qq_group_observer` 继续默认锁定）。 |
+| **S10 / 大世界 Phase 4（多角色偶遇）** | **W8 另批（NO-GO 待解锁）** | 已具备 `assignTownResidence` 宅基地与同屏多居民头像底座；待单角色闭环长期稳定且 W8 独立批准后，在 `inter_actor_day` 每日封顶与 `inter_actor_interaction` 开关保护下激活公共地点偶遇与 `JointActivity`。 |
+
 ### 8.1 产品阶段与世界阶段权威映射
 
 | 产品阶段 | 世界/技术阶段 | 说明 |
@@ -2107,10 +2122,9 @@ S0 v1 已关闭分类 consent、注意力预算、退出权、调用上界、情
 
 在对应门禁关闭前：
 
-- 在完成 **S3 Penguin 内核收口（S3-PK：原生 Agent/`/dream/trigger`/主动投递全入口 `enabled=false` 同步拦截、周期自主 L2 Actor Policy 闭环、W1–W7 8.2 双角色并发矩阵、6.4 七维预算硬门禁与 Workbench SSE 实时一致）** 并取得独立 `ema_qa` GO 前，不启动 S4；
-- 旧 Next.js/MongoDB 栈已停服归档，不再作为主动发布目标；
-- 跨会话站内主动展示 NO-GO，直到 S4 shadow/canary；
-- QQ 私聊主动分享在 S3-PK 与 S4-A/Shadow 过门禁前 NO-GO；QQ 群聊主动生活分享、微信主动外发与 Bilibili 公开评论/发动态在对应门禁（S7 及单独审批）前继续 NO-GO；
+- **S3-PK 与 S4（Bilibili 只读感知 + Workbench/QQ 私聊 Canary）已完成并通过独立 QA GO**；旧 Next.js/MongoDB 栈已停服归档，不再作为主动发布目标；
+- **外部写与群聊继续 NO-GO**：QQ 群聊主动生活分享（`qq_group_observer`）、微信主动外发（S7 及单独审批前）与 Bilibili 公开评论/发动态（`bilibili_write`）继续默认锁定 NO-GO；
+- **S5 真实物品（W3 Item/Placement/Container）** 在完成独立契约、双实例竞争测试与 QA GO 前不写入正式 world authority；
 - 长时间自治 focus/wake NO-GO；
 - 自动关系维护 NO-GO；
 - W4B 真实购买 NO-GO；
@@ -2190,7 +2204,7 @@ EMA 成功不是因为拥有最多的角色、地图、活动或消息，而是�
 
 ## 17. 计划修订与实施声明
 
-- 本 v2.3 继承 v2.0/v2.1/v2.2 的全部产品决策、三权分立原则与 Penguin 内核架构，并纳入活世界演进、Bilibili 外部感知、QQ 主交互与双轨预算门禁；旧栈已完成证据保留历史参考，新内核收口须以本 v2.3 门禁为准；
+- 本 v2.4 继承 v2.0–v2.3 的全部产品决策、三权分立原则与 Penguin 内核架构，并纳入活世界演进、Bilibili 外部感知、QQ 主交互与双轨预算门禁；旧栈已完成证据保留历史参考，后续 S5–S10 演进须以本 v2.4 门禁为准；
 - 每个阶段实现前必须把本计划原则落实为 OpenSpec/ADR、AllowedTransitionSet、状态机和 acceptance plan；
 - 任何提议让模型获得事实/权限/提交权，或让确定性 planner 取代角色合法选择的设计，均属于架构变更，必须修订本计划并由独立 QA 重新批准；
 - 重大修订绑定 plan hash，旧 QA approval 不自动覆盖新内容；
@@ -2204,4 +2218,4 @@ EMA 成功不是因为拥有最多的角色、地图、活动或消息，而是�
 
 这些文件仅作为历史研究、评审和已完成 Stage A 记录，不再是开发计划。工程人员不得从归档文档单独取得范围、顺序或发布批准；有价值的产品原则、世界不变量、可靠性门禁、Agentopia 启发和 QA 结论均已合并到本文。
 
-本计划本身不授予现有未提交代码、旧 S1/G2 runner、Safety/Lite、主动外发、新 world authority 或多人能力任何生产启用权。当前执行状态、工作树基线和实际许可只以 `docs/project/STATUS.md` 与现行阶段台账（进入 S3-PK 实现前须先建账 `S3_PK_EXECUTION_PLAN.md`）为准；旧栈 RB2 与 S0–S3 隔离证据仅作历史归档参考，当前新内核已上线 S0–S3 核心底座，后续按 **S3-PK → S4 → S5..S10** 推进并接受独立 `ema_qa` 门禁。长期体验指标不得替代安全门禁，也不得作为阶段推进的固定时长等待门槛。
+本计划本身不授予现有未提交代码、旧 S1/G2 runner、Safety/Lite、主动外发、新 world authority 或多人能力任何生产启用权。当前执行状态、工作树基线和实际许可只以 `docs/project/STATUS.md` 与现行阶段台账（如 `SINGLE_MIND_EXECUTION_PLAN.md` 及后续 S5 执行台账）为准；旧栈 RB2 与 S0–S3 隔离证据仅作历史归档参考，当前新内核已完成 S0–S4、大世界 5 区骨架与单一真实心智 Phase 1–3，后续按 **近期运维/角色深训 → S5 → S6..S10** 推进并接受独立 `ema_qa` 门禁。长期体验指标不得替代安全门禁，也不得作为阶段推进的固定时长等待门槛。

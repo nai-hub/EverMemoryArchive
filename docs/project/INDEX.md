@@ -1,11 +1,11 @@
 # EMA 项目文档索引
 
-机器可读状态与归档 hash 位于 [`document-registry.json`](./document-registry.json)。当前产品范围和开发顺序仅以 `EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.3（仓库根目录；2026-12-10 生效，已同步 Penguin 内核宿主与隔离规范）为准。该计划确立“可信世界提供现实、LLM 角色形成意志、确定性内核提交经历”的唯一架构。
+机器可读状态与归档 hash 位于 [`document-registry.json`](./document-registry.json)。当前产品范围和开发顺序仅以 `EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.4（仓库根目录；2026-12-15 生效，已对齐 S0–S4、大世界 5 区域与单一真实心智交付状态及后续 S5–S10 路线）为准。该计划确立“可信世界提供现实、LLM 角色形成意志、确定性内核提交经历”的唯一架构。
 
 ## 当前治理
 
-- [项目状态](./STATUS.md)
-- [单一真实心智联合重构执行计划](./SINGLE_MIND_EXECUTION_PLAN.md) — 记忆、聊天、世界与日程系统联合重构（Phase 1–3） — `penguin_ema` 分支已上线 `@local/ema-beta` `v0.3.0`；进入 **S3-PK** 编码前需先建立 `S3_PK_EXECUTION_PLAN.md`
+- [项目状态](./STATUS.md) — `penguin_ema` 分支已上线 `@local/ema-beta` `v0.7.10`（S0–S4、大世界 5 区与单一真实心智 Phase 1–3 已完成，下一步推进存量治理/角色深训与 S5）
+- [单一真实心智联合重构执行计划](./SINGLE_MIND_EXECUTION_PLAN.md) — 记忆、聊天、世界与日程系统联合重构（Phase 1–3 已完成并获 QA GO）
 - [RB2 v2.0 重基线执行台账](./RB2_EXECUTION_PLAN.md) — 已完成并取得独立 QA GO；S1 isolated zero-paid engineering 已获准
 - [RB2 世界—角色宪法 ADR](../design/rb2-world-actor-constitution-adr.md)
 - [RB2 Decision/Action 契约](../contracts/rb2/decision-action-contracts.md)

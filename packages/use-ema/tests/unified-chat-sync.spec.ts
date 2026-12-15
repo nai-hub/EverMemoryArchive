@@ -27,6 +27,8 @@ import {
   setPersonasDirOverride,
   unregisterCompanionDreamNotifier,
 } from "../src/index.js";
+import { ensureRegisteredPenguinAgent } from "../src/services/chat-session.js";
+import { resolvePenguinServerConnection } from "../src/services/model-catalog.js";
 
 describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0, SSE)", () => {
   let tmpRoot = "";
@@ -1006,6 +1008,73 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
     const lines = ctx.recentMemoryContext.split("\n");
     for (const line of lines) {
       expect(line).toMatch(/(?:END_\d+|THREAD_END_\d+)$/);
+    }
+  });
+
+  it("isolates resolvePenguinServerConnection without server.lock and self-heals 409 missing system_config.yaml without deleting agent files", async () => {
+    const savedUrl = process.env.PENGUIN_API_URL;
+    delete process.env.PENGUIN_API_URL;
+    try {
+      expect(resolvePenguinServerConnection(tmpRoot).baseUrl).toBe("http://127.0.0.1:0");
+      process.env.PENGUIN_API_URL = "http://localhost:7364";
+      expect(resolvePenguinServerConnection(tmpRoot).baseUrl).toBe("http://127.0.0.1:0");
+    } finally {
+      if (savedUrl !== undefined) process.env.PENGUIN_API_URL = savedUrl;
+      else delete process.env.PENGUIN_API_URL;
+    }
+
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    const app = createUseEmaRoutes({ dataRoot: tmpRoot });
+    await app.request("/api/plugins/@local/ema-beta/persona/create", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "heal_me", name: "自愈测试", owner: "主人" }),
+    });
+
+    let postCalls = 0;
+    let deleteCalls = 0;
+    const fakeSrv = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url?.includes("/agents")) {
+        postCalls += 1;
+        setTimeout(() => {
+          res.writeHead(409, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "agent_exists" } }));
+        }, 30);
+        return;
+      }
+      if (req.method === "DELETE") {
+        deleteCalls += 1;
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => fakeSrv.listen(0, "127.0.0.1", r));
+    const savedApiUrlForHeal = process.env.PENGUIN_API_URL;
+    delete process.env.PENGUIN_API_URL;
+    try {
+      const port = (fakeSrv.address() as { port: number }).port;
+      fs.writeFileSync(path.join(tmpRoot, "server.lock"), JSON.stringify({ port }));
+      const stateDir = path.join(cfg.appDataDir, "agents", "ema_beta_heal_me", "agent_state");
+      fs.rmSync(path.join(stateDir, "system_config.yaml"), { force: true });
+      fs.writeFileSync(path.join(stateDir, "keep_me.txt"), "safe", "utf8");
+
+      await Promise.all([
+        ensureRegisteredPenguinAgent("heal_me", "自愈测试", cfg.personasDir, cfg, { dataRoot: tmpRoot }, "default_project"),
+        ensureRegisteredPenguinAgent("heal_me", "自愈测试", cfg.personasDir, cfg, { dataRoot: tmpRoot }, "default_project"),
+      ]);
+
+      expect(postCalls).toBe(1);
+      expect(deleteCalls).toBe(0);
+      expect(fs.existsSync(path.join(stateDir, "system_config.yaml"))).toBe(true);
+      expect(fs.existsSync(path.join(stateDir, "keep_me.txt"))).toBe(true);
+      expect(fs.readFileSync(path.join(stateDir, "system_config.yaml"), "utf8")).toContain("mode: discard");
+      expect(fs.readFileSync(path.join(stateDir, "AGENTS.md"), "utf8")).toContain("自愈测试");
+    } finally {
+      if (savedApiUrlForHeal !== undefined) process.env.PENGUIN_API_URL = savedApiUrlForHeal;
+      await new Promise<void>((r) => fakeSrv.close(() => r()));
     }
   });
 });
