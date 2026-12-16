@@ -37,9 +37,11 @@ import {
   type ProactiveCandidateRecord,
   type ProactiveIntent,
   type SharedWorldHub,
+  ABUNDANCE_RECIPES,
   hasMatchingSourceOffering,
   listPlaceSourceStatuses,
   matchCommitmentRequiredEffects,
+  resolveAbundanceRecipe,
   validateOutboundRealityClaims,
   type AvailablePlanWindow,
   type CommitmentSpec,
@@ -212,7 +214,9 @@ function isCoreLifeUse(t: AllowedTransition): boolean {
     t.actionId.startsWith("use:turn_off:") ||
     t.actionId.startsWith("use:eat:") ||
     t.actionId.startsWith("use:drink:") ||
-    t.actionId.startsWith("use:arrange_flower:")
+    t.actionId.startsWith("use:arrange_flower:") ||
+    t.actionId.startsWith("use:open_umbrella:") ||
+    t.actionId.startsWith("use:close_umbrella:")
   );
 }
 
@@ -235,7 +239,15 @@ export function selectBoundedL2Choices(
   const hasConcreteRead = transitions.some((t) => t.actionId.startsWith("use:read:"));
   const itemsWithAction = new Set(
     transitions
-      .filter((t) => (t.kind === "use" || t.kind === "take" || t.kind === "place") && t.targetItemId)
+      .filter(
+        (t) =>
+          (t.kind === "use" ||
+            t.kind === "take" ||
+            t.kind === "place" ||
+            t.kind === "wear" ||
+            t.kind === "takeoff") &&
+          t.targetItemId,
+      )
       .map((t) => t.targetItemId!),
   );
   const containerKindById = new Map(
@@ -243,6 +255,9 @@ export function selectBoundedL2Choices(
   );
 
   const primaryUses: AllowedTransition[] = [];
+  const crafts: AllowedTransition[] = [];
+  const wears: AllowedTransition[] = [];
+  const takeoffs: AllowedTransition[] = [];
   const acquires: AllowedTransition[] = [];
   const otherUses: AllowedTransition[] = [];
   const moves: AllowedTransition[] = [];
@@ -276,6 +291,12 @@ export function selectBoundedL2Choices(
     if (t.kind === "use") {
       if (isCoreLifeUse(t)) primaryUses.push(t);
       else otherUses.push(t);
+    } else if (t.kind === "craft") {
+      crafts.push(t);
+    } else if (t.kind === "wear") {
+      wears.push(t);
+    } else if (t.kind === "takeoff") {
+      takeoffs.push(t);
     } else if (t.kind === "acquire") {
       acquires.push(t);
     } else if (t.kind === "move") {
@@ -317,14 +338,40 @@ export function selectBoundedL2Choices(
     }
   }
 
+  // Keep at most 1 container takeoff + 1 held takeoff before takes/primaryUses so multiple
+  // surface destinations never crowd out picking up umbrella/items in multi-slot rooms.
+  const primaryTakeoffs: AllowedTransition[] = [];
+  const extraTakeoffs: AllowedTransition[] = [];
+  let sawContainerTakeoff = false;
+  let sawHeldTakeoff = false;
+  for (const t of takeoffs) {
+    if (t.targetContainerId) {
+      if (!sawContainerTakeoff) {
+        primaryTakeoffs.push(t);
+        sawContainerTakeoff = true;
+      } else {
+        extraTakeoffs.push(t);
+      }
+    } else if (!sawHeldTakeoff) {
+      primaryTakeoffs.push(t);
+      sawHeldTakeoff = true;
+    } else {
+      extraTakeoffs.push(t);
+    }
+  }
+
   const prioritized: L2Choice[] = [
     ...readingChoices,
     ...moves,
+    ...crafts,
+    ...wears,
+    ...primaryTakeoffs,
     ...acquires,
     ...primaryUses,
     ...hiddenContainerObserves,
     ...interleavedPlaces,
     ...takes,
+    ...extraTakeoffs,
     ...otherUses,
     ...itemObserves,
     ...activities,
@@ -364,6 +411,8 @@ function buildL2ActorPolicyPrompt(
   const { currentLocation, activeGoals } = snapshot.opportunity;
   return [
     `你是「${charName}」，现在独自在「${currentLocation.name}」度过空闲时间。`,
+    ...(snapshot.worldWeather ? [`当前天气：${snapshot.worldWeather.summary}`] : []),
+    `身上穿着：${snapshot.wornItems?.map((it) => it.name).join("、") || "无"}`,
     `随身带着：${snapshot.heldItems?.map((it) => it.name).join("、") || "无"}`,
     `在意的事：${
       activeGoals
@@ -1090,6 +1139,29 @@ function findMatchingPlaceAcquireAction(
   }
 }
 
+function isRegisteredCraftAction(params: { actionId: string; placeId?: string }): boolean {
+  if (!params.actionId.startsWith("craft:")) return false;
+  const recipeRef = params.actionId.slice("craft:".length).trim();
+  const recipe = resolveAbundanceRecipe(recipeRef);
+  if (!recipe) return false;
+  if (params.placeId && recipe.placeId !== params.placeId) return false;
+  return true;
+}
+
+function findMatchingPlaceCraftAction(placeId: string, hintText: string): string | null {
+  for (const recipe of ABUNDANCE_RECIPES) {
+    if (recipe.placeId !== placeId) continue;
+    if (
+      hintText.includes(recipe.displayName) ||
+      hintText.includes(recipe.outputName) ||
+      hintText.includes(recipe.recipeId)
+    ) {
+      return `craft:${recipe.recipeId}`;
+    }
+  }
+  return null;
+}
+
 function isPlanItemPairValid(
   placeId: string,
   actionId: string,
@@ -1106,6 +1178,9 @@ function isPlanItemPairValid(
   if (actionId === "action:rest") return true;
   if (actionId.startsWith("acquire:")) {
     return store ? isRegisteredAcquireAction(store, { actionId, placeId }) : false;
+  }
+  if (actionId.startsWith("craft:")) {
+    return isRegisteredCraftAction({ actionId, placeId });
   }
   if (actionId.startsWith("interact:")) {
     const objId = actionId.slice("interact:".length);
@@ -1163,15 +1238,18 @@ function resolveCommitmentPlanAction(options: {
       if (
         !spec ||
         spec.verificationStatus === "unverifiable_legacy" ||
-        spec.verificationStatus === "blocked" ||
-        spec.obligationKind === "craft"
+        spec.verificationStatus === "blocked"
       ) {
         return null;
       }
       const targetPlaceId = spec.targetLocationId?.trim() || "";
       const actionId = spec.requiredActionId?.trim() || "";
       if (!targetPlaceId || !actionId) return null;
-      if (
+      if (spec.obligationKind === "craft") {
+        if (!isRegisteredCraftAction({ actionId, placeId: targetPlaceId })) {
+          return null;
+        }
+      } else if (
         (spec.obligationKind === "acquire" || spec.requiredEffects?.some((e) => e.kind === "item_acquired")) &&
         !isRegisteredAcquireAction(store, {
           actionId,
@@ -1208,8 +1286,9 @@ function resolveCommitmentPlanAction(options: {
   if (UNGROUNDED_PURCHASE_OR_VENUE_RE.test(hintText)) return null;
 
   const chosenPlace = candidatePlaces[0]!;
+  const placeCraftAction = findMatchingPlaceCraftAction(chosenPlace.placeId, hintText);
   const placeAcquireAction = findMatchingPlaceAcquireAction(store, chosenPlace.placeId, hintText);
-  if (!placeAcquireAction && UNGROUNDED_ACQUIRE_HINT_RE.test(hintText)) return null;
+  if (!placeCraftAction && !placeAcquireAction && UNGROUNDED_ACQUIRE_HINT_RE.test(hintText)) return null;
 
   const placeCustom = customActions.find(
     (ca) => Array.isArray(ca.allowedLocations) && ca.allowedLocations.includes(chosenPlace.placeId),
@@ -1217,7 +1296,9 @@ function resolveCommitmentPlanAction(options: {
   const placeObj = objects.find((o) => o.placeId === chosenPlace.placeId);
 
   let actionId: string | null = null;
-  if (placeAcquireAction) {
+  if (placeCraftAction) {
+    actionId = placeCraftAction;
+  } else if (placeAcquireAction) {
     actionId = placeAcquireAction;
   } else if (placeCustom) {
     actionId = placeCustom.actionId;
@@ -1369,13 +1450,16 @@ export function admitSameDayActionCommitment(
       };
     }
     if (parsedSpec.obligationKind === "craft") {
-      return {
-        admitted: false,
-        reasonCode: "UNKNOWN_SOURCE_OR_ACTION",
-        plan: store.getDailyPlan(safeId, dayDate),
-      };
-    }
-    if (
+      const targetPlaceId = parsedSpec.targetLocationId?.trim() || undefined;
+      const actionId = parsedSpec.requiredActionId?.trim() || "";
+      if (!isRegisteredCraftAction({ actionId, placeId: targetPlaceId })) {
+        return {
+          admitted: false,
+          reasonCode: "UNKNOWN_SOURCE_OR_ACTION",
+          plan: store.getDailyPlan(safeId, dayDate),
+        };
+      }
+    } else if (
       parsedSpec.obligationKind === "acquire" ||
       parsedSpec.requiredEffects.some((e) => e.kind === "item_acquired")
     ) {
@@ -3286,7 +3370,7 @@ export async function triggerProactiveWorldShare(
       };
     }
 
-    const snap = kernelStore.getSnapshot(safeId);
+    const snap = kernelStore.getSnapshot(safeId, { nowMs });
     const placeNamesById = new Map<string, string>(
       snap.places.map((p) => [p.placeId, p.name]),
     );
@@ -3314,7 +3398,7 @@ export async function triggerProactiveWorldShare(
       const prompt = buildProactiveLifeSharePrompt({
         charName,
         protagonistName,
-        manifestXml: kernelStore.buildContextManifestXml(safeId),
+        manifestXml: kernelStore.buildContextManifestXml(safeId, { nowMs }),
         events: todayEvents,
         interactedObjects,
         bilibiliKnowledge,
@@ -3361,6 +3445,7 @@ export async function triggerProactiveWorldShare(
       readingFacts: kernelStore.readingFactsForClaims(safeId),
       text: message,
       mode: "proactive",
+      nowMs,
       snapshot: {
         places: snap.places,
         currentLocation: snap.opportunity.currentLocation,
@@ -3370,13 +3455,18 @@ export async function triggerProactiveWorldShare(
         objects: snap.objects,
         allPublicObjects: snap.allPublicObjects,
         heldItems: snap.heldItems,
+        wornItems: snap.wornItems,
         placeItems: snap.placeItems?.map((it) => ({
           itemId: it.itemId,
           name: it.name,
+          category: it.category,
           placeId: it.placeId ?? undefined,
           containerId: it.containerId ?? undefined,
           definitionRef: it.definitionRef,
+          stateText: it.stateText,
+          meta: it.meta,
         })),
+        worldWeather: snap.worldWeather,
       },
       todayPlanItems: shareDayPlan?.items ?? [],
       turnEvidences: shareTurnEvidences,
@@ -4069,7 +4159,7 @@ export async function triggerDailyJournalShare(
     }
 
     // Gather today's grounded experiences
-    const snap = kernelStore.getSnapshot(safeId);
+    const snap = kernelStore.getSnapshot(safeId, { nowMs });
     const placeNamesById = new Map<string, string>(snap.places.map((p) => [p.placeId, p.name]));
     const todayEvents = kernelStore.listTodayCommittedEvents(safeId, nowMs, sleepPolicy.timeZone);
     const todayPlan = kernelStore.getDailyPlan(safeId, dayDate);
@@ -4129,7 +4219,7 @@ export async function triggerDailyJournalShare(
         charName,
         protagonistName,
         dayDate,
-        manifestXml: kernelStore.buildContextManifestXml(safeId),
+        manifestXml: kernelStore.buildContextManifestXml(safeId, { nowMs }),
         events: todayEvents,
         completedPlanNotes,
         chatExcerpts: todayChatExcerpts,
@@ -4185,6 +4275,7 @@ export async function triggerDailyJournalShare(
       readingFacts: kernelStore.readingFactsForClaims(safeId),
       text: shareText,
       mode: "proactive",
+      nowMs,
       snapshot: {
         places: snap.places,
         currentLocation: snap.opportunity.currentLocation,
@@ -4194,13 +4285,18 @@ export async function triggerDailyJournalShare(
         objects: snap.objects,
         allPublicObjects: snap.allPublicObjects,
         heldItems: snap.heldItems,
+        wornItems: snap.wornItems,
         placeItems: snap.placeItems?.map((it) => ({
           itemId: it.itemId,
           name: it.name,
+          category: it.category,
           placeId: it.placeId ?? undefined,
           containerId: it.containerId ?? undefined,
           definitionRef: it.definitionRef,
+          stateText: it.stateText,
+          meta: it.meta,
         })),
+        worldWeather: snap.worldWeather,
       },
       todayPlanItems: todayPlan?.items ?? [],
       turnEvidences: journalTurnEvidences,

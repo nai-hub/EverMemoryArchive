@@ -4,7 +4,7 @@
 - **项目主管：** `ema_leader`
 - **当前分支：** `penguin_ema`
 - **唯一权威计划：** `EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.9（仓库根目录；2026-12-16 生效，将 S8 核心物质与世界丰度前置为 **S5.5**）
-- **当前阶段：** S5 G1 已收口并发布 `@local/ema-beta` `v0.8.0`；当前推进 **S5.5 Batch 1（功能性小镇地点 + 家庭容器 + 有限获取与消耗品 + 多本新书 + 激活线上 S5/S5.5 底座）**；S6/S7 顺延至 S5.5 之后。
+- **当前阶段：** S5 与 **S5.5（Batch 1 + Batch 2）均已完成并获独立 QA GO（P0=0, P1=0）**，发布 `@local/ema-beta` `v0.8.2` 并完成线上 S5.5 底座激活；下一阶段转入 **S6（可修正认知、兴趣与跨周连续性）**。
 - **上次交付记录（非本次复测）：** S0–S4、大世界 5 区与「单一真实心智」Phase 1–3 已发布 `@local/ema-beta` `v0.7.10`；当时独立 QA GO（P0/P1=0），核心 35 文件 / 309 用例、插件 15 文件 / 85 用例通过，服务 `localhost:7364` 恢复 `ema_beta_atori`。该裁决不覆盖 S5。
 
 > 阅读顺序：根目录主计划 §8/S5 → [S5 任务、依赖与拟议契约](./S5_EXECUTION_PLAN.md) → [S5 验收预案](../quality/s5-acceptance-plan.md)。历史交付见[单一真实心智台账](./SINGLE_MIND_EXECUTION_PLAN.md)。
@@ -65,3 +65,9 @@
   - 内核（`packages/ema/src/kernel/s5-abundance.ts`、`world-kernel.ts`、`s5-household.ts`、`s5-reading.ts`、`s5-claims.ts`）：新增 `corner-market`、`town-park` 并连通/复用 `midnight-bakery`、`meadow-greenhouse`、海边咖啡馆；新增 4 个家庭容器（冰箱/书架/花瓶/玄关架）与书店 3 本独立可读新书；落地 `source_stock_ledger`、`world_source_offerings`、跨夜营业时段与双进程原子 `acquire:` 获取、`use:eat`/`use:drink` 份数消耗至 `consumed` 释放槽位、`use:arrange_flower` 插花及多本书独立阅读进度与出站校验。
   - 运行时与 UI（`autonomous-life.ts`、`world-dispatch.ts`、`routes/kernel-world.ts`、`ui/src/{types,item-view,world-stage}.ts`）：`selectBoundedL2Choices`（`<= 16`）优先融入新原语；`world-scene` 兜底新地点模板；`itemView` 轻量展示 `placeSources` 与新动作标签。
 - **独立 QA（`ema_qa`）**：**GO（P0=0, P1=0, P2=2）**；`packages/ema` 496 passed / 6 skipped、`packages/use-ema` 193/193、H/E 52/52 PASS、Chrome 6/6 PASS。
+<!-- s55-batch2 -->
+## 2026-12-16 续报 · S5.5 Batch 2 与街角市集修复完成（`@local/ema-beta` `v0.8.2`，独立 QA GO）
+
+- **Batch 2 内核与运行时**：落地延迟天气/热饮温度计算（`evaluateWorldWeather`、`evaluateBeverageTemperature`）、`actor_worn` 穿戴/雨具（`container:study:wardrobe` + 风衣/开衫/雨伞 + 雨天/冷风出门感知）、3 个厨房配方（`hot-tea`/`pan-seared-salmon`/`warm-milk`）、`s5-claims.ts` 声明校验、`autonomous-life.ts` `MAX_L2_MENU_OPTIONS=16` 选单适配与合法 `craft` 承诺准入。
+- **街角市集加载修复**：`routes/kernel-world.ts` 清洗借用模板的 `obj:bread-oven`/`pastry-counter` 等脏控件；`world-stage.ts` 修复 `selectMap()` / `renderTabs()` 在动态列表未就绪时的切换与跨角色缓存（`app.js?v=41`）。
+- **独立 QA（`ema_qa`）**：**GO（P0=0, P1=0, P2=2）**；`packages/ema` 501 passed / 6 skipped、`packages/use-ema` 197/197、H/E 52/52 PASS、Chrome 6/6 PASS。

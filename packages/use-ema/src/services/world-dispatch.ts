@@ -114,7 +114,7 @@ export function validateCompanionOutboundClaims(params: {
   const safeId = assertSafeId(params.personaId, "persona id");
   const nowMs = params.nowMs ?? Date.now();
   const kernelStore = getOrCreateKernelStore(params.globalCfg);
-  const snap = kernelStore.getSnapshot(safeId);
+  const snap = kernelStore.getSnapshot(safeId, { nowMs });
   const storedSleep = readStoredSleepScheduleOverride(safeId, params.globalCfg);
   const personaActivityCfg = params.globalCfg.activities?.personas?.[safeId];
   const timeZone =
@@ -140,6 +140,7 @@ export function validateCompanionOutboundClaims(params: {
     text: combinedText,
     bubbles: allSegments,
     mode: params.mode,
+    nowMs,
     snapshot: {
       places: snap.places,
       currentLocation: snap.opportunity.currentLocation,
@@ -149,13 +150,18 @@ export function validateCompanionOutboundClaims(params: {
       objects: snap.objects,
       allPublicObjects: snap.allPublicObjects,
       heldItems: snap.heldItems,
+      wornItems: snap.wornItems,
       placeItems: snap.placeItems?.map((it) => ({
         itemId: it.itemId,
         name: it.name,
+        category: it.category,
         placeId: it.placeId ?? undefined,
         containerId: it.containerId ?? undefined,
         definitionRef: it.definitionRef,
+        stateText: it.stateText,
+        meta: it.meta,
       })),
+      worldWeather: snap.worldWeather,
     },
     todayPlanItems: todayPlan?.items ?? [],
     turnEvidences,

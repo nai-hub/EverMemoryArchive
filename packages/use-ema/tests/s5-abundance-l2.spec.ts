@@ -558,3 +558,452 @@ describe("S5.5 Batch 1 L2 bounded menu, context injection & outbound reality gua
     }
   });
 });
+
+describe("S5.5 Batch 2 L2 bounded menu, weather wearables, craft recipes & commitment admission", () => {
+  beforeEach(() => {
+    expect(store.installAbundanceBatch2({ personaId: ID, dryRun: false }).applied).toBe(true);
+  });
+
+  it("keeps L2 bounded menus <= 16 across all rooms with Batch 1 + Batch 2 enabled and surfaces wear/takeoff/craft/umbrella transitions", () => {
+    // Stock kitchen fridge with oolong-tea + salmon so craft:* transitions are active in kitchen
+    moveTo("corner-market");
+    for (const actionId of ["acquire:src:market:oolong-tea", "acquire:src:market:salmon"]) {
+      const opp = store.computeDecisionOpportunity(ID);
+      expect(
+        store.submitIntent({
+          personaId: ID,
+          opportunityId: opp.opportunityId,
+          actionId,
+          targetLocationId: "corner-market",
+          expectedFactToken: opp.factToken,
+          expectedGeneration: opp.runtimeGeneration,
+          idempotencyKey: `b2-stock-${actionId}`,
+        }).accepted,
+      ).toBe(true);
+    }
+    moveTo("kitchen");
+    for (const it of store.getSnapshot(ID).heldItems ?? []) {
+      const opp = store.computeDecisionOpportunity(ID);
+      const fridge = store.getContainer("container:kitchen:fridge")!;
+      expect(
+        store.submitIntent({
+          personaId: ID,
+          opportunityId: opp.opportunityId,
+          actionId: `place:${it.itemId}`,
+          targetLocationId: "kitchen",
+          targetItemId: it.itemId,
+          targetContainerId: fridge.containerId,
+          expectedItemRevision: it.revision,
+          expectedPlacementRevision: it.placementRevision,
+          expectedContainerRevision: fridge.revision,
+          expectedFactToken: opp.factToken,
+          expectedGeneration: opp.runtimeGeneration,
+          idempotencyKey: `b2-fridge-${it.itemId}`,
+        }).accepted,
+      ).toBe(true);
+    }
+
+    const publicPlaces = store.listPlaces({ personaId: ID }).filter((p) => !p.isPrivate);
+    for (const place of publicPlaces) {
+      moveTo(place.placeId);
+      const snap = store.getSnapshot(ID);
+      const rv = readingView(store, snap, globalCfg.personasDir, `b2-menu:${place.placeId}`);
+      const bounded = selectBoundedL2Choices(snap, rv.choices);
+
+      expect(bounded.length, place.placeId).toBeLessThanOrEqual(MAX_L2_MENU_OPTIONS);
+      expect(bounded.some((c) => c.kind === "rest"), `${place.placeId} rest`).toBe(true);
+      expect(bounded.some((c) => c.kind === "no_action"), `${place.placeId} no_action`).toBe(true);
+      expect(
+        bounded.filter((c) => c.kind === "move").length,
+        `${place.placeId} exits`,
+      ).toBe(snap.opportunity.allowedTransitions.filter((t) => t.kind === "move").length);
+
+      if (place.placeId === "kitchen") {
+        const craftIds = bounded
+          .filter((c): c is Extract<typeof c, { actionId: string }> => "actionId" in c && c.kind === "craft")
+          .map((c) => c.actionId);
+        expect(craftIds).toEqual(
+          expect.arrayContaining(["craft:recipe:hot-tea", "craft:recipe:pan-seared-salmon"]),
+        );
+      }
+
+      if (place.placeId === "home-living-room") {
+        expect(
+          bounded.some((c) => "actionId" in c && c.kind === "wear" && c.actionId === "wear:item:wearable:trench-coat"),
+        ).toBe(true);
+        expect(
+          bounded.some((c) => "actionId" in c && c.actionId === "use:open_umbrella:item:gear:clear-umbrella"),
+        ).toBe(true);
+      }
+
+      if (place.placeId === "study-desk") {
+        expect(
+          bounded.some((c) => "actionId" in c && c.actionId === "observe:container:study:wardrobe"),
+        ).toBe(true);
+      }
+    }
+
+    // Wear trench-coat at home-living-room -> takeoff options appear in bounded menu within <= 16
+    moveTo("home-living-room");
+    const wearOpp = store.computeDecisionOpportunity(ID);
+    const wearChoice = wearOpp.allowedTransitions.find((t) => t.actionId === "wear:item:wearable:trench-coat")!;
+    expect(
+      store.submitIntent({
+        personaId: ID,
+        opportunityId: wearOpp.opportunityId,
+        actionId: wearChoice.actionId,
+        targetLocationId: wearChoice.targetLocationId,
+        targetItemId: wearChoice.targetItemId,
+        targetContainerId: wearChoice.targetContainerId,
+        expectedItemRevision: wearChoice.itemRevision,
+        expectedPlacementRevision: wearChoice.placementRevision,
+        expectedContainerRevision: wearChoice.containerRevision,
+        expectedFactToken: wearOpp.factToken,
+        expectedGeneration: wearOpp.runtimeGeneration,
+        idempotencyKey: "b2-wear-check",
+      }).accepted,
+    ).toBe(true);
+
+    const wornSnap = store.getSnapshot(ID);
+    const wornBounded = selectBoundedL2Choices(wornSnap, []);
+    expect(wornBounded.length).toBeLessThanOrEqual(MAX_L2_MENU_OPTIONS);
+    expect(
+      wornBounded.some((c) => "actionId" in c && c.kind === "takeoff" && c.actionId === "takeoff:item:wearable:trench-coat"),
+    ).toBe(true);
+    expect(wornBounded.some((c) => c.kind === "rest")).toBe(true);
+    expect(wornBounded.some((c) => c.kind === "no_action")).toBe(true);
+  });
+
+  it("completes L2 wear + umbrella rainy outing + kitchen craft (hot-tea & pan-seared-salmon) + outbound claim validation", async () => {
+    const submitSpy = vi.spyOn(store, "submitIntent");
+    store.setWeatherOverride({ condition: "rainy", temperature: "cool" });
+
+    // 1. At home-living-room: wear trench-coat, take umbrella, open umbrella, and step out into rainy lighthouse-square
+    moveTo("home-living-room");
+    const coatBefore = store.getItemProjection("item:wearable:trench-coat")!;
+    const rackBeforeWear = store.getContainer("container:living:entry-rack")!;
+    const wearCallIdx = submitSpy.mock.calls.length;
+    const wearRes = await cycle(
+      (prompt) => {
+        expect(prompt).toContain("下雨");
+        return option(prompt, "穿上「浅米色风衣」").letter;
+      },
+      "b2-l2-wear-coat",
+    );
+    expect(wearRes).toMatchObject({ ok: true, choicesApplied: 1 });
+    expect(submitSpy.mock.calls[wearCallIdx]![0]).toMatchObject({
+      actionId: "wear:item:wearable:trench-coat",
+      targetItemId: "item:wearable:trench-coat",
+      targetContainerId: "container:living:entry-rack",
+      expectedItemRevision: coatBefore.revision,
+      expectedPlacementRevision: coatBefore.placementRevision,
+      expectedContainerRevision: rackBeforeWear.revision,
+    });
+    expect(wearRes.snapshot.wornItems?.map((it) => it.itemId)).toContain("item:wearable:trench-coat");
+
+    const takeUmbRes = await cycle(
+      (prompt) => option(prompt, "拿起「透明长柄雨伞」").number,
+      "b2-l2-take-umb",
+    );
+    expect(takeUmbRes).toMatchObject({ ok: true, choicesApplied: 1 });
+
+    const openUmbRes = await cycle(
+      (prompt) => option(prompt, "撑开「透明长柄雨伞」").letter,
+      "b2-l2-open-umb",
+    );
+    expect(openUmbRes).toMatchObject({ ok: true, choicesApplied: 1 });
+    expect(store.getItemProjection("item:gear:clear-umbrella")?.meta.umbrellaOpen).toBe(true);
+
+    // Outbound validation while wearing coat & holding open umbrella
+    for (const okClaim of [
+      "我现在穿着浅米色风衣。",
+      "我已经撑开了透明长柄雨伞。",
+    ]) {
+      expect(
+        validateCompanionOutboundClaims({
+          personaId: ID,
+          globalCfg,
+          mode: "controlled_world_turn",
+          bubbles: [okClaim],
+        }).ok,
+        okClaim,
+      ).toBe(true);
+    }
+
+    const outingRes = await cycle(
+      (prompt) => option(prompt, "前往「不打烊的灯塔广场」").letter,
+      "b2-l2-rainy-outing",
+    );
+    expect(outingRes).toMatchObject({ ok: true, choicesApplied: 1 });
+    expect(outingRes.snapshot.presence.currentLocationId).toBe("lighthouse-square");
+    expect(outingRes.snapshot.recentEvents[0]?.summary).toContain("雨天撑着「透明长柄雨伞」挡住了雨水");
+    expect(outingRes.snapshot.recentEvents[0]?.summary).toContain("浅米色风衣");
+
+    // 2. Next day (fresh daily text budget): acquire oolong-tea + fresh salmon, store salmon in kitchen fridge, craft hot-tea & pan-seared-salmon via L2
+    vi.setSystemTime(Date.parse("2026-12-17T10:00:00+08:00"));
+    moveTo("corner-market");
+    for (const actionId of ["acquire:src:market:oolong-tea", "acquire:src:market:salmon"]) {
+      const opp = store.computeDecisionOpportunity(ID);
+      expect(
+        store.submitIntent({
+          personaId: ID,
+          opportunityId: opp.opportunityId,
+          actionId,
+          targetLocationId: "corner-market",
+          expectedFactToken: opp.factToken,
+          expectedGeneration: opp.runtimeGeneration,
+          idempotencyKey: `b2-day2-${actionId}`,
+        }).accepted,
+      ).toBe(true);
+    }
+    const rawSalmon = store.getSnapshot(ID).heldItems!.find((it) => it.name === "新鲜三文鱼")!;
+
+    moveTo("kitchen");
+    const placeSalmon = await cycle(
+      (prompt) => option(prompt, "将「新鲜三文鱼」放到「厨房冰箱」").letter,
+      "b2-l2-place-salmon",
+    );
+    expect(placeSalmon).toMatchObject({ ok: true, choicesApplied: 1 });
+
+    const tCraft = Date.parse("2026-12-17T11:00:00+08:00");
+    vi.setSystemTime(tCraft);
+
+    const craftTea = await cycle(
+      (prompt) => option(prompt, "泡一壶热乌龙茶（产出「一壶热乌龙茶」）").letter,
+      "b2-l2-craft-tea",
+    );
+    expect(craftTea).toMatchObject({ ok: true, choicesApplied: 1 });
+    const teaItem = craftTea.snapshot.heldItems!.find((it) => it.name === "一壶热乌龙茶")!;
+    expect(teaItem).toBeTruthy();
+    expect(teaItem.quantity).toBe(2);
+
+    const craftSalmon = await cycle(
+      (prompt) => option(prompt, "制作「香煎三文鱼」").number,
+      "b2-l2-craft-salmon",
+    );
+    expect(craftSalmon).toMatchObject({ ok: true, choicesApplied: 1 });
+    const cookedSalmon = craftSalmon.snapshot.heldItems!.find((it) => it.name === "香煎三文鱼")!;
+    expect(cookedSalmon).toBeTruthy();
+
+    // Grounded craft & temperature claims pass right after crafting
+    for (const okText of [
+      "我今天泡好了一壶热乌龙茶。",
+      "一壶热乌龙茶还热腾腾的。",
+      "我做好了香煎三文鱼。",
+    ]) {
+      expect(
+        validateCompanionOutboundClaims({
+          personaId: ID,
+          globalCfg,
+          mode: "controlled_world_turn",
+          bubbles: [okText],
+          nowMs: tCraft,
+        }).ok,
+        okText,
+      ).toBe(true);
+    }
+
+    // Ungrounded craft claims (never acquired milk -> cannot claim warm milk) & unworn cardigan blocked
+    for (const fakeText of [
+      "我温好了一杯温牛奶。",
+      "我刚喝了温牛奶。",
+      "我现在穿着厚针织开衫。",
+    ]) {
+      expect(
+        validateCompanionOutboundClaims({
+          personaId: ID,
+          globalCfg,
+          mode: "controlled_world_turn",
+          bubbles: [fakeText],
+          nowMs: tCraft,
+        }).ok,
+        `Should block: ${fakeText}`,
+      ).toBe(false);
+    }
+
+    // 2 hours later, hot tea has cooled lazily: "已经放凉了" passes while "还热腾腾的" is blocked
+    const tCooled = tCraft + 120 * 60_000;
+    vi.setSystemTime(tCooled);
+    expect(
+      validateCompanionOutboundClaims({
+        personaId: ID,
+        globalCfg,
+        mode: "controlled_world_turn",
+        bubbles: ["一壶热乌龙茶已经放凉了。"],
+        nowMs: tCooled,
+      }).ok,
+    ).toBe(true);
+    expect(
+      validateCompanionOutboundClaims({
+        personaId: ID,
+        globalCfg,
+        mode: "controlled_world_turn",
+        bubbles: ["一壶热乌龙茶还热腾腾的。"],
+        nowMs: tCooled,
+      }).ok,
+    ).toBe(false);
+
+    // Drink crafted tea & eat crafted salmon via L2
+    const drinkTea = await cycle(
+      (prompt) => option(prompt, "饮用「一壶热乌龙茶」").letter,
+      "b2-l2-drink-tea",
+    );
+    expect(drinkTea).toMatchObject({ ok: true, choicesApplied: 1 });
+    expect(store.getItemProjection(teaItem.itemId)?.quantity).toBe(1);
+
+    const eatSalmon = await cycle(
+      (prompt) => option(prompt, "品尝「香煎三文鱼」").number,
+      "b2-l2-eat-salmon",
+    );
+    expect(eatSalmon).toMatchObject({ ok: true, choicesApplied: 1 });
+    expect(store.getItemProjection(cookedSalmon.itemId)).toBeNull();
+
+    // Return to home-living-room & explicitly takeoff coat to entry-rack (verify targetContainerId + revisions)
+    moveTo("home-living-room");
+    const rackBefore = store.getContainer("container:living:entry-rack")!;
+    const coatWorn = store.getItemProjection("item:wearable:trench-coat")!;
+    const takeoffIdx = submitSpy.mock.calls.length;
+    const takeoffRes = await runAutonomousWorldCycle(ID, {
+      globalCfg,
+      host,
+      cycleKey: "b2-explicit-takeoff",
+      explicitChoices: [
+        {
+          actionId: "takeoff:item:wearable:trench-coat",
+          targetItemId: "item:wearable:trench-coat",
+          targetContainerId: "container:living:entry-rack",
+        },
+      ],
+    });
+    expect(takeoffRes).toMatchObject({ ok: true, choicesApplied: 1 });
+    expect(submitSpy.mock.calls[takeoffIdx]![0]).toMatchObject({
+      actionId: "takeoff:item:wearable:trench-coat",
+      targetItemId: "item:wearable:trench-coat",
+      targetContainerId: "container:living:entry-rack",
+      expectedItemRevision: coatWorn.revision,
+      expectedPlacementRevision: coatWorn.placementRevision,
+      expectedContainerRevision: rackBefore.revision,
+    });
+    expect(store.getItemProjection("item:wearable:trench-coat")?.containerId).toBe("container:living:entry-rack");
+    expect(
+      validateCompanionOutboundClaims({
+        personaId: ID,
+        globalCfg,
+        mode: "controlled_world_turn",
+        bubbles: ["我现在穿着浅米色风衣。"],
+        nowMs: tCooled,
+      }).ok,
+    ).toBe(false);
+    expect(rawSalmon.itemId).toBeTruthy();
+  });
+
+  it("admits valid ABUNDANCE_RECIPES craft commitments in kitchen and rejects fictional recipes", () => {
+    const dayDate = "2026-12-16";
+    const actStore = new EmaActivityStore(path.join(globalCfg.personasDir, ID, "activities.sqlite"));
+
+    const validSalmonSpec: CommitmentSpec = {
+      commitmentId: "commit_craft_salmon_real",
+      actorId: ID,
+      obligationKind: "craft",
+      requiredActionId: "craft:recipe:pan-seared-salmon",
+      targetLocationId: "kitchen",
+      targetDayDate: dayDate,
+      requiredEffects: [{ kind: "item_acquired" }],
+      verificationStatus: "verified_spec",
+    };
+    const salmonLoop = actStore.upsertOpenLoop({
+      id: "commit_craft_salmon_real",
+      title: "香煎三文鱼",
+      summary: "今天在厨房做一份香煎三文鱼",
+      scope: "qqbot:c2c:TEST",
+      world: "qqbot",
+      channelId: "qqbot:c2c:TEST",
+      sourceRef: "turn_craft_salmon",
+      loopKind: "action_commitment",
+      targetDayDate: dayDate,
+      placeHint: "kitchen",
+      actionHint: "香煎三文鱼",
+      notifyOnComplete: true,
+      commitmentSpecJson: JSON.stringify(validSalmonSpec),
+      verificationStatus: "verified_spec",
+    });
+
+    const admitted = admitSameDayActionCommitment(ID, salmonLoop, {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: Date.parse("2026-12-16T10:00:00+08:00"),
+      scheduledMinute: 12 * 60,
+    });
+    expect(admitted.admitted).toBe(true);
+    expect(admitted.item?.actionId).toBe("craft:recipe:pan-seared-salmon");
+    expect(admitted.item?.placeId).toBe("kitchen");
+
+    const fakeCraftSpec: CommitmentSpec = {
+      commitmentId: "commit_craft_lobster_fake",
+      actorId: ID,
+      obligationKind: "craft",
+      requiredActionId: "craft:recipe:lobster-feast",
+      targetLocationId: "kitchen",
+      targetDayDate: dayDate,
+      requiredEffects: [{ kind: "item_acquired" }],
+      verificationStatus: "verified_spec",
+    };
+    const fakeLoop = actStore.upsertOpenLoop({
+      id: "commit_craft_lobster_fake",
+      title: "龙虾大餐",
+      summary: "在厨房做龙虾大餐",
+      scope: "qqbot:c2c:TEST",
+      world: "qqbot",
+      channelId: "qqbot:c2c:TEST",
+      sourceRef: "turn_fake_craft",
+      loopKind: "action_commitment",
+      targetDayDate: dayDate,
+      placeHint: "kitchen",
+      actionHint: "做龙虾大餐",
+      notifyOnComplete: true,
+      commitmentSpecJson: JSON.stringify(fakeCraftSpec),
+      verificationStatus: "verified_spec",
+    });
+
+    const rejected = admitSameDayActionCommitment(ID, fakeLoop, {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: Date.parse("2026-12-16T10:00:00+08:00"),
+      scheduledMinute: 14 * 60,
+    });
+    expect(rejected.admitted).toBe(false);
+    expect(rejected.reasonCode).toBe("UNKNOWN_SOURCE_OR_ACTION");
+
+    const wrongPlaceSpec: CommitmentSpec = {
+      ...validSalmonSpec,
+      commitmentId: "commit_craft_salmon_wrong_place",
+      targetLocationId: "bookshop",
+    };
+    const wrongPlaceLoop = actStore.upsertOpenLoop({
+      id: "commit_craft_salmon_wrong_place",
+      title: "书店煎三文鱼",
+      summary: "在街角书店香煎三文鱼",
+      scope: "qqbot:c2c:TEST",
+      world: "qqbot",
+      channelId: "qqbot:c2c:TEST",
+      sourceRef: "turn_wrong_place_craft",
+      loopKind: "action_commitment",
+      targetDayDate: dayDate,
+      placeHint: "bookshop",
+      actionHint: "香煎三文鱼",
+      notifyOnComplete: true,
+      commitmentSpecJson: JSON.stringify(wrongPlaceSpec),
+      verificationStatus: "verified_spec",
+    });
+    const rejectedPlace = admitSameDayActionCommitment(ID, wrongPlaceLoop, {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: Date.parse("2026-12-16T10:00:00+08:00"),
+      scheduledMinute: 15 * 60,
+    });
+    expect(rejectedPlace.admitted).toBe(false);
+    expect(rejectedPlace.reasonCode).toBe("UNKNOWN_SOURCE_OR_ACTION");
+
+    actStore.dispose();
+  });
+});

@@ -22,6 +22,8 @@ const FUNCTIONS = {
   eat: "品尝{物}",
   drink: "饮用{物}",
   arrange_flower: "将{物}插瓶赏花",
+  open_umbrella: "撑开{物}",
+  close_umbrella: "收起{物}",
   turn_on: "打开{物}",
   turn_off: "关闭{物}",
 };
@@ -183,19 +185,40 @@ export function itemFunction(item: WorldItemProjection, primitive: string) {
   if (consumable && (item.lifecycle !== "active" || item.quantity <= 0)) return;
   const power = key === "turn_on" || key === "turn_off" ? key === "turn_on" : undefined;
   if (power !== undefined && item.meta.powered !== !power) return;
+  const umbrella = key === "open_umbrella" || key === "close_umbrella" ? key === "open_umbrella" : undefined;
+  if (umbrella !== undefined) {
+    if (item.category !== "umbrella") return;
+    if (Boolean(item.meta.umbrellaOpen) === umbrella) return;
+  }
   const posture: ActorPosture =
     key === "sit" || key === "lie_down" || key === "cover"
       ? "resting"
-      : key === "arrange_flower"
+      : key === "arrange_flower" || umbrella !== undefined
         ? "organizing"
         : "idle";
+  const nextMeta =
+    power !== undefined
+      ? { ...item.meta, powered: power }
+      : umbrella !== undefined
+        ? { ...item.meta, umbrellaOpen: umbrella }
+        : item.meta;
+  const nextStateText =
+    power !== undefined
+      ? power
+        ? "已开启"
+        : "已关闭"
+      : umbrella !== undefined
+        ? umbrella
+          ? "已撑开"
+          : "已收起"
+        : item.stateText;
   return {
     key,
     consumable,
     label: FUNCTIONS[key].replace("{物}", () => `「${item.name}」`),
     posture,
-    meta: power === undefined ? item.meta : { ...item.meta, powered: power },
-    stateText: power === undefined ? item.stateText : power ? "已开启" : "已关闭",
+    meta: nextMeta,
+    stateText: nextStateText,
   };
 }
 

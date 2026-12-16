@@ -659,14 +659,22 @@ export interface KernelPlaceSummary {
 
 // Only the fields used by the read-only view. Never render item metadata,
 // observation snapshots, evidence references or raw placement IDs.
+export type ItemPlacementType =
+  | "actor_held"
+  | "actor_worn"
+  | "place_surface"
+  | "container_object"
+  | "consumed";
+
 export interface WorldItemProjection {
   revision: number;
   worldId: string;
   itemId: string;
   name: string;
   quantity: number;
+  category?: string;
   lifecycle: "active" | "archived" | "consumed";
-  placementType: "actor_held" | "place_surface" | "container_object" | "consumed";
+  placementType: ItemPlacementType;
   holderPersonaId: string | null;
   ownerPersonaId: string | null;
   placeId: string | null;
@@ -674,7 +682,41 @@ export interface WorldItemProjection {
   legacyObjectId: string | null;
   placementRevision?: number;
   allowedUses?: string[];
-  meta?: { powered?: unknown };
+  meta?: {
+    powered?: unknown;
+    umbrellaOpen?: unknown;
+    brewedAtMs?: unknown;
+    warmth?: unknown;
+    windproof?: unknown;
+    rainproof?: unknown;
+  };
+}
+
+export interface WorldWeatherProjection {
+  condition: "sunny" | "cloudy" | "rainy" | "windy" | (string & {});
+  temperature: "mild" | "cool" | "cold" | "warm" | (string & {});
+  summary: string;
+  isRainy: boolean;
+  isChilly: boolean;
+}
+
+export interface RecipeStatusProjection {
+  recipeId: string;
+  actionId: string;
+  displayName: string;
+  outputName: string;
+  outputCategory: string;
+  outputServings: number;
+  placeId: string;
+  available: boolean;
+  craftable: boolean;
+  atRequiredPlace: boolean;
+  missingIngredients: string[];
+  requiredIngredients: Array<{
+    name: string;
+    requiredQuantity: number;
+    availableQuantity: number;
+  }>;
 }
 
 export interface PlaceSourceStatus {
@@ -708,6 +750,9 @@ export type AllowedTransitionKind =
   | "place"
   | "use"
   | "acquire"
+  | "wear"
+  | "takeoff"
+  | "craft"
   | (string & {});
 
 export interface AllowedTransition {
@@ -728,8 +773,11 @@ export interface AllowedTransition {
 export interface KernelSnapshot {
   readingContext?: { lit: boolean; progressText?: string };
   heldItems?: WorldItemProjection[];
+  wornItems?: WorldItemProjection[];
   placeItems?: WorldItemProjection[];
   placeSources?: PlaceSourceStatus[];
+  worldWeather?: WorldWeatherProjection;
+  availableRecipes?: RecipeStatusProjection[];
   authorizedContainers?: Array<{
     worldId: string;
     containerId: string;

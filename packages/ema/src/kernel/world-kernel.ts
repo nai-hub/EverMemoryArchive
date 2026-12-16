@@ -9,15 +9,31 @@ import { authorizedReads, readingLight, readingProgress } from "./s5-reading.js"
 import {
   MAX_ACQUIRE_HELD_ITEMS,
   MAX_TAKE_HELD_ITEMS,
+  evaluateAvailableRecipes,
+  evaluateBeverageTemperature,
+  evaluateOutingWeatherEffect,
+  evaluateWorldWeather,
+  findCraftIngredientCandidates,
   getOfferingBySourceId,
   hasMatchingSourceOffering,
   installAbundanceBatch1InTx,
+  installAbundanceBatch2InTx,
+  isAbundanceBatch2Installed,
   isOfferingOpen,
+  isOutdoorOrTownOpenPlace,
   listPlaceSourceStatuses,
+  parseWeatherOverride,
+  resolveAbundanceRecipe,
   shanghaiDayDate,
   type InstallAbundanceBatch1Input,
   type InstallAbundanceBatch1Result,
+  type InstallAbundanceBatch2Input,
+  type InstallAbundanceBatch2Result,
   type PlaceSourceStatus,
+  type RecipeStatusProjection,
+  type WeatherOverrideInput,
+  type WorldWeatherOverride,
+  type WorldWeatherProjection,
 } from "./s5-abundance.js";
 import { S5BookJourneys } from "./s5-book-journey.js";
 import { S5WorldSources } from "./s5-sources.js";
@@ -554,7 +570,7 @@ export interface WorldObject {
 export type ItemLifecycle = "active" | "consumed" | "archived";
 export type ContainerKind = "place_surface" | "container_object";
 export type ContainerAccessPolicy = "public" | "owner_only" | "shared_residence";
-export type ItemPlacementType = "actor_held" | "place_surface" | "container_object" | "consumed";
+export type ItemPlacementType = "actor_held" | "actor_worn" | "place_surface" | "container_object" | "consumed";
 export type ItemObservationStatus = "unknown" | "observed" | "stale";
 export type ItemReservationStatus = "active" | "released" | "consumed" | "expired";
 export type LegacyMappingStatus = "migrated" | "quarantined";
@@ -740,7 +756,10 @@ export interface AllowedTransition {
     | "take"
     | "place"
     | "use"
-    | "acquire";
+    | "acquire"
+    | "wear"
+    | "takeoff"
+    | "craft";
   label: string;
   targetLocationId?: string;
   targetObjectId?: string;
@@ -941,6 +960,9 @@ export interface KernelSnapshot {
   authorizedContainers?: WorldContainerRecord[];
   itemObservations?: ItemObservationRecord[];
   placeSources?: PlaceSourceStatus[];
+  worldWeather?: WorldWeatherProjection;
+  wornItems?: WorldItemProjection[];
+  availableRecipes?: RecipeStatusProjection[];
 }
 
 export const DEFAULT_WORLD_REGIONS: WorldRegion[] = [
@@ -1740,7 +1762,7 @@ function stableDigest(value: unknown): string {
 
 // All three history views share the fact token of the committing event. Filter before
 // LIMIT so unrelated activity stays visible even after a burst of item actions.
-const ITEM_EVENT_KINDS_SQL = `('item_taken','item_placed','item_used','item_acquired','item_reserved','item_reservation_released','target_observed')`;
+const ITEM_EVENT_KINDS_SQL = `('item_taken','item_placed','item_used','item_acquired','item_worn','item_taken_off','item_crafted','item_reserved','item_reservation_released','target_observed')`;
 
 // A reproducible version of the issued menu, not a bearer token. The reducer still
 // checks actor authority and matches the exact target tuple and revisions under lock.
@@ -2986,6 +3008,23 @@ export class EmaBetaWorldKernelStore {
       .run(key, value);
   }
 
+  setWeatherOverride(weather?: WeatherOverrideInput | null): WorldWeatherOverride | null {
+    if (weather === undefined || weather === null || weather === "") {
+      this.db.prepare(`DELETE FROM kernel_meta WHERE key = 'weather_override'`).run();
+      return null;
+    }
+    const parsed = parseWeatherOverride(weather);
+    if (!parsed) {
+      throw new Error("INVALID_WEATHER_OVERRIDE");
+    }
+    this.setMeta("weather_override", JSON.stringify(parsed));
+    return parsed;
+  }
+
+  getWeatherOverride(): WorldWeatherOverride | null {
+    return parseWeatherOverride(this.getMeta("weather_override"));
+  }
+
   getPlace(placeId: string): WorldPlace | null {
     const row = this.db
       .prepare(`SELECT * FROM world_places WHERE place_id = ?`)
@@ -3243,10 +3282,20 @@ export class EmaBetaWorldKernelStore {
       }
       return { valid: false, reasonCode: "UNKNOWN_ACTION_ID" };
     }
+    if (actionId.startsWith("craft:")) {
+      const recipeRef = actionId.slice("craft:".length).trim();
+      const recipe = resolveAbundanceRecipe(recipeRef);
+      if (!recipe || recipe.placeId !== placeId) {
+        return { valid: false, reasonCode: "UNKNOWN_ACTION_ID" };
+      }
+      return { valid: true, reasonCode: "OK" };
+    }
     if (
       actionId.startsWith("use:eat:") ||
       actionId.startsWith("use:drink:") ||
-      actionId.startsWith("use:arrange_flower:")
+      actionId.startsWith("use:arrange_flower:") ||
+      actionId.startsWith("use:open_umbrella:") ||
+      actionId.startsWith("use:close_umbrella:")
     ) {
       const colonIdx = actionId.indexOf(":", 4);
       const usePrefix = actionId.slice(0, colonIdx);
@@ -3425,11 +3474,17 @@ export class EmaBetaWorldKernelStore {
             !Array.isArray(spec.requiredEffects) || !spec.requiredEffects.length || spec.requiredEffects.some(e => !e?.kind)) {
           return rejectSpec("INVALID_COMMITMENT_SPEC");
         }
-        // Craft remains unsupported; acquire requires a registered enabled world_source_offering.
+        // Craft must correspond to a registered ABUNDANCE_RECIPES entry at its allowed place (kitchen).
         if (spec.obligationKind === "craft") {
-          return rejectSpec("UNSUPPORTED_RESOURCE_EFFECT");
-        }
-        if (spec.obligationKind === "acquire" || spec.requiredEffects.some(e => e.kind === "item_acquired")) {
+          const recipeRef = spec.requiredActionId.startsWith("craft:")
+            ? spec.requiredActionId.slice("craft:".length).trim()
+            : "";
+          const recipe = resolveAbundanceRecipe(recipeRef);
+          const targetLoc = spec.targetLocationId || placeId;
+          if (!recipe || targetLoc !== recipe.placeId || placeId !== recipe.placeId) {
+            return rejectSpec("UNSUPPORTED_RESOURCE_EFFECT");
+          }
+        } else if (spec.obligationKind === "acquire" || spec.requiredEffects.some(e => e.kind === "item_acquired")) {
           const hasOffering = hasMatchingSourceOffering(this.db, {
             actionId: spec.requiredActionId,
             placeId: spec.targetLocationId || placeId,
@@ -5359,6 +5414,17 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
+  installAbundanceBatch2(input: InstallAbundanceBatch2Input): InstallAbundanceBatch2Result {
+    return this.runInTx(() => {
+      const result = installAbundanceBatch2InTx(this.db, this, input);
+      if (result.applied) {
+        const actor = this.db.prepare("SELECT fact_token FROM actor_presence WHERE persona_id = ?").get(input.personaId);
+        this.queueInvalidation(input.personaId, String(actor?.fact_token ?? ""), "abundance_batch2_installed");
+      }
+      return result;
+    });
+  }
+
   installPlaceItems(input: InstallPlaceItemsInput): InstallPlaceItemsResult {
     return this.runInTx(() => {
       const result = installPlaceItems(this.db, this, input);
@@ -5835,7 +5901,7 @@ export class EmaBetaWorldKernelStore {
          WHERE wi.world_id = ?
            AND wi.lifecycle = 'active'
            AND (
-             (ip.placement_type = 'actor_held' AND ip.holder_persona_id = ?)
+             (ip.placement_type IN ('actor_held', 'actor_worn') AND ip.holder_persona_id = ?)
              OR (
                ip.placement_type IN ('place_surface', 'container_object')
                AND p.place_id IS NOT NULL
@@ -5857,7 +5923,7 @@ export class EmaBetaWorldKernelStore {
       const pType = String(r.placement_type) as ItemPlacementType;
       if (options?.placementType && pType !== options.placementType) continue;
       if (placeId) {
-        if (pType === "actor_held") continue;
+        if (pType === "actor_held" || pType === "actor_worn") continue;
         if (String(r.place_id || "") !== placeId) continue;
       }
       if (r.owner_persona_id && r.owner_persona_id !== personaId) continue;
@@ -6870,10 +6936,11 @@ export class EmaBetaWorldKernelStore {
     const containers = this.listAuthorizedContainers(personaId, { placeId: targetLocationId }).filter(c => c.isOpen);
     const local = this.listAuthorizedItems(personaId, { placeId: targetLocationId });
     const held = this.listAuthorizedItems(personaId, { placementType: "actor_held" });
+    const worn = this.listAuthorizedItems(personaId, { placementType: "actor_worn" });
     const canWrite = !this.isKillSwitchDisabled("s5_item_writes");
     const visible = [...local, ...held];
     const canRead = canWrite && this.readingPlace(place, personaId) && readingLight(this.db, now, visible);
-    const destinations = held.length && canWrite
+    const destinations = (held.length || worn.length) && canWrite
       ? containers.filter(c => occupancy(this.db, c.containerId) < c.capacity) : [];
     const options: AllowedTransition[] = containers.map(c => ({
       kind: "observe", actionId: `observe:${c.containerId}`, label: `观察「${c.label}」`,
@@ -6908,9 +6975,64 @@ export class EmaBetaWorldKernelStore {
         options.push({...target, kind: "take", actionId: `take:${it.itemId}`, label: `拿起「${it.name}」`});
       }
       if (active) continue;
+      if (it.category === "wearable" && it.allowedUses.includes("wear") && worn.length === 0) {
+        options.push({
+          ...target,
+          kind: "wear",
+          actionId: `wear:${it.itemId}`,
+          label: `穿上「${it.name}」`,
+        });
+      }
       for (const use of new Set(it.allowedUses)) {
         const label = use === "use:read" && canRead ? `阅读「${it.name}」` : itemFunction(it, use)?.label;
         if (label) options.push({...target, kind: "use", actionId: `${use}:${it.itemId}`, label});
+      }
+    }
+    for (const it of worn) {
+      const target = {
+        targetLocationId,
+        targetItemId: it.itemId,
+        itemRevision: it.revision,
+        placementRevision: it.placementRevision,
+      };
+      if (it.allowedUses.includes("observe")) {
+        options.push({ ...target, kind: "observe", actionId: `observe:${it.itemId}`, label: `查看「${it.name}」` });
+      }
+      if (!canWrite) continue;
+      const active = reservation.get(it.itemId, now);
+      if (active && active.reservation_id !== reservationId) continue;
+      if (it.allowedUses.includes("takeoff")) {
+        for (const c of destinations) {
+          if (c.containerId === it.itemId || c.anchorObjectId === it.itemId || !acceptsType(c, it.category, it.definitionRef)) continue;
+          options.push({
+            ...target,
+            kind: "takeoff",
+            actionId: `takeoff:${it.itemId}`,
+            label: `脱下「${it.name}」放到「${c.label}」`,
+            targetContainerId: c.containerId,
+            containerRevision: c.revision,
+          });
+        }
+        if (held.length < MAX_TAKE_HELD_ITEMS) {
+          options.push({
+            ...target,
+            kind: "takeoff",
+            actionId: `takeoff:${it.itemId}`,
+            label: `脱下「${it.name}」`,
+          });
+        }
+      }
+    }
+    if (canWrite && targetLocationId === "kitchen") {
+      const recipes = evaluateAvailableRecipes(this.db, this, personaId, now, targetLocationId);
+      for (const r of recipes) {
+        if (!r.craftable) continue;
+        options.push({
+          kind: "craft",
+          actionId: r.actionId,
+          label: r.displayName === r.outputName ? `制作「${r.displayName}」` : `${r.displayName}（产出「${r.outputName}」）`,
+          targetLocationId,
+        });
       }
     }
     if (canWrite && held.length < MAX_ACQUIRE_HELD_ITEMS) {
@@ -7007,7 +7129,7 @@ export class EmaBetaWorldKernelStore {
     }
     for (const customAct of this.listCustomActions()) {
       if (customAct.actionId === "action:read_book") continue;
-      if (/^(?:observe|take|place|use|reserve|release):/.test(customAct.actionId)) continue;
+      if (/^(?:observe|take|place|use|reserve|release|wear|takeoff|craft):/.test(customAct.actionId)) continue;
       if (!customAct.allowedLocations || customAct.allowedLocations.includes(currentLocation.placeId)) {
         if (!allowed.some((a) => a.actionId === customAct.actionId)) {
           allowed.push({
@@ -7084,7 +7206,7 @@ export class EmaBetaWorldKernelStore {
       if (direct && (/^(plan-move:|plan-exec:|journey:)/.test(input.idempotencyKey) || /^(plan:|book:)/.test(input.activityId?.trim() ?? ""))) {
         return this.failReceipt(presence, input.idempotencyKey, input.actionId, "RESERVED_ACTIVITY_SCOPE", false);
       }
-      const writeTarget = /^(?:take|place|use:[a-z_]+|acquire):(.+)$/.exec(input.actionId)?.[1];
+      const writeTarget = /^(?:take|place|use:[a-z_]+|acquire|wear|takeoff|craft):(.+)$/.exec(input.actionId)?.[1];
       const requiresChoice = !!writeTarget && !(writeTarget === "item:short-story-book" &&
         this.getItemProjection(writeTarget)?.legacyObjectId === "obj:short-story-book");
       const forgedAttemptIgnored =
@@ -7202,7 +7324,10 @@ export class EmaBetaWorldKernelStore {
         input.actionId.startsWith("reserve:") ||
         input.actionId.startsWith("release:") ||
         input.actionId.startsWith("use:") ||
-        input.actionId.startsWith("acquire:");
+        input.actionId.startsWith("acquire:") ||
+        input.actionId.startsWith("wear:") ||
+        input.actionId.startsWith("takeoff:") ||
+        input.actionId.startsWith("craft:");
       if (isItemWriteAction && this.isKillSwitchDisabled("s5_item_writes")) {
         return this.failReceipt(
           presence,
@@ -7224,7 +7349,10 @@ export class EmaBetaWorldKernelStore {
         input.actionId.startsWith("take:") ||
         input.actionId.startsWith("place:") ||
         input.actionId.startsWith("use:") ||
-        input.actionId.startsWith("acquire:");
+        input.actionId.startsWith("acquire:") ||
+        input.actionId.startsWith("wear:") ||
+        input.actionId.startsWith("takeoff:") ||
+        input.actionId.startsWith("craft:");
 
       if (input.actionId.startsWith("interact:")) {
         const checkObjId = input.targetObjectId ?? input.actionId.slice("interact:".length);
@@ -7343,6 +7471,291 @@ export class EmaBetaWorldKernelStore {
           targetLocationId: place.placeId,
           sourceId: offering.sourceId,
           remainingStock: remaining,
+        };
+      } else if (isS5ItemPrimitive && input.actionId.startsWith("wear:")) {
+        const itemId = input.actionId.slice("wear:".length);
+        if (
+          !itemId ||
+          itemId.trim() !== itemId ||
+          input.targetObjectId !== undefined ||
+          input.reservationId !== undefined ||
+          (input.targetItemId !== undefined && input.targetItemId !== itemId) ||
+          (input.targetLocationId !== undefined && input.targetLocationId !== presence.currentLocationId) ||
+          (input.targetSlotId !== undefined && input.targetContainerId !== undefined && input.targetSlotId !== input.targetContainerId)
+        ) {
+          return rejectChoice("TARGET_REF_MISMATCH");
+        }
+        if (this.isKillSwitchDisabled("s5_reality_projection")) {
+          return rejectChoice("KILL_SWITCH_ACTIVE:s5_reality_projection");
+        }
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") {
+          return rejectChoice("UNKNOWN_ITEM");
+        }
+        if (item.ownerPersonaId && item.ownerPersonaId !== input.personaId) {
+          return rejectChoice("FORBIDDEN_ITEM_OWNERSHIP");
+        }
+        if (item.category !== "wearable" || !item.allowedUses.includes("wear")) {
+          return rejectChoice("ACTION_FORBIDDEN_FOR_ITEM");
+        }
+        const currentlyWorn = this.listAuthorizedItems(input.personaId, { placementType: "actor_worn" });
+        if (currentlyWorn.length > 0 || item.placementType === "actor_worn") {
+          return rejectChoice("WORN_SLOT_OCCUPIED");
+        }
+        const suppliedContainerId = input.targetContainerId ?? input.targetSlotId;
+        let sourceContainer: WorldContainerRecord | null = null;
+        if (item.placementType === "actor_held") {
+          if (item.holderPersonaId !== input.personaId) {
+            return rejectChoice("FORBIDDEN_ITEM_ACCESS");
+          }
+          if (suppliedContainerId !== undefined) {
+            return rejectChoice("TARGET_REF_MISMATCH");
+          }
+        } else if (item.placementType === "place_surface" || item.placementType === "container_object") {
+          const sourcePlace = item.placeId ? this.getPlace(item.placeId) : null;
+          if (!this.isPlaceAuthorizedForActor(sourcePlace, input.personaId)) {
+            return rejectChoice("FORBIDDEN_PRIVATE_PLACE");
+          }
+          if (item.placeId !== presence.currentLocationId) {
+            return rejectChoice("ITEM_NOT_AT_LOCATION");
+          }
+          if (suppliedContainerId !== undefined && suppliedContainerId !== item.containerId) {
+            return rejectChoice("TARGET_REF_MISMATCH");
+          }
+          sourceContainer = item.containerId ? this.getContainer(item.containerId) : null;
+          if (sourceContainer) {
+            if (!this.isContainerAuthorizedForActor(sourceContainer, input.personaId)) {
+              return rejectChoice("FORBIDDEN_CONTAINER_ACCESS");
+            }
+            if (!sourceContainer.isOpen) {
+              return rejectChoice("CONTAINER_CLOSED");
+            }
+          }
+        } else {
+          return rejectChoice("ITEM_CONSUMED");
+        }
+        const checkNow = input.nowMs ?? Date.now();
+        this.db
+          .prepare(
+            "UPDATE item_reservations SET status = 'expired' WHERE world_id = 'default_world' AND item_id = ? AND status = 'active' AND expires_at <= ?",
+          )
+          .run(itemId, checkNow);
+        const activeResv = this.db
+          .prepare(
+            "SELECT reservation_id FROM item_reservations WHERE world_id = 'default_world' AND item_id = ? AND status = 'active' AND expires_at > ? LIMIT 1",
+          )
+          .get(itemId, checkNow);
+        if (activeResv) {
+          return rejectChoice("ITEM_ALREADY_RESERVED");
+        }
+        if (input.expectedItemRevision !== undefined && item.revision !== input.expectedItemRevision) {
+          return rejectChoice("STALE_ITEM_REVISION");
+        }
+        if (input.expectedPlacementRevision !== undefined && item.placementRevision !== input.expectedPlacementRevision) {
+          return rejectChoice("STALE_PLACEMENT_REVISION");
+        }
+        if (sourceContainer && input.expectedContainerRevision !== undefined && sourceContainer.revision !== input.expectedContainerRevision) {
+          return rejectChoice("STALE_CONTAINER_REVISION");
+        }
+        if (input.opportunityId !== undefined && input.nowMs === undefined) {
+          const opportunity = this.computeDecisionOpportunity(input.personaId);
+          if (opportunity.opportunityId !== input.opportunityId) {
+            return rejectChoice("STALE_OPPORTUNITY");
+          }
+          const opt = opportunity.allowedTransitions.find(
+            (t) =>
+              t.actionId === input.actionId &&
+              t.kind === "wear" &&
+              t.targetItemId === itemId &&
+              t.targetContainerId === suppliedContainerId,
+          );
+          if (!opt) {
+            return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+          }
+        }
+        matched = {
+          actionId: input.actionId,
+          kind: "wear",
+          label: `穿上「${item.name}」`,
+          targetLocationId: presence.currentLocationId,
+          targetItemId: item.itemId,
+          ...(sourceContainer ? { targetContainerId: sourceContainer.containerId, containerRevision: sourceContainer.revision } : {}),
+          itemRevision: item.revision,
+          placementRevision: item.placementRevision,
+        };
+      } else if (isS5ItemPrimitive && input.actionId.startsWith("takeoff:")) {
+        const itemId = input.actionId.slice("takeoff:".length);
+        const targetContainerId = input.targetContainerId?.trim() || input.targetSlotId?.trim();
+        if (
+          !itemId ||
+          itemId.trim() !== itemId ||
+          input.targetObjectId !== undefined ||
+          input.reservationId !== undefined ||
+          (input.targetItemId !== undefined && input.targetItemId !== itemId) ||
+          (input.targetLocationId !== undefined && input.targetLocationId !== presence.currentLocationId) ||
+          (input.targetSlotId !== undefined && input.targetContainerId !== undefined && input.targetSlotId !== input.targetContainerId)
+        ) {
+          return rejectChoice("TARGET_REF_MISMATCH");
+        }
+        if (this.isKillSwitchDisabled("s5_reality_projection")) {
+          return rejectChoice("KILL_SWITCH_ACTIVE:s5_reality_projection");
+        }
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") {
+          return rejectChoice("UNKNOWN_ITEM");
+        }
+        if (item.ownerPersonaId && item.ownerPersonaId !== input.personaId) {
+          return rejectChoice("FORBIDDEN_ITEM_OWNERSHIP");
+        }
+        if (!item.allowedUses.includes("takeoff")) {
+          return rejectChoice("ACTION_FORBIDDEN_FOR_ITEM");
+        }
+        if (item.placementType !== "actor_worn" || item.holderPersonaId !== input.personaId) {
+          return rejectChoice("ITEM_NOT_WORN");
+        }
+        if (input.expectedItemRevision !== undefined && item.revision !== input.expectedItemRevision) {
+          return rejectChoice("STALE_ITEM_REVISION");
+        }
+        if (input.expectedPlacementRevision !== undefined && item.placementRevision !== input.expectedPlacementRevision) {
+          return rejectChoice("STALE_PLACEMENT_REVISION");
+        }
+        let targetContainer: WorldContainerRecord | null = null;
+        if (targetContainerId) {
+          targetContainer = this.getContainer(targetContainerId);
+          if (!targetContainer) {
+            return rejectChoice("CONTAINER_NOT_FOUND");
+          }
+          if (targetContainer.placeId !== presence.currentLocationId) {
+            return rejectChoice("CONTAINER_NOT_AT_LOCATION");
+          }
+          if (!this.isContainerAuthorizedForActor(targetContainer, input.personaId)) {
+            return rejectChoice("FORBIDDEN_CONTAINER_ACCESS");
+          }
+          if (!targetContainer.isOpen) {
+            return rejectChoice("CONTAINER_CLOSED");
+          }
+          if (!acceptsType(targetContainer, item.category, item.definitionRef)) {
+            return rejectChoice("INVALID_CONTAINER_TYPE");
+          }
+          if (occupancy(this.db, targetContainer.containerId) >= targetContainer.capacity) {
+            return rejectChoice("CONTAINER_FULL");
+          }
+          if (input.expectedContainerRevision !== undefined && targetContainer.revision !== input.expectedContainerRevision) {
+            return rejectChoice("STALE_CONTAINER_REVISION");
+          }
+        } else {
+          const heldCount = this.listAuthorizedItems(input.personaId, { placementType: "actor_held" }).length;
+          if (heldCount >= MAX_TAKE_HELD_ITEMS) {
+            return rejectChoice("CARRY_CAPACITY_EXCEEDED");
+          }
+        }
+        if (input.opportunityId !== undefined && input.nowMs === undefined) {
+          const opportunity = this.computeDecisionOpportunity(input.personaId);
+          if (opportunity.opportunityId !== input.opportunityId) {
+            return rejectChoice("STALE_OPPORTUNITY");
+          }
+          const opt = opportunity.allowedTransitions.find(
+            (t) =>
+              t.actionId === input.actionId &&
+              t.kind === "takeoff" &&
+              t.targetItemId === itemId &&
+              t.targetContainerId === targetContainerId,
+          );
+          if (!opt) {
+            return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+          }
+        }
+        matched = {
+          actionId: input.actionId,
+          kind: "takeoff",
+          label: targetContainer ? `脱下「${item.name}」放到「${targetContainer.label}」` : `脱下「${item.name}」`,
+          targetLocationId: presence.currentLocationId,
+          targetItemId: item.itemId,
+          ...(targetContainer ? { targetContainerId: targetContainer.containerId, containerRevision: targetContainer.revision } : {}),
+          itemRevision: item.revision,
+          placementRevision: item.placementRevision,
+        };
+      } else if (isS5ItemPrimitive && input.actionId.startsWith("craft:")) {
+        const recipeRef = input.actionId.slice("craft:".length);
+        if (
+          !recipeRef ||
+          recipeRef.trim() !== recipeRef ||
+          input.targetObjectId !== undefined ||
+          input.targetItemId !== undefined ||
+          input.targetContainerId !== undefined ||
+          input.targetSlotId !== undefined ||
+          input.reservationId !== undefined ||
+          (input.targetLocationId !== undefined && input.targetLocationId !== presence.currentLocationId)
+        ) {
+          return rejectChoice("TARGET_REF_MISMATCH");
+        }
+        if (this.isKillSwitchDisabled("s5_reality_projection")) {
+          return rejectChoice("KILL_SWITCH_ACTIVE:s5_reality_projection");
+        }
+        const recipe = resolveAbundanceRecipe(recipeRef);
+        if (!recipe) {
+          return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+        }
+        if (presence.currentLocationId !== recipe.placeId) {
+          return rejectChoice("ACTION_FORBIDDEN_AT_LOCATION");
+        }
+        const place = this.getPlace(presence.currentLocationId);
+        if (!place || place.isPrivate || !this.isPlaceAuthorizedForActor(place, input.personaId)) {
+          return rejectChoice("FORBIDDEN_PRIVATE_PLACE");
+        }
+        const checkNow = input.nowMs ?? Date.now();
+        const candidates = findCraftIngredientCandidates(this.db, this, input.personaId, recipe, checkNow);
+        if (candidates.length === 0) {
+          return rejectChoice("MISSING_INGREDIENTS");
+        }
+        const ingItem = candidates[0]!;
+        const heldCountRow = this.db
+          .prepare(
+            "SELECT COUNT(*) as cnt FROM item_placements WHERE world_id = 'default_world' AND placement_type = 'actor_held' AND holder_persona_id = ?",
+          )
+          .get(input.personaId) as { cnt?: number } | undefined;
+        const postDeductHeld =
+          Number(heldCountRow?.cnt ?? 0) -
+          (ingItem.placementType === "actor_held" && ingItem.quantity <= 1 ? 1 : 0);
+        if (postDeductHeld >= MAX_ACQUIRE_HELD_ITEMS) {
+          const counterCandidates = this.listAuthorizedContainers(input.personaId, { placeId: recipe.placeId })
+            .filter(
+              (c) =>
+                c.isOpen &&
+                c.containerKind === "place_surface" &&
+                !c.containerId.endsWith(":washing") &&
+                acceptsType(c, recipe.outputCategory, recipe.outputDefRef) &&
+                occupancy(this.db, c.containerId) < c.capacity,
+            )
+            .sort((a, b) => {
+              const aPref = a.containerId.endsWith(":kitchen") ? 0 : 1;
+              const bPref = b.containerId.endsWith(":kitchen") ? 0 : 1;
+              if (aPref !== bPref) return aPref - bPref;
+              return a.containerId.localeCompare(b.containerId);
+            });
+          if (counterCandidates.length === 0) {
+            return rejectChoice("CARRY_CAPACITY_EXCEEDED");
+          }
+        }
+        if (input.opportunityId !== undefined && input.nowMs === undefined) {
+          const opportunity = this.computeDecisionOpportunity(input.personaId);
+          if (opportunity.opportunityId !== input.opportunityId) {
+            return rejectChoice("STALE_OPPORTUNITY");
+          }
+          const opt = opportunity.allowedTransitions.find(
+            (t) =>
+              t.kind === "craft" &&
+              (t.actionId === input.actionId || t.actionId === `craft:${recipe.recipeId}`),
+          );
+          if (!opt) {
+            return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+          }
+        }
+        matched = {
+          actionId: input.actionId,
+          kind: "craft",
+          label: recipe.displayName === recipe.outputName ? `制作「${recipe.displayName}」` : `${recipe.displayName}（产出「${recipe.outputName}」）`,
+          targetLocationId: recipe.placeId,
         };
       } else if (isS5ItemPrimitive) {
         const parsed = /^(observe|reserve|release|take|place|use:[a-z_]+):(.+)$/.exec(input.actionId);
@@ -7466,6 +7879,17 @@ export class EmaBetaWorldKernelStore {
       let acquiredItemId: string | undefined;
       let acquiredFromSourceId: string | undefined;
       let acquiredServings = 0;
+      let craftedItemId: string | undefined;
+      let craftedFromRef: string | undefined;
+      let craftedToRef: string | undefined;
+      let craftedContainerId: string | undefined;
+      let craftedServings = 0;
+      let woreItemId: string | undefined;
+      let woreFromRef: string | undefined;
+      let woreContainerId: string | undefined;
+      let tookOffItemId: string | undefined;
+      let tookOffToRef: string | undefined;
+      let tookOffContainerId: string | undefined;
       let consumedItemProj: WorldItemProjection | undefined;
       let ledgerQuantityDelta = 0;
       const resolvedEventId = newToken("evt");
@@ -7487,10 +7911,25 @@ export class EmaBetaWorldKernelStore {
             forgedAttemptIgnored,
           );
         }
+        const originPlace = this.getPlace(presence.currentLocationId);
         nextLocationId = dest.placeId;
         nextPosture = "walking";
         eventKind = "presence_moved";
         summary = `移动至「${dest.name}」`;
+        if (
+          !this.isKillSwitchDisabled("s5_reality_projection") &&
+          originPlace &&
+          !isOutdoorOrTownOpenPlace(originPlace) &&
+          isOutdoorOrTownOpenPlace(dest)
+        ) {
+          const weather = evaluateWorldWeather(now, { db: this.db });
+          const wornItems = this.listAuthorizedItems(input.personaId, { placementType: "actor_worn" });
+          const heldItems = this.listAuthorizedItems(input.personaId, { placementType: "actor_held" });
+          const outingEffects = evaluateOutingWeatherEffect(weather, wornItems, heldItems);
+          if (outingEffects.length > 0) {
+            summary = `移动至「${dest.name}」（${outingEffects.join("；")}）`;
+          }
+        }
         this.upsertKnowledge(
           input.personaId,
           `place:${dest.placeId}`,
@@ -7805,7 +8244,7 @@ export class EmaBetaWorldKernelStore {
               forgedAttemptIgnored,
             );
           }
-          if (itemTarget.placementType === "actor_held") {
+          if (itemTarget.placementType === "actor_held" || itemTarget.placementType === "actor_worn") {
             if (itemTarget.holderPersonaId !== input.personaId) {
               return this.failReceipt(
                 presence,
@@ -8772,6 +9211,9 @@ export class EmaBetaWorldKernelStore {
               initialServings: offering.servings,
               acquiredAt: now,
               acquiredPlaceId: place.placeId,
+              ...(offering.sourceId === "src:bakery:hot-cocoa" || offering.sourceId === "src:cafe:coffee"
+                ? { brewedAtMs: now }
+                : {}),
             }),
             now,
             now,
@@ -8790,6 +9232,300 @@ export class EmaBetaWorldKernelStore {
         nextPosture = "organizing";
         eventKind = "item_acquired";
         summary = `在「${place.name}」取得了「${offering.itemName}」`;
+      } else if (matched.kind === "wear") {
+        const itemId = matched.targetItemId ?? matched.actionId.slice("wear:".length);
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") return rejectChoice("UNKNOWN_ITEM");
+        const sourceContainerId = item.containerId;
+        const sourceContainer = sourceContainerId ? this.getContainer(sourceContainerId) : null;
+        const placeUpd = this.db
+          .prepare(
+            `UPDATE item_placements
+             SET placement_type = 'actor_worn', holder_persona_id = ?, place_id = NULL, container_id = NULL, slot_id = NULL,
+                 revision = revision + 1, updated_at = ?
+             WHERE world_id = 'default_world' AND item_id = ? AND revision = ? AND placement_type != 'actor_worn'`,
+          )
+          .run(input.personaId, now, item.itemId, item.placementRevision);
+        if (Number(placeUpd.changes) !== 1) throw new Error("CAS_PLACEMENT_CONFLICT");
+        const itemUpd = this.db
+          .prepare(
+            "UPDATE world_items SET revision = revision + 1, state_text = '穿戴中', updated_at = ? WHERE item_id = ? AND world_id = 'default_world' AND revision = ?",
+          )
+          .run(now, item.itemId, item.revision);
+        if (Number(itemUpd.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+        if (sourceContainer) {
+          const contUpd = this.db
+            .prepare(
+              "UPDATE world_containers SET revision = revision + 1 WHERE container_id = ? AND world_id = 'default_world' AND revision = ?",
+            )
+            .run(sourceContainer.containerId, sourceContainer.revision);
+          if (Number(contUpd.changes) !== 1) throw new Error("CAS_CONTAINER_CONFLICT");
+          this.db
+            .prepare(
+              "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+            )
+            .run(sourceContainer.containerId, sourceContainer.revision + 1);
+        }
+        this.db
+          .prepare(
+            "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+          )
+          .run(item.itemId, item.revision + 1);
+        woreItemId = item.itemId;
+        woreFromRef = sourceContainer ? sourceContainer.containerId : `actor_held:${input.personaId}`;
+        woreContainerId = sourceContainer?.containerId;
+        nextPosture = "organizing";
+        eventKind = "item_worn";
+        summary = `穿上了「${item.name}」`;
+      } else if (matched.kind === "takeoff") {
+        const itemId = matched.targetItemId ?? matched.actionId.slice("takeoff:".length);
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") return rejectChoice("UNKNOWN_ITEM");
+        const targetContainerId = input.targetContainerId?.trim() || input.targetSlotId?.trim();
+        const targetContainer = targetContainerId ? this.getContainer(targetContainerId) : null;
+        const curPlaceName = this.getPlace(presence.currentLocationId)?.name ?? presence.currentLocationId;
+        if (targetContainer) {
+          const nextPlacementType: ItemPlacementType =
+            targetContainer.containerKind === "container_object" ? "container_object" : "place_surface";
+          const placeUpd = this.db
+            .prepare(
+              `UPDATE item_placements
+               SET placement_type = ?, holder_persona_id = NULL, place_id = ?, container_id = ?, slot_id = ?,
+                   revision = revision + 1, updated_at = ?
+               WHERE world_id = 'default_world' AND item_id = ? AND revision = ? AND placement_type = 'actor_worn' AND holder_persona_id = ?`,
+            )
+            .run(
+              nextPlacementType,
+              targetContainer.placeId,
+              targetContainer.containerId,
+              targetContainer.containerId,
+              now,
+              item.itemId,
+              item.placementRevision,
+              input.personaId,
+            );
+          if (Number(placeUpd.changes) !== 1) throw new Error("CAS_PLACEMENT_CONFLICT");
+          const contUpd = this.db
+            .prepare(
+              "UPDATE world_containers SET revision = revision + 1 WHERE container_id = ? AND world_id = 'default_world' AND revision = ?",
+            )
+            .run(targetContainer.containerId, targetContainer.revision);
+          if (Number(contUpd.changes) !== 1) throw new Error("CAS_CONTAINER_CONFLICT");
+          this.db
+            .prepare(
+              "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+            )
+            .run(targetContainer.containerId, targetContainer.revision + 1);
+          tookOffToRef = targetContainer.containerId;
+          tookOffContainerId = targetContainer.containerId;
+          summary = `在「${curPlaceName}」脱下「${item.name}」放到「${targetContainer.label}」`;
+        } else {
+          const placeUpd = this.db
+            .prepare(
+              `UPDATE item_placements
+               SET placement_type = 'actor_held', holder_persona_id = ?, place_id = NULL, container_id = NULL, slot_id = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE world_id = 'default_world' AND item_id = ? AND revision = ? AND placement_type = 'actor_worn' AND holder_persona_id = ?`,
+            )
+            .run(input.personaId, now, item.itemId, item.placementRevision, input.personaId);
+          if (Number(placeUpd.changes) !== 1) throw new Error("CAS_PLACEMENT_CONFLICT");
+          tookOffToRef = `actor_held:${input.personaId}`;
+          summary = `脱下了「${item.name}」拿在手里`;
+        }
+        const itemUpd = this.db
+          .prepare(
+            "UPDATE world_items SET revision = revision + 1, state_text = '', updated_at = ? WHERE item_id = ? AND world_id = 'default_world' AND revision = ?",
+          )
+          .run(now, item.itemId, item.revision);
+        if (Number(itemUpd.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+        this.db
+          .prepare(
+            "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+          )
+          .run(item.itemId, item.revision + 1);
+        tookOffItemId = item.itemId;
+        nextPosture = "organizing";
+        eventKind = "item_taken_off";
+      } else if (matched.kind === "craft") {
+        const recipeRef = matched.actionId.slice("craft:".length);
+        const recipe = resolveAbundanceRecipe(recipeRef);
+        if (!recipe || presence.currentLocationId !== recipe.placeId) {
+          return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+        }
+        const candidates = findCraftIngredientCandidates(this.db, this, input.personaId, recipe, now);
+        if (candidates.length === 0) {
+          return rejectChoice("MISSING_INGREDIENTS");
+        }
+        const ingItem = candidates[0]!;
+        const heldCountRow = this.db
+          .prepare(
+            "SELECT COUNT(*) as cnt FROM item_placements WHERE world_id = 'default_world' AND placement_type = 'actor_held' AND holder_persona_id = ?",
+          )
+          .get(input.personaId) as { cnt?: number } | undefined;
+        const postDeductHeld =
+          Number(heldCountRow?.cnt ?? 0) -
+          (ingItem.placementType === "actor_held" && ingItem.quantity <= 1 ? 1 : 0);
+        let outputContainer: WorldContainerRecord | undefined;
+        if (postDeductHeld >= MAX_ACQUIRE_HELD_ITEMS) {
+          const counterCandidates = this.listAuthorizedContainers(input.personaId, { placeId: recipe.placeId })
+            .filter(
+              (c) =>
+                c.isOpen &&
+                c.containerKind === "place_surface" &&
+                !c.containerId.endsWith(":washing") &&
+                acceptsType(c, recipe.outputCategory, recipe.outputDefRef) &&
+                occupancy(this.db, c.containerId) < c.capacity,
+            )
+            .sort((a, b) => {
+              const aPref = a.containerId.endsWith(":kitchen") ? 0 : 1;
+              const bPref = b.containerId.endsWith(":kitchen") ? 0 : 1;
+              if (aPref !== bPref) return aPref - bPref;
+              return a.containerId.localeCompare(b.containerId);
+            });
+          outputContainer = counterCandidates[0];
+          if (!outputContainer) {
+            return rejectChoice("CARRY_CAPACITY_EXCEEDED");
+          }
+        }
+
+        // Atomically deduct 1 unit of the ingredient
+        const nextIngQty = ingItem.quantity - 1;
+        if (nextIngQty <= 0) {
+          const ingUpd = this.db
+            .prepare(
+              `UPDATE world_items SET quantity = 0, lifecycle = 'consumed', revision = revision + 1, state_text = '已用完', updated_at = ?
+               WHERE world_id = 'default_world' AND item_id = ? AND lifecycle = 'active' AND revision = ?`,
+            )
+            .run(now, ingItem.itemId, ingItem.revision);
+          if (Number(ingUpd.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+          this.db
+            .prepare("DELETE FROM item_placements WHERE world_id = 'default_world' AND item_id = ?")
+            .run(ingItem.itemId);
+        } else {
+          const ingState = `剩余 ${nextIngQty} 份`;
+          const ingUpd = this.db
+            .prepare(
+              `UPDATE world_items SET quantity = ?, revision = revision + 1, state_text = ?, updated_at = ?
+               WHERE world_id = 'default_world' AND item_id = ? AND lifecycle = 'active' AND revision = ?`,
+            )
+            .run(nextIngQty, ingState, now, ingItem.itemId, ingItem.revision);
+          if (Number(ingUpd.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+        }
+        this.db.prepare("UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed'").run(ingItem.itemId);
+        if (ingItem.containerId) {
+          this.db.prepare("UPDATE world_containers SET revision = revision + 1 WHERE world_id = 'default_world' AND container_id = ?").run(ingItem.containerId);
+          this.db.prepare("UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed'").run(ingItem.containerId);
+        }
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO item_ledger (
+               ledger_id, effect_key, world_id, item_id, actor_id, primitive,
+               from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
+             ) VALUES (?, ?, 'default_world', ?, ?, 'craft', ?, 'consumed', -1, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            newToken("led"),
+            `ledger:${input.idempotencyKey}:consume:${ingItem.itemId}`,
+            ingItem.itemId,
+            input.personaId,
+            ingItem.containerId ?? `actor_held:${input.personaId}`,
+            `制作「${recipe.outputName}」消耗「${ingItem.name}」`,
+            resolvedEventId,
+            ingItem.revision,
+            ingItem.revision + 1,
+            now,
+          );
+
+        // Create unique crafted item
+        const seqRow = this.db
+          .prepare("SELECT COUNT(*) AS cnt FROM world_items WHERE world_id = 'default_world' AND item_id LIKE ?")
+          .get(`item:crafted:${recipe.shortId}:%`) as { cnt?: number } | undefined;
+        let seq = Number(seqRow?.cnt ?? 0) + 1;
+        let newItemId = `item:crafted:${recipe.shortId}:${seq}`;
+        while (this.db.prepare("SELECT 1 FROM world_items WHERE item_id = ?").get(newItemId)) {
+          seq += 1;
+          newItemId = `item:crafted:${recipe.shortId}:${seq}`;
+        }
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO item_definitions (
+               type_id, revision, display_name, category, unit, stack_policy, allowed_uses_json, default_meta_json
+             ) VALUES (?, 1, ?, ?, ?, 'singleton', ?, ?)`,
+          )
+          .run(
+            recipe.outputDefRef,
+            recipe.outputName,
+            recipe.outputCategory,
+            recipe.outputUnit,
+            JSON.stringify(recipe.outputAllowedUses),
+            JSON.stringify({
+              recipeId: recipe.recipeId,
+              unit: recipe.outputUnit,
+              servings: recipe.outputQuantity,
+              description: recipe.description,
+            }),
+          );
+        const craftedMeta = {
+          recipeId: recipe.recipeId,
+          unit: recipe.outputUnit,
+          initialServings: recipe.outputQuantity,
+          craftedAt: now,
+          ...(recipe.hasBrewedTimestamp ? { brewedAtMs: now } : { cookedAtMs: now }),
+        };
+        const craftedState = recipe.outputQuantity > 1 ? `剩余 ${recipe.outputQuantity} 份` : "";
+        this.db
+          .prepare(
+            `INSERT INTO world_items (
+               item_id, world_id, definition_ref, owner_persona_id, quantity,
+               lifecycle, origin_event_id, legacy_object_id, revision, state_text, meta_json, created_at, updated_at
+             ) VALUES (?, 'default_world', ?, ?, ?, 'active', ?, NULL, 1, ?, ?, ?, ?)`,
+          )
+          .run(
+            newItemId,
+            recipe.outputDefRef,
+            input.personaId,
+            recipe.outputQuantity,
+            resolvedEventId,
+            craftedState,
+            JSON.stringify(craftedMeta),
+            now,
+            now,
+          );
+        if (outputContainer) {
+          this.db
+            .prepare(
+              `INSERT INTO item_placements (
+                 world_id, item_id, placement_type, holder_persona_id, place_id, container_id, slot_id, revision, updated_at
+               ) VALUES ('default_world', ?, 'place_surface', NULL, ?, ?, ?, 1, ?)`,
+            )
+            .run(newItemId, outputContainer.placeId, outputContainer.containerId, outputContainer.containerId, now);
+          this.db
+            .prepare("UPDATE world_containers SET revision = revision + 1 WHERE world_id = 'default_world' AND container_id = ?")
+            .run(outputContainer.containerId);
+          this.db
+            .prepare("UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed'")
+            .run(outputContainer.containerId);
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO item_placements (
+                 world_id, item_id, placement_type, holder_persona_id, place_id, container_id, slot_id, revision, updated_at
+               ) VALUES ('default_world', ?, 'actor_held', ?, NULL, NULL, NULL, 1, ?)`,
+            )
+            .run(newItemId, input.personaId, now);
+        }
+        const curPlaceName = this.getPlace(recipe.placeId)?.name ?? recipe.placeId;
+        craftedItemId = newItemId;
+        craftedFromRef = ingItem.containerId ?? `actor_held:${input.personaId}`;
+        craftedToRef = outputContainer ? outputContainer.containerId : `actor_held:${input.personaId}`;
+        craftedContainerId = outputContainer?.containerId;
+        craftedServings = recipe.outputQuantity;
+        ledgerQuantityDelta = recipe.outputQuantity;
+        nextPosture = "organizing";
+        eventKind = "item_crafted";
+        summary = outputContainer
+          ? `在「${curPlaceName}」制作了「${recipe.outputName}」，放在「${outputContainer.label}」`
+          : `在「${curPlaceName}」制作了「${recipe.outputName}」`;
       } else if (matched.kind === "use") {
         if (!matched.targetItemId) return rejectChoice("UNKNOWN_ITEM");
         const item = this.getItemProjection(matched.targetItemId);
@@ -9088,7 +9824,13 @@ export class EmaBetaWorldKernelStore {
                           ? matched.actionId.split(":", 2).join(":")
                           : matched.actionId.startsWith("acquire:")
                             ? "acquire"
-                            : "activity";
+                            : matched.kind === "wear"
+                              ? "wear"
+                              : matched.kind === "takeoff"
+                                ? "takeoff"
+                                : matched.kind === "craft"
+                                  ? "craft"
+                                  : "activity";
       let evItemId: string | undefined;
       let evContainerId: string | undefined;
       let evFromRef: string | undefined =
@@ -9100,7 +9842,96 @@ export class EmaBetaWorldKernelStore {
       let updatedObservationRec: ItemObservationRecord | undefined;
       let updatedReservationRec: ItemReservationRecord | undefined;
 
-      if (matched.kind === "acquire" && acquiredItemId) {
+      if (matched.kind === "wear" && woreItemId) {
+        evItemId = woreItemId;
+        evFromRef = woreFromRef ?? `place:${nextLocationId}`;
+        evToRef = `actor_worn:${input.personaId}`;
+        evContainerId = woreContainerId;
+        updatedItemProj = this.getItemProjection(evItemId) ?? undefined;
+        if (updatedItemProj) {
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO item_ledger (
+                 ledger_id, effect_key, world_id, item_id, actor_id, primitive,
+                 from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
+               ) VALUES (?, ?, 'default_world', ?, ?, 'wear', ?, ?, 0, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              newToken("led"),
+              `ledger:${input.idempotencyKey}`,
+              evItemId,
+              input.personaId,
+              evFromRef,
+              evToRef,
+              summary,
+              event.eventId,
+              Math.max(0, updatedItemProj.revision - 1),
+              updatedItemProj.revision,
+              now,
+            );
+        }
+      } else if (matched.kind === "takeoff" && tookOffItemId) {
+        evItemId = tookOffItemId;
+        evFromRef = `actor_worn:${input.personaId}`;
+        evToRef = tookOffToRef ?? `actor_held:${input.personaId}`;
+        evContainerId = tookOffContainerId;
+        updatedItemProj = this.getItemProjection(evItemId) ?? undefined;
+        if (tookOffContainerId) {
+          updatedContainerRec = this.getContainer(tookOffContainerId) ?? undefined;
+        }
+        if (updatedItemProj) {
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO item_ledger (
+                 ledger_id, effect_key, world_id, item_id, actor_id, primitive,
+                 from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
+               ) VALUES (?, ?, 'default_world', ?, ?, 'takeoff', ?, ?, 0, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              newToken("led"),
+              `ledger:${input.idempotencyKey}`,
+              evItemId,
+              input.personaId,
+              evFromRef,
+              evToRef,
+              summary,
+              event.eventId,
+              Math.max(0, updatedItemProj.revision - 1),
+              updatedItemProj.revision,
+              now,
+            );
+        }
+      } else if (matched.kind === "craft" && craftedItemId) {
+        evItemId = craftedItemId;
+        evFromRef = craftedFromRef ?? `place:${nextLocationId}`;
+        evToRef = craftedToRef ?? `actor_held:${input.personaId}`;
+        evContainerId = craftedContainerId;
+        updatedItemProj = this.getItemProjection(evItemId) ?? undefined;
+        if (craftedContainerId) {
+          updatedContainerRec = this.getContainer(craftedContainerId) ?? undefined;
+        }
+        if (updatedItemProj) {
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO item_ledger (
+                 ledger_id, effect_key, world_id, item_id, actor_id, primitive,
+                 from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
+               ) VALUES (?, ?, 'default_world', ?, ?, 'craft', ?, ?, ?, ?, ?, 0, 1, ?)`,
+            )
+            .run(
+              newToken("led"),
+              `ledger:${input.idempotencyKey}`,
+              evItemId,
+              input.personaId,
+              evFromRef,
+              evToRef,
+              craftedServings,
+              summary,
+              event.eventId,
+              now,
+            );
+        }
+      } else if (matched.kind === "acquire" && acquiredItemId) {
         evItemId = acquiredItemId;
         evFromRef = acquiredFromSourceId ?? nextLocationId;
         evToRef = `actor_held:${input.personaId}`;
@@ -9679,7 +10510,8 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
-  getSnapshot(personaId: string): KernelSnapshot {
+  getSnapshot(personaId: string, options?: { nowMs?: number }): KernelSnapshot {
+    const snapshotNow = options?.nowMs ?? Date.now();
     const places = this.listPlaces({ personaId });
     const presence = this.ensurePresence(personaId);
     const opportunity = this.computeDecisionOpportunity(personaId);
@@ -9755,7 +10587,9 @@ export class EmaBetaWorldKernelStore {
     const explorationProgress = this.listExplorationProgress(personaId);
     const regionAffinities = this.computePersonaRegionAffinities(personaId);
 
+    const worldWeather = evaluateWorldWeather(snapshotNow, { db: this.db });
     const heldItems = projectItems ? this.listAuthorizedItems(personaId, { placementType: "actor_held" }) : [];
+    const wornItems = projectItems ? this.listAuthorizedItems(personaId, { placementType: "actor_worn" }) : [];
     const placeItems = !projectItems || opportunity.currentLocation.isPrivate
       ? []
       : this.listAuthorizedItems(personaId, {
@@ -9767,12 +10601,15 @@ export class EmaBetaWorldKernelStore {
       projectItems &&
       !opportunity.currentLocation.isPrivate &&
       this.isPlaceAuthorizedForActor(opportunity.currentLocation, personaId)
-        ? listPlaceSourceStatuses(this.db, opportunity.currentLocation.placeId, Date.now())
+        ? listPlaceSourceStatuses(this.db, opportunity.currentLocation.placeId, snapshotNow)
         : undefined;
+    const availableRecipes = projectItems
+      ? evaluateAvailableRecipes(this.db, this, personaId, snapshotNow, presence.currentLocationId)
+      : undefined;
     let readingContext: KernelSnapshot["readingContext"];
     if (projectItems && presence.enabled && presence.posture !== "sleeping" && this.usesReadingRules() &&
         !opportunity.currentLocation.isPrivate && this.isPlaceAuthorizedForActor(opportunity.currentLocation, personaId)) {
-      const now = Date.now();
+      const now = snapshotNow;
       const visible = [...heldItems, ...placeItems];
       const lit = readingLight(this.db, now, visible);
       const progressText = readingProgress(this.db, personaId, visible, lit, now,
@@ -9805,13 +10642,15 @@ export class EmaBetaWorldKernelStore {
       discoverableSlots,
       explorationProgress,
       regionAffinities,
+      worldWeather,
       ...(readingContext ? { readingContext } : {}),
-      ...(projectItems ? { heldItems, placeItems, authorizedContainers, itemObservations, placeSources } : {}),
+      ...(projectItems ? { heldItems, wornItems, placeItems, authorizedContainers, itemObservations, placeSources, availableRecipes } : {}),
     };
   }
 
-  buildContextManifestXml(personaId: string): string {
-    const snap = this.getSnapshot(personaId);
+  buildContextManifestXml(personaId: string, options?: { nowMs?: number }): string {
+    const manifestNow = options?.nowMs ?? Date.now();
+    const snap = this.getSnapshot(personaId, { nowMs: manifestNow });
     const regions = snap.regions ?? DEFAULT_WORLD_REGIONS;
     const regionNameMap = new Map<string, string>(regions.map((r) => [r.regionId, r.name]));
     const regionOrder: string[] = regions.map((r) => r.regionId);
@@ -9855,12 +10694,33 @@ export class EmaBetaWorldKernelStore {
       .filter((o) => !o.projectionOnly)
       .map((o) => o.name)
       .join("；");
+    const formatTempSuffix = (it: WorldItemProjection): string => {
+      const temp = evaluateBeverageTemperature(it, manifestNow);
+      return temp ? `，${temp.label}（${temp.status}）` : "";
+    };
+    const wornItemsText = (snap.wornItems ?? [])
+      .map((it) => `${it.name}（${it.itemId}）：穿戴中`)
+      .join("；");
     const heldItemsText = (snap.heldItems ?? [])
-      .map((it) => `${it.name}（${it.itemId}）：携带中${it.quantity > 1 ? `，余 ${it.quantity} 份` : ""}${it.stateText && !it.stateText.includes("剩余") ? `，${it.stateText}` : ""}`)
+      .map((it) => `${it.name}（${it.itemId}）：携带中${it.quantity > 1 ? `，余 ${it.quantity} 份` : ""}${it.stateText && !it.stateText.includes("剩余") ? `，${it.stateText}` : ""}${formatTempSuffix(it)}`)
       .join("；");
     const currentPlaceItemsText = (snap.placeItems ?? [])
-      .map((it) => `${it.name}（${it.itemId} @ ${it.containerId || it.placeId}）：摆放中${it.quantity > 1 ? `，余 ${it.quantity} 份` : ""}${it.stateText && !it.stateText.includes("剩余") ? `，${it.stateText}` : ""}`)
+      .map((it) => `${it.name}（${it.itemId} @ ${it.containerId || it.placeId}）：摆放中${it.quantity > 1 ? `，余 ${it.quantity} 份` : ""}${it.stateText && !it.stateText.includes("剩余") ? `，${it.stateText}` : ""}${formatTempSuffix(it)}`)
       .join("；");
+    const showRecipes =
+      Boolean(snap.availableRecipes) &&
+      (snap.opportunity.currentLocation.placeId === "kitchen" ||
+        isAbundanceBatch2Installed(this.db) ||
+        snap.availableRecipes!.some((r) => r.craftable));
+    const kitchenRecipesText = showRecipes
+      ? (snap.availableRecipes ?? [])
+          .map((r) =>
+            r.craftable
+              ? `${r.displayName}（材料齐全，${r.atRequiredPlace ? "可制作" : "需在厨房制作"}）`
+              : `${r.displayName}（缺：${r.missingIngredients.join("、")}）`,
+          )
+          .join("；")
+      : "";
     const authorizedContainersText = (snap.authorizedContainers ?? [])
       .slice(0, 8)
       .map((c) => `${c.label}（${c.containerId}，容量 ${c.capacity}）`)
@@ -9920,11 +10780,14 @@ export class EmaBetaWorldKernelStore {
       `  <Posture>${snap.presence.posture}</Posture>`,
       `  <ActorEnabled>${snap.presence.enabled ? "true" : "false"}</ActorEnabled>`,
       `  <KnownWorldPlaces>${escapeXml(knownWorldPlaces) || "无"}</KnownWorldPlaces>`,
+      ...(snap.worldWeather ? [`  <WorldWeather condition="${snap.worldWeather.condition}" temperature="${snap.worldWeather.temperature}" rainy="${snap.worldWeather.isRainy}" chilly="${snap.worldWeather.isChilly}">${escapeXml(snap.worldWeather.summary)}</WorldWeather>`] : []),
       `  <CurrentLocationObjects>${escapeXml(currentLocationObjects) || "无"}</CurrentLocationObjects>`,
+      ...(snap.wornItems !== undefined ? [`  <WornItems>${escapeXml(wornItemsText) || "无"}</WornItems>`] : []),
       `  <HeldItems>${escapeXml(heldItemsText) || (snap.heldItems ? "无" : "未知")}</HeldItems>`,
       `  <CurrentPlaceItems>${escapeXml(currentPlaceItemsText) || "未观察到"}</CurrentPlaceItems>`,
       ...(authorizedContainersText ? [`  <AuthorizedContainers>${escapeXml(authorizedContainersText)}</AuthorizedContainers>`] : []),
       ...(placeSourcesText ? [`  <PlaceSources>${escapeXml(placeSourcesText)}</PlaceSources>`] : []),
+      ...(kitchenRecipesText ? [`  <KitchenRecipes>${escapeXml(kitchenRecipesText)}</KitchenRecipes>`] : []),
       `  <ObservedContainers>${escapeXml(observedContainersText) || "无"}</ObservedContainers>`,
       ...(snap.readingContext ? [
         `  <ReadingContext lit="${snap.readingContext.lit}">${escapeXml(snap.readingContext.progressText ?? (snap.readingContext.lit ? "当前光线充足。" : "当前光线不足。"))}</ReadingContext>`,

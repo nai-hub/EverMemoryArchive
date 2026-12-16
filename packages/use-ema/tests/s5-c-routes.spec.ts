@@ -114,6 +114,24 @@ it("separates offline migration from workbench views and advances only an accept
     expect(marketScene.scene.id).toBe("corner-market");
     expect(marketScene.scene.name.zh).toBe("街角小市集");
     expect(marketScene.mapsIndex.maps.some((m: { id: string }) => m.id === "corner-market")).toBe(true);
+    const marketCtrlIds = (marketScene.scene.controls as Array<{ objectId?: string; kind?: string }>).map(
+      (c) => c.objectId || c.kind,
+    );
+    expect(marketCtrlIds).not.toContain("obj:bread-oven");
+    expect(marketCtrlIds).not.toContain("obj:pastry-counter");
+    expect(marketCtrlIds).toContain("reset");
+    expect(marketCtrlIds).toContain("toggle");
+
+    store.upsertObject({
+      objectId: "obj:market-stall",
+      placeId: "corner-market",
+      name: "鲜鱼木摊",
+      description: "街角小市集摆着鲜鱼的木摊",
+    });
+    const marketSceneWithObj = await request(`/kernel/world-scene?map=corner-market&personaId=${id}`);
+    const marketCtrlWithObj = marketSceneWithObj.scene.controls as Array<{ objectId?: string; kind?: string; label?: { zh?: string } }>;
+    expect(marketCtrlWithObj.some((c) => c.kind === "kernel_interact" && c.objectId === "obj:market-stall")).toBe(true);
+    expect(marketCtrlWithObj.some((c) => c.objectId === "obj:bread-oven")).toBe(false);
 
     const parkScene = await request(`/kernel/world-scene?map=town-park&personaId=${id}`);
     expect(parkScene.scene.id).toBe("town-park");
@@ -171,6 +189,125 @@ it("separates offline migration from workbench views and advances only an accept
     expect(
       acquired.snapshot.placeSources.find((s: { sourceId: string }) => s.sourceId === "src:market:salmon")?.remainingStock,
     ).toBe(1);
+
+    // S5.5 Batch 2: wear / takeoff / craft route gates + /kernel/items Batch 2 fields
+    const batch2 = store.installAbundanceBatch2({ personaId: id, dryRun: false });
+    expect(batch2.applied).toBe(true);
+
+    const movedHome = await request("/kernel/move-to", { id, targetLocationId: "home-living-room" });
+    expect(movedHome.snapshot.presence.currentLocationId).toBe("home-living-room");
+
+    const itemsPayload = await request(`/kernel/items?id=${id}`);
+    expect(Array.isArray(itemsPayload.wornItems)).toBe(true);
+    expect(itemsPayload.worldWeather?.summary).toBeTruthy();
+    expect(Array.isArray(itemsPayload.availableRecipes)).toBe(true);
+
+    store.setKillSwitch("s5_reality_projection", true);
+    await request(`/kernel/items?id=${id}`, undefined, 409);
+    const wearChoice = movedHome.snapshot.opportunity.allowedTransitions.find(
+      (t: { actionId: string }) => t.actionId === "wear:item:wearable:trench-coat",
+    );
+    expect(wearChoice).toBeTruthy();
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: wearChoice.actionId,
+        targetLocationId: wearChoice.targetLocationId,
+        targetItemId: wearChoice.targetItemId,
+        expectedItemRevision: wearChoice.itemRevision,
+        expectedPlacementRevision: wearChoice.placementRevision,
+        expectedFactToken: movedHome.snapshot.presence.factToken,
+        expectedGeneration: movedHome.snapshot.presence.runtimeGeneration,
+        idempotencyKey: "wear-blocked-proj",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_reality_projection", false);
+    store.setKillSwitch("s5_item_writes", true);
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: wearChoice.actionId,
+        targetLocationId: wearChoice.targetLocationId,
+        targetItemId: wearChoice.targetItemId,
+        expectedItemRevision: wearChoice.itemRevision,
+        expectedPlacementRevision: wearChoice.placementRevision,
+        expectedFactToken: movedHome.snapshot.presence.factToken,
+        expectedGeneration: movedHome.snapshot.presence.runtimeGeneration,
+        idempotencyKey: "wear-blocked-writes",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_item_writes", false);
+
+    const wornRes = await request("/kernel/intent", {
+      id,
+      actionId: wearChoice.actionId,
+      targetLocationId: wearChoice.targetLocationId,
+      targetItemId: wearChoice.targetItemId,
+      expectedItemRevision: wearChoice.itemRevision,
+      expectedPlacementRevision: wearChoice.placementRevision,
+      expectedFactToken: movedHome.snapshot.presence.factToken,
+      expectedGeneration: movedHome.snapshot.presence.runtimeGeneration,
+      idempotencyKey: "wear-trench-coat-1",
+    });
+    expect(wornRes.receipt.accepted).toBe(true);
+    expect(wornRes.snapshot.wornItems.some((it: { name: string }) => it.name === "浅米色风衣")).toBe(true);
+    const itemsAfterWear = await request(`/kernel/items?id=${id}`);
+    expect(itemsAfterWear.wornItems.some((it: { name: string }) => it.name === "浅米色风衣")).toBe(true);
+
+    const movedKitchen = await request("/kernel/move-to", { id, targetLocationId: "kitchen" });
+    expect(movedKitchen.snapshot.presence.currentLocationId).toBe("kitchen");
+    const craftChoice = movedKitchen.snapshot.opportunity.allowedTransitions.find(
+      (t: { actionId: string }) => t.actionId === "craft:recipe:pan-seared-salmon",
+    );
+    expect(craftChoice).toBeTruthy();
+
+    store.setKillSwitch("s5_reality_projection", true);
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: craftChoice.actionId,
+        targetLocationId: "kitchen",
+        expectedFactToken: movedKitchen.snapshot.presence.factToken,
+        expectedGeneration: movedKitchen.snapshot.presence.runtimeGeneration,
+        idempotencyKey: "craft-blocked-proj",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_reality_projection", false);
+    store.setKillSwitch("s5_item_writes", true);
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: craftChoice.actionId,
+        targetLocationId: "kitchen",
+        expectedFactToken: movedKitchen.snapshot.presence.factToken,
+        expectedGeneration: movedKitchen.snapshot.presence.runtimeGeneration,
+        idempotencyKey: "craft-blocked-writes",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_item_writes", false);
+
+    const craftedRes = await request("/kernel/intent", {
+      id,
+      actionId: craftChoice.actionId,
+      targetLocationId: "kitchen",
+      expectedFactToken: movedKitchen.snapshot.presence.factToken,
+      expectedGeneration: movedKitchen.snapshot.presence.runtimeGeneration,
+      idempotencyKey: "craft-salmon-1",
+    });
+    expect(craftedRes.receipt.accepted).toBe(true);
+    expect(
+      [...(craftedRes.snapshot.heldItems ?? []), ...(craftedRes.snapshot.placeItems ?? [])].some(
+        (it: { name: string }) => it.name === "香煎三文鱼",
+      ),
+    ).toBe(true);
   } finally {
     vi.useRealTimers();
     closeAllKernelStores();

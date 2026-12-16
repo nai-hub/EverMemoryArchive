@@ -816,7 +816,7 @@ export async function handleKernelWorldRoute(
         (body.proposalId && store.listProposals(safePid).some(p => p.proposalId === body.proposalId && p.suggestedActionId.startsWith("journey:")))) {
       return { status: 403, body: { ok: false, error: "RESERVED_JOURNEY_SCOPE" } };
     }
-    if (/^(observe|reserve|release|take|place|use|acquire):/.test(body.actionId.trim()) &&
+    if (/^(observe|reserve|release|take|place|use|acquire|wear|takeoff|craft):/.test(body.actionId.trim()) &&
         (store.isKillSwitchDisabled("s5_reality_projection") || fs.existsSync(path.join(getAgentStateDir(safePid, globalCfg), ".ema_disabled")))) {
       return { status: 409, body: { ok: false, error: "ITEM_PROJECTION_DISABLED" } };
     }
@@ -928,10 +928,13 @@ export async function handleKernelWorldRoute(
         personaId: safePid,
         factToken: snap.presence.factToken,
         heldItems: snap.heldItems ?? [],
+        wornItems: snap.wornItems ?? [],
         placeItems: snap.placeItems ?? [],
         items,
         containers,
         observations: snap.itemObservations ?? [],
+        worldWeather: snap.worldWeather,
+        availableRecipes: snap.availableRecipes ?? [],
       },
     };
   }
@@ -1952,6 +1955,44 @@ export async function handleKernelWorldRoute(
       if (requestedFallback.isOutdoor !== undefined && scene.isOutdoor === undefined) {
         scene.isOutdoor = requestedFallback.isOutdoor;
       }
+      const rawControls = Array.isArray(scene.controls) ? scene.controls : [];
+      const cleanedControls = rawControls
+        .filter((ctrl) => {
+          if (!ctrl || typeof ctrl !== "object") return false;
+          return (ctrl as { kind?: unknown }).kind !== "kernel_interact";
+        })
+        .map((ctrl) => {
+          const c = ctrl as Record<string, unknown>;
+          if (c.kind === "toggle" && c.key === "customRoomLight") {
+            return {
+              kind: "toggle",
+              key: "customRoomLight",
+              label: { zh: "室内灯", en: "Room light" },
+              variants: {
+                on: { zh: "💡 室内暖灯：开", en: "Light on" },
+                off: { zh: "🌙 室内暖灯：熄灯", en: "Lights off" },
+              },
+            };
+          }
+          return ctrl;
+        });
+      const realObjects = store
+        .listObjects(mapId, safePid ? { personaId: safePid } : undefined)
+        .filter((obj) => !obj.projectionOnly);
+      const dynamicObjectControls = realObjects.map((obj) => ({
+        kind: "kernel_interact",
+        objectId: obj.objectId,
+        label: { zh: obj.name },
+      }));
+      const resetIdx = cleanedControls.findIndex(
+        (ctrl) => ctrl && typeof ctrl === "object" && (ctrl as { kind?: unknown }).kind === "reset",
+      );
+      if (resetIdx >= 0) {
+        cleanedControls.splice(resetIdx, 0, ...dynamicObjectControls);
+      } else {
+        cleanedControls.push(...dynamicObjectControls);
+      }
+      scene.controls = cleanedControls;
       background = readJsonFile<Record<string, unknown>>(backgroundPath);
       const furnitureIds = Array.isArray(scene.furniture) ? scene.furniture : [];
       for (const fid of furnitureIds) {

@@ -53,7 +53,9 @@
 
 ---
 
-## Batch 2（下一轮，本批不实施）
+## Batch 2（已完成交付 · `@local/ema-beta` `v0.8.2`）
 
-- **天气/温度延迟计算 + 穿戴/雨具（W5）**：风衣、针织开衫、透明雨伞、身体/玄关槽位，按查询时刻时间戳与天气计算淋雨/保暖/茶凉状态。
-- **极简生活配方（W6）**：`泡热茶`、`烤吐司`、`香煎三文鱼` 固定配方，真实消耗原料并产生成品体验。
+- [x] **天气/温度延迟计算（0 模型轮询）**：`evaluateWorldWeather` 与 `evaluateBeverageTemperature`（`hot` ≤30m / `warm` 30–90m / `cool` >90m）纯查询投影。
+- [x] **穿戴与雨具（W5）**：新增 `container:study:wardrobe` 卧室衣柜与 3 件穿戴/雨具（浅米色风衣、厚针织开衫、透明长柄雨伞），支持 `actor_worn` 单外衣槽位、`wear:`/`takeoff:`/`use:open_umbrella`/`use:close_umbrella`，户外移动注入雨天/冷风真实感知。
+- [x] **极简生活配方（W6）**：`craft:recipe:hot-tea`、`craft:recipe:pan-seared-salmon`、`craft:recipe:warm-milk` 在 `kitchen` 原子扣料并产出唯一成品，缺料零扣料返 `MISSING_INGREDIENTS`。
+- [x] **街角市集 / 街角公园加载修复**：`GET /kernel/world-scene` 清洗模板脏 `kernel_interact` 控件，`world-stage.ts` 修复动态列表未就绪时的 `selectMap()` / `renderTabs()` 切换与跨角色缓存校验，独立 QA GO（P0=0, P1=0, P2=2）。

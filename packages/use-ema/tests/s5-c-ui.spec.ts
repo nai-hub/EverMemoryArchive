@@ -544,4 +544,152 @@ describe("S5 C03 · read-only authorized projections", () => {
     expect(stage.resolveMapForPlace("town-park")).toMatchObject({ id: "town-park", kernelPlaceId: "town-park", label: "街角公园", icon: "🌳" });
     expect(stage.resolveMapForPlace("seaside-cafe")).toMatchObject({ id: "seaside-cafe", kernelPlaceId: "seaside-cafe", label: "海边咖啡馆", icon: "☕" });
   });
+
+  it("renders S5.5 Batch 2 weather, wornItems, beverage temperatures, recipes, and corner-market switching", async () => {
+    const now = Date.now();
+    const kitchen = "kitchen";
+    const coat: WorldItemProjection = {
+      ...book,
+      itemId: "item:wearable:trench-coat",
+      name: "浅米色风衣",
+      legacyObjectId: null,
+      placementType: "actor_worn",
+      holderPersonaId: "a",
+      placeId: null,
+      allowedUses: ["observe", "take", "place", "wear", "takeoff"],
+    };
+    const umbrella: WorldItemProjection = {
+      ...held,
+      itemId: "item:gear:clear-umbrella",
+      name: "透明长柄雨伞",
+      legacyObjectId: null,
+      allowedUses: ["observe", "take", "place", "use:open_umbrella", "use:close_umbrella"],
+      meta: { umbrellaOpen: false },
+    };
+    const hotTea: WorldItemProjection = {
+      ...held,
+      itemId: "item:crafted:hot-tea:1",
+      name: "一壶热乌龙茶",
+      quantity: 2,
+      legacyObjectId: null,
+      allowedUses: ["observe", "take", "place", "use:drink"],
+      meta: { brewedAtMs: now - 5 * 60_000 },
+    };
+    const warmMilk: WorldItemProjection = {
+      ...book,
+      itemId: "item:crafted:warm-milk:1",
+      name: "一杯温牛奶",
+      legacyObjectId: null,
+      placeId: kitchen,
+      allowedUses: ["observe", "take", "place", "use:drink"],
+      meta: { brewedAtMs: now - 45 * 60_000 },
+    };
+    const coldTea: WorldItemProjection = {
+      ...book,
+      itemId: "item:crafted:cold-tea:1",
+      name: "冰掉的乌龙茶",
+      legacyObjectId: null,
+      placeId: kitchen,
+      allowedUses: ["observe", "take", "place", "use:drink"],
+      meta: { brewedAtMs: now - 120 * 60_000 },
+    };
+    const cardigan: WorldItemProjection = {
+      ...book,
+      itemId: "item:wearable:knit-cardigan",
+      name: "厚针织开衫",
+      legacyObjectId: null,
+      placeId: kitchen,
+      allowedUses: ["observe", "take", "place", "wear", "takeoff"],
+    };
+
+    const s = snapshot({
+      presence: {
+        personaId: "a",
+        currentLocationId: kitchen,
+        posture: "idle",
+        enabled: true,
+        factToken: "kitchen-1",
+        authorityEpoch: 1,
+        runtimeGeneration: 1,
+      },
+      opportunity: {
+        currentLocation: { placeId: kitchen, name: "厨房", description: "暖灯照着料理台。" },
+        allowedTransitions: [
+          { kind: "takeoff", actionId: `takeoff:${coat.itemId}`, targetItemId: coat.itemId, targetLocationId: kitchen, label: "脱下" },
+          { kind: "use", actionId: `use:open_umbrella:${umbrella.itemId}`, targetItemId: umbrella.itemId, targetLocationId: kitchen, label: "撑开" },
+          { kind: "wear", actionId: `wear:${cardigan.itemId}`, targetItemId: cardigan.itemId, targetLocationId: kitchen, label: "穿上" },
+          { kind: "craft", actionId: "craft:recipe:pan-seared-salmon", targetLocationId: kitchen, label: "香煎三文鱼" },
+        ],
+      },
+      worldWeather: {
+        condition: "rainy",
+        temperature: "cool",
+        summary: "下雨，气温微凉，出门记得带伞",
+        isRainy: true,
+        isChilly: true,
+      },
+      heldItems: [umbrella, hotTea],
+      wornItems: [coat],
+      placeItems: [warmMilk, coldTea, cardigan],
+      availableRecipes: [
+        {
+          recipeId: "recipe:pan-seared-salmon",
+          actionId: "craft:recipe:pan-seared-salmon",
+          displayName: "香煎三文鱼",
+          outputName: "香煎三文鱼",
+          outputCategory: "food",
+          outputServings: 1,
+          placeId: kitchen,
+          available: true,
+          craftable: true,
+          atRequiredPlace: true,
+          missingIngredients: [],
+          requiredIngredients: [{ name: "新鲜三文鱼", requiredQuantity: 1, availableQuantity: 1 }],
+        },
+        {
+          recipeId: "recipe:hot-tea",
+          actionId: "craft:recipe:hot-tea",
+          displayName: "泡一壶热乌龙茶",
+          outputName: "一壶热乌龙茶",
+          outputCategory: "drink",
+          outputServings: 2,
+          placeId: kitchen,
+          available: false,
+          craftable: false,
+          atRequiredPlace: true,
+          missingIngredients: ["乌龙茶叶"],
+          requiredIngredients: [{ name: "乌龙茶叶", requiredQuantity: 1, availableQuantity: 0 }],
+        },
+      ],
+    });
+
+    const rendered = items.itemView(s, "a")!.html;
+    expect(rendered).toContain("<strong>天气</strong> · 下雨，气温微凉，出门记得带伞");
+    expect(rendered).toContain("穿着：浅米色风衣");
+    expect(rendered).toContain("浅米色风衣 · 穿着中 · 厨房 · 角色可选：脱下");
+    expect(rendered).toContain("透明长柄雨伞（已收起） · 随身携带 · 厨房 · 角色可选：撑开雨伞");
+    expect(rendered).toContain("一壶热乌龙茶 × 2（热腾腾）");
+    expect(rendered).toContain("一杯温牛奶（温热）");
+    expect(rendered).toContain("冰掉的乌龙茶（已放凉）");
+    expect(rendered).toContain("厚针织开衫 · 厨房 · 角色可选：穿上");
+    expect(rendered).toContain("厨房 · 可制作：香煎三文鱼 · 角色可选：制作/冲泡");
+    expect(rendered).toContain("厨房 · 缺材料：乌龙茶叶（泡一壶热乌龙茶）");
+    expect(rendered).not.toMatch(/item:|recipe:|use:|wear:|craft:|button|input|data-/);
+
+    // corner-market switching & Batch 2 posture/reaction mapping in WorldStageController
+    const { WorldStageController } = await import("../workbenches/ema-beta/ui/src/world-stage.js");
+    const stage = new WorldStageController({ onInteractObject: vi.fn(), onMoveTo: vi.fn() }) as any;
+    stage.selectMap("corner-market", true);
+    expect(stage.viewedMapId).toBe("corner-market");
+    expect(stage.viewedPlaceId).toBe("corner-market");
+
+    stage.setLastAction("wear:item:wearable:trench-coat");
+    expect(stage.behaviorId).toBe("wear");
+    stage.setLastAction("craft:recipe:pan-seared-salmon");
+    expect(stage.behaviorId).toBe("craft");
+    stage.setLastAction("use:open_umbrella:item:gear:clear-umbrella");
+    expect(stage.behaviorId).toBe("open_umbrella");
+    stage.setLastAction("takeoff:item:wearable:trench-coat");
+    expect(stage.behaviorId).toBe("takeoff");
+  });
 });

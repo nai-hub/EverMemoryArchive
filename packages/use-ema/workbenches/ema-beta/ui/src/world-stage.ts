@@ -1226,7 +1226,7 @@ const PRESETS: Record<string, PresetFn> = {
     const ry = () => (winBox ? winBox.y0 + rnd() * (winBox.y1 - winBox.y0) : rnd() * H * 0.88);
 
     if (ctx.season === "winter") {
-      if (ctx.mapId === "garden" && ctx.roomProps.gardenSnow === false) return null;
+      if ((ctx.mapId === "garden" || ctx.mapId === "town-park") && ctx.roomProps.gardenSnow === false) return null;
       for (let i = 0; i < 36; i++) {
         const cx = rx().toFixed(1);
         const cy = ry().toFixed(1);
@@ -1817,7 +1817,7 @@ function resolveCharacterAnchor(
     else if (mapId === "living" && findDef("wall_mural")) ref = "wall_mural:admire";
   } else if (b === "stretch") {
     if (mapId === "living" && findDef("living_plant")) ref = "living_plant:water";
-  } else if (b === "cook") {
+  } else if (b === "cook" || b === "craft") {
     if (mapId === "living" && findDef("kitchen_counter")) ref = "kitchen_counter:cook";
   } else if (b === "play") {
     if (mapId === "living" && findDef("whale_toy")) ref = "whale_toy:play";
@@ -1834,12 +1834,12 @@ function resolveCharacterAnchor(
     }
   } else if (b === "sit" || b === "watch_tv" || b.startsWith("lounge")) {
     if (mapId === "living" && findDef("sofa")) ref = "sofa:sit";
-    else if (mapId === "garden" && findDef("garden_tea")) ref = "garden_tea:sit";
+    else if ((mapId === "garden" || mapId === "town-park") && findDef("garden_tea")) ref = "garden_tea:sit";
     else if (mapId === "lighthouse-square" && findDef("square_bench")) ref = "square_bench:sit";
   } else if (b === "tea" || b === "snack_tea") {
-    if (mapId === "garden" && findDef("garden_tea")) ref = "garden_tea:sit";
+    if ((mapId === "garden" || mapId === "town-park") && findDef("garden_tea")) ref = "garden_tea:sit";
   } else if (b === "swing" || b === "swing_sleep") {
-    if (mapId === "garden" && findDef("garden_swing")) ref = "garden_swing:swing";
+    if ((mapId === "garden" || mapId === "town-park") && findDef("garden_swing")) ref = "garden_swing:swing";
   } else if (b === "meal" || b === "eat" || b === "eat_main") {
     if (mapId === "living" && findDef("dining_table")) ref = "dining_table:eat";
   } else if (b === "snack") {
@@ -2032,6 +2032,11 @@ const POSTURE_LABELS: Record<string, string> = {
   stretch: "舒展伸个懒腰",
   arrange_flower: "插花装饰中",
   acquire: "挑选采购中",
+  wear: "整理穿搭中",
+  takeoff: "脱下外套中",
+  craft: "下厨制作中",
+  open_umbrella: "撑开雨伞中",
+  close_umbrella: "收起雨伞中",
 };
 
 function mapActionToAnimationId(behaviorId: string, anchorAnim: string | null): string {
@@ -2049,7 +2054,7 @@ function mapActionToAnimationId(behaviorId: string, anchorAnim: string | null): 
   if (b.includes("play") || b.includes("piano") || b.includes("whale")) return "play";
   if (b.includes("stargaze") || b.includes("vane")) return "stargaze";
   if (b.includes("swing")) return "swing";
-  if (b.includes("cook")) return "cook";
+  if (b.includes("cook") || b.includes("craft")) return "cook";
   if (b.includes("tea") || b.includes("brew_tea")) return "sit_tea";
   if (b.includes("snack")) return "eat_snack";
   if (b.includes("meal") || b.includes("eat")) return "eat_main";
@@ -2058,6 +2063,7 @@ function mapActionToAnimationId(behaviorId: string, anchorAnim: string | null): 
   if (b.includes("stretch") || b.includes("plant")) return "stretch";
   if (b.includes("arrange_flower")) return "idle";
   if (b.includes("acquire")) return "walk";
+  if (b.includes("wear") || b.includes("takeoff") || b.includes("umbrella")) return "idle";
   if (b.includes("organizing") || b.includes("tidy")) return "idle";
   return "idle";
 }
@@ -2093,7 +2099,12 @@ function mapSnapshotPostureToBehavior(posture?: string, lastAction?: string): st
     if (lastAction.startsWith("use:eat:")) return "meal";
     if (lastAction.startsWith("use:drink:")) return "tea";
     if (lastAction.startsWith("use:arrange_flower:")) return "arrange_flower";
+    if (lastAction.startsWith("use:open_umbrella:")) return "open_umbrella";
+    if (lastAction.startsWith("use:close_umbrella:")) return "close_umbrella";
     if (lastAction.startsWith("acquire:")) return "acquire";
+    if (lastAction.startsWith("wear:")) return "wear";
+    if (lastAction.startsWith("takeoff:")) return "takeoff";
+    if (lastAction.startsWith("craft:")) return "craft";
   }
   const p = (posture || "").toLowerCase();
   if (p === "reading") return "read";
@@ -2300,6 +2311,9 @@ export class WorldStageController {
     }
 
     if (this.mounted) {
+      if (!this.cache.has(this.viewedMapId) && this.loadingMap !== this.viewedMapId) {
+        void this.ensureMapLoaded(this.viewedMapId);
+      }
       this.renderTabs();
       this.renderStageOnly();
       this.renderControls();
@@ -2308,8 +2322,12 @@ export class WorldStageController {
 
   public selectMap(mapId: WorldMapId, isUserClick = true, placeIdOverride?: string): void {
     if (isUserClick) this.userSelectedMap = true;
-    const def = this.getMapList().find((m) => m.id === mapId);
-    const nextPlaceId = placeIdOverride || def?.kernelPlaceId || this.viewedPlaceId;
+    const listedDef = this.getMapList().find((m) => m.id === mapId);
+    const fallbackDef = listedDef ?? this.resolveMapForPlace(mapId);
+    const resolvedKernelPlaceId =
+      listedDef?.kernelPlaceId ||
+      (fallbackDef.id === mapId ? fallbackDef.kernelPlaceId : mapId === "living" ? "home-living-room" : mapId);
+    const nextPlaceId = placeIdOverride || resolvedKernelPlaceId || this.viewedPlaceId;
     const changed = this.viewedMapId !== mapId || this.viewedPlaceId !== nextPlaceId;
     this.viewedMapId = mapId;
     this.viewedPlaceId = nextPlaceId;
@@ -2318,6 +2336,8 @@ export class WorldStageController {
       this.renderTabs();
       this.renderStageOnly();
       this.renderControls();
+      void this.ensureMapLoaded(mapId);
+    } else if (!this.cache.has(mapId) && this.loadingMap !== mapId) {
       void this.ensureMapLoaded(mapId);
     }
   }
@@ -2394,6 +2414,11 @@ export class WorldStageController {
     if (actionId.includes("lighthouse-vane")) return "抬头看夜光风向标";
     if (actionId.includes("square-bench")) return "在灯塔长椅坐下歇息";
     if (actionId.includes("bookstore-board")) return "读着店长手写留言板";
+    if (actionId.startsWith("wear:")) return "穿上了合身的衣物";
+    if (actionId.startsWith("takeoff:")) return "脱下外套整理好";
+    if (actionId.startsWith("craft:")) return "在厨房认真制作热饮餐点";
+    if (actionId.startsWith("use:open_umbrella:")) return "撑开雨伞挡住微雨";
+    if (actionId.startsWith("use:close_umbrella:")) return "收起了雨伞";
     return "";
   }
 
@@ -2511,6 +2536,9 @@ export class WorldStageController {
           ? data.error
           : (data.error && typeof data.error === "object" ? (data.error.message || data.error.code) : "");
         throw new Error(errMsg || `HTTP ${res.status}`);
+      }
+      if (pid && this.snapshot?.presence?.personaId && this.snapshot.presence.personaId !== pid) {
+        return;
       }
       if (Array.isArray(data.mapsIndex?.maps)) {
         this.dynamicMaps = data.mapsIndex.maps.filter((m) => m && m.id && m.kernelPlaceId);
@@ -2794,6 +2822,19 @@ export class WorldStageController {
       scope?: string;
     }>();
     for (const pl of rawPlaces) {
+      if (pl.placeId.startsWith("residence-") && !this.placeThumbs[pl.placeId]) {
+        this.placeThumbs[pl.placeId] = "thumb-cottage.png";
+      }
+      placeMap.set(pl.placeId, {
+        placeId: pl.placeId,
+        name: pl.name,
+        connections: Array.isArray(pl.connections) ? pl.connections : [],
+        regionId: this.inferRegionIdForPlace(pl),
+        scope: pl.scope,
+      });
+    }
+    for (const pl of this.overworldData?.overworld?.places ?? []) {
+      if (pl.isPrivate || placeMap.has(pl.placeId)) continue;
       if (pl.placeId.startsWith("residence-") && !this.placeThumbs[pl.placeId]) {
         this.placeThumbs[pl.placeId] = "thumb-cottage.png";
       }

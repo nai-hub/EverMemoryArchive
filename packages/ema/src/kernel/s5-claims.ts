@@ -6,6 +6,7 @@
  */
 
 import { getLocalTimeParts } from "../activities/quiet-policy.js";
+import { evaluateBeverageTemperature } from "./s5-abundance.js";
 
 export type ActorIntentMode = "wish" | "proposal" | "now" | "later" | "no_action";
 
@@ -239,7 +240,10 @@ function matchesItemRef(ev: EffectEvidence, expectedItemId: string): boolean {
     ev.actionId === `take:${norm}` ||
     ev.actionId === `place:${norm}` ||
     ev.actionId === `use:read:${norm}` ||
-    ev.actionId === `acquire:${norm}`
+    ev.actionId === `acquire:${norm}` ||
+    ev.actionId === `wear:${norm}` ||
+    ev.actionId === `takeoff:${norm}` ||
+    ev.actionId === `craft:${norm}`
   ) {
     return true;
   }
@@ -538,16 +542,38 @@ export interface ValidateOutboundRealityClaimsInput {
     heldItems?: ReadonlyArray<{
       itemId: string;
       name?: string;
+      category?: string;
       definitionRef?: string;
+      stateText?: string;
+      meta?: Record<string, unknown>;
+    }>;
+    wornItems?: ReadonlyArray<{
+      itemId: string;
+      name?: string;
+      category?: string;
+      definitionRef?: string;
+      stateText?: string;
+      meta?: Record<string, unknown>;
     }>;
     placeItems?: ReadonlyArray<{
       itemId: string;
       name?: string;
+      category?: string;
       placeId?: string;
       containerId?: string;
       definitionRef?: string;
+      stateText?: string;
+      meta?: Record<string, unknown>;
     }>;
+    worldWeather?: {
+      condition: string;
+      temperature: string;
+      summary: string;
+      isRainy: boolean;
+      isChilly: boolean;
+    };
   };
+  nowMs?: number;
   todayPlanItems?: ReadonlyArray<{
     itemId?: string;
     placeId?: string;
@@ -630,6 +656,7 @@ const CONTAINER_ALIAS_MAP: Record<string, string[]> = {
   "container:study:bookshelf": ["书房书架", "书架"],
   "container:living:vase": ["客厅花瓶", "花瓶"],
   "container:living:entry-rack": ["玄关收纳架", "玄关", "收纳架"],
+  "container:study:wardrobe": ["卧室衣柜", "衣柜"],
   "container:bookshop:new-releases": ["新书推荐架", "书架"],
 };
 
@@ -708,6 +735,10 @@ const GENERIC_NON_ITEM_WORDS = new Set([
   "功夫",
   "步",
   "口气",
+  "单衣",
+  "短袖",
+  "薄衣服",
+  "普通衣服",
 ]);
 
 const WISH_OR_HYPOTHETICAL_RE =
@@ -827,6 +858,11 @@ function buildAuthorizedItemTokens(input: ValidateOutboundRealityClaimsInput): S
     addItemToken(item.itemId);
     addItemToken(item.definitionRef);
   }
+  for (const item of input.snapshot?.wornItems ?? []) {
+    addItemToken(item.name);
+    addItemToken(item.itemId);
+    addItemToken(item.definitionRef);
+  }
   for (const item of input.snapshot?.placeItems ?? []) {
     addItemToken(item.name);
     addItemToken(item.itemId);
@@ -884,6 +920,21 @@ function cleanExtractedItem(raw: string): string {
 
 function textMatchesItem(text: string, itemText: string): boolean {
   if (!text || !itemText) return false;
+  const isRawSalmon = (s: string) => s.includes("新鲜三文鱼") || s.includes("src:market:salmon");
+  const isCookedSalmon = (s: string) => s.includes("香煎三文鱼") || s.includes("pan-seared-salmon");
+  if ((isRawSalmon(text) && isCookedSalmon(itemText)) || (isCookedSalmon(text) && isRawSalmon(itemText))) {
+    return false;
+  }
+  const isTeaLeaf = (s: string) => s.includes("乌龙茶叶") || s.includes("茶叶") || s.includes("oolong-tea");
+  const isBrewedTea = (s: string) => s.includes("热乌龙茶") || s.includes("hot-tea");
+  if ((isTeaLeaf(text) && isBrewedTea(itemText)) || (isBrewedTea(text) && isTeaLeaf(itemText))) {
+    return false;
+  }
+  const isRawMilk = (s: string) => s.includes("鲜牛奶") || s.includes("src:market:milk");
+  const isWarmMilk = (s: string) => s.includes("温牛奶") || s.includes("热牛奶") || s.includes("温热牛奶") || s.includes("warm-milk");
+  if ((isRawMilk(text) && isWarmMilk(itemText)) || (isWarmMilk(text) && isRawMilk(itemText))) {
+    return false;
+  }
   if (text.includes(itemText)) return true;
   if (
     (itemText.includes("短篇") || itemText.includes("short-story-book")) &&
@@ -892,6 +943,14 @@ function textMatchesItem(text: string, itemText: string): boolean {
     return true;
   }
   if (
+    (itemText.includes("热乌龙茶") || itemText.includes("hot-tea")) &&
+    (text.includes("热乌龙茶") || text.includes("乌龙茶") || text.includes("hot-tea") || text.includes("热茶"))
+  ) {
+    return true;
+  }
+  if (
+    !isTeaLeaf(text) &&
+    !isTeaLeaf(itemText) &&
     (itemText.includes("茶") || itemText.includes("tea")) &&
     (text.includes("茶") || text.includes("brew_tea") || text.includes("tea-set"))
   ) {
@@ -921,6 +980,9 @@ function textMatchesItem(text: string, itemText: string): boolean {
   if ((itemText.includes("海风散文集") || itemText.includes("seabreeze-essays")) && (text.includes("海风散文集") || text.includes("seabreeze-essays"))) return true;
   if ((itemText.includes("冬夜星图手记") || itemText.includes("star-atlas-notes")) && (text.includes("冬夜星图手记") || text.includes("star-atlas-notes"))) return true;
   if ((itemText.includes("植物与茶") || itemText.includes("botanical-tea")) && (text.includes("植物与茶") || text.includes("botanical-tea"))) return true;
+  if ((itemText.includes("风衣") || itemText.includes("trench-coat") || itemText === "外套") && (text.includes("风衣") || text.includes("trench-coat") || text === "外套")) return true;
+  if ((itemText.includes("开衫") || itemText.includes("knit-cardigan") || itemText === "外套") && (text.includes("开衫") || text.includes("knit-cardigan") || text === "外套")) return true;
+  if ((itemText.includes("雨伞") || itemText.includes("长柄伞") || itemText.includes("clear-umbrella") || itemText.includes("umbrella") || itemText === "伞") && (text.includes("雨伞") || text.includes("长柄伞") || text.includes("clear-umbrella") || text.includes("umbrella") || text === "伞")) return true;
   return false;
 }
 
@@ -1034,7 +1096,10 @@ export function validateOutboundRealityClaims(
   const recentEvents = input.snapshot?.recentEvents ?? [];
   const planItems = input.todayPlanItems ?? [];
   const heldItems = input.snapshot?.heldItems ?? [];
+  const wornItems = input.snapshot?.wornItems ?? [];
   const placeItems = input.snapshot?.placeItems ?? [];
+  const hasExplicitWornSnapshot = Array.isArray(input.snapshot?.wornItems);
+  const evalNowMs = input.nowMs ?? Date.now();
 
   const clauses = splitClauses(segments);
   const violations: ClaimValidationViolation[] = [];
@@ -1098,7 +1163,7 @@ export function validateOutboundRealityClaims(
   };
 
   const itemNameById = new Map<string, string>();
-  for (const it of [...heldItems, ...placeItems]) {
+  for (const it of [...heldItems, ...wornItems, ...placeItems]) {
     if (it.itemId && it.name) itemNameById.set(it.itemId, it.name);
   }
   const evMatchesItemPhrase = (ev: EffectEvidence, itemPhrase: string): boolean => {
@@ -1151,7 +1216,7 @@ export function validateOutboundRealityClaims(
 
   const isItemGrounded = (
     itemPhrase: string,
-    verbKind: "acquire" | "hold" | "place" | "present_at",
+    verbKind: "acquire" | "craft" | "hold" | "place" | "present_at" | "wear" | "takeoff",
     targetPlaceHint: string | undefined,
     allowRecent: boolean,
   ): boolean => {
@@ -1174,6 +1239,18 @@ export function validateOutboundRealityClaims(
             act.startsWith("craft:")) &&
           evMatchesItemPhrase(ev, itemPhrase)
         ) {
+          return true;
+        }
+      } else if (verbKind === "craft") {
+        if ((prim === "craft" || act.startsWith("craft:")) && evMatchesItemPhrase(ev, itemPhrase)) {
+          return true;
+        }
+      } else if (verbKind === "wear") {
+        if ((prim === "wear" || act.startsWith("wear:")) && evMatchesItemPhrase(ev, itemPhrase)) {
+          return true;
+        }
+      } else if (verbKind === "takeoff") {
+        if ((prim === "takeoff" || act.startsWith("takeoff:")) && evMatchesItemPhrase(ev, itemPhrase)) {
           return true;
         }
       } else if (verbKind === "place") {
@@ -1233,6 +1310,19 @@ export function validateOutboundRealityClaims(
       }
     }
 
+    if (verbKind === "wear") {
+      const wornMatch = wornItems.some(
+        (it) =>
+          textMatchesItem(it.name || "", itemPhrase) ||
+          textMatchesItem(it.itemId, itemPhrase) ||
+          textMatchesItem(it.definitionRef || "", itemPhrase),
+      );
+      if (wornMatch) return true;
+      if (hasExplicitWornSnapshot && targetPlaceHint === "wearing_now") {
+        return false;
+      }
+    }
+
     if (verbKind === "present_at" || verbKind === "place") {
       const matchingPlaceItem = placeItems.find(
         (it) =>
@@ -1278,6 +1368,18 @@ export function validateOutboundRealityClaims(
       }
       const sum = ev.summary || "";
       if (textMatchesItem(sum, itemPhrase)) {
+        if (verbKind === "craft") {
+          if (ev.kind === "item_crafted") return true;
+          continue;
+        }
+        if (verbKind === "wear") {
+          if (ev.kind === "item_worn") return true;
+          continue;
+        }
+        if (verbKind === "takeoff") {
+          if (ev.kind === "item_taken_off") return true;
+          continue;
+        }
         if (verbKind === "place") {
           // Do not allow use:read / take events to masquerade as item placement when held or unplaced
           const looksLikePlaceEvent =
@@ -1391,11 +1493,11 @@ export function validateOutboundRealityClaims(
     // 2. Claimed item acquisition / holding / placing / reading
     let actionOrItemFlagged = false;
 
-    const acquireRe =
-      /(?:已经|刚|刚刚|终于|顺便|顺手|去|在.{0,8})?(?:拿到|拿回|取得|取到|取回|领到|剪了|剪到|采了|做好|煮好|煎好|烤好)(?:了|着|过)?([^\s，。！？；,!?\n]{1,16})/;
-    const acqMatch = acquireRe.exec(clause);
-    if (acqMatch) {
-      const itemPhrase = cleanExtractedItem(acqMatch[1] || "");
+    const craftRe =
+      /(?:已经|刚|刚刚|刚才|终于)?(?:做好|煮好|煎好|烤好|泡好|冲好|温好|热好|泡了一壶|泡了一杯|泡了|煎了|煮了|温了)(?:了|着|过)?(?:一壶|一杯|一份|一条|一块)?([^\s，。！？；,!?\n]{1,16})/;
+    const craftMatch = craftRe.exec(clause);
+    if (craftMatch && !/(?:想|打算|准备|要|可以|能|没|别|不要|记得|你|他|她)/.test(clause.slice(0, craftMatch.index + 2))) {
+      const itemPhrase = cleanExtractedItem(craftMatch[1] || "");
       if (itemPhrase && !GENERIC_NON_ITEM_WORDS.has(itemPhrase)) {
         const claim: UtteranceClaim = {
           kind: "item_acquired",
@@ -1404,13 +1506,39 @@ export function validateOutboundRealityClaims(
           tense: isPastDay ? "past" : "present",
         };
         claimsChecked.push(claim);
-        if (!isItemGrounded(itemPhrase, "acquire", undefined, isPastDay)) {
+        if (!isItemGrounded(itemPhrase, "craft", undefined, isPastDay)) {
           violations.push({
             reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
             claim,
-            detail: `缺少实证支撑的获取/完成声明「${itemPhrase}」`,
+            detail: `缺少真实制作实证「${itemPhrase}」`,
           });
           actionOrItemFlagged = true;
+        }
+      }
+    }
+
+    if (!actionOrItemFlagged) {
+      const acquireRe =
+        /(?:已经|刚|刚刚|终于|顺便|顺手|去|在.{0,8})?(?:拿到|拿回|取得|取到|取回|领到|剪了|剪到|采了)(?:了|着|过)?([^\s，。！？；,!?\n]{1,16})/;
+      const acqMatch = acquireRe.exec(clause);
+      if (acqMatch) {
+        const itemPhrase = cleanExtractedItem(acqMatch[1] || "");
+        if (itemPhrase && !GENERIC_NON_ITEM_WORDS.has(itemPhrase)) {
+          const claim: UtteranceClaim = {
+            kind: "item_acquired",
+            textSpan: rawClause,
+            targetRef: itemPhrase,
+            tense: isPastDay ? "past" : "present",
+          };
+          claimsChecked.push(claim);
+          if (!isItemGrounded(itemPhrase, "acquire", undefined, isPastDay)) {
+            violations.push({
+              reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+              claim,
+              detail: `缺少实证支撑的获取/完成声明「${itemPhrase}」`,
+            });
+            actionOrItemFlagged = true;
+          }
         }
       }
     }
@@ -1562,6 +1690,138 @@ export function validateOutboundRealityClaims(
             });
             actionOrItemFlagged = true;
           }
+        }
+      }
+    }
+
+    if (!actionOrItemFlagged && !/[？?]$|(?:吗|么|没有)[呀呢啊]?$/.test(clause)) {
+      const wearRe =
+        /(?:已经|刚|刚刚|刚才|正|现在|身上|还)?(穿上了?|套上了?|披上了?|穿着)(?:了|着)?(?:那件|这件|一件)?([^\s，。！？；,!?\n]{1,16})/;
+      const wearMatch = wearRe.exec(clause);
+      if (wearMatch && !/(?:想|打算|准备|要|可以|能|没|别|不要|记得|忘记|如果|要是|你|他|她)/.test(clause.slice(0, wearMatch.index + 2))) {
+        const itemPhrase = cleanExtractedItem(wearMatch[2] || "");
+        if (itemPhrase && !GENERIC_NON_ITEM_WORDS.has(itemPhrase)) {
+          const isWearingNow = wearMatch[1] === "穿着";
+          const claim: UtteranceClaim = {
+            kind: "item_used",
+            textSpan: rawClause,
+            targetRef: itemPhrase,
+            tense: isWearingNow ? "present" : "past",
+          };
+          claimsChecked.push(claim);
+          if (!isItemGrounded(itemPhrase, "wear", isWearingNow ? "wearing_now" : undefined, isPastDay)) {
+            violations.push({
+              reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+              claim,
+              detail: `缺少真实穿戴实证「${itemPhrase}」`,
+            });
+            actionOrItemFlagged = true;
+          }
+        }
+      }
+    }
+
+    if (!actionOrItemFlagged && !/[？?]$|(?:吗|么|没有)[呀呢啊]?$/.test(clause)) {
+      const takeoffRe =
+        /(?:已经|刚|刚刚|刚才)?(?:脱下了?|脱掉了?)(?:了)?(?:那件|这件|身上的)?([^\s，。！？；,!?\n]{1,16})/;
+      const toMatch = takeoffRe.exec(clause);
+      if (toMatch && !/(?:想|打算|准备|要|可以|能|没|别|不要|记得|你|他|她)/.test(clause.slice(0, toMatch.index + 2))) {
+        const itemPhrase = cleanExtractedItem(toMatch[1] || "");
+        if (itemPhrase && !GENERIC_NON_ITEM_WORDS.has(itemPhrase)) {
+          const claim: UtteranceClaim = {
+            kind: "item_used",
+            textSpan: rawClause,
+            targetRef: itemPhrase,
+            tense: "past",
+          };
+          claimsChecked.push(claim);
+          if (!isItemGrounded(itemPhrase, "takeoff", undefined, isPastDay)) {
+            violations.push({
+              reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+              claim,
+              detail: `缺少真实脱下衣物实证「${itemPhrase}」`,
+            });
+            actionOrItemFlagged = true;
+          }
+        }
+      }
+    }
+
+    if (!actionOrItemFlagged && !/[？?]$|(?:吗|么|没有)[呀呢啊]?$/.test(clause)) {
+      const umbRe =
+        /(?:已经|刚|刚刚|刚才|正|已经把|刚把|把)?(?:撑开了?|撑着|打着)(?:了|着)?(?:那把|这把|一把)?([^\s，。！？；,!?\n]{0,14}?伞[^\s，。！？；,!?\n]{0,6})/;
+      const umbMatch = umbRe.exec(clause);
+      if (umbMatch && !/(?:想|打算|准备|要|可以|能|没|别|不要|记得|你|他|她)/.test(clause.slice(0, umbMatch.index + 2))) {
+        const itemPhrase = cleanExtractedItem(umbMatch[1] || "雨伞");
+        const claim: UtteranceClaim = {
+          kind: "item_used",
+          textSpan: rawClause,
+          targetRef: itemPhrase,
+          tense: clause.includes("正") || clause.includes("着") ? "present" : "past",
+        };
+        claimsChecked.push(claim);
+        const snapshotUmbrellas = [...heldItems, ...placeItems].filter(
+          (it) => textMatchesItem(it.name || "", itemPhrase) || it.category === "umbrella",
+        );
+        const turnOpenedUmb = committedTurnEvidences.some(
+          (ev) =>
+            (ev.primitive === "use:open_umbrella" || ev.actionId.startsWith("use:open_umbrella:")) &&
+            evMatchesItemPhrase(ev, itemPhrase),
+        );
+        const explicitlyClosedInSnapshot =
+          snapshotUmbrellas.length > 0 &&
+          snapshotUmbrellas.every((it) => it.meta?.umbrellaOpen === false || it.stateText === "已收起");
+        const groundedOpenUmb =
+          turnOpenedUmb ||
+          snapshotUmbrellas.some((it) => it.meta?.umbrellaOpen === true || it.stateText === "已撑开") ||
+          (!explicitlyClosedInSnapshot && isItemUseGrounded(itemPhrase, ["use:open_umbrella"], isPastDay));
+        if (!groundedOpenUmb) {
+          violations.push({
+            reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+            claim,
+            detail: `缺少真实撑伞实证「${itemPhrase}」`,
+          });
+          actionOrItemFlagged = true;
+        }
+      }
+    }
+
+    if (!actionOrItemFlagged && !/[？?]$|(?:吗|么|没有)[呀呢啊]?$/.test(clause)) {
+      const tempMatch =
+        /(热乌龙茶|一壶热乌龙茶|乌龙茶|热可可|一杯温牛奶|温牛奶|手冲咖啡)[^\s，。！？]{0,8}?(热腾腾|温热|已经放凉|放凉了)/.exec(clause) ??
+        /(热腾腾|温热|已经放凉|放凉了)[^\s，。！？]{0,6}?(热乌龙茶|一壶热乌龙茶|乌龙茶|热可可|一杯温牛奶|温牛奶|手冲咖啡)/.exec(clause);
+      if (tempMatch && !/(?:想|打算|准备|怕|担心|别|不要|如果|要是)/.test(clause.slice(0, tempMatch.index + 2))) {
+        const isFirstForm = /热乌龙茶|乌龙茶|热可可|温牛奶|手冲咖啡/.test(tempMatch[1] || "");
+        const bevPhrase = cleanExtractedItem((isFirstForm ? tempMatch[1] : tempMatch[2]) || "");
+        const tempDesc = (isFirstForm ? tempMatch[2] : tempMatch[1]) || "";
+        const claim: UtteranceClaim = {
+          kind: "item_used",
+          textSpan: rawClause,
+          targetRef: `${bevPhrase}:${tempDesc}`,
+          tense: "present",
+        };
+        claimsChecked.push(claim);
+        const matchedBev = [...heldItems, ...placeItems].find(
+          (it) => textMatchesItem(it.name || "", bevPhrase) || textMatchesItem(it.itemId, bevPhrase),
+        );
+        const hasEventGround =
+          isItemGrounded(bevPhrase, "craft", undefined, isPastDay) ||
+          isItemGrounded(bevPhrase, "acquire", undefined, isPastDay);
+        let tempOk = Boolean(matchedBev || hasEventGround);
+        if (tempOk && matchedBev && matchedBev.meta?.brewedAtMs !== undefined) {
+          const evTemp = evaluateBeverageTemperature(matchedBev, evalNowMs);
+          if (evTemp) {
+            if (tempDesc.includes("热腾腾") && evTemp.status === "cool") tempOk = false;
+            if (tempDesc.includes("放凉") && evTemp.status === "hot") tempOk = false;
+          }
+        }
+        if (!tempOk) {
+          violations.push({
+            reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+            claim,
+            detail: `缺少匹配的热饮或温度状态实证「${bevPhrase}：${tempDesc}」`,
+          });
+          actionOrItemFlagged = true;
         }
       }
     }

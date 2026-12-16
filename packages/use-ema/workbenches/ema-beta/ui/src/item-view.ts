@@ -10,7 +10,7 @@ export interface ItemView {
 // A legacy object is neither another copy nor a fallback for a hidden item.
 export function visibleFixtures(snap: KernelSnapshot) {
   const legacy = new Set(["obj:short-story-book"]);
-  for (const item of [...(snap.heldItems ?? []), ...(snap.placeItems ?? [])]) {
+  for (const item of [...(snap.heldItems ?? []), ...(snap.wornItems ?? []), ...(snap.placeItems ?? [])]) {
     if (item.legacyObjectId) legacy.add(item.legacyObjectId);
   }
   return (snap.objects ?? []).filter((obj) =>
@@ -31,8 +31,62 @@ const useLabels = {
   "use:cover": "盖上", "use:draw_water": "取水", "use:lift_cup": "举杯", "use:prepare": "整理备餐用具",
   "use:wash_hands": "洗手", "use:wipe": "擦拭台面", "use:read": "阅读",
   "use:eat": "品尝享用", "use:drink": "饮用", "use:arrange_flower": "插花装饰",
+  "use:open_umbrella": "撑开雨伞", "use:close_umbrella": "收起雨伞",
   take: "拿起", place: "放下", acquire: "获取/购买",
+  wear: "穿上", takeoff: "脱下", craft: "制作/冲泡",
 };
+
+export function evaluateBeverageTemperatureLabel(
+  item: Pick<WorldItemProjection, "meta">,
+  nowMs = Date.now(),
+): "" | "热腾腾" | "温热" | "已放凉" {
+  const rawBrewed = item.meta?.brewedAtMs;
+  if (rawBrewed === undefined || rawBrewed === null || rawBrewed === "") return "";
+  const brewedAtMs = Number(rawBrewed);
+  if (!Number.isFinite(brewedAtMs)) return "";
+  const elapsedMs = Math.max(0, nowMs - brewedAtMs);
+  if (elapsedMs <= 30 * 60_000) return "热腾腾";
+  if (elapsedMs <= 90 * 60_000) return "温热";
+  return "已放凉";
+}
+
+function weatherSummary(snap: KernelSnapshot, local: boolean): string {
+  if (!local) return "";
+  const summary = typeof snap.worldWeather?.summary === "string" ? snap.worldWeather.summary.trim() : "";
+  if (!summary) return "";
+  return `<div class="meta-label" style="overflow-wrap:anywhere"><strong>天气</strong> · ${escapeHtml(summary)}</div>`;
+}
+
+function recipesSummary(snap: KernelSnapshot, placeId: string, local: boolean): string {
+  if (!local || placeId !== "kitchen" || !Array.isArray(snap.availableRecipes) || !snap.availableRecipes.length) {
+    return "";
+  }
+  const canAct = snap.presence.enabled && snap.presence.posture !== "sleeping";
+  const transitions = snap.opportunity.allowedTransitions ?? [];
+  const lines: string[] = [];
+  for (const recipe of snap.availableRecipes) {
+    const rawName = (recipe.displayName || "").trim();
+    if (!rawName) continue;
+    const title = escapeHtml(rawName);
+    if (recipe.craftable) {
+      const canCraft =
+        canAct &&
+        transitions.some(
+          (t) =>
+            t.kind === "craft" &&
+            t.actionId === recipe.actionId &&
+            (t.targetLocationId === undefined || t.targetLocationId === placeId),
+        );
+      const choiceText = canCraft ? ` · 角色可选：${useLabels.craft}` : "";
+      lines.push(`<div class="meta-label" style="overflow-wrap:anywhere">厨房 · 可制作：${title}${choiceText}</div>`);
+    } else {
+      const missing = (recipe.missingIngredients ?? []).map((m) => m.trim()).filter(Boolean);
+      const missingText = escapeHtml(missing.join("、") || "所需食材");
+      lines.push(`<div class="meta-label" style="overflow-wrap:anywhere">厨房 · 缺材料：${missingText}（${title}）</div>`);
+    }
+  }
+  return lines.join("");
+}
 
 function placeSourcesSummary(snap: KernelSnapshot, placeId: string, local: boolean): string {
   if (!local || !Array.isArray(snap.placeSources) || !snap.placeSources.length) return "";
@@ -81,11 +135,13 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
   if (!personaId || snap.presence.personaId !== personaId || loc.placeId !== snap.presence.currentLocationId) return null;
 
   const local = !loc.isPrivate && !snap.places?.some(p => p.placeId === loc.placeId && p.isPrivate);
+  const weather = weatherSummary(snap, local);
   const reading = local && snap.presence.enabled && snap.presence.posture !== "sleeping"
     ? readingSummary(snap.readingContext) : "";
   const sources = placeSourcesSummary(snap, loc.placeId, local);
-  if (!snap.heldItems && !snap.placeItems && !snap.itemObservations) {
-    const out = reading + sources;
+  const recipes = recipesSummary(snap, loc.placeId, local);
+  if (!snap.heldItems && !snap.wornItems && !snap.placeItems && !snap.itemObservations) {
+    const out = weather + reading + sources + recipes;
     return out ? { personaId, placeId: loc.placeId, html: out } : null;
   }
   const observations = new Map((snap.itemObservations ?? [])
@@ -112,7 +168,7 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
     }
   }
 
-  function currentChoices(item: WorldItemProjection, uses: string[], powered?: boolean) {
+  function currentChoices(item: WorldItemProjection, uses: string[], powered?: boolean, umbrellaOpen?: boolean) {
     if (!local || !uses.length) return "";
     // Match the kernel's target tuple, not just an action ID shared by multiple destinations.
     const options = (snap.opportunity.allowedTransitions ?? []).filter(t => {
@@ -122,14 +178,18 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
       const target = t.targetContainerId ? containers.get(t.targetContainerId) : undefined;
       if (t.containerRevision !== undefined && t.containerRevision !== target?.revision) return false;
       if (t.kind === "place") return item.placementType === "actor_held" && target?.visible;
-      if (t.kind === "take" && item.placementType === "actor_held") return false;
+      if (t.kind === "take" && (item.placementType === "actor_held" || item.placementType === "actor_worn")) return false;
+      if (t.kind === "wear" && item.placementType === "actor_worn") return false;
+      if (t.kind === "takeoff") return item.placementType === "actor_worn" && (!t.targetContainerId || Boolean(target?.visible));
       return (t.targetContainerId ?? null) === item.containerId;
     });
     const choices: string[] = [];
     for (const [use, label] of Object.entries(useLabels)) {
       if (use === "use:read" && snap.readingContext?.lit === false) continue;
       if (!uses.includes(use) || (use === "use:turn_on" && powered !== false) ||
-        (use === "use:turn_off" && powered !== true)) continue;
+        (use === "use:turn_off" && powered !== true) ||
+        (use === "use:open_umbrella" && umbrellaOpen !== false) ||
+        (use === "use:close_umbrella" && umbrellaOpen !== true)) continue;
       const kind = use.startsWith("use:") ? "use" : use;
       if (options.some(t => t.kind === kind && t.actionId === `${use}:${item.itemId}`)) choices.push(label);
     }
@@ -138,6 +198,7 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
 
   const seen = new Set<string>();
   const held: string[] = [];
+  const worn: string[] = [];
   const nearby: string[] = [];
   const details: string[] = [];
   function add(item: WorldItemProjection, group: string[], where: string) {
@@ -149,12 +210,19 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
     // s5-household installs both switch primitives and a boolean, even when writes are disabled.
     const powered = uses.includes("use:turn_on") && uses.includes("use:turn_off") && typeof item.meta?.powered === "boolean"
       ? item.meta.powered : undefined;
-    const state = powered === undefined ? "" : powered ? "（已开启）" : "（已关闭）";
+    const umbrellaOpen = uses.includes("use:open_umbrella") && uses.includes("use:close_umbrella") && typeof item.meta?.umbrellaOpen === "boolean"
+      ? item.meta.umbrellaOpen : undefined;
+    const tempLabel = evaluateBeverageTemperatureLabel(item);
+    const stateParts: string[] = [];
+    if (powered !== undefined) stateParts.push(powered ? "已开启" : "已关闭");
+    if (umbrellaOpen !== undefined) stateParts.push(umbrellaOpen ? "已撑开" : "已收起");
+    if (tempLabel) stateParts.push(tempLabel);
+    const state = stateParts.length ? `（${stateParts.join(" · ")}）` : "";
     const name = escapeHtml(item.name) + (item.quantity > 1 ? ` × ${item.quantity}` : "") + state;
-    if (state) group.unshift(name); // Keep the current switch state in the two-item preview.
+    if (powered !== undefined) group.unshift(name); // Keep the current switch state in the two-item preview.
     else group.push(name);
 
-    const functions = currentChoices(item, uses, powered);
+    const functions = currentChoices(item, uses, powered, umbrellaOpen);
     // A past observation may annotate a currently visible item, never restore one.
     const note = observations.has(item.itemId) ? ` · ${statuses[observationStatus(item.itemId, item.revision)]}` : "";
     details.push(`${name} · ${where}${functions}${note}`);
@@ -163,6 +231,11 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
   for (const item of snap.heldItems ?? []) {
     if (item.placementType === "actor_held" && item.holderPersonaId === personaId) {
       add(item, held, local ? `随身携带 · ${place}` : "随身携带");
+    }
+  }
+  for (const item of snap.wornItems ?? []) {
+    if (item.placementType === "actor_worn" && item.holderPersonaId === personaId) {
+      add(item, worn, local ? `穿着中 · ${place}` : "穿着中");
     }
   }
   for (const item of snap.placeItems ?? []) {
@@ -175,10 +248,11 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
 
   const preview = (names: string[], known: boolean) => names.length
     ? names.slice(0, 2).join("、") + (names.length > 2 ? "等" : "") : known ? "暂无可见物品" : "未知";
-  const summary = `随身：${preview(held, !!snap.heldItems)}` + (local ? `　${place}：${preview(nearby, !!snap.placeItems)}` : "");
+  const wornPart = worn.length ? `　穿着：${preview(worn, true)}` : "";
+  const summary = `随身：${preview(held, !!snap.heldItems)}${wornPart}` + (local ? `　${place}：${preview(nearby, !!snap.placeItems)}` : "");
   const lines = [...details, ...notes];
   const html = lines.length
     ? `<details class="meta-label" style="overflow-wrap:anywhere"><summary style="cursor:pointer">${summary}</summary>${lines.map(line => `<div>${line}</div>`).join("")}</details>`
     : `<span class="meta-label">${summary}</span>`;
-  return { personaId, placeId: loc.placeId, html: reading + sources + html };
+  return { personaId, placeId: loc.placeId, html: weather + reading + sources + recipes + html };
 }
