@@ -56,24 +56,38 @@ export function authorizedReads(
 }
 
 export function readingProgress(
-  db: DatabaseSync, personaId: string, books: WorldItemProjection[], lit: boolean, now: number,
+  db: DatabaseSync,
+  personaId: string,
+  books: WorldItemProjection[],
+  lit: boolean,
+  now: number,
   canRecall: (placeId: string, containerId: string | null) => boolean,
 ): string | undefined {
   const visible = authorizedReads(db, personaId, books, now, canRecall);
-  const last = visible[0];
-  if (!last) return;
-  const sameBook = visible.filter((r) => r.item_id === last.item_id);
-  const sessions = sameBook.filter((r) => r.activity_id === last.activity_id).length;
+  if (!visible.length) return;
   const { dayStartMs } = getLocalTimeParts(now, "Asia/Shanghai");
-  const when =
-    Number(last.occurred_at) >= dayStartMs
-      ? "今天"
-      : Number(last.occurred_at) >= dayStartMs - 86400000
-        ? "昨天"
-        : "此前";
-  const title = last.item_id === "item:short-story-book" ? "《短篇集》" : "这本书";
-  return (
-    `${title}累计读过 ${sameBook.length} 次，上次阅读活动（${when}）读了 ${sessions} 次，未确认读完。` +
-    (lit ? "" : "当前光线不足，无法继续阅读。")
-  );
+  const seenBookIds: string[] = [];
+  for (const r of visible) {
+    const bid = String(r.item_id);
+    if (!seenBookIds.includes(bid)) seenBookIds.push(bid);
+  }
+  const lines = seenBookIds.map((bid) => {
+    const sameBook = visible.filter((r) => String(r.item_id) === bid);
+    const last = sameBook[0]!;
+    const sessions = sameBook.filter((r) => r.activity_id === last.activity_id).length;
+    const when =
+      Number(last.occurred_at) >= dayStartMs
+        ? "今天"
+        : Number(last.occurred_at) >= dayStartMs - 86400000
+          ? "昨天"
+          : "此前";
+    const matched = books.find((b) => b.itemId === bid);
+    const title = matched?.name
+      ? `《${matched.name}》`
+      : bid === "item:short-story-book"
+        ? "《短篇集》"
+        : "这本书";
+    return `${title}累计读过 ${sameBook.length} 次，上次阅读活动（${when}）读了 ${sessions} 次，未确认读完。`;
+  });
+  return lines.join(" ") + (lit ? "" : "当前光线不足，无法继续阅读。");
 }

@@ -677,10 +677,59 @@ export interface WorldItemProjection {
   meta?: { powered?: unknown };
 }
 
+export interface PlaceSourceStatus {
+  sourceId: string;
+  placeId: string;
+  displayName: string;
+  itemName: string;
+  category: string;
+  unit: string;
+  servings: number;
+  dailyQuota: number;
+  remainingStock: number;
+  opensHour: number;
+  closesHour: number;
+  isOpen: boolean;
+  reasonCode: "OK" | "SOURCE_CLOSED" | "SOURCE_SOLD_OUT" | "SOURCE_DISABLED";
+  dayDate: string;
+  description: string;
+}
+
+export type AllowedTransitionKind =
+  | "move"
+  | "interact"
+  | "activity"
+  | "rest"
+  | "no_action"
+  | "observe"
+  | "reserve"
+  | "release"
+  | "take"
+  | "place"
+  | "use"
+  | "acquire"
+  | (string & {});
+
+export interface AllowedTransition {
+  actionId: string;
+  kind: AllowedTransitionKind;
+  label: string;
+  targetLocationId?: string;
+  targetObjectId?: string;
+  targetItemId?: string;
+  targetContainerId?: string;
+  sourceId?: string;
+  remainingStock?: number;
+  itemRevision?: number;
+  placementRevision?: number;
+  containerRevision?: number;
+}
+
 export interface KernelSnapshot {
   readingContext?: { lit: boolean; progressText?: string };
   heldItems?: WorldItemProjection[];
   placeItems?: WorldItemProjection[];
+  placeSources?: PlaceSourceStatus[];
   authorizedContainers?: Array<{
     worldId: string;
     containerId: string;
@@ -711,18 +760,7 @@ export interface KernelSnapshot {
   };
   opportunity: {
     currentLocation: { placeId: string; name: string; description: string; isPrivate?: boolean };
-    allowedTransitions: Array<{
-      actionId: string;
-      kind: string;
-      label: string;
-      targetLocationId?: string;
-      targetObjectId?: string;
-      targetItemId?: string;
-      targetContainerId?: string;
-      itemRevision?: number;
-      placementRevision?: number;
-      containerRevision?: number;
-    }>;
+    allowedTransitions: AllowedTransition[];
   };
   objects?: Array<{
     projectionOnly?: boolean;

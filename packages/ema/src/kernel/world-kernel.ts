@@ -6,6 +6,19 @@ export type {
   InstallHouseholdInput, InstallPlaceItemsInput, InstallPlaceItemsResult, InstallItem, InstallSlot, ItemFunction,
 } from "./s5-household.js";
 import { authorizedReads, readingLight, readingProgress } from "./s5-reading.js";
+import {
+  MAX_ACQUIRE_HELD_ITEMS,
+  MAX_TAKE_HELD_ITEMS,
+  getOfferingBySourceId,
+  hasMatchingSourceOffering,
+  installAbundanceBatch1InTx,
+  isOfferingOpen,
+  listPlaceSourceStatuses,
+  shanghaiDayDate,
+  type InstallAbundanceBatch1Input,
+  type InstallAbundanceBatch1Result,
+  type PlaceSourceStatus,
+} from "./s5-abundance.js";
 import { S5BookJourneys } from "./s5-book-journey.js";
 import { S5WorldSources } from "./s5-sources.js";
 import crypto from "node:crypto";
@@ -726,12 +739,15 @@ export interface AllowedTransition {
     | "release"
     | "take"
     | "place"
-    | "use";
+    | "use"
+    | "acquire";
   label: string;
   targetLocationId?: string;
   targetObjectId?: string;
   targetItemId?: string;
   targetContainerId?: string;
+  sourceId?: string;
+  remainingStock?: number;
   /** Server-authored versions. Copy into the corresponding expected* fields on submission. */
   itemRevision?: number;
   placementRevision?: number;
@@ -924,6 +940,7 @@ export interface KernelSnapshot {
   placeItems?: WorldItemProjection[];
   authorizedContainers?: WorldContainerRecord[];
   itemObservations?: ItemObservationRecord[];
+  placeSources?: PlaceSourceStatus[];
 }
 
 export const DEFAULT_WORLD_REGIONS: WorldRegion[] = [
@@ -1723,7 +1740,7 @@ function stableDigest(value: unknown): string {
 
 // All three history views share the fact token of the committing event. Filter before
 // LIMIT so unrelated activity stays visible even after a burst of item actions.
-const ITEM_EVENT_KINDS_SQL = `('item_taken','item_placed','item_used','item_reserved','item_reservation_released','target_observed')`;
+const ITEM_EVENT_KINDS_SQL = `('item_taken','item_placed','item_used','item_acquired','item_reserved','item_reservation_released','target_observed')`;
 
 // A reproducible version of the issued menu, not a bearer token. The reducer still
 // checks actor authority and matches the exact target tuple and revisions under lock.
@@ -2288,6 +2305,33 @@ export class EmaBetaWorldKernelStore {
         metadata_json TEXT NOT NULL DEFAULT '{}',
         migrated_at INTEGER NOT NULL,
         PRIMARY KEY (world_id, legacy_object_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS source_stock_ledger (
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        source_id TEXT NOT NULL,
+        day_date TEXT NOT NULL,
+        remaining INTEGER NOT NULL,
+        max_daily INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (world_id, source_id, day_date)
+      );
+
+      CREATE TABLE IF NOT EXISTS world_source_offerings (
+        source_id TEXT PRIMARY KEY,
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        place_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        item_name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        servings INTEGER NOT NULL DEFAULT 1,
+        daily_quota INTEGER NOT NULL,
+        opens_hour INTEGER NOT NULL,
+        closes_hour INTEGER NOT NULL,
+        allowed_uses_json TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1
       );
     `);
   }
@@ -3187,11 +3231,38 @@ export class EmaBetaWorldKernelStore {
         return { valid: false, reasonCode: "FORBIDDEN_ITEM_OWNERSHIP" };
       }
       if (actionId.startsWith("use:read:")) {
-        const readAllowed = ACTIVITY_META["action:read_book"]?.allowedLocations ?? [];
-        const isOwnResidence = place.scope === "residence" && place.ownerPersonaId === personaId;
-        if (!readAllowed.includes(placeId) && !isOwnResidence) {
+        if (!this.isReadingPlaceAllowed(place, personaId)) {
           return { valid: false, reasonCode: "ACTION_FORBIDDEN_AT_LOCATION" };
         }
+      }
+      return { valid: true, reasonCode: "OK" };
+    }
+    if (actionId.startsWith("acquire:")) {
+      if (hasMatchingSourceOffering(this.db, { actionId, placeId })) {
+        return { valid: true, reasonCode: "OK" };
+      }
+      return { valid: false, reasonCode: "UNKNOWN_ACTION_ID" };
+    }
+    if (
+      actionId.startsWith("use:eat:") ||
+      actionId.startsWith("use:drink:") ||
+      actionId.startsWith("use:arrange_flower:")
+    ) {
+      const colonIdx = actionId.indexOf(":", 4);
+      const usePrefix = actionId.slice(0, colonIdx);
+      const itemId = actionId.slice(colonIdx + 1).trim();
+      const itemRow = this.db
+        .prepare("SELECT wi.*, idf.allowed_uses_json FROM world_items wi LEFT JOIN item_definitions idf ON idf.type_id = wi.definition_ref WHERE wi.item_id = ? AND wi.world_id = 'default_world'")
+        .get(itemId) as Record<string, unknown> | undefined;
+      if (!itemRow || String(itemRow.lifecycle) !== "active") {
+        return { valid: false, reasonCode: "UNKNOWN_ITEM" };
+      }
+      if (itemRow.owner_persona_id && String(itemRow.owner_persona_id) !== personaId) {
+        return { valid: false, reasonCode: "FORBIDDEN_ITEM_OWNERSHIP" };
+      }
+      const allowedUses = JSON.parse(String(itemRow.allowed_uses_json || "[]")) as string[];
+      if (!allowedUses.includes(usePrefix)) {
+        return { valid: false, reasonCode: "UNKNOWN_ACTION_ID" };
       }
       return { valid: true, reasonCode: "OK" };
     }
@@ -3354,9 +3425,19 @@ export class EmaBetaWorldKernelStore {
             !Array.isArray(spec.requiredEffects) || !spec.requiredEffects.length || spec.requiredEffects.some(e => !e?.kind)) {
           return rejectSpec("INVALID_COMMITMENT_SPEC");
         }
-        // S5 has no transaction or crafting primitive. A stroll cannot stand in for either.
-        if (spec.obligationKind === "acquire" || spec.obligationKind === "craft" || spec.requiredEffects.some(e => e.kind === "item_acquired")) {
+        // Craft remains unsupported; acquire requires a registered enabled world_source_offering.
+        if (spec.obligationKind === "craft") {
           return rejectSpec("UNSUPPORTED_RESOURCE_EFFECT");
+        }
+        if (spec.obligationKind === "acquire" || spec.requiredEffects.some(e => e.kind === "item_acquired")) {
+          const hasOffering = hasMatchingSourceOffering(this.db, {
+            actionId: spec.requiredActionId,
+            placeId: spec.targetLocationId || placeId,
+            sourceScope: spec.sourceScope,
+          });
+          if (!hasOffering) {
+            return rejectSpec("UNSUPPORTED_RESOURCE_EFFECT");
+          }
         }
         if (spec.requiredActionId !== actionId || (spec.targetLocationId && spec.targetLocationId !== placeId) ||
             (spec.targetItemId && spec.targetItemId !== (input.targetItemId ?? existingTarget?.targetItemId)) ||
@@ -5267,6 +5348,17 @@ export class EmaBetaWorldKernelStore {
     return this.runInTx(() => this.installPlaceItems(household(this.db, input, this.resolveSleepLocationId(input.personaId))));
   }
 
+  installAbundanceBatch1(input: InstallAbundanceBatch1Input): InstallAbundanceBatch1Result {
+    return this.runInTx(() => {
+      const result = installAbundanceBatch1InTx(this.db, this, input);
+      if (result.applied) {
+        const actor = this.db.prepare("SELECT fact_token FROM actor_presence WHERE persona_id = ?").get(input.personaId);
+        this.queueInvalidation(input.personaId, String(actor?.fact_token ?? ""), "abundance_batch1_installed");
+      }
+      return result;
+    });
+  }
+
   installPlaceItems(input: InstallPlaceItemsInput): InstallPlaceItemsResult {
     return this.runInTx(() => {
       const result = installPlaceItems(this.db, this, input);
@@ -6752,10 +6844,20 @@ export class EmaBetaWorldKernelStore {
       UNION ALL SELECT 1 FROM item_definitions WHERE allowed_uses_json LIKE '%"use:read"%' LIMIT 1`).get();
   }
 
+  private isReadingPlaceAllowed(place: WorldPlace, personaId: string): boolean {
+    return (
+      !!ACTIVITY_META["action:read_book"]?.allowedLocations?.includes(place.placeId) ||
+      place.placeId === "town-park" ||
+      place.placeId === "seaside-cafe" ||
+      place.placeId === "place-mxhq0052-d3c403" ||
+      place.name === "海边咖啡馆" ||
+      (place.scope === "residence" && place.ownerPersonaId === personaId)
+    );
+  }
+
   private readingPlace(place: WorldPlace, personaId: string): boolean {
     return !place.isPrivate && this.isPlaceAuthorizedForActor(place, personaId) &&
-      (!!ACTIVITY_META["action:read_book"]?.allowedLocations?.includes(place.placeId) ||
-        (place.scope === "residence" && place.ownerPersonaId === personaId));
+      this.isReadingPlaceAllowed(place, personaId);
   }
 
   /** Reused inside BEGIN IMMEDIATE on submission. An option is a full target tuple,
@@ -6802,13 +6904,27 @@ export class EmaBetaWorldKernelStore {
             });
           }
         }
-      } else if (held.length < 3 && it.allowedUses.includes("take") && it.allowedUses.includes("place")) {
+      } else if (held.length < MAX_TAKE_HELD_ITEMS && it.allowedUses.includes("take") && it.allowedUses.includes("place")) {
         options.push({...target, kind: "take", actionId: `take:${it.itemId}`, label: `拿起「${it.name}」`});
       }
       if (active) continue;
       for (const use of new Set(it.allowedUses)) {
         const label = use === "use:read" && canRead ? `阅读「${it.name}」` : itemFunction(it, use)?.label;
         if (label) options.push({...target, kind: "use", actionId: `${use}:${it.itemId}`, label});
+      }
+    }
+    if (canWrite && held.length < MAX_ACQUIRE_HELD_ITEMS) {
+      const placeSources = listPlaceSourceStatuses(this.db, targetLocationId, now);
+      for (const src of placeSources) {
+        if (!src.isOpen || src.remainingStock <= 0) continue;
+        options.push({
+          kind: "acquire",
+          actionId: `acquire:${src.sourceId}`,
+          label: `取得「${src.displayName}」（今日余 ${src.remainingStock} 份）`,
+          targetLocationId,
+          sourceId: src.sourceId,
+          remainingStock: src.remainingStock,
+        });
       }
     }
     return options;
@@ -6968,7 +7084,7 @@ export class EmaBetaWorldKernelStore {
       if (direct && (/^(plan-move:|plan-exec:|journey:)/.test(input.idempotencyKey) || /^(plan:|book:)/.test(input.activityId?.trim() ?? ""))) {
         return this.failReceipt(presence, input.idempotencyKey, input.actionId, "RESERVED_ACTIVITY_SCOPE", false);
       }
-      const writeTarget = /^(?:take|place|use:[a-z_]+):(.+)$/.exec(input.actionId)?.[1];
+      const writeTarget = /^(?:take|place|use:[a-z_]+|acquire):(.+)$/.exec(input.actionId)?.[1];
       const requiresChoice = !!writeTarget && !(writeTarget === "item:short-story-book" &&
         this.getItemProjection(writeTarget)?.legacyObjectId === "obj:short-story-book");
       const forgedAttemptIgnored =
@@ -7020,7 +7136,7 @@ export class EmaBetaWorldKernelStore {
           return this.failReceipt(presence, input.idempotencyKey, input.actionId,
             "KILL_SWITCH_ACTIVE:s5_reality_projection", forgedAttemptIgnored);
         }
-        if (stored.item && !this.isKillSwitchDisabled("s5_reality_projection") &&
+        if (stored.item && stored.item.lifecycle !== "consumed" && !this.isKillSwitchDisabled("s5_reality_projection") &&
             !this.listAuthorizedItems(input.personaId).some(it => it.itemId === stored.item?.itemId)) {
           return this.failReceipt(presence, input.idempotencyKey, input.actionId, "ITEM_NOT_ACCESSIBLE", forgedAttemptIgnored);
         }
@@ -7085,7 +7201,8 @@ export class EmaBetaWorldKernelStore {
         input.actionId.startsWith("place:") ||
         input.actionId.startsWith("reserve:") ||
         input.actionId.startsWith("release:") ||
-        input.actionId.startsWith("use:");
+        input.actionId.startsWith("use:") ||
+        input.actionId.startsWith("acquire:");
       if (isItemWriteAction && this.isKillSwitchDisabled("s5_item_writes")) {
         return this.failReceipt(
           presence,
@@ -7106,7 +7223,8 @@ export class EmaBetaWorldKernelStore {
         input.actionId.startsWith("release:") ||
         input.actionId.startsWith("take:") ||
         input.actionId.startsWith("place:") ||
-        input.actionId.startsWith("use:");
+        input.actionId.startsWith("use:") ||
+        input.actionId.startsWith("acquire:");
 
       if (input.actionId.startsWith("interact:")) {
         const checkObjId = input.targetObjectId ?? input.actionId.slice("interact:".length);
@@ -7159,6 +7277,73 @@ export class EmaBetaWorldKernelStore {
         matched = { ...option, kind: "use" };
         input = { ...input, targetItemId: option.targetItemId, expectedItemRevision: option.itemRevision,
           expectedPlacementRevision: option.placementRevision, expectedContainerRevision: option.containerRevision };
+      } else if (isS5ItemPrimitive && input.actionId.startsWith("acquire:")) {
+        const sourceId = input.actionId.slice("acquire:".length);
+        if (
+          !sourceId ||
+          sourceId.trim() !== sourceId ||
+          input.targetObjectId !== undefined ||
+          input.targetItemId !== undefined ||
+          input.targetContainerId !== undefined ||
+          input.targetSlotId !== undefined ||
+          input.reservationId !== undefined ||
+          (input.targetLocationId !== undefined && input.targetLocationId !== presence.currentLocationId)
+        ) {
+          return rejectChoice("TARGET_REF_MISMATCH");
+        }
+        if (this.isKillSwitchDisabled("s5_reality_projection")) {
+          return rejectChoice("KILL_SWITCH_ACTIVE:s5_reality_projection");
+        }
+        const offering = getOfferingBySourceId(this.db, sourceId);
+        if (!offering || !offering.enabled || offering.placeId !== presence.currentLocationId) {
+          return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+        }
+        const place = this.getPlace(presence.currentLocationId);
+        if (!place || place.isPrivate || !this.isPlaceAuthorizedForActor(place, input.personaId)) {
+          return rejectChoice("FORBIDDEN_PRIVATE_PLACE");
+        }
+        const checkNow = input.nowMs ?? Date.now();
+        if (!isOfferingOpen(offering, checkNow)) {
+          return rejectChoice("SOURCE_CLOSED");
+        }
+        const checkDay = shanghaiDayDate(checkNow);
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO source_stock_ledger (world_id, source_id, day_date, remaining, max_daily, updated_at)
+             VALUES ('default_world', ?, ?, ?, ?, ?)`,
+          )
+          .run(offering.sourceId, checkDay, offering.dailyQuota, offering.dailyQuota, checkNow);
+        const stockRow = this.db
+          .prepare(
+            `SELECT remaining FROM source_stock_ledger WHERE world_id = 'default_world' AND source_id = ? AND day_date = ?`,
+          )
+          .get(offering.sourceId, checkDay) as { remaining?: number } | undefined;
+        const remaining = Number(stockRow?.remaining ?? 0);
+        if (remaining <= 0) {
+          return rejectChoice("SOURCE_SOLD_OUT");
+        }
+        const heldCountRow = this.db
+          .prepare(
+            "SELECT COUNT(*) as cnt FROM item_placements WHERE world_id = 'default_world' AND placement_type = 'actor_held' AND holder_persona_id = ?",
+          )
+          .get(input.personaId) as { cnt?: number } | undefined;
+        if (Number(heldCountRow?.cnt ?? 0) >= MAX_ACQUIRE_HELD_ITEMS) {
+          return rejectChoice("CARRY_CAPACITY_EXCEEDED");
+        }
+        if (input.opportunityId !== undefined && input.nowMs === undefined) {
+          const opportunity = this.computeDecisionOpportunity(input.personaId);
+          if (opportunity.opportunityId !== input.opportunityId) {
+            return rejectChoice("STALE_OPPORTUNITY");
+          }
+        }
+        matched = {
+          actionId: input.actionId,
+          kind: "acquire",
+          label: `取得「${offering.displayName}」（今日余 ${remaining} 份）`,
+          targetLocationId: place.placeId,
+          sourceId: offering.sourceId,
+          remainingStock: remaining,
+        };
       } else if (isS5ItemPrimitive) {
         const parsed = /^(observe|reserve|release|take|place|use:[a-z_]+):(.+)$/.exec(input.actionId);
         if (!parsed || parsed[2].trim() !== parsed[2]) return rejectChoice("TARGET_REF_MISMATCH");
@@ -7278,6 +7463,12 @@ export class EmaBetaWorldKernelStore {
       let summary = matched.label;
       let updatedObject: WorldObject | undefined;
       let updatedPlace: WorldPlace | undefined;
+      let acquiredItemId: string | undefined;
+      let acquiredFromSourceId: string | undefined;
+      let acquiredServings = 0;
+      let consumedItemProj: WorldItemProjection | undefined;
+      let ledgerQuantityDelta = 0;
+      const resolvedEventId = newToken("evt");
 
       if (matched.kind === "move" && matched.targetLocationId) {
         const dest = this.getPlace(matched.targetLocationId);
@@ -8494,22 +8685,225 @@ export class EmaBetaWorldKernelStore {
         nextPosture = "reading";
         eventKind = "item_used";
         summary = `在「${curPlace.name}」阅读了《${item.name}》`;
+      } else if (matched.kind === "acquire") {
+        const sourceId = matched.sourceId ?? matched.actionId.slice("acquire:".length);
+        const offering = getOfferingBySourceId(this.db, sourceId);
+        const place = this.getPlace(presence.currentLocationId);
+        if (!offering || !offering.enabled || !place || offering.placeId !== place.placeId) {
+          return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+        }
+        if (!isOfferingOpen(offering, now)) {
+          return rejectChoice("SOURCE_CLOSED");
+        }
+        const acqDay = shanghaiDayDate(now);
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO source_stock_ledger (world_id, source_id, day_date, remaining, max_daily, updated_at)
+             VALUES ('default_world', ?, ?, ?, ?, ?)`,
+          )
+          .run(offering.sourceId, acqDay, offering.dailyQuota, offering.dailyQuota, now);
+        const stockUpd = this.db
+          .prepare(
+            `UPDATE source_stock_ledger
+             SET remaining = remaining - 1, updated_at = ?
+             WHERE world_id = 'default_world' AND source_id = ? AND day_date = ? AND remaining > 0`,
+          )
+          .run(now, offering.sourceId, acqDay);
+        if (Number(stockUpd.changes) !== 1) {
+          return rejectChoice("SOURCE_SOLD_OUT");
+        }
+        const heldCountRow = this.db
+          .prepare(
+            "SELECT COUNT(*) as cnt FROM item_placements WHERE world_id = 'default_world' AND placement_type = 'actor_held' AND holder_persona_id = ?",
+          )
+          .get(input.personaId) as { cnt?: number } | undefined;
+        if (Number(heldCountRow?.cnt ?? 0) >= MAX_ACQUIRE_HELD_ITEMS) {
+          throw new Error("CARRY_CAPACITY_EXCEEDED");
+        }
+        const existingSeqRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM world_items WHERE world_id = 'default_world' AND item_id LIKE ?`,
+          )
+          .get(`item:acq:${offering.sourceId}:${acqDay}:%`) as { cnt?: number } | undefined;
+        let seq = Number(existingSeqRow?.cnt ?? 0) + 1;
+        let newItemId = `item:acq:${offering.sourceId}:${acqDay}:${seq}`;
+        while (this.db.prepare("SELECT 1 FROM world_items WHERE item_id = ?").get(newItemId)) {
+          seq += 1;
+          newItemId = `item:acq:${offering.sourceId}:${acqDay}:${seq}`;
+        }
+        const defRef = `def:acq:${offering.sourceId}`;
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO item_definitions (
+               type_id, revision, display_name, category, unit, stack_policy, allowed_uses_json, default_meta_json
+             ) VALUES (?, 1, ?, ?, ?, 'singleton', ?, ?)`,
+          )
+          .run(
+            defRef,
+            offering.itemName,
+            offering.category,
+            offering.unit,
+            JSON.stringify(offering.allowedUses),
+            JSON.stringify({
+              sourceId: offering.sourceId,
+              unit: offering.unit,
+              servings: offering.servings,
+              description: offering.description,
+            }),
+          );
+        const initialStateText = offering.servings > 1 ? `剩余 ${offering.servings} 份` : "";
+        this.db
+          .prepare(
+            `INSERT INTO world_items (
+               item_id, world_id, definition_ref, owner_persona_id, quantity,
+               lifecycle, origin_event_id, legacy_object_id, revision, state_text, meta_json, created_at, updated_at
+             ) VALUES (?, 'default_world', ?, ?, ?, 'active', ?, NULL, 1, ?, ?, ?, ?)`,
+          )
+          .run(
+            newItemId,
+            defRef,
+            input.personaId,
+            offering.servings,
+            resolvedEventId,
+            initialStateText,
+            JSON.stringify({
+              sourceId: offering.sourceId,
+              unit: offering.unit,
+              initialServings: offering.servings,
+              acquiredAt: now,
+              acquiredPlaceId: place.placeId,
+            }),
+            now,
+            now,
+          );
+        this.db
+          .prepare(
+            `INSERT INTO item_placements (
+               world_id, item_id, placement_type, holder_persona_id, place_id, container_id, slot_id, revision, updated_at
+             ) VALUES ('default_world', ?, 'actor_held', ?, NULL, NULL, NULL, 1, ?)`,
+          )
+          .run(newItemId, input.personaId, now);
+        acquiredItemId = newItemId;
+        acquiredFromSourceId = offering.sourceId;
+        acquiredServings = offering.servings;
+        ledgerQuantityDelta = offering.servings;
+        nextPosture = "organizing";
+        eventKind = "item_acquired";
+        summary = `在「${place.name}」取得了「${offering.itemName}」`;
       } else if (matched.kind === "use") {
         if (!matched.targetItemId) return rejectChoice("UNKNOWN_ITEM");
         const item = this.getItemProjection(matched.targetItemId);
         const effect = item && itemFunction(item, matched.actionId.slice(0, -item.itemId.length - 1));
         if (!item || !effect) return rejectChoice("ACTION_FORBIDDEN_FOR_ITEM");
-        const change = this.db.prepare(`UPDATE world_items SET revision=revision+1, state_text=?, meta_json=?, updated_at=?
-          WHERE world_id='default_world' AND item_id=? AND lifecycle='active' AND revision=?`)
-          .run(effect.stateText, JSON.stringify(effect.meta), now, item.itemId, item.revision);
-        if (Number(change.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
-        this.db.prepare("UPDATE item_observations SET status='stale' WHERE target_ref=? AND status='observed'").run(item.itemId);
-        if (item.containerId) {
-          this.db.prepare("UPDATE world_containers SET revision=revision+1 WHERE world_id='default_world' AND container_id=?").run(item.containerId);
+        if (effect.consumable) {
+          const nextQuantity = item.quantity - 1;
+          const curPlaceName = this.getPlace(presence.currentLocationId)?.name ?? presence.currentLocationId;
+          const verbText = effect.key === "eat" ? "品尝" : "饮用";
+          if (nextQuantity <= 0) {
+            const change = this.db
+              .prepare(
+                `UPDATE world_items SET quantity = 0, lifecycle = 'consumed', revision = revision + 1, state_text = '已用完', meta_json = ?, updated_at = ?
+                 WHERE world_id = 'default_world' AND item_id = ? AND lifecycle = 'active' AND revision = ?`,
+              )
+              .run(JSON.stringify(effect.meta), now, item.itemId, item.revision);
+            if (Number(change.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+            this.db
+              .prepare("DELETE FROM item_placements WHERE world_id = 'default_world' AND item_id = ?")
+              .run(item.itemId);
+            consumedItemProj = {
+              ...item,
+              quantity: 0,
+              lifecycle: "consumed",
+              revision: item.revision + 1,
+              stateText: "已用完",
+              updatedAt: now,
+            };
+          } else {
+            const nextStateText = `剩余 ${nextQuantity} 份`;
+            const change = this.db
+              .prepare(
+                `UPDATE world_items SET quantity = ?, revision = revision + 1, state_text = ?, meta_json = ?, updated_at = ?
+                 WHERE world_id = 'default_world' AND item_id = ? AND lifecycle = 'active' AND revision = ?`,
+              )
+              .run(nextQuantity, nextStateText, JSON.stringify(effect.meta), now, item.itemId, item.revision);
+            if (Number(change.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+          }
+          this.db.prepare("UPDATE item_observations SET status='stale' WHERE target_ref=? AND status='observed'").run(item.itemId);
+          if (item.containerId) {
+            this.db.prepare("UPDATE world_containers SET revision=revision+1 WHERE world_id='default_world' AND container_id=?").run(item.containerId);
+            this.db.prepare("UPDATE item_observations SET status='stale' WHERE target_ref=? AND status='observed'").run(item.containerId);
+          }
+          ledgerQuantityDelta = -1;
+          nextPosture = effect.posture;
+          eventKind = "item_used";
+          summary =
+            nextQuantity <= 0
+              ? `在「${curPlaceName}」${verbText}完了「${item.name}」`
+              : `在「${curPlaceName}」${verbText}了「${item.name}」（剩余 ${nextQuantity} 份）`;
+        } else if (effect.key === "arrange_flower") {
+          const curPlaceName = this.getPlace(presence.currentLocationId)?.name ?? presence.currentLocationId;
+          const nextMeta = {
+            ...effect.meta,
+            arranged: true,
+            arrangedCount: Number(effect.meta.arrangedCount ?? 0) + 1,
+            lastArrangedAt: now,
+          };
+          let movedContainerId: string | undefined;
+          if (item.placementType === "actor_held") {
+            const vase = this.getContainer("container:living:vase");
+            if (
+              vase &&
+              vase.placeId === presence.currentLocationId &&
+              vase.isOpen &&
+              this.isContainerAuthorizedForActor(vase, input.personaId) &&
+              acceptsType(vase, item.category, item.definitionRef) &&
+              occupancy(this.db, vase.containerId) < vase.capacity
+            ) {
+              const placeUpd = this.db
+                .prepare(
+                  `UPDATE item_placements
+                   SET placement_type = 'container_object', holder_persona_id = NULL, place_id = ?, container_id = ?, slot_id = ?,
+                       revision = revision + 1, updated_at = ?
+                   WHERE world_id = 'default_world' AND item_id = ? AND revision = ? AND placement_type = 'actor_held' AND holder_persona_id = ?`,
+                )
+                .run(vase.placeId, vase.containerId, vase.containerId, now, item.itemId, item.placementRevision, input.personaId);
+              if (Number(placeUpd.changes) === 1) {
+                movedContainerId = vase.containerId;
+              }
+            }
+          }
+          const change = this.db
+            .prepare(
+              `UPDATE world_items SET revision = revision + 1, state_text = ?, meta_json = ?, updated_at = ?
+               WHERE world_id = 'default_world' AND item_id = ? AND lifecycle = 'active' AND revision = ?`,
+            )
+            .run("已插瓶赏花", JSON.stringify(nextMeta), now, item.itemId, item.revision);
+          if (Number(change.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+          this.db.prepare("UPDATE item_observations SET status='stale' WHERE target_ref=? AND status='observed'").run(item.itemId);
+          const contToBump = movedContainerId ?? item.containerId;
+          if (contToBump) {
+            this.db.prepare("UPDATE world_containers SET revision=revision+1 WHERE world_id='default_world' AND container_id=?").run(contToBump);
+            this.db.prepare("UPDATE item_observations SET status='stale' WHERE target_ref=? AND status='observed'").run(contToBump);
+          }
+          nextPosture = effect.posture;
+          eventKind = "item_used";
+          summary =
+            movedContainerId || item.containerId === "container:living:vase"
+              ? `在「${curPlaceName}」把「${item.name}」插进花瓶赏花`
+              : `在「${curPlaceName}」照料了「${item.name}」`;
+        } else {
+          const change = this.db.prepare(`UPDATE world_items SET revision=revision+1, state_text=?, meta_json=?, updated_at=?
+            WHERE world_id='default_world' AND item_id=? AND lifecycle='active' AND revision=?`)
+            .run(effect.stateText, JSON.stringify(effect.meta), now, item.itemId, item.revision);
+          if (Number(change.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+          this.db.prepare("UPDATE item_observations SET status='stale' WHERE target_ref=? AND status='observed'").run(item.itemId);
+          if (item.containerId) {
+            this.db.prepare("UPDATE world_containers SET revision=revision+1 WHERE world_id='default_world' AND container_id=?").run(item.containerId);
+          }
+          nextPosture = effect.posture;
+          eventKind = "item_used";
+          summary = effect.label;
         }
-        nextPosture = effect.posture;
-        eventKind = "item_used";
-        summary = effect.label;
       } else {
         const meta = ACTIVITY_META[matched.actionId];
         const customMeta = meta ? undefined : this.listCustomActions().find((a) => a.actionId === matched.actionId);
@@ -8569,7 +8963,7 @@ export class EmaBetaWorldKernelStore {
         );
 
       const event: KernelCommittedEvent = {
-        eventId: newToken("evt"),
+        eventId: resolvedEventId,
         personaId: input.personaId,
         kind: eventKind,
         summary,
@@ -8706,10 +9100,37 @@ export class EmaBetaWorldKernelStore {
       let updatedObservationRec: ItemObservationRecord | undefined;
       let updatedReservationRec: ItemReservationRecord | undefined;
 
-      if (matched.kind === "take" || matched.kind === "place" || matched.kind === "use") {
+      if (matched.kind === "acquire" && acquiredItemId) {
+        evItemId = acquiredItemId;
+        evFromRef = acquiredFromSourceId ?? nextLocationId;
+        evToRef = `actor_held:${input.personaId}`;
+        updatedItemProj = this.getItemProjection(evItemId) ?? undefined;
+        if (updatedItemProj) {
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO item_ledger (
+                 ledger_id, effect_key, world_id, item_id, actor_id, primitive,
+                 from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
+               ) VALUES (?, ?, 'default_world', ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
+            )
+            .run(
+              newToken("led"),
+              `ledger:${input.idempotencyKey}`,
+              evItemId,
+              input.personaId,
+              "acquire",
+              evFromRef,
+              evToRef,
+              acquiredServings,
+              summary,
+              event.eventId,
+              now,
+            );
+        }
+      } else if (matched.kind === "take" || matched.kind === "place" || matched.kind === "use") {
         evItemId = input.targetItemId ?? input.actionId.slice(evidencePrimitive.length + 1);
         evContainerId = matched.targetContainerId;
-        updatedItemProj = this.getItemProjection(evItemId) ?? undefined;
+        updatedItemProj = consumedItemProj ?? (this.getItemProjection(evItemId) ?? undefined);
         if (matched.kind === "take") {
           evFromRef = `place:${nextLocationId}`;
           evToRef = `actor_held:${input.personaId}`;
@@ -8722,6 +9143,9 @@ export class EmaBetaWorldKernelStore {
           evFromRef = `actor_held:${input.personaId}`;
           evToRef = evContainerId;
         } else {
+          if (updatedItemProj?.containerId && !evContainerId) {
+            evContainerId = updatedItemProj.containerId;
+          }
           evFromRef = updatedItemProj?.placementType === "actor_held" ? `actor_held:${input.personaId}` : `place:${nextLocationId}`;
           evToRef = evFromRef;
         }
@@ -8731,7 +9155,7 @@ export class EmaBetaWorldKernelStore {
               `INSERT OR IGNORE INTO item_ledger (
                  ledger_id, effect_key, world_id, item_id, actor_id, primitive,
                  from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
-               ) VALUES (?, ?, 'default_world', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+               ) VALUES (?, ?, 'default_world', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               newToken("led"),
@@ -8741,6 +9165,7 @@ export class EmaBetaWorldKernelStore {
               evidencePrimitive,
               evFromRef || nextLocationId,
               evToRef || nextLocationId,
+              ledgerQuantityDelta,
               summary,
               event.eventId,
               Math.max(0, updatedItemProj.revision - 1),
@@ -9338,6 +9763,12 @@ export class EmaBetaWorldKernelStore {
         });
     const authorizedContainers = projectItems ? this.listAuthorizedContainers(personaId, {placeId: presence.currentLocationId}) : [];
     const itemObservations = projectItems ? this.listItemObservations(personaId) : [];
+    const placeSources =
+      projectItems &&
+      !opportunity.currentLocation.isPrivate &&
+      this.isPlaceAuthorizedForActor(opportunity.currentLocation, personaId)
+        ? listPlaceSourceStatuses(this.db, opportunity.currentLocation.placeId, Date.now())
+        : undefined;
     let readingContext: KernelSnapshot["readingContext"];
     if (projectItems && presence.enabled && presence.posture !== "sleeping" && this.usesReadingRules() &&
         !opportunity.currentLocation.isPrivate && this.isPlaceAuthorizedForActor(opportunity.currentLocation, personaId)) {
@@ -9375,7 +9806,7 @@ export class EmaBetaWorldKernelStore {
       explorationProgress,
       regionAffinities,
       ...(readingContext ? { readingContext } : {}),
-      ...(projectItems ? { heldItems, placeItems, authorizedContainers, itemObservations } : {}),
+      ...(projectItems ? { heldItems, placeItems, authorizedContainers, itemObservations, placeSources } : {}),
     };
   }
 
@@ -9425,10 +9856,25 @@ export class EmaBetaWorldKernelStore {
       .map((o) => o.name)
       .join("；");
     const heldItemsText = (snap.heldItems ?? [])
-      .map((it) => `${it.name}（${it.itemId}）：携带中${it.stateText ? `，${it.stateText}` : ""}`)
+      .map((it) => `${it.name}（${it.itemId}）：携带中${it.quantity > 1 ? `，余 ${it.quantity} 份` : ""}${it.stateText && !it.stateText.includes("剩余") ? `，${it.stateText}` : ""}`)
       .join("；");
     const currentPlaceItemsText = (snap.placeItems ?? [])
-      .map((it) => `${it.name}（${it.itemId} @ ${it.containerId || it.placeId}）：摆放中${it.stateText ? `，${it.stateText}` : ""}`)
+      .map((it) => `${it.name}（${it.itemId} @ ${it.containerId || it.placeId}）：摆放中${it.quantity > 1 ? `，余 ${it.quantity} 份` : ""}${it.stateText && !it.stateText.includes("剩余") ? `，${it.stateText}` : ""}`)
+      .join("；");
+    const authorizedContainersText = (snap.authorizedContainers ?? [])
+      .slice(0, 8)
+      .map((c) => `${c.label}（${c.containerId}，容量 ${c.capacity}）`)
+      .join("；");
+    const placeSourcesText = (snap.placeSources ?? [])
+      .map((s) => {
+        if (!s.isOpen) {
+          const openStr = `${String(s.opensHour).padStart(2, "0")}:00-${String(s.closesHour).padStart(2, "0")}:00`;
+          return `${s.displayName}（当前未营业，营业时段 ${openStr}）`;
+        }
+        return s.remainingStock > 0
+          ? `${s.displayName}（营业中，今日余 ${s.remainingStock}/${s.dailyQuota} ${s.unit}）`
+          : `${s.displayName}（今日已售罄）`;
+      })
       .join("；");
     const observedContainersText = (snap.itemObservations ?? [])
       .filter((obs) => obs.status === "observed" && obs.snapshot.kind === "container")
@@ -9443,11 +9889,16 @@ export class EmaBetaWorldKernelStore {
       })
       .join("；");
     const { dayStartMs } = getLocalTimeParts(Date.now(), "Asia/Shanghai");
+    const visibleBooks = [...(snap.heldItems ?? []), ...(snap.placeItems ?? [])];
     const yesterdayReads = !snap.readingContext?.progressText ? "" : authorizedReads(this.db, personaId,
-      [...snap.heldItems ?? [], ...snap.placeItems ?? []], Date.now(),
+      visibleBooks, Date.now(),
       (place, container) => this.canRecallAt(personaId, place, container))
-      .filter(e => e.item_id === "item:short-story-book" && Number(e.occurred_at) >= dayStartMs - 86400000 && Number(e.occurred_at) < dayStartMs)
-      .slice(0, 3).map(e => `[${e.event_id}] 昨天在${this.getPlace(String(e.location_id))?.name}读过短篇集（不证明现在的位置）`).join("；");
+      .filter(e => Number(e.occurred_at) >= dayStartMs - 86400000 && Number(e.occurred_at) < dayStartMs)
+      .slice(0, 3).map(e => {
+        const book = visibleBooks.find(b => b.itemId === e.item_id);
+        const label = e.item_id === "item:short-story-book" ? "短篇集" : (book?.name ? `《${book.name}》` : "这本书");
+        return `[${e.event_id}] 昨天在${this.getPlace(String(e.location_id))?.name}读过${label}（不证明现在的位置）`;
+      }).join("；");
     const recentEvents = snap.recentEvents
       .slice(0, 5)
       .map((e) => `[${e.factToken}] ${e.summary}`)
@@ -9472,6 +9923,8 @@ export class EmaBetaWorldKernelStore {
       `  <CurrentLocationObjects>${escapeXml(currentLocationObjects) || "无"}</CurrentLocationObjects>`,
       `  <HeldItems>${escapeXml(heldItemsText) || (snap.heldItems ? "无" : "未知")}</HeldItems>`,
       `  <CurrentPlaceItems>${escapeXml(currentPlaceItemsText) || "未观察到"}</CurrentPlaceItems>`,
+      ...(authorizedContainersText ? [`  <AuthorizedContainers>${escapeXml(authorizedContainersText)}</AuthorizedContainers>`] : []),
+      ...(placeSourcesText ? [`  <PlaceSources>${escapeXml(placeSourcesText)}</PlaceSources>`] : []),
       `  <ObservedContainers>${escapeXml(observedContainersText) || "无"}</ObservedContainers>`,
       ...(snap.readingContext ? [
         `  <ReadingContext lit="${snap.readingContext.lit}">${escapeXml(snap.readingContext.progressText ?? (snap.readingContext.lit ? "当前光线充足。" : "当前光线不足。"))}</ReadingContext>`,

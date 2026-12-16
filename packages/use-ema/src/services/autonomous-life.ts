@@ -37,6 +37,8 @@ import {
   type ProactiveCandidateRecord,
   type ProactiveIntent,
   type SharedWorldHub,
+  hasMatchingSourceOffering,
+  listPlaceSourceStatuses,
   matchCommitmentRequiredEffects,
   validateOutboundRealityClaims,
   type AvailablePlanWindow,
@@ -93,6 +95,7 @@ export interface AutonomousWorldChoiceInput {
   targetObjectId?: string;
   targetItemId?: string;
   targetContainerId?: string;
+  sourceId?: string;
   goalId?: string;
   note?: string;
 }
@@ -202,11 +205,14 @@ function optionLetter(position: number): string {
 // option, including its targets and versions, even if several options share an actionId.
 export const MAX_L2_MENU_OPTIONS = 16;
 
-function isReadingOrLampUse(t: AllowedTransition): boolean {
+function isCoreLifeUse(t: AllowedTransition): boolean {
   return (
     t.actionId.startsWith("use:read:") ||
     t.actionId.startsWith("use:turn_on:") ||
-    t.actionId.startsWith("use:turn_off:")
+    t.actionId.startsWith("use:turn_off:") ||
+    t.actionId.startsWith("use:eat:") ||
+    t.actionId.startsWith("use:drink:") ||
+    t.actionId.startsWith("use:arrange_flower:")
   );
 }
 
@@ -237,6 +243,7 @@ export function selectBoundedL2Choices(
   );
 
   const primaryUses: AllowedTransition[] = [];
+  const acquires: AllowedTransition[] = [];
   const otherUses: AllowedTransition[] = [];
   const moves: AllowedTransition[] = [];
   const hiddenContainerObserves: AllowedTransition[] = [];
@@ -267,8 +274,10 @@ export function selectBoundedL2Choices(
       }
     }
     if (t.kind === "use") {
-      if (isReadingOrLampUse(t)) primaryUses.push(t);
+      if (isCoreLifeUse(t)) primaryUses.push(t);
       else otherUses.push(t);
+    } else if (t.kind === "acquire") {
+      acquires.push(t);
     } else if (t.kind === "move") {
       moves.push(t);
     } else if (t.kind === "place") {
@@ -310,12 +319,13 @@ export function selectBoundedL2Choices(
 
   const prioritized: L2Choice[] = [
     ...readingChoices,
-    ...primaryUses,
     ...moves,
-    ...otherUses,
+    ...acquires,
+    ...primaryUses,
     ...hiddenContainerObserves,
     ...interleavedPlaces,
     ...takes,
+    ...otherUses,
     ...itemObserves,
     ...activities,
     ...interacts,
@@ -411,7 +421,7 @@ function matchExplicitChoice(
   options: readonly AllowedTransition[],
 ): AllowedTransition | null {
   if (!choice || typeof choice.actionId !== "string") return null;
-  const keys = ["targetLocationId", "targetObjectId", "targetItemId", "targetContainerId"] as const;
+  const keys = ["targetLocationId", "targetObjectId", "targetItemId", "targetContainerId", "sourceId"] as const;
   const matches = options.filter(
     (intent) =>
       intent.actionId === choice.actionId.trim() &&
@@ -1032,12 +1042,61 @@ const PLAN_ACTIVITY_ALLOWED_LOCATIONS: Record<string, string[] | undefined> = {
   "action:stroll_square": ["lighthouse-square", "balcony"],
 };
 
+function isRegisteredAcquireAction(
+  store: ReturnType<typeof getOrCreateKernelStore>,
+  params: { actionId: string; placeId?: string; sourceScope?: string },
+): boolean {
+  if (!params.actionId.startsWith("acquire:")) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(store.dbPath, { readOnly: true });
+    return hasMatchingSourceOffering(db, params);
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function findMatchingPlaceAcquireAction(
+  store: ReturnType<typeof getOrCreateKernelStore>,
+  placeId: string,
+  hintText: string,
+  nowMs = Date.now(),
+): string | null {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(store.dbPath, { readOnly: true });
+    const statuses = listPlaceSourceStatuses(db, placeId, nowMs);
+    for (const src of statuses) {
+      if (src.reasonCode === "SOURCE_DISABLED") continue;
+      if (hintText.includes(src.displayName) || hintText.includes(src.itemName)) {
+        return `acquire:${src.sourceId}`;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function isPlanItemPairValid(
   placeId: string,
   actionId: string,
   placesById: ReadonlyMap<string, WorldPlace>,
   objectsById: ReadonlyMap<string, WorldObject>,
   customActionsById: ReadonlyMap<string, { actionId: string; allowedLocations?: string[] }>,
+  store?: ReturnType<typeof getOrCreateKernelStore>,
 ): boolean {
   const place = placesById.get(placeId);
   if (!place || place.isPrivate) return false;
@@ -1045,6 +1104,9 @@ function isPlanItemPairValid(
     return false;
   }
   if (actionId === "action:rest") return true;
+  if (actionId.startsWith("acquire:")) {
+    return store ? isRegisteredAcquireAction(store, { actionId, placeId }) : false;
+  }
   if (actionId.startsWith("interact:")) {
     const objId = actionId.slice("interact:".length);
     const obj = objectsById.get(objId);
@@ -1061,6 +1123,8 @@ function isPlanItemPairValid(
   return false;
 }
 
+const UNGROUNDED_PURCHASE_OR_VENUE_RE =
+  /(买|购|菜市场|海鲜市场|生鲜市场|生鲜超市|水产|农贸|鱼摊|海鲜摊|鲜鱼|大超市|超市|商场|便利店)/;
 const UNGROUNDED_ACQUIRE_HINT_RE =
   /(买|购|菜市场|海鲜市场|生鲜市场|生鲜超市|水产|农贸|鱼摊|海鲜摊|三文鱼|鲜鱼|食材|大超市|超市|商场|便利店)/;
 
@@ -1100,7 +1164,6 @@ function resolveCommitmentPlanAction(options: {
         !spec ||
         spec.verificationStatus === "unverifiable_legacy" ||
         spec.verificationStatus === "blocked" ||
-        spec.obligationKind === "acquire" ||
         spec.obligationKind === "craft"
       ) {
         return null;
@@ -1108,7 +1171,17 @@ function resolveCommitmentPlanAction(options: {
       const targetPlaceId = spec.targetLocationId?.trim() || "";
       const actionId = spec.requiredActionId?.trim() || "";
       if (!targetPlaceId || !actionId) return null;
-      if (!isPlanItemPairValid(targetPlaceId, actionId, placesById, objectsById, customActionsById)) {
+      if (
+        (spec.obligationKind === "acquire" || spec.requiredEffects?.some((e) => e.kind === "item_acquired")) &&
+        !isRegisteredAcquireAction(store, {
+          actionId,
+          placeId: targetPlaceId,
+          sourceScope: spec.sourceScope,
+        })
+      ) {
+        return null;
+      }
+      if (!isPlanItemPairValid(targetPlaceId, actionId, placesById, objectsById, customActionsById, store)) {
         return null;
       }
       const pl = placesById.get(targetPlaceId);
@@ -1132,16 +1205,21 @@ function resolveCommitmentPlanAction(options: {
   }
 
   // Neither a shop-like name nor a custom animation grants transaction authority.
-  if (UNGROUNDED_ACQUIRE_HINT_RE.test(hintText)) return null;
+  if (UNGROUNDED_PURCHASE_OR_VENUE_RE.test(hintText)) return null;
 
   const chosenPlace = candidatePlaces[0]!;
+  const placeAcquireAction = findMatchingPlaceAcquireAction(store, chosenPlace.placeId, hintText);
+  if (!placeAcquireAction && UNGROUNDED_ACQUIRE_HINT_RE.test(hintText)) return null;
+
   const placeCustom = customActions.find(
     (ca) => Array.isArray(ca.allowedLocations) && ca.allowedLocations.includes(chosenPlace.placeId),
   );
   const placeObj = objects.find((o) => o.placeId === chosenPlace.placeId);
 
   let actionId: string | null = null;
-  if (placeCustom) {
+  if (placeAcquireAction) {
+    actionId = placeAcquireAction;
+  } else if (placeCustom) {
     actionId = placeCustom.actionId;
   } else if (
     /(读|书|看书|book|read)/i.test(hintText) &&
@@ -1182,7 +1260,7 @@ function resolveCommitmentPlanAction(options: {
   }
 
   if (!actionId) return null;
-  if (!isPlanItemPairValid(chosenPlace.placeId, actionId, placesById, objectsById, customActionsById)) {
+  if (!isPlanItemPairValid(chosenPlace.placeId, actionId, placesById, objectsById, customActionsById, store)) {
     return null;
   }
   return { placeId: chosenPlace.placeId, actionId, candidatePlaces };
@@ -1290,12 +1368,32 @@ export function admitSameDayActionCommitment(
         plan: store.getDailyPlan(safeId, dayDate),
       };
     }
-    if (parsedSpec.obligationKind === "acquire" || parsedSpec.obligationKind === "craft") {
+    if (parsedSpec.obligationKind === "craft") {
       return {
         admitted: false,
         reasonCode: "UNKNOWN_SOURCE_OR_ACTION",
         plan: store.getDailyPlan(safeId, dayDate),
       };
+    }
+    if (
+      parsedSpec.obligationKind === "acquire" ||
+      parsedSpec.requiredEffects.some((e) => e.kind === "item_acquired")
+    ) {
+      const targetPlaceId = parsedSpec.targetLocationId?.trim() || undefined;
+      const actionId = parsedSpec.requiredActionId?.trim() || "";
+      if (
+        !isRegisteredAcquireAction(store, {
+          actionId,
+          placeId: targetPlaceId,
+          sourceScope: parsedSpec.sourceScope,
+        })
+      ) {
+        return {
+          admitted: false,
+          reasonCode: "UNKNOWN_SOURCE_OR_ACTION",
+          plan: store.getDailyPlan(safeId, dayDate),
+        };
+      }
     }
   }
 
@@ -1421,6 +1519,7 @@ function ensurePendingCommitmentsInPlanItems(options: {
         placesById,
         objectsById,
         customActionsById,
+        options.store,
       );
       if (valid) {
         if (existing.notifyOnComplete === undefined) {
@@ -1468,7 +1567,7 @@ function ensurePendingCommitmentsInPlanItems(options: {
       (it) =>
         !it.commitmentId &&
         candidatePlaceIds.has(it.placeId) &&
-        isPlanItemPairValid(it.placeId, it.actionId, placesById, objectsById, customActionsById) &&
+        isPlanItemPairValid(it.placeId, it.actionId, placesById, objectsById, customActionsById, options.store) &&
         (it.note.includes(commitment.title) ||
           (commitment.actionHint ? it.note.includes(commitment.actionHint) : false)),
     );
@@ -3270,6 +3369,14 @@ export async function triggerProactiveWorldShare(
         todayEvents,
         objects: snap.objects,
         allPublicObjects: snap.allPublicObjects,
+        heldItems: snap.heldItems,
+        placeItems: snap.placeItems?.map((it) => ({
+          itemId: it.itemId,
+          name: it.name,
+          placeId: it.placeId ?? undefined,
+          containerId: it.containerId ?? undefined,
+          definitionRef: it.definitionRef,
+        })),
       },
       todayPlanItems: shareDayPlan?.items ?? [],
       turnEvidences: shareTurnEvidences,
@@ -4086,6 +4193,14 @@ export async function triggerDailyJournalShare(
         todayEvents,
         objects: snap.objects,
         allPublicObjects: snap.allPublicObjects,
+        heldItems: snap.heldItems,
+        placeItems: snap.placeItems?.map((it) => ({
+          itemId: it.itemId,
+          name: it.name,
+          placeId: it.placeId ?? undefined,
+          containerId: it.containerId ?? undefined,
+          definitionRef: it.definitionRef,
+        })),
       },
       todayPlanItems: todayPlan?.items ?? [],
       turnEvidences: journalTurnEvidences,

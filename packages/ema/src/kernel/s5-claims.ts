@@ -544,6 +544,7 @@ export interface ValidateOutboundRealityClaimsInput {
       itemId: string;
       name?: string;
       placeId?: string;
+      containerId?: string;
       definitionRef?: string;
     }>;
   };
@@ -618,6 +619,18 @@ const PLACE_ALIAS_MAP: Record<string, string[]> = {
   "forest-station": ["林间无人站", "无人站"],
   "cat-cafe": ["街角猫咪咖啡馆", "猫咪咖啡馆", "猫咖"],
   "midnight-bakery": ["深夜面包房", "面包房"],
+  "corner-market": ["街角小市集", "小市集"],
+  "town-park": ["街角公园", "公园"],
+  "seaside-cafe": ["海边咖啡馆", "咖啡馆"],
+  "place-mxhq0052-d3c403": ["海边咖啡馆", "咖啡馆"],
+};
+
+const CONTAINER_ALIAS_MAP: Record<string, string[]> = {
+  "container:kitchen:fridge": ["厨房冰箱", "冰箱"],
+  "container:study:bookshelf": ["书房书架", "书架"],
+  "container:living:vase": ["客厅花瓶", "花瓶"],
+  "container:living:entry-rack": ["玄关收纳架", "玄关", "收纳架"],
+  "container:bookshop:new-releases": ["新书推荐架", "书架"],
 };
 
 const GENERIC_NON_PLACE_WORDS = new Set([
@@ -898,6 +911,16 @@ function textMatchesItem(text: string, itemText: string): boolean {
   ) {
     return true;
   }
+  if ((itemText.includes("三文鱼") || itemText.includes("salmon")) && (text.includes("三文鱼") || text.includes("salmon"))) return true;
+  if ((itemText.includes("牛奶") || itemText.includes("鲜奶") || itemText.includes("milk")) && (text.includes("牛奶") || text.includes("鲜奶") || text.includes("milk"))) return true;
+  if ((itemText.includes("乌龙") || itemText.includes("oolong")) && (text.includes("乌龙") || text.includes("oolong"))) return true;
+  if ((itemText.includes("牛角面包") || itemText.includes("可颂") || itemText.includes("croissant")) && (text.includes("牛角面包") || text.includes("可颂") || text.includes("croissant"))) return true;
+  if ((itemText.includes("热可可") || itemText.includes("可可") || itemText.includes("hot-cocoa")) && (text.includes("热可可") || text.includes("可可") || text.includes("hot-cocoa"))) return true;
+  if ((itemText.includes("草莓蛋糕") || itemText.includes("蛋糕") || itemText.includes("cake")) && (text.includes("草莓蛋糕") || text.includes("蛋糕") || text.includes("cake"))) return true;
+  if ((itemText.includes("洋甘菊") || itemText.includes("鲜花") || itemText.includes("chamomile")) && (text.includes("洋甘菊") || text.includes("鲜花") || text.includes("chamomile"))) return true;
+  if ((itemText.includes("海风散文集") || itemText.includes("seabreeze-essays")) && (text.includes("海风散文集") || text.includes("seabreeze-essays"))) return true;
+  if ((itemText.includes("冬夜星图手记") || itemText.includes("star-atlas-notes")) && (text.includes("冬夜星图手记") || text.includes("star-atlas-notes"))) return true;
+  if ((itemText.includes("植物与茶") || itemText.includes("botanical-tea")) && (text.includes("植物与茶") || text.includes("botanical-tea"))) return true;
   return false;
 }
 
@@ -961,8 +984,8 @@ function checkReadingClaims(
         if (WISH_OR_HYPOTHETICAL_RE.test(local) || FUTURE_INVITE_RE.test(local) ||
             /(?:想|打算|准备|可以|能|没|没有|并未|还未|未|别|不要|不敢|不确定|未确认|不能确认|不知|等我|等|要|希望|争取|你|他|她|对方|听说|据说)(?:我|自己|再|已经|也|刚刚?|把(?:这本|那本)?(?:书|短篇集|《[^》]+》))?$/.test(local) ||
             /^(?:的话|以后|之后|再|就|才能)/.test(after)) continue;
-        const subject = after.match(/^(?:了)?(?:这本|那本|一本|整本|那部|这部)?(?:《([^》]+)》|(短篇集|短篇书|短篇小说|书(?!信|评|店|桌|架|法|房)))/) ??
-          before.match(/(?:《([^》]+)》|(短篇集|短篇书|短篇小说|这本书|那本书|整本书))(?:我|已经|终于|刚刚?|也|都|又|才|昨天|今天|还在|给|早就|快要|快|就|一口气)*$/);
+        const subject = after.match(/^(?:了)?(?:这本|那本|一本|整本|那部|这部)?(?:《([^》]+)》|(海风散文集|冬夜星图手记|植物与茶|短篇集|短篇书|短篇小说|书(?!信|评|店|桌|架|法|房)))/) ??
+          before.match(/(?:《([^》]+)》|(海风散文集|冬夜星图手记|植物与茶|短篇集|短篇书|短篇小说|这本书|那本书|整本书))(?:我|已经|终于|刚刚?|也|都|又|才|昨天|今天|还在|给|早就|快要|快|就|一口气)*$/);
         const title = subject?.[1] ?? subject?.[2];
         const progress = /^(?:第)?[一二三四五六七八九十百千两几零〇\d]+(?:页|章|节|回|篇)/.test(after);
         const finished = verb[0].includes("完");
@@ -1074,11 +1097,56 @@ export function validateOutboundRealityClaims(
     return events.some((ev) => ev.kind !== "rest" && ev.kind !== "no_action");
   };
 
+  const itemNameById = new Map<string, string>();
+  for (const it of [...heldItems, ...placeItems]) {
+    if (it.itemId && it.name) itemNameById.set(it.itemId, it.name);
+  }
+  const evMatchesItemPhrase = (ev: EffectEvidence, itemPhrase: string): boolean => {
+    const mappedName = ev.itemId ? itemNameById.get(ev.itemId) : undefined;
+    return (
+      textMatchesItem(ev.targetRef || "", itemPhrase) ||
+      textMatchesItem(ev.itemId || "", itemPhrase) ||
+      textMatchesItem(ev.actionId || "", itemPhrase) ||
+      Boolean(mappedName && textMatchesItem(mappedName, itemPhrase))
+    );
+  };
+  const containerMatchesHint = (containerId: string | undefined, hint: string): boolean => {
+    if (!containerId) return false;
+    if (containerId.includes(hint) || hint.includes(containerId)) return true;
+    const aliases = CONTAINER_ALIAS_MAP[containerId];
+    return Boolean(aliases && aliases.some((a) => a.includes(hint) || hint.includes(a)));
+  };
+
   const isAtCurrentLocation = (placeCandidate: string): boolean => {
     const curLoc = input.snapshot?.currentLocation;
     if (!curLoc) return false;
     const names = authorized.placeIdToNames.get(curLoc.placeId) ?? [curLoc.name, curLoc.placeId];
     return names.some((n) => n.includes(placeCandidate) || placeCandidate.includes(n));
+  };
+
+  const isItemUseGrounded = (
+    itemPhrase: string,
+    expectedPrefixes: ReadonlyArray<string>,
+    allowRecent: boolean,
+  ): boolean => {
+    for (const ev of committedTurnEvidences) {
+      const prim = (ev.primitive || "").toLowerCase();
+      const act = (ev.actionId || "").toLowerCase();
+      const matchesPrim = expectedPrefixes.some((p) => prim === p || act.startsWith(`${p}:`));
+      if (matchesPrim && evMatchesItemPhrase(ev, itemPhrase)) {
+        return true;
+      }
+    }
+    const events = allowRecent ? [...todayEvents, ...recentEvents] : todayEvents;
+    for (const ev of events) {
+      if (ev.kind !== "item_used" && ev.kind !== "item_placed" && ev.kind !== "activity_completed") continue;
+      if (ev.kind === "item_placed" && !expectedPrefixes.includes("use:arrange_flower")) continue;
+      const sum = ev.summary || "";
+      if (textMatchesItem(sum, itemPhrase)) {
+        return true;
+      }
+    }
+    return false;
   };
 
   const isItemGrounded = (
@@ -1104,19 +1172,17 @@ export function validateOutboundRealityClaims(
             prim === "craft" ||
             act.startsWith("acquire:") ||
             act.startsWith("craft:")) &&
-          (textMatchesItem(ev.targetRef || "", itemPhrase) ||
-            textMatchesItem(ev.itemId || "", itemPhrase) ||
-            textMatchesItem(act, itemPhrase))
+          evMatchesItemPhrase(ev, itemPhrase)
         ) {
           return true;
         }
       } else if (verbKind === "place") {
         if (
           (prim === "place" || act.startsWith("place:")) &&
-          (textMatchesItem(ev.targetRef || "", itemPhrase) ||
-            textMatchesItem(ev.itemId || "", itemPhrase)) &&
+          evMatchesItemPhrase(ev, itemPhrase) &&
           (!targetPlaceHint ||
             matchesLocationOrTargetRef(ev, targetPlaceHint) ||
+            containerMatchesHint(ev.containerId, targetPlaceHint) ||
             (ev.locationId &&
               (authorized.placeIdToNames.get(ev.locationId) ?? []).some((n) =>
                 n.includes(targetPlaceHint),
@@ -1126,10 +1192,8 @@ export function validateOutboundRealityClaims(
         }
       } else if (verbKind === "hold") {
         if (
-          (prim === "take" || act.startsWith("take:")) &&
-          (textMatchesItem(ev.targetRef || "", itemPhrase) ||
-            textMatchesItem(ev.itemId || "", itemPhrase) ||
-            textMatchesItem(act, itemPhrase))
+          (prim === "take" || prim === "acquire" || act.startsWith("take:") || act.startsWith("acquire:")) &&
+          evMatchesItemPhrase(ev, itemPhrase)
         ) {
           const hasExplicitHeldSnapshot = Array.isArray(input.snapshot?.heldItems);
           const stillHeld =
@@ -1180,7 +1244,10 @@ export function validateOutboundRealityClaims(
         const pNames = matchingPlaceItem.placeId
           ? authorized.placeIdToNames.get(matchingPlaceItem.placeId) ?? [matchingPlaceItem.placeId]
           : [];
-        if (pNames.some((n) => n.includes(targetPlaceHint) || targetPlaceHint.includes(n))) {
+        if (
+          pNames.some((n) => n.includes(targetPlaceHint) || targetPlaceHint.includes(n)) ||
+          containerMatchesHint(matchingPlaceItem.containerId, targetPlaceHint)
+        ) {
           return true;
         }
       }
@@ -1316,7 +1383,7 @@ export function validateOutboundRealityClaims(
 
     // Skip further action/item checks if pure future invite without claiming active departure or completion
     const hasActiveDepartureOrDone =
-      /(?:已经|刚|刚刚|终于|正在|正前往|正在去|在路上|已到|买到|拿到|做好|放到|带到)/.test(clause);
+      /(?:已经|刚|刚刚|终于|正在|正前往|正在去|在路上|已到|买到|拿到|取得|取到|做好|放到|带到|吃掉|吃完|喝掉|喝完|插进|插好)/.test(clause);
     if (hasFutureInvite && !hasActiveDepartureOrDone) {
       continue;
     }
@@ -1325,7 +1392,7 @@ export function validateOutboundRealityClaims(
     let actionOrItemFlagged = false;
 
     const acquireRe =
-      /(?:已经|刚|刚刚|终于|顺便|顺手|去|在.{0,8})?(?:拿到|拿回|取到|取回|做好|煮好|煎好|烤好)(?:了|着|过)?([^\s，。！？；,!?\n]{1,16})/;
+      /(?:已经|刚|刚刚|终于|顺便|顺手|去|在.{0,8})?(?:拿到|拿回|取得|取到|取回|领到|剪了|剪到|采了|做好|煮好|煎好|烤好)(?:了|着|过)?([^\s，。！？；,!?\n]{1,16})/;
     const acqMatch = acquireRe.exec(clause);
     if (acqMatch) {
       const itemPhrase = cleanExtractedItem(acqMatch[1] || "");
@@ -1366,7 +1433,11 @@ export function validateOutboundRealityClaims(
             tense: "present",
           };
           claimsChecked.push(claim);
-          const grounded = !isBuying && isItemGrounded(itemPhrase, "hold", undefined, isPastDay);
+          const isEatingNow = holdMatch[0].includes("正在吃");
+          const grounded =
+            !isBuying &&
+            (isItemGrounded(itemPhrase, "hold", undefined, isPastDay) ||
+              (isEatingNow && isItemUseGrounded(itemPhrase, ["use:eat"], isPastDay)));
           if (!grounded) {
             violations.push({
               reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
@@ -1381,7 +1452,7 @@ export function validateOutboundRealityClaims(
 
     if (!actionOrItemFlagged) {
       const containerPresenceRe =
-        /(厨房|冰箱|袋子|手里|手上|桌上|书桌|阳台|客厅|房间)(?:里|上|中)?(?:有|放着|留着|备着|摆着|放了|多了)\s*([^\s，。！？；,!?\n]{1,16})/;
+        /(厨房|冰箱|书架|花瓶|玄关|袋子|手里|手上|桌上|书桌|阳台|客厅|房间)(?:里|上|中)?(?:有|放着|留着|备着|摆着|放了|多了|插着)\s*([^\s，。！？；,!?\n]{1,16})/;
       const cpMatch = containerPresenceRe.exec(clause);
       if (cpMatch) {
         const placeHint = cpMatch[1];
@@ -1430,6 +1501,64 @@ export function validateOutboundRealityClaims(
               reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
               claim,
               detail: `缺少放置/携带实证「${itemPhrase} -> ${targetPlace}」`,
+            });
+            actionOrItemFlagged = true;
+          }
+        }
+      }
+    }
+
+    if (!actionOrItemFlagged && !/[？?]$|(?:吗|么|没有)[呀呢啊]?$/.test(clause)) {
+      const GENERIC_CONSUMABLE_WORDS = new Set([
+        "饭", "早饭", "午饭", "晚饭", "夜宵", "水", "温水", "热水", "开水", "冷水",
+        "汤", "热汤", "药", "一口", "一点", "一些", "东西", "热的", "点心",
+      ]);
+      const consumeRe =
+        /(?:^|[，,；;。！？\s])(?:我)?(?:已经|刚|刚刚|刚才|正在|正|又|才)(?:(吃掉了?|吃完了?|吃了|吃过|品尝了?)|(喝掉了?|喝完了?|喝了|喝过|饮用了?))(?:了|过)?(?:一块|个|杯|盒|份|口)?([^\s，。！？；,!?\n]{1,16})/;
+      const cMatch = consumeRe.exec(clause);
+      if (cMatch && !/(?:记得|提醒|想|打算|准备|要|可以|能|没|别|不要|你|他|她)/.test(clause.slice(0, cMatch.index + 2))) {
+        const isEat = Boolean(cMatch[1]);
+        const itemPhrase = cleanExtractedItem(cMatch[3] || "");
+        if (itemPhrase && !GENERIC_NON_ITEM_WORDS.has(itemPhrase) && !GENERIC_CONSUMABLE_WORDS.has(itemPhrase)) {
+          const claim: UtteranceClaim = {
+            kind: "item_used",
+            textSpan: rawClause,
+            targetRef: itemPhrase,
+            tense: clause.includes("正在") ? "present" : "past",
+          };
+          claimsChecked.push(claim);
+          const prefixes = isEat ? ["use:eat"] : ["use:drink"];
+          if (!isItemUseGrounded(itemPhrase, prefixes, isPastDay)) {
+            violations.push({
+              reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+              claim,
+              detail: `缺少真实食用/饮用实证「${itemPhrase}」`,
+            });
+            actionOrItemFlagged = true;
+          }
+        }
+      }
+    }
+
+    if (!actionOrItemFlagged && !/[？?]$|(?:吗|么|没有)[呀呢啊]?$/.test(clause)) {
+      const flowerMatch =
+        /(?:已经|刚|刚刚|刚才)?(?:把)?([^\s，。！？；,!?\n]{1,14}?)(?:插进|插在|插到|插好了?)(?:了)?(?:客厅)?花瓶/.exec(clause) ??
+        /(?:已经|刚|刚刚|刚才)插好了?([^\s，。！？；,!?\n]{1,14})/.exec(clause);
+      if (flowerMatch && !/(?:想|打算|准备|要|可以|能|没|别|不要)/.test(clause.slice(0, flowerMatch.index + 2))) {
+        const itemPhrase = cleanExtractedItem(flowerMatch[1] || "");
+        if (itemPhrase && !GENERIC_NON_ITEM_WORDS.has(itemPhrase)) {
+          const claim: UtteranceClaim = {
+            kind: "item_used",
+            textSpan: rawClause,
+            targetRef: itemPhrase,
+            tense: "past",
+          };
+          claimsChecked.push(claim);
+          if (!isItemUseGrounded(itemPhrase, ["use:arrange_flower"], isPastDay)) {
+            violations.push({
+              reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+              claim,
+              detail: `缺少真实插花实证「${itemPhrase}」`,
             });
             actionOrItemFlagged = true;
           }

@@ -2030,6 +2030,8 @@ const POSTURE_LABELS: Record<string, string> = {
   meal: "享用暖餐中",
   snack: "品尝小点心",
   stretch: "舒展伸个懒腰",
+  arrange_flower: "插花装饰中",
+  acquire: "挑选采购中",
 };
 
 function mapActionToAnimationId(behaviorId: string, anchorAnim: string | null): string {
@@ -2054,6 +2056,8 @@ function mapActionToAnimationId(behaviorId: string, anchorAnim: string | null): 
   if (b.includes("walk") || b.includes("stroll")) return "walk";
   if (b.includes("sit") || b.includes("bench") || b.includes("watch_tv") || b === "resting") return "sit";
   if (b.includes("stretch") || b.includes("plant")) return "stretch";
+  if (b.includes("arrange_flower")) return "idle";
+  if (b.includes("acquire")) return "walk";
   if (b.includes("organizing") || b.includes("tidy")) return "idle";
   return "idle";
 }
@@ -2086,6 +2090,10 @@ function mapSnapshotPostureToBehavior(posture?: string, lastAction?: string): st
     if (lastAction === "action:wake_up") return "idle";
     if (lastAction === "action:stroll_square") return "walk";
     if (lastAction === "action:tidy_room") return "idle";
+    if (lastAction.startsWith("use:eat:")) return "meal";
+    if (lastAction.startsWith("use:drink:")) return "tea";
+    if (lastAction.startsWith("use:arrange_flower:")) return "arrange_flower";
+    if (lastAction.startsWith("acquire:")) return "acquire";
   }
   const p = (posture || "").toLowerCase();
   if (p === "reading") return "read";
@@ -2126,6 +2134,12 @@ export class WorldStageController {
     kitchen: "thumb-kitchen.png",
     "lighthouse-square": "thumb-lighthouse-square.png",
     bookshop: "thumb-bookshop.png",
+    "corner-market": "thumb-midnight-bakery.png",
+    "town-park": "thumb-garden.png",
+    "seaside-cafe": "thumb-cat-cafe.png",
+    "midnight-bakery": "thumb-midnight-bakery.png",
+    "meadow-greenhouse": "thumb-meadow-greenhouse.png",
+    "cat-cafe": "thumb-cat-cafe.png",
   };
   private characterThumb = "thumb-atori-pin.png";
   private userSelectedMap = false;
@@ -2537,7 +2551,7 @@ export class WorldStageController {
     const list = this.getMapList();
     const found = list.find((m) => m.id === this.viewedMapId);
     if (found) return found;
-    if (this.viewedMapId.startsWith("residence-")) {
+    if (this.viewedMapId) {
       return this.resolveMapForPlace(this.viewedMapId);
     }
     return list[0];
@@ -2548,10 +2562,10 @@ export class WorldStageController {
     const list = this.getMapList();
     const matched = list.find((m) => m.kernelPlaceId === normalized) || list.find((m) => m.id === placeId);
     if (matched) return matched;
+    const placeObj =
+      this.snapshot?.places?.find((pl) => pl.placeId === placeId) ||
+      this.overworldData?.overworld?.places?.find((pl) => pl.placeId === placeId);
     if (placeId.startsWith("residence-")) {
-      const placeObj =
-        this.snapshot?.places?.find((pl) => pl.placeId === placeId) ||
-        this.overworldData?.overworld?.places?.find((pl) => pl.placeId === placeId);
       if (!this.placeThumbs[placeId]) {
         this.placeThumbs[placeId] = "thumb-cottage.png";
       }
@@ -2562,6 +2576,28 @@ export class WorldStageController {
         label,
         shortLabel: label.slice(0, 12),
         icon: "🏡",
+      };
+    }
+    const knownMeta: Record<string, { icon: string; name: string }> = {
+      "corner-market": { icon: "🧺", name: "街角小市集" },
+      "town-park": { icon: "🌳", name: "街角公园" },
+      "seaside-cafe": { icon: "☕", name: "海边咖啡馆" },
+      "midnight-bakery": { icon: "🥐", name: "深夜面包房" },
+      "meadow-greenhouse": { icon: "🌻", name: "玻璃花房" },
+      "cat-cafe": { icon: "🐾", name: "巷尾猫咖" },
+      "forest-station": { icon: "🍂", name: "银杏旧电车站" },
+      "seaside-pier": { icon: "🌊", name: "海滨木栈道" },
+      "snow-observatory": { icon: "🏔️", name: "雪山观星台" },
+    };
+    const meta = knownMeta[placeId];
+    if (placeObj || meta) {
+      const label = placeObj?.name || meta?.name || placeId;
+      return {
+        id: placeId,
+        kernelPlaceId: placeId,
+        label,
+        shortLabel: label.slice(0, 12),
+        icon: meta?.icon || "🗺️",
       };
     }
     return list[0];
@@ -2685,7 +2721,7 @@ export class WorldStageController {
 
   private inferRegionIdForPlace(place: { placeId: string; regionId?: string }): string {
     if (place.regionId) return place.regionId;
-    if (place.placeId === "seaside-pier") return "coast";
+    if (place.placeId === "seaside-pier" || place.placeId === "seaside-cafe") return "coast";
     if (place.placeId === "snow-observatory") return "snow-mountain";
     if (place.placeId === "meadow-greenhouse") return "meadow";
     if (place.placeId === "forest-station") return "forest";
@@ -4004,7 +4040,7 @@ export class WorldStageController {
     else if (this.roomProps.curtainOpen === false) curtainFactor = 0.38;
 
     const lightDay = clamp01(day * curtainFactor);
-    const isOutdoorMap = Boolean(scene.isOutdoor) || this.viewedMapId === "garden" || this.viewedMapId === "lighthouse-square";
+    const isOutdoorMap = Boolean(scene.isOutdoor) || this.viewedMapId === "garden" || this.viewedMapId === "lighthouse-square" || this.viewedMapId === "town-park";
     const isIndoorLightsOff = !isOutdoorMap && !roomLit && (this.viewedMapId === "bedroom" || isNightPeriod || isDuskPeriod);
     const isBedroomLightsOff = isIndoorLightsOff;
     let ambientAlpha = 0.02;

@@ -75,6 +75,41 @@ const kernelStores = new Map<string, EmaBetaWorldKernelStore>();
 const WORLD_SCENE_MAP_ID_RE = /^[a-z0-9-]+$/;
 const WORLD_SCENE_FURNITURE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
+const WORLD_SCENE_TEMPLATE_FALLBACKS: Record<
+  string,
+  {
+    templateMapId: string;
+    defaultName: string;
+    icon: string;
+    thumb: string;
+    regionId: string;
+    isOutdoor?: boolean;
+  }
+> = {
+  "corner-market": {
+    templateMapId: "midnight-bakery",
+    defaultName: "街角小市集",
+    icon: "🧺",
+    thumb: "thumb-midnight-bakery.png",
+    regionId: "town",
+  },
+  "town-park": {
+    templateMapId: "garden",
+    defaultName: "街角公园",
+    icon: "🌳",
+    thumb: "thumb-garden.png",
+    regionId: "town",
+    isOutdoor: true,
+  },
+  "seaside-cafe": {
+    templateMapId: "cat-cafe",
+    defaultName: "海边咖啡馆",
+    icon: "☕",
+    thumb: "thumb-cat-cafe.png",
+    regionId: "coast",
+  },
+};
+
 export function resolveWorldAssetsRoot(): string | null {
   let dir = path.dirname(fileURLToPath(import.meta.url));
   for (let i = 0; i < 8; i++) {
@@ -781,7 +816,7 @@ export async function handleKernelWorldRoute(
         (body.proposalId && store.listProposals(safePid).some(p => p.proposalId === body.proposalId && p.suggestedActionId.startsWith("journey:")))) {
       return { status: 403, body: { ok: false, error: "RESERVED_JOURNEY_SCOPE" } };
     }
-    if (/^(observe|reserve|release|take|place|use):/.test(body.actionId.trim()) &&
+    if (/^(observe|reserve|release|take|place|use|acquire):/.test(body.actionId.trim()) &&
         (store.isKillSwitchDisabled("s5_reality_projection") || fs.existsSync(path.join(getAgentStateDir(safePid, globalCfg), ".ema_disabled")))) {
       return { status: 409, body: { ok: false, error: "ITEM_PROJECTION_DISABLED" } };
     }
@@ -1746,8 +1781,37 @@ export async function handleKernelWorldRoute(
       }
     }
 
-    const mapsIndex = { ...rawMapsIndex, maps: baseMaps };
+    for (const vp of visiblePlaces) {
+      const fb = WORLD_SCENE_TEMPLATE_FALLBACKS[vp.placeId];
+      if (!fb || baseMaps.some((m) => m.id === vp.placeId)) continue;
+      baseMaps.push({
+        id: vp.placeId,
+        kernelPlaceId: vp.placeId,
+        label: vp.name,
+        shortLabel: vp.name.slice(0, 12),
+        icon: fb.icon,
+        regionId: vp.regionId || fb.regionId,
+        unlocked: true,
+      });
+    }
+
     const matchedCustomPlace = Object.values(manifest.places).find((p) => p.mapId === mapId);
+    const requestedFallback = !matchedCustomPlace ? WORLD_SCENE_TEMPLATE_FALLBACKS[mapId] : undefined;
+    if (requestedFallback && !baseMaps.some((m) => m.id === mapId)) {
+      const dbPlace = store.getPlace(mapId);
+      const label = dbPlace?.name || requestedFallback.defaultName;
+      baseMaps.push({
+        id: mapId,
+        kernelPlaceId: mapId,
+        label,
+        shortLabel: label.slice(0, 12),
+        icon: requestedFallback.icon,
+        regionId: dbPlace?.regionId || requestedFallback.regionId,
+        unlocked: true,
+      });
+    }
+
+    const mapsIndex = { ...rawMapsIndex, maps: baseMaps };
     const residencePlace = mapId.startsWith("residence-") ? store.getPlace(mapId) : null;
 
     const allowedBuiltinIds = new Set(
@@ -1870,6 +1934,33 @@ export async function handleKernelWorldRoute(
           locked: true,
         });
       }
+    } else if (requestedFallback) {
+      const templateDir = path.join(realAssetsRoot, "maps", requestedFallback.templateMapId);
+      const scenePath = path.join(templateDir, "scene.json");
+      const backgroundPath = path.join(templateDir, "background.json");
+      if (!fs.existsSync(scenePath) || !fs.existsSync(backgroundPath)) {
+        return { status: 404, body: { ok: false, error: `Template '${requestedFallback.templateMapId}' not found.` } };
+      }
+      const realTemplateDir = fs.realpathSync(templateDir);
+      if (!realTemplateDir.startsWith(realAssetsRoot + path.sep)) {
+        return { status: 403, body: { ok: false, error: "Forbidden template directory." } };
+      }
+      const dbPlace = store.getPlace(mapId);
+      scene = readJsonFile<Record<string, unknown>>(scenePath);
+      scene.id = mapId;
+      scene.name = { zh: dbPlace?.name || requestedFallback.defaultName };
+      if (requestedFallback.isOutdoor !== undefined && scene.isOutdoor === undefined) {
+        scene.isOutdoor = requestedFallback.isOutdoor;
+      }
+      background = readJsonFile<Record<string, unknown>>(backgroundPath);
+      const furnitureIds = Array.isArray(scene.furniture) ? scene.furniture : [];
+      for (const fid of furnitureIds) {
+        if (typeof fid !== "string" || !WORLD_SCENE_FURNITURE_ID_RE.test(fid)) continue;
+        const fPath = path.join(templateDir, "furniture", `${fid}.json`);
+        if (fs.existsSync(fPath)) {
+          furniture.push(readJsonFile(fPath));
+        }
+      }
     } else {
       return { status: 404, body: { ok: false, error: `Map '${mapId}' not in index.` } };
     }
@@ -1878,7 +1969,7 @@ export async function handleKernelWorldRoute(
       residencePlace?.placeId ||
       matchedCustomPlace?.placeId ||
       baseMaps.find((m) => m.id === mapId)?.kernelPlaceId ||
-      "";
+      (requestedFallback ? mapId : "");
     for (const co of Object.values(manifest.objects)) {
       if (co.mapId === mapId || (targetKernelPlaceId && co.placeId === targetKernelPlaceId)) {
         furniture.push({
@@ -1950,6 +2041,9 @@ export async function handleKernelWorldRoute(
       "forest-station": "thumb-forest-station.png",
       "cat-cafe": "thumb-cat-cafe.png",
       "midnight-bakery": "thumb-midnight-bakery.png",
+      "corner-market": WORLD_SCENE_TEMPLATE_FALLBACKS["corner-market"].thumb,
+      "town-park": WORLD_SCENE_TEMPLATE_FALLBACKS["town-park"].thumb,
+      "seaside-cafe": WORLD_SCENE_TEMPLATE_FALLBACKS["seaside-cafe"].thumb,
       cottage: "thumb-cottage.png",
     };
     for (const vp of visiblePlaces) {
@@ -2399,6 +2493,9 @@ export async function handleKernelWorldRoute(
       "balcony": "garden",
       "lighthouse-square": "lighthouse-square",
       "bookshop": "bookshop",
+      "corner-market": "corner-market",
+      "town-park": "town-park",
+      "seaside-cafe": "seaside-cafe",
     };
     const customManifest = loadCustomWorldManifest(resolveCustomAssetsRoot(globalCfg));
     const resolvedMapId =

@@ -29,8 +29,43 @@ export function placeDescription(place: { placeId: string; description?: string 
 const useLabels = {
   "use:turn_on": "开启", "use:turn_off": "关闭", "use:sit": "坐下休息", "use:lie_down": "躺下休息",
   "use:cover": "盖上", "use:draw_water": "取水", "use:lift_cup": "举杯", "use:prepare": "整理备餐用具",
-  "use:wash_hands": "洗手", "use:wipe": "擦拭台面", "use:read": "阅读", take: "拿起", place: "放下",
+  "use:wash_hands": "洗手", "use:wipe": "擦拭台面", "use:read": "阅读",
+  "use:eat": "品尝享用", "use:drink": "饮用", "use:arrange_flower": "插花装饰",
+  take: "拿起", place: "放下", acquire: "获取/购买",
 };
+
+function placeSourcesSummary(snap: KernelSnapshot, placeId: string, local: boolean): string {
+  if (!local || !Array.isArray(snap.placeSources) || !snap.placeSources.length) return "";
+  const canAct = snap.presence.enabled && snap.presence.posture !== "sleeping";
+  const transitions = snap.opportunity.allowedTransitions ?? [];
+  const lines: string[] = [];
+  for (const src of snap.placeSources) {
+    if (src.placeId !== placeId || src.reasonCode === "SOURCE_DISABLED") continue;
+    const rawName = (src.displayName || src.itemName || "").trim();
+    if (!rawName) continue;
+    const name = escapeHtml(rawName);
+    let statusText = "";
+    if (src.reasonCode === "SOURCE_CLOSED" || !src.isOpen) {
+      statusText = "已打烊";
+    } else if (src.reasonCode === "SOURCE_SOLD_OUT" || src.remainingStock <= 0) {
+      statusText = "今日已售罄";
+    } else {
+      statusText = `余 ${src.remainingStock} 份，营业中`;
+    }
+    const canAcquire =
+      canAct &&
+      src.reasonCode === "OK" &&
+      transitions.some(
+        (t) =>
+          t.kind === "acquire" &&
+          t.actionId === `acquire:${src.sourceId}` &&
+          (t.targetLocationId === undefined || t.targetLocationId === placeId),
+      );
+    const choiceText = canAcquire ? ` · 角色可选：${useLabels.acquire}` : "";
+    lines.push(`<div class="meta-label" style="overflow-wrap:anywhere">供应 · ${name}（${statusText}）${choiceText}</div>`);
+  }
+  return lines.join("");
+}
 
 function readingSummary(context: KernelSnapshot["readingContext"]): string {
   if (typeof context?.lit !== "boolean") return "";
@@ -48,8 +83,10 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
   const local = !loc.isPrivate && !snap.places?.some(p => p.placeId === loc.placeId && p.isPrivate);
   const reading = local && snap.presence.enabled && snap.presence.posture !== "sleeping"
     ? readingSummary(snap.readingContext) : "";
+  const sources = placeSourcesSummary(snap, loc.placeId, local);
   if (!snap.heldItems && !snap.placeItems && !snap.itemObservations) {
-    return reading ? { personaId, placeId: loc.placeId, html: reading } : null;
+    const out = reading + sources;
+    return out ? { personaId, placeId: loc.placeId, html: out } : null;
   }
   const observations = new Map((snap.itemObservations ?? [])
     .filter(o => o.personaId === personaId).map(o => [o.targetRef, o]));
@@ -143,5 +180,5 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
   const html = lines.length
     ? `<details class="meta-label" style="overflow-wrap:anywhere"><summary style="cursor:pointer">${summary}</summary>${lines.map(line => `<div>${line}</div>`).join("")}</details>`
     : `<span class="meta-label">${summary}</span>`;
-  return { personaId, placeId: loc.placeId, html: reading + html };
+  return { personaId, placeId: loc.placeId, html: reading + sources + html };
 }

@@ -389,4 +389,159 @@ describe("S5 C03 · read-only authorized projections", () => {
       expect(init.method).toBeUndefined();
     }
   });
+
+  it("renders S5.5 Batch 1 consumable/flower labels, placeSources states, and new place map labels", async () => {
+    const bakery = "midnight-bakery";
+    const croissant: WorldItemProjection = {
+      ...book,
+      itemId: "item:acquired:croissant:1",
+      name: "牛角面包",
+      legacyObjectId: null,
+      allowedUses: ["observe", "take", "place", "use:eat"],
+    };
+    const cocoa: WorldItemProjection = {
+      ...book,
+      itemId: "item:acquired:cocoa:1",
+      name: "热可可",
+      legacyObjectId: null,
+      allowedUses: ["observe", "take", "place", "use:drink"],
+    };
+    const flower: WorldItemProjection = {
+      ...book,
+      itemId: "item:acquired:chamomile:1",
+      name: "洋甘菊鲜花",
+      legacyObjectId: null,
+      allowedUses: ["observe", "take", "place", "use:arrange_flower"],
+    };
+
+    const s = snapshot({
+      presence: {
+        personaId: "a",
+        currentLocationId: bakery,
+        posture: "idle",
+        enabled: true,
+        factToken: "bakery-1",
+        authorityEpoch: 1,
+        runtimeGeneration: 1,
+      },
+      opportunity: {
+        currentLocation: { placeId: bakery, name: "深夜面包房", description: "暖黄橱窗里摆着现烤牛角面包。" },
+        allowedTransitions: [
+          { kind: "use", actionId: `use:eat:${croissant.itemId}`, targetItemId: croissant.itemId, targetLocationId: bakery, label: "eat" },
+          { kind: "use", actionId: `use:drink:${cocoa.itemId}`, targetItemId: cocoa.itemId, targetLocationId: bakery, label: "drink" },
+          { kind: "use", actionId: `use:arrange_flower:${flower.itemId}`, targetItemId: flower.itemId, targetLocationId: bakery, label: "arrange" },
+          { kind: "acquire", actionId: "acquire:src:bakery:croissant", targetLocationId: bakery, label: "取得牛角面包" },
+        ],
+      },
+      placeItems: [
+        { ...croissant, placeId: bakery },
+        { ...cocoa, placeId: bakery },
+        { ...flower, placeId: bakery },
+      ],
+      placeSources: [
+        {
+          sourceId: "src:bakery:croissant",
+          placeId: bakery,
+          displayName: "牛角面包",
+          itemName: "牛角面包",
+          category: "food",
+          unit: "个",
+          servings: 1,
+          dailyQuota: 3,
+          remainingStock: 3,
+          opensHour: 18,
+          closesHour: 2,
+          isOpen: true,
+          reasonCode: "OK",
+          dayDate: "2026-12-16",
+          description: "酥脆牛角面包",
+        },
+        {
+          sourceId: "src:bakery:cocoa",
+          placeId: bakery,
+          displayName: "热可可",
+          itemName: "热可可",
+          category: "drink",
+          unit: "杯",
+          servings: 1,
+          dailyQuota: 2,
+          remainingStock: 0,
+          opensHour: 18,
+          closesHour: 2,
+          isOpen: true,
+          reasonCode: "SOURCE_SOLD_OUT",
+          dayDate: "2026-12-16",
+          description: "浓醇热可可",
+        },
+        {
+          sourceId: "src:market:salmon",
+          placeId: "corner-market",
+          displayName: "新鲜三文鱼",
+          itemName: "新鲜三文鱼",
+          category: "ingredient",
+          unit: "份",
+          servings: 1,
+          dailyQuota: 2,
+          remainingStock: 2,
+          opensHour: 7,
+          closesHour: 21,
+          isOpen: false,
+          reasonCode: "SOURCE_CLOSED",
+          dayDate: "2026-12-16",
+          description: "远程地点不应在此渲染",
+        },
+      ],
+    });
+
+    const rendered = items.itemView(s, "a")!.html;
+    expect(rendered).toContain("牛角面包 · 深夜面包房 · 角色可选：品尝享用");
+    expect(rendered).toContain("热可可 · 深夜面包房 · 角色可选：饮用");
+    expect(rendered).toContain("洋甘菊鲜花 · 深夜面包房 · 角色可选：插花装饰");
+    expect(rendered).toContain("供应 · 牛角面包（余 3 份，营业中） · 角色可选：获取/购买");
+    expect(rendered).toContain("供应 · 热可可（今日已售罄）");
+    expect(rendered).not.toMatch(/新鲜三文鱼|src:|item:|button|input|data-/);
+
+    // Closed shop status
+    s.placeSources = [
+      {
+        sourceId: "src:market:salmon",
+        placeId: "corner-market",
+        displayName: "新鲜三文鱼",
+        itemName: "新鲜三文鱼",
+        category: "ingredient",
+        unit: "份",
+        servings: 1,
+        dailyQuota: 2,
+        remainingStock: 2,
+        opensHour: 7,
+        closesHour: 21,
+        isOpen: false,
+        reasonCode: "SOURCE_CLOSED",
+        dayDate: "2026-12-16",
+        description: "街角小市集供应",
+      },
+    ];
+    s.presence.currentLocationId = "corner-market";
+    s.opportunity.currentLocation = { placeId: "corner-market", name: "街角小市集", description: "街角小市集" };
+    s.opportunity.allowedTransitions = [];
+    const closedRendered = items.itemView(s, "a")!.html;
+    expect(closedRendered).toContain("供应 · 新鲜三文鱼（已打烊）");
+    expect(closedRendered).not.toContain("获取/购买");
+
+    // WorldStageController resolves corner-market / town-park / seaside-cafe without falling back to living
+    const { WorldStageController } = await import("../workbenches/ema-beta/ui/src/world-stage.js");
+    const stage = new WorldStageController({ onInteractObject: vi.fn(), onMoveTo: vi.fn() }) as any;
+    stage.snapshot = snapshot({
+      places: [
+        { placeId: "home-living-room", name: "客厅", connections: ["lighthouse-square"], regionId: "town" },
+        { placeId: "lighthouse-square", name: "灯塔广场", connections: ["home-living-room", "corner-market", "town-park", "seaside-cafe"], regionId: "town" },
+        { placeId: "corner-market", name: "街角小市集", connections: ["lighthouse-square"], regionId: "town" },
+        { placeId: "town-park", name: "街角公园", connections: ["lighthouse-square"], regionId: "town" },
+        { placeId: "seaside-cafe", name: "海边咖啡馆", connections: ["lighthouse-square"], regionId: "coast" },
+      ],
+    });
+    expect(stage.resolveMapForPlace("corner-market")).toMatchObject({ id: "corner-market", kernelPlaceId: "corner-market", label: "街角小市集", icon: "🧺" });
+    expect(stage.resolveMapForPlace("town-park")).toMatchObject({ id: "town-park", kernelPlaceId: "town-park", label: "街角公园", icon: "🌳" });
+    expect(stage.resolveMapForPlace("seaside-cafe")).toMatchObject({ id: "seaside-cafe", kernelPlaceId: "seaside-cafe", label: "海边咖啡馆", icon: "☕" });
+  });
 });

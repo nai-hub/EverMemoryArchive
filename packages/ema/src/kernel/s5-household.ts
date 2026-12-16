@@ -19,6 +19,9 @@ const FUNCTIONS = {
   prepare: "在{物}上整理备餐用具",
   wash_hands: "在{物}洗手",
   wipe: "使用{物}擦拭台面",
+  eat: "品尝{物}",
+  drink: "饮用{物}",
+  arrange_flower: "将{物}插瓶赏花",
   turn_on: "打开{物}",
   turn_off: "关闭{物}",
 };
@@ -176,11 +179,19 @@ export function itemFunction(item: WorldItemProjection, primitive: string) {
   if (!primitive.startsWith("use:") || !item.allowedUses.includes(primitive)) return;
   const key = primitive.slice(4) as ItemFunction;
   if (!Object.hasOwn(FUNCTIONS, key)) return;
+  const consumable = key === "eat" || key === "drink";
+  if (consumable && (item.lifecycle !== "active" || item.quantity <= 0)) return;
   const power = key === "turn_on" || key === "turn_off" ? key === "turn_on" : undefined;
   if (power !== undefined && item.meta.powered !== !power) return;
   const posture: ActorPosture =
-    key === "sit" || key === "lie_down" || key === "cover" ? "resting" : "idle";
+    key === "sit" || key === "lie_down" || key === "cover"
+      ? "resting"
+      : key === "arrange_flower"
+        ? "organizing"
+        : "idle";
   return {
+    key,
+    consumable,
     label: FUNCTIONS[key].replace("{物}", () => `「${item.name}」`),
     posture,
     meta: power === undefined ? item.meta : { ...item.meta, powered: power },

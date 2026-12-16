@@ -95,6 +95,82 @@ it("separates offline migration from workbench views and advances only an accept
       { itemId: "item:short-story-book", placeId: "balcony" },
     ]);
     expect(store.listItemLedger().filter((row) => row.primitive === "use:read")).toHaveLength(1);
+
+    // S5.5 Batch 1: template fallback scenes & acquire intent gates
+    const marketSceneBefore = await request("/kernel/world-scene?map=corner-market");
+    expect(marketSceneBefore.scene.id).toBe("corner-market");
+    expect(marketSceneBefore.scene.name.zh).toBe("街角小市集");
+    expect(marketSceneBefore.placeThumbs["corner-market"]).toBeTruthy();
+
+    const parkSceneBefore = await request("/kernel/world-scene?map=town-park");
+    expect(parkSceneBefore.scene.id).toBe("town-park");
+    expect(parkSceneBefore.scene.name.zh).toBe("街角公园");
+    expect(parkSceneBefore.placeThumbs["town-park"]).toBeTruthy();
+
+    const batch1 = store.installAbundanceBatch1({ personaId: id, dryRun: false });
+    expect(batch1.applied).toBe(true);
+
+    const marketScene = await request(`/kernel/world-scene?map=corner-market&personaId=${id}`);
+    expect(marketScene.scene.id).toBe("corner-market");
+    expect(marketScene.scene.name.zh).toBe("街角小市集");
+    expect(marketScene.mapsIndex.maps.some((m: { id: string }) => m.id === "corner-market")).toBe(true);
+
+    const parkScene = await request(`/kernel/world-scene?map=town-park&personaId=${id}`);
+    expect(parkScene.scene.id).toBe("town-park");
+    expect(parkScene.scene.name.zh).toBe("街角公园");
+    expect(parkScene.mapsIndex.maps.some((m: { id: string }) => m.id === "town-park")).toBe(true);
+
+    const cafeScene = await request(`/kernel/world-scene?map=seaside-cafe&personaId=${id}`);
+    expect(cafeScene.scene.id).toBe("seaside-cafe");
+    expect(cafeScene.scene.name.zh).toBe("海边咖啡馆");
+
+    const moved = await request("/kernel/move-to", { id, targetLocationId: "corner-market" });
+    expect(moved.snapshot.presence.currentLocationId).toBe("corner-market");
+    expect(moved.snapshot.placeSources.some((s: { sourceId: string }) => s.sourceId === "src:market:salmon")).toBe(true);
+
+    // Kill switch gates for acquire:<sourceId>
+    store.setKillSwitch("s5_reality_projection", true);
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: "acquire:src:market:salmon",
+        targetLocationId: "corner-market",
+        expectedFactToken: moved.snapshot.presence.factToken,
+        expectedGeneration: moved.snapshot.presence.runtimeGeneration,
+        idempotencyKey: "acquire-blocked-proj",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_reality_projection", false);
+    store.setKillSwitch("s5_item_writes", true);
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: "acquire:src:market:salmon",
+        targetLocationId: "corner-market",
+        expectedFactToken: moved.snapshot.presence.factToken,
+        expectedGeneration: moved.snapshot.presence.runtimeGeneration,
+        idempotencyKey: "acquire-blocked-writes",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_item_writes", false);
+
+    const acquired = await request("/kernel/intent", {
+      id,
+      actionId: "acquire:src:market:salmon",
+      targetLocationId: "corner-market",
+      expectedFactToken: moved.snapshot.presence.factToken,
+      expectedGeneration: moved.snapshot.presence.runtimeGeneration,
+      idempotencyKey: "acquire-salmon-1",
+    });
+    expect(acquired.receipt.accepted).toBe(true);
+    expect(acquired.snapshot.heldItems.some((it: { name: string }) => it.name === "新鲜三文鱼")).toBe(true);
+    expect(
+      acquired.snapshot.placeSources.find((s: { sourceId: string }) => s.sourceId === "src:market:salmon")?.remainingStock,
+    ).toBe(1);
   } finally {
     vi.useRealTimers();
     closeAllKernelStores();
