@@ -7,7 +7,7 @@
       "path": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
       "status": "canonical",
       "owner": "ema_leader",
-      "purpose": "v2.8 唯一产品开发计划：对齐产品核心理念，收敛 S5 G1 验收并定义 S6–S10 演进边界"
+      "purpose": "v2.9 唯一产品开发计划：前置 S5.5 世界丰度与日常物质底座，随后推进 S6–S10"
     },
     {
       "path": "docs/project/STATUS.md",
@@ -955,6 +955,12 @@
       "status": "reference",
       "owner": "ema_qa",
       "purpose": "S5 P03 v2 增补，36 项隔离验收范围与 G2 阻断条件，非验收结果"
+    },
+    {
+      "path": "docs/project/S5_5_EXECUTION_PLAN.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "S5.5（W4-Core）世界丰度与日常物质底座执行台账（Batch 1 与 Batch 2）"
     }
   ]
 }

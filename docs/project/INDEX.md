@@ -1,10 +1,11 @@
 # EMA 项目文档索引
 
-机器可读状态与归档 hash 位于 [`document-registry.json`](./document-registry.json)。当前产品范围和开发顺序仅以 `EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.8（仓库根目录；2026-12-16 生效，对齐 `产品核心理念.md` 并收敛 S5 G1 验收）。该计划确立“可信世界提供现实、LLM 角色形成意志、确定性内核提交经历”的唯一架构。
+机器可读状态与归档 hash 位于 [`document-registry.json`](./document-registry.json)。当前产品范围和开发顺序仅以 `EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.9（仓库根目录；2026-12-16 生效，前置 S5.5 世界丰度与日常物质底座）。该计划确立“可信世界提供现实、LLM 角色形成意志、确定性内核提交经历”的唯一架构。
 
 ## 当前治理
 
 - [项目状态](./STATUS.md) — `penguin_ema` 分支已上线 `@local/ema-beta` `v0.7.10`；S5 G1 隔离工程收口已完成并获独立 QA GO（P0/P1=0），G2/正式上线另批
+- [S5.5 执行台账](./S5_5_EXECUTION_PLAN.md) — W4-Core 世界丰度与日常物质底座（Batch 1：功能地点/容器/有限获取与消耗品/多本书；Batch 2：穿戴与简餐配方）
 - [S5 执行台账](./S5_EXECUTION_PLAN.md) — A–D、H、E 交付与收敛指南（[§12 收敛工作指南](./S5_EXECUTION_PLAN.md#s5-converged-r4)）
 - [S5 家庭因果契约](../contracts/s5/household-continuity-v2.md) · [P03 v2 验收增补](../quality/s5-acceptance-plan-v2.md) — H/E 判据参考（已收敛并入 v2.8）
 - [S5 验收预案](../quality/s5-acceptance-plan.md) — v2.8 收敛版 S5 G1 验收规范
