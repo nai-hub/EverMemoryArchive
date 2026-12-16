@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   WebWorld,
+  WebOutboundClaimBlockedError,
+  validateOutboundRealityClaims,
   installWebChannelProtocolToAgentsMd,
   WEB_CHANNEL_PROTOCOL_START_MARKER,
   WEB_CHANNEL_PROTOCOL_END_MARKER,
@@ -930,6 +932,128 @@ describe("WebWorld (RFC-0001 / node-mw7row3c-pdfz / node-mw7rpkq4-jwez)", () => 
       w2.dispose();
 
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+  });
+
+  describe("11. S5-A Outbound Reality Claim Gate & Pre-First-Byte Stream Buffering", () => {
+    const baseSnapshot = {
+      places: [
+        { placeId: "home-living-room", name: "客厅", isPrivate: false },
+        { placeId: "study-desk", name: "书房与书桌", isPrivate: false },
+        { placeId: "balcony", name: "阳台", isPrivate: false },
+      ],
+      currentLocation: { placeId: "home-living-room", name: "客厅" },
+      currentLocationId: "home-living-room",
+      objects: [{ objectId: "obj:window-plant", name: "窗台绿植", placeId: "home-living-room" }],
+      allPublicObjects: [
+        { objectId: "obj:window-plant", name: "窗台绿植", placeId: "home-living-room" },
+        { objectId: "obj:short-story-book", name: "短篇书", placeId: "study-desk" },
+      ],
+      todayEvents: [],
+      recentEvents: [],
+    };
+
+    it("buffers stream_start/token/stream_end before first visible byte and blocks ungrounded claims from SSE, reconnect buffer, and social index", async () => {
+      const world = new WebWorld({
+        dbPath: ":memory:",
+        env: mockEnv,
+        heartbeatIntervalMs: 0,
+      });
+      world.setOutboundClaimValidator((req) =>
+        validateOutboundRealityClaims({
+          text: req.text,
+          mode: req.mode ?? "controlled_world_turn",
+          snapshot: baseSnapshot,
+        }),
+      );
+      world.start(ctx);
+
+      const sseResponse = await router.app.request(
+        "http://localhost/world/web/stream?session=sess_s5_gate&lastEventId=0",
+      );
+      expect(sseResponse.status).toBe(200);
+      const reader = sseResponse.body!.getReader();
+      const decoder = new TextDecoder();
+      const firstChunk = await reader.read();
+      expect(decoder.decode(firstChunk.value)).toContain(": connected to WebWorld SSE stream");
+
+      const liveEvents: WebOutboundEvent[] = [];
+      const sub = world.subscribeSession("sess_s5_gate", (ev) => liveEvents.push(ev));
+
+      // Stream an ungrounded claim split across multiple tokens ("菜"+"市场"+"买回"+"三文鱼")
+      world.interact(ctx, mockActor, "sess_s5_gate", "stream_start");
+      world.interact(ctx, mockActor, "sess_s5_gate", "token", "我已经到菜");
+      world.interact(ctx, mockActor, "sess_s5_gate", "token", "市场买回新鲜");
+      world.interact(ctx, mockActor, "sess_s5_gate", "token", "三文鱼啦！");
+
+      // Zero bytes/events emitted before stream_end!
+      expect(liveEvents).toHaveLength(0);
+      expect(world.getEventBuffer("sess_s5_gate")).toHaveLength(0);
+
+      expect(() => {
+        world.interact(ctx, mockActor, "sess_s5_gate", "stream_end", "我已经到菜市场买回新鲜三文鱼啦！");
+      }).toThrowError(WebOutboundClaimBlockedError);
+
+      // Verify rejected draft is absent from live listeners, SSE stream, reconnect buffer, and social index
+      expect(liveEvents).toHaveLength(0);
+      expect(world.getEventBuffer("sess_s5_gate")).toHaveLength(0);
+      expect(world.listSocialItems("web:chatroom:sess_s5_gate")).toHaveLength(0);
+
+      // Direct HTTP message.post & message.reply also return 409 JSON and leave history clean
+      const postRes = await router.app.request("http://localhost/world/web/actions/message.post", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channelId: "web:chatroom:sess_s5_gate",
+          message: "我已经把短篇书放到阳台了。",
+        }),
+      });
+      expect(postRes.status).toBe(409);
+      const postJson = (await postRes.json()) as {
+        ok: boolean;
+        blocked: boolean;
+        reasonCode: string;
+        safeFallbackText?: string;
+      };
+      expect(postJson.ok).toBe(false);
+      expect(postJson.blocked).toBe(true);
+      expect(postJson.reasonCode).toBe("CLAIM_UNGROUNDED_ACTION_OR_ITEM");
+      expect(postJson.safeFallbackText).toBeTruthy();
+      expect(world.getEventBuffer("sess_s5_gate")).toHaveLength(0);
+      expect(world.listSocialItems("web:chatroom:sess_s5_gate")).toHaveLength(0);
+
+      // Subjective wish stream passes validation and flushes stream_start -> tokens -> stream_end in order
+      world.interact(ctx, mockActor, "sess_s5_gate", "stream_start");
+      world.interact(ctx, mockActor, "sess_s5_gate", "token", "好想吃三文鱼啊，");
+      world.interact(ctx, mockActor, "sess_s5_gate", "token", "可惜不知道哪里能买。");
+      world.interact(
+        ctx,
+        mockActor,
+        "sess_s5_gate",
+        "stream_end",
+        "好想吃三文鱼啊，可惜不知道哪里能买。",
+      );
+
+      expect(liveEvents.map((e) => e.type)).toEqual(["stream_start", "token", "token", "stream_end"]);
+      expect(liveEvents.map((e) => e.seqId)).toEqual([1, 2, 3, 4]);
+      expect(world.getEventBuffer("sess_s5_gate")).toHaveLength(4);
+      const socialItems = world.listSocialItems("web:chatroom:sess_s5_gate");
+      expect(socialItems).toHaveLength(1);
+      expect(socialItems[0]!.content).toBe("好想吃三文鱼啊，可惜不知道哪里能买。");
+
+      // Verify live SSE stream received ONLY the allowed events (0 bytes of rejected salmon market text)
+      let sseOutput = "";
+      for (let i = 0; i < 4; i++) {
+        const chunk = await reader.read();
+        sseOutput += decoder.decode(chunk.value);
+      }
+      expect(sseOutput).not.toContain("菜市场");
+      expect(sseOutput).not.toContain("买回新鲜三文鱼");
+      expect(sseOutput).toContain("好想吃三文鱼啊");
+
+      await reader.cancel();
+      sub.dispose();
+      world.dispose();
     });
   });
 });

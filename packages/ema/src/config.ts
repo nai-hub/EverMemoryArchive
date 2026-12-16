@@ -360,6 +360,9 @@ export function updateEmaBudgetConfig(
     const existing = parseBudgetConfig(rawToml.budget);
     const next = validateBudgetPolicyConfig({ ...(existing || {}), ...patch });
     rawToml.budget = {
+      model_calls_enabled: next.modelCallsEnabled,
+      max_model_submissions_per_day: next.maxModelSubmissionsPerDay,
+      max_model_submissions_per_month: next.maxModelSubmissionsPerMonth,
       mode: next.mode,
       time_zone: next.timeZone,
       essential_daily_warn_usd: next.essentialDailyWarnUsd,
@@ -392,6 +395,10 @@ function parseBudgetConfig(raw: unknown): EmaBudgetPolicyConfig | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   const out: Partial<EmaBudgetPolicyConfig> = {};
+  // Do not silently turn a malformed explicit stop or zero cap into a default allowance.
+  if ("model_calls_enabled" in r) out.modelCallsEnabled = r.model_calls_enabled as boolean;
+  if ("max_model_submissions_per_day" in r) out.maxModelSubmissionsPerDay = r.max_model_submissions_per_day as number;
+  if ("max_model_submissions_per_month" in r) out.maxModelSubmissionsPerMonth = r.max_model_submissions_per_month as number;
   if (typeof r.mode === "string") out.mode = r.mode as EmaBudgetPolicyConfig["mode"];
   if (typeof r.time_zone === "string") out.timeZone = r.time_zone;
   if (typeof r.essential_daily_warn_usd === "number") out.essentialDailyWarnUsd = r.essential_daily_warn_usd;

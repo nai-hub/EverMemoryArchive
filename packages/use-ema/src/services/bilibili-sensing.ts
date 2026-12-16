@@ -227,6 +227,7 @@ export async function runBilibiliSensingTurn(
     let title = "";
     let author = "";
     let summary = "";
+    let cached = false;
     let evidenceTier: BilibiliEvidenceTier =
       effectiveAction === "browse"
         ? "title_only"
@@ -417,6 +418,7 @@ export async function runBilibiliSensingTurn(
         title = String(meta?.title || inner?.title || title || bvid).trim();
         author = String(meta?.author || inner?.author || author || "未知UP主").trim();
 
+        cached = inner?.cached === true;
         const returnedModality = String(inner?.modality || "");
         if (returnedModality === "frames") {
           evidenceTier = "frames";
@@ -444,7 +446,7 @@ export async function runBilibiliSensingTurn(
       }
     }
 
-    if (ledger && (evidenceTier === "frames" || evidenceTier === "audio_clip")) {
+    if (!cached && ledger && (evidenceTier === "frames" || evidenceTier === "audio_clip")) {
       const modality: EmaMediaModality =
         evidenceTier === "frames" ? "frames" : "audio_clip";
       const alreadyRecorded = ledger

@@ -1,3 +1,4 @@
+import { bindBudgetFixture } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -132,6 +133,7 @@ describe("Daily AI-Illustrated Journal & Evening QQ Auto-Share", () => {
         error: null,
       }),
     };
+    bindBudgetFixture(host.run!);
 
     const app = createEmaBetaRoutes({ dataRoot, worldHub, host });
     return { dataRoot, globalCfg, worldHub, host, hostCalls, postedMessages, app };
@@ -237,7 +239,9 @@ describe("Daily AI-Illustrated Journal & Evening QQ Auto-Share", () => {
 
     // Verify 1 LLM call, 1 t2i call, 1 QQ message with Base64 PNG attachment + proactive=true
     expect(hostCalls).toHaveLength(1);
-    expect(hostCalls[0]).toContain("给窗台绿植浇水时发现新芽");
+    // A journal may cite the committed interaction, never promote its free-text note to an observation.
+    expect(hostCalls[0]).toContain("与「窗台绿植」互动");
+    expect(hostCalls[0]).not.toContain("给窗台绿植浇水时发现新芽");
     expect(t2iCalls).toHaveLength(1);
     expect(t2iCalls[0]?.aspectRatio).toBe("1:1");
     expect(postedMessages).toHaveLength(1);
@@ -531,7 +535,7 @@ describe("Daily AI-Illustrated Journal & Evening QQ Auto-Share", () => {
     expect(postedMessages).toHaveLength(1);
   });
 
-  it("delivers daily journal via triggerDailyJournalShare even after 6 daytime textAttempts are exhausted", async () => {
+  it("refuses a forced journal before text, image or delivery after 6 daytime textAttempts", async () => {
     const { todayDate, time2200Cst } = getTodayCstAnchors();
     const { globalCfg, worldHub, host, postedMessages, app } = setupTestEnv();
     let t2iCalls = 0;
@@ -577,7 +581,7 @@ describe("Daily AI-Illustrated Journal & Evening QQ Auto-Share", () => {
     expect(daytimePro.allowed).toBe(false);
     expect(daytimePro.reasonCode).toBe("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
 
-    // Trigger "立即生成并分享到 QQ" (triggerDailyJournalShare) -> MUST succeed!
+    // Force only overrides the schedule, never the shared budget.
     const res = await triggerDailyJournalShare("atori", {
       globalCfg,
       personasDir: globalCfg.personasDir,
@@ -588,10 +592,12 @@ describe("Daily AI-Illustrated Journal & Evening QQ Auto-Share", () => {
       nowMs: time2200Cst,
       trigger: "manual_test",
     });
-    expect(res.status).toBe("delivered");
-    expect(res.journal?.status).toBe("delivered");
-    expect(t2iCalls).toBe(1);
-    expect(postedMessages).toHaveLength(1);
+    expect(res.status).toBe("abstained");
+    expect(res.reason).toContain("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
+    expect(res.journal?.status).toBe("skipped");
+    expect(store.getDailyBudgetTotal(todayDate, "actor:atori")?.textAttempts).toBe(6);
+    expect(t2iCalls).toBe(0);
+    expect(postedMessages).toHaveLength(0);
   });
 
   it("supports POST /kernel/topology connect, disconnect, positions clamping, resetLayout, move verification, and strict 400/403/404 validation", async () => {

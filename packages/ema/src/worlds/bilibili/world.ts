@@ -36,6 +36,7 @@
  *    - Endpoints mounted on SimpleEmaRouter under `/world/bilibili/*` and `/world/bilibili`
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
@@ -68,10 +69,12 @@ import {
   watchBilibiliVideoFramesViaBrowser,
   type BilibiliInspectResult,
   type BilibiliMediaSenseResult,
+  callMmspMultimodalSense,
   type MmspSenseCallInput,
   type MmspSenseCallOutput,
 } from "./media-sense.js";
 import {
+  KNOWN_MODEL_PRICING,
   authorizeBudgetSpend,
   DEFAULT_BUDGET_POLICY,
   estimateMediaSenseCostUsd,
@@ -246,6 +249,25 @@ export class BilibiliWorld extends EmaWorld {
   private videoInspector = inspectBilibiliVideoViaBrowser;
   private videoWatcher = watchBilibiliVideoFramesViaBrowser;
   private videoListener = listenBilibiliVideoAudioViaBrowser;
+
+  private fencedSenseCaller(ledger: EmaBudgetLedger, policy: EmaBudgetPolicyConfig) {
+    const runtime = this.budgetRuntime;
+    const send = runtime?.senseCaller ?? callMmspMultimodalSense;
+    const expected = JSON.stringify(policy);
+    const reservedAt = ledger.now();
+    let dispatched = false;
+    return (input: MmspSenseCallInput) => {
+      // Browser/media preparation is asynchronous. Recheck policy, accounting
+      // day and account identity at the last local boundary, not after billing.
+      const day = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: policy.timeZone }).format(ms);
+      if (dispatched || !runtime || runtime !== this.budgetRuntime || runtime.getLedger() !== ledger ||
+          JSON.stringify(runtime.getPolicy()) !== expected || day(reservedAt) !== day(ledger.now())) {
+        throw new Error("BUDGET_MEDIA_SUBMISSION_REVOKED");
+      }
+      dispatched = true;
+      return send(input);
+    };
+  }
 
   attachBudgetRuntime(runtime: {
     getLedger: () => EmaBudgetLedger | null;
@@ -1546,7 +1568,9 @@ export class BilibiliWorld extends EmaWorld {
       frameCount,
     });
 
-    if (ledger) {
+    if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+    let reservationId: string;
+    {
       const cached = ledger.getCachedMediaSense("bilibili", bvid, "frames");
       if (cached) {
         return {
@@ -1554,21 +1578,29 @@ export class BilibiliWorld extends EmaWorld {
           cached: true,
         };
       }
-      const decision = authorizeBudgetSpend(
-        {
-          track,
-          category: track === "essential" ? "user_media_watch" : "world_watch_frames",
-          world: "bilibili",
-          itemId: bvid,
-          modality: "frames",
-          estimatedUsd: estUsd,
-          frameCount,
-          trigger,
-        },
-        policy,
-        ledger,
-      );
-      if (!decision.allow) {
+      if (!["penguin-go", "google"].includes(policy.visionProvider) || !Object.hasOwn(KNOWN_MODEL_PRICING, policy.visionModel)) throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+      // A media estimate is not an enforceable provider ceiling. A cached
+      // observation is free; on an autonomous miss never invoke the browser
+      // model or consume a ticket for an unbounded execution.
+      const preview = authorizeBudgetSpend({
+        track, category: "world_watch_frames", world: "bilibili", itemId: bvid,
+        modality: "frames", estimatedUsd: estUsd, frameCount, trigger,
+      }, policy, ledger);
+      const decision: BudgetAuthorizationDecision & { reservationId?: string } = track === "leisure"
+        ? (!preview.allow ? preview : { allow: false, reason: "media_bound_unavailable", estimatedUsd: estUsd })
+        : ledger.reserveProviderSubmission({
+        track,
+        category: track === "essential" ? "user_media_watch" : "world_watch_frames",
+        world: "bilibili",
+        itemId: bvid,
+        modality: "frames",
+        attemptKey: `bilibili:${randomUUID()}`, policy, readPolicy: this.budgetRuntime?.getPolicy,
+        model: policy.visionModel, provider: policy.visionProvider,
+        summary: "B站媒体感知", maxCostMicros: Math.ceil(estUsd * 1e6),
+        frameCount,
+        trigger,
+      });
+      if (!decision.allow || !decision.reservationId) {
         let approvalRequestId: string | undefined;
         if (decision.canRequestApproval || decision.requiresApproval) {
           const req = ledger.createApprovalRequest({
@@ -1597,6 +1629,7 @@ export class BilibiliWorld extends EmaWorld {
           message: `Watch frames blocked by budget policy (${decision.reason}); degraded to L1 inspect.`,
         };
       }
+      reservationId = decision.reservationId;
     }
 
     const res = await this.videoWatcher({
@@ -1606,11 +1639,14 @@ export class BilibiliWorld extends EmaWorld {
       provider: policy.visionProvider,
       model: policy.visionModel,
       projectConfigPath: this.budgetRuntime?.projectConfigPath,
-      senseCaller: this.budgetRuntime?.senseCaller,
+      senseCaller: this.fencedSenseCaller(ledger, policy),
     });
 
     if (res.success && ledger) {
-      ledger.consumeActiveApproval("bilibili", bvid, "frames");
+      ledger.settleProviderSubmission(reservationId, {
+        costMicros: Math.ceil((res.costUsd || estUsd) * 1e6), promptTokens: res.promptTokens ?? 0,
+        responseTokens: res.responseTokens ?? 0,
+      });
       ledger.putCachedMediaSense({
         world: "bilibili",
         itemId: bvid,
@@ -1619,21 +1655,6 @@ export class BilibiliWorld extends EmaWorld {
         model: res.model,
         costUsd: res.costUsd,
         payload: res as unknown as Record<string, unknown>,
-      });
-      ledger.recordSpend({
-        track,
-        category: track === "essential" ? "user_media_watch" : "world_watch_frames",
-        world: "bilibili",
-        itemId: bvid,
-        modality: "frames",
-        provider: res.provider,
-        model: res.model,
-        promptTokens: res.promptTokens,
-        responseTokens: res.responseTokens,
-        frameCount: res.frameCount,
-        costUsd: res.costUsd ?? estUsd,
-        summary: `看B站关键帧(${res.frameCount}帧)：${res.metadata?.title || bvid}`,
-        trigger,
       });
     }
     return res;
@@ -1688,7 +1709,9 @@ export class BilibiliWorld extends EmaWorld {
       audioSeconds: clipSeconds,
     });
 
-    if (ledger) {
+    if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+    let reservationId: string;
+    {
       const cached = ledger.getCachedMediaSense("bilibili", bvid, modality);
       if (cached) {
         return {
@@ -1696,26 +1719,34 @@ export class BilibiliWorld extends EmaWorld {
           cached: true,
         };
       }
-      const decision = authorizeBudgetSpend(
-        {
-          track,
-          category:
-            track === "essential"
-              ? "user_media_listen"
-              : modality === "audio_full"
-                ? "world_listen_full"
-                : "world_listen_clip",
-          world: "bilibili",
-          itemId: bvid,
-          modality,
-          estimatedUsd: estUsd,
-          audioSeconds: clipSeconds,
-          trigger,
-        },
-        policy,
-        ledger,
-      );
-      if (!decision.allow) {
+      if (!["penguin-go", "google"].includes(policy.audioProvider) || !Object.hasOwn(KNOWN_MODEL_PRICING, policy.audioModel)) throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+      // A media estimate is not an enforceable provider ceiling. A cached
+      // observation is free; on an autonomous miss never invoke the browser
+      // model or consume a ticket for an unbounded execution.
+      const preview = authorizeBudgetSpend({
+        track, category: modality === "audio_full" ? "world_listen_full" : "world_listen_clip", world: "bilibili", itemId: bvid,
+        modality: modality, estimatedUsd: estUsd, audioSeconds: clipSeconds, trigger,
+      }, policy, ledger);
+      const decision: BudgetAuthorizationDecision & { reservationId?: string } = track === "leisure"
+        ? (!preview.allow ? preview : { allow: false, reason: "media_bound_unavailable", estimatedUsd: estUsd })
+        : ledger.reserveProviderSubmission({
+        track,
+        category:
+          track === "essential"
+            ? "user_media_listen"
+            : modality === "audio_full"
+              ? "world_listen_full"
+              : "world_listen_clip",
+        world: "bilibili",
+        itemId: bvid,
+        modality,
+        attemptKey: `bilibili:${randomUUID()}`, policy, readPolicy: this.budgetRuntime?.getPolicy,
+        model: policy.audioModel, provider: policy.audioProvider,
+        summary: "B站媒体感知", maxCostMicros: Math.ceil(estUsd * 1e6),
+        audioSeconds: clipSeconds,
+        trigger,
+      });
+      if (!decision.allow || !decision.reservationId) {
         let approvalRequestId: string | undefined;
         if (decision.canRequestApproval || decision.requiresApproval) {
           const req = ledger.createApprovalRequest({
@@ -1744,6 +1775,7 @@ export class BilibiliWorld extends EmaWorld {
           message: `Listen blocked by budget policy (${decision.reason}); degraded to L1 inspect.`,
         };
       }
+      reservationId = decision.reservationId;
     }
 
     const res = await this.videoListener({
@@ -1755,11 +1787,14 @@ export class BilibiliWorld extends EmaWorld {
       provider: policy.audioProvider,
       model: policy.audioModel,
       projectConfigPath: this.budgetRuntime?.projectConfigPath,
-      senseCaller: this.budgetRuntime?.senseCaller,
+      senseCaller: this.fencedSenseCaller(ledger, policy),
     });
 
     if (res.success && ledger) {
-      ledger.consumeActiveApproval("bilibili", bvid, modality);
+      ledger.settleProviderSubmission(reservationId, {
+        costMicros: Math.ceil((res.costUsd || estUsd) * 1e6), promptTokens: res.promptTokens ?? 0,
+        responseTokens: res.responseTokens ?? 0,
+      });
       ledger.putCachedMediaSense({
         world: "bilibili",
         itemId: bvid,
@@ -1768,26 +1803,6 @@ export class BilibiliWorld extends EmaWorld {
         model: res.model,
         costUsd: res.costUsd,
         payload: res as unknown as Record<string, unknown>,
-      });
-      ledger.recordSpend({
-        track,
-        category:
-          track === "essential"
-            ? "user_media_listen"
-            : modality === "audio_full"
-              ? "world_listen_full"
-              : "world_listen_clip",
-        world: "bilibili",
-        itemId: bvid,
-        modality,
-        provider: res.provider,
-        model: res.model,
-        promptTokens: res.promptTokens,
-        responseTokens: res.responseTokens,
-        audioSeconds: res.audioSeconds ?? clipSeconds,
-        costUsd: res.costUsd ?? estUsd,
-        summary: `听B站音频(${res.audioSeconds ?? clipSeconds}s)：${res.metadata?.title || bvid}`,
-        trigger,
       });
     }
     return res;

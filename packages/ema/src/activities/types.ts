@@ -6,6 +6,7 @@
  */
 
 import type { LlmCallMetrics } from "../cognition/types.js";
+import type { CommitmentVerificationStatus } from "../kernel/s5-claims.js";
 import type { EmaAttachment } from "../interfaces.js";
 
 export type OpenLoopStatus = "open" | "followed_up" | "resolved" | "expired";
@@ -35,6 +36,10 @@ export interface OpenLoopRecord {
   fulfilledEventId?: string | null;
   fulfilledAtMs?: number | null;
   fulfilledSummary?: string | null;
+  commitmentSpecJson?: string | null;
+  verificationStatus?: CommitmentVerificationStatus | null;
+  partialStateJson?: string | null;
+  sourceTurnId?: string | null;
 }
 
 export type DreamJournalKind =

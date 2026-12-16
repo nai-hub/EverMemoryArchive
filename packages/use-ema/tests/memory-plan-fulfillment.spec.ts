@@ -1,3 +1,4 @@
+import { bindBudgetFixture } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import {
   getLocalTimeParts,
   readActivityStoreSnapshot,
   loadOrCreateCognitiveState,
+  type CommitmentSpec,
   type CompanionCognitiveState,
   type KernelInvalidationHint,
   type SharedWorldHub,
@@ -20,6 +22,7 @@ import { closeAllKernelStores, getOrCreateKernelStore } from "../src/routes/kern
 import { closeAllBudgetLedgers } from "../src/services/budget-ledger.js";
 import { getPersonaChatState } from "../src/services/chat-session.js";
 import {
+  admitSameDayActionCommitment,
   executeScheduledDailyStepOrLifeStep,
   generateDailyWorldPlan,
   triggerDailyJournalShare,
@@ -109,6 +112,7 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
         return { status: "completed", text, error: null };
       },
     };
+    bindBudgetFixture(host.run!);
 
     const app = createEmaBetaRoutes({ dataRoot, worldHub, host });
     return {
@@ -1038,6 +1042,312 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     expect(forcedRes.journal?.status).toBe("delivered");
     expect(capturedPrompts).toHaveLength(1);
     expect(t2iCalls).toBe(1);
+    expect(postedMessages).toHaveLength(1);
+  });
+
+  it("S5-A (F0/F1): rejects ungrounded salmon purchase admission, blocks stroll/note fake fulfillment, and handles incremental same-day admission with conflict windows", async () => {
+    const { globalCfg, worldHub, host, app, postedMessages } = setupEnv();
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "S5-A 准入与防伪履约测试",
+    });
+
+    const morningMs = Date.parse("2026-12-15T09:00:00+08:00");
+    const dayDate = "2026-12-15";
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+    const personaDir = path.join(globalCfg.personasDir, "atori");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+
+    // Existing daily plan with 1 completed item at 08:30 and 1 pending item at 14:00
+    const initialPlanRes = await generateDailyWorldPlan("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: morningMs,
+      explicitItems: [
+        { time: "08:30", placeId: "kitchen", actionId: "action:brew_tea", note: "早上泡茶" },
+        { time: "14:00", placeId: "bookshop", actionId: "action:read_book", note: "下午去书店看书" },
+      ],
+    });
+    expect(initialPlanRes.ok).toBe(true);
+    const completedItemId = initialPlanRes.plan!.items[0]!.itemId;
+    const finishTea = (tea: NonNullable<typeof initialPlanRes.plan>["items"][number]) => {
+      if (kernelStore.ensurePresence("atori").currentLocationId !== "home-living-room") {
+        expect(kernelStore.submitDailyPlanStep("atori", dayDate, tea, "home-living-room").accepted).toBe(true);
+      }
+      expect(kernelStore.submitDailyPlanStep("atori", dayDate, tea, "kitchen").accepted).toBe(true);
+      const proof = kernelStore.submitDailyPlanStep("atori", dayDate, tea);
+      expect(proof.accepted).toBe(true);
+      kernelStore.markDailyPlanItemCompleted("atori", dayDate, tea.itemId, proof.factToken, 1);
+      expect(kernelStore.submitIntent({ personaId: "atori", actionId: "move:home-living-room", expectedFactToken: proof.factToken,
+        idempotencyKey: `after-tea:${tea.itemId}` }).accepted).toBe(true);
+    };
+    finishTea(initialPlanRes.plan!.items[0]!);
+    kernelStore.tryConsumeTaskBudget({
+      naturalKey: `daily-plan:atori:${dayDate}:v1`,
+      taskType: "autonomous_life",
+      personaId: "atori",
+      dayDate,
+      delta: { textAttempts: 1, inputTokens: 1000, outputTokens: 200 },
+    });
+
+    // F0/F1: Un-grounded salmon commitment -> MUST reject admission and NEVER fallback to lighthouse-square stroll
+    const salmonSpec: CommitmentSpec = {
+      commitmentId: "commit_salmon_f0",
+      actorId: "atori",
+      obligationKind: "acquire",
+      requiredActionId: "acquire:item:salmon",
+      targetLocationId: "market",
+      targetItemId: "item:salmon",
+      targetDayDate: dayDate,
+      requiredEffects: [{ kind: "item_acquired", itemId: "item:salmon" }],
+      verificationStatus: "verified_spec",
+    };
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    const salmonLoop = actStore.upsertOpenLoop({
+      id: "commit_salmon_f0",
+      title: "买三文鱼",
+      summary: "去菜市场买三文鱼回来做晚饭",
+      scope: "qqbot:c2c:TEST_COMMIT_USER",
+      world: "qqbot",
+      channelId: "qqbot:c2c:TEST_COMMIT_USER",
+      sourceRef: "turn_salmon_1",
+      sourceTurnId: "turn_salmon_1",
+      loopKind: "action_commitment",
+      targetDayDate: dayDate,
+      placeHint: "菜市场",
+      actionHint: "买三文鱼",
+      notifyOnComplete: true,
+      commitmentSpecJson: JSON.stringify(salmonSpec),
+      verificationStatus: "verified_spec",
+    });
+
+    const salmonAdmit = admitSameDayActionCommitment("atori", salmonLoop, {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: morningMs,
+    });
+    expect(salmonAdmit.admitted).toBe(false);
+    expect(kernelStore.ensurePresence("atori").currentLocationId).toBe("home-living-room");
+    expect(
+      salmonAdmit.plan!.items.some((it) => it.commitmentId === salmonLoop.id),
+    ).toBe(false);
+
+    // Even if a stroll/interact item with note="买到了三文鱼" is manually injected into daily_plans,
+    // executeScheduledDailyStepOrLifeStep MUST NOT fulfill the structured salmon commitment!
+    kernelStore.adjudicateAndSaveDailyPlan(
+      "atori",
+      dayDate,
+      [
+        {
+          scheduledMinute: 10 * 60,
+          placeId: "lighthouse-square",
+          actionId: "action:stroll_square",
+          note: "买到了三文鱼",
+          commitmentId: salmonLoop.id,
+          notifyOnComplete: true,
+        },
+      ],
+      { source: "fallback", replace: true },
+    );
+    const fakeStep = executeScheduledDailyStepOrLifeStep("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: Date.parse("2026-12-15T10:30:00+08:00"),
+      ignoreQuietHours: true,
+    });
+    expect(fakeStep.ok).toBe(true);
+    expect(fakeStep.commitmentSharePromise).toBeUndefined();
+    expect(actStore.getOpenLoop(salmonLoop.id)?.status).toBe("open");
+    expect(actStore.getOpenLoop(salmonLoop.id)?.fulfilledAtMs).toBeNull();
+    expect(postedMessages).toHaveLength(0);
+
+    // Restore valid plan and test same-day incremental admission + conflict detection
+    const restoredPlan = kernelStore.adjudicateAndSaveDailyPlan(
+      "atori",
+      dayDate,
+      [
+        { scheduledMinute: 8 * 60 + 30, placeId: "kitchen", actionId: "action:brew_tea", note: "早上泡茶" },
+        { scheduledMinute: 14 * 60, placeId: "bookshop", actionId: "action:read_book", note: "下午去书店看书" },
+      ],
+      { source: "fallback", replace: true },
+    );
+    finishTea(restoredPlan.items[0]!);
+
+    const balconyLoop = actStore.upsertOpenLoop({
+      id: "commit_balcony_same_day",
+      title: "去阳台吹风",
+      summary: "今天下午去阳台晒晒太阳吹吹风",
+      scope: "qqbot:c2c:TEST_COMMIT_USER",
+      world: "qqbot",
+      channelId: "qqbot:c2c:TEST_COMMIT_USER",
+      sourceRef: "turn_balcony_1",
+      loopKind: "action_commitment",
+      targetDayDate: dayDate,
+      placeHint: "balcony",
+      actionHint: "阳台散步吹风",
+      notifyOnComplete: true,
+    });
+    actStore.dispose();
+
+    const conflictRes = admitSameDayActionCommitment("atori", balconyLoop, {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: morningMs,
+      scheduledMinute: 14 * 60,
+    });
+    expect(conflictRes.admitted).toBe(false);
+    expect(conflictRes.reasonCode).toBe("TIME_CONFLICT");
+    expect(conflictRes.availableWindows!.length).toBeGreaterThan(0);
+
+    const okAdmit = admitSameDayActionCommitment("atori", balconyLoop, {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: morningMs,
+      scheduledMinute: conflictRes.availableWindows![0]!.suggestedMinute,
+    });
+    expect(okAdmit.admitted).toBe(true);
+    expect(okAdmit.plan!.items).toHaveLength(3);
+    expect(
+      okAdmit.plan!.items.find((it) => it.itemId === restoredPlan.items[0]!.itemId)?.status,
+    ).toBe("completed");
+    expect(
+      kernelStore.getTaskBudgetLedger(`daily-plan:atori:${dayDate}:v1`)?.textAttempts,
+    ).toBe(1);
+  });
+
+  it("S5-A (P1-1 & Outbound Guard): uses deterministic idempotency keys on replay and blocks ungrounded proactive/journal claims while preserving wishes", async () => {
+    const { globalCfg, worldHub, host, app, postedMessages } = setupEnv();
+    let t2iCalls = 0;
+    setWorldAssetImageGenRunnerForTests(async () => {
+      t2iCalls += 1;
+      return {
+        pngBytes: TINY_PNG,
+        provider: "penguin-go",
+        model: "gemini-nano-banana-2.1",
+        costUsd: 0.02,
+      };
+    });
+
+    await reqJson(app, "POST", "/persona/create", {
+      id: "atori",
+      name: "亚托莉",
+      displayName: "亚托莉",
+      gender: "female",
+      relationship: "伴侣",
+      summary: "幂等键与出口守卫测试角色",
+    });
+
+    const dayDate = "2026-12-15";
+    const t1 = Date.parse("2026-12-15T10:00:00+08:00");
+    const t2 = Date.parse("2026-12-15T10:05:00+08:00");
+    const eveningMs = Date.parse("2026-12-15T21:00:00+08:00");
+    const kernelStore = getOrCreateKernelStore(globalCfg);
+
+    const planRes = await generateDailyWorldPlan("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: t1,
+      explicitItems: [
+        { time: "09:30", placeId: "balcony", actionId: "interact:obj:rattan-chair", note: "在阳台藤椅休息" },
+      ],
+    });
+    const itemId = planRes.plan!.items[0]!.itemId;
+
+    // Step 1 executes at t1
+    const step1 = executeScheduledDailyStepOrLifeStep("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: t1,
+      ignoreQuietHours: true,
+    });
+    expect(step1.ok).toBe(true);
+    expect(step1.receipt?.idempotencyKey).toBe(`plan-exec:${itemId}`);
+
+    // Simulate crash before plan item was marked completed: reset item status to pending, replay at t2 -> MUST return replayed=true!
+    const db = (kernelStore as unknown as { db: DatabaseSync }).db;
+    const resetItems = kernelStore.getDailyPlan("atori", dayDate)!.items.map((it) => ({
+      ...it,
+      status: "pending" as const,
+    }));
+    db.prepare(`UPDATE daily_plans SET items_json = ? WHERE persona_id = ? AND day_date = ?`).run(
+      JSON.stringify(resetItems),
+      "atori",
+      dayDate,
+    );
+    const eventsBeforeReplay = kernelStore.listTodayCommittedEvents("atori", t2, "Asia/Shanghai").length;
+
+    const stepReplay = executeScheduledDailyStepOrLifeStep("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: t2,
+      ignoreQuietHours: true,
+    });
+    expect(stepReplay.ok).toBe(true);
+    expect(stepReplay.receipt?.replayed).toBe(true);
+    expect(stepReplay.receipt?.idempotencyKey).toBe(`plan-exec:${itemId}`);
+    expect(kernelStore.listTodayCommittedEvents("atori", t2, "Asia/Shanghai").length).toBe(
+      eventsBeforeReplay,
+    );
+
+    // Outbound guard in triggerProactiveWorldShare: block hallucinated salmon market message
+    const blockedShare = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: t2 + 60_000,
+      force: true,
+      explicitMessage: "刚刚出门去菜市场买到新鲜三文鱼啦！",
+    });
+    expect(blockedShare.status).toBe("abstained");
+    expect(blockedShare.reason).toContain("outbound_claim_blocked");
+    expect(postedMessages).toHaveLength(0);
+
+    // Outbound guard in triggerDailyJournalShare: block hallucinated salmon claim before t2i or chat write
+    const blockedJournal = await triggerDailyJournalShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: eveningMs,
+      force: true,
+      ignoreQuietHours: true,
+      explicitDraft: {
+        title: "假装买鱼记",
+        shareText: "今天去了海鲜市场买到三文鱼，厨房里还放着两条呢。",
+        imagePrompt: "salmon on a kitchen counter",
+      },
+    });
+    expect(blockedJournal.status).toBe("abstained");
+    expect(blockedJournal.reason).toContain("outbound_claim_blocked");
+    expect(t2iCalls).toBe(0);
+    expect(postedMessages).toHaveLength(0);
+    expect(kernelStore.getDailyJournal("atori", dayDate)?.storyText || "").not.toContain("三文鱼");
+
+    const chat = getPersonaChatState("atori", globalCfg.personasDir);
+    expect(chat.messages.some((m) => m.text.includes("三文鱼"))).toBe(false);
+
+    // Subjective wish in proactive share MUST NOT be falsely blocked
+    const wishShare = await triggerProactiveWorldShare("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      worldHub,
+      host,
+      nowMs: t2 + 120_000,
+      force: true,
+      explicitMessage: "好想吃三文鱼啊，可惜不知道哪里能买，刚才只在阳台吹了吹风。",
+    });
+    expect(wishShare.status).toBe("delivered");
     expect(postedMessages).toHaveLength(1);
   });
 });

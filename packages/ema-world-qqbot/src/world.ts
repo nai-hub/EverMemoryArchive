@@ -26,6 +26,10 @@ import {
   type Id,
   type SqliteWorldStore,
   type StoredObserverFace,
+  type ClaimRejectionReasonCode,
+  type ClaimValidationResult,
+  type ClaimValidationViolation,
+  type OutboundClaimMode,
   resolveQQBotAppSecret,
 } from "@prism-shadow/EverMemoryArchive";
 import {
@@ -103,6 +107,46 @@ export interface QQBotWorldOptions {
   /** Optional server-side TTS synthesizer (or dynamic getter) for native `.silk` voice bubbles. */
   ttsSynthesizer?: EmaTtsSynthesizer | null;
   getTtsSynthesizer?: () => EmaTtsSynthesizer | null;
+  /**
+   * Optional S5-A outbound reality-claim validator.
+   * Runs BEFORE consuming passive reply windows, proactive daily quotas, TTS synthesis, media upload, or QQ REST sends.
+   * Returning `null` or `undefined` treats the session as unbound (standalone non-EMA QQBot).
+   */
+  outboundClaimValidator?: QQBotOutboundClaimValidator | null;
+}
+
+export interface QQBotOutboundClaimCheckRequest {
+  world: "qqbot";
+  channelId: string;
+  targetPersona?: string;
+  text: string;
+  voiceText?: string;
+  attachmentCaptions?: string[];
+  proactive?: boolean;
+  replyToMsgId?: string;
+  mode: OutboundClaimMode;
+}
+
+export type QQBotOutboundClaimValidator = (
+  req: QQBotOutboundClaimCheckRequest,
+) => ClaimValidationResult | null | undefined;
+
+export class QQBotOutboundClaimBlockedError extends Error {
+  readonly reasonCode: ClaimRejectionReasonCode;
+  readonly violations: ClaimValidationViolation[];
+  readonly safeFallbackText?: string;
+  readonly blocked = true as const;
+
+  constructor(result: ClaimValidationResult, message?: string) {
+    super(
+      message ||
+        `[EMA QQBot] Outbound reality claim blocked (${result.reasonCode}): ${result.violations.map((v) => v.detail).join("; ")}`,
+    );
+    this.name = "QQBotOutboundClaimBlockedError";
+    this.reasonCode = result.reasonCode;
+    this.violations = result.violations;
+    this.safeFallbackText = result.safeFallbackText;
+  }
 }
 
 const PASSIVE_WINDOW_TTL_MS = 60 * 60 * 1000;
@@ -238,6 +282,7 @@ export class QQBotWorld extends EmaWorld {
   private readonly now: () => number;
   private readonly ttsSynthesizer?: EmaTtsSynthesizer | null;
   private readonly getTtsSynthesizerFn?: () => EmaTtsSynthesizer | null;
+  private outboundClaimValidator: QQBotOutboundClaimValidator | null;
   readonly wsObserver: OneBotWsObserver;
 
   private gateway: QQBotGatewayClient | null = null;
@@ -294,6 +339,7 @@ export class QQBotWorld extends EmaWorld {
     this.now = options.now ?? (() => Date.now());
     this.ttsSynthesizer = options.ttsSynthesizer ?? null;
     this.getTtsSynthesizerFn = options.getTtsSynthesizer;
+    this.outboundClaimValidator = options.outboundClaimValidator ?? null;
 
     const secret = this.tryResolveSecret();
     this.auth =
@@ -398,7 +444,9 @@ export class QQBotWorld extends EmaWorld {
             channelId?: string;
             message?: string;
             content?: string;
-            attachment?: EmaAttachment;
+            attachment?: EmaAttachment & { caption?: string; description?: string };
+            caption?: string;
+            description?: string;
             voiceText?: string;
             voiceEmotion?: string;
             emotion?: string;
@@ -459,14 +507,40 @@ export class QQBotWorld extends EmaWorld {
             }
             voiceEmotion = rawEmotion as EmaTtsEmotion;
           }
-          const result = await this.replyToChannel(channelId, text, {
-            attachment: body.attachment,
-            voiceText: voiceText || undefined,
-            voiceEmotion,
-            replyToMsgId: typeof body.replyToMsgId === "string" ? body.replyToMsgId.trim() || undefined : undefined,
-            proactive: body.proactive === true,
-          });
-          return { ok: true, channelId, ...result };
+          const extraCaptions = [
+            typeof body.caption === "string" ? body.caption.trim() : "",
+            typeof body.description === "string" ? body.description.trim() : "",
+          ].filter(Boolean);
+          try {
+            const result = await this.replyToChannel(channelId, text, {
+              attachment: body.attachment,
+              voiceText: voiceText || undefined,
+              voiceEmotion,
+              replyToMsgId: typeof body.replyToMsgId === "string" ? body.replyToMsgId.trim() || undefined : undefined,
+              proactive: body.proactive === true,
+              ...(extraCaptions.length > 0 ? { extraCaptions } : {}),
+            });
+            return { ok: true, channelId, ...result };
+          } catch (err) {
+            if (err instanceof QQBotOutboundClaimBlockedError) {
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  blocked: true,
+                  channelId,
+                  error: err.reasonCode,
+                  reasonCode: err.reasonCode,
+                  violations: err.violations,
+                  safeFallbackText: err.safeFallbackText,
+                }),
+                {
+                  status: 409,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
+            throw err;
+          }
         },
         "Send a text, media (image/audio/video/file), or TTS SILK voice message via official QQ Bot API",
       ),
@@ -705,12 +779,204 @@ export class QQBotWorld extends EmaWorld {
     };
   }
 
-  interact(ctx: EmaCtx, _actor: EmaActor, id: Id, ...args: unknown[]): Disposable {
-    const content = typeof args[0] === "string" ? args[0] : "";
-    if (content) {
-      void this.replyToChannel(id, content).catch(() => {});
+  setOutboundClaimValidator(validator: QQBotOutboundClaimValidator | null | undefined): void {
+    this.outboundClaimValidator = typeof validator === "function" ? validator : null;
+  }
+
+  getOutboundClaimValidator(): QQBotOutboundClaimValidator | null {
+    return this.outboundClaimValidator;
+  }
+
+  private resolveOptionalTargetPersona(channelId: string, actorHint?: string): string | undefined {
+    const openId = parseQQBotChannelId(channelId)?.openId;
+    if (this.config.personaByOpenId) {
+      if (this.config.personaByOpenId[channelId]) {
+        return this.config.personaByOpenId[channelId];
+      }
+      if (openId && this.config.personaByOpenId[openId]) {
+        return this.config.personaByOpenId[openId];
+      }
     }
+    if (this.config.defaultPersona && this.config.defaultPersona.trim()) {
+      return this.config.defaultPersona.trim();
+    }
+    if (this.importedPersonas.length === 1) {
+      return this.importedPersonas[0];
+    }
+    if (actorHint && actorHint.trim()) {
+      const cleaned = actorHint.replace(/^(actor:|qqbot:bot:)/, "").trim();
+      if (cleaned && (this.importedPersonas.length === 0 || this.importedPersonas.includes(cleaned))) {
+        return cleaned;
+      }
+    }
+    return undefined;
+  }
+
+  private extractAttachmentCaptions(
+    attachment?: (EmaAttachment & { caption?: unknown; description?: unknown }) | null,
+    extraCaptions?: ReadonlyArray<string>,
+  ): string[] {
+    const out: string[] = [];
+    if (attachment && typeof attachment === "object") {
+      const attObj = attachment as unknown as Record<string, unknown>;
+      for (const field of ["caption", "description"] as const) {
+        const val = attObj[field];
+        if (typeof val === "string" && val.trim()) {
+          out.push(val.trim());
+        }
+      }
+    }
+    if (Array.isArray(extraCaptions)) {
+      for (const c of extraCaptions) {
+        if (typeof c === "string" && c.trim()) {
+          out.push(c.trim());
+        }
+      }
+    }
+    return out;
+  }
+
+  private validateOutboundClaimBeforeSend(params: {
+    channelId: string;
+    content: string;
+    voiceText?: string;
+    attachment?: (EmaAttachment & { caption?: unknown; description?: unknown }) | null;
+    extraCaptions?: ReadonlyArray<string>;
+    proactive?: boolean;
+    replyToMsgId?: string;
+    actorHint?: string;
+  }): void {
+    if (!this.outboundClaimValidator) return;
+
+    const trimmedContent = params.content.trim();
+    const trimmedVoiceText = typeof params.voiceText === "string" ? params.voiceText.trim() : "";
+    const attachmentCaptions = this.extractAttachmentCaptions(
+      params.attachment,
+      params.extraCaptions,
+    );
+
+    const segments = [trimmedContent, trimmedVoiceText, ...attachmentCaptions].filter(Boolean);
+    if (segments.length === 0) return;
+
+    const combinedText = segments.join("\n");
+    const targetPersona = this.resolveOptionalTargetPersona(params.channelId, params.actorHint);
+    const mode: OutboundClaimMode =
+      params.proactive === true ? "proactive" : "controlled_world_turn";
+
+    const result = this.outboundClaimValidator({
+      world: "qqbot",
+      channelId: params.channelId,
+      targetPersona,
+      text: combinedText,
+      ...(trimmedVoiceText ? { voiceText: trimmedVoiceText } : {}),
+      ...(attachmentCaptions.length > 0 ? { attachmentCaptions } : {}),
+      ...(params.proactive !== undefined ? { proactive: params.proactive } : {}),
+      ...(params.replyToMsgId ? { replyToMsgId: params.replyToMsgId } : {}),
+      mode,
+    });
+
+    if (result && !result.ok) {
+      throw new QQBotOutboundClaimBlockedError(result);
+    }
+  }
+
+  interact(ctx: EmaCtx, actor: EmaActor, id: Id, ...args: unknown[]): Disposable {
     this.ctx = ctx;
+
+    let targetChannelId = id;
+    let content = "";
+    let voiceText: string | undefined;
+    let voiceEmotion: EmaTtsEmotion | undefined;
+    let attachment: (EmaAttachment & { caption?: string; description?: string }) | undefined;
+    let proactive: boolean | undefined;
+    let replyToMsgId: string | undefined;
+    const extraCaptions: string[] = [];
+
+    const normId = id.trim().toLowerCase();
+    const rawFirst = args[0];
+    let payload: Record<string, unknown> | null = null;
+
+    if (normId === "message.post" || normId === "message.reply") {
+      if (rawFirst && typeof rawFirst === "object") {
+        payload = rawFirst as Record<string, unknown>;
+      }
+    } else if (typeof rawFirst === "string") {
+      const normAction = rawFirst.trim().toLowerCase();
+      if (
+        (normAction === "message.post" || normAction === "message.reply" || normAction === "reply") &&
+        args[1] &&
+        typeof args[1] === "object"
+      ) {
+        payload = args[1] as Record<string, unknown>;
+      } else if (
+        (normAction === "message.post" || normAction === "message.reply" || normAction === "reply") &&
+        typeof args[1] === "string"
+      ) {
+        content = args[1];
+      } else {
+        content = rawFirst;
+      }
+    } else if (rawFirst && typeof rawFirst === "object") {
+      payload = rawFirst as Record<string, unknown>;
+    }
+
+    if (payload) {
+      if (typeof payload.channelId === "string" && payload.channelId.trim()) {
+        targetChannelId = payload.channelId.trim();
+      }
+      content = String(payload.message ?? payload.content ?? payload.text ?? "");
+      if (typeof payload.voiceText === "string" && payload.voiceText.trim()) {
+        voiceText = payload.voiceText.trim();
+      }
+      const rawEmotion =
+        typeof payload.voiceEmotion === "string"
+          ? payload.voiceEmotion.trim()
+          : typeof payload.emotion === "string"
+            ? payload.emotion.trim()
+            : "";
+      if (rawEmotion && MINIMAX_VALID_EMOTIONS.has(rawEmotion as EmaTtsEmotion)) {
+        voiceEmotion = rawEmotion as EmaTtsEmotion;
+      }
+      if (payload.attachment && typeof payload.attachment === "object") {
+        attachment = payload.attachment as EmaAttachment & { caption?: string; description?: string };
+      }
+      if (typeof payload.proactive === "boolean") {
+        proactive = payload.proactive;
+      }
+      if (typeof payload.replyToMsgId === "string" && payload.replyToMsgId.trim()) {
+        replyToMsgId = payload.replyToMsgId.trim();
+      }
+      if (typeof payload.caption === "string" && payload.caption.trim()) {
+        extraCaptions.push(payload.caption.trim());
+      }
+      if (typeof payload.description === "string" && payload.description.trim()) {
+        extraCaptions.push(payload.description.trim());
+      }
+    }
+
+    const actorHint = actor?.agentId || actor?.id;
+    // Validate synchronously BEFORE invoking replyToChannel (0 quota, 0 TTS, 0 REST on reject)
+    this.validateOutboundClaimBeforeSend({
+      channelId: targetChannelId,
+      content,
+      voiceText,
+      attachment,
+      extraCaptions,
+      proactive,
+      replyToMsgId,
+      actorHint,
+    });
+
+    if (content.trim() || voiceText || attachment) {
+      void this.replyToChannel(targetChannelId, content, {
+        attachment,
+        voiceText,
+        voiceEmotion,
+        proactive,
+        replyToMsgId,
+        ...(extraCaptions.length > 0 ? { extraCaptions } : {}),
+      }).catch(() => {});
+    }
     return { dispose: () => {} };
   }
 
@@ -1883,11 +2149,12 @@ export class QQBotWorld extends EmaWorld {
     channelId: string,
     content: string,
     options: {
-      attachment?: EmaAttachment | null;
+      attachment?: (EmaAttachment & { caption?: string; description?: string }) | null;
       voiceText?: string;
       voiceEmotion?: EmaTtsEmotion;
       proactive?: boolean;
       replyToMsgId?: string;
+      extraCaptions?: ReadonlyArray<string>;
     } = {},
   ): Promise<{
     mode: "passive" | "proactive";
@@ -1949,6 +2216,17 @@ export class QQBotWorld extends EmaWorld {
         throw new Error("[EMA QQBot] voiceText is empty after sanitization.");
       }
     }
+
+    // 1.5. S5-A Outbound Reality Claim Guard BEFORE touching reply windows, proactive quotas, TTS, or REST.
+    this.validateOutboundClaimBeforeSend({
+      channelId,
+      content: trimmedContent,
+      voiceText: trimmedVoiceText || undefined,
+      attachment: options.attachment,
+      extraCaptions: options.extraCaptions,
+      proactive: options.proactive,
+      replyToMsgId: options.replyToMsgId,
+    });
 
     // 2. Atomic SQLite eligibility reservation BEFORE invoking paid TTS or network upload.
     const reserveNow = this.now();

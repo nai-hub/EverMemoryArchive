@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import {
   EmaBudgetLedger,
-  authorizeBudgetSpend,
+  type EmaBudgetPolicyConfig,
   loadEmaGlobalConfig,
   validateBudgetPolicyConfig,
   type BudgetAuthorizationDecision,
@@ -14,7 +14,12 @@ import {
   type EmaGlobalConfig,
 } from "@prism-shadow/EverMemoryArchive";
 import { assertSafeId, getDataRootOverride, warnNonFatal, type UseEmaRuntimeOptions } from "../shared.js";
-import { getOrCreateBudgetLedgerForPersona } from "./budget-ledger.js";
+import {
+  closeAllBudgetLedgers,
+  getOrCreateBudgetLedgerForPersona,
+  getOrCreateSystemImageBudgetLedger,
+  listPersonaBudgetIds,
+} from "./budget-ledger.js";
 import { resolvePenguinServerConnection } from "./model-catalog.js";
 
 const execFileAsync = promisify(execFile);
@@ -84,11 +89,246 @@ export interface ImageGenRunResult {
   costUsd?: number;
 }
 
+export const KNOWN_IMAGE_GEN_PROVIDERS = new Set(["penguin-go", "google"]);
+
+export const KNOWN_IMAGE_MODEL_PRICING: Record<
+  string,
+  { unitCostUsd: number; maxUnitCostUsd: number }
+> = {
+  "gemini-nano-banana-2.1": { unitCostUsd: 0.02, maxUnitCostUsd: 0.02 },
+  "gemini-nano-banana-2": { unitCostUsd: 0.02, maxUnitCostUsd: 0.02 },
+  "gemini-nano-banana-pro": { unitCostUsd: 0.04, maxUnitCostUsd: 0.04 },
+  "imagen-3": { unitCostUsd: 0.04, maxUnitCostUsd: 0.04 },
+  "imagen-4": { unitCostUsd: 0.04, maxUnitCostUsd: 0.04 },
+};
+
+const MAX_KNOWN_IMAGE_UNIT_COST_USD = Math.max(
+  ...Object.values(KNOWN_IMAGE_MODEL_PRICING).map((p) => p.maxUnitCostUsd),
+);
+
+export function normalizeImageModelId(modelId?: string): string {
+  return (modelId || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:google|penguin-go)\//, "");
+}
+
+type ImageBudgetPolicyWithMax = Partial<EmaBudgetPolicyConfig> & {
+  imageGenMaxCostUsd?: number;
+};
+
+function resolveImageBudgetRouteAndCost(
+  rawBudget: ImageBudgetPolicyWithMax | undefined,
+  policy: EmaBudgetPolicyConfig,
+): { provider: string; model: string; cleanModel: string; reservedUnitCostUsd: number } {
+  if (rawBudget) {
+    if (rawBudget.imageGenProvider !== undefined && !String(rawBudget.imageGenProvider).trim()) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+    if (rawBudget.imageGenModel !== undefined && !String(rawBudget.imageGenModel).trim()) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+    if (
+      rawBudget.imageGenUnitCostUsd !== undefined &&
+      !(
+        typeof rawBudget.imageGenUnitCostUsd === "number" &&
+        Number.isFinite(rawBudget.imageGenUnitCostUsd) &&
+        rawBudget.imageGenUnitCostUsd > 0
+      )
+    ) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+    if (
+      rawBudget.imageGenMaxCostUsd !== undefined &&
+      !(
+        typeof rawBudget.imageGenMaxCostUsd === "number" &&
+        Number.isFinite(rawBudget.imageGenMaxCostUsd) &&
+        rawBudget.imageGenMaxCostUsd > 0
+      )
+    ) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+  }
+
+  const provider = (policy.imageGenProvider || "").trim();
+  const model = (policy.imageGenModel || "").trim();
+  const cleanModel = normalizeImageModelId(model);
+  const knownPricing = KNOWN_IMAGE_MODEL_PRICING[cleanModel];
+  if (
+    !provider ||
+    !KNOWN_IMAGE_GEN_PROVIDERS.has(provider.toLowerCase()) ||
+    !cleanModel ||
+    !knownPricing ||
+    !(Number.isFinite(policy.imageGenUnitCostUsd) && policy.imageGenUnitCostUsd > 0)
+  ) {
+    throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+  }
+
+  const policyMax = (policy as ImageBudgetPolicyWithMax).imageGenMaxCostUsd;
+  const maxConfiguredCost =
+    rawBudget?.imageGenMaxCostUsd && rawBudget.imageGenMaxCostUsd > 0
+      ? rawBudget.imageGenMaxCostUsd
+      : typeof policyMax === "number" && Number.isFinite(policyMax) && policyMax > 0
+        ? policyMax
+        : 0;
+
+  const reservedUnitCostUsd = Number(
+    Math.max(policy.imageGenUnitCostUsd, knownPricing.maxUnitCostUsd, maxConfiguredCost).toFixed(6),
+  );
+  return { provider, model, cleanModel, reservedUnitCostUsd };
+}
+
+function resolveAssetBudgetTarget(input: {
+  personaId?: string;
+  personasDir: string;
+  latestCfg: EmaGlobalConfig;
+}): { ledger: EmaBudgetLedger; scope: "persona" | "system"; personaId?: string } {
+  if (input.personaId !== undefined) {
+    const trimmed = input.personaId.trim();
+    if (!trimmed) {
+      throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+    }
+    const ledger = getOrCreateBudgetLedgerForPersona(trimmed, input.personasDir);
+    if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+    return { ledger, scope: "persona", personaId: trimmed };
+  }
+
+  const defaultPersona = input.latestCfg.world.qqbot?.defaultPersona?.trim();
+  if (defaultPersona) {
+    const ledger = getOrCreateBudgetLedgerForPersona(defaultPersona, input.personasDir);
+    if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+    return { ledger, scope: "persona", personaId: defaultPersona };
+  }
+
+  const boundPersonas = [
+    ...new Set(
+      Object.values(input.latestCfg.world.bindings ?? {})
+        .map((v) => String(v || "").trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (boundPersonas.length === 1) {
+    const ledger = getOrCreateBudgetLedgerForPersona(boundPersonas[0]!, input.personasDir);
+    if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+    return { ledger, scope: "persona", personaId: boundPersonas[0]! };
+  }
+  if (boundPersonas.length > 1) {
+    throw new Error("BUDGET_PERSONA_AMBIGUOUS_FAIL_CLOSED");
+  }
+
+  const existingPersonas = listPersonaBudgetIds(input.personasDir);
+  if (existingPersonas.length === 1) {
+    const ledger = getOrCreateBudgetLedgerForPersona(existingPersonas[0]!, input.personasDir);
+    if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+    return { ledger, scope: "persona", personaId: existingPersonas[0]! };
+  }
+  if (existingPersonas.length > 1) {
+    throw new Error("BUDGET_PERSONA_AMBIGUOUS_FAIL_CLOSED");
+  }
+
+  return {
+    ledger: getOrCreateSystemImageBudgetLedger(input.latestCfg),
+    scope: "system",
+  };
+}
+
+function reserveImage(
+  ledger: EmaBudgetLedger,
+  rawBudget: ImageBudgetPolicyWithMax | undefined,
+  policy: EmaBudgetPolicyConfig,
+  configPath: string,
+  request: {
+    category: EmaBudgetCategory;
+    world: string;
+    itemId: string;
+    executionAttempt?: number;
+    trigger: "user_request" | "idle_wakeup" | "manual_test" | "background_dream";
+    attribution: { scope: "persona" | "system"; personaId?: string };
+  },
+) {
+  const route = resolveImageBudgetRouteAndCost(rawBudget, policy);
+  const scopeTag =
+    request.attribution.scope === "persona" && request.attribution.personaId
+      ? `persona:${request.attribution.personaId}`
+      : "system";
+  const decision = ledger.reserveProviderSubmission({
+    readPolicy: () => {
+      const latest = loadEmaGlobalConfig(configPath);
+      const nextPolicy = validateBudgetPolicyConfig(latest.budget);
+      resolveImageBudgetRouteAndCost(latest.budget as ImageBudgetPolicyWithMax | undefined, nextPolicy);
+      return nextPolicy;
+    },
+    category: request.category,
+    world: request.world,
+    itemId: request.itemId,
+    trigger: request.trigger,
+    track: "image_gen",
+    provider: route.provider,
+    model: route.model,
+    // Manual redraws are separate requests; automatic retries must use a new kernel lease.
+    attemptKey:
+      request.category === "image_gen_journal" && request.trigger === "idle_wakeup"
+        ? `image:${request.itemId}:${request.executionAttempt ?? 1}`
+        : `image:${crypto.randomUUID()}`,
+    maxCostMicros: Math.ceil(route.reservedUnitCostUsd * 1e6),
+    policy,
+    summary: `图像生成[${scopeTag}]（${request.itemId}，预留上限）`,
+  });
+  return {
+    decision,
+    reservedUnitCostUsd: route.reservedUnitCostUsd,
+    expectedProvider: route.provider,
+    expectedModel: route.model,
+  };
+}
+
+function settleImage(
+  ledger: EmaBudgetLedger,
+  id: string,
+  result: ImageGenRunResult,
+  reservedEstimateUsd: number,
+  expected: { provider: string; model: string },
+) {
+  const reportedCost =
+    typeof result.costUsd === "number" && Number.isFinite(result.costUsd) && result.costUsd > 0
+      ? result.costUsd
+      : 0;
+  const actualCleanModel = normalizeImageModelId(result.model);
+  const actualKnownPricing = KNOWN_IMAGE_MODEL_PRICING[actualCleanModel];
+  const expectedCleanModel = normalizeImageModelId(expected.model);
+  const actualProvider = (result.provider || "").trim();
+  const routeMismatch =
+    (Boolean(actualProvider) && actualProvider.toLowerCase() !== expected.provider.trim().toLowerCase()) ||
+    (Boolean(actualCleanModel) && actualCleanModel !== expectedCleanModel);
+
+  let cost: number;
+  if (reportedCost > 0) {
+    cost = reportedCost;
+  } else if (actualKnownPricing) {
+    cost = Math.max(reservedEstimateUsd, actualKnownPricing.maxUnitCostUsd);
+  } else {
+    cost = Math.max(reservedEstimateUsd, MAX_KNOWN_IMAGE_UNIT_COST_USD);
+  }
+
+  if (routeMismatch || cost > reservedEstimateUsd + 1e-9) {
+    warnNonFatal(
+      "world-asset-gen:settle-variance",
+      `expected=${expected.provider}/${expected.model} actual=${result.provider}/${result.model} reserved=${reservedEstimateUsd} settled=${cost}`,
+    );
+  }
+
+  ledger.settleProviderSubmission(id, {
+    costMicros: Math.max(1, Math.ceil(cost * 1e6)),
+    promptTokens: Math.max(0, Math.round(result.promptTokens ?? 0)),
+    responseTokens: Math.max(0, Math.round(result.responseTokens ?? 0)),
+  });
+  return Number(cost.toFixed(6));
+}
+
 export type ImageGenRunner = (input: ImageGenRunInput) => Promise<ImageGenRunResult>;
 
 let globalImageGenRunnerOverride: ImageGenRunner | null = null;
 const assetGenLocks = new Map<string, Promise<void>>();
-const systemImageBudgetLedgers = new Map<string, EmaBudgetLedger>();
 
 async function withAssetGenLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = assetGenLocks.get(key) ?? Promise.resolve();
@@ -109,25 +349,8 @@ async function withAssetGenLock<T>(key: string, fn: () => Promise<T>): Promise<T
   }
 }
 
-function getOrCreateSystemImageBudgetLedger(globalCfg: EmaGlobalConfig): EmaBudgetLedger {
-  const dbPath = path.resolve(path.join(globalCfg.world.dataDir, "image-gen-budget.sqlite"));
-  let ledger = systemImageBudgetLedgers.get(dbPath);
-  if (!ledger) {
-    ledger = new EmaBudgetLedger(dbPath);
-    systemImageBudgetLedgers.set(dbPath, ledger);
-  }
-  return ledger;
-}
-
 export function closeSystemImageBudgetLedgers(): void {
-  for (const ledger of systemImageBudgetLedgers.values()) {
-    try {
-      ledger.close();
-    } catch {
-      // ignore
-    }
-  }
-  systemImageBudgetLedgers.clear();
+  closeAllBudgetLedgers();
 }
 
 export function setWorldAssetImageGenRunnerForTests(runner: ImageGenRunner | null): void {
@@ -214,8 +437,17 @@ export async function runPenguinT2iImageGen(input: ImageGenRunInput): Promise<Im
     let parsed: {
       status?: string;
       error?: string;
+      costUsd?: number;
+      cost_usd?: number;
       model?: { provider?: string; modelId?: string };
-      usage?: { prompt_tokens?: number; response_tokens?: number; thoughts_tokens?: number };
+      usage?: {
+        prompt_tokens?: number;
+        response_tokens?: number;
+        thoughts_tokens?: number;
+        costUsd?: number;
+        cost_usd?: number;
+        total_cost_usd?: number;
+      };
       files?: Array<{ name?: string }>;
     } | null = null;
     try {
@@ -233,12 +465,37 @@ export async function runPenguinT2iImageGen(input: ImageGenRunInput): Promise<Im
       throw new Error(parsed?.error || "Penguin t2i did not produce an image file.");
     }
     const pngBytes = fs.readFileSync(path.join(tmpDir, files[0]!));
+    const actualProvider = (parsed?.model?.provider || input.provider || "").trim();
+    const actualModel = (parsed?.model?.modelId || input.model || "").trim();
+    if (!actualProvider || !actualModel) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+    if (
+      (input.provider && actualProvider.toLowerCase() !== input.provider.trim().toLowerCase()) ||
+      (input.model && normalizeImageModelId(actualModel) !== normalizeImageModelId(input.model))
+    ) {
+      warnNonFatal(
+        "world-asset-gen:t2i-route-mismatch",
+        `configured=${input.provider}/${input.model} actual=${actualProvider}/${actualModel}`,
+      );
+    }
+    const rawCostUsd =
+      parsed?.costUsd ??
+      parsed?.cost_usd ??
+      parsed?.usage?.costUsd ??
+      parsed?.usage?.cost_usd ??
+      parsed?.usage?.total_cost_usd;
+    const costUsd =
+      typeof rawCostUsd === "number" && Number.isFinite(rawCostUsd) && rawCostUsd > 0
+        ? rawCostUsd
+        : undefined;
     return {
       pngBytes,
-      provider: parsed?.model?.provider || input.provider || "penguin-go",
-      model: parsed?.model?.modelId || input.model || "gemini-nano-banana-2.1",
+      provider: actualProvider,
+      model: actualModel,
       promptTokens: Number(parsed?.usage?.prompt_tokens || 0),
       responseTokens: Number(parsed?.usage?.response_tokens || 0),
+      ...(costUsd !== undefined ? { costUsd } : {}),
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -375,6 +632,12 @@ export interface AutoGenerateWorldAssetInput {
   runtime?: UseEmaRuntimeOptions;
 }
 
+export interface AssetBudgetAttribution {
+  scope: "persona" | "system";
+  personaId?: string;
+  dbPath: string;
+}
+
 export interface AutoGenerateWorldAssetResult {
   generated: boolean;
   assetFile?: string;
@@ -382,8 +645,11 @@ export interface AutoGenerateWorldAssetResult {
   width?: number;
   height?: number;
   costUsd: number;
+  provider?: string;
+  model?: string;
   skippedReason?: string;
   budgetDecision?: BudgetAuthorizationDecision;
+  budgetAttribution?: AssetBudgetAttribution;
   manifest?: CustomWorldAssetsManifest;
 }
 
@@ -454,18 +720,20 @@ export async function generateAndRegisterWorldAsset(
 ): Promise<AutoGenerateWorldAssetResult> {
   const customRoot = resolveCustomAssetsRoot(input.globalCfg);
   return withAssetGenLock(customRoot, async () => {
-    const latestCfg = (() => {
-      try {
-        return loadEmaGlobalConfig(input.globalCfg.configPath);
-      } catch {
-        return input.globalCfg;
-      }
-    })();
+    const latestCfg = loadEmaGlobalConfig(input.globalCfg.configPath);
     const policy = validateBudgetPolicyConfig(latestCfg.budget);
 
-    const ledger: EmaBudgetLedger =
-      (input.personaId ? getOrCreateBudgetLedgerForPersona(input.personaId, input.personasDir) : null) ??
-      getOrCreateSystemImageBudgetLedger(input.globalCfg);
+    const target = resolveAssetBudgetTarget({
+      personaId: input.personaId,
+      personasDir: input.personasDir,
+      latestCfg,
+    });
+    const ledger = target.ledger;
+    const budgetAttribution: AssetBudgetAttribution = {
+      scope: target.scope,
+      ...(target.personaId ? { personaId: target.personaId } : {}),
+      dbPath: ledger.dbPath,
+    };
 
     const category: EmaBudgetCategory =
       input.kind === "place"
@@ -474,37 +742,37 @@ export async function generateAndRegisterWorldAsset(
           ? "image_gen_object"
           : "image_gen_action";
 
-    const estimatedUsd = policy.imageGenUnitCostUsd;
-
     if (!policy.imageGenEnabled) {
       return {
         generated: false,
         costUsd: 0,
         skippedReason: "image_gen_disabled",
+        budgetAttribution,
       };
     }
 
-    {
-      const decision = authorizeBudgetSpend(
-        {
-          track: "image_gen",
-          category,
-          world: "world_assets",
-          itemId: input.entityId,
-          estimatedUsd,
-          trigger: "user_request",
-        },
-        policy,
-        ledger,
-      );
-      if (!decision.allow) {
-        return {
-          generated: false,
-          costUsd: 0,
-          skippedReason: decision.reason,
-          budgetDecision: decision,
-        };
-      }
+    const reservation = reserveImage(
+      ledger,
+      latestCfg.budget as ImageBudgetPolicyWithMax | undefined,
+      policy,
+      input.globalCfg.configPath,
+      {
+        category,
+        world: "world_assets",
+        itemId: input.entityId,
+        trigger: "user_request",
+        attribution: { scope: target.scope, personaId: target.personaId },
+      },
+    );
+    const { decision, reservedUnitCostUsd, expectedProvider, expectedModel } = reservation;
+    if (!decision.allow || !decision.reservationId) {
+      return {
+        generated: false,
+        costUsd: 0,
+        skippedReason: decision.reason,
+        budgetDecision: decision,
+        budgetAttribution,
+      };
     }
 
     const runner: ImageGenRunner =
@@ -519,8 +787,8 @@ export async function generateAndRegisterWorldAsset(
         kind: input.kind,
         prompt,
         aspectRatio,
-        provider: policy.imageGenProvider,
-        model: policy.imageGenModel,
+        provider: expectedProvider,
+        model: expectedModel,
         dataRoot: input.runtime?.dataRoot,
       });
     } catch (err) {
@@ -530,9 +798,18 @@ export async function generateAndRegisterWorldAsset(
         generated: false,
         costUsd: 0,
         skippedReason: `t2i_error:${msg}`,
+        budgetDecision: decision,
+        budgetAttribution,
       };
     }
 
+    const actualCostUsd = settleImage(
+      ledger,
+      decision.reservationId,
+      runOut,
+      reservedUnitCostUsd,
+      { provider: expectedProvider, model: expectedModel },
+    );
     // using locked customRoot
     const packOutDir = path.join(customRoot, "packs", "bigfish-adult");
     const slug = slugifyAssetId(input.entityId, input.kind);
@@ -547,32 +824,6 @@ export async function generateAndRegisterWorldAsset(
     const thumbDestPath = thumbFileName ? path.join(packOutDir, thumbFileName) : undefined;
     const destPath = path.join(packOutDir, fileName);
     const dims = await postProcessGeneratedPng(runOut.pngBytes, input.kind, destPath, thumbDestPath);
-
-    const actualCostUsd =
-      typeof runOut.costUsd === "number" && runOut.costUsd >= 0
-        ? runOut.costUsd
-        : estimatedUsd;
-
-    {
-      ledger.recordSpend({
-        track: "image_gen",
-        category,
-        world: "world_assets",
-        itemId: input.entityId,
-        provider: runOut.provider,
-        model: runOut.model,
-        promptTokens: runOut.promptTokens ?? 0,
-        responseTokens: runOut.responseTokens ?? 0,
-        costUsd: actualCostUsd,
-        summary:
-          input.kind === "place"
-            ? `生成新地点贴图：${input.title}`
-            : input.kind === "object"
-              ? `生成新物品贴图：${input.title}`
-              : `生成新动作贴图：${input.title}`,
-        trigger: "user_request",
-      });
-    }
 
     const manifest = loadCustomWorldManifest(customRoot);
     const now = Date.now();
@@ -637,11 +888,14 @@ export async function generateAndRegisterWorldAsset(
       width: dims.width,
       height: dims.height,
       costUsd: actualCostUsd,
+      provider: runOut.provider,
+      model: runOut.model,
+      budgetDecision: decision,
+      budgetAttribution,
       manifest,
     };
   });
 }
-
 
 export interface GenerateOverworldBaseAssetInput {
   styleHint?: string;
@@ -657,8 +911,11 @@ export interface GenerateOverworldBaseAssetResult {
   width?: number;
   height?: number;
   costUsd: number;
+  provider?: string;
+  model?: string;
   skippedReason?: string;
   budgetDecision?: BudgetAuthorizationDecision;
+  budgetAttribution?: AssetBudgetAttribution;
 }
 
 async function postProcessOverworldBasePng(
@@ -721,17 +978,19 @@ export async function generateOverworldBaseAsset(
   const assetUrl = "/api/plugins/@local/ema-beta/assets/overworld/overworld-base.png";
   const customRoot = resolveCustomAssetsRoot(input.globalCfg);
   return withAssetGenLock(customRoot, async () => {
-    const latestCfg = (() => {
-      try {
-        return loadEmaGlobalConfig(input.globalCfg.configPath);
-      } catch {
-        return input.globalCfg;
-      }
-    })();
+    const latestCfg = loadEmaGlobalConfig(input.globalCfg.configPath);
     const policy = validateBudgetPolicyConfig(latestCfg.budget);
-    const ledger: EmaBudgetLedger =
-      (input.personaId ? getOrCreateBudgetLedgerForPersona(input.personaId, input.personasDir) : null) ??
-      getOrCreateSystemImageBudgetLedger(input.globalCfg);
+    const target = resolveAssetBudgetTarget({
+      personaId: input.personaId,
+      personasDir: input.personasDir,
+      latestCfg,
+    });
+    const ledger = target.ledger;
+    const budgetAttribution: AssetBudgetAttribution = {
+      scope: target.scope,
+      ...(target.personaId ? { personaId: target.personaId } : {}),
+      dbPath: ledger.dbPath,
+    };
 
     if (!policy.imageGenEnabled) {
       return {
@@ -739,29 +998,32 @@ export async function generateOverworldBaseAsset(
         assetUrl,
         costUsd: 0,
         skippedReason: "image_gen_disabled",
+        budgetAttribution,
       };
     }
 
-    const estimatedUsd = policy.imageGenUnitCostUsd;
-    const decision = authorizeBudgetSpend(
+    const reservation = reserveImage(
+      ledger,
+      latestCfg.budget as ImageBudgetPolicyWithMax | undefined,
+      policy,
+      input.globalCfg.configPath,
       {
-        track: "image_gen",
         category: "image_gen_place",
         world: "world_assets",
         itemId: "overworld-base",
-        estimatedUsd,
         trigger: "user_request",
+        attribution: { scope: target.scope, personaId: target.personaId },
       },
-      policy,
-      ledger,
     );
-    if (!decision.allow) {
+    const { decision, reservedUnitCostUsd, expectedProvider, expectedModel } = reservation;
+    if (!decision.allow || !decision.reservationId) {
       return {
         generated: false,
         assetUrl,
         costUsd: 0,
         skippedReason: decision.reason,
         budgetDecision: decision,
+        budgetAttribution,
       };
     }
 
@@ -785,8 +1047,8 @@ export async function generateOverworldBaseAsset(
         kind: "place",
         prompt,
         aspectRatio: "16:9",
-        provider: policy.imageGenProvider,
-        model: policy.imageGenModel,
+        provider: expectedProvider,
+        model: expectedModel,
         dataRoot: input.runtime?.dataRoot,
       });
     } catch (err) {
@@ -798,10 +1060,18 @@ export async function generateOverworldBaseAsset(
         costUsd: 0,
         skippedReason: `t2i_error:${msg}`,
         budgetDecision: decision,
+        budgetAttribution,
       };
     }
 
     const destPath = path.join(customRoot, "overworld", "overworld-base.png");
+    const actualCostUsd = settleImage(
+      ledger,
+      decision.reservationId,
+      runOut,
+      reservedUnitCostUsd,
+      { provider: expectedProvider, model: expectedModel },
+    );
     let dims: { width: number; height: number };
     try {
       dims = await postProcessOverworldBasePng(runOut.pngBytes, destPath);
@@ -816,32 +1086,16 @@ export async function generateOverworldBaseAsset(
       };
     }
 
-    const actualCostUsd =
-      typeof runOut.costUsd === "number" && runOut.costUsd >= 0
-        ? runOut.costUsd
-        : estimatedUsd;
-
-    ledger.recordSpend({
-      track: "image_gen",
-      category: "image_gen_place",
-      world: "world_assets",
-      itemId: "overworld-base",
-      provider: runOut.provider,
-      model: runOut.model,
-      promptTokens: runOut.promptTokens ?? 0,
-      responseTokens: runOut.responseTokens ?? 0,
-      costUsd: actualCostUsd,
-      summary: "重绘大世界地图底图",
-      trigger: "user_request",
-    });
-
     return {
       generated: true,
       assetUrl,
       width: dims.width,
       height: dims.height,
       costUsd: actualCostUsd,
+      provider: runOut.provider,
+      model: runOut.model,
       budgetDecision: decision,
+      budgetAttribution,
     };
   });
 }
@@ -850,6 +1104,8 @@ const JOURNAL_DAY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_QQ_IMAGE_BYTES = 4 * 1024 * 1024;
 
 export interface GenerateJournalIllustrationInput {
+  /** Internal journal lease number; a second bounded delivery attempt is a separate charge. */
+  executionAttempt?: number;
   personaId: string;
   dayDate: string;
   title: string;
@@ -961,13 +1217,7 @@ export async function generateJournalIllustration(
   }
 
   return withAssetGenLock(`journal-budget:${safeId}`, async () => {
-    const latestCfg = (() => {
-      try {
-        return loadEmaGlobalConfig(input.globalCfg.configPath);
-      } catch {
-        return input.globalCfg;
-      }
-    })();
+    const latestCfg = loadEmaGlobalConfig(input.globalCfg.configPath);
     const policy = validateBudgetPolicyConfig(latestCfg.budget);
 
     const ledger = getOrCreateBudgetLedgerForPersona(safeId, input.personasDir);
@@ -979,21 +1229,22 @@ export async function generateJournalIllustration(
       };
     }
 
-    const estimatedUsd = policy.imageGenUnitCostUsd;
-    const decision = authorizeBudgetSpend(
+    const reservation = reserveImage(
+      ledger,
+      latestCfg.budget as ImageBudgetPolicyWithMax | undefined,
+      policy,
+      input.globalCfg.configPath,
       {
-        track: "image_gen",
+        executionAttempt: input.executionAttempt,
         category: "image_gen_journal",
         world: "qqbot",
         itemId: `journal:${dayDate}`,
-        estimatedUsd,
         trigger: input.trigger ?? "idle_wakeup",
-        ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+        attribution: { scope: "persona", personaId: safeId },
       },
-      policy,
-      ledger,
     );
-    if (!decision.allow) {
+    const { decision, reservedUnitCostUsd, expectedProvider, expectedModel } = reservation;
+    if (!decision.allow || !decision.reservationId) {
       return {
         generated: false,
         costUsd: 0,
@@ -1018,8 +1269,8 @@ export async function generateJournalIllustration(
         kind: "journal",
         prompt: finalPrompt,
         aspectRatio: "1:1",
-        provider: policy.imageGenProvider,
-        model: policy.imageGenModel,
+        provider: expectedProvider,
+        model: expectedModel,
         dataRoot: input.runtime?.dataRoot,
       });
     } catch (err) {
@@ -1033,6 +1284,13 @@ export async function generateJournalIllustration(
       };
     }
 
+    const actualCostUsd = settleImage(
+      ledger,
+      decision.reservationId,
+      runOut,
+      reservedUnitCostUsd,
+      { provider: expectedProvider, model: expectedModel },
+    );
     const journalsDir = path.resolve(input.personasDir, safeId, "journals");
     const fileName = `${dayDate}.png`;
     const destPath = path.resolve(journalsDir, fileName);
@@ -1062,26 +1320,6 @@ export async function generateJournalIllustration(
         budgetDecision: decision,
       };
     }
-
-    const actualCostUsd =
-      typeof runOut.costUsd === "number" && runOut.costUsd > 0
-        ? runOut.costUsd
-        : estimatedUsd;
-
-    ledger.recordSpend({
-      track: "image_gen",
-      category: "image_gen_journal",
-      world: "qqbot",
-      itemId: `journal:${dayDate}`,
-      provider: runOut.provider,
-      model: runOut.model,
-      promptTokens: runOut.promptTokens ?? 0,
-      responseTokens: runOut.responseTokens ?? 0,
-      costUsd: actualCostUsd,
-      summary: `每日手账配图：${(input.title || dayDate).slice(0, 80)}`,
-      trigger: input.trigger ?? "idle_wakeup",
-      ...(input.nowMs !== undefined ? { createdAtMs: input.nowMs } : {}),
-    });
 
     return {
       generated: true,

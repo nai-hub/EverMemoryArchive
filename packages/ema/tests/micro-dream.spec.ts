@@ -2494,4 +2494,365 @@ describe("Micro-Dreaming D_0 & Forgetting-Checked Compression D_1", () => {
     expect(diskZero).not.toContain("scene_07");
     expect(diskZero).not.toContain("scene_08");
   });
+
+  it("S5 A02: buildWorldAgentTurnPrompt injects ema world kernel rules, wish-vs-immediate-action distinction, and KnownWorldPlaces boundary", () => {
+    const batch = [
+      {
+        world: "qqbot",
+        partId: "c2c-owner",
+        sender: { id: "owner", name: "主人" },
+        text: "去阳台看看吧",
+        timestamp: Date.UTC(2026, 11, 15, 10, 0, 0),
+      },
+    ];
+    const prompt = buildWorldAgentTurnPrompt(
+      batch,
+      Date.UTC(2026, 11, 15, 10, 1, 0),
+      "http://127.0.0.1:3000",
+      { personaId: "atori" },
+    );
+
+    expect(prompt).toContain("ema world kernel status");
+    expect(prompt).toContain("ema world kernel move");
+    expect(prompt).toContain("ema world kernel interact");
+    expect(prompt).toContain("factToken");
+    expect(prompt).toContain("<KnownWorldPlaces>");
+    expect(prompt).toContain("只聊聊/愿望");
+    expect(prompt).toContain("决定此刻立即去做");
+    expect(prompt).toContain("菜市场");
+  });
+
+  it("S5 A04: D0 distinguishes wishes from grounded commitments, rejects ungrounded salmon action_commitment, and preserves structured commitmentSpec", async () => {
+    const tmp = mkTmpDir();
+    const appDataDir = path.join(tmp, "app_data");
+    const statePath = path.join(tmp, "cognitive-state.json");
+    const archiveDbPath = path.join(tmp, "cold-archive.sqlite");
+    const telemetryPath = path.join(tmp, "dream-telemetry.jsonl");
+    const state = loadOrCreateCognitiveState({
+      statePath,
+      agentId: "ema_beta_atori",
+      companionName: "亚托莉",
+      protagonistName: "夏生",
+    });
+
+    const promptsSeen: string[] = [];
+    const extractedPayloads: Array<
+      Parameters<
+        NonNullable<ConstructorParameters<typeof EmaMicroDreamEngine>[0]["onOpenLoopsExtracted"]>
+      >[0]
+    > = [];
+    let scenario: "salmon_wish" | "grounded_book" = "salmon_wish";
+
+    const fakeClient = new PenguinServerLLMClient({ baseUrl: "http://localhost:9999" });
+    fakeClient.readRouteSessionTurns = async (_agentId, sid) => {
+      if (scenario === "salmon_wish") {
+        return {
+          sessionId: sid,
+          turns: [
+            {
+              turnIndex: 1,
+              traceOrdinal: 1,
+              turnId: "t-salmon-1",
+              timestamp: "2026-12-15T04:00:00Z",
+              sender: "夏生",
+              channel: "qqbot:c2c:owner",
+              inputText: "今晚好想吃三文鱼啊",
+              latentOS: "记下夏生想吃三文鱼的愿望",
+              actionText: "我也很想尝尝，可惜还不知道镇上哪里能买到三文鱼。",
+              turnSource: "user_inbound",
+            },
+          ],
+        };
+      }
+      return {
+        sessionId: sid,
+        turns: [
+          {
+            turnIndex: 2,
+            traceOrdinal: 2,
+            turnId: "t-book-2",
+            timestamp: "2026-12-15T05:00:00Z",
+            sender: "夏生",
+            channel: "qqbot:c2c:owner",
+            inputText: "下午把短篇书带去阳台读吧",
+            latentOS: "记下带短篇书去阳台读的约定",
+            actionText: "好呀，下午我们就去阳台读那本短篇书。",
+            turnSource: "user_inbound",
+          },
+        ],
+      };
+    };
+
+    fakeClient.complete = async (prompt) => {
+      promptsSeen.push(prompt);
+      if (scenario === "salmon_wish") {
+        return {
+          text: JSON.stringify({
+            title: "聊起想吃三文鱼",
+            summary: "夏生随口聊起今晚想吃三文鱼，但目前不知道哪里能买。",
+            innerOSArc: "记下愿望但保持坦诚",
+            keyFacts: ["聊起想吃三文鱼（仅对话愿望）"],
+            // Even if model mistakenly tries to emit an action_commitment for a wish / fictional market, D0 must drop it!
+            openLoops: [
+              {
+                title: "去菜市场买三文鱼",
+                summary: "好想吃三文鱼，去菜市场买回来",
+                loopKind: "action_commitment",
+                dayOffset: 0,
+                placeHint: "菜市场",
+                actionHint: "买三文鱼",
+                commitmentSpec: {
+                  obligationKind: "acquire",
+                  targetLocationId: "菜市场",
+                  targetItemId: "item:salmon",
+                  requiredEffects: [{ kind: "item_acquired", itemId: "item:salmon" }],
+                },
+              },
+            ],
+            softThreads: [{ topic: "想吃三文鱼", context: "夏生说今晚有点想吃三文鱼" }],
+            resolvedLoopIds: [],
+          }),
+          thinking: "",
+          sessionId: "d0-s5-a04",
+          metrics: emptyMetrics(),
+        };
+      }
+      return {
+        text: JSON.stringify({
+          title: "阳台读短篇书约定",
+          summary: "约定下午把短篇书带到阳台去读。",
+          innerOSArc: "期待午后阳光下读书",
+          keyFacts: ["约定下午在阳台读短篇书"],
+          openLoops: [
+            {
+              title: "去阳台读短篇书",
+              summary: "下午把短篇书带去阳台阅读",
+              loopKind: "action_commitment",
+              dayOffset: 0,
+              placeHint: "balcony",
+              actionHint: "阳台读短篇书",
+              notifyOnComplete: true,
+              dedupKey: "balcony-read-book",
+              commitmentSpec: {
+                obligationKind: "use_read",
+                requiredActionId: "use:read:item:short-story-book",
+                targetLocationId: "balcony",
+                targetItemId: "item:short-story-book",
+                requiredEffects: [
+                  { kind: "moved_to", targetId: "balcony", locationId: "balcony" },
+                  { kind: "item_used", itemId: "item:short-story-book", locationId: "balcony" },
+                ],
+              },
+            },
+          ],
+          resolvedLoopIds: [],
+        }),
+        thinking: "",
+        sessionId: "d0-s5-a04-2",
+        metrics: emptyMetrics(),
+      };
+    };
+
+    const engine = new EmaMicroDreamEngine(
+      {
+        targetCharacter: "亚托莉",
+        protagonistCharacter: "夏生",
+        companionAgentId: "ema_beta_atori",
+        evaluatorAgentId: "ema_d0_summarizer",
+        archiveDbPath,
+        statePath,
+        telemetryPath,
+        appDataDir,
+        syncAgentOnDisk: false,
+        d0ExecutionMode: "incremental",
+        onOpenLoopsExtracted: (payload) => {
+          extractedPayloads.push(payload);
+        },
+      },
+      { client: fakeClient },
+    );
+
+    // 1. Wish / ungrounded venue: D0 preserves memory summary & softThreads, rejects action_commitment
+    scenario = "salmon_wish";
+    const wishRes = await engine.runMicroDreamD0(state, { routeSessionId: "sess-s5-wish" });
+    expect(wishRes.status).toBe("committed");
+    expect(wishRes.newSceneItem?.summary).toContain("想吃三文鱼");
+    expect(wishRes.extractedOpenLoops).toBeUndefined();
+    expect(extractedPayloads).toHaveLength(0);
+    expect(state.softThreads?.some((t) => t.topic === "想吃三文鱼")).toBe(true);
+    expect(promptsSeen[0]).toContain("聊过/表达愿望");
+    expect(promptsSeen[0]).toContain("commitmentSpec");
+    expect(promptsSeen[0]).not.toContain("明早去买蟹");
+
+    // 2. Grounded commitment: D0 attaches structured commitmentSpec & verified_spec status
+    scenario = "grounded_book";
+    const bookRes = await engine.runMicroDreamD0(state, { routeSessionId: "sess-s5-book" });
+    expect(bookRes.status).toBe("committed");
+    expect(bookRes.extractedOpenLoops).toHaveLength(1);
+    const loop = bookRes.extractedOpenLoops![0]!;
+    expect(loop.loopKind).toBe("action_commitment");
+    expect(loop.verificationStatus).toBe("verified_spec");
+    expect(loop.sourceTurnId).toBe("t-book-2");
+    expect(loop.commitmentSpec?.actorId).toBe("atori");
+    expect(loop.commitmentSpec?.obligationKind).toBe("use_read");
+    expect(loop.commitmentSpec?.targetLocationId).toBe("balcony");
+    expect(loop.commitmentSpec?.targetItemId).toBe("item:short-story-book");
+    expect(loop.commitmentSpec?.requiredEffects).toHaveLength(2);
+    expect(extractedPayloads).toHaveLength(1);
+    expect(extractedPayloads[0]!.extracted[0]!.commitmentSpecJson).toBeTruthy();
+  });
+
+  it("S5 A04: parseSessionTraceTurns filters outbound-guard rejected drafts and unverified failed kernel claims on user_inbound turns", () => {
+    const traceLines = [
+      // 1. user_inbound where ema world post was blocked by outbound guard -> draft <Action> must NOT leak
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:00:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>今晚吃啥</Message></Input>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:00:01Z",
+        payload: {
+          type: "tool_call",
+          call_id: "call_guard_reject",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:owner" --message "我刚去菜市场买了三文鱼"',
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:00:02Z",
+        payload: {
+          type: "tool_call_output",
+          call_id: "call_guard_reject",
+          output: JSON.stringify({ ok: false, blocked: true, reasonCode: "CLAIM_UNGROUNDED_PLACE_OR_ITEM" }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:00:03Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "<OS>写了一句不该发的草稿</OS><Action>我刚去菜市场买了三文鱼</Action>",
+        },
+      }),
+      // 2. user_inbound where ema world kernel move failed (ACTOR_SLEEPING_LOCKED) and assistant hallucinated arrival without world post
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:05:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>去阳台吧</Message></Input>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:05:01Z",
+        payload: {
+          type: "tool_call",
+          call_id: "call_kernel_fail",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            command: "ema world kernel move --place balcony",
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:05:02Z",
+        payload: {
+          type: "tool_call_output",
+          call_id: "call_kernel_fail",
+          output: JSON.stringify({ ok: false, reasonCode: "ACTOR_SLEEPING_LOCKED" }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:05:03Z",
+        payload: {
+          type: "text",
+          role: "assistant",
+          text: "<OS>假装去了</OS><Action>我已经到达阳台啦</Action>",
+        },
+      }),
+      // 3. user_inbound with one rejected post and one approved safeFallback post -> keeps ONLY approved text
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:10:00Z",
+        payload: {
+          type: "text",
+          role: "user",
+          text: "<Input><Channel>qqbot:c2c:owner</Channel><Name>主人</Name><Message>买到了吗</Message></Input>",
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:10:01Z",
+        payload: {
+          type: "tool_call",
+          call_id: "call_bad_draft",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:owner" --message "买到三文鱼啦"',
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:10:02Z",
+        payload: {
+          type: "tool_call_output",
+          call_id: "call_bad_draft",
+          output: JSON.stringify({ ok: false, reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM" }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:10:03Z",
+        payload: {
+          type: "tool_call",
+          call_id: "call_good_fallback",
+          name: "exec_command",
+          arguments: JSON.stringify({
+            command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:owner" --message "还没买到，我也不知道哪里有卖"',
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:10:04Z",
+        payload: {
+          type: "tool_call_output",
+          call_id: "call_good_fallback",
+          output: JSON.stringify({ ok: true, id: "msg-safe-1" }),
+        },
+      }),
+      JSON.stringify({
+        type: "model_msg",
+        timestamp: "2026-12-15T10:10:05Z",
+        payload: { type: "text", role: "assistant", text: "<OS>诚实说明还没买到</OS>" },
+      }),
+    ].join("\n");
+
+    const turns = parseSessionTraceTurns(traceLines, {
+      sessionId: "sess-s5-filter",
+      defaultSender: "主人",
+    });
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.traceOrdinal).toBe(3);
+    expect(turns[0]!.actionText).toBe("还没买到，我也不知道哪里有卖");
+    expect(turns[0]!.actionText).not.toContain("菜市场");
+    expect(turns[0]!.actionText).not.toContain("到达阳台");
+    expect(turns[0]!.actionText).not.toContain("买到三文鱼啦");
+  });
 });

@@ -1,3 +1,4 @@
+import { bindBudgetFixture } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -317,6 +318,7 @@ describe("S4-A Bilibili Sensing, S4-B Proactive Decision Plane & S3-PK-4/6 Integ
         }),
       };
 
+      bindBudgetFixture(mockHost.run!);
       const app = createUseEmaRoutes({
         dataRoot: testRoot,
         worldHub: mockWorldHub,

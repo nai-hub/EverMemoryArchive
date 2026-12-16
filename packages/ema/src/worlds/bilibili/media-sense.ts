@@ -179,6 +179,7 @@ export async function callMmspMultimodalSense(
   const timeout = setTimeout(() => controller.abort(), Math.max(10_000, input.timeoutMs ?? 60_000));
   try {
     const res = await fetch(`${baseUrl}/stream`, {
+      redirect: "error",
       method: "POST",
       headers: {
         "Content-Type": "application/json",

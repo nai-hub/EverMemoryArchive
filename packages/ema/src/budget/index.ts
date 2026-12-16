@@ -44,6 +44,10 @@ export type EmaMediaModality = "metadata_only" | "frames" | "audio_clip" | "audi
 export type EmaBudgetPolicyMode = "text_only" | "allowance" | "ask_before_heavy";
 
 export interface EmaBudgetPolicyConfig {
+  /** Per-persona submission limits across tracks. Not a provider-internal attempt count. */
+  modelCallsEnabled: boolean;
+  maxModelSubmissionsPerDay: number;
+  maxModelSubmissionsPerMonth: number;
   mode: EmaBudgetPolicyMode;
   timeZone: string;
   /** Soft warning thresholds for `essential` track (NEVER hard-blocks chat/memory). */
@@ -75,6 +79,9 @@ export interface EmaBudgetPolicyConfig {
 }
 
 export const DEFAULT_BUDGET_POLICY: EmaBudgetPolicyConfig = {
+  modelCallsEnabled: true,
+  maxModelSubmissionsPerDay: 200,
+  maxModelSubmissionsPerMonth: 3000,
   mode: "allowance",
   timeZone: "Asia/Shanghai",
   essentialDailyWarnUsd: 1.0,
@@ -333,7 +340,16 @@ export function validateBudgetPolicyConfig(
   if (merged.timeZone) {
     new Intl.DateTimeFormat("en-US", { timeZone: merged.timeZone }).format(0);
   }
+  if (typeof merged.modelCallsEnabled !== "boolean") throw new Error("Invalid modelCallsEnabled");
+  for (const key of ["maxModelSubmissionsPerDay", "maxModelSubmissionsPerMonth"] as const) {
+    if (!Number.isSafeInteger(merged[key]) || merged[key] < 0 || merged[key] > 1_000_000) {
+      throw new Error(`Invalid ${key}`);
+    }
+  }
   return {
+    modelCallsEnabled: merged.modelCallsEnabled,
+    maxModelSubmissionsPerDay: merged.maxModelSubmissionsPerDay,
+    maxModelSubmissionsPerMonth: merged.maxModelSubmissionsPerMonth,
     mode: merged.mode,
     timeZone: merged.timeZone || DEFAULT_BUDGET_POLICY.timeZone,
     essentialDailyWarnUsd: clampUsd(merged.essentialDailyWarnUsd, DEFAULT_BUDGET_POLICY.essentialDailyWarnUsd),
@@ -418,6 +434,7 @@ export interface TrackBreakdown {
 }
 
 export interface DualTrackBudgetSummary {
+  submissions: { today: number; month: number; todayRemaining: number; monthRemaining: number };
   nowMs: number;
   policy: EmaBudgetPolicyConfig;
   essential: {
@@ -555,8 +572,9 @@ function openBudgetDb(dbPath: string): DatabaseSync {
   }
   const db = new DatabaseSync(dbPath);
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
 
     CREATE TABLE IF NOT EXISTS budget_ledger (
       id TEXT PRIMARY KEY,
@@ -578,6 +596,15 @@ function openBudgetDb(dbPath: string): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_budget_ledger_track_time
       ON budget_ledger(track, created_at_ms DESC);
+
+    CREATE TABLE IF NOT EXISTS budget_text_reservations (
+      attempt_key TEXT PRIMARY KEY,
+      entry_id TEXT NOT NULL UNIQUE REFERENCES budget_ledger(id),
+      reserved_micros INTEGER NOT NULL CHECK(reserved_micros > 0),
+      settled_at_ms INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_budget_ledger_time ON budget_ledger(created_at_ms);
 
     CREATE TABLE IF NOT EXISTS budget_approvals (
       id TEXT PRIMARY KEY,
@@ -634,6 +661,109 @@ export class EmaBudgetLedger {
     if (this.closed) {
       throw new Error("EmaBudgetLedger is closed.");
     }
+  }
+
+  private writeTransaction<T>(write: () => T): T {
+    this.assertOpen();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = write();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** The hold IS the spend row, including in old readers. No timeout refunds:
+   * a crash, lost reply or failed attempt may still have incurred the full cost. */
+  reserveAutonomousText(input: {
+    attemptKey: string;
+    provider: string;
+    model: string;
+    world: string;
+    summary: string;
+    maxCostMicros: number;
+    readPolicy?: () => EmaBudgetPolicyConfig;
+    policy?: Partial<EmaBudgetPolicyConfig>;
+  }): BudgetAuthorizationDecision & { reservationId?: string } {
+    return this.reserveProviderSubmission({
+      ...input, track: "leisure", category: "world_proactive", trigger: "idle_wakeup",
+    });
+  }
+
+  /** One admission domain for all transports. Keep the existing reservation
+   * table (including all legacy text keys). This must be the last synchronous
+   * operation before dispatch; never hold a database lock across I/O. */
+  reserveProviderSubmission(input: Omit<BudgetAuthorizationRequest, "estimatedUsd" | "nowMs"> & {
+    attemptKey: string; provider: string; model: string; summary: string;
+    maxCostMicros: number; policy?: Partial<EmaBudgetPolicyConfig>;
+    readPolicy?: () => EmaBudgetPolicyConfig;
+  }): BudgetAuthorizationDecision & { reservationId?: string } {
+    if (!input.attemptKey.trim() || !input.provider.trim() || !input.model.trim() ||
+        !Number.isSafeInteger(input.maxCostMicros) || input.maxCostMicros <= 0) {
+      throw new Error("Invalid provider submission reservation");
+    }
+    return this.writeTransaction(() => {
+      const nowMs = this.clockNow();
+      const estimatedUsd = input.maxCostMicros / 1_000_000;
+      if (this.db.prepare("SELECT 1 FROM budget_text_reservations WHERE attempt_key = ?").get(input.attemptKey)) {
+        return { allow: false, reason: "attempt_already_reserved", estimatedUsd };
+      }
+      const policy = validateBudgetPolicyConfig(input.policy);
+      // A concurrent process may have held the SQLite writer lock while the
+      // operator changed config. Never grant the pre-wait policy after that.
+      if (input.readPolicy && JSON.stringify(validateBudgetPolicyConfig(input.readPolicy())) !== JSON.stringify(policy)) {
+        return { allow: false, reason: "policy_changed", estimatedUsd };
+      }
+      const blocked = this.submissionDenial(policy, nowMs);
+      if (blocked) return { allow: false, reason: blocked, estimatedUsd };
+      const request = {
+        track: input.track, category: input.category, trigger: input.trigger,
+        world: input.world, itemId: input.itemId, modality: input.modality,
+        frameCount: input.frameCount, audioSeconds: input.audioSeconds, estimatedUsd, nowMs,
+      };
+      const decision = authorizeBudgetSpend(request, policy, this);
+      if (!decision.allow || decision.cached) return { ...decision, allow: false };
+      if (decision.usedApprovalId) {
+        const consumed = this.db.prepare(`UPDATE budget_approvals SET status = 'consumed', updated_at_ms = ?
+          WHERE id = ? AND status = 'approved' AND expires_at_ms > ?`).run(nowMs, decision.usedApprovalId, nowMs);
+        if (!consumed.changes) throw new Error("Budget approval no longer active");
+      }
+      const entry = this.recordSpend({
+        ...request, createdAtMs: nowMs, costUsd: estimatedUsd,
+        provider: input.provider, model: input.model, summary: input.summary,
+      });
+      this.db.prepare(`INSERT INTO budget_text_reservations (attempt_key, entry_id, reserved_micros)
+                       VALUES (?, ?, ?)`).run(input.attemptKey, entry.id, input.maxCostMicros);
+      return { ...decision, reservationId: entry.id };
+    });
+  }
+
+  /** Only authoritative final usage can reduce the hold. First settlement wins;
+   * never move spend to a later day or create a second counted attempt. */
+  settleAutonomousText(reservationId: string, usage: {
+    costMicros: number; promptTokens: number; responseTokens: number;
+  }): boolean {
+    if (!usage.promptTokens) return false;
+    return this.settleProviderSubmission(reservationId, usage);
+  }
+
+  settleProviderSubmission(reservationId: string, usage: {
+    costMicros: number; promptTokens: number; responseTokens: number;
+  }): boolean {
+    if (![usage.costMicros, usage.promptTokens, usage.responseTokens].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        !usage.costMicros) return false;
+    return this.writeTransaction(() => {
+      const changed = this.db.prepare(`UPDATE budget_text_reservations SET settled_at_ms = ?
+        WHERE entry_id = ? AND settled_at_ms IS NULL`).run(this.clockNow(), reservationId);
+      if (!changed.changes) return false;
+      const updated = this.db.prepare(`UPDATE budget_ledger SET cost_usd = ?, prompt_tokens = ?, response_tokens = ?
+        WHERE id = ?`).run(usage.costMicros / 1_000_000, usage.promptTokens, usage.responseTokens, reservationId);
+      if (!updated.changes) throw new Error("Missing autonomous text spend");
+      return true;
+    });
   }
 
   recordSpend(input: BudgetSpendEntryInput): BudgetSpendEntry {
@@ -846,15 +976,15 @@ export class EmaBudgetLedger {
     const row = this.db
       .prepare(`SELECT * FROM budget_approvals WHERE id = ?`)
       .get(id) as Record<string, any> | undefined;
-    if (!row) return null;
+    if (!row || row.status !== "pending" || Number(row.expires_at_ms) <= nowMs) return null;
     const expiresAtMs = decision === "approved" ? Math.max(Number(row.expires_at_ms), nowMs + 2 * 3600_000) : Number(row.expires_at_ms);
     this.db
       .prepare(
         `UPDATE budget_approvals
          SET status = ?, updated_at_ms = ?, expires_at_ms = ?, note = COALESCE(?, note)
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'pending' AND expires_at_ms > ?`,
       )
-      .run(decision, nowMs, expiresAtMs, note !== undefined ? note.slice(0, 240) : null, id);
+      .run(decision, nowMs, expiresAtMs, note !== undefined ? note.slice(0, 240) : null, id, nowMs);
     const updated = this.db
       .prepare(`SELECT * FROM budget_approvals WHERE id = ?`)
       .get(id) as Record<string, any>;
@@ -942,6 +1072,29 @@ export class EmaBudgetLedger {
     }));
   }
 
+  private submissionCounts(policy: EmaBudgetPolicyConfig, nowMs: number) {
+    const { dayStartMs, dayEndMs } = getLocalTimeParts(nowMs, policy.timeZone);
+    const { monthStartMs, monthEndMs } = getLocalMonthBoundsMs(nowMs, policy.timeZone);
+    // Exclude telemetry imports, cache reads and non-model ledger entries.
+    const count = this.db.prepare(`SELECT COUNT(*) AS n FROM budget_ledger l
+      JOIN budget_text_reservations r ON r.entry_id = l.id
+      WHERE l.created_at_ms >= ? AND l.created_at_ms < ?`);
+    const today = Number(count.get(dayStartMs, dayEndMs)!.n);
+    const month = Number(count.get(monthStartMs, monthEndMs)!.n);
+    return { today, month,
+      todayRemaining: Math.max(0, policy.maxModelSubmissionsPerDay - today),
+      monthRemaining: Math.max(0, policy.maxModelSubmissionsPerMonth - month),
+    };
+  }
+
+  private submissionDenial(policy: EmaBudgetPolicyConfig, nowMs: number): string | undefined {
+    if (!policy.modelCallsEnabled) return "model_calls_disabled";
+    const { todayRemaining, monthRemaining } = this.submissionCounts(policy, nowMs);
+    if (!todayRemaining) return "model_daily_submission_cap";
+    if (!monthRemaining) return "model_monthly_submission_cap";
+    return undefined;
+  }
+
   getSummary(
     policyInput?: Partial<EmaBudgetPolicyConfig>,
     nowMs = this.clockNow(),
@@ -1005,6 +1158,7 @@ export class EmaBudgetLedger {
       limit <= 0 ? (used > 0 ? 100 : 0) : Math.min(100, Math.round((used / limit) * 1000) / 10);
 
     return {
+      submissions: this.submissionCounts(policy, nowMs),
       nowMs,
       policy,
       essential: {

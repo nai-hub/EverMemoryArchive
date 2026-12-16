@@ -17,6 +17,8 @@ import { loadEmaGlobalConfig } from "../config.js";
 import type { LiveConversationTurn, LlmCallMetrics } from "./types.js";
 
 export interface LlmCallOptions {
+  /** Internal attribution only. Never inferred from model output. */
+  dreamStage?: "dream_d0" | "dream_d1";
   agentId?: string;
   projectId?: string;
   provider?: string;
@@ -36,6 +38,8 @@ export interface LlmCallResponse {
   thinking: string;
   metrics: LlmCallMetrics;
   sessionId: string;
+  provider?: string;
+  modelId?: string;
 }
 
 export interface ForkTracePosition {
@@ -232,6 +236,8 @@ export interface ForkSessionResult {
 }
 
 export interface PersistentSessionOptions extends LlmCallOptions {
+  /** Optional synchronous submission fence after all session setup and SSE readiness. */
+  submitTask?: (send: () => Promise<unknown>) => Promise<unknown>;
   /** Reuse an existing Penguin session ID if available; creates a new one if omitted or 404. */
   sessionId?: string;
   /** Approval mode for the persistent companion session (default: "allow-all"). */
@@ -303,13 +309,45 @@ export class PenguinServerLLMClient {
   private readonly token: string;
   private readonly defaultProjectId: string;
   private readonly defaultWorkspace: string;
+  private readonly beforeCompletion?: (call: {
+    provider?: string; modelId?: string; promptLength: number; dreamStage?: "dream_d0" | "dream_d1";
+  }) => void;
+
+  get hasCompletionBudget(): boolean { return this.beforeCompletion !== undefined; }
+
+  private precheckCompletionBudget(
+    prompt: string,
+    options: LlmCallOptions,
+    prechecked = false,
+  ): { provider?: string; modelId?: string } {
+    const provider = typeof options.provider === "string" ? options.provider.trim() : "";
+    const modelId = typeof options.modelId === "string" ? options.modelId.trim() : "";
+    if (!this.beforeCompletion || prechecked) {
+      return {
+        ...(provider ? { provider } : {}),
+        ...(modelId ? { modelId } : {}),
+      };
+    }
+    if (!provider || !modelId) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+    this.beforeCompletion({
+      provider,
+      modelId,
+      promptLength: prompt.length,
+      ...(options.dreamStage ? { dreamStage: options.dreamStage } : {}),
+    });
+    return { provider, modelId };
+  }
 
   constructor(options?: {
     baseUrl?: string;
     token?: string;
     projectId?: string;
     workspace?: string;
+    beforeCompletion?: PenguinServerLLMClient["beforeCompletion"];
   }) {
+    this.beforeCompletion = options?.beforeCompletion;
     const baseUrl = options?.baseUrl || process.env.PENGUIN_API_URL || "http://127.0.0.1:25750";
     const token = options?.token || process.env.PENGUIN_API_TOKEN || "";
     this.baseUrl = baseUrl.replace(/\/+$/, "");
@@ -707,6 +745,7 @@ export class PenguinServerLLMClient {
     prompt: string,
     options: ForkCompleteOptions = {},
   ): Promise<ForkCompleteResponse> {
+    const route = this.precheckCompletionBudget(prompt, options, false);
     const agentId = options.agentId || "ema_minimal";
     const projectId = options.projectId || this.defaultProjectId;
 
@@ -726,7 +765,10 @@ export class PenguinServerLLMClient {
     }
 
     if (!position) {
-      const fallback = await this.complete(prompt, options);
+      const fallback =
+        this.complete === PenguinServerLLMClient.prototype.complete
+          ? await this.completeWithBudgetState(prompt, options, true)
+          : await this.complete(prompt, options);
       return { ...fallback, usedFork: false };
     }
 
@@ -748,7 +790,10 @@ export class PenguinServerLLMClient {
       const msg = String(err?.message || "");
       // Only fall back when the server definitively rejected the fork before creation (400/404).
       if (msg.includes("HTTP 400 ") || msg.includes("HTTP 404 ")) {
-        const fallback = await this.complete(prompt, options);
+        const fallback =
+          this.complete === PenguinServerLLMClient.prototype.complete
+            ? await this.completeWithBudgetState(prompt, options, true)
+            : await this.complete(prompt, options);
         return { ...fallback, usedFork: false };
       }
       throw err;
@@ -761,16 +806,22 @@ export class PenguinServerLLMClient {
     if (options.thinkingLevel) {
       patchBody.thinkingLevel = options.thinkingLevel;
     }
-    if (options.provider && options.modelId) {
-      patchBody.provider = options.provider;
-      patchBody.modelId = options.modelId;
+    if (route.provider && route.modelId) {
+      patchBody.provider = route.provider;
+      patchBody.modelId = route.modelId;
     }
 
-    const res = await this.runSingleTurnAndDelete(forkSessionId, prompt, {
-      ...options,
-      patchBeforeStream: patchBody,
-      startedAt,
-    });
+    const res = await this.runSingleTurnAndDelete(
+      forkSessionId,
+      prompt,
+      {
+        ...options,
+        ...(route.provider && route.modelId ? { provider: route.provider, modelId: route.modelId } : {}),
+        patchBeforeStream: patchBody,
+        startedAt,
+      },
+      true,
+    );
     return {
       ...res,
       usedFork: true,
@@ -784,11 +835,19 @@ export class PenguinServerLLMClient {
    * the Actor's primary Route Session.
    */
   async complete(prompt: string, options: LlmCallOptions = {}): Promise<LlmCallResponse> {
-    const maxAttempts = 3;
+    return this.completeWithBudgetState(prompt, options, false);
+  }
+
+  private async completeWithBudgetState(
+    prompt: string,
+    options: LlmCallOptions = {},
+    prechecked = false,
+  ): Promise<LlmCallResponse> {
+    const maxAttempts = this.beforeCompletion ? 1 : 3;
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        return await this.completeOnce(prompt, options);
+        return await this.completeOnce(prompt, options, prechecked);
       } catch (err: any) {
         lastError = err;
         if (attempt < maxAttempts) {
@@ -802,7 +861,9 @@ export class PenguinServerLLMClient {
   private async completeOnce(
     prompt: string,
     options: LlmCallOptions = {},
+    prechecked = false,
   ): Promise<LlmCallResponse> {
+    const route = this.precheckCompletionBudget(prompt, options, prechecked);
     const startedAt = Date.now();
     const projectId = options.projectId || this.defaultProjectId;
     const agentId = options.agentId || "ema_minimal";
@@ -814,22 +875,38 @@ export class PenguinServerLLMClient {
       source: "cli",
       client: "cli",
     };
-    if (options.provider && options.modelId) {
-      createBody.provider = options.provider;
-      createBody.modelId = options.modelId;
+    if (route.provider && route.modelId) {
+      createBody.provider = route.provider;
+      createBody.modelId = route.modelId;
     }
 
-    const created = await this.requestJson<{ session: { sessionId: string } }>(
+    const created = await this.requestJson<{
+      session: { sessionId: string; provider?: string; modelId?: string };
+    }>(
       "POST",
       `/api/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentId)}/sessions`,
       createBody,
     );
     const sessionId = created.session.sessionId;
-    return this.runSingleTurnAndDelete(sessionId, prompt, {
-      ...options,
-      patchBeforeStream: options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : undefined,
-      startedAt,
-    });
+    if (
+      this.beforeCompletion &&
+      ((created?.session?.provider && route.provider && created.session.provider !== route.provider) ||
+        (created?.session?.modelId && route.modelId && created.session.modelId !== route.modelId))
+    ) {
+      await this.deleteSession(sessionId).catch(() => {});
+      throw new Error("BUDGET_MODEL_MISMATCH_FAIL_CLOSED");
+    }
+    return this.runSingleTurnAndDelete(
+      sessionId,
+      prompt,
+      {
+        ...options,
+        ...(route.provider && route.modelId ? { provider: route.provider, modelId: route.modelId } : {}),
+        patchBeforeStream: options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : undefined,
+        startedAt,
+      },
+      true,
+    );
   }
 
   private async runSingleTurnAndDelete(
@@ -839,7 +916,9 @@ export class PenguinServerLLMClient {
       patchBeforeStream?: Record<string, unknown>;
       startedAt?: number;
     } = {},
+    prechecked = false,
   ): Promise<LlmCallResponse> {
+    const route = this.precheckCompletionBudget(prompt, options, prechecked);
     const startedAt = options.startedAt ?? Date.now();
     const timeoutMs = options.timeoutMs ?? 180_000;
 
@@ -857,11 +936,24 @@ export class PenguinServerLLMClient {
 
     try {
       if (options.patchBeforeStream && Object.keys(options.patchBeforeStream).length > 0) {
-        await this.requestJson(
+        const patchRes = await this.requestJson<{
+          session?: { provider?: string; modelId?: string };
+        }>(
           "PATCH",
           `/api/sessions/${encodeURIComponent(sessionId)}`,
           options.patchBeforeStream,
         );
+        if (
+          this.beforeCompletion &&
+          ((patchRes?.session?.provider &&
+            route.provider &&
+            patchRes.session.provider !== route.provider) ||
+            (patchRes?.session?.modelId &&
+              route.modelId &&
+              patchRes.session.modelId !== route.modelId))
+        ) {
+          throw new Error("BUDGET_MODEL_MISMATCH_FAIL_CLOSED");
+        }
       }
 
       const sseRes = await fetch(
@@ -896,6 +988,7 @@ export class PenguinServerLLMClient {
           }
         }
       }
+
 
       await this.requestJson(
         "POST",
@@ -1002,6 +1095,8 @@ export class PenguinServerLLMClient {
       text: texts.join("\n").trim(),
       thinking: thinkings.join("\n").trim(),
       sessionId,
+      ...(route.provider ? { provider: route.provider } : {}),
+      ...(route.modelId ? { modelId: route.modelId } : {}),
       metrics: {
         latencyMs,
         promptTokens,
@@ -1374,7 +1469,7 @@ export class PenguinServerLLMClient {
         }
       }
 
-      await this.requestJson(
+      const sendTask = () => this.requestJson(
         "POST",
         `/api/sessions/${encodeURIComponent(sessionId)}/tasks`,
         {
@@ -1382,6 +1477,15 @@ export class PenguinServerLLMClient {
         },
         abortController.signal,
       );
+
+      if (options.submitTask) {
+        if (effectiveProvider !== options.provider || effectiveModelId !== options.modelId) {
+          throw new Error("BUDGET_MODEL_MISMATCH_FAIL_CLOSED");
+        }
+        await options.submitTask(sendTask);
+      } else {
+        await sendTask();
+      }
 
       let sawRunningAfterSubmit = false;
       for (;;) {
@@ -1609,6 +1713,24 @@ function extractEmaWorldPostMessageFromToolCall(payload: any): string | null {
   return null;
 }
 
+function isEmaWorldKernelToolCall(payload: any): boolean {
+  if (!payload || payload.type !== "tool_call") return false;
+  const toolName = String(payload.name || payload.tool_name || "");
+  if (toolName && toolName !== "exec_command") return false;
+  let argsObj: Record<string, unknown> | null = null;
+  if (typeof payload.arguments === "string") {
+    try {
+      argsObj = JSON.parse(payload.arguments) as Record<string, unknown>;
+    } catch {
+      argsObj = null;
+    }
+  } else if (payload.arguments && typeof payload.arguments === "object") {
+    argsObj = payload.arguments as Record<string, unknown>;
+  }
+  const cmd = String(argsObj?.command || argsObj?.cmd || "");
+  return /ema\s+world\s+kernel\b/.test(cmd);
+}
+
 function scanTraceShardForForkPosition(
   traceJsonlContent: string,
   initialInCompaction = false,
@@ -1703,8 +1825,39 @@ function extractTraceToolCallId(payload: any): string | undefined {
   return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 }
 
+function isOutboundClaimGuardRejection(output: string, payload?: any): boolean {
+  if (
+    payload &&
+    (payload.blocked === true ||
+      payload.rejected === true ||
+      (typeof payload.reasonCode === "string" &&
+        /^(?:CLAIM_UNGROUNDED|OUTBOUND_CLAIM|S5_CLAIM)/i.test(payload.reasonCode)))
+  ) {
+    return true;
+  }
+  const trimmed = output.trim();
+  if (!trimmed) return false;
+  return /(?:CLAIM_UNGROUNDED_(?:PLACE|ACTION_OR_ITEM|PLACE_OR_ITEM)|OUTBOUND_CLAIM_BLOCKED|outbound_claim_blocked|UNVERIFIED_TOOL_CLAIM|S5_CLAIM_BLOCKED|claim_guard_rejected|rejected_by_outbound_guard)/i.test(
+    trimmed,
+  );
+}
+
 function isFailedWorldPostToolOutput(output: string, payload?: any): boolean {
-  if (payload && (payload.ok === false || payload.is_error === true || payload.status === "error")) {
+  if (
+    payload &&
+    (payload.ok === false ||
+      payload.is_error === true ||
+      payload.status === "error" ||
+      payload.status === "rejected" ||
+      payload.status === "blocked" ||
+      payload.blocked === true ||
+      payload.rejected === true ||
+      payload.allowed === false ||
+      payload.accepted === false)
+  ) {
+    return true;
+  }
+  if (isOutboundClaimGuardRejection(output, payload)) {
     return true;
   }
   const trimmed = output.trim();
@@ -1717,10 +1870,13 @@ function isFailedWorldPostToolOutput(output: string, payload?: any): boolean {
     /\b[45]\d{2}\s+(?:Bad Request|Unauthorized|Forbidden|Not Found|Conflict|Unprocessable|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b/i.test(
       trimmed,
     ) ||
-    /"ok"\s*:\s*false\b/i.test(trimmed) ||
+    /"(?:ok|allowed|accepted)"\s*:\s*false\b/i.test(trimmed) ||
+    /"(?:blocked|rejected)"\s*:\s*true\b/i.test(trimmed) ||
     /\bok\s*:\s*false\b/i.test(trimmed) ||
     /\bError:/i.test(trimmed) ||
-    /\b(?:ACTOR_DISABLED_FAIL_CLOSED|ACTOR_SLEEPING_LOCKED|KILL_SWITCH_ACTIVE)\b/.test(trimmed) ||
+    /\b(?:ACTOR_DISABLED_FAIL_CLOSED|ACTOR_SLEEPING_LOCKED|KILL_SWITCH_ACTIVE|EXECUTION_GUARD_BLOCKED|FORBIDDEN_PRIVATE_PLACE|UNKNOWN_ACTION_ID|STALE_FACT_TOKEN)\b/.test(
+      trimmed,
+    ) ||
     /\bCommand failed\b/i.test(trimmed) ||
     /\bExit code:\s*[1-9]\d*/i.test(trimmed)
   ) {
@@ -1730,8 +1886,18 @@ function isFailedWorldPostToolOutput(output: string, payload?: any): boolean {
     const parsed = JSON.parse(trimmed);
     if (parsed && typeof parsed === "object") {
       if ((parsed as any).ok === false) return true;
+      if ((parsed as any).blocked === true || (parsed as any).rejected === true) return true;
+      if ((parsed as any).allowed === false || (parsed as any).accepted === false) return true;
       if (typeof (parsed as any).status === "number" && (parsed as any).status >= 400) return true;
       if (typeof (parsed as any).error === "string" && (parsed as any).error.trim()) return true;
+      if (
+        typeof (parsed as any).reasonCode === "string" &&
+        /^(?:CLAIM_UNGROUNDED|OUTBOUND_CLAIM|EXECUTION_GUARD|ACTOR_DISABLED|ACTOR_SLEEPING|FORBIDDEN_PRIVATE|STALE_FACT|UNKNOWN_)/i.test(
+          (parsed as any).reasonCode,
+        )
+      ) {
+        return true;
+      }
     }
   } catch {
     // Non-JSON tool output
@@ -1765,6 +1931,10 @@ export function parseSessionTraceTurns(
     worldPostEntries: Array<{ callId?: string; message: string }>;
     pendingUnidentifiedWorldPost: boolean;
     hadFailedWorldPost: boolean;
+    hadOutboundGuardRejection: boolean;
+    hadFailedKernelTool: boolean;
+    kernelToolCallIds: Set<string>;
+    pendingUnidentifiedKernelTool: boolean;
     thinkingChunks: string[];
     textChunks: string[];
   } | null = null;
@@ -1774,7 +1944,8 @@ export function parseSessionTraceTurns(
       !pendingUser ||
       (pendingUser.textChunks.length === 0 &&
         pendingUser.worldPostEntries.length === 0 &&
-        !pendingUser.hadFailedWorldPost)
+        !pendingUser.hadFailedWorldPost &&
+        !pendingUser.hadOutboundGuardRejection)
     ) {
       return;
     }
@@ -1800,6 +1971,30 @@ export function parseSessionTraceTurns(
 
     // Drop silent internal world events (no successful external message sent) so cooldown/silence/failed-post noise never enters cold archive or D0.
     if (isInternalWorldEvent && worldPostMessages.length === 0) {
+      pendingUser = null;
+      return;
+    }
+    // Filter out turns whose outbound message / draft was rejected by the outbound reality guard or failed post with zero valid outbound messages.
+    if ((pendingUser.hadFailedWorldPost || pendingUser.hadOutboundGuardRejection) && worldPostMessages.length === 0) {
+      pendingUser = null;
+      return;
+    }
+    if (
+      pendingUser.hadFailedKernelTool &&
+      worldPostMessages.length === 0 &&
+      /(?:已经|刚|刚刚|已|终于|顺利)?(?:到达|抵达|已到|刚到|去了|来到|拿到|取到|买到|放到|放在|交互|读完|正在读|出门)/.test(
+        rawAssistantPreview.replace(/<OS>[\s\S]*?<\/OS>/gi, ""),
+      )
+    ) {
+      pendingUser = null;
+      return;
+    }
+    if (
+      worldPostMessages.length === 0 &&
+      /(?:CLAIM_UNGROUNDED_(?:PLACE|ACTION_OR_ITEM|PLACE_OR_ITEM)|OUTBOUND_CLAIM_BLOCKED)/.test(
+        rawAssistantPreview,
+      )
+    ) {
       pendingUser = null;
       return;
     }
@@ -1938,6 +2133,13 @@ export function parseSessionTraceTurns(
       } else if (parsed.payload?.type === "compaction_end") {
         pendingUser = null;
         inCompactionSpan = false;
+      } else if (
+        pendingUser &&
+        (parsed.payload?.type === "outbound_claim_blocked" ||
+          parsed.payload?.type === "claim_guard_rejected" ||
+          parsed.payload?.rejected === true)
+      ) {
+        pendingUser.hadOutboundGuardRejection = true;
       }
       continue;
     }
@@ -1954,17 +2156,46 @@ export function parseSessionTraceTurns(
         worldPostEntries: [],
         pendingUnidentifiedWorldPost: false,
         hadFailedWorldPost: false,
+        hadOutboundGuardRejection: false,
+        hadFailedKernelTool: false,
+        kernelToolCallIds: new Set<string>(),
+        pendingUnidentifiedKernelTool: false,
         thinkingChunks: [],
         textChunks: [],
       };
     } else if (pendingUser && p.type === "tool_call") {
       const posted = extractEmaWorldPostMessageFromToolCall(p);
+      const isDeniedToolCall =
+        p.decision === "deny" ||
+        p.status === "denied" ||
+        p.status === "blocked" ||
+        p.status === "rejected";
       if (posted) {
+        if (isDeniedToolCall) {
+          pendingUser.hadFailedWorldPost = true;
+          pendingUser.hadOutboundGuardRejection = true;
+          pendingUser.pendingUnidentifiedWorldPost = false;
+        } else {
+          const callId = extractTraceToolCallId(p);
+          pendingUser.worldPostEntries.push({ ...(callId ? { callId } : {}), message: posted });
+          pendingUser.pendingUnidentifiedWorldPost = !callId;
+        }
+        pendingUser.pendingUnidentifiedKernelTool = false;
+      } else if (isEmaWorldKernelToolCall(p)) {
         const callId = extractTraceToolCallId(p);
-        pendingUser.worldPostEntries.push({ ...(callId ? { callId } : {}), message: posted });
-        pendingUser.pendingUnidentifiedWorldPost = !callId;
+        if (isDeniedToolCall) {
+          pendingUser.hadFailedKernelTool = true;
+          pendingUser.pendingUnidentifiedKernelTool = false;
+        } else if (callId) {
+          pendingUser.kernelToolCallIds.add(callId);
+          pendingUser.pendingUnidentifiedKernelTool = false;
+        } else {
+          pendingUser.pendingUnidentifiedKernelTool = true;
+        }
+        pendingUser.pendingUnidentifiedWorldPost = false;
       } else {
         pendingUser.pendingUnidentifiedWorldPost = false;
+        pendingUser.pendingUnidentifiedKernelTool = false;
       }
     } else if (pendingUser && p.type === "tool_call_output") {
       const outputStr =
@@ -1978,6 +2209,9 @@ export function parseSessionTraceTurns(
       if (outputStr) {
         pendingUser.toolOutputs.push(outputStr.replace(/\s+/g, " ").trim());
       }
+      if (isOutboundClaimGuardRejection(outputStr, p)) {
+        pendingUser.hadOutboundGuardRejection = true;
+      }
       if (isFailedWorldPostToolOutput(outputStr, p)) {
         const outputCallId = extractTraceToolCallId(p);
         if (outputCallId) {
@@ -1988,17 +2222,26 @@ export function parseSessionTraceTurns(
           if (pendingUser.worldPostEntries.length < beforeLen) {
             pendingUser.hadFailedWorldPost = true;
           }
-        } else if (pendingUser.pendingUnidentifiedWorldPost) {
-          for (let idx = pendingUser.worldPostEntries.length - 1; idx >= 0; idx--) {
-            if (!pendingUser.worldPostEntries[idx].callId) {
-              pendingUser.worldPostEntries.splice(idx, 1);
-              pendingUser.hadFailedWorldPost = true;
-              break;
+          if (pendingUser.kernelToolCallIds.has(outputCallId)) {
+            pendingUser.hadFailedKernelTool = true;
+          }
+        } else {
+          if (pendingUser.pendingUnidentifiedWorldPost) {
+            for (let idx = pendingUser.worldPostEntries.length - 1; idx >= 0; idx--) {
+              if (!pendingUser.worldPostEntries[idx].callId) {
+                pendingUser.worldPostEntries.splice(idx, 1);
+                pendingUser.hadFailedWorldPost = true;
+                break;
+              }
             }
+          }
+          if (pendingUser.pendingUnidentifiedKernelTool) {
+            pendingUser.hadFailedKernelTool = true;
           }
         }
       }
       pendingUser.pendingUnidentifiedWorldPost = false;
+      pendingUser.pendingUnidentifiedKernelTool = false;
     } else if (pendingUser && p.role === "assistant") {
       if (p.type === "thinking" && typeof p.thinking === "string") {
         pendingUser.thinkingChunks.push(p.thinking);

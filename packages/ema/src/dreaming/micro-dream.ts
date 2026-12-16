@@ -16,6 +16,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { EmaActivityStore } from "../activities/store.js";
 import type { OpenLoopKind } from "../activities/types.js";
+import type {
+  CommitmentEffectKind,
+  CommitmentObligationKind,
+  CommitmentRequiredEffect,
+  CommitmentSpec,
+  CommitmentVerificationStatus,
+} from "../kernel/s5-claims.js";
 import {
   DEFAULT_COMMON_GROUND_DIMENSIONS,
   type CommonGroundMap,
@@ -403,6 +410,26 @@ function formatTrajectoryForTeacher(entry: ColdArchiveEntry, maxChars = 1400): s
   return `### Scene ${entry.sceneId} (${entry.title} · ${entry.setting})\n${body}`;
 }
 
+function pickCompleteDreamModel(model?: {
+  provider?: string;
+  modelId?: string;
+  thinkingLevel?: "low" | "medium" | "high" | "xhigh" | "max";
+}): {
+  provider: string;
+  modelId: string;
+  thinkingLevel?: "low" | "medium" | "high" | "xhigh" | "max";
+} | undefined {
+  if (!model) return undefined;
+  const provider = typeof model.provider === "string" ? model.provider.trim() : "";
+  const modelId = typeof model.modelId === "string" ? model.modelId.trim() : "";
+  if (!provider || !modelId) return undefined;
+  return {
+    provider,
+    modelId,
+    ...(model.thinkingLevel ? { thinkingLevel: model.thinkingLevel } : {}),
+  };
+}
+
 export interface BlindReaderTeacherOptions {
   client: PenguinServerLLMClient;
   /**
@@ -438,14 +465,17 @@ export class BlindReaderForgettingTeacher implements DreamForgettingTeacher {
   }
 
   private callOpts(override?: BlindReaderTeacherOptions["model"]): LlmCallOptions {
-    const activeModel =
-      override?.provider && override?.modelId ? override : this.model;
+    const hasExplicitOverride =
+      override !== undefined &&
+      (override.provider !== undefined || override.modelId !== undefined);
+    const activeModel = hasExplicitOverride
+      ? pickCompleteDreamModel(override)
+      : pickCompleteDreamModel(this.model);
     return {
       agentId: this.evaluatorAgentId,
-      ...(activeModel?.provider && activeModel?.modelId
-        ? { provider: activeModel.provider, modelId: activeModel.modelId }
-        : {}),
-      thinkingLevel: activeModel?.thinkingLevel ?? "low",
+      dreamStage: "dream_d1",
+      ...(activeModel ? { provider: activeModel.provider, modelId: activeModel.modelId } : {}),
+      thinkingLevel: activeModel?.thinkingLevel ?? override?.thinkingLevel ?? this.model?.thinkingLevel ?? "low",
     };
   }
 
@@ -490,6 +520,14 @@ export class BlindReaderForgettingTeacher implements DreamForgettingTeacher {
       metrics: sumMetrics(metricsList),
     });
 
+    const teacherCallOpts = this.callOpts(params.modelOverride);
+    if (
+      this.client.hasCompletionBudget &&
+      (!teacherCallOpts.provider || !teacherCallOpts.modelId)
+    ) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+
     // 1. Extract 1 concrete recall probe per sampled trajectory directly from ground-truth Facts.
     const probePrompt = [
       `[EMA_FACT_TEACHER_PROBES]`,
@@ -504,7 +542,7 @@ export class BlindReaderForgettingTeacher implements DreamForgettingTeacher {
       `{"probes":[{"sceneId":"...","probeQuestion":"..."}]}`,
     ].join("\n");
 
-    const probeRes = await this.client.complete(probePrompt, this.callOpts(params.modelOverride));
+    const probeRes = await this.client.complete(probePrompt, { ...teacherCallOpts });
     metricsList.push(probeRes.metrics);
 
     const probeByScene = new Map<string, string>();
@@ -553,7 +591,7 @@ export class BlindReaderForgettingTeacher implements DreamForgettingTeacher {
       `{"answers":[{"sceneId":"...","recall":"..."}]}`,
     ].join("\n");
 
-    const blindRes = await this.client.complete(blindPrompt, this.callOpts(params.modelOverride));
+    const blindRes = await this.client.complete(blindPrompt, { ...teacherCallOpts });
     metricsList.push(blindRes.metrics);
 
     const answerMap = new Map<string, string>();
@@ -607,7 +645,7 @@ export class BlindReaderForgettingTeacher implements DreamForgettingTeacher {
       `{"verdicts":[{"sceneId":"...","forgotten":false,"score":90,"missingFact":"","reason":"..."}]}`,
     ].join("\n");
 
-    const judgeRes = await this.client.complete(judgePrompt, this.callOpts(params.modelOverride));
+    const judgeRes = await this.client.complete(judgePrompt, { ...teacherCallOpts });
     metricsList.push(judgeRes.metrics);
 
     const verdictByScene = new Map<
@@ -797,6 +835,10 @@ export interface ExtractedOpenLoopDraft {
   actionHint?: string | null;
   notifyOnComplete?: boolean;
   dedupKey?: string | null;
+  commitmentSpec?: CommitmentSpec | null;
+  commitmentSpecJson?: string | null;
+  verificationStatus?: CommitmentVerificationStatus | null;
+  sourceTurnId?: string | null;
 }
 
 export interface MicroDreamD0Result {
@@ -860,6 +902,230 @@ function turnsToMemoryItems(sceneId: string, turns: LiveConversationTurn[]): Mem
     combinedScore: 100,
     diagnostic: "Committed live turn archived by D_0 micro-dream",
   }));
+}
+
+const D0_VALID_OBLIGATION_KINDS = new Set<CommitmentObligationKind>([
+  "inspect",
+  "acquire",
+  "move",
+  "take",
+  "place",
+  "use_read",
+  "craft",
+  "visit",
+]);
+
+const D0_VALID_EFFECT_KINDS = new Set<CommitmentEffectKind>([
+  "moved_to",
+  "item_taken",
+  "item_placed",
+  "item_used",
+  "item_acquired",
+  "observed",
+  "activity_completed",
+]);
+
+const D0_FICTIONAL_VENUE_RE =
+  /(?:菜市场|海鲜市场|生鲜市场|生鲜超市|水产市场|农贸市场|农贸集市|鱼市场|鱼市|渔市|水产店|海鲜店|海鲜摊|鱼摊|大超市|超市|百货商场|购物中心|商场|便利店|肉铺|水果店|药店|医院|火车站|高铁站|地铁站|机场|游乐园|电影院|商业街|小吃街|夜市|集市)/;
+
+const D0_WISH_ONLY_RE =
+  /(?:好想|真想|想吃|想买|好想去|好希望|真希望|希望|要是|如果|假如|要是能|该多好|梦见|梦到|做梦|幻想|好馋|有点馋|馋了|不知道哪里|不知道去哪|哪儿有|哪里能买|还没找到)/;
+
+const D0_EXPLICIT_COMMITMENT_RE =
+  /(?:约定|答应|说好|讲好|计划|安排|打算|决定|务必|准时|去阳台|去书店|去灯塔|去海风|去花房|去咖啡|去面包房|去观星台|去看书|去吹风|带去|拿到|放到)/;
+
+function isUngroundedWishOrFictionalActionCommitment(item: Record<string, any>): boolean {
+  if (item.isWish === true || item.wishOnly === true || item.mode === "wish") {
+    return true;
+  }
+  const rawSpec =
+    item.commitmentSpec && typeof item.commitmentSpec === "object"
+      ? (item.commitmentSpec as Record<string, any>)
+      : null;
+  const obligationKind = String(
+    rawSpec?.obligationKind ?? item.obligationKind ?? "",
+  ).trim() as CommitmentObligationKind;
+  const targetLocationId = String(
+    rawSpec?.targetLocationId ?? item.targetLocationId ?? item.placeHint ?? "",
+  ).trim();
+  const sourceScope = String(rawSpec?.sourceScope ?? item.sourceScope ?? "").trim();
+  const combinedText = [
+    item.title,
+    item.summary,
+    item.placeHint,
+    item.actionHint,
+    rawSpec?.targetLocationId,
+    rawSpec?.targetItemId,
+  ]
+    .filter((v) => typeof v === "string" && v.trim())
+    .join(" ");
+
+  if (D0_FICTIONAL_VENUE_RE.test(combinedText)) {
+    return true;
+  }
+  if (
+    (obligationKind === "acquire" || obligationKind === "craft") &&
+    !sourceScope &&
+    (!targetLocationId || /^(?:market|unknown|none)$/i.test(targetLocationId))
+  ) {
+    return true;
+  }
+  if (D0_WISH_ONLY_RE.test(combinedText) && !D0_EXPLICIT_COMMITMENT_RE.test(combinedText)) {
+    return true;
+  }
+  if (
+    /(?:买三文鱼|买鱼|买菜|买海鲜)/.test(combinedText) &&
+    !sourceScope &&
+    (!targetLocationId || /^(?:market|unknown|none)$/i.test(targetLocationId))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseD0CommitmentSpec(
+  item: Record<string, any>,
+  defaults: {
+    actorId: string;
+    sourceTurnId: string;
+    targetDayDate: string;
+    title: string;
+    placeHint?: string;
+    actionHint?: string;
+  },
+): CommitmentSpec | null {
+  const rawSpec =
+    item.commitmentSpec && typeof item.commitmentSpec === "object"
+      ? (item.commitmentSpec as Record<string, any>)
+      : null;
+  const hasTopLevelSpec =
+    typeof item.obligationKind === "string" ||
+    Array.isArray(item.requiredEffects) ||
+    typeof item.targetLocationId === "string" ||
+    typeof item.targetItemId === "string";
+  if (!rawSpec && !hasTopLevelSpec) return null;
+
+  const src = rawSpec ?? item;
+  const rawKind = typeof src.obligationKind === "string" ? src.obligationKind.trim() : "";
+  const targetLocationId =
+    typeof src.targetLocationId === "string" && src.targetLocationId.trim()
+      ? src.targetLocationId.trim().slice(0, 80)
+      : defaults.placeHint;
+  const targetItemId =
+    typeof src.targetItemId === "string" && src.targetItemId.trim()
+      ? src.targetItemId.trim().slice(0, 80)
+      : undefined;
+  const targetContainerId =
+    typeof src.targetContainerId === "string" && src.targetContainerId.trim()
+      ? src.targetContainerId.trim().slice(0, 80)
+      : undefined;
+  const sourceScope =
+    typeof src.sourceScope === "string" && src.sourceScope.trim()
+      ? src.sourceScope.trim().slice(0, 80)
+      : undefined;
+
+  const obligationKind: CommitmentObligationKind = D0_VALID_OBLIGATION_KINDS.has(
+    rawKind as CommitmentObligationKind,
+  )
+    ? (rawKind as CommitmentObligationKind)
+    : targetItemId
+      ? "use_read"
+      : "visit";
+
+  const requiredEffects: CommitmentRequiredEffect[] = [];
+  if (Array.isArray(src.requiredEffects)) {
+    for (const eff of src.requiredEffects) {
+      if (!eff || typeof eff !== "object") continue;
+      const kind = typeof eff.kind === "string" ? eff.kind.trim() : "";
+      if (!D0_VALID_EFFECT_KINDS.has(kind as CommitmentEffectKind)) continue;
+      requiredEffects.push({
+        kind: kind as CommitmentEffectKind,
+        ...(typeof eff.targetId === "string" && eff.targetId.trim()
+          ? { targetId: eff.targetId.trim().slice(0, 80) }
+          : {}),
+        ...(typeof eff.itemId === "string" && eff.itemId.trim()
+          ? { itemId: eff.itemId.trim().slice(0, 80) }
+          : {}),
+        ...(typeof eff.containerId === "string" && eff.containerId.trim()
+          ? { containerId: eff.containerId.trim().slice(0, 80) }
+          : {}),
+        ...(typeof eff.actionId === "string" && eff.actionId.trim()
+          ? { actionId: eff.actionId.trim().slice(0, 80) }
+          : {}),
+        ...(typeof eff.locationId === "string" && eff.locationId.trim()
+          ? { locationId: eff.locationId.trim().slice(0, 80) }
+          : {}),
+        ...(typeof eff.quantity === "number" && Number.isFinite(eff.quantity) && eff.quantity > 0
+          ? { quantity: Math.floor(eff.quantity) }
+          : {}),
+      });
+    }
+  }
+  if (requiredEffects.length === 0) {
+    if (obligationKind === "move" || obligationKind === "visit") {
+      if (targetLocationId) {
+        requiredEffects.push({ kind: "moved_to", targetId: targetLocationId, locationId: targetLocationId });
+      }
+    } else if (obligationKind === "take" && targetItemId) {
+      requiredEffects.push({ kind: "item_taken", itemId: targetItemId, targetId: targetItemId });
+    } else if (obligationKind === "place" && targetItemId) {
+      requiredEffects.push({
+        kind: "item_placed",
+        itemId: targetItemId,
+        ...(targetContainerId
+          ? { targetId: targetContainerId, containerId: targetContainerId }
+          : targetLocationId
+            ? { targetId: targetLocationId, locationId: targetLocationId }
+            : {}),
+      });
+    } else if (obligationKind === "use_read" && targetItemId) {
+      requiredEffects.push({
+        kind: "item_used",
+        itemId: targetItemId,
+        ...(targetLocationId ? { locationId: targetLocationId } : {}),
+      });
+    } else if (obligationKind === "acquire" && targetItemId) {
+      requiredEffects.push({ kind: "item_acquired", itemId: targetItemId });
+    }
+  }
+  if (requiredEffects.length === 0 && !targetLocationId && !targetItemId) {
+    return null;
+  }
+
+  const requiredActionId =
+    typeof src.requiredActionId === "string" && src.requiredActionId.trim()
+      ? src.requiredActionId.trim().slice(0, 80)
+      : obligationKind === "move" && targetLocationId
+        ? `move:${targetLocationId}`
+        : obligationKind === "take" && targetItemId
+          ? `take:${targetItemId}`
+          : obligationKind === "place" && targetItemId
+            ? `place:${targetItemId}`
+            : obligationKind === "use_read" && targetItemId
+              ? `use:read:${targetItemId}`
+              : defaults.actionHint || `visit:${targetLocationId || defaults.title}`;
+
+  const commitmentId =
+    typeof src.commitmentId === "string" && src.commitmentId.trim()
+      ? src.commitmentId.trim().slice(0, 80)
+      : `commit_${defaults.sourceTurnId}`;
+
+  const actorId = defaults.actorId;
+
+  return {
+    commitmentId,
+    sourceTurnId: defaults.sourceTurnId,
+    actorId,
+    obligationKind,
+    requiredActionId,
+    ...(targetLocationId ? { targetLocationId } : {}),
+    ...(targetItemId ? { targetItemId } : {}),
+    ...(targetContainerId ? { targetContainerId } : {}),
+    ...(sourceScope ? { sourceScope } : {}),
+    targetDayDate: defaults.targetDayDate,
+    requiredEffects,
+    verificationStatus: "verified_spec",
+  };
 }
 
 function formatTurnsSnippet(turns: LiveConversationTurn[]): string {
@@ -975,7 +1241,7 @@ export class EmaMicroDreamEngine {
       new BlindReaderForgettingTeacher({
         client: this.client,
         evaluatorAgentId: this.config.evaluatorAgentId,
-        model: this.config.model,
+        model: this.config.model ?? this.config.d0Model,
       });
     this.d0ModelResolver = config.d0ModelResolver;
     this.getOpenLoopsForScope = config.getOpenLoopsForScope;
@@ -996,14 +1262,19 @@ export class EmaMicroDreamEngine {
     if (this.d0ModelResolver) {
       try {
         const dynamicModel = await this.d0ModelResolver();
-        if (dynamicModel?.provider && dynamicModel?.modelId) {
-          return dynamicModel;
+        if (dynamicModel !== undefined) {
+          if (dynamicModel.provider !== undefined || dynamicModel.modelId !== undefined) {
+            return pickCompleteDreamModel(dynamicModel);
+          }
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("FAIL_CLOSED")) {
+          throw err;
+        }
         // Fall back to static d0Model / model config
       }
     }
-    return this.config.d0Model;
+    return pickCompleteDreamModel(this.config.d0Model);
   }
 
   /**
@@ -1183,7 +1454,7 @@ export class EmaMicroDreamEngine {
             : [
                 `（注：本组轨迹仅为你主动发出的外部消息、没有用户新入站回复；如刚在主动消息中完成了旧牵挂可填入 resolvedLoopIds 或 updates，但 openLoops 必须留空数组 []。）`,
               ]),
-          `若对话中存在明确的行动约定/明日计划（如「周日出门看风景回来分享」「明早去买蟹」），设 loopKind: "action_commitment"、dayOffset（0=今天, 1=明天, 2..7）、placeHint（如 "outdoor_scenery" / "coast" / "bookshop" 等，可选 actionHint 与 dedupKey）与 notifyOnComplete: true；其余日常关怀沿用 loopKind: "care_followup" + dueInMinutes。`,
+          `【严格区分“聊过/表达愿望”与“明确约定行动”】：若对话只是随口聊过、表达愿望或缺乏确定地点/合法可执行来源（例如“好想吃三文鱼”“不知去哪买”“要是能去菜市场就好了”），**严禁**生成 action_commitment，也不得伪造可履约地点行动，仅记入 summary/keyFacts/softThreads 作为对话回忆。只有当双方明确约定去**真实已知且可执行**的地点或操作具体物品（如「今天去阳台吹风」「下午把短篇书带去阳台读」「周日去海风栈桥看风景回来分享」），才可设 loopKind: "action_commitment"、dayOffset（0=今天, 1=明天, 2..7）、placeHint、notifyOnComplete: true，并附带结构化 commitmentSpec（含 obligationKind: "inspect"|"acquire"|"move"|"take"|"place"|"use_read"|"craft"|"visit"、targetLocationId/placeHint、targetItemId（如有）、requiredEffects: [{"kind":"moved_to"|"item_taken"|"item_placed"|"item_used"|"item_acquired"|"observed"|"activity_completed", ...}]）；不得把愿望、假想或被拒草稿记为已做过或行动承诺；其余日常关怀沿用 loopKind: "care_followup" + dueInMinutes。`,
           `另外可选提取三项轻社交沉淀（没有就留空，绝不硬凑）：`,
           `- softThreads：随口提过的偏好、正在忙的事、有趣小梗（供之后自然回响，不是硬承诺）；`,
           `- commonGroundUpdates：从对话中新了解到的 ${state.protagonistName || "主人"} 生活维度（维度参考：作息与日常节奏/喜欢的音乐与曲风/日常饮食与小确幸/放松解压方式/最近在忙的事/爱看的作品与梗）；`,
@@ -1209,15 +1480,25 @@ export class EmaMicroDreamEngine {
         ].join("\n");
 
     const resolvedD0Model = await this.resolveD0ModelConfig();
-    const effectiveD0Provider = resolvedD0Model?.provider ?? this.config.model?.provider;
-    const effectiveD0ModelId = resolvedD0Model?.modelId ?? this.config.model?.modelId;
+    const hasExplicitStaticModel =
+      this.config.model !== undefined &&
+      (this.config.model.provider !== undefined || this.config.model.modelId !== undefined);
+    const effectiveD0Model =
+      pickCompleteDreamModel(resolvedD0Model) ??
+      (hasExplicitStaticModel ? pickCompleteDreamModel(this.config.model) : undefined);
+    if (this.client.hasCompletionBudget && !effectiveD0Model) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
+    const effectiveD0Provider = effectiveD0Model?.provider;
+    const effectiveD0ModelId = effectiveD0Model?.modelId;
     const effectiveD0ThinkingLevel =
-      resolvedD0Model?.thinkingLevel ?? this.config.model?.thinkingLevel ?? "low";
+      effectiveD0Model?.thinkingLevel ?? this.config.model?.thinkingLevel ?? "low";
 
     const forkRes =
       this.config.d0ExecutionMode === "incremental"
         ? await this.client
             .complete(d0Prompt, {
+              dreamStage: "dream_d0",
               agentId: this.config.evaluatorAgentId,
               provider: effectiveD0Provider,
               modelId: effectiveD0ModelId,
@@ -1225,10 +1506,12 @@ export class EmaMicroDreamEngine {
             })
             .then((r) => ({ ...r, usedFork: false }))
         : await this.client.completeInFork(canonicalSessionId, d0Prompt, {
-            ...this.callOpts(this.config.companionAgentId),
+            agentId: this.config.companionAgentId,
+            dreamStage: "dream_d0",
             ...(effectiveD0Provider && effectiveD0ModelId
               ? { provider: effectiveD0Provider, modelId: effectiveD0ModelId }
               : {}),
+            thinkingLevel: effectiveD0ThinkingLevel,
             ...(snapshot.forkPosition ? { forkPosition: snapshot.forkPosition } : {}),
           });
     const d0TelemetryProvider =
@@ -1270,6 +1553,9 @@ export class EmaMicroDreamEngine {
           .slice(0, 5);
       }
       if (singleExplicitScope && Array.isArray(parsed?.openLoops)) {
+        const defaultActorId = this.config.companionAgentId.replace(/^ema_beta_/, "");
+        const parsedTurnMs = Date.parse(lastTurn.timestamp);
+        const baseDayMs = Number.isFinite(parsedTurnMs) ? parsedTurnMs : Date.now();
         extractedOpenLoops = parsed.openLoops
           .filter(
             (item: any) =>
@@ -1280,6 +1566,12 @@ export class EmaMicroDreamEngine {
               typeof item.summary === "string" &&
               item.summary.trim(),
           )
+          .filter((item: any) => {
+            if (item.loopKind === "action_commitment") {
+              return !isUngroundedWishOrFictionalActionCommitment(item);
+            }
+            return item.isWish !== true && item.wishOnly !== true && item.mode !== "wish";
+          })
           .map((item: any): ExtractedOpenLoopDraft => {
             const loopKind: OpenLoopKind | undefined =
               item.loopKind === "action_commitment"
@@ -1299,7 +1591,7 @@ export class EmaMicroDreamEngine {
               /^\d{4}-\d{2}-\d{2}$/.test(item.targetDayDate.trim())
                 ? item.targetDayDate.trim()
                 : undefined;
-            const placeHint =
+            const rawPlaceHint =
               typeof item.placeHint === "string" && item.placeHint.trim()
                 ? item.placeHint.trim().slice(0, 80)
                 : undefined;
@@ -1313,6 +1605,21 @@ export class EmaMicroDreamEngine {
               typeof item.dedupKey === "string" && item.dedupKey.trim()
                 ? item.dedupKey.trim().slice(0, 120)
                 : undefined;
+            const effectiveDayDate =
+              targetDayDate ??
+              new Date(baseDayMs + (dayOffset ?? 0) * 86_400_000).toISOString().slice(0, 10);
+            const commitmentSpec =
+              loopKind === "action_commitment"
+                ? parseD0CommitmentSpec(item, {
+                    actorId: defaultActorId,
+                    sourceTurnId: lastTurn.turnId,
+                    targetDayDate: effectiveDayDate,
+                    title: String(item.title).trim().slice(0, 80),
+                    placeHint: rawPlaceHint,
+                    actionHint,
+                  })
+                : null;
+            const placeHint = rawPlaceHint ?? commitmentSpec?.targetLocationId;
             return {
               title: String(item.title).trim().slice(0, 80),
               summary: String(item.summary).trim().slice(0, 300),
@@ -1328,6 +1635,14 @@ export class EmaMicroDreamEngine {
               ...(actionHint ? { actionHint } : {}),
               ...(notifyOnComplete !== undefined ? { notifyOnComplete } : {}),
               ...(dedupKey ? { dedupKey } : {}),
+              ...(commitmentSpec
+                ? {
+                    commitmentSpec,
+                    commitmentSpecJson: JSON.stringify(commitmentSpec),
+                    verificationStatus: "verified_spec" as const,
+                    sourceTurnId: lastTurn.turnId,
+                  }
+                : {}),
             };
           })
           .slice(0, 4);
@@ -1422,6 +1737,7 @@ export class EmaMicroDreamEngine {
     // Reject malformed/empty model output rather than committing fabricated text & advancing cursor.
     if (!summary) {
       appendTelemetryRecord(this.config.telemetryPath, {
+        ...(this.client.hasCompletionBudget ? { budgetReserved: true } : {}),
         kind: "D0",
         status: "rejected_invalid_output",
         routeSessionId: canonicalSessionId,
@@ -1588,6 +1904,7 @@ export class EmaMicroDreamEngine {
 
     const totalMetrics = sumMetrics(metricsList);
     appendTelemetryRecord(this.config.telemetryPath, {
+      ...(this.client.hasCompletionBudget ? { budgetReserved: true } : {}),
       kind: "D0",
       status: "committed",
       routeSessionId: canonicalSessionId,
@@ -1702,16 +2019,23 @@ export class EmaMicroDreamEngine {
 
     let bestObservedForgotten = fixedSampledTrajectories.length;
     let bestObservedAvgScore = 0;
-    const d1EffectiveModel = this.config.model?.provider && this.config.model?.modelId
-      ? this.config.model
-      : await this.resolveD0ModelConfig();
+    const hasExplicitD1Model =
+      this.config.model !== undefined &&
+      (this.config.model.provider !== undefined || this.config.model.modelId !== undefined);
+    const d1EffectiveModel = hasExplicitD1Model
+      ? pickCompleteDreamModel(this.config.model)
+      : pickCompleteDreamModel(await this.resolveD0ModelConfig());
     const d1CallOpts: LlmCallOptions = {
       agentId: this.config.evaluatorAgentId,
-      ...(d1EffectiveModel?.provider && d1EffectiveModel?.modelId
+      dreamStage: "dream_d1",
+      ...(d1EffectiveModel
         ? { provider: d1EffectiveModel.provider, modelId: d1EffectiveModel.modelId }
         : {}),
       thinkingLevel: d1EffectiveModel?.thinkingLevel ?? this.config.model?.thinkingLevel ?? "low",
     };
+    if (this.client.hasCompletionBudget && (!d1CallOpts.provider || !d1CallOpts.modelId)) {
+      throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+    }
     let lastCompProvider = d1EffectiveModel?.provider;
     let lastCompModelId = d1EffectiveModel?.modelId;
 
@@ -1923,6 +2247,7 @@ export class EmaMicroDreamEngine {
 
     const totalMetrics = sumMetrics(metricsList);
     appendTelemetryRecord(this.config.telemetryPath, {
+      ...(this.client.hasCompletionBudget ? { budgetReserved: true } : {}),
       kind: "D1",
       selectorId: this.selector.id,
       teacherId: this.teacher.id,

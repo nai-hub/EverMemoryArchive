@@ -33,6 +33,12 @@ import {
 } from "../../channel.js";
 import { assertAgentIdentity } from "../../minimal.js";
 import type {
+  ClaimRejectionReasonCode,
+  ClaimValidationResult,
+  ClaimValidationViolation,
+  OutboundClaimMode,
+} from "../../kernel/s5-claims.js";
+import type {
   WebChannel,
   WebChannelKind,
   WebClientMetadata,
@@ -46,6 +52,58 @@ import type {
   WebSessionPart,
   WebWorldOptions,
 } from "./types.js";
+
+export interface WebOutboundClaimCheckRequest {
+  sessionId: string;
+  partId: string;
+  channelId: string;
+  text: string;
+  eventType: WebOutboundModality;
+  actor: EmaActor;
+  parentItemId?: string;
+  mode?: OutboundClaimMode;
+}
+
+export type WebOutboundClaimValidator = (
+  req: WebOutboundClaimCheckRequest,
+) => ClaimValidationResult | null | undefined;
+
+export class WebOutboundClaimBlockedError extends Error {
+  readonly reasonCode: ClaimRejectionReasonCode;
+  readonly violations: ClaimValidationViolation[];
+  readonly safeFallbackText?: string;
+  readonly blocked = true as const;
+
+  constructor(result: ClaimValidationResult, message?: string) {
+    super(
+      message ||
+        `[WebWorld] Outbound reality claim blocked (${result.reasonCode}): ${result.violations.map((v) => v.detail).join("; ")}`,
+    );
+    this.name = "WebOutboundClaimBlockedError";
+    this.reasonCode = result.reasonCode;
+    this.violations = result.violations;
+    this.safeFallbackText = result.safeFallbackText;
+  }
+}
+
+interface PendingWebStream {
+  hasStreamStart: boolean;
+  streamStartEvent?: {
+    actor: EmaActor;
+    expression?: WebAvatarTrigger;
+    card?: WebUiCard;
+    data?: unknown;
+    timestamp: number;
+  };
+  tokens: Array<{
+    token: string;
+    actor: EmaActor;
+    expression?: WebAvatarTrigger;
+    card?: WebUiCard;
+    data?: unknown;
+    timestamp: number;
+  }>;
+}
 
 @Interface()
 export class WebWorld extends EmaWorld {
@@ -66,6 +124,8 @@ export class WebWorld extends EmaWorld {
   private sessionSeqMap: Map<string, number> = new Map();
   private listeners: Map<string, Set<(event: WebOutboundEvent) => void>> = new Map();
   private messageHistory: Map<string, EmaInput | WebOutboundEvent> = new Map();
+  private pendingStreams: Map<string, PendingWebStream> = new Map();
+  private outboundClaimValidator: WebOutboundClaimValidator | null = null;
 
   private active = false;
   private ctx: EmaCtx | null = null;
@@ -101,6 +161,12 @@ export class WebWorld extends EmaWorld {
     this.companionId = options.companionId ?? "aoi_rei";
     this.companionName = options.companionName ?? "苍星怜";
     this.timezone = options.timezone ?? "UTC";
+    const maybeValidator = (
+      options as WebWorldOptions & { outboundClaimValidator?: WebOutboundClaimValidator | null }
+    ).outboundClaimValidator;
+    if (typeof maybeValidator === "function") {
+      this.outboundClaimValidator = maybeValidator;
+    }
 
     this.initSqlite();
     this.hydrateIdentityFromDb(options);
@@ -797,17 +863,29 @@ export class WebWorld extends EmaWorld {
     return this.listActions().find((a) => a.name.toLowerCase() === norm) || null;
   }
 
+  public setOutboundClaimValidator(
+    validator: WebOutboundClaimValidator | null | undefined,
+  ): void {
+    this.outboundClaimValidator = typeof validator === "function" ? validator : null;
+  }
+
+  public getOutboundClaimValidator(): WebOutboundClaimValidator | null {
+    return this.outboundClaimValidator;
+  }
+
   private dispatchActionEndpoint(
     actionName: string,
     body: Record<string, unknown>,
     routeCtx: EmaRouteContext,
-  ): {
-    success: boolean;
-    action: string;
-    channelId: string;
-    message: string;
-    item: EmaChannelItem;
-  } {
+  ):
+    | {
+        success: boolean;
+        action: string;
+        channelId: string;
+        message: string;
+        item: EmaChannelItem;
+      }
+    | Response {
     const actionDoc = this.getAction(actionName);
     if (!actionDoc) {
       throw new Error(`Action not found: ${actionName}`);
@@ -842,11 +920,34 @@ export class WebWorld extends EmaWorld {
       registry: { register: () => ({ dispose: () => {} }), get: () => undefined, list: () => [] },
     };
 
-    this.interact(dummyCtx, actor, actionName, {
-      channelId: canonicalChannelId,
-      message: messageText,
-      parentItemId,
-    });
+    try {
+      this.interact(dummyCtx, actor, actionName, {
+        channelId: canonicalChannelId,
+        message: messageText,
+        parentItemId,
+      });
+    } catch (err) {
+      if (err instanceof WebOutboundClaimBlockedError) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            success: false,
+            blocked: true,
+            action: actionName,
+            channelId: canonicalChannelId,
+            error: err.reasonCode,
+            reasonCode: err.reasonCode,
+            violations: err.violations,
+            safeFallbackText: err.safeFallbackText,
+          }),
+          {
+            status: 409,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      throw err;
+    }
 
     const items = this.listSocialItems(canonicalChannelId);
     const latestItem = items[items.length - 1]!;
@@ -1292,6 +1393,176 @@ export class WebWorld extends EmaWorld {
     const shortSessionId = this.extractSessionId(canonicalPartId);
     const canonicalChannelId = this.normalizeChannelId(shortSessionId);
 
+    if (this.outboundClaimValidator) {
+      if (eventType === "stream_start") {
+        this.pendingStreams.set(canonicalPartId, {
+          hasStreamStart: true,
+          streamStartEvent: {
+            actor,
+            expression,
+            card,
+            data,
+            timestamp: Date.now(),
+          },
+          tokens: [],
+        });
+        return { dispose: () => {} };
+      }
+
+      if (eventType === "token") {
+        let pending = this.pendingStreams.get(canonicalPartId);
+        if (!pending) {
+          pending = { hasStreamStart: false, tokens: [] };
+          this.pendingStreams.set(canonicalPartId, pending);
+        }
+        pending.tokens.push({
+          token: token ?? "",
+          actor,
+          expression,
+          card,
+          data,
+          timestamp: Date.now(),
+        });
+        return { dispose: () => {} };
+      }
+
+      if (eventType === "stream_end") {
+        const pending = this.pendingStreams.get(canonicalPartId);
+        this.pendingStreams.delete(canonicalPartId);
+
+        const bufferedTokenText = pending ? pending.tokens.map((t) => t.token).join("") : "";
+        const effectiveText =
+          fullText !== undefined && fullText !== "" ? fullText : bufferedTokenText;
+
+        const textsToCheck = [effectiveText];
+        if (bufferedTokenText && fullText && bufferedTokenText !== fullText) {
+          textsToCheck.push(bufferedTokenText);
+        }
+        for (const candidate of textsToCheck) {
+          if (!candidate || !candidate.trim()) continue;
+          const validation = this.outboundClaimValidator({
+            sessionId: shortSessionId,
+            partId: canonicalPartId,
+            channelId: canonicalChannelId,
+            text: candidate,
+            eventType: "stream_end",
+            actor,
+            parentItemId,
+            mode: "controlled_world_turn",
+          });
+          if (validation && !validation.ok) {
+            throw new WebOutboundClaimBlockedError(validation);
+          }
+        }
+
+        if (pending?.hasStreamStart && pending.streamStartEvent) {
+          this.emitOutboundEvent({
+            canonicalPartId,
+            shortSessionId,
+            canonicalChannelId,
+            actor: pending.streamStartEvent.actor,
+            eventType: "stream_start",
+            expression: pending.streamStartEvent.expression,
+            card: pending.streamStartEvent.card,
+            data: pending.streamStartEvent.data,
+            timestamp: pending.streamStartEvent.timestamp,
+          });
+        }
+        for (const chunk of pending?.tokens ?? []) {
+          this.emitOutboundEvent({
+            canonicalPartId,
+            shortSessionId,
+            canonicalChannelId,
+            actor: chunk.actor,
+            eventType: "token",
+            token: chunk.token,
+            expression: chunk.expression,
+            card: chunk.card,
+            data: chunk.data,
+            timestamp: chunk.timestamp,
+          });
+        }
+        this.emitOutboundEvent({
+          canonicalPartId,
+          shortSessionId,
+          canonicalChannelId,
+          actor,
+          eventType: "stream_end",
+          fullText: effectiveText,
+          expression,
+          card,
+          parentItemId,
+          data,
+          timestamp: Date.now(),
+        });
+        return { dispose: () => {} };
+      }
+
+      if (eventType === "reply" || (fullText && fullText.trim())) {
+        const validation = this.outboundClaimValidator({
+          sessionId: shortSessionId,
+          partId: canonicalPartId,
+          channelId: canonicalChannelId,
+          text: fullText ?? "",
+          eventType,
+          actor,
+          parentItemId,
+          mode: "controlled_world_turn",
+        });
+        if (validation && !validation.ok) {
+          throw new WebOutboundClaimBlockedError(validation);
+        }
+      }
+    }
+
+    this.emitOutboundEvent({
+      canonicalPartId,
+      shortSessionId,
+      canonicalChannelId,
+      actor,
+      eventType,
+      token,
+      fullText,
+      expression,
+      card,
+      parentItemId,
+      data,
+      timestamp: Date.now(),
+    });
+
+    return {
+      dispose: () => {},
+    };
+  }
+
+  private emitOutboundEvent(params: {
+    canonicalPartId: string;
+    shortSessionId: string;
+    canonicalChannelId: string;
+    actor: EmaActor;
+    eventType: WebOutboundModality;
+    token?: string;
+    fullText?: string;
+    expression?: WebAvatarTrigger;
+    card?: WebUiCard;
+    parentItemId?: string;
+    data?: unknown;
+    timestamp?: number;
+  }): void {
+    const {
+      canonicalPartId,
+      shortSessionId,
+      canonicalChannelId,
+      actor,
+      eventType,
+      token,
+      fullText,
+      expression,
+      card,
+      parentItemId,
+      data,
+    } = params;
+
     // Auto-register part if not yet present
     let sessionPart = this.sessions.get(canonicalPartId);
     if (!sessionPart) {
@@ -1302,8 +1573,8 @@ export class WebWorld extends EmaWorld {
     const currentSeq = (this.sessionSeqMap.get(canonicalPartId) ?? 0) + 1;
     this.sessionSeqMap.set(canonicalPartId, currentSeq);
 
-    const eventId = `web_out_${currentSeq}_${Date.now()}`;
-    const timestamp = Date.now();
+    const timestamp = params.timestamp ?? Date.now();
+    const eventId = `web_out_${currentSeq}_${timestamp}`;
 
     // RFC-0002 Read-Through indexing when posting a reply/message to the chatroom channel
     if ((eventType === "reply" || eventType === "stream_end") && fullText && fullText.trim()) {
@@ -1393,10 +1664,6 @@ export class WebWorld extends EmaWorld {
         }
       }
     }
-
-    return {
-      dispose: () => {},
-    };
   }
 
   // ==========================================================================
@@ -1969,15 +2236,33 @@ export class WebWorld extends EmaWorld {
       });
     }
     if (params.companionText.trim()) {
-      this.indexSocialItem({
-        id: `web:studio_c_${pid}_${nowMs + 1}`,
-        channelId,
-        authorNodeId: companionNodeId,
-        name: pName,
-        content: params.companionText.trim(),
-        createdAtMs: nowMs + 1,
-        metadata: { role: "companion", personaId: pid },
-      });
+      const blocked = this.outboundClaimValidator
+        ? this.outboundClaimValidator({
+            sessionId: pid,
+            partId: this.normalizePartId(pid),
+            channelId,
+            text: params.companionText.trim(),
+            eventType: "reply",
+            actor: {
+              id: `actor:${pid}`,
+              name: pName,
+              agentId: pid,
+              session: `session-studio-${pid}`,
+            },
+            mode: "controlled_world_turn",
+          })
+        : null;
+      if (!blocked || blocked.ok) {
+        this.indexSocialItem({
+          id: `web:studio_c_${pid}_${nowMs + 1}`,
+          channelId,
+          authorNodeId: companionNodeId,
+          name: pName,
+          content: params.companionText.trim(),
+          createdAtMs: nowMs + 1,
+          metadata: { role: "companion", personaId: pid },
+        });
+      }
     }
   }
 
@@ -1989,6 +2274,7 @@ export class WebWorld extends EmaWorld {
       this.heartbeatTimer = null;
     }
     this.listeners.clear();
+    this.pendingStreams.clear();
     if (this.db) {
       try {
         this.insertSessionStmt = null;

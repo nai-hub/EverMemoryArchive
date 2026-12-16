@@ -14,6 +14,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getLocalTimeParts } from "./quiet-policy.js";
+import {
+  matchCommitmentRequiredEffects,
+  type CommitmentSpec,
+  type CommitmentVerificationStatus,
+  type EffectEvidence,
+} from "../kernel/s5-claims.js";
 import type {
   DreamJournalEntry,
   DreamJournalKind,
@@ -149,6 +155,10 @@ function openActivitiesDb(dbPath: string): DatabaseSync {
       ["fulfilled_event_id", "TEXT"],
       ["fulfilled_at_ms", "INTEGER"],
       ["fulfilled_summary", "TEXT"],
+      ["commitment_spec_json", "TEXT"],
+      ["verification_status", "TEXT"],
+      ["partial_state_json", "TEXT"],
+      ["source_turn_id", "TEXT"],
     ];
     for (const [col, def] of loopMigrations) {
       if (!loopCols.has(col)) {
@@ -333,6 +343,18 @@ function mapLoopRow(row: any): OpenLoopRecord {
     fulfilledEventId: typeof row.fulfilled_event_id === "string" ? row.fulfilled_event_id : null,
     fulfilledAtMs: typeof row.fulfilled_at_ms === "number" ? row.fulfilled_at_ms : null,
     fulfilledSummary: typeof row.fulfilled_summary === "string" ? row.fulfilled_summary : null,
+    commitmentSpecJson:
+      typeof row.commitment_spec_json === "string" ? row.commitment_spec_json : null,
+    verificationStatus:
+      row.verification_status === "verified_spec" ||
+      row.verification_status === "unverifiable_legacy" ||
+      row.verification_status === "blocked"
+        ? (row.verification_status as CommitmentVerificationStatus)
+        : null,
+    partialStateJson:
+      typeof row.partial_state_json === "string" ? row.partial_state_json : null,
+    sourceTurnId:
+      typeof row.source_turn_id === "string" ? row.source_turn_id : null,
   };
 }
 
@@ -503,6 +525,10 @@ export class EmaActivityStore {
     actionHint?: string | null;
     notifyOnComplete?: boolean;
     dedupKey?: string | null;
+    commitmentSpecJson?: string | null;
+    verificationStatus?: CommitmentVerificationStatus | null;
+    partialStateJson?: string | null;
+    sourceTurnId?: string | null;
   }): OpenLoopRecord {
     this.assertOpen();
     const nowMs = input.nowMs ?? Date.now();
@@ -550,14 +576,28 @@ export class EmaActivityStore {
       typeof input.dedupKey === "string" && input.dedupKey.trim()
         ? input.dedupKey.trim().toLowerCase().slice(0, 120)
         : null;
+    const commitmentSpecJson =
+      typeof input.commitmentSpecJson === "string" && input.commitmentSpecJson.trim()
+        ? input.commitmentSpecJson.trim()
+        : null;
+    const verificationStatus = input.verificationStatus ?? null;
+    const partialStateJson =
+      typeof input.partialStateJson === "string" && input.partialStateJson.trim()
+        ? input.partialStateJson.trim()
+        : null;
+    const sourceTurnId =
+      typeof input.sourceTurnId === "string" && input.sourceTurnId.trim()
+        ? input.sourceTurnId.trim().slice(0, 120)
+        : null;
 
     this.db
       .prepare(`
         INSERT INTO open_loops (
           id, title, summary, scope, world, channel_id, status, due_at_ms,
           source_ref, created_at_ms, updated_at_ms, follow_up_count, last_followed_up_at_ms,
-          loop_kind, target_day_date, place_hint, action_hint, notify_on_complete, dedup_key
-        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?)
+          loop_kind, target_day_date, place_hint, action_hint, notify_on_complete, dedup_key,
+          commitment_spec_json, verification_status, partial_state_json, source_turn_id
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           summary = excluded.summary,
@@ -572,7 +612,11 @@ export class EmaActivityStore {
             WHEN excluded.notify_on_complete = 1 THEN 1
             ELSE open_loops.notify_on_complete
           END,
-          dedup_key = COALESCE(excluded.dedup_key, open_loops.dedup_key)
+          dedup_key = COALESCE(excluded.dedup_key, open_loops.dedup_key),
+          commitment_spec_json = COALESCE(excluded.commitment_spec_json, open_loops.commitment_spec_json),
+          verification_status = COALESCE(excluded.verification_status, open_loops.verification_status),
+          partial_state_json = COALESCE(excluded.partial_state_json, open_loops.partial_state_json),
+          source_turn_id = COALESCE(excluded.source_turn_id, open_loops.source_turn_id)
       `)
       .run(
         id,
@@ -591,6 +635,10 @@ export class EmaActivityStore {
         actionHint,
         notifyOnComplete,
         dedupKey,
+        commitmentSpecJson,
+        verificationStatus,
+        partialStateJson,
+        sourceTurnId,
       );
 
     const row = this.db.prepare(`SELECT * FROM open_loops WHERE id = ?`).get(id);
@@ -622,6 +670,9 @@ export class EmaActivityStore {
       notifyOnComplete?: boolean;
       dedupKey?: string | null;
       timeZone?: string;
+      commitmentSpecJson?: string | null;
+      verificationStatus?: CommitmentVerificationStatus | null;
+      sourceTurnId?: string | null;
     }>;
     resolvedLoopIds: ReadonlyArray<string>;
   }): { applied: boolean; upsertedCount: number; resolvedCount: number } {
@@ -641,6 +692,13 @@ export class EmaActivityStore {
         UPDATE open_loops
         SET status = 'resolved', updated_at_ms = ?
         WHERE id = ? AND world = ? AND channel_id = ? AND scope = ? AND status IN ('open', 'followed_up')
+          AND (
+            COALESCE(loop_kind, 'care_followup') != 'action_commitment'
+            OR (
+              fulfilled_at_ms IS NOT NULL
+              AND COALESCE(verification_status, '') NOT IN ('unverifiable_legacy', 'blocked')
+            )
+          )
       `);
       for (const loopId of params.resolvedLoopIds) {
         const res = resolveStmt.run(
@@ -833,7 +891,19 @@ export class EmaActivityStore {
             matched.id,
           );
         } else {
+          // Bind the spec to the durable loop, not a suggested or model-generated ID.
+          const loopId = `loop_${crypto.randomBytes(6).toString("hex")}`;
+          let boundSpec: string | null = null;
+          if (draft.commitmentSpecJson) {
+            try {
+              const spec = JSON.parse(draft.commitmentSpecJson) as CommitmentSpec;
+              if (spec?.actorId && targetDayDate) {
+                boundSpec = JSON.stringify({ ...spec, commitmentId: loopId, targetDayDate });
+              }
+            } catch { /* A malformed spec must never become an executable legacy fallback. */ }
+          }
           this.upsertOpenLoop({
+            id: loopId,
             title: cleanTitle,
             summary: cleanSummary,
             scope: params.scope,
@@ -848,6 +918,9 @@ export class EmaActivityStore {
             actionHint,
             notifyOnComplete: Boolean(draft.notifyOnComplete),
             dedupKey: effectiveDedupKey,
+            commitmentSpecJson: boundSpec,
+            verificationStatus: draft.commitmentSpecJson && !boundSpec ? "blocked" : draft.verificationStatus ?? null,
+            sourceTurnId: draft.sourceTurnId ?? null,
           });
           if (loopKind === "care_followup") {
             insertedCareFollowup = true;
@@ -1120,13 +1193,57 @@ export class EmaActivityStore {
     return rows.map(mapLoopRow);
   }
 
+  recordCommitmentPartialState(
+    loopId: string,
+    partialState: unknown,
+    nowMs = Date.now(),
+  ): boolean {
+    this.assertOpen();
+    const serialized =
+      typeof partialState === "string"
+        ? partialState
+        : JSON.stringify(partialState ?? null);
+    const res = this.db
+      .prepare(`
+        UPDATE open_loops
+        SET partial_state_json = ?,
+            updated_at_ms = ?
+        WHERE id = ?
+          AND loop_kind = 'action_commitment'
+          AND status IN ('open', 'followed_up')
+      `)
+      .run(serialized, nowMs, loopId);
+    return Number(res.changes) > 0;
+  }
+
   markCommitmentFulfilled(
     loopId: string,
-    params: { eventId?: string | null; summary?: string | null; nowMs?: number },
+    params: {
+      eventId?: string | null;
+      summary?: string | null;
+      nowMs?: number;
+      evidences?: ReadonlyArray<EffectEvidence>;
+      spec?: CommitmentSpec | null;
+    },
   ): boolean {
     this.assertOpen();
     const nowMs = params.nowMs ?? Date.now();
-    const eventId =
+    const row = this.db
+      .prepare(`SELECT * FROM open_loops WHERE id = ?`)
+      .get(loopId) as Record<string, unknown> | undefined;
+    if (!row) return false;
+    const status = String(row.status || "");
+    if (status !== "open" && status !== "followed_up") return false;
+
+    const loop = mapLoopRow(row);
+    if (
+      loop.verificationStatus === "unverifiable_legacy" ||
+      loop.verificationStatus === "blocked"
+    ) {
+      return false;
+    }
+
+    let eventId =
       typeof params.eventId === "string" && params.eventId.trim()
         ? params.eventId.trim().slice(0, 120)
         : null;
@@ -1134,24 +1251,160 @@ export class EmaActivityStore {
       typeof params.summary === "string" && params.summary.trim()
         ? params.summary.trim().slice(0, 500)
         : null;
+
+    if (loop.loopKind === "care_followup") {
+      const res = this.db
+        .prepare(`
+          UPDATE open_loops
+          SET fulfilled_event_id = ?,
+              fulfilled_at_ms = ?,
+              fulfilled_summary = ?,
+              status = 'followed_up',
+              updated_at_ms = ?
+          WHERE id = ?
+            AND status IN ('open', 'followed_up')
+        `)
+        .run(eventId, nowMs, summary, nowMs, loopId);
+      return Number(res.changes) > 0;
+    }
+
+    // Structured action_commitment MUST pass matchCommitmentRequiredEffects with real EffectEvidence.
+    let spec: CommitmentSpec | null = params.spec ?? null;
+    // The persisted obligation wins over any caller-supplied substitute.
+    if (loop.commitmentSpecJson) {
+      try {
+        spec = JSON.parse(loop.commitmentSpecJson) as CommitmentSpec;
+        if (!spec || spec.commitmentId !== loopId || (loop.targetDayDate && loop.targetDayDate !== spec.targetDayDate)) return false;
+      } catch {
+        return false;
+      }
+    }
+
+    let nextVerificationStatus: CommitmentVerificationStatus | null =
+      loop.verificationStatus ?? null;
+    if (spec) {
+      const evidences = params.evidences ?? [];
+      if (spec.commitmentId !== loopId || evidences.length === 0) {
+        return false;
+      }
+      const match = matchCommitmentRequiredEffects(spec, evidences);
+      if (!match.matched) {
+        if (match.verificationStatus === "unverifiable_legacy") {
+          this.db
+            .prepare(
+              `UPDATE open_loops SET verification_status = 'unverifiable_legacy', updated_at_ms = ? WHERE id = ?`,
+            )
+            .run(nowMs, loopId);
+        } else if (match.status === "partial") {
+          this.recordCommitmentPartialState(
+            loopId,
+            {
+              matchedEffects: match.matchedEffects,
+              missingEffects: match.missingEffects,
+              matchedEvidenceIds: match.matchedEvidenceIds,
+              updatedAtMs: nowMs,
+            },
+            nowMs,
+          );
+        }
+        return false;
+      }
+      nextVerificationStatus = "verified_spec";
+      if (eventId && !evidences.some(e => e.eventId === eventId && match.matchedEvidenceIds.includes(e.evidenceId))) return false;
+      if (!eventId && match.matchedEvidenceIds.length > 0) {
+        const matchedEv = evidences.find((e) =>
+          match.matchedEvidenceIds.includes(e.evidenceId),
+        );
+        if (matchedEv?.eventId) {
+          eventId = matchedEv.eventId.slice(0, 120);
+        }
+      }
+    } else if (params.evidences !== undefined) {
+      // Unstructured legacy action_commitment with explicit evidences provided: reject rest/no_action/empty
+      const validEv = params.evidences.find(
+        (ev) =>
+          ev &&
+          ev.outcome === "committed" &&
+          Boolean(ev.eventId?.trim()) &&
+          Boolean(ev.factToken?.trim()) &&
+          ev.primitive !== "rest" &&
+          ev.primitive !== "no_action" &&
+          ev.actionId !== "action:rest" &&
+          ev.actionId !== "action:no_action",
+      );
+      if (!validEv) {
+        return false;
+      }
+      if (!eventId) {
+        eventId = validEv.eventId.slice(0, 120);
+      }
+    } else if (!eventId) {
+      return false;
+    }
+
     const res = this.db
       .prepare(`
         UPDATE open_loops
         SET fulfilled_event_id = ?,
             fulfilled_at_ms = ?,
             fulfilled_summary = ?,
+            verification_status = COALESCE(?, verification_status),
+            partial_state_json = NULL,
             status = 'followed_up',
             updated_at_ms = ?
         WHERE id = ?
           AND loop_kind = 'action_commitment'
           AND status IN ('open', 'followed_up')
+          AND fulfilled_at_ms IS NULL
+          AND commitment_spec_json IS ?
       `)
-      .run(eventId, nowMs, summary, nowMs, loopId);
+      .run(eventId, nowMs, summary, nextVerificationStatus, nowMs, loopId, loop.commitmentSpecJson ?? null);
     return Number(res.changes) > 0;
   }
 
-  resolveCommitmentById(loopId: string, nowMs = Date.now()): boolean {
+  resolveCommitmentById(
+    loopId: string,
+    nowMsOrOptions:
+      | number
+      | { nowMs?: number; evidences?: ReadonlyArray<EffectEvidence> } = Date.now(),
+  ): boolean {
     this.assertOpen();
+    const nowMs =
+      typeof nowMsOrOptions === "number"
+        ? nowMsOrOptions
+        : nowMsOrOptions?.nowMs ?? Date.now();
+    const evidences =
+      typeof nowMsOrOptions === "object" && nowMsOrOptions !== null
+        ? nowMsOrOptions.evidences
+        : undefined;
+
+    const row = this.db
+      .prepare(`SELECT * FROM open_loops WHERE id = ?`)
+      .get(loopId) as Record<string, unknown> | undefined;
+    if (!row) return false;
+    const loop = mapLoopRow(row);
+    if (loop.loopKind !== "action_commitment") return false;
+    if (loop.status !== "open" && loop.status !== "followed_up") return false;
+    if (
+      loop.verificationStatus === "unverifiable_legacy" ||
+      loop.verificationStatus === "blocked"
+    ) {
+      return false;
+    }
+    if (loop.fulfilledAtMs === null || loop.fulfilledAtMs === undefined) {
+      return false;
+    }
+    if (loop.commitmentSpecJson && evidences !== undefined) {
+      try {
+        const spec = JSON.parse(loop.commitmentSpecJson) as CommitmentSpec;
+        if (!matchCommitmentRequiredEffects(spec, evidences).matched) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+
     const res = this.db
       .prepare(`
         UPDATE open_loops
@@ -1159,6 +1412,7 @@ export class EmaActivityStore {
         WHERE id = ?
           AND loop_kind = 'action_commitment'
           AND status IN ('open', 'followed_up')
+          AND fulfilled_at_ms IS NOT NULL
       `)
       .run(nowMs, loopId);
     return Number(res.changes) > 0;
@@ -2056,8 +2310,9 @@ export function restoreFullActivityBackup(
           due_at_ms, status, follow_up_count, last_followed_up_at_ms,
           source_ref, created_at_ms, updated_at_ms,
           loop_kind, target_day_date, place_hint, action_hint, notify_on_complete,
-          dedup_key, fulfilled_event_id, fulfilled_at_ms, fulfilled_summary
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          dedup_key, fulfilled_event_id, fulfilled_at_ms, fulfilled_summary,
+          commitment_spec_json, verification_status, partial_state_json, source_turn_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const l of data.openLoops ?? []) {
         const id = typeof l.id === "string" && l.id.trim() ? l.id.trim() : `loop_${crypto.randomBytes(6).toString("hex")}`;
@@ -2129,6 +2384,10 @@ export function restoreFullActivityBackup(
           fulfilledEventId,
           fulfilledAtMs,
           fulfilledSummary,
+          typeof l.commitmentSpecJson === "string" ? l.commitmentSpecJson : null,
+          l.verificationStatus ?? null,
+          typeof l.partialStateJson === "string" ? l.partialStateJson : null,
+          typeof l.sourceTurnId === "string" ? l.sourceTurnId : null,
         );
         restoredOpenLoops += 1;
       }

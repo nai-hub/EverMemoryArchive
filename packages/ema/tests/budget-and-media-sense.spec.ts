@@ -253,11 +253,24 @@ describe("Dual-Track Budget Ledger, Gate & Bilibili Watch/Listen Senses", () => 
       batcher: { push: () => {}, onBatch: () => ({ dispose: () => {} }) } as any,
     });
 
-    // 1. First listen succeeds, records leisure spend & caches result
+    // No enforceable ceiling on media inference: even an ample allowance
+    // must degrade to metadata without charging or calling the provider.
+    for (const action of ["watch", "listen"]) {
+      const blocked = (await router.read(`/world/bilibili/actions/${action}`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ bvid: "BV1NoBound99", trigger: "idle_wakeup" }),
+      })) as any;
+      expect(blocked.result.modality).toBe("metadata_only");
+      expect(blocked.result.budgetDecision.reason).toBe("media_bound_unavailable");
+    }
+    expect(listenCalls).toBe(0);
+    expect(ledger.getSummary(policy).submissions.today).toBe(0);
+    const inspectedBeforeExplicit = inspectCalls;
+    // 1. Explicit user listen succeeds, records essential spend & caches result
     const res1 = (await router.read("/world/bilibili/actions/listen", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ bvid: "BV1XL1AzZERs", mode: "clip", clipSeconds: 45, trigger: "idle_wakeup" }),
+      body: JSON.stringify({ bvid: "BV1XL1AzZERs", mode: "clip", clipSeconds: 45, trigger: "user_request" }),
     })) as any;
     expect(res1.success).toBe(true);
     expect(res1.result.modality).toBe("audio_clip");
@@ -283,7 +296,7 @@ describe("Dual-Track Budget Ledger, Gate & Bilibili Watch/Listen Senses", () => 
     expect(res3.result.budgetDecision.reason).toBe("policy_text_only");
     expect(res3.result.approvalRequestId).toBeTruthy();
     expect(res3.result.honestyHint).toContain("严禁声称听过旋律");
-    expect(inspectCalls).toBe(1);
+    expect(inspectCalls).toBe(inspectedBeforeExplicit + 1);
 
     // 4. User-requested listen (`trigger: "user_request"`) bills to `essential` track and succeeds even in `text_only` mode!
     const res4 = (await router.read("/world/bilibili/actions/listen", {
@@ -296,7 +309,10 @@ describe("Dual-Track Budget Ledger, Gate & Bilibili Watch/Listen Senses", () => 
 
     const summary = ledger.getSummary(policy);
     expect(summary.essential.todayUsd).toBeGreaterThan(0);
-    expect(summary.leisure.todayUsd).toBeGreaterThan(0);
+    // L1 inspection has its own accounting cost, but neither fallback invoked a media model.
+    expect(summary.leisure.todayBreakdown.map(entry => entry.category)).toEqual(["world_inspect"]);
+    expect(summary.leisure.todayUsd).toBeCloseTo(0.001, 6);
+    expect(summary.submissions.today).toBe(2);
     expect(summary.pendingApprovals).toHaveLength(1);
 
     handle.dispose();

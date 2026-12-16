@@ -231,7 +231,10 @@ describe("Local-Day Proactive Share, Auto QQ Route, and Frequent Autonomous Life
     });
     expect(stepRes.ok).toBe(true);
     expect(stepRes.reason).toBe("daily_plan_executed");
-    expect(stepRes.snapshot.recentEvents[0]?.summary).toContain("给窗台绿植浇浇水");
+    // The plan's free-text note is not evidence of a watering effect.
+    expect(stepRes.snapshot.recentEvents[0]?.kind).toBe("object_interacted");
+    expect(stepRes.snapshot.recentEvents[0]?.summary).toContain("窗台绿植");
+    expect(stepRes.snapshot.recentEvents[0]?.summary).not.toContain("给窗台绿植浇浇水");
 
     const getPlan = await reqJson(app, "GET", "/kernel/daily-plan?id=atori");
     expect(getPlan.status).toBe(200);
