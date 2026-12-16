@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-10",
+  "updatedAt": "2026-12-16",
   "canonicalPlan": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
   "entries": [
     {
       "path": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
       "status": "canonical",
       "owner": "ema_leader",
-      "purpose": "v2.3 唯一产品开发计划：异世界交流窗口、有界活世界与动态人格演进、Bilibili 外部感知、QQ 主交互与双轨预算安全门禁"
+      "purpose": "v2.8 唯一产品开发计划：对齐产品核心理念，收敛 S5 G1 验收并定义 S6–S10 演进边界"
     },
     {
       "path": "docs/project/STATUS.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "Penguin 内核迁移后的项目当前阶段、允许/禁止范围与 S3-PK 收口状态摘要"
+      "purpose": "Penguin 内核交付基线、S5 任务状态、阻断与实际许可"
     },
     {
       "path": "docs/project/EXPERIENCE_OBSERVATION_POLICY.md",
@@ -913,6 +913,48 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "单一真实心智（Single Grounded Mind）记忆/聊天/世界/日程联合重构执行台账（Phase 1-3）"
+    },
+    {
+      "path": "docs/project/S5_EXECUTION_PLAN.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "S5 执行台账与收敛工作指南：A–D、H、E 交付依赖、v2.8 G1 收口及 G2+ 边界"
+    },
+    {
+      "path": "docs/quality/s5-acceptance-plan.md",
+      "status": "reference",
+      "owner": "ema_qa",
+      "purpose": "S5 统一收敛验收规范（v2.8）：覆盖 A–D/H/E、统一预算、L2 有界选单与隔离演练"
+    },
+    {
+      "path": "docs/contracts/s5/README.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "S5 契约目录（W3 真实物质世界与言行统一）"
+    },
+    {
+      "path": "docs/contracts/s5/grounded-actions-items-contract.md",
+      "status": "active",
+      "owner": "ema_leader/ema_life_world/ema_runtime",
+      "purpose": "S5 核心契约：结构化承诺与效果、统一出口校验、单位置物品/容器/观察、地点能力与演进提案"
+    },
+    {
+      "path": "docs/operations/s5-baseline-migration-runbook.md",
+      "status": "living",
+      "owner": "ema_ops",
+      "purpose": "S5 只读基线、obj:short-story-book 迁移清单、容量预算工作表、开关与回退手册"
+    },
+    {
+      "path": "docs/contracts/s5/household-continuity-v2.md",
+      "status": "active",
+      "owner": "ema_leader/ema_life_world/ema_runtime",
+      "purpose": "S5 v2.7 家庭照明、阅读进度、旅程与自主生活的增量契约"
+    },
+    {
+      "path": "docs/quality/s5-acceptance-plan-v2.md",
+      "status": "reference",
+      "owner": "ema_qa",
+      "purpose": "S5 P03 v2 增补，36 项隔离验收范围与 G2 阻断条件，非验收结果"
     }
   ]
 }

@@ -1,10 +1,15 @@
 # EMA 项目文档索引
 
-机器可读状态与归档 hash 位于 [`document-registry.json`](./document-registry.json)。当前产品范围和开发顺序仅以 `EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.4（仓库根目录；2026-12-15 生效，已对齐 S0–S4、大世界 5 区域与单一真实心智交付状态及后续 S5–S10 路线）为准。该计划确立“可信世界提供现实、LLM 角色形成意志、确定性内核提交经历”的唯一架构。
+机器可读状态与归档 hash 位于 [`document-registry.json`](./document-registry.json)。当前产品范围和开发顺序仅以 `EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.8（仓库根目录；2026-12-16 生效，对齐 `产品核心理念.md` 并收敛 S5 G1 验收）。该计划确立“可信世界提供现实、LLM 角色形成意志、确定性内核提交经历”的唯一架构。
 
 ## 当前治理
 
-- [项目状态](./STATUS.md) — `penguin_ema` 分支已上线 `@local/ema-beta` `v0.7.10`（S0–S4、大世界 5 区与单一真实心智 Phase 1–3 已完成，下一步推进存量治理/角色深训与 S5）
+- [项目状态](./STATUS.md) — `penguin_ema` 分支已上线 `@local/ema-beta` `v0.7.10`；S5 G1 隔离工程收口已完成并获独立 QA GO（P0/P1=0），G2/正式上线另批
+- [S5 执行台账](./S5_EXECUTION_PLAN.md) — A–D、H、E 交付与收敛指南（[§12 收敛工作指南](./S5_EXECUTION_PLAN.md#s5-converged-r4)）
+- [S5 家庭因果契约](../contracts/s5/household-continuity-v2.md) · [P03 v2 验收增补](../quality/s5-acceptance-plan-v2.md) — H/E 判据参考（已收敛并入 v2.8）
+- [S5 验收预案](../quality/s5-acceptance-plan.md) — v2.8 收敛版 S5 G1 验收规范
+- [S5 契约目录](../contracts/s5/README.md) — S5-A/B/C/D 结构化承诺、出口校验、单位置物品与能力契约
+- [S5 基线、迁移与运维手册](../operations/s5-baseline-migration-runbook.md) — 只读基线、迁移演练、容量预算与开关回退
 - [单一真实心智联合重构执行计划](./SINGLE_MIND_EXECUTION_PLAN.md) — 记忆、聊天、世界与日程系统联合重构（Phase 1–3 已完成并获 QA GO）
 - [RB2 v2.0 重基线执行台账](./RB2_EXECUTION_PLAN.md) — 已完成并取得独立 QA GO；S1 isolated zero-paid engineering 已获准
 - [RB2 世界—角色宪法 ADR](../design/rb2-world-actor-constitution-adr.md)
@@ -35,7 +40,6 @@
 - [RB2 G2-Safety/Lite Runner v2（frozen-disabled）](../contracts/s1/g2-safety-lite-runner-v2.md)
 - [S1 G2-Safety/Lite 七单元门禁](../quality/s1-g2-safety-lite-gate.md)
 - [项目与文档治理规范](./GOVERNANCE.md)
-- 唯一产品开发计划：`EMA_PRODUCT_DEVELOPMENT_PLAN.md` v2.1（仓库根目录，2026-07-26 生效）
 - v2.0 重基线要求：现有 S1/G2 contract、runner、Safety/Lite 和 acceptance 文档必须逐项复核；冲突条款不提供实施或发布授权
 
 ## S0 已完成交付
@@ -83,4 +87,5 @@ Completed 文档是冻结证据，不提供新的开发许可。
 - `docs/design/`：现有设计参考；在 S0 中逐份与最终计划重验，不得单独授权实现。
 - `openspec/changes/improve-chat-realism/`：任务已完成的历史变更记录，但不代表当前 Product-P0 已关闭。
 - `openspec/changes/improve-schedule-and-memory-views/`：未完成，冻结等待 S0 重新评审；直接覆盖记忆正文与最终 provenance/correction 原则存在冲突。
+- `openspec/changes/s5-grounded-actions-items/`：S5 / W3 言行统一、统一出口门禁与单位置物品权威变更提案。
 - `openspec/changes/split-activity-memory-by-source/`：未完成，冻结等待 S0 重新评审；新实现必须接入 source event、fact token 和 epistemic/visibility 语义。
