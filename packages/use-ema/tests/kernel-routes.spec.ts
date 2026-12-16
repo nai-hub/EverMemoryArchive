@@ -1,3 +1,4 @@
+import { bindBudgetFixture } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -271,6 +272,7 @@ describe("测试版EMA Kernel Routes (/api/plugins/@local/ema-beta/kernel/*)", (
         }),
       };
 
+      bindBudgetFixture(mockHost.run!);
       const app = createUseEmaRoutes({
         dataRoot: cycleRoot,
         worldHub: mockWorldHub,

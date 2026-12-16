@@ -166,8 +166,13 @@ const MODE_LABELS: Record<string, string> = {
 
 type LedgerFilter = "all" | "leisure" | "essential" | "image_gen";
 
+type BudgetSection = "general" | "submissions";
+
 let activeLedgerFilter: LedgerFilter = "all";
 let ledgerExpanded = false;
+const pendingSections = new Set<BudgetSection>();
+let saving = false;
+let policyRevision = 0;
 let autoSaveTimer: number | null = null;
 let savedClearTimer: number | null = null;
 
@@ -239,7 +244,9 @@ function updateLiveBarPreview(kind: "essential" | "leisure" | "image_gen", capRm
   }
 }
 
-export function scheduleBudgetAutoSave(delayMs = 600): void {
+export function scheduleBudgetAutoSave(delayMs = 600, section: BudgetSection = "general"): void {
+  policyRevision++;
+  pendingSections.add(section);
   if (autoSaveTimer !== null) {
     window.clearTimeout(autoSaveTimer);
   }
@@ -415,14 +422,23 @@ export function updateTopbarBudgetPill(summary: BudgetSummaryData | null | undef
 }
 
 export async function loadBudgetSummary(opts: { silent?: boolean } = {}): Promise<void> {
+  // A refresh must not replace a pending edit (especially a zero limit) with stale values.
+  if (autoSaveTimer !== null || saving) {
+    if (!opts.silent) flushBudgetAutoSave();
+    return;
+  }
+  const revision = policyRevision;
   try {
     const q = state.currentId ? `?personaId=${encodeURIComponent(state.currentId)}` : "";
     const res = await fetch(apiUrl(`budget${q}`));
     const data = (await res.json()) as BudgetSummaryPayload;
+    if (revision !== policyRevision) return;
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     state.budget = data;
     updateTopbarBudgetPill(data.summary);
     if (!opts.silent) {
+      pendingSections.clear();
+      setSaveStatus("");
       renderBudgetView(data);
     }
   } catch (err) {
@@ -519,11 +535,69 @@ function renderLedgerRows(allEntries: BudgetLedgerEntry[]): void {
   }
 }
 
+function renderSubmissions({ policy, submissions }: BudgetSummaryData): void {
+  const group = document.getElementById("budget-submissions") as HTMLFieldSetElement | null;
+  if (!group) return;
+  const enabled = inputById("input-model-calls-enabled");
+  const daily = inputById("input-model-max-day");
+  const monthly = inputById("input-model-max-month");
+  if (!enabled || !daily || !monthly) return;
+  group.disabled = false;
+  const dayLimit = policy.maxModelSubmissionsPerDay ?? 200;
+  const monthLimit = policy.maxModelSubmissionsPerMonth ?? 3000;
+  enabled.checked = policy.modelCallsEnabled ?? true;
+  if (document.activeElement !== daily) daily.value = String(dayLimit);
+  if (document.activeElement !== monthly) monthly.value = String(monthLimit);
+  daily.removeAttribute("aria-invalid");
+  monthly.removeAttribute("aria-invalid");
+  const error = document.getElementById("budget-submission-error");
+  if (error) error.textContent = "";
+
+  const today = document.getElementById("budget-submissions-today");
+  const month = document.getElementById("budget-submissions-month");
+  const status = document.getElementById("budget-submission-status");
+  if (today) today.textContent = `今日已用 ${submissions?.today ?? "—"} · 剩余 ${submissions?.todayRemaining ?? "—"}`;
+  if (month) month.textContent = `本月已用 ${submissions?.month ?? "—"} · 剩余 ${submissions?.monthRemaining ?? "—"}`;
+  if (status) {
+    if (!enabled.checked || dayLimit === 0 || monthLimit === 0) status.textContent = "已禁用";
+    else if (!submissions) status.textContent = "暂无统计";
+    else if (submissions.monthRemaining === 0) status.textContent = "本月次数已用完";
+    else if (submissions.todayRemaining === 0) status.textContent = "今日次数已用完";
+    else status.textContent = "";
+  }
+}
+
+function readSubmissionPolicy() {
+  const enabled = inputById("input-model-calls-enabled");
+  const daily = inputById("input-model-max-day");
+  const monthly = inputById("input-model-max-month");
+  if (!enabled || !daily || !monthly || enabled.matches(":disabled")) return null;
+  const valid = (input: HTMLInputElement): boolean => {
+    const ok = /^\d+$/.test(input.value) && input.validity.valid;
+    input.setAttribute("aria-invalid", String(!ok));
+    return ok;
+  };
+  const dayValid = valid(daily);
+  const monthValid = valid(monthly);
+  const error = document.getElementById("budget-submission-error");
+  if (!dayValid || !monthValid) {
+    if (error) error.textContent = "每日和每月上限都必须是 0 到 1000000 之间的整数。";
+    return null;
+  }
+  if (error) error.textContent = "";
+  return {
+    modelCallsEnabled: enabled.checked,
+    maxModelSubmissionsPerDay: daily.valueAsNumber,
+    maxModelSubmissionsPerMonth: monthly.valueAsNumber,
+  };
+}
+
 export function renderBudgetView(data: BudgetSummaryPayload | null | undefined): void {
   const summary = data?.summary;
   if (!summary) return;
   const { essential: ess, leisure: leis, imageGen: img, policy } = summary;
   state.budgetMode = policy.mode;
+  renderSubmissions(summary);
 
   // Left Pane: Unified Budget (hero total + 3 in-bar rows)
   const monthTotal = document.getElementById("budget-month-total");
@@ -682,7 +756,7 @@ export function renderBudgetView(data: BudgetSummaryPayload | null | undefined):
   renderLedgerRows(Array.isArray(summary.recentEntries) ? summary.recentEntries : []);
 }
 
-export async function saveBudgetPolicy(opts: { silent?: boolean } = {}): Promise<void> {
+function readGeneralPolicy() {
   const num = (id: string, fallback: number): number => {
     const v = Number(inputById(id)?.value);
     return Number.isFinite(v) ? v : fallback;
@@ -702,7 +776,7 @@ export async function saveBudgetPolicy(opts: { silent?: boolean } = {}): Promise
   const vision = splitModel("select-vision-model", "penguin-go", "gemini-3.8-flash");
   const imgModel = splitModel("select-img-model", "penguin-go", "gemini-nano-banana-2.1");
   const imgEnabledEl = inputById("input-img-enabled");
-  const policy = {
+  return {
     mode: state.budgetMode || "allowance",
     leisureDailyCapUsd: rmbToUsd(num("input-leis-daily-rmb", 0.36)),
     leisureMonthlyCapUsd: num("input-leis-monthly", 1.0),
@@ -723,6 +797,23 @@ export async function saveBudgetPolicy(opts: { silent?: boolean } = {}): Promise
     imageGenProvider: imgModel.provider,
     imageGenModel: imgModel.model,
   };
+}
+
+export async function saveBudgetPolicy(opts: { silent?: boolean } = {}): Promise<void> {
+  if (saving) return;
+  // PUT accepts a patch: changing submission limits must not re-save rounded RMB caps.
+  const all = pendingSections.size === 0;
+  const submissions = all || pendingSections.has("submissions") ? readSubmissionPolicy() : {};
+  if (!submissions) {
+    setSaveStatus("未保存");
+    return;
+  }
+  const policy = {
+    ...(all || pendingSections.has("general") ? readGeneralPolicy() : {}),
+    ...submissions,
+  };
+  pendingSections.clear();
+  saving = true;
   try {
     const res = await fetch(apiUrl("budget"), {
       method: "PUT",
@@ -733,6 +824,7 @@ export async function saveBudgetPolicy(opts: { silent?: boolean } = {}): Promise
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     state.budget = data;
     updateTopbarBudgetPill(data.summary);
+    if (pendingSections.size) return;
     renderBudgetView(data);
     setSaveStatus("已保存", true);
     if (!opts.silent) {
@@ -741,6 +833,10 @@ export async function saveBudgetPolicy(opts: { silent?: boolean } = {}): Promise
   } catch (err) {
     setSaveStatus("保存失败");
     showError(`保存预算策略失败: ${toErrorMessage(err)}`);
+  } finally {
+    saving = false;
+    // A debounce may have fired while the preceding request was in flight.
+    if (pendingSections.size && autoSaveTimer === null) void saveBudgetPolicy({ silent: true });
   }
 }
 

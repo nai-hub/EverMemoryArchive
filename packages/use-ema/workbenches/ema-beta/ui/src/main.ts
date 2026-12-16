@@ -411,6 +411,10 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  document.getElementById("budget-submissions")?.addEventListener("input", () => {
+    scheduleBudgetAutoSave(600, "submissions");
+  });
+
   document
     .querySelectorAll("#budget-advanced-details input, #budget-advanced-details select")
     .forEach((el) => {

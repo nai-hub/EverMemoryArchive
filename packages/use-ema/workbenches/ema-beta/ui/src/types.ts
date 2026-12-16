@@ -269,6 +269,12 @@ export interface BudgetLedgerEntry {
 }
 
 export interface BudgetSummaryData {
+  submissions?: {
+    today: number;
+    month: number;
+    todayRemaining: number;
+    monthRemaining: number;
+  };
   essential: {
     todayUsd: number;
     monthUsd: number;
@@ -317,6 +323,9 @@ export interface BudgetSummaryData {
   };
   policy: {
     mode: string;
+    modelCallsEnabled?: boolean;
+    maxModelSubmissionsPerDay?: number;
+    maxModelSubmissionsPerMonth?: number;
     leisureDailyCapUsd: number;
     leisureMonthlyCapUsd: number;
     essentialDailyWarnUsd: number;
@@ -648,7 +657,47 @@ export interface KernelPlaceSummary {
   sourceType?: string;
 }
 
+// Only the fields used by the read-only view. Never render item metadata,
+// observation snapshots, evidence references or raw placement IDs.
+export interface WorldItemProjection {
+  revision: number;
+  worldId: string;
+  itemId: string;
+  name: string;
+  quantity: number;
+  lifecycle: "active" | "archived" | "consumed";
+  placementType: "actor_held" | "place_surface" | "container_object" | "consumed";
+  holderPersonaId: string | null;
+  ownerPersonaId: string | null;
+  placeId: string | null;
+  containerId: string | null;
+  legacyObjectId: string | null;
+  placementRevision?: number;
+  allowedUses?: string[];
+  meta?: { powered?: unknown };
+}
+
 export interface KernelSnapshot {
+  readingContext?: { lit: boolean; progressText?: string };
+  heldItems?: WorldItemProjection[];
+  placeItems?: WorldItemProjection[];
+  authorizedContainers?: Array<{
+    worldId: string;
+    containerId: string;
+    placeId: string;
+    containerKind: "place_surface" | "container_object";
+    label: string;
+    accessPolicy: "public" | "owner_only" | "shared_residence";
+    ownerPersonaId: string | null;
+    isOpen: boolean;
+    revision: number;
+  }>;
+  itemObservations?: Array<{
+    personaId: string;
+    targetRef: string;
+    observedRevision: number;
+    status: "unknown" | "observed" | "stale";
+  }>;
   places?: KernelPlaceSummary[];
   minimapLayout?: Record<string, [number, number]>;
   presence: {
@@ -661,16 +710,23 @@ export interface KernelSnapshot {
     enabled: boolean;
   };
   opportunity: {
-    currentLocation: { placeId: string; name: string; description: string };
+    currentLocation: { placeId: string; name: string; description: string; isPrivate?: boolean };
     allowedTransitions: Array<{
       actionId: string;
       kind: string;
       label: string;
       targetLocationId?: string;
       targetObjectId?: string;
+      targetItemId?: string;
+      targetContainerId?: string;
+      itemRevision?: number;
+      placementRevision?: number;
+      containerRevision?: number;
     }>;
   };
   objects?: Array<{
+    projectionOnly?: boolean;
+    migratedItemId?: string | null;
     objectId: string;
     placeId: string;
     name: string;
@@ -689,6 +745,7 @@ export interface KernelSnapshot {
   }>;
   proposals: Array<{
     proposalId: string;
+    personaId?: string;
     title: string;
     suggestedActionId: string;
     status: string;

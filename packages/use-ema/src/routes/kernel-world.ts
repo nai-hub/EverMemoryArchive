@@ -745,7 +745,20 @@ export async function handleKernelWorldRoute(
       id?: string;
       personaId?: string;
       actionId?: string;
+      opportunityId?: string;
       targetLocationId?: string;
+      targetObjectId?: string;
+      targetItemId?: string;
+      targetContainerId?: string;
+      targetSlotId?: string;
+      reservationId?: string;
+      expectedItemRevision?: number;
+      expectedContainerRevision?: number;
+      expectedPlacementRevision?: number;
+      quantity?: number;
+      activityId?: string;
+      stepId?: string;
+      reservationTtlMs?: number;
       goalId?: string;
       proposalId?: string;
       idempotencyKey?: string;
@@ -764,10 +777,31 @@ export async function handleKernelWorldRoute(
       };
     }
     const safePid = assertSafeId(personaId, "personaId");
+    if (body.activityId?.trim().startsWith("book:") || body.idempotencyKey.trim().startsWith("journey:") ||
+        (body.proposalId && store.listProposals(safePid).some(p => p.proposalId === body.proposalId && p.suggestedActionId.startsWith("journey:")))) {
+      return { status: 403, body: { ok: false, error: "RESERVED_JOURNEY_SCOPE" } };
+    }
+    if (/^(observe|reserve|release|take|place|use):/.test(body.actionId.trim()) &&
+        (store.isKillSwitchDisabled("s5_reality_projection") || fs.existsSync(path.join(getAgentStateDir(safePid, globalCfg), ".ema_disabled")))) {
+      return { status: 409, body: { ok: false, error: "ITEM_PROJECTION_DISABLED" } };
+    }
     const receipt = store.submitIntent({
       personaId: safePid,
       actionId: body.actionId.trim(),
+      opportunityId: typeof body.opportunityId === "string" ? body.opportunityId.trim() : undefined,
       targetLocationId: body.targetLocationId?.trim() || undefined,
+      targetObjectId: body.targetObjectId?.trim() || undefined,
+      targetItemId: body.targetItemId?.trim() || undefined,
+      targetContainerId: body.targetContainerId?.trim() || undefined,
+      targetSlotId: body.targetSlotId?.trim() || undefined,
+      reservationId: body.reservationId?.trim() || undefined,
+      expectedItemRevision: body.expectedItemRevision,
+      expectedContainerRevision: body.expectedContainerRevision,
+      expectedPlacementRevision: body.expectedPlacementRevision,
+      quantity: body.quantity,
+      activityId: body.activityId?.trim() || undefined,
+      stepId: body.stepId?.trim() || undefined,
+      reservationTtlMs: body.reservationTtlMs,
       goalId: body.goalId?.trim() || undefined,
       proposalId: body.proposalId?.trim() || undefined,
       idempotencyKey: body.idempotencyKey.trim(),
@@ -777,8 +811,204 @@ export async function handleKernelWorldRoute(
       forgedOutcome: body.forgedOutcome,
       forgedRetryAt: body.forgedRetryAt,
     });
+    const status = receipt.accepted
+      ? 200
+      : receipt.reasonCode === "FORBIDDEN_PRIVATE_PLACE" ||
+          receipt.reasonCode === "FORBIDDEN_CONTAINER_ACCESS" ||
+          receipt.reasonCode === "FORBIDDEN_ITEM_ACCESS" ||
+          receipt.reasonCode === "FORBIDDEN_ITEM_OWNERSHIP"
+        ? 403
+        : 409;
     return {
-      status: receipt.accepted ? 200 : 409,
+      status,
+      body: {
+        ok: receipt.accepted,
+        ...(receipt.accepted ? {} : { error: receipt.reasonCode, reasonCode: receipt.reasonCode }),
+        receipt,
+        snapshot: store.getSnapshot(safePid),
+      },
+    };
+  }
+
+  if (req.method === "GET" && routePath === "/kernel/source") {
+    const { id, placeId, definitionRef, objectId } = req.query ?? {};
+    if (!id || !placeId || !listPersonas(personasDir).some(p => p.id === id)) {
+      return { status: 400, body: { ok: false, error: "A registered persona and placeId are required." } };
+    }
+    const result = store.sources.querySource({ personaId: id, placeId, definitionRef, objectId, actionId: "inspect_source" });
+    return { status: 200, body: { ok: true, ...result } };
+  }
+
+  // No route creates consent. The companion proposes through the host; only the
+  // existing /proposals/respond flow can accept, decline or postpone it.
+  if (req.method === "POST" && (routePath === "/kernel/reading/advance" || routePath === "/kernel/reading/cancel")) {
+    const { id, proposalId, step, expectedFactToken } = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof id !== "string" || typeof proposalId !== "string" || !listPersonas(personasDir).some(p => p.id === id)) {
+      return { status: 400, body: { ok: false, error: "INVALID_JOURNEY" } };
+    }
+    const cancel = routePath.endsWith("/cancel");
+    if (!cancel && (typeof expectedFactToken !== "string" || !Number.isSafeInteger(step) || Number(step) < 0)) {
+      return { status: 400, body: { ok: false, error: "STEP_AND_FACT_TOKEN_REQUIRED" } };
+    }
+    if (!cancel && (store.isKillSwitchDisabled("s5_reality_projection") || fs.existsSync(path.join(getAgentStateDir(id, globalCfg), ".ema_disabled")))) {
+      return { status: 409, body: { ok: false, error: "JOURNEY_UNAVAILABLE" } };
+    }
+    try {
+      const journey = cancel ? store.bookJourneys.cancel(id, proposalId)
+        : store.bookJourneys.advance(id, proposalId, Number(step), String(expectedFactToken));
+      return { status: 200, body: { ok: true, journey, snapshot: store.getSnapshot(id) } };
+    } catch (error) {
+      if (error instanceof Error && ["UNKNOWN_BOOK_JOURNEY", "STALE_FACT_TOKEN"].includes(error.message)) {
+        return { status: 409, body: { ok: false, error: error.message } };
+      }
+      throw error;
+    }
+  }
+
+  if (req.method === "GET" && routePath === "/kernel/items") {
+    const rawPid =
+      (typeof req.query?.personaId === "string" && req.query.personaId) ||
+      (typeof req.query?.id === "string" && req.query.id) ||
+      undefined;
+    const personaId = resolveTargetPersonaId(rawPid, personasDir);
+    if (!personaId) return { status: 400, body: { ok: false, error: "personaId is required." } };
+    const safePid = assertSafeId(personaId, "personaId");
+    const placeId = typeof req.query?.placeId === "string" ? req.query.placeId.trim() || undefined : undefined;
+    const limitRaw = typeof req.query?.limit === "string" ? Number(req.query.limit) : undefined;
+    const offsetRaw = typeof req.query?.offset === "string" ? Number(req.query.offset) : undefined;
+    const snap = store.getSnapshot(safePid);
+    if (store.isKillSwitchDisabled("s5_reality_projection")) {
+      return { status: 409, body: { ok: false, error: "ITEM_PROJECTION_DISABLED" } };
+    }
+    const local = placeId === snap.presence.currentLocationId;
+    const visible = !placeId ? [...(snap.heldItems ?? []), ...(snap.placeItems ?? [])] : local ? snap.placeItems ?? [] : [];
+    const limit = Number.isSafeInteger(limitRaw) ? Math.min(50, Math.max(0, limitRaw!)) : 50;
+    const offset = Number.isSafeInteger(offsetRaw) ? Math.max(0, offsetRaw!) : 0;
+    const items = visible.slice(offset, offset + limit);
+    const containers = !placeId || local ? snap.authorizedContainers ?? [] : [];
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        personaId: safePid,
+        factToken: snap.presence.factToken,
+        heldItems: snap.heldItems ?? [],
+        placeItems: snap.placeItems ?? [],
+        items,
+        containers,
+        observations: snap.itemObservations ?? [],
+      },
+    };
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/items/migrate-short-story-book") {
+    // Migration is an offline operation. A workbench request cannot grant apply authority
+    // or read the legacy object's private state, even when item commands are enabled.
+    if ((req.body as { dryRun?: unknown } | undefined)?.dryRun !== undefined &&
+        (req.body as { dryRun?: unknown }).dryRun !== true) {
+      return { status: 403, body: { ok: false, error: "OFFLINE_MIGRATION_REQUIRED" } };
+    }
+    const { quarantined } = store.migrateLegacyShortStoryBook();
+    return { status: 200, body: { ok: !quarantined, dryRun: true, quarantined } };
+  }
+
+  if (
+    req.method === "POST" &&
+    (routePath === "/kernel/items/observe" ||
+      routePath === "/kernel/items/take" ||
+      routePath === "/kernel/items/place" ||
+      routePath === "/kernel/items/read" ||
+      routePath === "/kernel/items/reserve" ||
+      routePath === "/kernel/items/release")
+  ) {
+    const body = (req.body || {}) as {
+      id?: string;
+      personaId?: string;
+      targetRef?: string;
+      itemId?: string;
+      targetItemId?: string;
+      containerId?: string;
+      targetContainerId?: string;
+      slotId?: string;
+      targetSlotId?: string;
+      reservationId?: string;
+      expectedFactToken?: string;
+      expectedGeneration?: number;
+      opportunityId?: string;
+      expectedItemRevision?: number;
+      expectedContainerRevision?: number;
+      expectedPlacementRevision?: number;
+      quantity?: number;
+      activityId?: string;
+      stepId?: string;
+      reservationTtlMs?: number;
+      idempotencyKey?: string;
+      note?: string;
+    };
+    const personaId = resolveTargetPersonaId(body.id || body.personaId, personasDir);
+    if (!personaId) return { status: 400, body: { ok: false, error: "personaId is required." } };
+    const safePid = assertSafeId(personaId, "personaId");
+    if (store.isKillSwitchDisabled("s5_reality_projection") || fs.existsSync(path.join(getAgentStateDir(safePid, globalCfg), ".ema_disabled"))) {
+      return { status: 409, body: { ok: false, error: "ITEM_PROJECTION_DISABLED" } };
+    }
+    if (!body.expectedFactToken?.trim() || !body.idempotencyKey?.trim() || body.idempotencyKey.trim().startsWith("journey:") || body.activityId?.trim().startsWith("book:")) {
+      return { status: 400, body: { ok: false, error: "VALID_FACT_TOKEN_AND_KEY_REQUIRED" } };
+    }
+    const expectedFactToken = body.expectedFactToken.trim();
+
+    let actionId = "";
+    const resolvedItemId = (body.targetItemId || body.itemId || "").trim();
+    if (routePath === "/kernel/items/observe") {
+      const targetRef = (body.targetRef || body.targetContainerId || body.containerId || resolvedItemId || "").trim();
+      if (!targetRef) return { status: 400, body: { ok: false, error: "targetRef is required." } };
+      actionId = `observe:${targetRef}`;
+    } else if (routePath === "/kernel/items/release") {
+      const resvId = (body.reservationId || "").trim();
+      if (!resvId) return { status: 400, body: { ok: false, error: "reservationId is required." } };
+      actionId = `release:${resvId}`;
+    } else {
+      if (!resolvedItemId) return { status: 400, body: { ok: false, error: "itemId is required." } };
+      if (routePath === "/kernel/items/take") actionId = `take:${resolvedItemId}`;
+      else if (routePath === "/kernel/items/place") actionId = `place:${resolvedItemId}`;
+      else if (routePath === "/kernel/items/read") actionId = `use:read:${resolvedItemId}`;
+      else if (routePath === "/kernel/items/reserve") actionId = `reserve:${resolvedItemId}`;
+    }
+
+    const idempotencyKey = body.idempotencyKey.trim();
+    const receipt = store.submitIntent({
+      personaId: safePid,
+      actionId,
+      opportunityId: typeof body.opportunityId === "string" ? body.opportunityId.trim() : undefined,
+      ...(resolvedItemId ? { targetItemId: resolvedItemId } : {}),
+      ...(body.targetContainerId || body.containerId
+        ? { targetContainerId: (body.targetContainerId || body.containerId)!.trim() }
+        : {}),
+      ...(body.targetSlotId || body.slotId
+        ? { targetSlotId: (body.targetSlotId || body.slotId)!.trim() }
+        : {}),
+      ...(body.reservationId ? { reservationId: body.reservationId.trim() } : {}),
+      expectedFactToken,
+      expectedGeneration: body.expectedGeneration,
+      expectedItemRevision: body.expectedItemRevision,
+      expectedContainerRevision: body.expectedContainerRevision,
+      expectedPlacementRevision: body.expectedPlacementRevision,
+      quantity: body.quantity,
+      activityId: body.activityId?.trim() || undefined,
+      stepId: body.stepId?.trim() || undefined,
+      reservationTtlMs: body.reservationTtlMs,
+      idempotencyKey,
+      note: body.note?.trim() || undefined,
+    });
+    const status = receipt.accepted
+      ? 200
+      : receipt.reasonCode === "FORBIDDEN_PRIVATE_PLACE" ||
+          receipt.reasonCode === "FORBIDDEN_CONTAINER_ACCESS" ||
+          receipt.reasonCode === "FORBIDDEN_ITEM_ACCESS" ||
+          receipt.reasonCode === "FORBIDDEN_ITEM_OWNERSHIP"
+        ? 403
+        : 409;
+    return {
+      status,
       body: {
         ok: receipt.accepted,
         ...(receipt.accepted ? {} : { error: receipt.reasonCode, reasonCode: receipt.reasonCode }),
@@ -1092,6 +1322,11 @@ export async function handleKernelWorldRoute(
       };
     }
     const safePid = assertSafeId(personaId, "personaId");
+    // Only the trusted actor adapter may bind a consent request to a real journey.
+    // A plain S3 proposal has neither a source turn nor a fenced book instance.
+    if (body.suggestedActionId.trim().startsWith("journey:")) {
+      return { status: 403, body: { ok: false, error: "HOST_JOURNEY_REQUIRED" } };
+    }
     const proposal = store.createProposal({
       personaId: safePid,
       title: body.title,
@@ -1107,7 +1342,7 @@ export async function handleKernelWorldRoute(
       id?: string;
       personaId?: string;
       proposalId?: string;
-      decision?: "accept" | "reject" | "reschedule";
+      decision?: "accept" | "reject" | "decline" | "reschedule" | "later";
       rescheduledNote?: string;
       idempotencyKey?: string;
       autoGenerateAsset?: boolean;
@@ -1132,6 +1367,13 @@ export async function handleKernelWorldRoute(
     const existingProposal = store
       .listProposals(safePid)
       .find((pr) => pr.proposalId === body.proposalId);
+    if (body.decision === "accept" && existingProposal?.suggestedActionId.startsWith("journey:")) {
+      const current = store.bookJourneys.current(safePid);
+      if (!current || current.proposalId !== body.proposalId ||
+          !["pending", "rescheduled"].includes(current.status)) {
+        return { status: 409, body: { ok: false, error: "JOURNEY_UNAVAILABLE" } };
+      }
+    }
     if (
       body.decision === "accept" &&
       existingProposal?.suggestedActionId.startsWith("expand:")

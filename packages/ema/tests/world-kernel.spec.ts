@@ -293,13 +293,13 @@ describe("测试版EMA Deterministic World-Actor-Kernel", () => {
       expect(interacted.updatedObject?.lastInteractedAt).toBeTypeOf("number");
       expect(interacted.event?.kind).toBe("object_interacted");
       expect(interacted.event?.summary).toContain("窗台绿植");
-      expect(interacted.event?.summary).toContain("刚浇过水，叶片上还带着水珠 看起来很精神");
+      expect(interacted.event?.summary).not.toContain("刚浇过水，叶片上还带着水珠 看起来很精神");
       expect(interacted.episode?.naturalKey).toContain("interact:obj:window-plant");
       expect(store.listGoals("atori")[0]?.progressCount).toBe(1);
 
       const xml1 = store.buildContextManifestXml("atori");
       expect(xml1).toContain("<CurrentLocationObjects>");
-      expect(xml1).toContain("窗台绿植：刚浇过水，叶片上还带着水珠 看起来很精神");
+      expect(xml1).not.toContain("刚浇过水，叶片上还带着水珠 看起来很精神");
       expect(xml1).toContain("<TodayEvents>");
       expect(xml1).toContain("在「客厅」与「窗台绿植」互动");
       expect(xml1).not.toContain("私密收纳盒");
@@ -982,7 +982,7 @@ describe("测试版EMA Deterministic World-Actor-Kernel", () => {
     }
   });
 
-  it("allows daily_journal budget when actorCur.textAttempts === 6 and worldTextCap is full while keeping daytime caps intact", () => {
+  it("applies shared daily caps before journal execution and retains its independent task cap", () => {
     const store = new EmaBetaWorldKernelStore(":memory:");
     try {
       // Exhaust all 6 actor daily textAttempts via daytime autonomous_life + proactive_candidate
@@ -1020,7 +1020,7 @@ describe("测试版EMA Deterministic World-Actor-Kernel", () => {
       expect(blockedPro.allowed).toBe(false);
       expect(blockedPro.reasonCode).toBe("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
 
-      // Evening daily_journal STILL succeeds even when actorCur.textAttempts === 6 and worldTextCap === 6
+      // Journals may not exceed a full actor or world day.
       const journalRes = store.tryConsumeTaskBudget({
         naturalKey: "daily-journal:atori:2026-12-11",
         taskType: "daily_journal",
@@ -1029,33 +1029,18 @@ describe("测试版EMA Deterministic World-Actor-Kernel", () => {
         activeActorsCount: 1,
         delta: { textAttempts: 1, inputTokens: 1400, outputTokens: 320, contextItems: 1, costUsd: 0.015 },
       });
-      expect(journalRes.allowed).toBe(true);
-      expect(journalRes.reasonCode).toBe("ADMITTED");
-      expect(journalRes.actorDaily?.inputTokens).toBe(7400);
-      expect(journalRes.actorDaily?.outputTokens).toBe(1520);
-      expect(journalRes.actorDaily?.costUsd).toBeCloseTo(0.045, 6);
-
-      // daily_journal itself still respects its own task lifetime cap (textAttempts <= 2)
-      const journalRetry = store.tryConsumeTaskBudget({
-        naturalKey: "daily-journal:atori:2026-12-11",
-        taskType: "daily_journal",
-        personaId: "atori",
-        dayDate: day,
-        activeActorsCount: 1,
-        delta: { textAttempts: 1, inputTokens: 1400, outputTokens: 320 },
+      expect(journalRes.allowed).toBe(false);
+      expect(journalRes.reasonCode).toBe("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
+      expect(journalRes.actorDaily?.inputTokens).toBe(6000);
+      expect(journalRes.actorDaily?.outputTokens).toBe(1200);
+      expect(journalRes.actorDaily?.costUsd).toBeCloseTo(0.03, 6);
+      const nextJournal = () => store.tryConsumeTaskBudget({
+        naturalKey: "daily-journal:atori:2026-12-12", taskType: "daily_journal", personaId: "atori",
+        dayDate: "2026-12-12", activeActorsCount: 1, delta: { textAttempts: 1 },
       });
-      expect(journalRetry.allowed).toBe(true);
-
-      const journalExceed = store.tryConsumeTaskBudget({
-        naturalKey: "daily-journal:atori:2026-12-11",
-        taskType: "daily_journal",
-        personaId: "atori",
-        dayDate: day,
-        activeActorsCount: 1,
-        delta: { textAttempts: 1 },
-      });
-      expect(journalExceed.allowed).toBe(false);
-      expect(journalExceed.reasonCode).toBe("TASK_BUDGET_EXCEEDED:textAttempts");
+      expect(nextJournal().allowed).toBe(true);
+      expect(nextJournal().allowed).toBe(true);
+      expect(nextJournal()).toMatchObject({ allowed:false, reasonCode:"TASK_BUDGET_EXCEEDED:textAttempts" });
     } finally {
       store.close();
     }
@@ -1698,12 +1683,13 @@ describe("测试版EMA Deterministic World-Actor-Kernel", () => {
       expect(reloaded?.items[0]?.notifyOnComplete).toBe(true);
       expect(reloaded?.items[1]?.commitmentId).toBeUndefined();
 
-      const completed = store.markDailyPlanItemCompleted(
-        "atori",
-        "2026-12-14",
-        saved.items[0]!.itemId,
-        "fact_commit_01",
-      );
+      const selected = saved.items[0]!;
+      expect(store.markDailyPlanItemCompleted("atori", "2026-12-14", selected.itemId, "fact_commit_01")?.items[0]?.status).toBe("pending");
+      const moved = store.submitDailyPlanStep("atori", "2026-12-14", selected, "lighthouse-square");
+      expect(moved.accepted).toBe(true);
+      const receipt = store.submitDailyPlanStep("atori", "2026-12-14", selected);
+      expect(receipt.accepted).toBe(true);
+      const completed = store.markDailyPlanItemCompleted("atori", "2026-12-14", selected.itemId, receipt.factToken, 1);
       expect(completed?.items[0]?.status).toBe("completed");
       expect(completed?.items[0]?.commitmentId).toBe("cmt_sea_01");
       expect(completed?.items[0]?.notifyOnComplete).toBe(true);

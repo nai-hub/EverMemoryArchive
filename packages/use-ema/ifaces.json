@@ -1,5 +1,5 @@
 {
- "hash": "960a5153a7a6a10fde38c7d44502af244f0fa488f17574beebbcc890d40463d1",
+ "hash": "027799bc23ff8097e15333032f780059e7338177322d0dae2061c4a8ddc06ddf",
  "ifaces": {
   "@local/ema-beta#EmaBetaAppData": {
    "name": "EmaBetaAppData",
@@ -476,6 +476,9 @@
    "platformRef?": "string"
   },
   "@prism-shadow/EverMemoryArchive#EmaBudgetPolicyConfig": {
+   "modelCallsEnabled": "boolean",
+   "maxModelSubmissionsPerDay": "number",
+   "maxModelSubmissionsPerMonth": "number",
    "mode": {
     "$ref": "@prism-shadow/EverMemoryArchive#EmaBudgetPolicyMode"
    },

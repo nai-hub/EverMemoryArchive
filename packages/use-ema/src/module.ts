@@ -50,7 +50,7 @@ import {
   type WorkbenchRequest,
   type WorkbenchResponse,
 } from "./shared.js";
-import { recordSessionBudgetSpend } from "./services/budget-ledger.js";
+import { createChatSubmission, autonomousTextRoute } from "./services/budget-ledger.js";
 import {
   listAvailableChatModels,
   resolveEffectivePersonaLightModel,
@@ -97,6 +97,7 @@ import {
   notifyCompanionTurnForDreaming,
   runSerializedPersonaTurn,
   sharedConversationFlowTracker,
+  validateCompanionOutboundClaims,
 } from "./services/world-dispatch.js";
 export {
   runBilibiliSensingTurn,
@@ -160,10 +161,15 @@ export {
   type GenerateJournalIllustrationResult,
 } from "./services/world-asset-gen.js";
 export {
+  canAffordTrackedProviderCall,
   closeAllBudgetLedgers,
   getOrCreateBudgetLedgerForPersona,
   recordSessionBudgetSpend,
+  resolveTrackedModelPricing,
   syncDreamTelemetryIntoBudgetLedger,
+  type ResolvedTrackedModelPricing,
+  type TrackedProviderCallGateInput,
+  type TrackedProviderCallGateResult,
 } from "./services/budget-ledger.js";
 export {
   isChatCapableModelId,
@@ -241,6 +247,7 @@ export {
   readCompanionActivityStatusSnapshot,
   readCompanionDreamStatusSnapshot,
   sharedConversationFlowTracker,
+  validateCompanionOutboundClaims,
   type UnifiedCompanionContext,
 } from "./services/world-dispatch.js";
 
@@ -344,6 +351,8 @@ export function buildCompanionChatPrompt(options: {
     `### 当前收到的外部世界输入 (RFC-0001 XML)`,
     currentInputXml,
     ``,
+    `- 受控世界即时行动规则（ema world kernel status|move|interact）：区分「只聊聊/愿望」（不调用动作，只自然聊天）与「决定此刻立即去做」（如果决定此刻立即移动或与当前可见物互动，必须先通过 exec_command 调用 ema world kernel status / ema world kernel move --place <placeId> / ema world kernel interact --object <objectId> 拿到真实返回的 factToken 与结果后，再在发言中描述已经移动、到达或互动）。`,
+    `- 现实事实边界：严禁凭空虚构 <KnownWorldPlaces> 之外的地点（如“菜市场”“超市”）或未在现实状态/合法来源中出现的物品（如“刚买的三文鱼”）；没有来源或能力时，以角色自然口吻坦诚表达不知道或还没有，绝不强行演成“我现在出门去买”。`,
     `请直接回应对方（若当前场景无法实际创建定时器或后台任务，请如实说明，绝不空口承诺“过几分钟准时发消息”），严格按以下两行格式输出：`,
     `<OS>你此刻的第一人称内心真实想法（1句话，用“我”自称）</OS>`,
     omitStageBrackets
@@ -534,13 +543,22 @@ export async function sendPersonaChatMessage(
   let usedModel: { provider: string; modelId: string } | undefined;
 
   let nextHostSessionId = preSendChat.hostSessionId;
+  let leaseSettled = false;
   try {
   if (host?.createSession && host?.run && host?.sessionResult) {
     if (!nextHostSessionId) {
       const created = await host.createSession({ agentId: preSendChat.agentId });
       nextHostSessionId = created.sessionId;
     }
-    await host.run(nextHostSessionId, [{ text: prompt }]);
+    // Host.run has no route selector. Only trust a single pinned route.
+    const run = host.run;
+    const route = autonomousTextRoute(run, options?.provider, options?.modelId, true);
+    const budget = createChatSubmission({ personaId: safeId, personasDir, cfg: effectiveGlobalCfg,
+      naturalKey: `studio-chat:${safeId}:${userMsg.id}`, provider: route.provider, modelId: route.modelId,
+      world: "web", promptLength: prompt.length });
+    const sessionId = nextHostSessionId;
+    await budget.submit(() => run.call(host, sessionId, [{ text: prompt }]));
+    budget.finish({});
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 350));
@@ -580,10 +598,14 @@ export async function sendPersonaChatMessage(
     usedModel = { provider, modelId };
     const latestStyleHash = computeAgentsStylePrefixHash(agentsMdPath) ?? currentStyleHash;
 
+    const budget = createChatSubmission({ personaId: safeId, personasDir, cfg: effectiveGlobalCfg,
+      naturalKey: `studio-chat:${safeId}:${userMsg.id}`, provider, modelId, world: "web", promptLength: prompt.length });
+
     // Single-Actor Execution Invariant: Studio Web Chat runs inside the companion's ONE persistent
     // `actor.session` (`worldRouteSessionId`) with full tool access (ema memory read, ema world, etc.).
     const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
     const res = await client.runInPersistentSession(prompt, {
+      submitTask: budget.submit,
       sessionId: targetSessionId,
       agentId: preSendChat.agentId,
       projectId,
@@ -593,6 +615,7 @@ export async function sendPersonaChatMessage(
       thinkingLevel: "low",
       title: `${charName} · 常驻会话`,
     });
+    budget.finish(res);
     if (res.provider && res.modelId) {
       provider = res.provider;
       modelId = res.modelId;
@@ -605,41 +628,44 @@ export async function sendPersonaChatMessage(
       }
     }
     rawModelOutput = res.text;
-    recordSessionBudgetSpend({
-      personaId: safeId,
-      personasDir,
-      track: "essential",
-      category: "chat_reply",
-      world: "web",
-      provider,
-      model: modelId,
-      metrics: {
-        promptTokens: res.metrics?.promptTokens,
-        cachedTokens: res.metrics?.cachedTokens,
-        responseTokens: res.metrics?.responseTokens,
-        costUsd: res.metrics?.costUsd,
-      },
-      summary: `对话回复：${userMessage.trim().slice(0, 40)}`,
-      trigger: "user_request",
-    });
+
   }
 
     kernelStore.settleExecution(execLease.tokenId, "completed", Date.now());
+    leaseSettled = true;
   } catch (err) {
-    kernelStore.settleExecution(execLease.tokenId, "delivery_unknown", Date.now());
+    if (!leaseSettled) {
+      kernelStore.settleExecution(execLease.tokenId, "delivery_unknown", Date.now());
+    }
     throw err;
   }
 
   const parsed = parseCompanionChatReply(rawModelOutput);
-  const bubbles = parsed.bubbles.length > 0 ? parsed.bubbles : [parsed.text];
+  const rawBubbles = parsed.bubbles.length > 0 ? parsed.bubbles : [parsed.text];
   const replyBaseMs = Date.now();
+  const outboundValidation = validateCompanionOutboundClaims({
+    personaId: safeId,
+    globalCfg: effectiveGlobalCfg,
+    mode: "controlled_world_turn",
+    bubbles: rawBubbles,
+    actionText: parsed.action,
+    nowMs: replyBaseMs,
+  });
+  const bubbles = outboundValidation.ok
+    ? rawBubbles
+    : [
+        outboundValidation.safeFallbackText ||
+          "我现在还不清楚哪里能办到这件事，也还没有实际出门或拿到对应的东西。",
+      ];
+  const safeOs = outboundValidation.ok ? parsed.os : "";
+  const safeAction = outboundValidation.ok ? parsed.action : "";
   const replyAt = new Date(replyBaseMs).toISOString();
   const createdMsgs: PersonaChatMessage[] = bubbles.map((bubbleText, idx) => ({
     id: bubbles.length === 1 ? `msg_c_${replyBaseMs}` : `msg_c_${replyBaseMs}_${idx}`,
     role: "companion",
     speaker: safeId,
-    ...(idx === 0 && parsed.os ? { os: parsed.os } : {}),
-    ...(idx === 0 && parsed.action ? { action: parsed.action } : {}),
+    ...(idx === 0 && safeOs ? { os: safeOs } : {}),
+    ...(idx === 0 && safeAction ? { action: safeAction } : {}),
     text: bubbleText,
     at: replyAt,
     world: flowWorld,

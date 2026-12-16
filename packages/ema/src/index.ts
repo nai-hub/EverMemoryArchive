@@ -32,3 +32,4 @@ export * from "./training/index.js";
 export * from "./testing/index.js";
 export * from "./cli.js";
 export * from "./kernel/index.js";
+export * from "./kernel/s5-claims.js";

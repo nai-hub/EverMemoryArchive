@@ -146,6 +146,7 @@ export function buildWorldAgentTurnPrompt(
     `ema world post${urlFlag} /world/${worldId}/actions/message.post --channel "${channelId}" --message "你的回复"`,
     ...(flowThrottleHint ? [flowThrottleHint] : []),
     `（工具与事实边界：对方让你刷/找视频或歌时可直接调用 /world/bilibili/actions/browse|inspect|watch|listen（用户明确要求时传 --trigger user_request；未调用 listen 时严禁假装听过旋律或人声）；涉及精确原话/数字/引语时先调 ema memory read${urlFlag}${personaFlag} <sceneId> 核查冷归档原文；判断对方还没打完字可调非阻塞 ema world defer${urlFlag} --channel "${channelId}" --seconds 6 --reason "简短原因"；注意 <Message time="HH:mm:ss"> 避免重复答擦肩消息；长定时用 penguin schedule add，严禁 sleep；耗时任务用 run_subagent(run_in_background: true)。）`,
+    `（受控世界即时行动规则 ema world kernel status|move|interact：区分「只聊聊/愿望」（不调用动作，只聊天表达）与「决定此刻立即去做」（必须先通过 exec_command 调用 ema world kernel status${urlFlag}${personaFlag} / ema world kernel move${urlFlag}${personaFlag} --place <placeId> / ema world kernel interact${urlFlag}${personaFlag} --object <objectId> 拿到真实返回的 factToken 与结果后，才可在发言中描述已经移动、到达或互动）。严禁凭空虚构 <KnownWorldPlaces> 之外的地点（如“菜市场”“超市”）或未在现实状态/合法来源中出现的物品（如“刚买的三文鱼”）；没有来源或能力时，以角色自然口吻坦诚表达不知道或还没有，绝不强行演成“我现在出门去买”。）`,
   ].join("\n");
 }
 

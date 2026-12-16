@@ -1,3 +1,5 @@
+import { bindBudgetFixture } from "./budget-fixture.js";
+import { mockBoundedPenguin } from "./budget-fixture.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -1762,6 +1764,7 @@ describe("Penguin Hybrid Plugin (@penguinharness/use-ema)", () => {
       );
       expect(sessionModels.get("sess-route-2")?.modelId).toBe("deepseek-v4-pro");
 
+      mockBoundedPenguin("deepseek-v4-pro", "gemini-3.8-flash");
       await dispatchWorldIdleWakeupToAgentSession(
         "atori",
         {
@@ -2029,6 +2032,7 @@ describe("Penguin Hybrid Plugin (@penguinharness/use-ema)", () => {
         }),
       };
 
+      bindBudgetFixture(mockHost.run!);
       const res1 = await sendPersonaChatMessage("atori", "早呀亚托莉", mockHost, cfg.personasDir, {
         globalCfg: cfg,
       });
@@ -2127,10 +2131,12 @@ describe("Penguin Hybrid Plugin (@penguinharness/use-ema)", () => {
         }),
       };
 
+      bindBudgetFixture(hostA.run!);
       await sendPersonaChatMessage("persona_a", "你好呀", hostA, cfg.personasDir, { globalCfg: cfg });
       expect(sharedConversationFlowTracker.getSnapshot("studio", "studio:chat:persona_a").consecutiveCompanionQuestions).toBe(1);
 
       // Persona B must NOT inherit Persona A's question streak!
+      bindBudgetFixture(hostB.run!);
       await sendPersonaChatMessage("persona_b", "晚上好", hostB, cfg.personasDir, { globalCfg: cfg });
       expect(promptsB[0]).toContain('consecutiveQuestions="0"');
       expect(promptsB[0]).toContain('questionThrottle="allow_light_topic"');
@@ -2161,6 +2167,7 @@ describe("Penguin Hybrid Plugin (@penguinharness/use-ema)", () => {
           error: null,
         }),
       };
+      bindBudgetFixture(concurrentHost.run!);
       const concurrentRes = await sendPersonaChatMessage("persona_b", "刚发的网页消息", concurrentHost, cfg.personasDir, {
         globalCfg: cfg,
       });
@@ -2263,7 +2270,7 @@ describe("Penguin Hybrid Plugin (@penguinharness/use-ema)", () => {
           },
         ],
         cfg.personasDir,
-        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot }, provider: "penguin-go", modelId: "gemini-4-neon" },
       );
       expect(silentRes.handledByAgent).toBe(true);
       expect(silentRes.sessionId).toBe("sess-silent-1");
@@ -2568,6 +2575,7 @@ describe("Penguin Hybrid Plugin (@penguinharness/use-ema)", () => {
       expect(setUnchangedPrimaryWithLight.status).toBe(200);
       expect(switchCalls).toBe(switchCallsBeforeUnchanged);
 
+      mockBoundedPenguin("gemini-3.8-flash", "deepseek-flash");
       // autonomous-life uses configured custom lightModel (gemini-3.8-flash)
       await generateDailyWorldPlan("sakana_light", {
         personasDir: globalCfg.personasDir,

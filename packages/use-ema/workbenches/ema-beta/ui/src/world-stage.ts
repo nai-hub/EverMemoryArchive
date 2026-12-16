@@ -1,3 +1,4 @@
+import type { ItemView } from "./item-view.js";
 import { apiUrl } from "./state.js";
 import type {
   ExplorationProgressItem,
@@ -47,8 +48,6 @@ export const MAP_DEFINITIONS: WorldMapDef[] = [
 export const FURNITURE_KERNEL_OBJECT_MAP: Record<string, string> = {
   living_plant: "obj:window-plant",
   whale_toy: "obj:piano",
-  desk: "obj:journal-book",
-  wall_decor: "obj:short-story-book",
   garden_tea: "obj:rattan-chair",
   garden_swing: "obj:wind-chime",
   lighthouse_vane: "obj:lighthouse-vane",
@@ -2010,8 +2009,8 @@ export interface WorldStageCallbacks {
 const POSTURE_LABELS: Record<string, string> = {
   idle: "发呆休息中",
   standing: "在屋里散步",
-  reading: "认真阅读中",
-  read: "认真阅读中",
+  reading: "专注中",
+  read: "专注中",
   sleeping: "安稳小睡中",
   sleep: "安稳小睡中",
   resting: "喝茶小憩中",
@@ -2077,7 +2076,7 @@ function mapSnapshotPostureToBehavior(posture?: string, lastAction?: string): st
     }
     if (lastAction.includes("window-plant")) return "stretch";
     if (lastAction.includes("tea-set") || lastAction.includes("rattan-chair") || lastAction === "action:brew_tea") return "tea";
-    if (lastAction.includes("short-story-book") || lastAction.includes("new-books-shelf") || lastAction.includes("bookstore-board") || lastAction === "action:read_book") return "read";
+    if (lastAction.includes("bookstore-board")) return "read";
     if (lastAction === "action:journal" || lastAction.includes("journal-book")) return "work";
     if (lastAction.includes("piano")) return "play";
     if (lastAction.includes("wind-chime")) return "swing";
@@ -2134,6 +2133,7 @@ export class WorldStageController {
   private lastLocationId: string | null = null;
   private lastFactToken: string | null = null;
   private snapshot: WorldSceneSnapshotInput | null = null;
+  private itemView: ItemView | null = null;
 
   private behaviorId = "idle";
   private behaviorThought = "";
@@ -2212,8 +2212,16 @@ export class WorldStageController {
     }
   }
 
+  public setItemView(view: ItemView | null): void {
+    this.itemView = view;
+    if (this.mounted) this.renderControls();
+  }
+
   public setSnapshot(snap: WorldSceneSnapshotInput | null): void {
-    if (this.isDraggingTopology) {
+    if (!snap) {
+      this.pendingSnapshotDuringDrag = null;
+      this.itemView = null;
+    } else if (this.isDraggingTopology) {
       this.pendingSnapshotDuringDrag = snap;
       return;
     }
@@ -2364,7 +2372,7 @@ export class WorldStageController {
     if (customTitle) return customTitle;
     if (actionId.includes("window-plant")) return "给窗台绿植浇了点水";
     if (actionId.includes("tea-set")) return "泡好了一壶热茶";
-    if (actionId.includes("short-story-book") || actionId.includes("new-books-shelf")) return "翻开新书看了起来";
+    if (actionId.includes("new-books-shelf")) return "在陈列架前停了下来";
     if (actionId.includes("journal-book")) return "在牛皮纸手账本上写随笔";
     if (actionId.includes("piano")) return "轻弹了几下旧钢琴";
     if (actionId.includes("rattan-chair")) return "在阳台藤椅上吹吹风";
@@ -2632,7 +2640,7 @@ export class WorldStageController {
     try {
       await this.callbacks.onUpdateTopology(patch);
     } catch {
-      this.snapshot = prevSnapshot;
+      if (prevSnapshot?.presence.personaId === this.snapshot?.presence.personaId) this.snapshot = prevSnapshot;
     } finally {
       this.topologyUpdateInFlight = false;
       if (this.mounted) this.renderTabs();
@@ -4137,7 +4145,9 @@ export class WorldStageController {
         }
 
         const isLightLayer = part.layer === "light";
-        const clickable = !isLightLayer && (Boolean(def.click) || Boolean(FURNITURE_KERNEL_OBJECT_MAP[def.id]));
+        const objectId = def.click?.objectId || FURNITURE_KERNEL_OBJECT_MAP[def.id];
+        const clickable = !isLightLayer && def.click?.id !== "read_bedroom" &&
+          (objectId ? this.canInteract(objectId) : Boolean(def.click));
         const propG = hSvg("g", {
           className: clickable ? `fh-prop fh-prop-${def.id}` : `fh-prop-static fh-prop-${def.id}`,
           ...(clickable
@@ -4424,25 +4434,18 @@ export class WorldStageController {
       "";
 
     if (mappedObjectId) {
-      const inObjects = Boolean(this.snapshot?.objects?.some((o) => o.objectId === mappedObjectId));
-      if (inObjects || click?.type === "kernel_interact") {
-        if (!this.isAtoriHere()) {
-          this.callbacks.onNotify?.(`Atori 不在当前地点，点击上方「让 Atori 来这里」即可与${localizeText(def.name, def.id)}互动`);
-          return;
+      if (!this.canInteract(mappedObjectId) || this.intentInFlight) return;
+      this.intentInFlight = true;
+      try {
+        const ok = await this.callbacks.onInteractObject(mappedObjectId);
+        if (ok) {
+          this.lastInteractedFurnitureId = def.id;
+          this.setLastAction(`interact:${mappedObjectId}`);
         }
-        if (this.intentInFlight) return;
-        this.intentInFlight = true;
-        try {
-          const ok = await this.callbacks.onInteractObject(mappedObjectId);
-          if (ok) {
-            this.lastInteractedFurnitureId = def.id;
-            this.setLastAction(`interact:${mappedObjectId}`);
-          }
-        } finally {
-          this.intentInFlight = false;
-        }
-        return;
+      } finally {
+        this.intentInFlight = false;
       }
+      return;
     }
 
     // Event or cozy local reaction
@@ -4455,13 +4458,18 @@ export class WorldStageController {
     }
   }
 
+  private canInteract(objectId: string): boolean {
+    return this.isAtoriHere() && Boolean(this.snapshot?.objects?.some(o => o.objectId === objectId) &&
+      this.snapshot.opportunity.allowedTransitions.some(t => t.kind === "interact" && t.targetObjectId === objectId));
+  }
+
   private async handleCozyEvent(eventId: string, label: string, furnitureId = ""): Promise<void> {
+    if (eventId === "read_bedroom") return;
     const reactionMap: Record<string, { behavior: string; thought: string; action?: string }> = {
       nap_bedroom: { behavior: "sleep", thought: "熄灯钻进被窝安心入睡 ~", action: "action:sleep" },
       sleep_bedroom: { behavior: "sleep", thought: "熄灯盖好被子安心入睡…", action: "action:sleep" },
-      work_bedroom: { behavior: "work", thought: "在书桌前整理笔记", action: "action:journal" },
+      work_bedroom: { behavior: "work", thought: "在书桌前理一理思绪", action: "action:journal" },
       play_bedroom: { behavior: "play", thought: "抱起软绵绵的小鲸鱼玩偶 ~" },
-      read_bedroom: { behavior: "read", thought: "靠在床边翻几页短篇", action: "action:read_book" },
       stargaze: { behavior: "stargaze", thought: "透过望远镜看看夜空星辰" },
       sit: { behavior: "sit", thought: "窝在沙发上歇一会儿 ~", action: "action:rest" },
       watch_tv: { behavior: "watch_tv", thought: "打开客厅电视看一会儿" },
@@ -4519,7 +4527,13 @@ export class WorldStageController {
     const controls = payload?.scene?.controls || [];
     const parts: string[] = [];
 
+    const view = this.itemView;
+    if (view && view.personaId === this.snapshot?.presence.personaId &&
+        view.placeId === this.snapshot.presence.currentLocationId && view.placeId === this.viewedPlaceId) {
+      parts.push(`<div style="flex-basis:100%;min-width:0">${view.html}</div>`);
+    }
     controls.forEach((ctrl, idx) => {
+      if (ctrl.id === "read_bedroom" || (ctrl.kind === "kernel_interact" && !this.canInteract(ctrl.objectId || ""))) return;
       const baseLabel = localizeText(ctrl.label, "操作");
       if (ctrl.kind === "toggle" && ctrl.key) {
         const isOn = Boolean(this.roomProps[ctrl.key]);
@@ -4588,6 +4602,7 @@ export class WorldStageController {
           this.renderStageOnly();
           this.renderControls();
         } else if (ctrl.kind === "kernel_interact" && ctrl.objectId) {
+          if (!this.canInteract(ctrl.objectId)) return;
           if (this.isAtoriSleeping()) {
             this.callbacks.onNotify?.("Atori 正在安睡中，入睡期间不可操作角色哦 ~");
             return;

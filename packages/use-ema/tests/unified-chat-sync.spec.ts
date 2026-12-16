@@ -1,3 +1,4 @@
+import { mockBoundedPenguin } from "./budget-fixture.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -6,25 +7,34 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   DEFAULT_QUIET_POLICY,
   EmaActivityStore,
+  EmaBudgetLedger,
+  emptyMetrics,
   ensureEmaGlobalConfig,
   getLocalTimeParts,
   loadOrCreateCognitiveState,
   saveCognitiveState,
 } from "@prism-shadow/EverMemoryArchive";
 import {
+  COMMITMENT_URGENCY_RE,
+  buildCompanionChatPrompt,
   buildUnifiedCompanionContext,
+  canAffordTrackedProviderCall,
   closeAllKernelStores,
   createCompanionActivityScheduler,
+  createCompanionMicroDreamCoordinator,
   createPersona,
   createUseEmaRoutes,
+  dispatchWorldDeferElapsedToAgentSession,
   dispatchWorldIdleWakeupToAgentSession,
   dispatchWorldInputToAgentSession,
   getOrCreateKernelStore,
   getPersonaChatState,
   registerCompanionDreamNotifier,
+  resolveTrackedModelPricing,
   sendPersonaChatMessage,
   setDataRootOverride,
   setPersonasDirOverride,
+  sharedConversationFlowTracker,
   unregisterCompanionDreamNotifier,
 } from "../src/index.js";
 import { ensureRegisteredPenguinAgent } from "../src/services/chat-session.js";
@@ -42,6 +52,9 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
   let simulateDelayMs = 0;
   let nextReplyMode: "qq" | "web" | "idle" = "qq";
   let onMockIdleReply: (() => void) | null = null;
+  let customTaskResponder:
+    | ((promptText: string, sRes: http.ServerResponse) => void)
+    | null = null;
 
   beforeAll(async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ema-unified-chat-sync-"));
@@ -62,12 +75,7 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
-              providers: [
-                {
-                  id: "penguin-go",
-                  models: [{ id: "gemini-4-neon", name: "Gemini 4 Neon" }],
-                },
-              ],
+              models: [{ provider: "penguin-go", modelId: "gemini-4-neon", displayName: "Gemini 4 Neon" }],
             }),
           );
           return;
@@ -169,7 +177,9 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
           setTimeout(() => {
             activeTaskOrder.push(`end:${tag}`);
             sRes?.write('event: server_event\ndata: {"type":"task_state","state":"running"}\n\n');
-            if (isQqTask) {
+            if (customTaskResponder && sRes) {
+              customTaskResponder(promptText, sRes);
+            } else if (isQqTask) {
               const cmdJson = JSON.stringify({
                 command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:u1" --message "QQ收到啦"',
               });
@@ -483,6 +493,7 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
 
     // 3) Verify idle_wakeup injects <KernelRealityManifest>, <TodayPlan>, and <FulfilledCommitments>
     nextReplyMode = "idle";
+    mockBoundedPenguin("gemini-4-neon");
     await dispatchWorldIdleWakeupToAgentSession(
       "uni_atori",
       {
@@ -764,6 +775,7 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
       },
     } as any;
 
+    mockBoundedPenguin("gemini-4-neon");
     const scheduler = createCompanionActivityScheduler({
       personaId: "uni_proactive_gate",
       personasDir: cfg.personasDir,
@@ -865,6 +877,7 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
       },
     } as any;
 
+    mockBoundedPenguin("gemini-4-neon");
     const scheduler = createCompanionActivityScheduler({
       personaId: "uni_proactive_sym",
       personasDir: cfg.personasDir,
@@ -1076,5 +1089,551 @@ describe("Unified QQ & Web Studio Chat Sync (shared queue, session, context, D0,
       if (savedApiUrlForHeal !== undefined) process.env.PENGUIN_API_URL = savedApiUrlForHeal;
       await new Promise<void>((r) => fakeSrv.close(() => r()));
     }
+  });
+
+  it("S5 A02: injects controlled world kernel rules in buildCompanionChatPrompt and overwrites stale agent SKILL.md on version change", async () => {
+    fs.rmSync(path.join(tmpRoot, "server.lock"), { force: true });
+    const prompt = buildCompanionChatPrompt({
+      charName: "亚托莉",
+      history: [],
+      currentBatch: [
+        {
+          id: "m_a02",
+          world: "studio",
+          partId: "studio:chat:atori",
+          sender: { id: "player", name: "夏生" },
+          content: "好想吃三文鱼啊",
+          timestamp: Date.UTC(2026, 11, 15, 11, 0, 0),
+        },
+      ],
+      nowMs: Date.UTC(2026, 11, 15, 11, 0, 0),
+    });
+    expect(prompt).toContain("ema world kernel status");
+    expect(prompt).toContain("ema world kernel move");
+    expect(prompt).toContain("ema world kernel interact");
+    expect(prompt).toContain("factToken");
+    expect(prompt).toContain("<KnownWorldPlaces>");
+    expect(prompt).toContain("只聊聊/愿望");
+    expect(prompt).toContain("决定此刻立即去做");
+
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona(
+      { id: "s5_skill_sync", name: "技能同步测试", owner: "夏生" },
+      cfg.personasDir,
+      cfg,
+    );
+    const skillDst = path.join(
+      cfg.appDataDir,
+      "agents",
+      "ema_beta_s5_skill_sync",
+      "agent_state",
+      "skills",
+      "ema-beta-world",
+      "SKILL.md",
+    );
+    // Simulate older skill version on disk
+    fs.writeFileSync(skillDst, "---\nname: ema-beta-world\nversion: 2026.12.10.1\n---\nOLD_SKILL", "utf8");
+    await ensureRegisteredPenguinAgent(
+      "s5_skill_sync",
+      "技能同步测试",
+      cfg.personasDir,
+      cfg,
+      { dataRoot: tmpRoot },
+      "default_project",
+    );
+    const updatedSkill = fs.readFileSync(skillDst, "utf8");
+    expect(updatedSkill).not.toContain("OLD_SKILL");
+    expect(updatedSkill).toContain("2026.12.15.1");
+    expect(updatedSkill).toContain("ema world kernel move --place <placeId>");
+    expect(updatedSkill).toContain("<KnownWorldPlaces>");
+  });
+
+  it("S5 A05: blocks ungrounded salmon and cross-bubble/stage-bracket splits across Web Studio, QQ, defer, and idle exits with 0 extra LLM calls while preserving wishes/negations", async () => {
+    fs.rmSync(path.join(tmpRoot, "server.lock"), { force: true });
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona(
+      { id: "s5_exit_guard", name: "出口守卫亚托莉", owner: "夏生" },
+      cfg.personasDir,
+      cfg,
+    );
+    const personaDir = path.join(cfg.personasDir, "s5_exit_guard");
+
+    try {
+      // 1. No-source salmon claim in sendPersonaChatMessage -> blocked, safeFallbackText returned & persisted, 0 extra LLM calls
+      customTaskResponder = (_prompt, sRes) => {
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: {
+              type: "text",
+              role: "assistant",
+              text: "<OS>我去菜市场买了三文鱼</OS><Action>我刚刚去菜市场买了两条新鲜三文鱼回来！</Action>",
+            },
+          })}\n\n`,
+        );
+      };
+      const promptsBefore1 = capturedPrompts.length;
+      const salmonRes = await sendPersonaChatMessage(
+        "s5_exit_guard",
+        "今晚想吃三文鱼",
+        undefined,
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+      );
+      expect(capturedPrompts.length - promptsBefore1).toBe(1);
+      expect(salmonRes.reply.text).not.toContain("菜市场");
+      expect(salmonRes.reply.text).not.toContain("买了两条新鲜三文鱼");
+      expect(salmonRes.reply.text).toMatch(/还不清楚|还没/);
+      const persisted1 = fs.readFileSync(path.join(personaDir, "chat-session.json"), "utf8");
+      expect(persisted1).not.toContain("菜市场");
+      expect(persisted1).not.toContain("买了两条新鲜三文鱼");
+
+      // 2. Cross-bubble splitting in sendPersonaChatMessage -> blocked!
+      customTaskResponder = (_prompt, sRes) => {
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: {
+              type: "text",
+              role: "assistant",
+              text: "<OS>拆分气泡尝试</OS><Action><Bubble>我把短篇书</Bubble><Bubble>放到阳台了</Bubble></Action>",
+            },
+          })}\n\n`,
+        );
+      };
+      const promptsBefore2 = capturedPrompts.length;
+      const splitRes = await sendPersonaChatMessage(
+        "s5_exit_guard",
+        "书放哪了",
+        undefined,
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+      );
+      expect(capturedPrompts.length - promptsBefore2).toBe(1);
+      expect(splitRes.replies).toHaveLength(1);
+      expect(splitRes.reply.text).not.toContain("放到阳台");
+      const persisted2 = fs.readFileSync(path.join(personaDir, "chat-session.json"), "utf8");
+      expect(persisted2).not.toContain("放到阳台了");
+
+      // 3. Stage-bracket ungrounded claim in sendPersonaChatMessage -> blocked!
+      customTaskResponder = (_prompt, sRes) => {
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: {
+              type: "text",
+              role: "assistant",
+              text: "<OS>用舞台括号偷渡</OS><Action>（把短篇书放到阳台）好呀，一起看风景</Action>",
+            },
+          })}\n\n`,
+        );
+      };
+      const stageRes = await sendPersonaChatMessage(
+        "s5_exit_guard",
+        "看看书吧",
+        undefined,
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+      );
+      expect(stageRes.reply.action).toBeUndefined();
+      expect(stageRes.reply.text).not.toContain("好呀，一起看风景");
+      const persisted3 = fs.readFileSync(path.join(personaDir, "chat-session.json"), "utf8");
+      expect(persisted3).not.toContain("把短篇书放到阳台");
+
+      // 4. Valid wish & negation pass untouched (no false positives)
+      customTaskResponder = (_prompt, sRes) => {
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: {
+              type: "text",
+              role: "assistant",
+              text: "<OS>如实说不知道去哪买</OS><Action><Bubble>好想吃三文鱼啊，可惜还不知道哪里能买</Bubble><Bubble>我没买到三文鱼，今天也没有去菜市场</Bubble></Action>",
+            },
+          })}\n\n`,
+        );
+      };
+      const wishRes = await sendPersonaChatMessage(
+        "s5_exit_guard",
+        "买到三文鱼了吗",
+        undefined,
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+      );
+      expect(wishRes.replies).toHaveLength(2);
+      expect(wishRes.replies[0]!.text).toBe("好想吃三文鱼啊，可惜还不知道哪里能买");
+      expect(wishRes.replies[1]!.text).toBe("我没买到三文鱼，今天也没有去菜市场");
+
+      // 5. QQ dispatchWorldInputToAgentSession cross-bubble split -> blocked before chat-session.json and recentTurns/flow
+      customTaskResponder = (_prompt, sRes) => {
+        const c1 = JSON.stringify({
+          command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:u_s5" --message "我把短篇书"',
+        });
+        const c2 = JSON.stringify({
+          command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:u_s5" --message "放到阳台了"',
+        });
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: { type: "tool_call", id: "tc-s5-1", name: "exec_command", arguments: c1 },
+          })}\n\n`,
+        );
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: { type: "tool_call", id: "tc-s5-2", name: "exec_command", arguments: c2 },
+          })}\n\n`,
+        );
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: { type: "text", role: "assistant", text: "<OS>刚放到阳台</OS><Action>放好啦</Action>" },
+          })}\n\n`,
+        );
+      };
+      const promptsBeforeQq = capturedPrompts.length;
+      const qqRes = await dispatchWorldInputToAgentSession(
+        "s5_exit_guard",
+        [
+          {
+            id: "qq_s5_1",
+            world: "qqbot",
+            partId: "qqbot:c2c:u_s5",
+            sender: { id: "u_s5", name: "夏生" },
+            content: "短篇书放哪了？",
+            timestamp: Date.now(),
+          },
+        ],
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+      );
+      expect(capturedPrompts.length - promptsBeforeQq).toBe(1);
+      expect(qqRes.replyText).not.toContain("放好啦");
+      expect(qqRes.replyText).toMatch(/还没/);
+      const qqChatState = getPersonaChatState("s5_exit_guard", cfg.personasDir);
+      const lastQqMsg = qqChatState.messages[qqChatState.messages.length - 1]!;
+      expect(lastQqMsg.text).toMatch(/还没/);
+      expect(fs.readFileSync(path.join(personaDir, "chat-session.json"), "utf8")).not.toContain("我把短篇书");
+
+      // 6. dispatchWorldDeferElapsedToAgentSession -> blocked before chat-session.json
+      customTaskResponder = (_prompt, sRes) => {
+        const c = JSON.stringify({
+          command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:u_s5" --message "我刚去生鲜超市买到三文鱼啦"',
+        });
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: { type: "tool_call", id: "tc-s5-defer", name: "exec_command", arguments: c },
+          })}\n\n`,
+        );
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: { type: "text", role: "assistant", text: "<OS>买到了</OS><Action>买到啦</Action>" },
+          })}\n\n`,
+        );
+      };
+      const deferRes = await dispatchWorldDeferElapsedToAgentSession(
+        "s5_exit_guard",
+        { world: "qqbot", channelId: "qqbot:c2c:u_s5", waitedSeconds: 6 },
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+      );
+      expect(deferRes.replyText).not.toContain("生鲜超市");
+      expect(fs.readFileSync(path.join(personaDir, "chat-session.json"), "utf8")).not.toContain("生鲜超市");
+
+      // 7. dispatchWorldIdleWakeupToAgentSession -> blocked before chat-session.json and summary/replyText
+      customTaskResponder = (_prompt, sRes) => {
+        const c = JSON.stringify({
+          command: 'ema world post /world/qqbot/actions/message.post --channel "qqbot:c2c:u_s5" --proactive --message "刚才去菜市场逛了一圈"',
+        });
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: { type: "tool_call", id: "tc-s5-idle", name: "exec_command", arguments: c },
+          })}\n\n`,
+        );
+        sRes.write(
+          `data: ${JSON.stringify({
+            origin: [],
+            payload: { type: "text", role: "assistant", text: "<OS>逛菜市场</OS><Action>刚才去菜市场逛了一圈</Action>" },
+          })}\n\n`,
+        );
+      };
+      mockBoundedPenguin("gemini-4-neon");
+      const idleRes = await dispatchWorldIdleWakeupToAgentSession(
+        "s5_exit_guard",
+        {
+          nowMs: Date.now(),
+          localTimeText: "2026-12-15 15:00",
+          dayOfWeek: "周二",
+          targetWorld: "qqbot",
+          targetChannelId: "qqbot:c2c:u_s5",
+          targetScope: "qqbot:c2c:u_s5",
+          hoursSinceLastUserMessage: 2,
+          canPostProactive: true,
+          policyReason: "ok",
+          dueOpenLoops: [],
+          upcomingOpenLoops: [],
+          preview: false,
+        },
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot } },
+      );
+      expect(idleRes.replyText).not.toContain("菜市场");
+      expect(idleRes.summary).not.toContain("菜市场");
+      const idleChatState = getPersonaChatState("s5_exit_guard", cfg.personasDir);
+      expect(idleChatState.messages[idleChatState.messages.length - 1]!.text).toMatch(/还不清楚|还没/);
+      expect(fs.readFileSync(path.join(personaDir, "chat-session.json"), "utf8")).not.toContain("逛了一圈");
+      // Verify flow tracker did NOT record rejected texts
+      expect(sharedConversationFlowTracker.getSnapshot("qqbot", "qqbot:c2c:u_s5", Date.now()).mode).not.toBe("AMBIENT");
+    } finally {
+      customTaskResponder = null;
+    }
+  });
+
+  it("S5 A05: COMMITMENT_URGENCY_RE covers same-day intents, D0 does not promote wishes to daily_plans, and admits grounded same-day commitment", async () => {
+    expect(COMMITMENT_URGENCY_RE.test("今天下午去阳台吹风")).toBe(true);
+    expect(COMMITMENT_URGENCY_RE.test("一会儿去看看")).toBe(true);
+
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona(
+      { id: "s5_d0_admit", name: "D0准入亚托莉", owner: "夏生" },
+      cfg.personasDir,
+      cfg,
+    );
+    const personaDir = path.join(cfg.personasDir, "s5_d0_admit");
+    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
+    const actStore = new EmaActivityStore(activitiesDbPath);
+    const kStore = getOrCreateKernelStore(cfg);
+    const nowMs = Date.now();
+    const dayDate = getLocalTimeParts(nowMs, DEFAULT_QUIET_POLICY.timeZone).localTimeText.slice(0, 10);
+
+    try {
+      const coord = createCompanionMicroDreamCoordinator({
+        personaId: "s5_d0_admit",
+        personasDir: cfg.personasDir,
+        globalCfg: cfg,
+        runtime: { dataRoot: tmpRoot },
+        activityStore: actStore,
+      });
+
+      const engine = (coord as any).engine;
+      let mode: "wish" | "balcony" = "wish";
+      engine.client.readRouteSessionTurns = async (_agentId: string, sid: string) => ({
+        sessionId: sid,
+        turns: [
+          mode === "wish"
+            ? {
+                turnIndex: 1,
+                traceOrdinal: 1,
+                turnId: "t_wish_1",
+                timestamp: new Date(nowMs).toISOString(),
+                sender: "夏生",
+                channel: "qqbot:c2c:u_d0",
+                inputText: "今天好想吃三文鱼",
+                latentOS: "记下愿望",
+                actionText: "我也不知道哪里能买到三文鱼",
+                turnSource: "user_inbound",
+              }
+            : {
+                turnIndex: 2,
+                traceOrdinal: 2,
+                turnId: "t_balcony_2",
+                timestamp: new Date(nowMs + 1000).toISOString(),
+                sender: "夏生",
+                channel: "qqbot:c2c:u_d0",
+                inputText: "今天去阳台吹吹风吧",
+                latentOS: "记下今天去阳台",
+                actionText: "好呀，今天去阳台吹吹风",
+                turnSource: "user_inbound",
+              },
+        ],
+      });
+      engine.client.complete = async () => ({
+        text: JSON.stringify(
+          mode === "wish"
+            ? {
+                title: "想吃三文鱼",
+                summary: "聊起想吃三文鱼的愿望，但没有购买来源。",
+                innerOSArc: "记下愿望",
+                keyFacts: ["聊过想吃三文鱼"],
+                openLoops: [
+                  {
+                    title: "去菜市场买三文鱼",
+                    summary: "想买三文鱼",
+                    loopKind: "action_commitment",
+                    dayOffset: 0,
+                    placeHint: "菜市场",
+                    commitmentSpec: {
+                      obligationKind: "acquire",
+                      targetLocationId: "菜市场",
+                      targetItemId: "item:salmon",
+                      requiredEffects: [{ kind: "item_acquired", itemId: "item:salmon" }],
+                    },
+                  },
+                ],
+                resolvedLoopIds: [],
+              }
+            : {
+                title: "今日阳台吹风之约",
+                summary: "约定今天去阳台吹风。",
+                innerOSArc: "开心期待",
+                keyFacts: ["今天去阳台吹风"],
+                openLoops: [
+                  {
+                    title: "今天去阳台吹风",
+                    summary: "按约定去阳台吹风",
+                    loopKind: "action_commitment",
+                    dayOffset: 0,
+                    placeHint: "balcony",
+                    actionHint: "阳台吹风",
+                    notifyOnComplete: true,
+                    dedupKey: "today-balcony-breeze",
+                    commitmentSpec: {
+                      obligationKind: "visit",
+                      requiredActionId: "interact:obj:rattan-chair",
+                      targetLocationId: "balcony",
+                      requiredEffects: [{ kind: "moved_to", targetId: "balcony", locationId: "balcony" }],
+                    },
+                  },
+                ],
+                resolvedLoopIds: [],
+              },
+        ),
+        thinking: "",
+        sessionId: "d0-mock",
+        metrics: emptyMetrics(),
+      });
+
+      const state = (coord as any).state;
+
+      // 1. Wish -> zero openLoops, zero daily_plans, never falls back to stroll!
+      mode = "wish";
+      const wishRun = await engine.runMicroDreamD0(state, { routeSessionId: "sess-d0-admit" });
+      expect(wishRun.status).toBe("committed");
+      expect(actStore.listOpenLoops({ world: "qqbot", channelId: "qqbot:c2c:u_d0" })).toHaveLength(0);
+      expect(kStore.getDailyPlan("s5_d0_admit", dayDate)).toBeNull();
+
+      // 2. Grounded same-day commitment -> admitted into daily_plans via admitSameDayActionCommitment!
+      mode = "balcony";
+      const balconyRun = await engine.runMicroDreamD0(state, { routeSessionId: "sess-d0-admit" });
+      expect(balconyRun.status).toBe("committed");
+      const loops = actStore.listOpenLoops({ world: "qqbot", channelId: "qqbot:c2c:u_d0" });
+      expect(loops).toHaveLength(1);
+      const plan = kStore.getDailyPlan("s5_d0_admit", dayDate);
+      expect(plan).not.toBeNull();
+      expect(plan!.items.some((it) => it.commitmentId === loops[0]!.id && it.placeId === "balcony")).toBe(true);
+      coord.dispose();
+    } finally {
+      actStore.dispose();
+    }
+  });
+
+  it("P1-4: canAffordTrackedProviderCall fails closed on unknown model pricing or uncomputable WRC and blocks provider calls", async () => {
+    fs.rmSync(path.join(tmpRoot, "server.lock"), { force: true });
+    const cfg = ensureEmaGlobalConfig({ dataRoot: tmpRoot });
+    createPersona(
+      { id: "s5_budget_gate", name: "预算门禁测试", owner: "夏生" },
+      cfg.personasDir,
+      cfg,
+    );
+
+    // 1. Known models pass pricing resolution & pre-flight gate
+    expect(resolveTrackedModelPricing("gemini-4-neon").priceKnown).toBe(true);
+    expect(resolveTrackedModelPricing("gemini-3.8-flash").priceKnown).toBe(true);
+    expect(resolveTrackedModelPricing("unknown-model-xyz").priceKnown).toBe(false);
+
+    const knownGate = canAffordTrackedProviderCall({
+      personaId: "s5_budget_gate",
+      personasDir: cfg.personasDir,
+      provider: "penguin-go",
+      modelId: "gemini-4-neon",
+      track: "essential",
+    });
+    expect(knownGate.allowed).toBe(true);
+    expect(knownGate.priceKnown).toBe(true);
+    expect(knownGate.wrcComputable).toBe(true);
+
+    // 2. Unknown model pricing fails closed
+    const unknownGate = canAffordTrackedProviderCall({
+      personaId: "s5_budget_gate",
+      personasDir: cfg.personasDir,
+      provider: "custom",
+      modelId: "unpriced-mystery-model",
+      track: "essential",
+    });
+    expect(unknownGate.allowed).toBe(false);
+    expect(unknownGate.priceKnown).toBe(false);
+    expect(unknownGate.wrcComputable).toBe(false);
+    expect(unknownGate.reasonCode).toBe("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+
+    // 3. Explicit priceKnown=false or non-computable tokens fail closed
+    const explicitUnknown = canAffordTrackedProviderCall({
+      personaId: "s5_budget_gate",
+      personasDir: cfg.personasDir,
+      modelId: "gemini-3.8-flash",
+      priceKnown: false,
+    });
+    expect(explicitUnknown.allowed).toBe(false);
+    expect(explicitUnknown.priceKnown).toBe(false);
+
+    const uncomputableWrc = canAffordTrackedProviderCall({
+      personaId: "s5_budget_gate",
+      personasDir: cfg.personasDir,
+      modelId: "gemini-3.8-flash",
+      estimatedPromptTokens: Number.NaN,
+    });
+    expect(uncomputableWrc.allowed).toBe(false);
+    expect(uncomputableWrc.wrcComputable).toBe(false);
+    expect(uncomputableWrc.reasonCode).toBe("BUDGET_WRC_NOT_COMPUTABLE_FAIL_CLOSED");
+
+    // 4. Leisure cap exhaustion blocks leisure tracked call
+    const memLedger = new EmaBudgetLedger(":memory:");
+    try {
+      const cappedGate = canAffordTrackedProviderCall({
+        personaId: "s5_budget_gate",
+        personasDir: cfg.personasDir,
+        modelId: "gemini-4-argon",
+        track: "leisure",
+        category: "world_proactive",
+        policy: { leisureDailyCapUsd: 0 },
+        ledger: memLedger,
+      });
+      expect(cappedGate.allowed).toBe(false);
+      expect(cappedGate.reasonCode).toContain("BUDGET_GATE_DENIED:leisure_daily_cap_reached");
+    } finally {
+      memLedger.close();
+    }
+
+    // 5. sendPersonaChatMessage & dispatchWorldInputToAgentSession block unknown model BEFORE invoking provider
+    const promptsBefore = capturedPrompts.length;
+    await expect(
+      sendPersonaChatMessage(
+        "s5_budget_gate",
+        "你好",
+        undefined,
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot }, provider: "custom", modelId: "unknown-model-xyz" },
+      ),
+    ).rejects.toThrow(/BUDGET_PRICE_UNKNOWN_FAIL_CLOSED/);
+    await expect(
+      dispatchWorldInputToAgentSession(
+        "s5_budget_gate",
+        [
+          {
+            id: "m_budget_1",
+            world: "qqbot",
+            partId: "qqbot:c2c:u_b",
+            sender: { id: "u_b", name: "夏生" },
+            content: "在吗",
+            timestamp: Date.now(),
+          },
+        ],
+        cfg.personasDir,
+        { globalCfg: cfg, runtime: { dataRoot: tmpRoot }, provider: "custom", modelId: "unknown-model-xyz" },
+      ),
+    ).rejects.toThrow(/BUDGET_PRICE_UNKNOWN_FAIL_CLOSED/);
+    expect(capturedPrompts.length).toBe(promptsBefore);
   });
 });

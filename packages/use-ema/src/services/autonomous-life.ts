@@ -1,7 +1,9 @@
+import { createBoundedTextHost } from "./bounded-text-transport.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import {
   PenguinServerLLMClient,
   DEFAULT_QUIET_POLICY,
@@ -35,6 +37,12 @@ import {
   type ProactiveCandidateRecord,
   type ProactiveIntent,
   type SharedWorldHub,
+  matchCommitmentRequiredEffects,
+  validateOutboundRealityClaims,
+  type AvailablePlanWindow,
+  type CommitmentSpec,
+  type DailyPlanItem,
+  type EffectEvidence,
   type OpenLoopRecord,
   type WorldObject,
   type WorldPlace,
@@ -50,7 +58,14 @@ import {
   type WorkbenchHost,
 } from "../shared.js";
 import { getOrCreateKernelStore } from "../routes/kernel-world.js";
-import { recordSessionBudgetSpend } from "./budget-ledger.js";
+import {
+  AUTONOMOUS_TEXT_DELTA,
+  assertBoundedTextRunner,
+  autonomousTextRoute,
+  liveSubmissionPolicy, canAffordTrackedProviderCall,
+  getOrCreateBudgetLedgerForPersona,
+  type AutonomousTextResult,
+} from "./budget-ledger.js";
 import {
   ensureRegisteredPenguinAgent,
   getPersonaChatState,
@@ -58,7 +73,13 @@ import {
   writeChatSessionAtomic,
 } from "./chat-session.js";
 import { resolveEffectivePersonaLightModel, resolvePenguinServerConnection } from "./model-catalog.js";
-import { getPersona } from "./persona-store.js";
+import { getPersona, getPersonaModelConfig } from "./persona-store.js";
+import {
+  applyReadingChoice,
+  readingView,
+  scheduledReadingStep,
+  type ReadingChoice,
+} from "./reading-continuity.js";
 import {
   deliverProactiveIntentToWorld,
   getActiveActivityScheduler,
@@ -70,6 +91,8 @@ export interface AutonomousWorldChoiceInput {
   actionId: string;
   targetLocationId?: string;
   targetObjectId?: string;
+  targetItemId?: string;
+  targetContainerId?: string;
   goalId?: string;
   note?: string;
 }
@@ -158,113 +181,342 @@ function resolveEffectiveConfig(options?: {
   };
 }
 
-function buildL2ActorPolicyPrompt(options: {
-  charName: string;
-  manifestXml: string;
-  allowedTransitions: ReadonlyArray<AllowedTransition>;
-}): string {
-  const transitionsText = options.allowedTransitions
-    .map((t) => {
-      const targetPart = t.targetLocationId
-        ? ` targetLocationId="${t.targetLocationId}"`
-        : t.targetObjectId
-          ? ` targetObjectId="${t.targetObjectId}"`
-          : "";
-      return `- actionId="${t.actionId}" (${t.kind}${targetPart}): ${t.label}`;
-    })
-    .join("\n");
+type L2Choice = AllowedTransition | ReadingChoice;
 
+type L2Option = {
+  letter: string;
+  number: string;
+  label: string;
+  transition: L2Choice;
+};
+
+function optionLetter(position: number): string {
+  let letter = "";
+  for (let n = position; n > 0; n = Math.floor((n - 1) / 26)) {
+    letter = String.fromCharCode(65 + ((n - 1) % 26)) + letter;
+  }
+  return letter;
+}
+
+// The short names are local to this one kernel opportunity. Keep the entire server
+// option, including its targets and versions, even if several options share an actionId.
+export const MAX_L2_MENU_OPTIONS = 16;
+
+function isReadingOrLampUse(t: AllowedTransition): boolean {
+  return (
+    t.actionId.startsWith("use:read:") ||
+    t.actionId.startsWith("use:turn_on:") ||
+    t.actionId.startsWith("use:turn_off:")
+  );
+}
+
+/**
+ * Derive the bounded, non-redundant L2 actor menu from a full kernel snapshot.
+ * Preserves the exact server-authored transition/reading objects so selection
+ * revalidation and submitIntent verification stay 100% consistent.
+ */
+export function selectBoundedL2Choices(
+  snapshot: KernelSnapshot,
+  readingChoices: readonly ReadingChoice[],
+  maxOptions = MAX_L2_MENU_OPTIONS,
+): L2Choice[] {
+  const transitions = snapshot.opportunity.allowedTransitions;
+  const boundLimit = Math.max(1, maxOptions);
+  const rest = transitions.filter((t) => t.kind === "rest");
+  const noAction = transitions.filter((t) => t.kind === "no_action");
+  const reserved: L2Choice[] = [...rest, ...noAction];
+
+  const hasConcreteRead = transitions.some((t) => t.actionId.startsWith("use:read:"));
+  const itemsWithAction = new Set(
+    transitions
+      .filter((t) => (t.kind === "use" || t.kind === "take" || t.kind === "place") && t.targetItemId)
+      .map((t) => t.targetItemId!),
+  );
+  const containerKindById = new Map(
+    (snapshot.authorizedContainers ?? []).map((c) => [c.containerId, c.containerKind]),
+  );
+
+  const primaryUses: AllowedTransition[] = [];
+  const otherUses: AllowedTransition[] = [];
+  const moves: AllowedTransition[] = [];
+  const hiddenContainerObserves: AllowedTransition[] = [];
+  const surfaceObserves: AllowedTransition[] = [];
+  const itemObserves: AllowedTransition[] = [];
+  const places: AllowedTransition[] = [];
+  const takes: AllowedTransition[] = [];
+  const activities: AllowedTransition[] = [];
+  const interacts: AllowedTransition[] = [];
+  const evolves: AllowedTransition[] = [];
+
+  for (const t of transitions) {
+    if (t.kind === "rest" || t.kind === "no_action") continue;
+    if (t.actionId === "action:wake_up" && snapshot.presence.posture !== "sleeping") continue;
+    if (t.actionId === "action:read_book" && hasConcreteRead) continue;
+    if (t.kind === "observe") {
+      if (t.targetItemId) {
+        if (!itemsWithAction.has(t.targetItemId)) itemObserves.push(t);
+        continue;
+      }
+      if (t.targetContainerId) {
+        if (containerKindById.get(t.targetContainerId) === "container_object") {
+          hiddenContainerObserves.push(t);
+        } else {
+          surfaceObserves.push(t);
+        }
+        continue;
+      }
+    }
+    if (t.kind === "use") {
+      if (isReadingOrLampUse(t)) primaryUses.push(t);
+      else otherUses.push(t);
+    } else if (t.kind === "move") {
+      moves.push(t);
+    } else if (t.kind === "place") {
+      places.push(t);
+    } else if (t.kind === "take") {
+      takes.push(t);
+    } else if (t.kind === "activity") {
+      activities.push(t);
+    } else if (t.kind === "interact") {
+      interacts.push(t);
+    } else if (t.kind === "evolve") {
+      evolves.push(t);
+    }
+  }
+
+  // Round-robin placement options across held items so every held item keeps at least
+  // one placement target when carrying multiple items in multi-slot rooms.
+  const interleavedPlaces: AllowedTransition[] = [];
+  if (places.length > 0) {
+    const byItem = new Map<string, AllowedTransition[]>();
+    for (const p of places) {
+      const key = p.targetItemId ?? p.actionId;
+      const group = byItem.get(key);
+      if (group) group.push(p);
+      else byItem.set(key, [p]);
+    }
+    const groups = [...byItem.values()];
+    for (let depth = 0; interleavedPlaces.length < places.length; depth++) {
+      let pushed = false;
+      for (const group of groups) {
+        if (depth < group.length) {
+          interleavedPlaces.push(group[depth]!);
+          pushed = true;
+        }
+      }
+      if (!pushed) break;
+    }
+  }
+
+  const prioritized: L2Choice[] = [
+    ...readingChoices,
+    ...primaryUses,
+    ...moves,
+    ...otherUses,
+    ...hiddenContainerObserves,
+    ...interleavedPlaces,
+    ...takes,
+    ...itemObserves,
+    ...activities,
+    ...interacts,
+    ...evolves,
+    ...surfaceObserves,
+  ];
+
+  const keptReserved = reserved.slice(0, boundLimit);
+  const bodyCap = Math.max(0, boundLimit - keptReserved.length);
+  const seen = new Set<L2Choice>();
+  const body: L2Choice[] = [];
+  for (const choice of prioritized) {
+    if (body.length >= bodyCap) break;
+    if (seen.has(choice)) continue;
+    seen.add(choice);
+    body.push(choice);
+  }
+  return [...body, ...keptReserved];
+}
+
+function bindL2Options(transitions: readonly L2Choice[]): L2Option[] {
+  return transitions.map((transition, index) => ({
+    letter: optionLetter(index + 1),
+    number: String(index + 1),
+    label: transition.label.replace(/\s+/gu, " ").trim(),
+    transition,
+  }));
+}
+
+function buildL2ActorPolicyPrompt(
+  charName: string,
+  snapshot: KernelSnapshot,
+  options: readonly L2Option[],
+  readingLines: string[],
+): string {
+  const { currentLocation, activeGoals } = snapshot.opportunity;
   return [
-    `## L2 自主世界决策（仅限白名单动作）`,
-    `你是「${options.charName}」。现在处于无人对话的空闲自主时间，你可以决定自己在当前真实世界中的下一步行动，或选择休息/暂不行动。`,
-    ``,
-    options.manifestXml,
-    ``,
-    `### 允许执行的候选动作白名单（AllowedTransitions）`,
-    transitionsText,
-    ``,
-    `### 严格约束`,
-    `1. 只能从上方 AllowedTransitions 白名单中选择 1 至 2 个连续动作，严禁自造白名单之外的 actionId 或地点 ID。`,
-    `2. 若决定休息或暂不行动，请选择 "action:rest" 或 "action:no_action"。`,
-    `3. 若选择 interact:* 或 evolve:*，请在 note 中用简短自然中文描述你对该物件/角落的具体操作或变化（<= 60 字，勿包含内部 ID）。`,
-    `4. 严格只输出如下 JSON（不要输出解释文字或多余字段）：`,
-    `{"choices":[{"actionId":"...","targetLocationId":"...","note":"..."}]}`,
+    `你是「${charName}」，现在独自在「${currentLocation.name}」度过空闲时间。`,
+    `随身带着：${snapshot.heldItems?.map((it) => it.name).join("、") || "无"}`,
+    `在意的事：${
+      activeGoals
+        .slice(0, 5)
+        .map((g) => g.title)
+        .join("；") || "无"
+    }`,
+    `最近的经历：${
+      snapshot.recentEvents
+        .slice(0, 3)
+        .map((e) => e.summary)
+        .join("；") || "无"
+    }`,
+    ...readingLines,
+    `想法可以自由，下一步只从此刻能做的事里选一件：`,
+    ...options.map((o) => `${o.letter}/${o.number}. ${o.label}`),
+    `直接说字母、数字或完整选项名称就好，比如“我选 A”。也可以说“不选”。`,
   ].join("\n");
 }
 
-function parseModelAutonomousChoices(rawText: string): AutonomousWorldChoiceInput[] | null {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-
-  const candidates: string[] = [trimmed];
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch?.[1]) {
-    candidates.push(fenceMatch[1].trim());
+// Whole replies only. No extraction of commands, targets, notes or partial labels from prose.
+function parseModelAutonomousChoices(
+  rawText: string,
+  options: readonly L2Option[],
+): L2Choice | "abstain" | null {
+  const raw = rawText.trim();
+  const text = raw.replace(/[。.!！]$/u, "").trim();
+  if (!text || /[\r\n]/u.test(text)) return null;
+  if (/^(?:我)?(?:这次)?(?:暂时|先|暂)?(?:不选(?:择)?|不行动|跳过|什么也不做)(?:了|吧)?$/u.test(text)) {
+    return "abstain";
   }
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  const choice = text
+    .replace(/^(?:我想选|我选择|我选|我想|就选|选择|选项|选)\s*[:：]?\s*/u, "")
+    .replace(/吧$/u, "")
+    .trim();
+  if (!choice) return null;
+  const letter = /^[a-z]+$/i.test(choice) ? choice.toUpperCase() : null;
+  const matches = options.filter(
+    (o) =>
+      raw === o.label ||
+      text === o.label ||
+      choice === o.label ||
+      choice === `「${o.label}」` ||
+      choice === `“${o.label}”` ||
+      letter === o.letter ||
+      choice === o.number ||
+      choice === `${o.letter}/${o.number}` ||
+      choice === `第${o.number}个`,
+  );
+  return matches.length === 1 ? matches[0]!.transition : null;
+}
+
+function matchExplicitChoice(
+  choice: AutonomousWorldChoiceInput,
+  options: readonly AllowedTransition[],
+): AllowedTransition | null {
+  if (!choice || typeof choice.actionId !== "string") return null;
+  const keys = ["targetLocationId", "targetObjectId", "targetItemId", "targetContainerId"] as const;
+  const matches = options.filter(
+    (intent) =>
+      intent.actionId === choice.actionId.trim() &&
+      keys.every(
+        (key) =>
+          choice[key] === undefined ||
+          (typeof choice[key] === "string" && choice[key].trim() === intent[key]),
+      ),
+  );
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+/** All autonomous text, including social idle wakeups, passes this boundary.
+ * The task counter is charged first. There is no await between the monetary
+ * decision and the commit. The final kernel check starts dispatch synchronously
+ * under its write lock, without holding a transaction across an await. */
+export async function runBudgetedAutonomousText<T extends AutonomousTextResult>(options: {
+  safeId: string;
+  personasDir: string;
+  effectiveCfg: EmaGlobalConfig;
+  naturalKey: string;
+  summary: string;
+  world: string;
+  route: ReturnType<typeof autonomousTextRoute>;
+  fence: TextFence;
+}, execute: (gate: TextSubmission) => Promise<T>): Promise<T> {
+  const { safeId, personasDir, effectiveCfg, naturalKey, summary, world, route } = options;
+  const { provider, modelId, maxInputTokens, maxOutputTokens, costMicros } = route;
+  const policy = liveSubmissionPolicy(effectiveCfg, personasDir);
+  const ledger = getOrCreateBudgetLedgerForPersona(safeId, personasDir);
+  if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");
+  const preflight = canAffordTrackedProviderCall({
+    personaId: safeId, personasDir, ledger, policy, provider, modelId,
+    track: "leisure", category: "world_proactive",
+    estimatedPromptTokens: maxInputTokens, estimatedResponseTokens: maxOutputTokens,
+  });
+  if (!preflight.allowed) throw new Error(preflight.reasonCode);
+  // The preflight is NOT authority to execute. Recheck under BEGIN IMMEDIATE.
+  const maxCostMicros = costMicros(maxInputTokens, maxOutputTokens);
+  const { dayStartMs, dayEndMs } = getLocalTimeParts(ledger.now(), policy.timeZone);
+  const hold = ledger.reserveAutonomousText({
+    attemptKey: naturalKey, provider, model: modelId, world, summary, policy,
+    maxCostMicros, readPolicy: () => liveSubmissionPolicy(effectiveCfg, personasDir),
+  });
+  if (!hold.allow || !hold.reservationId) throw new Error(`BUDGET_GATE_DENIED:${hold.reason}`);
+  const store = getOrCreateKernelStore(effectiveCfg);
+  const fence = { ...options.fence, spendDayStartMs: dayStartMs, spendDayEndMs: dayEndMs };
+  const marker = path.join(getAgentStateDir(safeId, effectiveCfg), ".ema_disabled");
+  let submitted = false;
+  const gate: TextSubmission = {
+    check: () => store.withAutonomousTextSubmission(fence, () => {
+      if (fs.existsSync(marker)) throw new Error("ACTOR_DISABLED_FAIL_CLOSED");
+    }),
+    submit: send => store.withAutonomousTextSubmission(fence, () => {
+      if (submitted || fs.existsSync(marker)) throw new Error("EXECUTION_GUARD_BLOCKED: INVALID_SUBMISSION");
+      // A switch/cap edit during session setup must take effect before POST.
+      const live = liveSubmissionPolicy(effectiveCfg, personasDir);
+      if (JSON.stringify(live) !== JSON.stringify(policy) || !live.modelCallsEnabled) {
+        throw new Error("BUDGET_POLICY_CHANGED_FAIL_CLOSED");
+      }
+      submitted = true;
+      return send();
+    }),
+  };
+  gate.check();
+  const result = await execute(gate);
+  if (!submitted) throw new Error("EXECUTION_GUARD_BLOCKED: MISSING_SUBMISSION_FENCE");
+  if ((result.provider && result.provider !== provider) || (result.modelId && result.modelId !== modelId)) {
+    throw new Error("BUDGET_MODEL_MISMATCH_FAIL_CLOSED");
   }
-
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      const rawChoices = (parsed as { choices?: unknown }).choices;
-      if (!Array.isArray(rawChoices) || rawChoices.length === 0) continue;
-
-      const out: AutonomousWorldChoiceInput[] = [];
-      let valid = true;
-      for (const item of rawChoices.slice(0, 2)) {
-        if (!item || typeof item !== "object" || Array.isArray(item)) {
-          valid = false;
-          break;
-        }
-        const rec = item as Record<string, unknown>;
-        if (typeof rec.actionId !== "string" || !rec.actionId.trim()) {
-          valid = false;
-          break;
-        }
-        out.push({
-          actionId: rec.actionId.trim(),
-          ...(typeof rec.targetLocationId === "string" && rec.targetLocationId.trim()
-            ? { targetLocationId: rec.targetLocationId.trim() }
-            : {}),
-          ...(typeof rec.targetObjectId === "string" && rec.targetObjectId.trim()
-            ? { targetObjectId: rec.targetObjectId.trim() }
-            : {}),
-          ...(typeof rec.goalId === "string" && rec.goalId.trim()
-            ? { goalId: rec.goalId.trim() }
-            : {}),
-          ...(typeof rec.note === "string" && rec.note.trim() ? { note: rec.note.trim() } : {}),
-        });
-      }
-      if (valid && out.length > 0) {
-        return out;
-      }
-    } catch {
-      // try next candidate
+  if (result.finalUsage) {
+    const { inputTokens, outputTokens, costUsd } = result.finalUsage;
+    if (!Number.isSafeInteger(inputTokens) || inputTokens <= 0 || !Number.isSafeInteger(outputTokens) ||
+        outputTokens < 0 || !Number.isFinite(costUsd) || costUsd <= 0) {
+      throw new Error("BUDGET_INVALID_USAGE_FAIL_CLOSED");
     }
+    const actualMicros = Math.max(Math.ceil(costUsd * 1_000_000), costMicros(inputTokens, outputTokens));
+    const breach = inputTokens > maxInputTokens || outputTokens > maxOutputTokens || actualMicros > maxCostMicros;
+    // Never refund a contract breach. Record a larger confirmed charge in full.
+    ledger.settleAutonomousText(hold.reservationId, {
+      costMicros: breach ? Math.max(maxCostMicros, actualMicros) : actualMicros,
+      promptTokens: inputTokens, responseTokens: outputTokens,
+    });
+    if (breach) throw new Error("BUDGET_BOUND_VIOLATION");
   }
-  return null;
+  return result;
 }
 
 async function runHostPrompt(
+  run: NonNullable<WorkbenchHost["run"]>,
   host: WorkbenchHost,
   agentId: string,
   prompt: string,
-): Promise<string> {
-  if (!host.createSession || !host.run || !host.sessionResult) {
+  gate: TextSubmission,
+): Promise<AutonomousTextResult> {
+  if (!host.createSession || !host.sessionResult) {
     throw new Error("WorkbenchHost does not support session execution.");
   }
   const created = await host.createSession({ agentId });
-  await host.run(created.sessionId, [{ text: prompt }]);
+  await gate.submit(() => run.call(host, created.sessionId, [{ text: prompt }]));
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
     const res = await host.sessionResult(created.sessionId);
     if (res.status === "completed") {
-      return res.text || "";
+      return res;
     }
     if (res.status === "failed") {
       throw new Error(res.error || "Host session failed.");
@@ -274,120 +526,79 @@ async function runHostPrompt(
   throw new Error("Host session timed out waiting for completion.");
 }
 
+/** Resolve the exact bounded function before debiting any task counters. Keep
+ * the same function through admission, registration and final dispatch. */
+async function prepareActorText(safeId: string, personasDir: string, options: {
+  host?: WorkbenchHost; runtime?: UseEmaRuntimeOptions;
+  provider?: string; modelId?: string; projectId?: string;
+}) {
+  const { runtime, projectId = "default_project" } = options;
+  const host = createBoundedTextHost(runtime?.boundedText && {
+    enabled: runtime.boundedText.enabled, personaId: safeId, endpoint: runtime.boundedText.endpoint,
+  }) ?? options.host;
+  const override = options.provider !== undefined || options.modelId !== undefined;
+  if (host) {
+    const run = host.run;
+    if (!host.createSession || !run || !host.sessionResult) throw new Error("BUDGET_UNSUPPORTED_HOST_FAIL_CLOSED");
+    const configured = getPersonaModelConfig(safeId, personasDir);
+    const route = autonomousTextRoute(run,
+      override ? options.provider : configured?.lightProvider,
+      override ? options.modelId : configured?.lightModelId,
+      true,
+    );
+    return { kind: "host" as const, route, host, run };
+  }
+  const { baseUrl, token } = resolvePenguinServerConnection(runtime?.dataRoot ?? getDataRootOverride() ?? undefined);
+  const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
+  const run = client.runInPersistentSession;
+  if (!override) assertBoundedTextRunner(run);
+  const resolved = override ? options : await resolveEffectivePersonaLightModel(safeId, personasDir, runtime, projectId);
+  const route = autonomousTextRoute(run, resolved.provider, resolved.modelId);
+  return { kind: "penguin" as const, route, run, client };
+}
+
+type PreparedText = Awaited<ReturnType<typeof prepareActorText>>;
+type TextFence = Omit<Parameters<ReturnType<typeof getOrCreateKernelStore>["withAutonomousTextSubmission"]>[0],
+  "spendDayStartMs" | "spendDayEndMs">;
+type TextSubmission = {
+  check: () => void;
+  submit: <T>(send: () => Promise<T>) => Promise<T>;
+};
+
 async function invokeActorSessionText(options: {
   safeId: string;
   charName: string;
   personasDir: string;
   effectiveCfg: EmaGlobalConfig;
   runtime?: UseEmaRuntimeOptions;
-  host?: WorkbenchHost;
-  provider?: string;
-  modelId?: string;
   projectId?: string;
   prompt: string;
   sessionTitle: string;
-  budgetTrack: "essential" | "leisure";
+  naturalKey: string;
   budgetSummary: string;
+  prepared: PreparedText;
+  fence: TextFence;
 }): Promise<{ text: string; provider?: string; modelId?: string }> {
-  const {
-    safeId,
-    charName,
-    personasDir,
-    effectiveCfg,
-    runtime,
-    host,
-    projectId = "default_project",
-    prompt,
-    sessionTitle,
-    budgetTrack,
-    budgetSummary,
-  } = options;
+  const { safeId, charName, personasDir, effectiveCfg, runtime, projectId = "default_project",
+    prompt, sessionTitle, naturalKey, budgetSummary, prepared, fence } = options;
   const chat = getPersonaChatState(safeId, personasDir);
-
-  if (host?.createSession && host?.run && host?.sessionResult) {
-    const text = await runHostPrompt(host, chat.agentId, prompt);
-    recordSessionBudgetSpend({
-      personaId: safeId,
-      personasDir,
-      track: budgetTrack,
-      category: "world_proactive",
-      world: "qqbot",
-      provider: options.provider,
-      model: options.modelId,
-      summary: budgetSummary,
-      trigger: "idle_wakeup",
+  const { route } = prepared;
+  const budget = { safeId, personasDir, effectiveCfg, naturalKey, summary: budgetSummary, world: "qqbot", route, fence };
+  if (prepared.kind === "host") {
+    const result = await runBudgetedAutonomousText(budget, gate =>
+      runHostPrompt(prepared.run, prepared.host, chat.agentId, prompt, gate));
+    return { text: result.text || "", provider: route.provider, modelId: route.modelId };
+  }
+  return runBudgetedAutonomousText(budget, async gate => {
+    await ensureRegisteredPenguinAgent(safeId, charName, personasDir, effectiveCfg, runtime, projectId);
+    gate.check();
+    // Autonomous tasks never inherit a live chat session or its permissions.
+    return prepared.run.call(prepared.client, prompt, {
+      sessionId: undefined, agentId: chat.agentId, projectId, provider: route.provider, modelId: route.modelId,
+      approvalMode: "deny-all", thinkingLevel: "low", title: sessionTitle, submitTask: gate.submit,
     });
-    return { text, provider: options.provider, modelId: options.modelId };
-  }
-
-  await ensureRegisteredPenguinAgent(
-    safeId,
-    charName,
-    personasDir,
-    effectiveCfg,
-    runtime,
-    projectId,
-  );
-  const { baseUrl, token } = resolvePenguinServerConnection(runtime?.dataRoot ?? getDataRootOverride() ?? undefined);
-
-  const resolvedModel = await resolveEffectivePersonaLightModel(
-    safeId,
-    personasDir,
-    runtime,
-    projectId,
-    { provider: options.provider, modelId: options.modelId },
-  );
-  let provider = resolvedModel.provider;
-  let modelId = resolvedModel.modelId;
-
-  const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
-  const res = await client.runInPersistentSession(prompt, {
-    sessionId: undefined,
-    agentId: chat.agentId,
-    projectId,
-    provider,
-    modelId,
-    approvalMode: "deny-all",
-    thinkingLevel: "low",
-    title: sessionTitle,
   });
-
-  if (res.provider && res.modelId) {
-    provider = res.provider;
-    modelId = res.modelId;
-  }
-
-  // Keep autonomous/proactive task sessions isolated from chat.worldRouteSessionId so live QQ/Studio turns never collide (409) or inherit deny-all.
-
-  recordSessionBudgetSpend({
-    personaId: safeId,
-    personasDir,
-    track: budgetTrack,
-    category: "world_proactive",
-    world: "qqbot",
-    provider,
-    model: modelId,
-    metrics: {
-      promptTokens: res.metrics?.promptTokens,
-      cachedTokens: res.metrics?.cachedTokens,
-      responseTokens: res.metrics?.responseTokens,
-      costUsd: res.metrics?.costUsd,
-    },
-    summary: budgetSummary,
-    trigger: "idle_wakeup",
-  });
-
-  return { text: res.text || "", provider, modelId };
 }
-
-/**
- * L2 Autonomous World Cycle:
- * Computes a deterministic DecisionOpportunity, optionally asks the persona's Penguin Agent
- * Session to choose 1–2 allowed transitions (or executes `explicitChoices` in deterministic tests),
- * validates every choice against `AllowedTransitionSet`, and applies them sequentially via
- * `kernelStore.submitIntent`.
- */
-
 
 export interface LifeRhythmConfig {
   enabled: boolean;
@@ -525,13 +736,15 @@ export function performDeterministicLifeStep(
     return { ok: false, reason: "QUIET_HOURS_ACTIVE", snapshot: store.getSnapshot(safeId) };
   }
 
-  const opp = store.computeDecisionOpportunity(safeId);
-  const recentSummaries = new Set(
-    store
-      .getSnapshot(safeId)
-      .recentEvents.slice(0, 3)
-      .map((e) => e.summary),
-  );
+  // Household activity is selected by the actor, never backfilled by a random
+  // action after an abstention, a pause, or a disabled/revoked invitation.
+  const snapshot = store.getSnapshot(safeId);
+  if (snapshot.readingContext || snapshot.proposals.some(p =>
+    p.suggestedActionId === "journey:balcony-reading" && nowMs - p.updatedAt < 86_400_000)) {
+    return { ok: false, reason: "awaiting_actor_choice", snapshot };
+  }
+  const opp = snapshot.opportunity;
+  const recentSummaries = new Set(snapshot.recentEvents.slice(0, 3).map((e) => e.summary));
   const rand = options.random ?? Math.random;
 
   const moveChoices = opp.allowedTransitions.filter((t) => t.kind === "move" && t.targetLocationId);
@@ -848,15 +1061,64 @@ function isPlanItemPairValid(
   return false;
 }
 
+const UNGROUNDED_ACQUIRE_HINT_RE =
+  /(买|购|菜市场|海鲜市场|生鲜市场|生鲜超市|水产|农贸|鱼摊|海鲜摊|三文鱼|鲜鱼|食材|大超市|超市|商场|便利店)/;
+
 function resolveCommitmentPlanAction(options: {
   store: ReturnType<typeof getOrCreateKernelStore>;
   personaId: string;
-  commitment: OpenLoopRecord;
+  commitment: Pick<
+    OpenLoopRecord,
+    "id" | "title" | "summary" | "placeHint" | "actionHint" | "commitmentSpecJson" | "verificationStatus"
+  >;
   places: ReadonlyArray<WorldPlace>;
   objects: ReadonlyArray<WorldObject>;
   customActions: ReadonlyArray<{ actionId: string; title: string; allowedLocations?: string[] }>;
 }): { placeId: string; actionId: string; candidatePlaces: WorldPlace[] } | null {
   const { store, personaId, commitment, places, objects, customActions } = options;
+  if (
+    commitment.verificationStatus === "unverifiable_legacy" ||
+    commitment.verificationStatus === "blocked"
+  ) {
+    return null;
+  }
+
+  const safePlaces = places.filter(
+    (p) =>
+      !p.isPrivate &&
+      p.placeId !== "private-storage" &&
+      !(p.scope === "residence" && p.ownerPersonaId && p.ownerPersonaId !== personaId),
+  );
+  const placesById = new Map(safePlaces.map((p) => [p.placeId, p]));
+  const objectsById = new Map(objects.map((o) => [o.objectId, o]));
+  const customActionsById = new Map(customActions.map((ca) => [ca.actionId, ca]));
+
+  if (commitment.commitmentSpecJson) {
+    try {
+      const spec = JSON.parse(commitment.commitmentSpecJson) as CommitmentSpec;
+      if (
+        !spec ||
+        spec.verificationStatus === "unverifiable_legacy" ||
+        spec.verificationStatus === "blocked" ||
+        spec.obligationKind === "acquire" ||
+        spec.obligationKind === "craft"
+      ) {
+        return null;
+      }
+      const targetPlaceId = spec.targetLocationId?.trim() || "";
+      const actionId = spec.requiredActionId?.trim() || "";
+      if (!targetPlaceId || !actionId) return null;
+      if (!isPlanItemPairValid(targetPlaceId, actionId, placesById, objectsById, customActionsById)) {
+        return null;
+      }
+      const pl = placesById.get(targetPlaceId);
+      return pl ? { placeId: targetPlaceId, actionId, candidatePlaces: [pl] } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const hintText = `${commitment.placeHint || ""} ${commitment.actionHint || ""} ${commitment.title} ${commitment.summary}`;
   let candidatePlaces = store.resolvePlaceHintToCandidatePlaces(
     personaId,
     commitment.placeHint || commitment.summary,
@@ -864,24 +1126,21 @@ function resolveCommitmentPlanAction(options: {
   if (candidatePlaces.length === 0 && commitment.placeHint && commitment.summary) {
     candidatePlaces = store.resolvePlaceHintToCandidatePlaces(personaId, commitment.summary);
   }
-  const safePlaces = places.filter((p) => !p.isPrivate && p.placeId !== "private-storage");
-  const orderedPlaces =
-    candidatePlaces.length > 0
-      ? candidatePlaces
-      : [
-          ...safePlaces.filter((p) => p.placeId === "lighthouse-square" || p.placeId === "balcony"),
-          ...safePlaces,
-        ];
-  const chosenPlace = orderedPlaces[0];
-  if (!chosenPlace) return null;
+  if (candidatePlaces.length === 0) {
+    // Do NOT fall back to lighthouse-square / stroll_square when no valid place matches!
+    return null;
+  }
 
-  const hintText = `${commitment.actionHint || ""} ${commitment.title} ${commitment.summary}`;
+  // Neither a shop-like name nor a custom animation grants transaction authority.
+  if (UNGROUNDED_ACQUIRE_HINT_RE.test(hintText)) return null;
+
+  const chosenPlace = candidatePlaces[0]!;
   const placeCustom = customActions.find(
     (ca) => Array.isArray(ca.allowedLocations) && ca.allowedLocations.includes(chosenPlace.placeId),
   );
   const placeObj = objects.find((o) => o.placeId === chosenPlace.placeId);
 
-  let actionId = "action:rest";
+  let actionId: string | null = null;
   if (placeCustom) {
     actionId = placeCustom.actionId;
   } else if (
@@ -904,11 +1163,16 @@ function resolveCommitmentPlanAction(options: {
     PLAN_ACTIVITY_ALLOWED_LOCATIONS["action:tidy_room"]?.includes(chosenPlace.placeId)
   ) {
     actionId = "action:tidy_room";
-  } else if (PLAN_ACTIVITY_ALLOWED_LOCATIONS["action:stroll_square"]?.includes(chosenPlace.placeId)) {
+  } else if (
+    /(散步|逛|看风景|吹风|看海|广场|夜景|夜色|stroll|walk|scenery)/i.test(hintText) &&
+    PLAN_ACTIVITY_ALLOWED_LOCATIONS["action:stroll_square"]?.includes(chosenPlace.placeId)
+  ) {
     actionId = "action:stroll_square";
   } else if (placeObj) {
     actionId = `interact:${placeObj.objectId}`;
-  } else {
+  } else if (
+    /(散步|逛|看风景|吹风|看海|广场|夜景|夜色|stroll|walk|scenery)/i.test(hintText)
+  ) {
     for (const [actId, allowed] of Object.entries(PLAN_ACTIVITY_ALLOWED_LOCATIONS)) {
       if (!allowed || allowed.includes(chosenPlace.placeId)) {
         actionId = actId;
@@ -917,7 +1181,181 @@ function resolveCommitmentPlanAction(options: {
     }
   }
 
+  if (!actionId) return null;
+  if (!isPlanItemPairValid(chosenPlace.placeId, actionId, placesById, objectsById, customActionsById)) {
+    return null;
+  }
   return { placeId: chosenPlace.placeId, actionId, candidatePlaces };
+}
+
+export interface AdmitSameDayActionCommitmentOptions {
+  globalCfg: EmaGlobalConfig;
+  personasDir: string;
+  nowMs?: number;
+  scheduledMinute?: number;
+  conflictPolicy?: "reject" | "auto_pick_free_window";
+  windowStartMinute?: number;
+  windowEndMinute?: number;
+  sourceTurnId?: string;
+}
+
+export interface AdmitSameDayActionCommitmentResult {
+  admitted: boolean;
+  reasonCode: string;
+  plan: DailyPlanRecord | null;
+  item?: DailyPlanItem;
+  availableWindows?: AvailablePlanWindow[];
+}
+
+export function admitSameDayActionCommitment(
+  personaId: string,
+  commitment: Pick<
+    OpenLoopRecord,
+    | "id"
+    | "title"
+    | "summary"
+    | "placeHint"
+    | "actionHint"
+    | "targetDayDate"
+    | "notifyOnComplete"
+    | "commitmentSpecJson"
+    | "verificationStatus"
+    | "sourceTurnId"
+  >,
+  options: AdmitSameDayActionCommitmentOptions,
+): AdmitSameDayActionCommitmentResult {
+  const safeId = assertSafeId(personaId, "personaId");
+  const nowMs = options.nowMs ?? Date.now();
+  const store = getOrCreateKernelStore(options.globalCfg);
+  const presence = store.ensurePresence(safeId);
+  const disabledMarker = path.join(getAgentStateDir(safeId, options.globalCfg), ".ema_disabled");
+  if (!presence.enabled || fs.existsSync(disabledMarker)) {
+    return { admitted: false, reasonCode: "ACTOR_DISABLED_FAIL_CLOSED", plan: null };
+  }
+  if (store.isKillSwitchDisabled("s5_commitment_admission")) {
+    return {
+      admitted: false,
+      reasonCode: "KILL_SWITCH_ACTIVE:s5_commitment_admission",
+      plan: null,
+    };
+  }
+  if (store.isKillSwitchDisabled("autonomous_cycle")) {
+    return {
+      admitted: false,
+      reasonCode: "KILL_SWITCH_ACTIVE:autonomous_cycle",
+      plan: null,
+    };
+  }
+
+  if (commitment.verificationStatus === "unverifiable_legacy") {
+    return { admitted: false, reasonCode: "UNVERIFIABLE_LEGACY_COMMITMENT", plan: null };
+  }
+  if (commitment.verificationStatus === "blocked") {
+    return { admitted: false, reasonCode: "COMMITMENT_BLOCKED", plan: null };
+  }
+
+  const sleepPolicy = resolveEffectivePersonaSleepPolicy(safeId, options.globalCfg);
+  const dayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
+  if (commitment.targetDayDate && commitment.targetDayDate !== dayDate) {
+    return {
+      admitted: false,
+      reasonCode: "WRONG_TARGET_DAY",
+      plan: store.getDailyPlan(safeId, dayDate),
+    };
+  }
+
+  const places = store.listPlaces({ personaId: safeId });
+  const objects = store.listObjects(undefined, { personaId: safeId });
+  const customActions = store.listCustomActions();
+
+  let parsedSpec: CommitmentSpec | null = null;
+  if (commitment.commitmentSpecJson) {
+    try {
+      parsedSpec = JSON.parse(commitment.commitmentSpecJson) as CommitmentSpec;
+    } catch {
+      return {
+        admitted: false,
+        reasonCode: "INVALID_COMMITMENT_SPEC",
+        plan: store.getDailyPlan(safeId, dayDate),
+      };
+    }
+    if (
+      !parsedSpec ||
+      !Array.isArray(parsedSpec.requiredEffects) ||
+      parsedSpec.requiredEffects.length === 0
+    ) {
+      return {
+        admitted: false,
+        reasonCode: "UNVERIFIABLE_LEGACY_COMMITMENT",
+        plan: store.getDailyPlan(safeId, dayDate),
+      };
+    }
+    if (parsedSpec.obligationKind === "acquire" || parsedSpec.obligationKind === "craft") {
+      return {
+        admitted: false,
+        reasonCode: "UNKNOWN_SOURCE_OR_ACTION",
+        plan: store.getDailyPlan(safeId, dayDate),
+      };
+    }
+  }
+
+  const resolved = resolveCommitmentPlanAction({
+    store,
+    personaId: safeId,
+    commitment,
+    places,
+    objects,
+    customActions,
+  });
+  if (!resolved) {
+    return {
+      admitted: false,
+      reasonCode: "NO_GROUNDED_PLACE_OR_ACTION",
+      plan: store.getDailyPlan(safeId, dayDate),
+    };
+  }
+
+  const noteText = (
+    commitment.actionHint
+      ? `${commitment.title}（${commitment.actionHint}）`
+      : commitment.title
+  ).slice(0, 95);
+
+  const appendRes = store.appendOrRescheduleDailyPlanItem(safeId, dayDate, {
+    placeId: resolved.placeId,
+    actionId: resolved.actionId,
+    note: noteText,
+    commitmentId: commitment.id,
+    notifyOnComplete: commitment.notifyOnComplete ?? true,
+    ...(parsedSpec?.targetItemId ? { targetItemId: parsedSpec.targetItemId } : {}),
+    ...(parsedSpec?.targetContainerId
+      ? { targetContainerId: parsedSpec.targetContainerId }
+      : {}),
+    ...(commitment.commitmentSpecJson
+      ? { commitmentSpecJson: commitment.commitmentSpecJson }
+      : {}),
+    ...(options.scheduledMinute !== undefined
+      ? { scheduledMinute: options.scheduledMinute }
+      : {}),
+    conflictPolicy:
+      options.conflictPolicy ??
+      (options.scheduledMinute !== undefined ? "reject" : "auto_pick_free_window"),
+    windowStartMinute:
+      options.windowStartMinute ?? Math.max(sleepPolicy.quietHoursEndMinute + 15, 8 * 60),
+    windowEndMinute:
+      options.windowEndMinute ??
+      (sleepPolicy.quietHoursStartMinute > sleepPolicy.quietHoursEndMinute
+        ? sleepPolicy.quietHoursStartMinute - 15
+        : 22 * 60),
+  });
+
+  return {
+    admitted: appendRes.accepted,
+    reasonCode: appendRes.reasonCode,
+    plan: appendRes.plan,
+    ...(appendRes.item ? { item: appendRes.item } : {}),
+    availableWindows: appendRes.availableWindows,
+  };
 }
 
 function pickFreePlanMinute(
@@ -1214,30 +1652,8 @@ export async function generateDailyWorldPlan(
     const pendingCommitments = safeReadPendingActionCommitments(safeId, options.personasDir, dayDate);
     const memoryContext = readMorningPlanMemoryContext(personaDir);
 
-    const naturalKey = `daily-plan:${safeId}:${dayDate}${options.force ? ":" + nowMs : ""}`;
-    const budget = store.tryConsumeTaskBudget({
-      naturalKey,
-      taskType: "autonomous_life",
-      personaId: safeId,
-      delta: { textAttempts: 1, inputTokens: 1400, outputTokens: 450, contextItems: 1 },
-    });
-    if (!budget.allowed) {
-      const fb = store.adjudicateAndSaveDailyPlan(
-        safeId,
-        dayDate,
-        buildFallbackDailyPlanItems(
-          store,
-          sleepPolicy.quietHoursEndMinute,
-          sleepPolicy.quietHoursStartMinute,
-          safeId,
-          pendingCommitments,
-        ),
-        { source: "fallback", replace: options.force },
-      );
-      resolveOrPlanDailyJournalTime(safeId, { globalCfg: options.globalCfg, nowMs });
-      return { ok: true, reason: `fallback_budget:${budget.reasonCode}`, usedModel: false, plan: fb };
-    }
-
+    const existingPlanRevision = store.getDailyPlan(safeId, dayDate)?.revision ?? 0;
+    const naturalKey = `daily-plan:${safeId}:${dayDate}:v${existingPlanRevision}`;
     const places = store.listPlaces({ personaId: safeId });
     const objects = store.listObjects(undefined, { personaId: safeId });
     const customActions = store.listCustomActions();
@@ -1371,19 +1787,34 @@ export async function generateDailyWorldPlan(
         : `{"plan":[{"time":"08:30","placeId":"kitchen","actionId":"action:brew_tea","note":"泡一壶暖茶开启今天"}],"journalTime":"20:45"}`,
     ].join("\n\n");
 
+    let planToken: string | undefined;
+    let planStatus: "failed" | "completed" | "delivery_unknown" = "failed";
     try {
+      const prepared = await prepareActorText(safeId, options.personasDir, options);
+      const lease = store.tryAcquireExecution(naturalKey, 1, 120_000);
+      if (!lease.admitted || !lease.tokenId) throw new Error(`EXECUTION_GUARD_BLOCKED: ${lease.reasonCode}`);
+      planToken = lease.tokenId;
+      const budget = store.tryConsumeTaskBudget({
+        naturalKey, taskType: "autonomous_life", personaId: safeId,
+        delta: { ...AUTONOMOUS_TEXT_DELTA, contextItems: 1 },
+      });
+      if (!budget.allowed) throw new Error(`TASK_BUDGET_EXHAUSTED: ${budget.reasonCode}`);
+      planStatus = "delivery_unknown";
       const llmRes = await invokeActorSessionText({
         safeId,
         charName,
         personasDir: options.personasDir,
         effectiveCfg: options.globalCfg,
         runtime: options.runtime,
-        host: options.host,
+        prepared,
+        fence: { actor: presence, naturalKey, tokenId: lease.tokenId, attemptNumber: lease.attemptNumber,
+          budget, switches: [] },
         prompt,
         sessionTitle: `${charName} · 晨间今日日程规划`,
-        budgetTrack: "essential",
+        naturalKey,
         budgetSummary: `晨间每日日程规划 (${dayDate})`,
       });
+      planStatus = "completed";
       const text = llmRes.text.trim();
       const candidates: string[] = [text];
       const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -1506,6 +1937,8 @@ export async function generateDailyWorldPlan(
       }
     } catch (err) {
       warnNonFatal("daily-plan:llm-fallback", err);
+    } finally {
+      if (planToken) store.settleExecution(planToken, planStatus);
     }
 
     const fb = store.adjudicateAndSaveDailyPlan(
@@ -1595,6 +2028,14 @@ export function executeScheduledDailyStepOrLifeStep(
   }
 
   const dayDate = localTimeText.slice(0, 10);
+  const plan = store.getDailyPlan(safeId, dayDate);
+  const dueItem = plan?.items.find(
+    (it) => it.status === "pending" && it.scheduledMinute <= minuteOfDay,
+  );
+  if (!dueItem && !inQuiet) {
+    const reading = scheduledReadingStep(store, safeId, nowMs);
+    if (reading) return reading;
+  }
   const dailyJournal = resolveOrPlanDailyJournalTime(safeId, {
     globalCfg: options.globalCfg,
     nowMs,
@@ -1629,7 +2070,6 @@ export function executeScheduledDailyStepOrLifeStep(
     dailyJournalPromise = inFlightDailyJournals.get(journalFlightKey);
   }
 
-  const plan = store.getDailyPlan(safeId, dayDate);
   if (!plan && options.allowBackgroundDailyPlan && !inQuiet) {
     void generateDailyWorldPlan(safeId, {
       globalCfg: options.globalCfg,
@@ -1642,25 +2082,92 @@ export function executeScheduledDailyStepOrLifeStep(
   const completeAcceptedPlanItem = (
     item: NonNullable<typeof plan>["items"][number],
     actRcpt: CommitReceipt,
+    stepEvidences: EffectEvidence[],
   ): Promise<TriggerProactiveWorldShareResult | void> | undefined => {
-    store.markDailyPlanItemCompleted(safeId, dayDate, item.itemId, actRcpt.factToken);
+    const settled = store.markDailyPlanItemCompleted(safeId, dayDate, item.itemId, actRcpt.factToken, item.revision ?? 1);
+    if (!settled?.items.some(it => it.itemId === item.itemId && it.status === "completed" &&
+        it.receiptFactToken === actRcpt.factToken && (it.revision ?? 1) === (item.revision ?? 1))) return undefined;
     if (!item.commitmentId) return undefined;
 
     const commitmentId = item.commitmentId;
     const fulfilledSummary = actRcpt.event?.summary || item.note;
+    let commitmentFulfilled = false;
     try {
       withPersonaActivityStore(safeId, options.personasDir, (actStore) => {
-        actStore.markCommitmentFulfilled(commitmentId, {
+        const loop = actStore.getOpenLoop(commitmentId);
+        const dayEvidences = store.listEffectEvidences(safeId, {
+          dayDate,
+          timeZone: sleepPolicy.timeZone,
+        });
+        const mergedMap = new Map<string, EffectEvidence>();
+        for (const ev of [...stepEvidences, ...dayEvidences]) {
+          if (ev.activityId !== actRcpt.activity?.activityId) continue;
+          if (ev?.evidenceId && !mergedMap.has(ev.evidenceId)) {
+            mergedMap.set(ev.evidenceId, ev);
+          }
+        }
+        const combinedEvidences = [...mergedMap.values()];
+
+        const rawSpecJson = loop?.commitmentSpecJson || item.commitmentSpecJson;
+        if (rawSpecJson) {
+          let parsedSpec: CommitmentSpec | null = null;
+          try {
+            parsedSpec = JSON.parse(rawSpecJson) as CommitmentSpec;
+          } catch {
+            parsedSpec = null;
+          }
+          if (parsedSpec) {
+            const match = matchCommitmentRequiredEffects(parsedSpec, combinedEvidences);
+            if (!match.matched) {
+              if (match.status === "partial") {
+                actStore.recordCommitmentPartialState(
+                  commitmentId,
+                  {
+                    matchedEffects: match.matchedEffects,
+                    missingEffects: match.missingEffects,
+                    matchedEvidenceIds: match.matchedEvidenceIds,
+                    lastActionId: actRcpt.actionId,
+                    updatedAtMs: nowMs,
+                  },
+                  nowMs,
+                );
+              }
+              return;
+            }
+            commitmentFulfilled = actStore.markCommitmentFulfilled(commitmentId, {
+              eventId: actRcpt.event?.eventId,
+              summary: fulfilledSummary,
+              nowMs,
+              evidences: combinedEvidences,
+              spec: parsedSpec,
+            });
+            return;
+          }
+        }
+
+        if (
+          loop?.verificationStatus === "unverifiable_legacy" ||
+          loop?.verificationStatus === "blocked"
+        ) {
+          return;
+        }
+
+        commitmentFulfilled = actStore.markCommitmentFulfilled(commitmentId, {
           eventId: actRcpt.event?.eventId,
           summary: fulfilledSummary,
           nowMs,
+          evidences: stepEvidences,
         });
       });
     } catch (err) {
       warnNonFatal("life-loop:mark-commitment-fulfilled", err);
     }
 
-    if (item.notifyOnComplete === false || options.allowBackgroundDailyJournal === false) {
+    if (
+      !commitmentFulfilled ||
+      item.notifyOnComplete === false ||
+      options.allowBackgroundDailyJournal === false
+    ) {
       return undefined;
     }
 
@@ -1704,10 +2211,9 @@ export function executeScheduledDailyStepOrLifeStep(
     return inFlightCommitmentShares.get(shareFlightKey);
   };
 
-  const dueItem = plan?.items.find(
-    (it) => it.status === "pending" && it.scheduledMinute <= minuteOfDay,
-  );
   if (dueItem) {
+    const stepEvidences: EffectEvidence[] = [];
+
     if (presence.currentLocationId !== dueItem.placeId) {
       const hops = findShortestPublicPath(
         store.listPlaces({ personaId: safeId }),
@@ -1715,34 +2221,34 @@ export function executeScheduledDailyStepOrLifeStep(
         dueItem.placeId,
       );
       if (hops.length > 0) {
-        let cur = store.ensurePresence(safeId);
+
         let lastRcpt: CommitReceipt | undefined;
         for (const hop of hops) {
-          lastRcpt = store.submitIntent({
-            personaId: safeId,
-            actionId: `move:${hop}`,
-            targetLocationId: hop,
-            idempotencyKey: `plan-move:${dueItem.itemId}:${hop}:${nowMs}`,
-            expectedFactToken: cur.factToken,
-            note: `按今日日程前往，准备：${dueItem.note}`.slice(0, 120),
-          });
+          lastRcpt = store.submitDailyPlanStep(safeId, dayDate, dueItem, hop);
+          if (lastRcpt.evidences) {
+            stepEvidences.push(...lastRcpt.evidences);
+          }
           if (!lastRcpt.accepted) break;
-          cur = store.ensurePresence(safeId);
         }
-        cur = store.ensurePresence(safeId);
+        const cur = store.ensurePresence(safeId);
         if (cur.currentLocationId === dueItem.placeId) {
-          const actRcpt = store.submitIntent({
-            personaId: safeId,
-            actionId: dueItem.actionId,
-            idempotencyKey: `plan-exec:${dueItem.itemId}:${nowMs}`,
-            expectedFactToken: cur.factToken,
-            note: dueItem.note,
-          });
+          const actRcpt = store.submitDailyPlanStep(safeId, dayDate, dueItem);
+          if (actRcpt.evidences) {
+            stepEvidences.push(...actRcpt.evidences);
+          }
           let commitmentSharePromise: Promise<TriggerProactiveWorldShareResult | void> | undefined;
           if (actRcpt.accepted) {
-            commitmentSharePromise = completeAcceptedPlanItem(dueItem, actRcpt);
-          } else if (actRcpt.reasonCode !== "ACTOR_SLEEPING_LOCKED" && actRcpt.reasonCode !== "ACTOR_DISABLED_FAIL_CLOSED") {
-            store.markDailyPlanItemRejected(safeId, dayDate, dueItem.itemId, actRcpt.reasonCode || "EXECUTION_REJECTED");
+            commitmentSharePromise = completeAcceptedPlanItem(dueItem, actRcpt, stepEvidences);
+          } else if (
+            actRcpt.reasonCode !== "ACTOR_SLEEPING_LOCKED" &&
+            actRcpt.reasonCode !== "ACTOR_DISABLED_FAIL_CLOSED" && actRcpt.reasonCode !== "STALE_PLAN_REVISION"
+          ) {
+            store.markDailyPlanItemRejected(
+              safeId,
+              dayDate,
+              dueItem.itemId,
+              actRcpt.reasonCode || "EXECUTION_REJECTED",
+            );
           }
           return {
             ok: actRcpt.accepted,
@@ -1754,6 +2260,23 @@ export function executeScheduledDailyStepOrLifeStep(
             ...(commitmentSharePromise ? { commitmentSharePromise } : {}),
           };
         }
+        if (dueItem.commitmentId && stepEvidences.length > 0) {
+          try {
+            withPersonaActivityStore(safeId, options.personasDir, (actStore) => {
+              actStore.recordCommitmentPartialState(
+                dueItem.commitmentId!,
+                {
+                  lastLocationId: cur.currentLocationId,
+                  matchedEvidenceIds: stepEvidences.map((e) => e.evidenceId),
+                  updatedAtMs: nowMs,
+                },
+                nowMs,
+              );
+            });
+          } catch (err) {
+            warnNonFatal("life-loop:partial-move-state", err);
+          }
+        }
         return {
           ok: Boolean(lastRcpt?.accepted),
           reason: "daily_plan_moving",
@@ -1764,18 +2287,23 @@ export function executeScheduledDailyStepOrLifeStep(
         };
       }
     } else {
-      const actRcpt = store.submitIntent({
-        personaId: safeId,
-        actionId: dueItem.actionId,
-        idempotencyKey: `plan-exec:${dueItem.itemId}:${nowMs}`,
-        expectedFactToken: presence.factToken,
-        note: dueItem.note,
-      });
+      const actRcpt = store.submitDailyPlanStep(safeId, dayDate, dueItem);
+      if (actRcpt.evidences) {
+        stepEvidences.push(...actRcpt.evidences);
+      }
       let commitmentSharePromise: Promise<TriggerProactiveWorldShareResult | void> | undefined;
       if (actRcpt.accepted) {
-        commitmentSharePromise = completeAcceptedPlanItem(dueItem, actRcpt);
-      } else if (actRcpt.reasonCode !== "ACTOR_SLEEPING_LOCKED" && actRcpt.reasonCode !== "ACTOR_DISABLED_FAIL_CLOSED") {
-        store.markDailyPlanItemRejected(safeId, dayDate, dueItem.itemId, actRcpt.reasonCode || "EXECUTION_REJECTED");
+        commitmentSharePromise = completeAcceptedPlanItem(dueItem, actRcpt, stepEvidences);
+      } else if (
+        actRcpt.reasonCode !== "ACTOR_SLEEPING_LOCKED" &&
+        actRcpt.reasonCode !== "ACTOR_DISABLED_FAIL_CLOSED" && actRcpt.reasonCode !== "STALE_PLAN_REVISION"
+      ) {
+        store.markDailyPlanItemRejected(
+          safeId,
+          dayDate,
+          dueItem.itemId,
+          actRcpt.reasonCode || "EXECUTION_REJECTED",
+        );
       }
       return {
         ok: actRcpt.accepted,
@@ -1973,6 +2501,7 @@ export async function syncActorSleepScheduleTransition(
   };
 }
 
+/** One model selection per opportunity. Explicit callers may provide a sequence instead. */
 export async function runAutonomousWorldCycle(
   personaId: string,
   options: RunAutonomousWorldCycleOptions = {},
@@ -1991,8 +2520,7 @@ export async function runAutonomousWorldCycle(
   }
 
   const cycleId =
-    options.cycleKey?.trim() ||
-    `cycle_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
+    options.cycleKey?.trim() || `cycle_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
   const naturalKey = `auto-cycle:${safeId}:${cycleId}`;
   const lease = kernelStore.tryAcquireExecution(naturalKey, 1, 120_000, Date.now());
   if (!lease.admitted || !lease.tokenId) {
@@ -2002,14 +2530,27 @@ export async function runAutonomousWorldCycle(
 
   try {
     const needsModelCall = options.explicitChoices === undefined;
+    const initial = needsModelCall ? kernelStore.getSnapshot(safeId) : null;
+    const initialOpportunity = initial?.opportunity ?? kernelStore.computeDecisionOpportunity(safeId);
+    const reading = initial ? readingView(kernelStore, initial, personasDir, naturalKey) : null;
+    const menu = bindL2Options(
+      initial
+        ? selectBoundedL2Choices(initial, reading?.choices ?? [])
+        : [...initialOpportunity.allowedTransitions, ...(reading?.choices ?? [])],
+    );
+    if (initial && (!initialOpportunity.enabled || initialOpportunity.posture === "sleeping" ||
+        reading?.scheduled || !menu.some(o => o.transition.kind !== "no_action"))) {
+      kernelStore.settleExecution(tokenId, "completed");
+      return { ok: false, personaId: safeId, cycleId, choicesApplied: 0, authorityDelta: 0,
+        reasonCode: "no_candidate", receipts: [], snapshot: initial };
+    }
+    const prepared = needsModelCall ? await prepareActorText(safeId, personasDir, options) : null;
     const taskBudget = kernelStore.tryConsumeTaskBudget({
       naturalKey,
       taskType: "autonomous_life",
       personaId: safeId,
       delta: {
-        textAttempts: needsModelCall ? 1 : 0,
-        inputTokens: needsModelCall ? 1200 : 0,
-        outputTokens: needsModelCall ? 250 : 0,
+        ...(needsModelCall ? AUTONOMOUS_TEXT_DELTA : {}),
         contextItems: 1,
       },
     });
@@ -2026,17 +2567,13 @@ export async function runAutonomousWorldCycle(
         snapshot: kernelStore.getSnapshot(safeId),
       };
     }
-    const initialOpportunity = kernelStore.computeDecisionOpportunity(safeId);
-    const persona = getPersona(safeId, personasDir, effectiveCfg);
-    const charName =
-      persona?.parsed?.persona?.persona?.display_name ||
-      persona?.parsed?.persona?.persona?.name ||
-      safeId;
-
-    let choices: AutonomousWorldChoiceInput[] | null = null;
-    if (options.explicitChoices !== undefined) {
-      choices = [...options.explicitChoices];
-    } else {
+    let selected: L2Choice | "abstain" | null = null;
+    if (initial && reading) {
+      const persona = getPersona(safeId, personasDir, effectiveCfg);
+      const charName =
+        persona?.parsed?.persona?.persona?.display_name ||
+        persona?.parsed?.persona?.persona?.name ||
+        safeId;
       const sleepPolicy = resolveEffectivePersonaSleepPolicy(safeId, effectiveCfg);
       const { minuteOfDay, localTimeText } = getLocalTimeParts(Date.now(), sleepPolicy.timeZone);
       const inQuietNow = isMinuteInQuietHours(
@@ -2044,79 +2581,89 @@ export async function runAutonomousWorldCycle(
         sleepPolicy.quietHoursStartMinute,
         sleepPolicy.quietHoursEndMinute,
       );
-      const prompt = buildL2ActorPolicyPrompt({
-        charName,
-        manifestXml: kernelStore.buildContextManifestXml(safeId),
-        allowedTransitions: initialOpportunity.allowedTransitions,
-      }) + (inQuietNow ? `\n\n[作息提示] 当前本地时间为 ${localTimeText}，已进入夜间睡眠时段，如白名单中有前往「书房与书桌」或 "action:sleep"，请优先回卧室入睡休息。` : "");
+      const prompt =
+        buildL2ActorPolicyPrompt(charName, initial, menu, reading.lines) +
+        (inQuietNow ? `\n现在是 ${localTimeText}，到了平常的睡眠时间，可以优先考虑休息。` : "");
       const llmRes = await invokeActorSessionText({
         safeId,
         charName,
         personasDir,
         effectiveCfg,
         runtime: options.runtime,
-        host: options.host,
-        provider: options.provider,
-        modelId: options.modelId,
         projectId: options.projectId,
+        prepared: prepared!,
+        fence: { actor: presence, naturalKey, tokenId: lease.tokenId, attemptNumber: lease.attemptNumber,
+          budget: taskBudget, switches: [] },
         prompt,
         sessionTitle: `${charName} · L2 自主世界决策`,
-        budgetTrack: "essential",
+        naturalKey,
         budgetSummary: `L2 自主世界决策 (${cycleId})`,
       });
-      choices = parseModelAutonomousChoices(llmRes.text);
-    }
-
-    if (!choices || choices.length === 0) {
-      kernelStore.settleExecution(tokenId, "completed", Date.now());
-      return {
-        ok: false,
-        personaId: safeId,
-        cycleId,
-        choicesApplied: 0,
-        authorityDelta: 0,
-        reasonCode: "invalid_model_choice",
-        receipts: [],
-        snapshot: kernelStore.getSnapshot(safeId),
-      };
+      selected = parseModelAutonomousChoices(llmRes.text, menu);
+      if (selected && selected !== "abstain") {
+        // Revalidate the
+        // original menu and fences; never resolve a response against new ordinals/revisions.
+        const fresh = kernelStore.getSnapshot(safeId);
+        const now = fresh.opportunity;
+        if (
+          !now.enabled || now.posture === "sleeping" ||
+          Date.now() - initialOpportunity.createdAt >= 120_000 ||
+          !isDeepStrictEqual(reading, readingView(kernelStore, fresh, personasDir, naturalKey)) ||
+          kernelStore.isKillSwitchDisabled("autonomous_cycle") ||
+          now.factToken !== initialOpportunity.factToken ||
+          now.runtimeGeneration !== initialOpportunity.runtimeGeneration ||
+          now.authorityEpoch !== initialOpportunity.authorityEpoch ||
+          now.currentLocation.placeId !== initialOpportunity.currentLocation.placeId ||
+          !isDeepStrictEqual(initialOpportunity.allowedTransitions, now.allowedTransitions)
+        ) {
+          selected = null;
+        } else if (selected.kind === "invite" || selected.kind === "resume" || selected.kind === "stop") {
+          const applied = applyReadingChoice(kernelStore, fresh, selected);
+          kernelStore.settleExecution(tokenId, "completed");
+          return {
+            ok: applied, personaId: safeId, cycleId, choicesApplied: applied ? 1 : 0,
+            authorityDelta: applied && selected.kind === "resume" ? 1 : 0,
+            ...(applied ? {} : { reasonCode: "invalid_model_choice" }),
+            receipts: [], snapshot: kernelStore.getSnapshot(safeId),
+          };
+        }
+      }
     }
 
     const receipts: CommitReceipt[] = [];
     let currentFactToken = initialOpportunity.factToken;
     let currentGeneration = initialOpportunity.runtimeGeneration;
     let totalAuthorityDelta = 0;
-    let failedInvalidChoice = false;
+    const abstained = selected === "abstain" || selected?.kind === "no_action";
+    const stepCount = options.explicitChoices?.length ?? (selected && !abstained ? 1 : 0);
+    let failedInvalidChoice = stepCount === 0 && !abstained;
 
-    for (let i = 0; i < choices.length; i++) {
-      const choice = choices[i];
-      if (!choice || typeof choice.actionId !== "string" || !choice.actionId.trim()) {
+    // Only legacy explicit sequences can advance to a second opportunity. Even then,
+    // the caller may disambiguate a target but cannot supply the submitted intent.
+    for (let i = 0; i < stepCount; i++) {
+      const step = i === 0 ? initialOpportunity : kernelStore.computeDecisionOpportunity(safeId);
+      const explicit = options.explicitChoices?.[i];
+      const matched = explicit ? matchExplicitChoice(explicit, step.allowedTransitions) : selected;
+      if (!matched || matched === "abstain" || !("actionId" in matched)) {
         failedInvalidChoice = true;
         break;
       }
-
-      const stepOpportunity = kernelStore.computeDecisionOpportunity(safeId);
-      const matched = stepOpportunity.allowedTransitions.find(
-        (t) =>
-          t.actionId === choice.actionId.trim() &&
-          (!choice.targetLocationId || t.targetLocationId === choice.targetLocationId.trim()) &&
-          (!choice.targetObjectId || t.targetObjectId === choice.targetObjectId.trim()),
-      );
-      if (!matched) {
-        failedInvalidChoice = true;
-        break;
-      }
-
       const receipt = kernelStore.submitIntent({
         personaId: safeId,
-        opportunityId: stepOpportunity.opportunityId,
+        opportunityId: step.opportunityId,
         actionId: matched.actionId,
-        targetLocationId: choice.targetLocationId?.trim() || matched.targetLocationId,
-        targetObjectId: choice.targetObjectId?.trim() || matched.targetObjectId,
-        goalId: choice.goalId?.trim(),
+        targetLocationId: matched.targetLocationId,
+        targetObjectId: matched.targetObjectId,
+        targetItemId: matched.targetItemId,
+        targetContainerId: matched.targetContainerId,
+        expectedItemRevision: matched.itemRevision,
+        expectedPlacementRevision: matched.placementRevision,
+        expectedContainerRevision: matched.containerRevision,
+        goalId: explicit?.goalId?.trim(),
         idempotencyKey: `${naturalKey}:step:${i + 1}`,
         expectedFactToken: currentFactToken,
         expectedGeneration: currentGeneration,
-        note: choice.note?.trim(),
+        note: explicit?.note?.trim(),
       });
       receipts.push(receipt);
 
@@ -2603,7 +3150,7 @@ export async function triggerProactiveWorldShare(
       ? `proactive-qq-manual:${safeId}:${nowMs}:${crypto.randomBytes(2).toString("hex")}`
       : `proactive-qq-share:${safeId}:${admittedCandidate.businessNaturalKey}`);
 
-  const lease = kernelStore.tryAcquireExecution(naturalKey, 1, 120_000, nowMs);
+  const lease = kernelStore.tryAcquireExecution(naturalKey, 1, 120_000);
   if (!lease.admitted || !lease.tokenId) {
     return {
       status: "abstained",
@@ -2618,14 +3165,13 @@ export async function triggerProactiveWorldShare(
 
   try {
     const needsModelCall = !options.explicitMessage?.trim();
+    const prepared = needsModelCall ? await prepareActorText(safeId, personasDir, options) : null;
     const taskBudget = kernelStore.tryConsumeTaskBudget({
       naturalKey,
       taskType: "proactive_candidate",
       personaId: safeId,
       delta: {
-        textAttempts: needsModelCall ? 1 : 0,
-        inputTokens: needsModelCall ? 1000 : 0,
-        outputTokens: needsModelCall ? 200 : 0,
+        ...(needsModelCall ? AUTONOMOUS_TEXT_DELTA : {}),
         contextItems: 1,
       },
     });
@@ -2682,13 +3228,13 @@ export async function triggerProactiveWorldShare(
         personasDir,
         effectiveCfg,
         runtime: options.runtime,
-        host: options.host,
-        provider: options.provider,
-        modelId: options.modelId,
         projectId: options.projectId,
+        prepared: prepared!,
+        fence: { actor: sharePresence, naturalKey, tokenId: lease.tokenId, attemptNumber: lease.attemptNumber,
+          budget: taskBudget, switches: ["proactive_outbound", "qq_proactive", "proactive_candidate"] },
         prompt,
         sessionTitle: `${charName} · 主动 QQ 生活分享`,
-        budgetTrack: "leisure",
+        naturalKey,
         budgetSummary: `主动 QQ 生活分享 (${channelId})`,
       });
       message = stripInternalIdsAndFormatting(llmRes.text);
@@ -2699,6 +3245,40 @@ export async function triggerProactiveWorldShare(
       return {
         status: "abstained",
         reason: "empty_share_message",
+        channelId,
+        eventsUsed: todayEvents,
+        evaluation,
+        admittedCandidate,
+      };
+    }
+
+    const shareDayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
+    const shareDayPlan = kernelStore.getDailyPlan(safeId, shareDayDate);
+    const shareTurnEvidences = kernelStore.listEffectEvidences(safeId, {
+      dayDate: shareDayDate,
+      timeZone: sleepPolicy.timeZone,
+    });
+    const claimCheck = validateOutboundRealityClaims({
+      readingFacts: kernelStore.readingFactsForClaims(safeId),
+      text: message,
+      mode: "proactive",
+      snapshot: {
+        places: snap.places,
+        currentLocation: snap.opportunity.currentLocation,
+        currentLocationId: snap.presence.currentLocationId,
+        recentEvents: snap.recentEvents,
+        todayEvents,
+        objects: snap.objects,
+        allPublicObjects: snap.allPublicObjects,
+      },
+      todayPlanItems: shareDayPlan?.items ?? [],
+      turnEvidences: shareTurnEvidences,
+    });
+    if (!claimCheck.ok) {
+      kernelStore.settleExecution(tokenId, "failed", Date.now());
+      return {
+        status: "abstained",
+        reason: `outbound_claim_blocked:${claimCheck.reasonCode}`,
         channelId,
         eventsUsed: todayEvents,
         evaluation,
@@ -3293,7 +3873,6 @@ export async function triggerDailyJournalShare(
       }
     })();
     const budgetPolicy = validateBudgetPolicyConfig(latestCfg.budget);
-    const { getOrCreateBudgetLedgerForPersona } = await import("./budget-ledger.js");
     const ledger = getOrCreateBudgetLedgerForPersona(safeId, personasDir);
     if (!ledger) {
       const skipped = kernelStore.failDailyJournal(safeId, dayDate, "skipped", "persona_dir_not_found");
@@ -3333,7 +3912,7 @@ export async function triggerDailyJournalShare(
 
     // ExecutionGuard + task budget gate for bounded LLM attempt
     const naturalKey = `daily-journal:${safeId}:${dayDate}`;
-    const lease = kernelStore.tryAcquireExecution(naturalKey, 5, 120_000, nowMs);
+    const lease = kernelStore.tryAcquireExecution(naturalKey, 5, 120_000);
     if (!lease.admitted || !lease.tokenId) {
       const failed = kernelStore.failDailyJournal(
         safeId,
@@ -3354,15 +3933,13 @@ export async function triggerDailyJournalShare(
     const hasExplicitDraft = Boolean(
       options.explicitDraft?.shareText?.trim() && options.explicitDraft?.imagePrompt?.trim(),
     );
+    const prepared = hasExplicitDraft ? null : await prepareActorText(safeId, personasDir, options);
     const taskBudget = kernelStore.tryConsumeTaskBudget({
       naturalKey,
       taskType: "daily_journal",
       personaId: safeId,
-      dayDate,
       delta: {
-        textAttempts: hasExplicitDraft ? 0 : 1,
-        inputTokens: hasExplicitDraft ? 0 : 1400,
-        outputTokens: hasExplicitDraft ? 0 : 320,
+        ...(!hasExplicitDraft ? AUTONOMOUS_TEXT_DELTA : {}),
         contextItems: 1,
       },
     });
@@ -3460,13 +4037,15 @@ export async function triggerDailyJournalShare(
         personasDir,
         effectiveCfg,
         runtime: options.runtime,
-        host: options.host,
-        provider: options.provider,
-        modelId: options.modelId,
         projectId: options.projectId,
+        prepared: prepared!,
+        fence: { actor: { ...snap.presence, runtimeGeneration: presence.runtimeGeneration },
+          naturalKey, tokenId: lease.tokenId, attemptNumber: lease.attemptNumber,
+          budget: taskBudget, switches: ["proactive_outbound", "qq_proactive", "image_gen"] },
         prompt,
         sessionTitle: `${charName} · 每日配图手账挑选`,
-        budgetTrack: "leisure",
+        // A skipped delivery may be retried within the journal's two-attempt cap.
+        naturalKey: `${naturalKey}:text:${taskBudget.ledger?.textAttempts ?? 1}`,
         budgetSummary: `每日手账经历挑选与配文 (${dayDate})`,
       });
       const parsed = parseJournalDraftJson(llmRes.text, fallbackTitle, isAtori);
@@ -3491,8 +4070,47 @@ export async function triggerDailyJournalShare(
       }
     }
 
+    const journalTurnEvidences = kernelStore.listEffectEvidences(safeId, {
+      dayDate,
+      timeZone: sleepPolicy.timeZone,
+    });
+    const journalClaimCheck = validateOutboundRealityClaims({
+      readingFacts: kernelStore.readingFactsForClaims(safeId),
+      text: shareText,
+      mode: "proactive",
+      snapshot: {
+        places: snap.places,
+        currentLocation: snap.opportunity.currentLocation,
+        currentLocationId: snap.presence.currentLocationId,
+        recentEvents: snap.recentEvents,
+        todayEvents,
+        objects: snap.objects,
+        allPublicObjects: snap.allPublicObjects,
+      },
+      todayPlanItems: todayPlan?.items ?? [],
+      turnEvidences: journalTurnEvidences,
+    });
+    if (!journalClaimCheck.ok) {
+      kernelStore.settleExecution(tokenId, "failed", Date.now());
+      tokenSettled = true;
+      const skipped = kernelStore.failDailyJournal(
+        safeId,
+        dayDate,
+        "skipped",
+        `outbound_claim_blocked:${journalClaimCheck.reasonCode}`,
+      );
+      return {
+        status: "abstained",
+        reason: `outbound_claim_blocked:${journalClaimCheck.reasonCode}`,
+        dayDate,
+        channelId,
+        journal: skipped,
+      };
+    }
+
     // Generate 1:1 journal illustration (enforces image_gen budget track)
     const imgRes = await generateJournalIllustration({
+      executionAttempt: lease.attemptNumber,
       personaId: safeId,
       dayDate,
       title,

@@ -1,8 +1,19 @@
+import {
+  acceptsType, household, installPlaceItems, itemFunction, occupancy,
+  type InstallHouseholdInput, type InstallPlaceItemsInput, type InstallPlaceItemsResult,
+} from "./s5-household.js";
+export type {
+  InstallHouseholdInput, InstallPlaceItemsInput, InstallPlaceItemsResult, InstallItem, InstallSlot, ItemFunction,
+} from "./s5-household.js";
+import { authorizedReads, readingLight, readingProgress } from "./s5-reading.js";
+import { S5BookJourneys } from "./s5-book-journey.js";
+import { S5WorldSources } from "./s5-sources.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getLocalTimeParts } from "../activities/quiet-policy.js";
+import type { CommitmentSpec, EffectEvidence } from "./s5-claims.js";
 
 export type EpistemicStatus = "observed" | "reported" | "unknown";
 export type ActorPosture = "idle" | "reading" | "resting" | "walking" | "organizing" | "sleeping";
@@ -30,6 +41,11 @@ export const KILL_SWITCH_KEYS = [
   "dreaming",
   "image_gen",
   "sse",
+  "s5_commitment_admission",
+  "s5_item_writes",
+  "s5_world_evolution",
+  "s5_reality_projection",
+  "s5_outbound_claim_guard",
 ] as const;
 
 export type KillSwitchKey = (typeof KILL_SWITCH_KEYS)[number];
@@ -408,6 +424,16 @@ export interface DailyPlanItem {
   receiptFactToken?: string;
   commitmentId?: string;
   notifyOnComplete?: boolean;
+  partialStatus?: "none" | "partial";
+  completedSteps?: number;
+  totalSteps?: number;
+  rescheduledFromMinute?: number;
+  targetItemId?: string;
+  targetContainerId?: string;
+  commitmentSpecJson?: string;
+  revision?: number;
+  activityId?: string;
+  lastPartialReason?: string;
 }
 
 export interface DailyPlanRecord {
@@ -417,8 +443,56 @@ export interface DailyPlanRecord {
   items: DailyPlanItem[];
   model?: string;
   source: "llm" | "fallback";
+  revision?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface AppendOrRescheduleDailyPlanItemInput {
+  itemId?: string;
+  scheduledMinute?: number;
+  timeLabel?: string;
+  placeId: string;
+  actionId: string;
+  note?: string;
+  commitmentId?: string;
+  notifyOnComplete?: boolean;
+  targetItemId?: string;
+  targetContainerId?: string;
+  commitmentSpecJson?: string;
+  windowStartMinute?: number;
+  windowEndMinute?: number;
+  minGapMinutes?: number;
+  conflictPolicy?: "reject" | "auto_pick_free_window";
+  completedSteps?: number;
+  totalSteps?: number;
+  partialStatus?: "none" | "partial";
+}
+
+export interface AvailablePlanWindow {
+  startMinute: number;
+  endMinute: number;
+  suggestedMinute: number;
+  timeLabel: string;
+}
+
+export interface AppendOrRescheduleDailyPlanItemResult {
+  accepted: boolean;
+  mode: "appended" | "rescheduled" | "created_plan" | "rejected";
+  reasonCode: string;
+  plan: DailyPlanRecord | null;
+  item?: DailyPlanItem;
+  availableWindows: AvailablePlanWindow[];
+}
+
+export interface ListEffectEvidencesOptions {
+  sinceMs?: number;
+  untilMs?: number;
+  actionId?: string;
+  primitive?: string;
+  dayDate?: string;
+  timeZone?: string;
+  limit?: number;
 }
 
 export type DailyJournalStatus = "planned" | "generating" | "delivered" | "skipped" | "failed";
@@ -460,6 +534,171 @@ export interface WorldObject {
   interactionCount: number;
   lastInteractedBy?: string;
   lastInteractedAt?: number;
+  migratedItemId?: string;
+  projectionOnly?: boolean;
+}
+
+export type ItemLifecycle = "active" | "consumed" | "archived";
+export type ContainerKind = "place_surface" | "container_object";
+export type ContainerAccessPolicy = "public" | "owner_only" | "shared_residence";
+export type ItemPlacementType = "actor_held" | "place_surface" | "container_object" | "consumed";
+export type ItemObservationStatus = "unknown" | "observed" | "stale";
+export type ItemReservationStatus = "active" | "released" | "consumed" | "expired";
+export type LegacyMappingStatus = "migrated" | "quarantined";
+
+export interface ItemDefinitionRecord {
+  typeId: string;
+  revision: number;
+  displayName: string;
+  category: string;
+  unit: string;
+  stackPolicy: string;
+  allowedUses: string[];
+  defaultMeta: Record<string, unknown>;
+}
+
+export interface WorldItemRecord {
+  itemId: string;
+  worldId: string;
+  definitionRef: string;
+  ownerPersonaId: string | null;
+  quantity: number;
+  lifecycle: ItemLifecycle;
+  originEventId: string | null;
+  legacyObjectId: string | null;
+  revision: number;
+  stateText: string;
+  meta: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorldContainerRecord {
+  containerId: string;
+  worldId: string;
+  placeId: string;
+  anchorObjectId: string | null;
+  containerKind: ContainerKind;
+  label: string;
+  accessPolicy: ContainerAccessPolicy;
+  ownerPersonaId: string | null;
+  capacity: number;
+  acceptedTypes: string[];
+  isOpen: boolean;
+  parentContainerId: string | null;
+  revision: number;
+}
+
+export interface ItemPlacementRecord {
+  worldId: string;
+  itemId: string;
+  placementType: ItemPlacementType;
+  holderPersonaId: string | null;
+  placeId: string | null;
+  containerId: string | null;
+  slotId: string | null;
+  revision: number;
+  updatedAt: number;
+}
+
+export interface WorldItemProjection {
+  itemId: string;
+  worldId: string;
+  definitionRef: string;
+  name: string;
+  category: string;
+  allowedUses: string[];
+  ownerPersonaId: string | null;
+  quantity: number;
+  lifecycle: ItemLifecycle;
+  legacyObjectId: string | null;
+  revision: number;
+  placementType: ItemPlacementType;
+  holderPersonaId: string | null;
+  placeId: string | null;
+  containerId: string | null;
+  slotId: string | null;
+  placementRevision: number;
+  stateText: string;
+  meta: Record<string, unknown>;
+  updatedAt: number;
+}
+
+export interface ItemObservationRecord {
+  personaId: string;
+  targetRef: string;
+  observedRevision: number;
+  status: ItemObservationStatus;
+  snapshot: Record<string, unknown>;
+  evidenceId: string | null;
+  observedAt: number;
+}
+
+export interface ItemReservationRecord {
+  reservationId: string;
+  worldId: string;
+  itemId: string;
+  holderActivityId: string;
+  personaId: string;
+  quantity: number;
+  expiresAt: number;
+  fenceToken: string;
+  status: ItemReservationStatus;
+}
+
+export interface ItemLedgerEntry {
+  ledgerId: string;
+  effectKey: string;
+  worldId: string;
+  itemId: string;
+  actorId: string;
+  primitive: string;
+  fromRef: string;
+  toRef: string;
+  quantityDelta: number;
+  reason: string;
+  eventId: string;
+  preRevision: number;
+  postRevision: number;
+  createdAt: number;
+}
+
+export interface ItemLegacyMappingRecord {
+  worldId: string;
+  legacyObjectId: string;
+  itemId: string | null;
+  status: LegacyMappingStatus;
+  metadata: Record<string, unknown>;
+  migratedAt: number;
+}
+
+export interface MigrateShortStoryBookResult {
+  dryRun: boolean;
+  worldId: string;
+  status:
+    | "would_migrate"
+    | "migrated"
+    | "already_migrated"
+    | "quarantined"
+    | "already_quarantined";
+  reasonCode: string;
+  applied: boolean;
+  quarantined: boolean;
+  idempotentReplay: boolean;
+  writesExecuted: number;
+  effectKey: string;
+  diff: {
+    legacyObjectId: string;
+    targetItemId: string;
+    sourcePlaceId: string | null;
+    targetSlotId: string | null;
+    resolvedOwnerPersonaId: string | null;
+    preservedStateText: string | null;
+    preservedInteractionCount: number;
+    otherWorldObjectsUntouchedCount: number;
+  };
+  mapping?: ItemLegacyMappingRecord | null;
+  item?: WorldItemProjection | null;
 }
 
 export interface ActorPresence {
@@ -475,10 +714,28 @@ export interface ActorPresence {
 
 export interface AllowedTransition {
   actionId: string;
-  kind: "move" | "activity" | "interact" | "evolve" | "rest" | "no_action";
+  kind:
+    | "move"
+    | "activity"
+    | "interact"
+    | "evolve"
+    | "rest"
+    | "no_action"
+    | "observe"
+    | "reserve"
+    | "release"
+    | "take"
+    | "place"
+    | "use";
   label: string;
   targetLocationId?: string;
   targetObjectId?: string;
+  targetItemId?: string;
+  targetContainerId?: string;
+  /** Server-authored versions. Copy into the corresponding expected* fields on submission. */
+  itemRevision?: number;
+  placementRevision?: number;
+  containerRevision?: number;
 }
 
 export interface DecisionOpportunity {
@@ -578,8 +835,20 @@ export interface SubmitIntentInput {
   actionId: string;
   targetLocationId?: string;
   targetObjectId?: string;
+  targetItemId?: string;
+  targetContainerId?: string;
+  targetSlotId?: string;
+  reservationId?: string;
+  expectedItemRevision?: number;
+  expectedContainerRevision?: number;
+  expectedPlacementRevision?: number;
+  quantity?: number;
+  activityId?: string;
+  reservationTtlMs?: number;
+  nowMs?: number;
   goalId?: string;
   proposalId?: string;
+  stepId?: string;
   idempotencyKey: string;
   expectedFactToken: string;
   expectedGeneration?: number;
@@ -607,7 +876,12 @@ export interface CommitReceipt {
   episode?: KernelSharedEpisode;
   updatedObject?: WorldObject;
   updatedPlace?: WorldPlace;
+  item?: WorldItemProjection;
+  container?: WorldContainerRecord;
+  reservation?: ItemReservationRecord;
+  observation?: ItemObservationRecord;
   knowledge?: KernelKnowledgeEntry;
+  evidences?: EffectEvidence[];
   createdAt: number;
 }
 
@@ -621,6 +895,7 @@ export interface ExecutionLeaseResult {
 }
 
 export interface KernelSnapshot {
+  readingContext?: { lit: boolean; progressText?: string };
   places: WorldPlace[];
   minimapLayout?: Record<string, [number, number]>;
   presence: ActorPresence;
@@ -645,6 +920,10 @@ export interface KernelSnapshot {
   discoverableSlots?: WorldSlot[];
   explorationProgress?: PersonaExplorationProgressEntry[];
   regionAffinities?: Record<string, number>;
+  heldItems?: WorldItemProjection[];
+  placeItems?: WorldItemProjection[];
+  authorizedContainers?: WorldContainerRecord[];
+  itemObservations?: ItemObservationRecord[];
 }
 
 export const DEFAULT_WORLD_REGIONS: WorldRegion[] = [
@@ -1442,6 +1721,17 @@ function stableDigest(value: unknown): string {
   return crypto.createHash("sha256").update(canonical(value)).digest("hex");
 }
 
+// All three history views share the fact token of the committing event. Filter before
+// LIMIT so unrelated activity stays visible even after a burst of item actions.
+const ITEM_EVENT_KINDS_SQL = `('item_taken','item_placed','item_used','item_reserved','item_reservation_released','target_observed')`;
+
+// A reproducible version of the issued menu, not a bearer token. The reducer still
+// checks actor authority and matches the exact target tuple and revisions under lock.
+function decisionVersion(presence: ActorPresence, allowed: AllowedTransition[]): string {
+  const { personaId, factToken, runtimeGeneration, authorityEpoch, currentLocationId, enabled, posture } = presence;
+  return `opp_${stableDigest({ personaId, factToken, runtimeGeneration, authorityEpoch, currentLocationId, enabled, posture, allowed })}`;
+}
+
 function newToken(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
 }
@@ -1498,6 +1788,8 @@ function inferRegionIdFromText(name: string, fallbackId = ""): WorldRegionId {
 }
 
 export class EmaBetaWorldKernelStore {
+  readonly sources: S5WorldSources;
+  readonly bookJourneys: S5BookJourneys;
   private readonly db: DatabaseSync;
   private readonly invalidationListeners = new Set<(hint: KernelInvalidationHint) => void>();
   private txDepth = 0;
@@ -1524,14 +1816,29 @@ export class EmaBetaWorldKernelStore {
       "ALTER TABLE world_places ADD COLUMN owner_persona_id TEXT",
       "ALTER TABLE world_places ADD COLUMN discovered_by TEXT",
       "ALTER TABLE world_places ADD COLUMN source_type TEXT NOT NULL DEFAULT 'builtin'",
+      "ALTER TABLE daily_plans ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
     ]) {
       try { this.db.exec(ddl); } catch {}
     }
+    this.ensureColumnExists("world_objects", "migrated_item_id", "TEXT");
+    this.ensureColumnExists("world_objects", "projection_only", "INTEGER NOT NULL DEFAULT 0");
     this.seedDefaultRegions();
     this.seedDefaultSlots();
     this.seedDefaultPlaces();
     this.backfillWorldModel();
+    this.seedDefaultContainers();
     this.seedDefaultObjects();
+    this.sources = new S5WorldSources(this.db, this, (fn) => this.runInTx(fn));
+    this.bookJourneys = new S5BookJourneys(this.db, this, (fn) => this.runInTx(fn), (intent) => this.commitIntent(intent));
+  }
+
+  private ensureColumnExists(tableName: string, columnName: string, columnDef: string): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(${tableName})`)
+      .all() as Array<Record<string, unknown>>;
+    if (!cols.some((c) => String(c.name) === columnName)) {
+      this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`);
+    }
   }
 
   close(): void {
@@ -1727,10 +2034,38 @@ export class EmaBetaWorldKernelStore {
         items_json TEXT NOT NULL,
         model TEXT,
         source TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         UNIQUE (persona_id, day_date)
       );
+
+      CREATE TABLE IF NOT EXISTS effect_evidence (
+        evidence_id TEXT PRIMARY KEY,
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        persona_id TEXT NOT NULL,
+        activity_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        fact_token TEXT NOT NULL,
+        action_id TEXT NOT NULL,
+        primitive TEXT NOT NULL,
+        target_ref TEXT NOT NULL,
+        pre_revision INTEGER NOT NULL,
+        post_revision INTEGER NOT NULL,
+        from_ref TEXT,
+        to_ref TEXT,
+        location_id TEXT,
+        item_id TEXT,
+        container_id TEXT,
+        outcome TEXT NOT NULL,
+        occurred_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_effect_evidence_persona_time
+        ON effect_evidence(persona_id, occurred_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_effect_evidence_event
+        ON effect_evidence(event_id);
 
       CREATE TABLE IF NOT EXISTS custom_world_actions (
         action_id TEXT PRIMARY KEY,
@@ -1836,6 +2171,123 @@ export class EmaBetaWorldKernelStore {
         updated_at_ms INTEGER NOT NULL,
         delivered_at_ms INTEGER,
         PRIMARY KEY (persona_id, day_date)
+      );
+
+      CREATE TABLE IF NOT EXISTS item_definitions (
+        type_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL DEFAULT 1,
+        display_name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        unit TEXT NOT NULL DEFAULT 'copy',
+        stack_policy TEXT NOT NULL DEFAULT 'singleton',
+        allowed_uses_json TEXT NOT NULL DEFAULT '[]',
+        default_meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+
+      CREATE TABLE IF NOT EXISTS world_items (
+        item_id TEXT PRIMARY KEY,
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        definition_ref TEXT NOT NULL,
+        owner_persona_id TEXT,
+        quantity INTEGER NOT NULL DEFAULT 1,
+        lifecycle TEXT NOT NULL DEFAULT 'active',
+        origin_event_id TEXT,
+        legacy_object_id TEXT UNIQUE,
+        revision INTEGER NOT NULL DEFAULT 1,
+        state_text TEXT NOT NULL DEFAULT '',
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS world_containers (
+        container_id TEXT PRIMARY KEY,
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        place_id TEXT NOT NULL,
+        anchor_object_id TEXT,
+        container_kind TEXT NOT NULL,
+        label TEXT NOT NULL,
+        access_policy TEXT NOT NULL DEFAULT 'public',
+        owner_persona_id TEXT,
+        capacity INTEGER NOT NULL DEFAULT 8,
+        accepted_types_json TEXT NOT NULL DEFAULT '["*"]',
+        is_open INTEGER NOT NULL DEFAULT 1,
+        parent_container_id TEXT,
+        revision INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS item_placements (
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        item_id TEXT NOT NULL,
+        placement_type TEXT NOT NULL,
+        holder_persona_id TEXT,
+        place_id TEXT,
+        container_id TEXT,
+        slot_id TEXT,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (world_id, item_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_item_placements_place
+        ON item_placements(world_id, place_id);
+      CREATE INDEX IF NOT EXISTS idx_item_placements_holder
+        ON item_placements(world_id, holder_persona_id);
+
+      CREATE TABLE IF NOT EXISTS item_observations (
+        persona_id TEXT NOT NULL,
+        target_ref TEXT NOT NULL,
+        observed_revision INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'unknown',
+        snapshot_json TEXT NOT NULL DEFAULT '{}',
+        evidence_id TEXT,
+        observed_at INTEGER NOT NULL,
+        PRIMARY KEY (persona_id, target_ref)
+      );
+
+      CREATE TABLE IF NOT EXISTS item_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        item_id TEXT NOT NULL,
+        holder_activity_id TEXT NOT NULL,
+        persona_id TEXT NOT NULL,
+        quantity INTEGER NOT NULL DEFAULT 1,
+        expires_at INTEGER NOT NULL,
+        fence_token TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active'
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_item_reservations_item
+        ON item_reservations(world_id, item_id, status);
+
+      CREATE TABLE IF NOT EXISTS item_ledger (
+        ledger_id TEXT PRIMARY KEY,
+        effect_key TEXT NOT NULL UNIQUE,
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        item_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        primitive TEXT NOT NULL,
+        from_ref TEXT NOT NULL,
+        to_ref TEXT NOT NULL,
+        quantity_delta INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        pre_revision INTEGER NOT NULL,
+        post_revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_item_ledger_item
+        ON item_ledger(world_id, item_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS item_legacy_mappings (
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        legacy_object_id TEXT NOT NULL,
+        item_id TEXT UNIQUE,
+        status TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        migrated_at INTEGER NOT NULL,
+        PRIMARY KEY (world_id, legacy_object_id)
       );
     `);
   }
@@ -1969,12 +2421,160 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
+  private seedDefaultContainers(): void {
+    const defaults: Array<{
+      containerId: string;
+      placeId: string;
+      anchorObjectId: string | null;
+      containerKind: ContainerKind;
+      label: string;
+      accessPolicy: ContainerAccessPolicy;
+      ownerPersonaId: string | null;
+      capacity: number;
+      acceptedTypes: string[];
+      isOpen: boolean;
+    }> = [
+      {
+        containerId: "slot:home-living-room:surface",
+        placeId: "home-living-room",
+        anchorObjectId: null,
+        containerKind: "place_surface",
+        label: "客厅茶几台面",
+        accessPolicy: "public",
+        ownerPersonaId: null,
+        capacity: 8,
+        acceptedTypes: ["*"],
+        isOpen: true,
+      },
+      {
+        containerId: "slot:study-desk:surface",
+        placeId: "study-desk",
+        anchorObjectId: null,
+        containerKind: "place_surface",
+        label: "书房书桌台面",
+        accessPolicy: "public",
+        ownerPersonaId: null,
+        capacity: 8,
+        acceptedTypes: ["*"],
+        isOpen: true,
+      },
+      {
+        containerId: "slot:kitchen:surface",
+        placeId: "kitchen",
+        anchorObjectId: null,
+        containerKind: "place_surface",
+        label: "厨房餐台表面",
+        accessPolicy: "public",
+        ownerPersonaId: null,
+        capacity: 8,
+        acceptedTypes: ["*"],
+        isOpen: true,
+      },
+      {
+        containerId: "slot:balcony:surface",
+        placeId: "balcony",
+        anchorObjectId: null,
+        containerKind: "place_surface",
+        label: "阳台台面",
+        accessPolicy: "public",
+        ownerPersonaId: null,
+        capacity: 8,
+        acceptedTypes: ["*"],
+        isOpen: true,
+      },
+      {
+        containerId: "slot:balcony:reading-ledge",
+        placeId: "balcony",
+        anchorObjectId: null,
+        containerKind: "place_surface",
+        label: "阳台窗边阅读搁板",
+        accessPolicy: "public",
+        ownerPersonaId: null,
+        capacity: 4,
+        acceptedTypes: ["*"],
+        isOpen: true,
+      },
+      {
+        containerId: "slot:bookshop:surface",
+        placeId: "bookshop",
+        anchorObjectId: null,
+        containerKind: "place_surface",
+        label: "书店阅览桌台面",
+        accessPolicy: "public",
+        ownerPersonaId: null,
+        capacity: 8,
+        acceptedTypes: ["*"],
+        isOpen: true,
+      },
+      {
+        containerId: "slot:lighthouse-square:surface",
+        placeId: "lighthouse-square",
+        anchorObjectId: "obj:square-bench",
+        containerKind: "place_surface",
+        label: "广场长椅旁台面",
+        accessPolicy: "public",
+        ownerPersonaId: null,
+        capacity: 8,
+        acceptedTypes: ["*"],
+        isOpen: true,
+      },
+      {
+        containerId: "slot:private-storage:box",
+        placeId: "private-storage",
+        anchorObjectId: "obj:private-box",
+        containerKind: "container_object",
+        label: "私密收纳盒",
+        accessPolicy: "owner_only",
+        ownerPersonaId: null,
+        capacity: 4,
+        acceptedTypes: ["*"],
+        isOpen: false,
+      },
+    ];
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO world_containers (
+        container_id, world_id, place_id, anchor_object_id, container_kind,
+        label, access_policy, owner_persona_id, capacity, accepted_types_json,
+        is_open, parent_container_id, revision
+      ) VALUES (?, 'default_world', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+    `);
+    for (const c of defaults) {
+      stmt.run(
+        c.containerId,
+        c.placeId,
+        c.anchorObjectId,
+        c.containerKind,
+        c.label,
+        c.accessPolicy,
+        c.ownerPersonaId,
+        c.capacity,
+        JSON.stringify(c.acceptedTypes),
+        c.isOpen ? 1 : 0,
+      );
+    }
+  }
+
   private seedDefaultObjects(): void {
+    const legacyBookMapped = Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM item_legacy_mappings WHERE legacy_object_id = 'obj:short-story-book' LIMIT 1`,
+        )
+        .get() ||
+        this.db
+          .prepare(
+            `SELECT 1 FROM world_items WHERE legacy_object_id = 'obj:short-story-book' LIMIT 1`,
+          )
+          .get(),
+    );
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO world_objects (object_id, place_id, name, description, state_text, interaction_count, last_interacted_by, last_interacted_at)
       VALUES (?, ?, ?, ?, ?, 0, NULL, NULL)
     `);
     for (const o of DEFAULT_OBJECTS) {
+      if (o.objectId === "obj:short-story-book" && legacyBookMapped) {
+        continue;
+      }
       stmt.run(o.objectId, o.placeId, o.name, o.description, o.stateText);
     }
   }
@@ -1992,7 +2592,14 @@ export class EmaBetaWorldKernelStore {
       VALUES (?, ?, ?)
     `);
     for (const key of KILL_SWITCH_KEYS) {
-      const defaultDisabled = key === "bilibili_write" || key === "qq_group_observer" ? 1 : 0;
+      const defaultDisabled =
+        key === "bilibili_write" ||
+        key === "qq_group_observer" ||
+        key === "s5_world_evolution" ||
+        key === "s5_item_writes" ||
+        key === "s5_reality_projection"
+          ? 1
+          : 0;
       stmt.run(key, defaultDisabled, now);
     }
   }
@@ -2003,29 +2610,23 @@ export class EmaBetaWorldKernelStore {
       this.db.exec("BEGIN IMMEDIATE;");
     }
     this.txDepth += 1;
+    let result: T;
     try {
-      const result = fn();
-      this.txDepth -= 1;
-      if (isOuter) {
-        this.db.exec("COMMIT;");
-        const hints = this.pendingHints.splice(0);
-        for (const hint of hints) {
-          this.notifyInvalidationListeners(hint);
-        }
-      }
-      return result;
+      result = fn();
+      if (isOuter) this.db.exec("COMMIT;");
     } catch (err) {
-      this.txDepth -= 1;
       if (isOuter) {
         this.pendingHints.length = 0;
-        try {
-          this.db.exec("ROLLBACK;");
-        } catch {
-          // ignore rollback error
-        }
+        try { this.db.exec("ROLLBACK;"); } catch { /* Preserve the original error. */ }
       }
       throw err;
+    } finally {
+      this.txDepth -= 1;
     }
+    if (isOuter) {
+      for (const hint of this.pendingHints.splice(0)) this.notifyInvalidationListeners(hint);
+    }
+    return result;
   }
 
   private notifyInvalidationListeners(hint: KernelInvalidationHint): void {
@@ -2350,6 +2951,11 @@ export class EmaBetaWorldKernelStore {
   }
 
   private mapObject(row: Record<string, unknown>): WorldObject {
+    const migratedItemId =
+      row.migrated_item_id !== null && row.migrated_item_id !== undefined
+        ? String(row.migrated_item_id)
+        : undefined;
+    const projectionOnly = Number(row.projection_only ?? 0) === 1;
     return {
       objectId: String(row.object_id),
       placeId: String(row.place_id),
@@ -2362,6 +2968,8 @@ export class EmaBetaWorldKernelStore {
         row.last_interacted_at !== null && row.last_interacted_at !== undefined
           ? Number(row.last_interacted_at)
           : undefined,
+      ...(migratedItemId ? { migratedItemId } : {}),
+      ...(projectionOnly ? { projectionOnly } : {}),
     };
   }
 
@@ -2384,6 +2992,10 @@ export class EmaBetaWorldKernelStore {
       items: JSON.parse(String(row.items_json || "[]")) as DailyPlanItem[],
       model: row.model ? String(row.model) : undefined,
       source: (String(row.source) === "llm" ? "llm" : "fallback"),
+      revision:
+        row.revision !== null && row.revision !== undefined
+          ? Number(row.revision)
+          : 1,
       createdAt: Number(row.created_at || 0),
       updatedAt: Number(row.updated_at || 0),
     };
@@ -2443,7 +3055,7 @@ export class EmaBetaWorldKernelStore {
         } else if (actionId.startsWith("interact:")) {
           const objId = actionId.slice("interact:".length);
           const obj = this.getObjectRaw(objId);
-          if (!obj || obj.placeId !== placeId) {
+          if (!obj || obj.projectionOnly || obj.migratedItemId || obj.placeId !== placeId) {
             status = "rejected";
             rejectReason = "OBJECT_NOT_IN_PLACE";
           }
@@ -2488,14 +3100,16 @@ export class EmaBetaWorldKernelStore {
       const now = Date.now();
       const planId = existing?.planId || newToken("plan");
       const source = metadata?.source === "llm" ? "llm" : "fallback";
+      const nextRevision = (existing?.revision ?? 0) + 1;
       this.db
         .prepare(
-          `INSERT INTO daily_plans (plan_id, persona_id, day_date, items_json, model, source, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO daily_plans (plan_id, persona_id, day_date, items_json, model, source, revision, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(persona_id, day_date) DO UPDATE SET
              items_json = excluded.items_json,
              model = excluded.model,
              source = excluded.source,
+             revision = excluded.revision,
              updated_at = excluded.updated_at`,
         )
         .run(
@@ -2505,10 +3119,466 @@ export class EmaBetaWorldKernelStore {
           JSON.stringify(adjudicated),
           metadata?.model ?? null,
           source,
+          nextRevision,
           existing?.createdAt ?? now,
           now,
         );
       return this.getDailyPlan(personaId, dayDate)!;
+    });
+  }
+
+  private validatePlanPairWhitelist(
+    personaId: string,
+    placeId: string,
+    actionId: string,
+  ): { valid: boolean; reasonCode: string } {
+    const publicPlaces = new Map(
+      this.listPlaces({ personaId }).map((pl) => [pl.placeId, pl]),
+    );
+    const customActions = new Map(
+      this.listCustomActions().map((ca) => [ca.actionId, ca]),
+    );
+    const place = publicPlaces.get(placeId);
+    if (!place || place.isPrivate || place.placeId === "private-storage") {
+      return { valid: false, reasonCode: "FORBIDDEN_OR_UNKNOWN_PLACE" };
+    }
+    if (
+      place.scope === "residence" &&
+      place.ownerPersonaId &&
+      place.ownerPersonaId !== personaId
+    ) {
+      return { valid: false, reasonCode: "FORBIDDEN_OR_UNKNOWN_PLACE" };
+    }
+    if (actionId.startsWith("interact:")) {
+      const objId = actionId.slice("interact:".length);
+      const obj = this.getObjectRaw(objId);
+      if (!obj) {
+        return { valid: false, reasonCode: "OBJECT_NOT_IN_PLACE" };
+      }
+      if (obj.migratedItemId || obj.projectionOnly) {
+        return { valid: false, reasonCode: "LEGACY_OBJECT_MIGRATED_USE_ITEM_PRIMITIVE" };
+      }
+      if (obj.placeId !== placeId) {
+        return { valid: false, reasonCode: "OBJECT_NOT_IN_PLACE" };
+      }
+      return { valid: true, reasonCode: "OK" };
+    }
+    if (
+      actionId.startsWith("use:read:") ||
+      actionId.startsWith("take:") ||
+      actionId.startsWith("place:") ||
+      actionId.startsWith("observe:")
+    ) {
+      if (actionId.startsWith("observe:")) {
+        const ref = actionId.slice("observe:".length).trim();
+        if (!ref || ref === "private-storage" || ref.startsWith("slot:private-storage")) {
+          return { valid: false, reasonCode: "FORBIDDEN_PRIVATE_PLACE" };
+        }
+        return { valid: true, reasonCode: "OK" };
+      }
+      const itemId = actionId.replace(/^(?:use:read|take|place):/, "").trim();
+      const itemRow = this.db
+        .prepare("SELECT wi.*, idf.allowed_uses_json FROM world_items wi LEFT JOIN item_definitions idf ON idf.type_id = wi.definition_ref WHERE wi.item_id = ? AND wi.world_id = 'default_world'")
+        .get(itemId) as Record<string, unknown> | undefined;
+      if (!itemRow || String(itemRow.lifecycle) !== "active") {
+        return { valid: false, reasonCode: "UNKNOWN_ITEM" };
+      }
+      if (itemRow.owner_persona_id && String(itemRow.owner_persona_id) !== personaId) {
+        return { valid: false, reasonCode: "FORBIDDEN_ITEM_OWNERSHIP" };
+      }
+      if (actionId.startsWith("use:read:")) {
+        const readAllowed = ACTIVITY_META["action:read_book"]?.allowedLocations ?? [];
+        const isOwnResidence = place.scope === "residence" && place.ownerPersonaId === personaId;
+        if (!readAllowed.includes(placeId) && !isOwnResidence) {
+          return { valid: false, reasonCode: "ACTION_FORBIDDEN_AT_LOCATION" };
+        }
+      }
+      return { valid: true, reasonCode: "OK" };
+    }
+    if (
+      actionId === "action:sleep" ||
+      actionId === "action:wake_up" ||
+      actionId === "action:no_action"
+    ) {
+      return { valid: false, reasonCode: "RESERVED_SYSTEM_ACTION" };
+    }
+    if (actionId in ACTIVITY_META) {
+      const meta = ACTIVITY_META[actionId]!;
+      if (meta.allowedLocations && !meta.allowedLocations.includes(placeId)) {
+        return { valid: false, reasonCode: "ACTION_LOCATION_MISMATCH" };
+      }
+      return { valid: true, reasonCode: "OK" };
+    }
+    if (customActions.has(actionId)) {
+      const ca = customActions.get(actionId)!;
+      if (ca.allowedLocations && !ca.allowedLocations.includes(placeId)) {
+        return { valid: false, reasonCode: "CUSTOM_ACTION_LOCATION_MISMATCH" };
+      }
+      return { valid: true, reasonCode: "OK" };
+    }
+    if (actionId === "action:rest") {
+      return { valid: true, reasonCode: "OK" };
+    }
+    return { valid: false, reasonCode: "UNKNOWN_ACTION_ID" };
+  }
+
+  private computeAvailablePlanWindows(
+    existingItems: ReadonlyArray<DailyPlanItem>,
+    excludeItemId: string | undefined,
+    windowStart: number,
+    windowEnd: number,
+    minGapMinutes: number,
+  ): AvailablePlanWindow[] {
+    const startMin = Math.max(0, Math.min(1439, Math.round(windowStart)));
+    const endMin = Math.max(startMin, Math.min(1439, Math.round(windowEnd)));
+    const gap = Math.max(1, Math.min(120, Math.round(minGapMinutes)));
+    const busyMinutes = existingItems
+      .filter(
+        (it) =>
+          it.itemId !== excludeItemId &&
+          (it.status === "pending" || it.status === "completed"),
+      )
+      .map((it) => it.scheduledMinute);
+
+    const windows: AvailablePlanWindow[] = [];
+    for (let m = startMin; m <= endMin; m += 30) {
+      if (busyMinutes.every((b) => Math.abs(b - m) >= gap)) {
+        const hh = String(Math.floor(m / 60)).padStart(2, "0");
+        const mm = String(m % 60).padStart(2, "0");
+        windows.push({
+          startMinute: Math.max(startMin, m - Math.floor(gap / 2)),
+          endMinute: Math.min(endMin, m + Math.floor(gap / 2)),
+          suggestedMinute: m,
+          timeLabel: `${hh}:${mm}`,
+        });
+        if (windows.length >= 5) break;
+      }
+    }
+    if (windows.length === 0) {
+      for (let m = startMin; m <= endMin; m += 15) {
+        if (busyMinutes.every((b) => Math.abs(b - m) >= gap)) {
+          const hh = String(Math.floor(m / 60)).padStart(2, "0");
+          const mm = String(m % 60).padStart(2, "0");
+          windows.push({
+            startMinute: m,
+            endMinute: Math.min(endMin, m + 14),
+            suggestedMinute: m,
+            timeLabel: `${hh}:${mm}`,
+          });
+          if (windows.length >= 5) break;
+        }
+      }
+    }
+    return windows;
+  }
+
+  /**
+   * Incrementally appends or reschedules a single daily plan item without overwriting completed
+   * items, resetting task budgets, or silently substituting invalid actions/places.
+   */
+  appendOrRescheduleDailyPlanItem(
+    personaId: string,
+    dayDate: string,
+    input: AppendOrRescheduleDailyPlanItemInput,
+  ): AppendOrRescheduleDailyPlanItemResult {
+    return this.runInTx(() => {
+      const existing = this.getDailyPlan(personaId, dayDate);
+      const presence = this.ensurePresence(personaId);
+      if (!presence.enabled) {
+        return {
+          accepted: false,
+          mode: "rejected",
+          reasonCode: "ACTOR_DISABLED_FAIL_CLOSED",
+          plan: existing,
+          availableWindows: [],
+        };
+      }
+      if (this.isKillSwitchDisabled("s5_commitment_admission")) {
+        return {
+          accepted: false,
+          mode: "rejected",
+          reasonCode: "KILL_SWITCH_ACTIVE:s5_commitment_admission",
+          plan: existing,
+          availableWindows: [],
+        };
+      }
+      if (this.isKillSwitchDisabled("autonomous_cycle")) {
+        return {
+          accepted: false,
+          mode: "rejected",
+          reasonCode: "KILL_SWITCH_ACTIVE:autonomous_cycle",
+          plan: existing,
+          availableWindows: [],
+        };
+      }
+
+      const placeId = String(input.placeId || "").trim();
+      const actionId = String(input.actionId || "").trim();
+      const pairCheck = this.validatePlanPairWhitelist(personaId, placeId, actionId);
+      if (!pairCheck.valid) {
+        return {
+          accepted: false,
+          mode: "rejected",
+          reasonCode: pairCheck.reasonCode,
+          plan: existing,
+          availableWindows: [],
+        };
+      }
+
+      const currentItems = existing ? [...existing.items] : [];
+      const minGap = input.minGapMinutes ?? 15;
+      const winStart = input.windowStartMinute ?? 8 * 60;
+      const winEnd = input.windowEndMinute ?? 22 * 60;
+
+      const existingIdx = currentItems.findIndex(
+        (it) =>
+          (input.itemId && it.itemId === input.itemId) ||
+          (input.commitmentId && it.commitmentId === input.commitmentId),
+      );
+      const existingTarget = existingIdx >= 0 ? currentItems[existingIdx]! : undefined;
+      const rejectSpec = (reasonCode: string): AppendOrRescheduleDailyPlanItemResult => ({
+        accepted: false, mode: "rejected", reasonCode, plan: existing, availableWindows: [],
+      });
+      if (existingTarget && ((input.itemId && existingTarget.itemId !== input.itemId) ||
+          (input.commitmentId && existingTarget.commitmentId !== input.commitmentId) ||
+          (existingTarget.commitmentId && (existingTarget.placeId !== placeId || existingTarget.actionId !== actionId)) ||
+          (existingTarget.commitmentSpecJson && input.commitmentSpecJson && existingTarget.commitmentSpecJson !== input.commitmentSpecJson))) {
+        return rejectSpec("COMMITMENT_IDENTITY_CONFLICT");
+      }
+      const rawSpec = input.commitmentSpecJson ?? existingTarget?.commitmentSpecJson;
+      if (rawSpec !== undefined) {
+        let spec: CommitmentSpec;
+        try { spec = JSON.parse(rawSpec) as CommitmentSpec; } catch { return rejectSpec("INVALID_COMMITMENT_SPEC"); }
+        if (!spec || spec.actorId !== personaId || !spec.commitmentId || spec.commitmentId !== (input.commitmentId ?? existingTarget?.commitmentId) ||
+            spec.targetDayDate !== dayDate || spec.verificationStatus === "blocked" || spec.verificationStatus === "unverifiable_legacy" ||
+            !Array.isArray(spec.requiredEffects) || !spec.requiredEffects.length || spec.requiredEffects.some(e => !e?.kind)) {
+          return rejectSpec("INVALID_COMMITMENT_SPEC");
+        }
+        // S5 has no transaction or crafting primitive. A stroll cannot stand in for either.
+        if (spec.obligationKind === "acquire" || spec.obligationKind === "craft" || spec.requiredEffects.some(e => e.kind === "item_acquired")) {
+          return rejectSpec("UNSUPPORTED_RESOURCE_EFFECT");
+        }
+        if (spec.requiredActionId !== actionId || (spec.targetLocationId && spec.targetLocationId !== placeId) ||
+            (spec.targetItemId && spec.targetItemId !== (input.targetItemId ?? existingTarget?.targetItemId)) ||
+            (spec.targetContainerId && spec.targetContainerId !== (input.targetContainerId ?? existingTarget?.targetContainerId))) {
+          return rejectSpec("COMMITMENT_TARGET_MISMATCH");
+        }
+      }
+      if (existingTarget && existingTarget.status === "completed") {
+        return {
+          accepted: false,
+          mode: "rejected",
+          reasonCode: "ITEM_ALREADY_COMPLETED",
+          plan: existing,
+          item: existingTarget,
+          availableWindows: this.computeAvailablePlanWindows(
+            currentItems,
+            undefined,
+            winStart,
+            winEnd,
+            minGap,
+          ),
+        };
+      }
+
+      const availableWindows = this.computeAvailablePlanWindows(
+        currentItems,
+        existingTarget?.itemId,
+        winStart,
+        winEnd,
+        minGap,
+      );
+
+      let explicitMinute: number | undefined;
+      if (
+        typeof input.scheduledMinute === "number" &&
+        Number.isFinite(input.scheduledMinute)
+      ) {
+        explicitMinute = Math.max(0, Math.min(1439, Math.round(input.scheduledMinute)));
+      } else if (typeof input.timeLabel === "string") {
+        const tm = /^(\d{1,2}):(\d{2})$/.exec(input.timeLabel.trim());
+        if (tm) {
+          const hh = Number(tm[1]);
+          const mm = Number(tm[2]);
+          if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+            explicitMinute = hh * 60 + mm;
+          }
+        }
+      }
+
+      let targetMinute: number;
+      const conflictPolicy =
+        input.conflictPolicy ??
+        (explicitMinute !== undefined ? "reject" : "auto_pick_free_window");
+      if (explicitMinute !== undefined) {
+        const hasConflict = currentItems.some(
+          (it) =>
+            it.itemId !== existingTarget?.itemId &&
+            (it.status === "pending" || it.status === "completed") &&
+            Math.abs(it.scheduledMinute - explicitMinute!) < minGap,
+        );
+        if (hasConflict) {
+          if (conflictPolicy === "reject" || availableWindows.length === 0) {
+            return {
+              accepted: false,
+              mode: "rejected",
+              reasonCode: "TIME_CONFLICT",
+              plan: existing,
+              availableWindows,
+            };
+          }
+          targetMinute = availableWindows[0]!.suggestedMinute;
+        } else {
+          targetMinute = explicitMinute;
+        }
+      } else {
+        if (availableWindows.length === 0) {
+          return {
+            accepted: false,
+            mode: "rejected",
+            reasonCode: "TIME_CONFLICT",
+            plan: existing,
+            availableWindows: [],
+          };
+        }
+        targetMinute = availableWindows[0]!.suggestedMinute;
+      }
+
+      if (!existingTarget) {
+        const activeCount = currentItems.filter(
+          (it) => it.status === "pending" || it.status === "completed",
+        ).length;
+        if (activeCount >= 12) {
+          return {
+            accepted: false,
+            mode: "rejected",
+            reasonCode: "DAILY_PLAN_FULL",
+            plan: existing,
+            availableWindows,
+          };
+        }
+      }
+
+      const hh = String(Math.floor(targetMinute / 60)).padStart(2, "0");
+      const mm = String(targetMinute % 60).padStart(2, "0");
+      const timeLabel = `${hh}:${mm}`;
+      const note = sanitizeBoundedNote(input.note, 100) || actionId;
+      const commitmentId = sanitizeBoundedNote(input.commitmentId, 120);
+
+      let nextItem: DailyPlanItem;
+      let mode: AppendOrRescheduleDailyPlanItemResult["mode"];
+      if (existingTarget) {
+        nextItem = {
+          ...existingTarget,
+          scheduledMinute: targetMinute,
+          timeLabel,
+          placeId,
+          actionId,
+          note,
+          status: "pending",
+          rejectReason: undefined,
+          rescheduledFromMinute: existingTarget.scheduledMinute,
+          revision: (existingTarget.revision ?? 1) + 1,
+          ...(typeof input.notifyOnComplete === "boolean"
+            ? { notifyOnComplete: input.notifyOnComplete }
+            : {}),
+          ...(input.targetItemId ? { targetItemId: input.targetItemId } : {}),
+          ...(input.targetContainerId
+            ? { targetContainerId: input.targetContainerId }
+            : {}),
+          ...(input.commitmentSpecJson
+            ? { commitmentSpecJson: input.commitmentSpecJson }
+            : {}),
+          ...(input.completedSteps !== undefined
+            ? { completedSteps: input.completedSteps }
+            : {}),
+          ...(input.totalSteps !== undefined
+            ? { totalSteps: input.totalSteps }
+            : {}),
+          ...(input.partialStatus ? { partialStatus: input.partialStatus } : {}),
+        };
+        currentItems[existingIdx] = nextItem;
+        mode = "rescheduled";
+      } else {
+        nextItem = {
+          itemId: `dplan_inc_${newToken("it")}`,
+          scheduledMinute: targetMinute,
+          timeLabel,
+          placeId,
+          actionId,
+          note,
+          status: "pending",
+          revision: 1,
+          ...(commitmentId ? { commitmentId } : {}),
+          ...(typeof input.notifyOnComplete === "boolean"
+            ? { notifyOnComplete: input.notifyOnComplete }
+            : {}),
+          ...(input.targetItemId ? { targetItemId: input.targetItemId } : {}),
+          ...(input.targetContainerId
+            ? { targetContainerId: input.targetContainerId }
+            : {}),
+          ...(input.commitmentSpecJson
+            ? { commitmentSpecJson: input.commitmentSpecJson }
+            : {}),
+          ...(input.completedSteps !== undefined
+            ? { completedSteps: input.completedSteps }
+            : {}),
+          ...(input.totalSteps !== undefined
+            ? { totalSteps: input.totalSteps }
+            : {}),
+          ...(input.partialStatus ? { partialStatus: input.partialStatus } : {}),
+        };
+        currentItems.push(nextItem);
+        mode = existing ? "appended" : "created_plan";
+      }
+
+      const trimmedItems =
+        currentItems.length > 12
+          ? [
+              ...currentItems.filter(
+                (it) => it.status === "completed" || it.status === "pending",
+              ),
+              ...currentItems
+                .filter((it) => it.status === "rejected")
+                .slice(-(12 - currentItems.filter((it) => it.status !== "rejected").length)),
+            ]
+          : currentItems;
+      trimmedItems.sort((a, b) => a.scheduledMinute - b.scheduledMinute);
+
+      const now = Date.now();
+      const planId = existing?.planId || newToken("plan");
+      const source = existing?.source ?? "fallback";
+      const nextRevision = (existing?.revision ?? 0) + 1;
+      this.db
+        .prepare(
+          `INSERT INTO daily_plans (plan_id, persona_id, day_date, items_json, model, source, revision, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(persona_id, day_date) DO UPDATE SET
+             items_json = excluded.items_json,
+             revision = excluded.revision,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          planId,
+          personaId,
+          dayDate,
+          JSON.stringify(trimmedItems),
+          existing?.model ?? null,
+          source,
+          nextRevision,
+          existing?.createdAt ?? now,
+          now,
+        );
+
+      const updatedPlan = this.getDailyPlan(personaId, dayDate)!;
+      return {
+        accepted: true,
+        mode,
+        reasonCode: mode === "rescheduled" ? "RESCHEDULED" : "ADMITTED",
+        plan: updatedPlan,
+        item: nextItem,
+        availableWindows,
+      };
     });
   }
 
@@ -2534,11 +3604,16 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
-  markDailyPlanItemCompleted(
+  markDailyPlanItemPartial(
     personaId: string,
     dayDate: string,
     itemId: string,
-    factToken: string,
+    partialInfo: {
+      completedSteps: number;
+      totalSteps: number;
+      reasonCode: string;
+      activityId?: string;
+    },
   ): DailyPlanRecord | null {
     return this.runInTx(() => {
       const plan = this.getDailyPlan(personaId, dayDate);
@@ -2548,13 +3623,77 @@ export class EmaBetaWorldKernelStore {
       const nextItems = plan.items.map((it) => {
         if (it.itemId === itemId && it.status === "pending") {
           changed = true;
-          return { ...it, status: "completed" as const, executedAt: now, receiptFactToken: factToken };
+          return {
+            ...it,
+            partialStatus: "partial" as const,
+            completedSteps: partialInfo.completedSteps,
+            totalSteps: partialInfo.totalSteps,
+            lastPartialReason: partialInfo.reasonCode,
+            ...(partialInfo.activityId ? { activityId: partialInfo.activityId } : {}),
+          };
         }
         return it;
       });
       if (!changed) return plan;
       this.db
         .prepare(`UPDATE daily_plans SET items_json = ?, updated_at = ? WHERE plan_id = ?`)
+        .run(JSON.stringify(nextItems), now, plan.planId);
+      return this.getDailyPlan(personaId, dayDate);
+    });
+  }
+
+  /** Bind every hop and final action to the selected schedule revision while holding the writer lock. */
+  submitDailyPlanStep(personaId: string, dayDate: string, selected: DailyPlanItem, hop?: string): CommitReceipt {
+    return this.runInTx(() => {
+      const presence = this.ensurePresence(personaId);
+      const item = this.getDailyPlan(personaId, dayDate)?.items.find(it => it.itemId === selected.itemId);
+      const revision = selected.revision ?? 1;
+      const suffix = revision > 1 ? `:v${revision}` : "";
+      const key = hop ? `plan-move:${selected.itemId}:${hop}${suffix}` : `plan-exec:${selected.itemId}${suffix}`;
+      const actionId = hop ? `move:${hop}` : selected.actionId;
+      if (!item || item.status !== "pending" || (item.revision ?? 1) !== revision || item.actionId !== selected.actionId ||
+          item.placeId !== selected.placeId || item.commitmentId !== selected.commitmentId ||
+          (!hop && presence.currentLocationId !== item.placeId)) {
+        return this.failReceipt(presence, key, actionId, "STALE_PLAN_REVISION", false);
+      }
+      const itemRef = !hop && item.targetItemId ? this.listAuthorizedItems(personaId).find(it => it.itemId === item.targetItemId) : undefined;
+      const containerId = !hop ? item.targetContainerId ?? itemRef?.containerId ?? undefined : undefined;
+      return this.commitIntent({
+        personaId, actionId, idempotencyKey: key, activityId: `plan:${item.itemId}:v${revision}`, stepId: key,
+        expectedFactToken: presence.factToken, expectedGeneration: presence.runtimeGeneration,
+        ...(hop ? { targetLocationId: hop } : { targetItemId: item.targetItemId, targetContainerId: containerId,
+          expectedItemRevision: itemRef?.revision, expectedPlacementRevision: itemRef?.placementRevision,
+          expectedContainerRevision: containerId ? this.getContainer(containerId)?.revision : undefined }),
+      });
+    });
+  }
+
+  markDailyPlanItemCompleted(
+    personaId: string, dayDate: string, itemId: string, factToken: string, expectedRevision?: number,
+  ): DailyPlanRecord | null {
+    return this.runInTx(() => {
+      const plan = this.getDailyPlan(personaId, dayDate);
+      if (!plan) return null;
+      const item = plan.items.find(it => it.itemId === itemId);
+      if (!item || item.status !== "pending") return plan;
+      // An old item without a revision is executable as v1, never by an unverified token.
+      {
+        const revision = item.revision ?? 1;
+        if (revision !== expectedRevision) return plan;
+        const key = `plan-exec:${itemId}${revision > 1 ? `:v${revision}` : ""}`;
+        const row = this.db.prepare("SELECT receipt_json FROM commit_receipts WHERE idempotency_key = ?").get(key);
+        if (!row) return plan;
+        const receipt = JSON.parse(String(row.receipt_json)) as CommitReceipt;
+        const activityId = `plan:${itemId}:v${revision}`;
+        if (!receipt.accepted || receipt.personaId !== personaId || receipt.actionId !== item.actionId ||
+            receipt.factToken !== factToken || receipt.activity?.activityId !== activityId || !receipt.event ||
+            !this.db.prepare(`SELECT 1 FROM effect_evidence WHERE persona_id = ? AND activity_id = ? AND step_id = ?
+              AND event_id = ? AND fact_token = ? AND action_id = ? AND location_id = ? AND outcome = 'committed'`)
+              .get(personaId, activityId, key, receipt.event.eventId, factToken, item.actionId, item.placeId)) return plan;
+      }
+      const now = Date.now();
+      const nextItems = plan.items.map(it => it === item ? { ...it, status: "completed", executedAt: now, receiptFactToken: factToken } : it);
+      this.db.prepare(`UPDATE daily_plans SET items_json = ?, updated_at = ?, revision = revision + 1 WHERE plan_id = ?`)
         .run(JSON.stringify(nextItems), now, plan.planId);
       return this.getDailyPlan(personaId, dayDate);
     });
@@ -3957,7 +5096,13 @@ export class EmaBetaWorldKernelStore {
     description: string;
     stateText?: string;
   }): WorldObject {
+    if (!this.txDepth) return this.runInTx(() => this.upsertObject(input));
     const objectId = input.objectId.trim();
+    if (this.db.prepare(`SELECT 1 FROM item_legacy_mappings WHERE legacy_object_id = ?
+        UNION ALL SELECT 1 FROM world_objects WHERE object_id = ? AND (projection_only = 1 OR migrated_item_id IS NOT NULL)
+        UNION ALL SELECT 1 FROM world_items WHERE legacy_object_id = ? LIMIT 1`).get(objectId,objectId,objectId)) {
+      throw new Error("LEGACY_OBJECT_MIGRATED_USE_ITEM_PRIMITIVE");
+    }
     const placeId = input.placeId.trim();
     if (!objectId || objectId === "obj:") throw new Error("objectId is required");
     if (!input.name || !input.name.trim()) throw new Error("object name is required");
@@ -4024,13 +5169,15 @@ export class EmaBetaWorldKernelStore {
   listObjects(placeId?: string, options?: { includePrivate?: boolean; personaId?: string }): WorldObject[] {
     const includePrivate = options?.includePrivate ?? false;
     const personaId = options?.personaId;
-    const rows = (
+
+    const unmigratedRows = (
       placeId
         ? this.db
             .prepare(
               `SELECT o.* FROM world_objects o
                JOIN world_places p ON p.place_id = o.place_id
-               WHERE o.place_id = ?
+               WHERE o.migrated_item_id IS NULL
+                 AND o.place_id = ?
                  AND (? = 1 OR p.is_private = 0)
                  AND (? IS NULL OR p.scope != 'residence' OR p.owner_persona_id IS NULL OR p.owner_persona_id = ?)
                ORDER BY o.object_id`,
@@ -4040,13 +5187,1147 @@ export class EmaBetaWorldKernelStore {
             .prepare(
               `SELECT o.* FROM world_objects o
                JOIN world_places p ON p.place_id = o.place_id
-               WHERE (? = 1 OR p.is_private = 0)
+               WHERE o.migrated_item_id IS NULL
+                 AND (? = 1 OR p.is_private = 0)
                  AND (? IS NULL OR p.scope != 'residence' OR p.owner_persona_id IS NULL OR p.owner_persona_id = ?)
                ORDER BY o.object_id`,
             )
             .all(includePrivate ? 1 : 0, personaId ?? null, personaId ?? null)
     ) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapObject(r));
+
+    const migratedRows = this.db
+      .prepare(
+        `SELECT o.*, wi.state_text AS item_state_text, wi.owner_persona_id AS item_owner_persona_id,
+                wi.lifecycle AS item_lifecycle, ip.placement_type AS ip_placement_type,
+                ip.place_id AS ip_place_id, ip.container_id AS ip_container_id,
+                p.is_private AS ip_place_private, p.scope AS ip_place_scope, p.owner_persona_id AS ip_place_owner,
+                c.access_policy AS c_access_policy, c.owner_persona_id AS c_owner_persona_id, c.is_open AS c_is_open
+         FROM world_objects o
+         JOIN world_items wi ON wi.item_id = o.migrated_item_id AND wi.world_id = 'default_world'
+         JOIN item_placements ip ON ip.item_id = wi.item_id AND ip.world_id = wi.world_id
+         LEFT JOIN world_places p ON p.place_id = ip.place_id
+         LEFT JOIN world_containers c ON c.container_id = ip.container_id
+         WHERE o.migrated_item_id IS NOT NULL
+           AND wi.lifecycle = 'active'
+         ORDER BY o.object_id`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const projected: WorldObject[] = [];
+    for (const r of migratedRows) {
+      const placementType = String(r.ip_placement_type || "");
+      if (placementType !== "place_surface") {
+        continue;
+      }
+      const actualPlaceId = r.ip_place_id ? String(r.ip_place_id) : "";
+      if (!actualPlaceId) continue;
+      if (placeId && actualPlaceId !== placeId) continue;
+      const isPriv = Number(r.ip_place_private ?? 0) === 1;
+      if (!includePrivate && isPriv) continue;
+      const scope = String(r.ip_place_scope || "town_public");
+      const placeOwner = r.ip_place_owner ? String(r.ip_place_owner) : null;
+      if (personaId !== undefined && scope === "residence" && placeOwner && placeOwner !== personaId) {
+        continue;
+      }
+      const itemOwner = r.item_owner_persona_id ? String(r.item_owner_persona_id) : null;
+      if (personaId !== undefined && itemOwner && itemOwner !== personaId) {
+        continue;
+      }
+      if (
+        personaId !== undefined &&
+        r.c_access_policy === "owner_only" &&
+        r.c_owner_persona_id &&
+        String(r.c_owner_persona_id) !== personaId
+      ) {
+        continue;
+      }
+      if (r.ip_container_id && Number(r.c_is_open) !== 1) continue;
+      if (r.c_access_policy === "owner_only" && (!personaId || r.c_owner_persona_id !== personaId)) continue;
+      if (itemOwner && itemOwner !== personaId) continue;
+      const base = this.mapObject(r);
+      projected.push({
+        ...base,
+        placeId: actualPlaceId,
+        stateText: r.item_state_text ? String(r.item_state_text) : base.stateText,
+        projectionOnly: true,
+      });
+    }
+
+    return [...unmigratedRows.map((r) => this.mapObject(r)), ...projected].sort((a, b) =>
+      a.objectId.localeCompare(b.objectId),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // S5-B / S5-C Physical Items, Containers, Observations, Reservations & Migration
+  // ---------------------------------------------------------------------------
+
+  /** Trusted development entry points only. Neither boot nor submitIntent invokes these. */
+  installHousehold(input: InstallHouseholdInput): InstallPlaceItemsResult {
+    return this.runInTx(() => this.installPlaceItems(household(this.db, input, this.resolveSleepLocationId(input.personaId))));
+  }
+
+  installPlaceItems(input: InstallPlaceItemsInput): InstallPlaceItemsResult {
+    return this.runInTx(() => {
+      const result = installPlaceItems(this.db, this, input);
+      if (result.applied) {
+        const actor = this.db.prepare("SELECT fact_token FROM actor_presence WHERE persona_id = ?").get(input.personaId);
+        this.queueInvalidation(input.personaId, String(actor?.fact_token ?? ""), "items_installed");
+      }
+      return result;
+    });
+  }
+
+  private mapContainerRow(r: Record<string, unknown>): WorldContainerRecord {
+    let acceptedTypes: string[] = ["*"];
+    try {
+      const parsed = JSON.parse(String(r.accepted_types_json || '["*"]'));
+      if (Array.isArray(parsed)) acceptedTypes = parsed.map(String);
+    } catch {
+      acceptedTypes = ["*"];
+    }
+    return {
+      containerId: String(r.container_id),
+      worldId: String(r.world_id || "default_world"),
+      placeId: String(r.place_id),
+      anchorObjectId: r.anchor_object_id ? String(r.anchor_object_id) : null,
+      containerKind: String(r.container_kind) as ContainerKind,
+      label: String(r.label),
+      accessPolicy: String(r.access_policy || "public") as ContainerAccessPolicy,
+      ownerPersonaId: r.owner_persona_id ? String(r.owner_persona_id) : null,
+      capacity: Number(r.capacity ?? 8),
+      acceptedTypes,
+      isOpen: Number(r.is_open ?? 1) === 1,
+      parentContainerId: r.parent_container_id ? String(r.parent_container_id) : null,
+      revision: Number(r.revision ?? 1),
+    };
+  }
+
+  private mapItemProjectionRow(r: Record<string, unknown>): WorldItemProjection {
+    let allowedUses: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.allowed_uses_json || "[]"));
+      if (Array.isArray(parsed)) allowedUses = parsed.map(String);
+    } catch {
+      allowedUses = [];
+    }
+    let meta: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(String(r.meta_json || "{}"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        meta = parsed as Record<string, unknown>;
+      }
+    } catch {
+      meta = {};
+    }
+    return {
+      itemId: String(r.item_id),
+      worldId: String(r.world_id || "default_world"),
+      definitionRef: String(r.definition_ref),
+      name: String(r.display_name || r.definition_ref || r.item_id),
+      category: String(r.category || "misc"),
+      allowedUses,
+      ownerPersonaId: r.owner_persona_id ? String(r.owner_persona_id) : null,
+      quantity: Number(r.quantity ?? 1),
+      lifecycle: String(r.lifecycle || "active") as ItemLifecycle,
+      legacyObjectId: r.legacy_object_id ? String(r.legacy_object_id) : null,
+      revision: Number(r.revision ?? 1),
+      placementType: String(r.placement_type) as ItemPlacementType,
+      holderPersonaId: r.holder_persona_id ? String(r.holder_persona_id) : null,
+      placeId: r.place_id ? String(r.place_id) : null,
+      containerId: r.container_id ? String(r.container_id) : null,
+      slotId: r.slot_id ? String(r.slot_id) : null,
+      placementRevision: Number(r.placement_revision ?? 1),
+      stateText: String(r.state_text || ""),
+      meta,
+      updatedAt: Math.max(Number(r.ip_updated_at ?? 0), Number(r.updated_at ?? 0)),
+    };
+  }
+
+  private isPlaceAuthorizedForActor(place: WorldPlace | null, personaId: string): boolean {
+    if (!place) return false;
+    if (place.isPrivate || place.placeId === "private-storage") {
+      return Boolean(place.ownerPersonaId && place.ownerPersonaId === personaId);
+    }
+    if (place.scope === "residence" && place.ownerPersonaId && place.ownerPersonaId !== personaId) {
+      return false;
+    }
+    if (place.placeId.startsWith("residence-")) {
+      if (place.ownerPersonaId && place.ownerPersonaId !== personaId) return false;
+      if (!place.ownerPersonaId && place.placeId !== `residence-${personaId}`) return false;
+    }
+    return true;
+  }
+
+  private isContainerAuthorizedForActor(
+    container: WorldContainerRecord,
+    personaId: string,
+  ): boolean {
+    if (!this.isPlaceAuthorizedForActor(this.getPlace(container.placeId), personaId)) return false;
+    const visited = new Set<string>();
+    let current: WorldContainerRecord | null = container;
+    while (current) {
+      if (visited.size >= 32 || visited.has(current.containerId) || current.placeId !== container.placeId) return false;
+      visited.add(current.containerId);
+      if (current.accessPolicy === "owner_only" && current.ownerPersonaId !== personaId) return false;
+      if (!["public", "shared_residence", "owner_only"].includes(current.accessPolicy)) return false;
+      if (!current.parentContainerId) return true;
+      current = this.getContainer(current.parentContainerId, container.worldId);
+      if (!current?.isOpen) return false;
+    }
+    return false;
+  }
+
+  private detectContainerCycle(
+    containerId: string,
+    candidateParentId: string | null,
+    worldId = "default_world",
+  ): boolean {
+    if (!candidateParentId) return false;
+    if (candidateParentId === containerId) return true;
+    const visited = new Set<string>([containerId]);
+    let cur: string | null = candidateParentId;
+    for (let depth = 0; depth < 32 && cur; depth++) {
+      if (visited.has(cur)) return true;
+      visited.add(cur);
+      const row = this.db
+        .prepare("SELECT parent_container_id FROM world_containers WHERE container_id = ? AND world_id = ?")
+        .get(cur, worldId) as Record<string, unknown> | undefined;
+      cur = row?.parent_container_id ? String(row.parent_container_id) : null;
+    }
+    return Boolean(cur);
+  }
+
+  upsertItemDefinition(input: {
+    typeId: string;
+    displayName: string;
+    category: string;
+    unit?: string;
+    stackPolicy?: string;
+    allowedUses?: string[];
+    defaultMeta?: Record<string, unknown>;
+  }): ItemDefinitionRecord {
+    const typeId = input.typeId.trim();
+    if (!typeId) throw new Error("typeId is required");
+    const allowedUses = input.allowedUses ?? ["observe", "take", "place"];
+    const defaultMeta = input.defaultMeta ?? {};
+    this.db
+      .prepare(
+        `INSERT INTO item_definitions (
+           type_id, revision, display_name, category, unit, stack_policy, allowed_uses_json, default_meta_json
+         ) VALUES (?, 1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(type_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           category = excluded.category,
+           unit = excluded.unit,
+           stack_policy = excluded.stack_policy,
+           allowed_uses_json = excluded.allowed_uses_json,
+           default_meta_json = excluded.default_meta_json`,
+      )
+      .run(
+        typeId,
+        input.displayName.trim(),
+        input.category.trim(),
+        (input.unit || "unit").trim(),
+        (input.stackPolicy || "singleton").trim(),
+        JSON.stringify(allowedUses),
+        JSON.stringify(defaultMeta),
+      );
+    const row = this.db
+      .prepare("SELECT * FROM item_definitions WHERE type_id = ?")
+      .get(typeId) as Record<string, unknown>;
+    return {
+      typeId: String(row.type_id),
+      revision: Number(row.revision),
+      displayName: String(row.display_name),
+      category: String(row.category),
+      unit: String(row.unit),
+      stackPolicy: String(row.stack_policy),
+      allowedUses: JSON.parse(String(row.allowed_uses_json || "[]")) as string[],
+      defaultMeta: JSON.parse(String(row.default_meta_json || "{}")) as Record<string, unknown>,
+    };
+  }
+
+  upsertContainer(input: {
+    containerId: string;
+    worldId?: string;
+    placeId: string;
+    anchorObjectId?: string | null;
+    containerKind: ContainerKind;
+    label: string;
+    accessPolicy?: ContainerAccessPolicy;
+    ownerPersonaId?: string | null;
+    capacity?: number;
+    acceptedTypes?: string[];
+    isOpen?: boolean;
+    parentContainerId?: string | null;
+  }): WorldContainerRecord {
+    const containerId = input.containerId.trim();
+    const worldId = input.worldId?.trim() || "default_world";
+    const placeId = input.placeId.trim();
+    if (!containerId) throw new Error("containerId is required");
+    const place = this.getPlace(placeId);
+    if (!place) throw new Error(`Unknown place: ${placeId}`);
+    const capacity = input.capacity ?? 8;
+    if (!Number.isSafeInteger(capacity) || capacity < 0) throw new Error("INVALID_CAPACITY");
+    const existing = this.getContainer(containerId, worldId);
+    if (!existing && this.db.prepare("SELECT 1 FROM world_containers WHERE container_id=?").get(containerId)) {
+      throw new Error("CONTAINER_WORLD_CONFLICT");
+    }
+    if (existing) {
+      const used = occupancy(this.db, containerId, worldId);
+      if (used > capacity) throw new Error("CONTAINER_FULL");
+      if (used && (existing.placeId !== placeId || existing.containerKind !== input.containerKind)) {
+        throw new Error("OCCUPIED_CONTAINER");
+      }
+    }
+    const parentId = input.parentContainerId?.trim() || null;
+    if (parentId && this.getContainer(parentId, worldId)?.placeId !== placeId) throw new Error("INVALID_PARENT_CONTAINER");
+    if (this.detectContainerCycle(containerId, parentId, worldId)) {
+      throw new Error("CONTAINER_CYCLE_FORBIDDEN");
+    }
+    this.db
+      .prepare(
+        `INSERT INTO world_containers (
+           container_id, world_id, place_id, anchor_object_id, container_kind,
+           label, access_policy, owner_persona_id, capacity, accepted_types_json,
+           is_open, parent_container_id, revision
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(container_id) DO UPDATE SET
+           place_id = excluded.place_id,
+           anchor_object_id = excluded.anchor_object_id,
+           container_kind = excluded.container_kind,
+           label = excluded.label,
+           access_policy = excluded.access_policy,
+           owner_persona_id = excluded.owner_persona_id,
+           capacity = excluded.capacity,
+           accepted_types_json = excluded.accepted_types_json,
+           is_open = excluded.is_open,
+           parent_container_id = excluded.parent_container_id,
+           revision = world_containers.revision + 1`,
+      )
+      .run(
+        containerId,
+        worldId,
+        placeId,
+        input.anchorObjectId ?? null,
+        input.containerKind,
+        input.label.trim(),
+        input.accessPolicy ?? "public",
+        input.ownerPersonaId ?? null,
+        capacity,
+        JSON.stringify(input.acceptedTypes ?? ["*"]),
+        input.isOpen === false ? 0 : 1,
+        parentId,
+      );
+    const row = this.db
+      .prepare("SELECT * FROM world_containers WHERE container_id = ?")
+      .get(containerId) as Record<string, unknown>;
+    return this.mapContainerRow(row);
+  }
+
+  upsertWorldItem(input: {
+    itemId: string;
+    worldId?: string;
+    definitionRef: string;
+    ownerPersonaId?: string | null;
+    quantity?: number;
+    placementType: ItemPlacementType;
+    holderPersonaId?: string | null;
+    placeId?: string | null;
+    containerId?: string | null;
+    slotId?: string | null;
+    stateText?: string;
+    meta?: Record<string, unknown>;
+    originEventId?: string | null;
+  }): WorldItemProjection {
+    const worldId = input.worldId?.trim() || "default_world";
+    const itemId = input.itemId.trim();
+    const quantity = input.quantity ?? 1;
+    if (!itemId) throw new Error("itemId is required");
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw new Error("INVALID_QUANTITY");
+    }
+    return this.runInTx(() => {
+      const now = Date.now();
+      const existing = this.getItemProjection(itemId, worldId);
+      if (existing?.legacyObjectId || this.db.prepare("SELECT 1 FROM item_ledger WHERE item_id=? AND primitive='install'").get(itemId)) {
+        throw new Error("MANAGED_ITEM_REQUIRES_INTENT");
+      }
+      if (!existing && this.db.prepare("SELECT 1 FROM world_items WHERE item_id=?").get(itemId)) throw new Error("ITEM_CONFLICT");
+      const def = this.db.prepare("SELECT category, allowed_uses_json FROM item_definitions WHERE type_id=?").get(input.definitionRef.trim());
+      if (!def) throw new Error("UNKNOWN_DEFINITION");
+      const slotId = input.containerId ?? input.slotId ?? null;
+      if (input.containerId && input.slotId && input.containerId !== input.slotId) throw new Error("TARGET_REF_MISMATCH");
+      if (input.placementType === "actor_held") {
+        if (!input.holderPersonaId?.trim() || input.placeId || slotId || (input.ownerPersonaId && input.ownerPersonaId !== input.holderPersonaId)) {
+          throw new Error("INVALID_PLACEMENT");
+        }
+        if (!JSON.parse(String(def.allowed_uses_json)).includes("take")) throw new Error("ITEM_FIXED");
+        if (existing?.holderPersonaId !== input.holderPersonaId && this.listAuthorizedItems(input.holderPersonaId, {placementType: "actor_held", worldId}).length >= 3) {
+          throw new Error("CARRY_CAPACITY_EXCEEDED");
+        }
+      } else {
+        if (input.holderPersonaId || !input.placeId || !this.getPlace(input.placeId) ||
+            !(input.placementType === "place_surface" || input.placementType === "container_object")) throw new Error("INVALID_PLACEMENT");
+        if (!slotId && input.placementType !== "place_surface") throw new Error("INVALID_PLACEMENT");
+        if (slotId) {
+          const slot = this.getContainer(slotId, worldId);
+          if (!slot || slot.placeId !== input.placeId || slot.containerKind !== input.placementType ||
+              slot.anchorObjectId === itemId || slot.containerId === itemId) throw new Error("INVALID_PLACEMENT");
+          if (input.ownerPersonaId && !this.isContainerAuthorizedForActor(slot, input.ownerPersonaId)) throw new Error("FORBIDDEN_CONTAINER_ACCESS");
+          if (!slot.isOpen) throw new Error("CONTAINER_CLOSED");
+          if (!acceptsType(slot, String(def.category), input.definitionRef)) throw new Error("INVALID_CONTAINER_TYPE");
+          if (existing?.containerId !== slotId && occupancy(this.db, slotId, worldId) >= slot.capacity) throw new Error("CONTAINER_FULL");
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO world_items (
+             item_id, world_id, definition_ref, owner_persona_id, quantity,
+             lifecycle, origin_event_id, legacy_object_id, revision, state_text, meta_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'active', ?, NULL, 1, ?, ?, ?, ?)
+           ON CONFLICT(item_id) DO UPDATE SET
+             definition_ref = excluded.definition_ref,
+             owner_persona_id = excluded.owner_persona_id,
+             quantity = excluded.quantity,
+             state_text = excluded.state_text,
+             meta_json = excluded.meta_json,
+             revision = world_items.revision + 1,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          itemId,
+          worldId,
+          input.definitionRef.trim(),
+          input.ownerPersonaId ?? null,
+          quantity,
+          input.originEventId ?? "evt:seed",
+          input.stateText ?? "",
+          JSON.stringify(input.meta ?? {}),
+          now,
+          now,
+        );
+      this.db
+        .prepare(
+          `INSERT INTO item_placements (
+             world_id, item_id, placement_type, holder_persona_id, place_id, container_id, slot_id, revision, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(world_id, item_id) DO UPDATE SET
+             placement_type = excluded.placement_type,
+             holder_persona_id = excluded.holder_persona_id,
+             place_id = excluded.place_id,
+             container_id = excluded.container_id,
+             slot_id = excluded.slot_id,
+             revision = item_placements.revision + 1,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          worldId,
+          itemId,
+          input.placementType,
+          input.holderPersonaId ?? null,
+          input.placeId ?? null,
+          slotId,
+          slotId,
+          now,
+        );
+      for (const id of new Set([existing?.containerId, slotId])) {
+        if (id) this.db.prepare("UPDATE world_containers SET revision=revision+1 WHERE world_id=? AND container_id=?").run(worldId, id);
+      }
+      return this.getItemProjection(itemId, worldId)!;
+    });
+  }
+
+  getItemProjection(itemId: string, worldId = "default_world"): WorldItemProjection | null {
+    const row = this.db
+      .prepare(
+        `SELECT wi.*, idf.display_name, idf.category, idf.allowed_uses_json,
+                ip.placement_type, ip.holder_persona_id, ip.place_id, ip.container_id, ip.slot_id,
+                ip.revision AS placement_revision, ip.updated_at AS ip_updated_at
+         FROM world_items wi
+         JOIN item_placements ip ON ip.world_id = wi.world_id AND ip.item_id = wi.item_id
+         LEFT JOIN item_definitions idf ON idf.type_id = wi.definition_ref
+         WHERE wi.world_id = ? AND wi.item_id = ?`,
+      )
+      .get(worldId, itemId) as Record<string, unknown> | undefined;
+    return row ? this.mapItemProjectionRow(row) : null;
+  }
+
+  getContainer(containerId: string, worldId = "default_world"): WorldContainerRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM world_containers WHERE world_id = ? AND container_id = ?")
+      .get(worldId, containerId) as Record<string, unknown> | undefined;
+    return row ? this.mapContainerRow(row) : null;
+  }
+
+  listAuthorizedContainers(
+    personaId: string,
+    options?: { placeId?: string; limit?: number; offset?: number; worldId?: string },
+  ): WorldContainerRecord[] {
+    const worldId = options?.worldId?.trim() || "default_world";
+    const placeId = options?.placeId?.trim();
+    if (placeId) {
+      const place = this.getPlace(placeId);
+      if (!this.isPlaceAuthorizedForActor(place, personaId)) {
+        return [];
+      }
+    }
+    const rows = (
+      placeId
+        ? this.db
+            .prepare(
+              `SELECT c.* FROM world_containers c
+               JOIN world_places p ON p.place_id = c.place_id
+               WHERE c.world_id = ?
+                 AND c.place_id = ?
+                 AND ((p.is_private = 0 AND (p.scope != 'residence' OR p.owner_persona_id IS NULL OR p.owner_persona_id = ?))
+                      OR p.owner_persona_id = ?)
+                 AND (c.access_policy != 'owner_only' OR c.owner_persona_id = ?)
+               ORDER BY c.container_id`,
+            )
+            .all(worldId, placeId, personaId, personaId, personaId)
+        : this.db
+            .prepare(
+              `SELECT c.* FROM world_containers c
+               JOIN world_places p ON p.place_id = c.place_id
+               WHERE c.world_id = ?
+                 AND ((p.is_private = 0 AND (p.scope != 'residence' OR p.owner_persona_id IS NULL OR p.owner_persona_id = ?))
+                      OR p.owner_persona_id = ?)
+                 AND (c.access_policy != 'owner_only' OR c.owner_persona_id = ?)
+               ORDER BY c.container_id`,
+            )
+            .all(worldId, personaId, personaId, personaId)
+    ) as Array<Record<string, unknown>>;
+
+    const mapped = rows.map((r) => this.mapContainerRow(r)).filter(c => this.isContainerAuthorizedForActor(c, personaId));
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    const limit =
+      options?.limit !== undefined ? Math.max(0, Math.floor(options.limit)) : mapped.length;
+    return mapped.slice(offset, offset + limit);
+  }
+
+  listAuthorizedItems(
+    personaId: string,
+    options?: {
+      placeId?: string;
+      placementType?: ItemPlacementType;
+      includeUnobservedContainers?: boolean;
+      limit?: number;
+      offset?: number;
+      worldId?: string;
+    },
+  ): WorldItemProjection[] {
+    const worldId = options?.worldId?.trim() || "default_world";
+    const placeId = options?.placeId?.trim();
+    if (placeId) {
+      const place = this.getPlace(placeId);
+      if (!this.isPlaceAuthorizedForActor(place, personaId)) {
+        return [];
+      }
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT wi.*, idf.display_name, idf.category, idf.allowed_uses_json,
+                ip.placement_type, ip.holder_persona_id, ip.place_id, ip.container_id, ip.slot_id,
+                ip.revision AS placement_revision, ip.updated_at AS ip_updated_at,
+                p.is_private AS p_is_private, p.scope AS p_scope, p.owner_persona_id AS p_owner_persona_id,
+                c.container_kind AS c_kind, c.access_policy AS c_access_policy,
+                c.owner_persona_id AS c_owner_persona_id, c.is_open AS c_is_open, c.revision AS c_revision
+         FROM world_items wi
+         JOIN item_placements ip ON ip.world_id = wi.world_id AND ip.item_id = wi.item_id
+         LEFT JOIN item_definitions idf ON idf.type_id = wi.definition_ref
+         LEFT JOIN world_places p ON p.place_id = ip.place_id
+         LEFT JOIN world_containers c ON c.container_id = ip.container_id AND c.world_id = wi.world_id
+         WHERE wi.world_id = ?
+           AND wi.lifecycle = 'active'
+           AND (
+             (ip.placement_type = 'actor_held' AND ip.holder_persona_id = ?)
+             OR (
+               ip.placement_type IN ('place_surface', 'container_object')
+               AND p.place_id IS NOT NULL
+               AND ((p.is_private = 0 AND (p.scope != 'residence' OR p.owner_persona_id IS NULL OR p.owner_persona_id = ?))
+                    OR p.owner_persona_id = ?)
+               AND (c.container_id IS NULL OR c.access_policy != 'owner_only' OR c.owner_persona_id = ?)
+               AND (wi.owner_persona_id IS NULL OR wi.owner_persona_id = ?)
+             )
+           )
+         ORDER BY wi.item_id`,
+      )
+      .all(worldId, personaId, personaId, personaId, personaId, personaId) as Array<
+      Record<string, unknown>
+    >;
+
+    const includeUnobserved = options?.includeUnobservedContainers ?? false;
+    const filtered: WorldItemProjection[] = [];
+    for (const r of rows) {
+      const pType = String(r.placement_type) as ItemPlacementType;
+      if (options?.placementType && pType !== options.placementType) continue;
+      if (placeId) {
+        if (pType === "actor_held") continue;
+        if (String(r.place_id || "") !== placeId) continue;
+      }
+      if (r.owner_persona_id && r.owner_persona_id !== personaId) continue;
+      if (r.container_id) {
+        const slot = this.getContainer(String(r.container_id), worldId);
+        if (!slot?.isOpen || slot.placeId !== r.place_id || slot.containerKind !== pType ||
+            !this.isContainerAuthorizedForActor(slot, personaId)) continue;
+      }
+      if (pType === "container_object" && !includeUnobserved) {
+        const containerId = r.container_id ? String(r.container_id) : "";
+        const isOpen = Number(r.c_is_open ?? 0) === 1;
+        const cRev = Number(r.c_revision ?? 1);
+        if (!isOpen || !containerId) continue;
+        const obs = this.getItemObservation(personaId, containerId);
+        if (obs.status !== "observed" || obs.observedRevision !== cRev) {
+          continue;
+        }
+      }
+      const item = this.mapItemProjectionRow(r);
+      // Shared book metadata belongs to the physical item, not to the next reader.
+      if (item.allowedUses.includes("use:read") && item.meta.lastReadBy !== personaId) {
+        for (const key of ["readCount", "lastReadAt", "lastReadBy", "lastReadLocationId"]) delete item.meta[key];
+      }
+      filtered.push(item);
+    }
+
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    const limit =
+      options?.limit !== undefined ? Math.max(0, Math.floor(options.limit)) : filtered.length;
+    return filtered.slice(offset, offset + limit);
+  }
+
+  getItemObservation(personaId: string, targetRef: string): ItemObservationRecord {
+    if (targetRef === "private-storage" || targetRef.startsWith("slot:private-storage")) {
+      return {
+        personaId,
+        targetRef,
+        observedRevision: 0,
+        status: "unknown",
+        snapshot: {},
+        evidenceId: null,
+        observedAt: 0,
+      };
+    }
+    const container = this.getContainer(targetRef);
+    if (container && !this.isContainerAuthorizedForActor(container, personaId)) {
+      return {
+        personaId,
+        targetRef,
+        observedRevision: 0,
+        status: "unknown",
+        snapshot: {},
+        evidenceId: null,
+        observedAt: 0,
+      };
+    }
+    const row = this.db
+      .prepare("SELECT * FROM item_observations WHERE persona_id = ? AND target_ref = ?")
+      .get(personaId, targetRef) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        personaId,
+        targetRef,
+        observedRevision: 0,
+        status: "unknown",
+        snapshot: {},
+        evidenceId: null,
+        observedAt: 0,
+      };
+    }
+    let snapshot: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(String(row.snapshot_json || "{}"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        snapshot = parsed as Record<string, unknown>;
+      }
+    } catch {
+      snapshot = {};
+    }
+    const sourceId = typeof snapshot.containerId === "string" ? snapshot.containerId : null;
+    const source = sourceId ? this.getContainer(sourceId) : null;
+    const observedItem = snapshot.kind === "item" ? this.getItemProjection(targetRef) : null;
+    if ((sourceId && (!source || !this.isContainerAuthorizedForActor(source, personaId))) ||
+        (observedItem?.ownerPersonaId && observedItem.ownerPersonaId !== personaId) ||
+        (typeof snapshot.placeId === "string" && !this.isPlaceAuthorizedForActor(this.getPlace(snapshot.placeId), personaId))) {
+      return { personaId, targetRef, observedRevision: 0, status: "unknown", snapshot: {}, evidenceId: null, observedAt: 0 };
+    }
+    const currentRevision = container?.revision ?? observedItem?.revision;
+    // Old container snapshots are not an alternative authority for moved or revoked children.
+    const childrenChanged = Array.isArray(snapshot.items) && snapshot.items.some(child => {
+      if (typeof child?.itemId !== "string") return true;
+      const current = this.getItemProjection(child.itemId);
+      return !current || current.lifecycle !== "active" || current.revision !== child.revision ||
+        (current.ownerPersonaId && current.ownerPersonaId !== personaId) ||
+        (snapshot.kind === "container" && current.containerId !== targetRef) ||
+        (snapshot.kind === "place" && current.placeId !== targetRef) ||
+        !this.canRecallAt(personaId, current.placeId ?? "", current.containerId);
+    });
+    const stale = row.status === "stale" || childrenChanged || (container && !container.isOpen) ||
+      (source && !source.isOpen) || (currentRevision !== undefined && currentRevision !== Number(row.observed_revision));
+    return {
+      personaId: String(row.persona_id),
+      targetRef: String(row.target_ref),
+      observedRevision: Number(row.observed_revision ?? 0),
+      status: stale ? "stale" : String(row.status || "unknown") as ItemObservationStatus,
+      snapshot: stale ? {} : snapshot,
+      evidenceId: row.evidence_id ? String(row.evidence_id) : null,
+      observedAt: Number(row.observed_at ?? 0),
+    };
+  }
+
+  listItemObservations(personaId: string): ItemObservationRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM item_observations WHERE persona_id = ? ORDER BY observed_at DESC")
+      .all(personaId) as Array<Record<string, unknown>>;
+    const out: ItemObservationRecord[] = [];
+    for (const r of rows) {
+      const targetRef = String(r.target_ref);
+      const container = this.getContainer(targetRef);
+      if (container && !this.isContainerAuthorizedForActor(container, personaId)) {
+        continue;
+      }
+      const place = this.getPlace(targetRef);
+      if (place && !this.isPlaceAuthorizedForActor(place, personaId)) {
+        continue;
+      }
+      const observation = this.getItemObservation(personaId, targetRef);
+      if (observation.status !== "unknown") out.push(observation);
+    }
+    return out;
+  }
+
+  listItemLedger(itemId?: string, worldId = "default_world"): ItemLedgerEntry[] {
+    const rows = (
+      itemId
+        ? this.db
+            .prepare(
+              "SELECT * FROM item_ledger WHERE world_id = ? AND item_id = ? ORDER BY created_at DESC, rowid DESC",
+            )
+            .all(worldId, itemId)
+        : this.db
+            .prepare("SELECT * FROM item_ledger WHERE world_id = ? ORDER BY created_at DESC, rowid DESC")
+            .all(worldId)
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ledgerId: String(r.ledger_id),
+      effectKey: String(r.effect_key),
+      worldId: String(r.world_id),
+      itemId: String(r.item_id),
+      actorId: String(r.actor_id),
+      primitive: String(r.primitive),
+      fromRef: String(r.from_ref),
+      toRef: String(r.to_ref),
+      quantityDelta: Number(r.quantity_delta ?? 0),
+      reason: String(r.reason),
+      eventId: String(r.event_id),
+      preRevision: Number(r.pre_revision ?? 0),
+      postRevision: Number(r.post_revision ?? 0),
+      createdAt: Number(r.created_at ?? 0),
+    }));
+  }
+
+  listItemReservations(itemId?: string, worldId = "default_world"): ItemReservationRecord[] {
+    const rows = (
+      itemId
+        ? this.db
+            .prepare("SELECT * FROM item_reservations WHERE world_id = ? AND item_id = ? ORDER BY expires_at DESC")
+            .all(worldId, itemId)
+        : this.db
+            .prepare("SELECT * FROM item_reservations WHERE world_id = ? ORDER BY expires_at DESC")
+            .all(worldId)
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      reservationId: String(r.reservation_id),
+      worldId: String(r.world_id),
+      itemId: String(r.item_id),
+      holderActivityId: String(r.holder_activity_id),
+      personaId: String(r.persona_id),
+      quantity: Number(r.quantity ?? 1),
+      expiresAt: Number(r.expires_at),
+      fenceToken: String(r.fence_token),
+      status: String(r.status) as ItemReservationStatus,
+    }));
+  }
+
+  migrateLegacyShortStoryBook(options?: {
+    dryRun?: boolean;
+    worldId?: string;
+  }): MigrateShortStoryBookResult {
+    // Take the writer lock before scanning legacy rows so a competing apply can only replay.
+    if (options?.dryRun === false) return this.runInTx(() => this.migrateBookInSnapshot(false, options.worldId));
+    return this.migrateBookInSnapshot(true, options?.worldId);
+  }
+
+  private migrateBookInSnapshot(dryRun: boolean, requestedWorld?: string): MigrateShortStoryBookResult {
+    const worldId = requestedWorld?.trim() || "default_world";
+    if (worldId !== "default_world") throw new Error("UNSUPPORTED_MIGRATION_WORLD");
+    const legacyObjectId = "obj:short-story-book";
+    const targetItemId = "item:short-story-book";
+    const definitionRef = "def:short-story-book";
+    const effectKey = `migrate:s5:v1:${worldId}:${legacyObjectId}`;
+
+    const mapMappingRow = (r: Record<string, unknown>): ItemLegacyMappingRecord => ({
+      worldId: String(r.world_id),
+      legacyObjectId: String(r.legacy_object_id),
+      itemId: r.item_id ? String(r.item_id) : null,
+      status: String(r.status) as LegacyMappingStatus,
+      metadata: JSON.parse(String(r.metadata_json || "{}")) as Record<string, unknown>,
+      migratedAt: Number(r.migrated_at),
+    });
+
+    const otherObjectsRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM world_objects WHERE object_id != ?")
+      .get(legacyObjectId) as Record<string, unknown>;
+    const otherWorldObjectsUntouchedCount = Number(otherObjectsRow?.cnt ?? 0);
+
+    const existingMappingRow = this.db
+      .prepare(
+        "SELECT * FROM item_legacy_mappings WHERE world_id = ? AND legacy_object_id = ?",
+      )
+      .get(worldId, legacyObjectId) as Record<string, unknown> | undefined;
+
+    if (existingMappingRow) {
+      const mapping = mapMappingRow(existingMappingRow);
+      if (mapping.status === "migrated") {
+        const item = this.getItemProjection(targetItemId, worldId);
+        return {
+          dryRun,
+          worldId,
+          status: "already_migrated",
+          reasonCode: "ALREADY_MIGRATED",
+          applied: false,
+          quarantined: false,
+          idempotentReplay: true,
+          writesExecuted: 0,
+          effectKey,
+          diff: {
+            legacyObjectId,
+            targetItemId,
+            sourcePlaceId: item?.placeId ?? null,
+            targetSlotId: item?.slotId ?? null,
+            resolvedOwnerPersonaId: item?.ownerPersonaId ?? null,
+            preservedStateText: item?.stateText ?? null,
+            preservedInteractionCount: Number(item?.meta?.interactionCount ?? 0),
+            otherWorldObjectsUntouchedCount,
+          },
+          mapping,
+          item,
+        };
+      }
+      return {
+        dryRun,
+        worldId,
+        status: "already_quarantined",
+        reasonCode: String(mapping.metadata.reasonCode || "ALREADY_QUARANTINED"),
+        applied: false,
+        quarantined: true,
+        idempotentReplay: true,
+        writesExecuted: 0,
+        effectKey,
+        diff: {
+          legacyObjectId,
+          targetItemId,
+          sourcePlaceId: null,
+          targetSlotId: null,
+          resolvedOwnerPersonaId: null,
+          preservedStateText: null,
+          preservedInteractionCount: 0,
+          otherWorldObjectsUntouchedCount,
+        },
+        mapping,
+        item: null,
+      };
+    }
+
+    const objRow = this.db
+      .prepare("SELECT * FROM world_objects WHERE object_id = ?")
+      .get(legacyObjectId) as Record<string, unknown> | undefined;
+
+    let validationError: string | null = null;
+    let sourcePlaceId: string | null = null;
+    let targetSlotId: string | null = null;
+    let resolvedOwnerPersonaId: string | null = null;
+    let preservedStateText: string | null = null;
+    let preservedInteractionCount = 0;
+    let lastInteractedBy: string | null = null;
+    let lastInteractedAt: number | null = null;
+
+    if (!objRow) {
+      validationError = "LEGACY_OBJECT_MISSING";
+    } else {
+      sourcePlaceId = objRow.place_id ? String(objRow.place_id).trim() : "";
+      preservedStateText = objRow.state_text ? String(objRow.state_text) : "";
+      preservedInteractionCount = Number(objRow.interaction_count ?? 0);
+      lastInteractedBy = objRow.last_interacted_by
+        ? String(objRow.last_interacted_by).trim()
+        : null;
+      lastInteractedAt =
+        objRow.last_interacted_at !== null && objRow.last_interacted_at !== undefined
+          ? Number(objRow.last_interacted_at)
+          : null;
+
+      const place = sourcePlaceId ? this.getPlace(sourcePlaceId) : null;
+      if (!sourcePlaceId || !place) {
+        validationError = "INVALID_OR_MISSING_PLACE";
+      } else {
+        targetSlotId = `slot:${sourcePlaceId}:surface`;
+        if (place.isPrivate && !place.ownerPersonaId) {
+          validationError = "AMBIGUOUS_PRIVATE_OWNERSHIP";
+        } else if (lastInteractedBy && /[,;/|]/.test(lastInteractedBy)) {
+          validationError = "AMBIGUOUS_MULTI_ACTOR_OWNERSHIP";
+        } else if (place.ownerPersonaId) {
+          if (lastInteractedBy && lastInteractedBy !== place.ownerPersonaId) {
+            validationError = "MULTI_ACTOR_OWNERSHIP_CONFLICT";
+          } else {
+            resolvedOwnerPersonaId = place.ownerPersonaId;
+          }
+        } else {
+          resolvedOwnerPersonaId = null;
+        }
+      }
+    }
+
+    if (!validationError) {
+      const conflictItem = this.db
+        .prepare("SELECT * FROM world_items WHERE item_id = ? OR legacy_object_id = ?")
+        .get(targetItemId, legacyObjectId) as Record<string, unknown> | undefined;
+      if (conflictItem) {
+        validationError = "TARGET_ITEM_CONFLICT";
+      }
+    }
+    if (!validationError) {
+      const conflictPlacement = this.db
+        .prepare("SELECT * FROM item_placements WHERE world_id = ? AND item_id = ?")
+        .get(worldId, targetItemId) as Record<string, unknown> | undefined;
+      if (conflictPlacement) {
+        validationError = "TARGET_PLACEMENT_CONFLICT";
+      }
+    }
+    if (!validationError) {
+      const conflictDef = this.db
+        .prepare("SELECT * FROM item_definitions WHERE type_id = ?")
+        .get(definitionRef) as Record<string, unknown> | undefined;
+      if (conflictDef && String(conflictDef.category) !== "book") {
+        validationError = "TARGET_DEFINITION_CONFLICT";
+      }
+    }
+
+    const diff = {
+      legacyObjectId,
+      targetItemId,
+      sourcePlaceId,
+      targetSlotId,
+      resolvedOwnerPersonaId,
+      preservedStateText,
+      preservedInteractionCount,
+      otherWorldObjectsUntouchedCount,
+    };
+
+    if (dryRun) {
+      return {
+        dryRun: true,
+        worldId,
+        status: validationError ? "quarantined" : "would_migrate",
+        reasonCode: validationError ?? "DRY_RUN_READY",
+        applied: false,
+        quarantined: Boolean(validationError),
+        idempotentReplay: false,
+        writesExecuted: 0,
+        effectKey,
+        diff,
+        mapping: null,
+        item: null,
+      };
+    }
+
+    return this.runInTx(() => {
+      const now = Date.now();
+      const recordQuarantine = (reasonCode: string): MigrateShortStoryBookResult => {
+        const meta = {
+          reasonCode,
+          sourcePlaceId,
+          targetItemId,
+          preservedStateText,
+          preservedInteractionCount,
+        };
+        this.db
+          .prepare(
+            `INSERT INTO item_legacy_mappings (world_id, legacy_object_id, item_id, status, metadata_json, migrated_at)
+             VALUES (?, ?, NULL, 'quarantined', ?, ?)
+             ON CONFLICT(world_id, legacy_object_id) DO UPDATE SET
+               status = 'quarantined',
+               metadata_json = excluded.metadata_json,
+               migrated_at = excluded.migrated_at`,
+          )
+          .run(worldId, legacyObjectId, JSON.stringify(meta), now);
+        const mRow = this.db
+          .prepare(
+            "SELECT * FROM item_legacy_mappings WHERE world_id = ? AND legacy_object_id = ?",
+          )
+          .get(worldId, legacyObjectId) as Record<string, unknown>;
+        return {
+          dryRun: false,
+          worldId,
+          status: "quarantined",
+          reasonCode,
+          applied: false,
+          quarantined: true,
+          idempotentReplay: false,
+          writesExecuted: 1,
+          effectKey,
+          diff,
+          mapping: mapMappingRow(mRow),
+          item: null,
+        };
+      };
+
+      if (validationError) {
+        return recordQuarantine(validationError);
+      }
+
+      this.db.exec("SAVEPOINT sp_migrate_short_story_book;");
+      try {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO item_definitions (
+               type_id, revision, display_name, category, unit, stack_policy, allowed_uses_json, default_meta_json
+             ) VALUES (?, 1, '短篇集', 'book', 'copy', 'singleton', ?, ?)`,
+          )
+          .run(
+            definitionRef,
+            JSON.stringify(["observe", "take", "place", "use:read"]),
+            JSON.stringify({ description: String(objRow!.description || "日常短篇小说集") }),
+          );
+
+        const place = this.getPlace(sourcePlaceId!)!;
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO world_containers (
+               container_id, world_id, place_id, anchor_object_id, container_kind,
+               label, access_policy, owner_persona_id, capacity, accepted_types_json,
+               is_open, parent_container_id, revision
+             ) VALUES (?, ?, ?, NULL, 'place_surface', ?, 'public', ?, 8, '["*"]', 1, NULL, 1)`,
+          )
+          .run(
+            targetSlotId!,
+            worldId,
+            sourcePlaceId!,
+            `${place.name}台面`,
+            place.ownerPersonaId ?? null,
+          );
+
+        const bookmarkMatch = preservedStateText
+          ? /(?:夹着[^，。；]+|停在[^，。；]+)/.exec(preservedStateText)
+          : null;
+        const itemMeta = {
+          bookmark: bookmarkMatch ? bookmarkMatch[0] : preservedStateText || "",
+          interactionCount: preservedInteractionCount,
+          lastInteractedBy,
+          lastInteractedAt,
+          readCount: 0,
+        };
+
+        this.db
+          .prepare(
+            `INSERT INTO world_items (
+               item_id, world_id, definition_ref, owner_persona_id, quantity,
+               lifecycle, origin_event_id, legacy_object_id, revision, state_text, meta_json, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 1, 'active', 'evt:migrate:s5:short-story-book', ?, 1, ?, ?, ?, ?)`,
+          )
+          .run(
+            targetItemId,
+            worldId,
+            definitionRef,
+            resolvedOwnerPersonaId,
+            legacyObjectId,
+            preservedStateText ?? "",
+            JSON.stringify(itemMeta),
+            now,
+            now,
+          );
+
+        this.db
+          .prepare(
+            `INSERT INTO item_placements (
+               world_id, item_id, placement_type, holder_persona_id, place_id, container_id, slot_id, revision, updated_at
+             ) VALUES (?, ?, 'place_surface', NULL, ?, ?, ?, 1, ?)`,
+          )
+          .run(worldId, targetItemId, sourcePlaceId!, targetSlotId!, targetSlotId!, now);
+
+        this.db
+          .prepare(
+            `INSERT INTO item_ledger (
+               ledger_id, effect_key, world_id, item_id, actor_id, primitive,
+               from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
+             ) VALUES (?, ?, ?, ?, 'system_migration', 'migrate', ?, ?, 1, 's5_legacy_object_migration', 'evt:migrate:s5:short-story-book', 0, 1, ?)`,
+          )
+          .run(
+            newToken("led"),
+            effectKey,
+            worldId,
+            targetItemId,
+            `legacy:world_objects:${legacyObjectId}`,
+            `place_surface:${sourcePlaceId}`,
+            now,
+          );
+
+        this.db
+          .prepare(
+            "UPDATE world_objects SET migrated_item_id = ?, projection_only = 1 WHERE object_id = ?",
+          )
+          .run(targetItemId, legacyObjectId);
+
+        const mappingMeta = {
+          sourcePlaceId,
+          targetSlotId,
+          resolvedOwnerPersonaId,
+          preservedStateText,
+          preservedInteractionCount,
+          effectKey,
+        };
+        this.db
+          .prepare(
+            `INSERT INTO item_legacy_mappings (world_id, legacy_object_id, item_id, status, metadata_json, migrated_at)
+             VALUES (?, ?, ?, 'migrated', ?, ?)`,
+          )
+          .run(worldId, legacyObjectId, targetItemId, JSON.stringify(mappingMeta), now);
+
+        this.db.exec("RELEASE SAVEPOINT sp_migrate_short_story_book;");
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK TO SAVEPOINT sp_migrate_short_story_book;");
+          this.db.exec("RELEASE SAVEPOINT sp_migrate_short_story_book;");
+        } catch {
+          // ignore savepoint cleanup error
+        }
+        const reason = err instanceof Error ? err.message : "MIGRATION_TX_FAILED";
+        return recordQuarantine(`MIGRATION_ROLLBACK:${reason}`);
+      }
+
+      const mRow = this.db
+        .prepare(
+          "SELECT * FROM item_legacy_mappings WHERE world_id = ? AND legacy_object_id = ?",
+        )
+        .get(worldId, legacyObjectId) as Record<string, unknown>;
+      const item = this.getItemProjection(targetItemId, worldId);
+      this.queueInvalidation("*", "global", "legacy_book_migrated");
+      return {
+        dryRun: false,
+        worldId,
+        status: "migrated",
+        reasonCode: "MIGRATED",
+        applied: true,
+        quarantined: false,
+        idempotentReplay: false,
+        writesExecuted: 7,
+        effectKey,
+        diff,
+        mapping: mapMappingRow(mRow),
+        item,
+      };
+    });
   }
 
   private mapCommittedEvent(r: Record<string, unknown>): KernelCommittedEvent {
@@ -4064,6 +6345,26 @@ export class EmaBetaWorldKernelStore {
     };
   }
 
+  // All actor-facing history surfaces must make the same decision, even for old summaries.
+  private historyFilter(personaId: string): (row: Record<string, unknown>) => boolean {
+    const find = this.db.prepare(`SELECT item_id, location_id, container_id, primitive, target_ref
+      FROM effect_evidence WHERE persona_id=? AND fact_token=? AND world_id='default_world'`);
+    let visible: Set<string> | undefined;
+    return row => {
+      const effect = find.get(personaId, String(row.fact_token));
+      if (!effect) return true;
+      if (effect.item_id || effect.container_id || effect.primitive === "observe") {
+        if (!this.canRecallAt(personaId, String(effect.location_id), effect.container_id ? String(effect.container_id) : null)) return false;
+        if (effect.item_id) {
+          visible ??= new Set(this.listAuthorizedItems(personaId).map(it => it.itemId));
+          if (!visible.has(String(effect.item_id))) return false;
+        }
+        if (effect.primitive === "observe" && this.getItemObservation(personaId, String(effect.target_ref)).status !== "observed") return false;
+      }
+      return true;
+    };
+  }
+
   listTodayCommittedEvents(
     personaId: string,
     nowMs = Date.now(),
@@ -4074,10 +6375,11 @@ export class EmaBetaWorldKernelStore {
       .prepare(
         `SELECT * FROM committed_events
          WHERE persona_id = ? AND occurred_at >= ? AND occurred_at < ?
+         ${this.isKillSwitchDisabled("s5_reality_projection") ? `AND kind NOT IN ${ITEM_EVENT_KINDS_SQL}` : ""}
          ORDER BY occurred_at DESC, rowid DESC`,
       )
       .all(personaId, startMs, endMs) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapCommittedEvent(r));
+    return rows.filter(this.historyFilter(personaId)).map((r) => this.mapCommittedEvent(r));
   }
 
   ensurePresence(personaId: string, defaults?: { enabled?: boolean }): ActorPresence {
@@ -4325,6 +6627,13 @@ export class EmaBetaWorldKernelStore {
     return rows.map((r) => this.mapProposal(r));
   }
 
+  private visibleProposals(personaId: string): KernelProposal[] {
+    const proposals = this.listProposals(personaId);
+    if (!proposals.some(p => p.suggestedActionId === "journey:balcony-reading")) return proposals;
+    const current = this.bookJourneys.current(personaId);
+    return proposals.filter(p => p.suggestedActionId !== "journey:balcony-reading" || p.proposalId === current?.proposalId);
+  }
+
   private mapProposal(r: Record<string, unknown>): KernelProposal {
     return {
       proposalId: String(r.proposal_id),
@@ -4343,36 +6652,47 @@ export class EmaBetaWorldKernelStore {
   respondProposal(input: {
     personaId: string;
     proposalId: string;
-    decision: "accept" | "reject" | "reschedule";
+    decision: "accept" | "reject" | "decline" | "reschedule" | "later";
     rescheduledNote?: string;
     idempotencyKey?: string;
   }): { proposal: KernelProposal; receipt?: CommitReceipt } {
     return this.runInTx(() => {
       const presence = this.ensurePresence(input.personaId);
       const row = this.db
-        .prepare(`SELECT * FROM s3_proposals WHERE persona_id = ? AND proposal_id = ?`)
+        .prepare("SELECT * FROM s3_proposals WHERE persona_id = ? AND proposal_id = ?")
         .get(input.personaId, input.proposalId) as Record<string, unknown> | undefined;
       if (!row) {
         throw new Error(`Proposal "${input.proposalId}" not found.`);
       }
       const existing = this.mapProposal(row);
+      if (existing.suggestedActionId === "journey:balcony-reading" &&
+          this.bookJourneys.current(input.personaId)?.proposalId !== existing.proposalId) {
+        throw new Error("JOURNEY_UNAVAILABLE");
+      }
       if (existing.status === "accepted" || existing.status === "rejected") {
         throw new Error(`PROPOSAL_TERMINAL_STATE: proposal "${existing.proposalId}" is already ${existing.status}.`);
       }
       const now = Date.now();
+      if (!["accept", "decline", "reject", "reschedule", "later"].includes(input.decision)) throw new Error("INVALID_PROPOSAL_DECISION");
+      const decision =
+        input.decision === "decline"
+          ? "reject"
+          : input.decision === "later"
+            ? "reschedule"
+            : input.decision;
 
-      if (input.decision === "reject") {
+      if (decision === "reject") {
         this.db
-          .prepare(`UPDATE s3_proposals SET status = 'rejected', updated_at = ? WHERE proposal_id = ?`)
+          .prepare("UPDATE s3_proposals SET status = 'rejected', updated_at = ? WHERE proposal_id = ?")
           .run(now, existing.proposalId);
         this.queueInvalidation(input.personaId, presence.factToken, "proposal_rejected");
         return { proposal: { ...existing, status: "rejected", updatedAt: now } };
       }
-      if (input.decision === "reschedule") {
+      if (decision === "reschedule") {
         const note = input.rescheduledNote?.trim() || "稍后再约时间";
         this.db
           .prepare(
-            `UPDATE s3_proposals SET status = 'rescheduled', rescheduled_note = ?, updated_at = ? WHERE proposal_id = ?`,
+            "UPDATE s3_proposals SET status = 'rescheduled', rescheduled_note = ?, updated_at = ? WHERE proposal_id = ?",
           )
           .run(note, now, existing.proposalId);
         this.queueInvalidation(input.personaId, presence.factToken, "proposal_rescheduled");
@@ -4383,6 +6703,20 @@ export class EmaBetaWorldKernelStore {
 
       if (!presence.enabled) {
         throw new Error("ACTOR_DISABLED_FAIL_CLOSED: disabled actor cannot materialize accepted proposal.");
+      }
+
+      if (
+        existing.suggestedActionId.startsWith("journey:") ||
+        existing.suggestedActionId.startsWith("plan:")
+      ) {
+        this.db
+          .prepare("UPDATE s3_proposals SET status = 'accepted', updated_at = ? WHERE proposal_id = ?")
+          .run(now, existing.proposalId);
+        this.queueInvalidation(input.personaId, presence.factToken, "proposal_accepted");
+        const updatedRow = this.db
+          .prepare("SELECT * FROM s3_proposals WHERE proposal_id = ?")
+          .get(existing.proposalId) as Record<string, unknown>;
+        return { proposal: this.mapProposal(updatedRow) };
       }
 
       const receipt = this.submitIntent({
@@ -4411,6 +6745,75 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
+  // Do not silently restore legacy, unbound reading when an installed world's switches close.
+  private usesReadingRules(): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM world_objects WHERE migrated_item_id IS NOT NULL
+      UNION ALL SELECT 1 FROM item_ledger WHERE primitive='install'
+      UNION ALL SELECT 1 FROM item_definitions WHERE allowed_uses_json LIKE '%"use:read"%' LIMIT 1`).get();
+  }
+
+  private readingPlace(place: WorldPlace, personaId: string): boolean {
+    return !place.isPrivate && this.isPlaceAuthorizedForActor(place, personaId) &&
+      (!!ACTIVITY_META["action:read_book"]?.allowedLocations?.includes(place.placeId) ||
+        (place.scope === "residence" && place.ownerPersonaId === personaId));
+  }
+
+  /** Reused inside BEGIN IMMEDIATE on submission. An option is a full target tuple,
+   * not just an actionId (in particular the same held item can have many destinations). */
+  private itemTransitions(presence: ActorPresence, place: WorldPlace, now: number, reservationId?: string): AllowedTransition[] {
+    const { personaId } = presence;
+    if (!presence.enabled || presence.posture === "sleeping" || place.isPrivate ||
+        !this.isPlaceAuthorizedForActor(place, personaId)) return [];
+    const targetLocationId = place.placeId;
+    const containers = this.listAuthorizedContainers(personaId, { placeId: targetLocationId }).filter(c => c.isOpen);
+    const local = this.listAuthorizedItems(personaId, { placeId: targetLocationId });
+    const held = this.listAuthorizedItems(personaId, { placementType: "actor_held" });
+    const canWrite = !this.isKillSwitchDisabled("s5_item_writes");
+    const visible = [...local, ...held];
+    const canRead = canWrite && this.readingPlace(place, personaId) && readingLight(this.db, now, visible);
+    const destinations = held.length && canWrite
+      ? containers.filter(c => occupancy(this.db, c.containerId) < c.capacity) : [];
+    const options: AllowedTransition[] = containers.map(c => ({
+      kind: "observe", actionId: `observe:${c.containerId}`, label: `观察「${c.label}」`,
+      targetLocationId, targetContainerId: c.containerId, containerRevision: c.revision,
+    }));
+    const reservation = this.db.prepare(`SELECT reservation_id FROM item_reservations
+      WHERE world_id='default_world' AND item_id=? AND status='active' AND expires_at>? LIMIT 1`);
+    for (const it of visible) {
+      const source = containers.find(c => c.containerId === it.containerId);
+      if (it.containerId && !source) continue;
+      const target = {
+        targetLocationId, targetItemId: it.itemId, itemRevision: it.revision, placementRevision: it.placementRevision,
+        ...(source ? {targetContainerId: source.containerId, containerRevision: source.revision} : {}),
+      };
+      if (it.allowedUses.includes("observe")) options.push({
+        ...target, kind: "observe", actionId: `observe:${it.itemId}`, label: `查看「${it.name}」`,
+      });
+      if (!canWrite) continue;
+      const active = reservation.get(it.itemId, now);
+      if (active && active.reservation_id !== reservationId) continue;
+      if (it.placementType === "actor_held") {
+        if (it.allowedUses.includes("place")) {
+          for (const c of destinations) {
+            if (c.containerId === it.itemId || c.anchorObjectId === it.itemId || !acceptsType(c, it.category, it.definitionRef)) continue;
+            options.push({
+              ...target, kind: "place", actionId: `place:${it.itemId}`, label: `将「${it.name}」放到「${c.label}」`,
+              targetContainerId: c.containerId, containerRevision: c.revision,
+            });
+          }
+        }
+      } else if (held.length < 3 && it.allowedUses.includes("take") && it.allowedUses.includes("place")) {
+        options.push({...target, kind: "take", actionId: `take:${it.itemId}`, label: `拿起「${it.name}」`});
+      }
+      if (active) continue;
+      for (const use of new Set(it.allowedUses)) {
+        const label = use === "use:read" && canRead ? `阅读「${it.name}」` : itemFunction(it, use)?.label;
+        if (label) options.push({...target, kind: "use", actionId: `${use}:${it.itemId}`, label});
+      }
+    }
+    return options;
+  }
+
   computeDecisionOpportunity(personaId: string): DecisionOpportunity {
     const presence = this.ensurePresence(personaId);
     const currentLocation =
@@ -4424,7 +6827,7 @@ export class EmaBetaWorldKernelStore {
         label: "清晨醒来整理精神",
       });
       return {
-        opportunityId: newToken("opp"),
+        opportunityId: decisionVersion(presence, allowed),
         personaId,
         factToken: presence.factToken,
         authorityEpoch: presence.authorityEpoch,
@@ -4434,7 +6837,7 @@ export class EmaBetaWorldKernelStore {
         posture: presence.posture,
         allowedTransitions: allowed,
         activeGoals: this.listGoals(personaId).filter((g) => g.status === "active"),
-        pendingProposals: this.listProposals(personaId).filter((p) => p.status === "pending"),
+        pendingProposals: this.visibleProposals(personaId).filter((p) => p.status === "pending"),
         createdAt: Date.now(),
       };
     }
@@ -4462,7 +6865,16 @@ export class EmaBetaWorldKernelStore {
     const isOwnResidence =
       currentLocation.scope === "residence" && currentLocation.ownerPersonaId === personaId;
 
+    const items = this.isKillSwitchDisabled("s5_reality_projection") ? []
+      : this.itemTransitions(presence, currentLocation, Date.now());
+    const boundReading = this.usesReadingRules();
     for (const [actionId, meta] of Object.entries(ACTIVITY_META)) {
+      if (actionId === "action:read_book" && boundReading) {
+        // Generic reading is an alias for one unambiguous authorized instance, not a second effect.
+        const readable = items.filter(t => t.actionId.startsWith("use:read:"));
+        if (readable.length === 1) allowed.push({ ...readable[0], kind: "activity", actionId, label: meta.title });
+        continue;
+      }
       const allowSleepOrWakeInResidence =
         isOwnResidence && (actionId === "action:sleep" || actionId === "action:wake_up");
       if (
@@ -4478,6 +6890,8 @@ export class EmaBetaWorldKernelStore {
       }
     }
     for (const customAct of this.listCustomActions()) {
+      if (customAct.actionId === "action:read_book") continue;
+      if (/^(?:observe|take|place|use|reserve|release):/.test(customAct.actionId)) continue;
       if (!customAct.allowedLocations || customAct.allowedLocations.includes(currentLocation.placeId)) {
         if (!allowed.some((a) => a.actionId === customAct.actionId)) {
           allowed.push({
@@ -4490,15 +6904,20 @@ export class EmaBetaWorldKernelStore {
     }
 
     if (!currentLocation.isPrivate) {
-      const locationObjects = this.listObjects(currentLocation.placeId);
+      const locationObjects = this.listObjects(currentLocation.placeId, { personaId });
       for (const obj of locationObjects) {
+        if (obj.migratedItemId || obj.projectionOnly) {
+          continue;
+        }
         allowed.push({
           actionId: `interact:${obj.objectId}`,
           kind: "interact",
-          label: `与「${obj.name}」互动（当前：${obj.stateText}）`,
+          label: `与「${obj.name}」互动`,
           targetObjectId: obj.objectId,
         });
       }
+
+      allowed.push(...items);
       allowed.push({
         actionId: `evolve:${currentLocation.placeId}`,
         kind: "evolve",
@@ -4512,10 +6931,10 @@ export class EmaBetaWorldKernelStore {
     );
 
     const goals = this.listGoals(personaId).filter((g) => g.status === "active");
-    const proposals = this.listProposals(personaId).filter((p) => p.status === "pending");
+    const proposals = this.visibleProposals(personaId).filter((p) => p.status === "pending");
 
     return {
-      opportunityId: newToken("opp"),
+      opportunityId: decisionVersion(presence, allowed),
       personaId,
       factToken: presence.factToken,
       authorityEpoch: presence.authorityEpoch,
@@ -4531,15 +6950,50 @@ export class EmaBetaWorldKernelStore {
   }
 
   submitIntent(input: SubmitIntentInput): CommitReceipt {
+    return this.commitIntent(input, true);
+  }
+
+  private commitIntent(input: SubmitIntentInput, direct = false): CommitReceipt {
     return this.runInTx(() => {
-      const presence = this.ensurePresence(input.personaId);
+      // An untrusted submission must never initialize its own actor, even on a
+      // rejection path. Explicit actor initialization belongs to the opportunity issuer.
+      const actor = this.db.prepare("SELECT * FROM actor_presence WHERE persona_id = ?").get(input.personaId);
+      if (!actor && direct) {
+        return this.failReceipt(
+          { personaId: input.personaId, factToken: "", authorityEpoch: 0, runtimeGeneration: 0 },
+          input.idempotencyKey, input.actionId, "ACTOR_NOT_INITIALIZED", false,
+        );
+      }
+      const presence = actor ? this.mapPresence(actor) : this.ensurePresence(input.personaId);
+      if (direct && (/^(plan-move:|plan-exec:|journey:)/.test(input.idempotencyKey) || /^(plan:|book:)/.test(input.activityId?.trim() ?? ""))) {
+        return this.failReceipt(presence, input.idempotencyKey, input.actionId, "RESERVED_ACTIVITY_SCOPE", false);
+      }
+      const writeTarget = /^(?:take|place|use:[a-z_]+):(.+)$/.exec(input.actionId)?.[1];
+      const requiresChoice = !!writeTarget && !(writeTarget === "item:short-story-book" &&
+        this.getItemProjection(writeTarget)?.legacyObjectId === "obj:short-story-book");
       const forgedAttemptIgnored =
         input.forgedOutcome !== undefined || input.forgedRetryAt !== undefined;
       const payloadDigest = stableDigest({
         personaId: input.personaId,
         actionId: input.actionId,
+        ...(requiresChoice ? {
+          opportunityId: input.opportunityId,
+          expectedGeneration: input.expectedGeneration,
+          expectedFactToken: input.expectedFactToken,
+        } : {}),
         targetLocationId: input.targetLocationId ?? null,
         ...(input.targetObjectId !== undefined ? { targetObjectId: input.targetObjectId } : {}),
+        ...(input.targetItemId !== undefined ? { targetItemId: input.targetItemId } : {}),
+        ...(input.targetContainerId !== undefined ? { targetContainerId: input.targetContainerId } : {}),
+        ...(input.targetSlotId !== undefined ? { targetSlotId: input.targetSlotId } : {}),
+        ...(input.reservationId !== undefined ? { reservationId: input.reservationId } : {}),
+        ...(input.expectedItemRevision !== undefined ? { expectedItemRevision: input.expectedItemRevision } : {}),
+        ...(input.expectedContainerRevision !== undefined ? { expectedContainerRevision: input.expectedContainerRevision } : {}),
+        ...(input.expectedPlacementRevision !== undefined ? { expectedPlacementRevision: input.expectedPlacementRevision } : {}),
+        ...(input.quantity !== undefined ? { quantity: input.quantity } : {}),
+        ...(input.stepId !== undefined ? { stepId: input.stepId } : {}),
+        ...(input.activityId !== undefined ? { activityId: input.activityId } : {}),
+        ...(input.reservationTtlMs !== undefined ? { reservationTtlMs: input.reservationTtlMs } : {}),
         goalId: input.goalId ?? null,
         proposalId: input.proposalId ?? null,
         note: input.note ?? null,
@@ -4559,6 +7013,20 @@ export class EmaBetaWorldKernelStore {
           );
         }
         const stored = JSON.parse(String(existingRow.receipt_json)) as CommitReceipt;
+        // A replay is also a projection. Do not return a cached item, observation,
+        // event or episode when its current surface is disabled. Keep legacy book replay.
+        if ((requiresChoice || stored.observation || stored.evidences?.some(e => e.primitive === "use:read")) &&
+            this.isKillSwitchDisabled("s5_reality_projection")) {
+          return this.failReceipt(presence, input.idempotencyKey, input.actionId,
+            "KILL_SWITCH_ACTIVE:s5_reality_projection", forgedAttemptIgnored);
+        }
+        if (stored.item && !this.isKillSwitchDisabled("s5_reality_projection") &&
+            !this.listAuthorizedItems(input.personaId).some(it => it.itemId === stored.item?.itemId)) {
+          return this.failReceipt(presence, input.idempotencyKey, input.actionId, "ITEM_NOT_ACCESSIBLE", forgedAttemptIgnored);
+        }
+        if (stored.observation && this.getItemObservation(input.personaId, stored.observation.targetRef).status !== "observed") {
+          return this.failReceipt(presence, input.idempotencyKey, input.actionId, "STALE_OBSERVATION", forgedAttemptIgnored);
+        }
         return { ...stored, replayed: true };
       }
 
@@ -4605,13 +7073,156 @@ export class EmaBetaWorldKernelStore {
         );
       }
 
-      const opportunity = this.computeDecisionOpportunity(input.personaId);
-      const matched = opportunity.allowedTransitions.find(
-        (t) =>
-          t.actionId === input.actionId &&
-          (!input.targetLocationId || t.targetLocationId === input.targetLocationId) &&
-          (!input.targetObjectId || t.targetObjectId === input.targetObjectId),
-      );
+      if (input.activityId?.trim()) {
+        const prior = this.db.prepare("SELECT persona_id, proposal_id FROM life_activities WHERE activity_id=?").get(input.activityId.trim());
+        if (prior && (prior.persona_id !== input.personaId || prior.proposal_id !== (input.proposalId ?? null))) {
+          return this.failReceipt(presence, input.idempotencyKey, input.actionId, "ACTIVITY_SCOPE_MISMATCH", forgedAttemptIgnored);
+        }
+      }
+      const genericRead = input.actionId === "action:read_book" && this.usesReadingRules();
+      const isItemWriteAction = genericRead ||
+        input.actionId.startsWith("take:") ||
+        input.actionId.startsWith("place:") ||
+        input.actionId.startsWith("reserve:") ||
+        input.actionId.startsWith("release:") ||
+        input.actionId.startsWith("use:");
+      if (isItemWriteAction && this.isKillSwitchDisabled("s5_item_writes")) {
+        return this.failReceipt(
+          presence,
+          input.idempotencyKey,
+          input.actionId,
+          "KILL_SWITCH_ACTIVE:s5_item_writes",
+          forgedAttemptIgnored,
+        );
+      }
+
+      // Preserve the write kill switch's precedence for legacy callers with no generation.
+      if (requiresChoice && input.expectedGeneration === undefined) {
+        return this.failReceipt(presence, input.idempotencyKey, input.actionId, "STALE_GENERATION", forgedAttemptIgnored);
+      }
+      const isS5ItemPrimitive = genericRead ||
+        input.actionId.startsWith("observe:") ||
+        input.actionId.startsWith("reserve:") ||
+        input.actionId.startsWith("release:") ||
+        input.actionId.startsWith("take:") ||
+        input.actionId.startsWith("place:") ||
+        input.actionId.startsWith("use:");
+
+      if (input.actionId.startsWith("interact:")) {
+        const checkObjId = input.targetObjectId ?? input.actionId.slice("interact:".length);
+        const rawObjRow = this.db
+          .prepare("SELECT migrated_item_id, projection_only, place_id FROM world_objects WHERE object_id = ?")
+          .get(checkObjId) as Record<string, unknown> | undefined;
+        if (
+          rawObjRow &&
+          (rawObjRow.migrated_item_id !== null && rawObjRow.migrated_item_id !== undefined ||
+            Number(rawObjRow.projection_only ?? 0) === 1)
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "LEGACY_OBJECT_MIGRATED_USE_ITEM_PRIMITIVE",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          rawObjRow &&
+          input.targetLocationId &&
+          input.targetLocationId !== String(rawObjRow.place_id)
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FORBIDDEN_OR_UNKNOWN_TRANSITION",
+            forgedAttemptIgnored,
+          );
+        }
+      }
+
+      const rejectChoice = (code: string) => this.failReceipt(presence, input.idempotencyKey, input.actionId, code, forgedAttemptIgnored);
+      let matched: AllowedTransition | undefined;
+      if (genericRead) {
+        const opportunity = this.computeDecisionOpportunity(input.personaId);
+        const option = opportunity.allowedTransitions.find(t => t.actionId === input.actionId);
+        if (!option?.targetItemId) return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+        if (input.opportunityId !== undefined && input.opportunityId !== opportunity.opportunityId) return rejectChoice("STALE_OPPORTUNITY");
+        if (input.targetObjectId !== undefined || input.reservationId !== undefined ||
+            (input.targetLocationId !== undefined && input.targetLocationId !== option.targetLocationId) ||
+            (input.targetItemId !== undefined && input.targetItemId !== option.targetItemId) ||
+            (input.targetContainerId !== undefined && input.targetContainerId !== option.targetContainerId) ||
+            (input.targetSlotId !== undefined && input.targetSlotId !== option.targetContainerId)) return rejectChoice("TARGET_REF_MISMATCH");
+        if (input.expectedItemRevision !== undefined && input.expectedItemRevision !== option.itemRevision) return rejectChoice("STALE_ITEM_REVISION");
+        if (input.expectedPlacementRevision !== undefined && input.expectedPlacementRevision !== option.placementRevision) return rejectChoice("STALE_PLACEMENT_REVISION");
+        if (input.expectedContainerRevision !== undefined && input.expectedContainerRevision !== option.containerRevision) return rejectChoice("STALE_CONTAINER_REVISION");
+        matched = { ...option, kind: "use" };
+        input = { ...input, targetItemId: option.targetItemId, expectedItemRevision: option.itemRevision,
+          expectedPlacementRevision: option.placementRevision, expectedContainerRevision: option.containerRevision };
+      } else if (isS5ItemPrimitive) {
+        const parsed = /^(observe|reserve|release|take|place|use:[a-z_]+):(.+)$/.exec(input.actionId);
+        if (!parsed || parsed[2].trim() !== parsed[2]) return rejectChoice("TARGET_REF_MISMATCH");
+        const [, primitive, suffix] = parsed;
+        const kind = (primitive.startsWith("use:") ? "use" : primitive) as AllowedTransition["kind"];
+        const supplied = kind === "release" ? input.reservationId : kind === "observe" ? input.targetItemId ?? input.targetContainerId : input.targetItemId;
+        const containerId = input.targetContainerId ?? input.targetSlotId;
+        if ((supplied !== undefined && supplied !== suffix) || input.targetObjectId !== undefined ||
+            (input.targetLocationId !== undefined && input.targetLocationId !== presence.currentLocationId) ||
+            (input.targetSlotId !== undefined && input.targetContainerId !== undefined && input.targetSlotId !== input.targetContainerId)) {
+          return rejectChoice("TARGET_REF_MISMATCH");
+        }
+        const projected = !this.isKillSwitchDisabled("s5_reality_projection");
+        const item = this.getItemProjection(suffix);
+        const legacy = item?.legacyObjectId === "obj:short-story-book" && item.itemId === "item:short-story-book";
+        // The legacy migration and fenced reservation APIs predate actor projection. Keep
+        // their detailed rejection codes, but never synthesize a new household choice.
+        const reservation = kind === "reserve" || kind === "release";
+        // A legacy container/place observation must not expose an installed item after
+        // projection is switched off. Include both the original slot and current placement.
+        if (!projected && !legacy && kind !== "release") {
+          const legacyObservation = kind === "observe" && !item && !this.db.prepare(`
+            SELECT 1 FROM item_ledger l JOIN item_placements p
+              ON p.world_id = l.world_id AND p.item_id = l.item_id
+            WHERE l.world_id = 'default_world' AND l.primitive = 'install'
+              AND (l.to_ref = ? OR p.container_id = ? OR p.place_id = ?) LIMIT 1
+          `).get(suffix, suffix, suffix);
+          if (!legacyObservation) return rejectChoice("KILL_SWITCH_ACTIVE:s5_reality_projection");
+        }
+        if (kind === "reserve" && !legacy) return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+        if (kind === "reserve" && item && !item.allowedUses.includes("take")) return rejectChoice("ITEM_FIXED");
+        if (item && kind !== "place" && containerId !== undefined && containerId !== item.containerId) return rejectChoice("TARGET_REF_MISMATCH");
+        if (item && (kind === "place" || kind === "take" || kind === "use") && input.quantity !== undefined && input.quantity !== item.quantity) {
+          return rejectChoice("INVALID_QUANTITY");
+        }
+        if (projected && !reservation) {
+          const place = this.getPlace(presence.currentLocationId);
+          if (!place) return rejectChoice("FORBIDDEN_PRIVATE_PLACE");
+          const opportunity = requiresChoice ? this.computeDecisionOpportunity(input.personaId) : undefined;
+          const options = opportunity?.allowedTransitions ??
+            this.itemTransitions(presence, place, Date.now(), kind === "take" ? input.reservationId : undefined);
+          matched = options.find(t =>
+            t.actionId === input.actionId && t.kind === kind && t.targetItemId === input.targetItemId &&
+            t.targetContainerId === containerId && (!requiresChoice || t.targetLocationId === input.targetLocationId));
+          if (!matched) return rejectChoice("FORBIDDEN_OR_UNKNOWN_TRANSITION");
+          if (matched.itemRevision !== input.expectedItemRevision) return rejectChoice("STALE_ITEM_REVISION");
+          if (matched.placementRevision !== input.expectedPlacementRevision) return rejectChoice("STALE_PLACEMENT_REVISION");
+          if (matched.containerRevision !== input.expectedContainerRevision) return rejectChoice("STALE_CONTAINER_REVISION");
+          if (opportunity && opportunity.opportunityId !== input.opportunityId) return rejectChoice("STALE_OPPORTUNITY");
+        } else {
+          matched = {actionId: input.actionId, kind, label: input.actionId, targetItemId: input.targetItemId, targetContainerId: containerId};
+        }
+      } else {
+        if (input.targetItemId !== undefined || input.targetContainerId !== undefined || input.targetSlotId !== undefined) {
+          return rejectChoice("TARGET_REF_MISMATCH");
+        }
+        const opportunity = this.computeDecisionOpportunity(input.personaId);
+        matched = opportunity.allowedTransitions.find(
+          (t) =>
+            t.actionId === input.actionId &&
+            (!input.targetLocationId || t.targetLocationId === input.targetLocationId) &&
+            (!input.targetObjectId || t.targetObjectId === input.targetObjectId),
+        );
+      }
       if (!matched) {
         return this.failReceipt(
           presence,
@@ -4622,8 +7233,11 @@ export class EmaBetaWorldKernelStore {
         );
       }
 
-      const now = Date.now();
+      // Neither a caller-supplied timestamp nor a previously issued option can grant daylight.
+      const now = genericRead || input.actionId.startsWith("use:read:") ? Date.now() : input.nowMs ?? Date.now();
       const nextToken = newToken("fact");
+      const preRevision = this.getRevision();
+      const postRevision = preRevision + 1;
 
       // Zero kernel substitution: rest / no_action never fabricates an activity.
       if (matched.kind === "no_action" || matched.kind === "rest") {
@@ -4661,7 +7275,7 @@ export class EmaBetaWorldKernelStore {
       let nextLocationId = presence.currentLocationId;
       let nextPosture: ActorPosture = presence.posture;
       let eventKind = "activity_completed";
-      let summary = input.note?.trim() || matched.label;
+      let summary = matched.label;
       let updatedObject: WorldObject | undefined;
       let updatedPlace: WorldPlace | undefined;
 
@@ -4689,7 +7303,7 @@ export class EmaBetaWorldKernelStore {
         this.upsertKnowledge(
           input.personaId,
           `place:${dest.placeId}`,
-          `已亲自到达「${dest.name}」：${dest.description}`,
+          `已亲自到达「${dest.name}」`,
           "observed",
           nextToken,
         );
@@ -4725,11 +7339,11 @@ export class EmaBetaWorldKernelStore {
         updatedObject = this.getObjectRaw(obj.objectId) ?? undefined;
         nextPosture = "organizing";
         eventKind = "object_interacted";
-        summary = `在「${objPlace.name}」与「${obj.name}」互动：${nextStateText}`;
+        summary = `在「${objPlace.name}」与「${obj.name}」互动`;
         this.upsertKnowledge(
           input.personaId,
           `object:${obj.objectId}`,
-          `在「${objPlace.name}」与「${obj.name}」互动，当前状态：${nextStateText}`,
+          `在「${objPlace.name}」与「${obj.name}」互动`,
           "observed",
           nextToken,
         );
@@ -4786,14 +7400,1116 @@ export class EmaBetaWorldKernelStore {
         updatedPlace = this.getPlace(place.placeId) ?? undefined;
         nextPosture = "organizing";
         eventKind = "place_evolved";
-        summary = `在「${place.name}」布置了角落：${finalNote}`;
+        summary = `在「${place.name}」布置了角落`;
         this.upsertKnowledge(
           input.personaId,
           `place:${place.placeId}`,
-          `亲自布置了「${place.name}」：${nextDescription}`,
+          `亲自布置了「${place.name}」`,
           "observed",
           nextToken,
         );
+      } else if (matched.kind === "observe") {
+        const targetRef = input.actionId.slice("observe:".length).trim();
+        if (!targetRef || targetRef === "private-storage" || targetRef.startsWith("slot:private-storage")) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FORBIDDEN_PRIVATE_PLACE",
+            forgedAttemptIgnored,
+          );
+        }
+        const placeTarget = this.getPlace(targetRef);
+        const containerTarget = this.getContainer(targetRef);
+        const itemTarget = this.getItemProjection(targetRef);
+
+        if (placeTarget) {
+          if (!this.isPlaceAuthorizedForActor(placeTarget, input.personaId)) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "FORBIDDEN_PRIVATE_PLACE",
+              forgedAttemptIgnored,
+            );
+          }
+          if (placeTarget.placeId !== presence.currentLocationId) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "TARGET_NOT_AT_LOCATION",
+              forgedAttemptIgnored,
+            );
+          }
+          const itemsHere = this.listAuthorizedItems(input.personaId, {
+            placeId: placeTarget.placeId,
+          });
+          const obsSnap = {
+            kind: "place",
+            placeId: placeTarget.placeId,
+            items: itemsHere.map((it) => ({
+              itemId: it.itemId,
+              name: it.name,
+              quantity: it.quantity,
+              revision: it.revision,
+            })),
+          };
+          this.db
+            .prepare(
+              `INSERT INTO item_observations (
+                 persona_id, target_ref, observed_revision, status, snapshot_json, evidence_id, observed_at
+               ) VALUES (?, ?, ?, 'observed', ?, NULL, ?)
+               ON CONFLICT(persona_id, target_ref) DO UPDATE SET
+                 observed_revision = excluded.observed_revision,
+                 status = 'observed',
+                 snapshot_json = excluded.snapshot_json,
+                 observed_at = excluded.observed_at`,
+            )
+            .run(input.personaId, targetRef, postRevision, JSON.stringify(obsSnap), now);
+          eventKind = "target_observed";
+          summary = `观察了「${placeTarget.name}」`;
+        } else if (containerTarget) {
+          const cPlace = this.getPlace(containerTarget.placeId);
+          if (!this.isPlaceAuthorizedForActor(cPlace, input.personaId)) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "FORBIDDEN_PRIVATE_PLACE",
+              forgedAttemptIgnored,
+            );
+          }
+          if (
+            containerTarget.accessPolicy === "owner_only" &&
+            containerTarget.ownerPersonaId !== input.personaId
+          ) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "FORBIDDEN_CONTAINER_ACCESS",
+              forgedAttemptIgnored,
+            );
+          }
+          if (containerTarget.placeId !== presence.currentLocationId) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "CONTAINER_NOT_AT_LOCATION",
+              forgedAttemptIgnored,
+            );
+          }
+          if (!this.isContainerAuthorizedForActor(containerTarget, input.personaId)) return rejectChoice("FORBIDDEN_CONTAINER_ACCESS");
+          if (!containerTarget.isOpen) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "CONTAINER_CLOSED",
+              forgedAttemptIgnored,
+            );
+          }
+          if (
+            input.expectedContainerRevision !== undefined &&
+            containerTarget.revision !== input.expectedContainerRevision
+          ) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "STALE_CONTAINER_REVISION",
+              forgedAttemptIgnored,
+            );
+          }
+          const rawItemsInContainer = this.db
+            .prepare(
+              `SELECT wi.*, idf.display_name, idf.category, idf.allowed_uses_json,
+                      ip.placement_type, ip.holder_persona_id, ip.place_id, ip.container_id, ip.slot_id,
+                      ip.revision AS placement_revision, ip.updated_at AS ip_updated_at
+               FROM world_items wi
+               JOIN item_placements ip ON ip.world_id = wi.world_id AND ip.item_id = wi.item_id
+               LEFT JOIN item_definitions idf ON idf.type_id = wi.definition_ref
+               WHERE wi.world_id = 'default_world'
+                 AND wi.lifecycle = 'active'
+                 AND (ip.container_id = ? OR ip.slot_id = ?)
+                 AND ip.placement_type IN ('place_surface', 'container_object')
+                 AND (wi.owner_persona_id IS NULL OR wi.owner_persona_id = ?)
+               ORDER BY wi.item_id`,
+            )
+            .all(containerTarget.containerId, containerTarget.containerId, input.personaId) as Array<
+            Record<string, unknown>
+          >;
+          const mappedItems = rawItemsInContainer.map((r) => this.mapItemProjectionRow(r));
+          const obsSnap = {
+            kind: "container",
+            containerId: containerTarget.containerId,
+            placeId: containerTarget.placeId,
+            isEmpty: mappedItems.length === 0,
+            items: mappedItems.map((it) => ({
+              itemId: it.itemId,
+              name: it.name,
+              quantity: it.quantity,
+              revision: it.revision,
+            })),
+          };
+          this.db
+            .prepare(
+              `INSERT INTO item_observations (
+                 persona_id, target_ref, observed_revision, status, snapshot_json, evidence_id, observed_at
+               ) VALUES (?, ?, ?, 'observed', ?, NULL, ?)
+               ON CONFLICT(persona_id, target_ref) DO UPDATE SET
+                 observed_revision = excluded.observed_revision,
+                 status = 'observed',
+                 snapshot_json = excluded.snapshot_json,
+                 observed_at = excluded.observed_at`,
+            )
+            .run(
+              input.personaId,
+              containerTarget.containerId,
+              containerTarget.revision,
+              JSON.stringify(obsSnap),
+              now,
+            );
+          for (const it of mappedItems) {
+            this.db
+              .prepare(
+                `INSERT INTO item_observations (
+                   persona_id, target_ref, observed_revision, status, snapshot_json, evidence_id, observed_at
+                 ) VALUES (?, ?, ?, 'observed', ?, NULL, ?)
+                 ON CONFLICT(persona_id, target_ref) DO UPDATE SET
+                   observed_revision = excluded.observed_revision,
+                   status = 'observed',
+                   snapshot_json = excluded.snapshot_json,
+                   observed_at = excluded.observed_at`,
+              )
+              .run(
+                input.personaId,
+                it.itemId,
+                it.revision,
+                JSON.stringify({
+                  kind: "item",
+                  itemId: it.itemId,
+                  name: it.name,
+                  containerId: containerTarget.containerId,
+                  placeId: containerTarget.placeId,
+                  stateText: it.stateText,
+                }),
+                now,
+              );
+          }
+          eventKind = "target_observed";
+          summary =
+            mappedItems.length === 0
+              ? `查看了「${containerTarget.label}」，里面是空的`
+              : `查看了「${containerTarget.label}」，看到了${mappedItems.map((i) => i.name).join("、")}`;
+        } else if (itemTarget) {
+          if (itemTarget.ownerPersonaId && itemTarget.ownerPersonaId !== input.personaId) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "FORBIDDEN_ITEM_ACCESS",
+              forgedAttemptIgnored,
+            );
+          }
+          if (itemTarget.placementType === "actor_held") {
+            if (itemTarget.holderPersonaId !== input.personaId) {
+              return this.failReceipt(
+                presence,
+                input.idempotencyKey,
+                input.actionId,
+                "FORBIDDEN_ITEM_ACCESS",
+                forgedAttemptIgnored,
+              );
+            }
+          } else {
+            const iPlace = itemTarget.placeId ? this.getPlace(itemTarget.placeId) : null;
+            if (!this.isPlaceAuthorizedForActor(iPlace, input.personaId)) {
+              return this.failReceipt(
+                presence,
+                input.idempotencyKey,
+                input.actionId,
+                "FORBIDDEN_PRIVATE_PLACE",
+                forgedAttemptIgnored,
+              );
+            }
+            if (itemTarget.containerId) {
+              const iCont = this.getContainer(itemTarget.containerId);
+              if (iCont && !this.isContainerAuthorizedForActor(iCont, input.personaId)) {
+                return this.failReceipt(
+                  presence,
+                  input.idempotencyKey,
+                  input.actionId,
+                  "FORBIDDEN_CONTAINER_ACCESS",
+                  forgedAttemptIgnored,
+                );
+              }
+              if (iCont && iCont.containerKind === "container_object" && !iCont.isOpen) {
+                return this.failReceipt(
+                  presence,
+                  input.idempotencyKey,
+                  input.actionId,
+                  "CONTAINER_CLOSED",
+                  forgedAttemptIgnored,
+                );
+              }
+            }
+            if (itemTarget.placeId !== presence.currentLocationId) {
+              return this.failReceipt(
+                presence,
+                input.idempotencyKey,
+                input.actionId,
+                "ITEM_NOT_AT_LOCATION",
+                forgedAttemptIgnored,
+              );
+            }
+          }
+          if (
+            input.expectedItemRevision !== undefined &&
+            itemTarget.revision !== input.expectedItemRevision
+          ) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "STALE_ITEM_REVISION",
+              forgedAttemptIgnored,
+            );
+          }
+          const obsSnap = {
+            kind: "item",
+            itemId: itemTarget.itemId,
+            name: itemTarget.name,
+            placementType: itemTarget.placementType,
+            placeId: itemTarget.placeId,
+            containerId: itemTarget.containerId,
+            stateText: itemTarget.stateText,
+          };
+          this.db
+            .prepare(
+              `INSERT INTO item_observations (
+                 persona_id, target_ref, observed_revision, status, snapshot_json, evidence_id, observed_at
+               ) VALUES (?, ?, ?, 'observed', ?, NULL, ?)
+               ON CONFLICT(persona_id, target_ref) DO UPDATE SET
+                 observed_revision = excluded.observed_revision,
+                 status = 'observed',
+                 snapshot_json = excluded.snapshot_json,
+                 observed_at = excluded.observed_at`,
+            )
+            .run(input.personaId, itemTarget.itemId, itemTarget.revision, JSON.stringify(obsSnap), now);
+          eventKind = "target_observed";
+          summary = `观察了「${itemTarget.name}」`;
+        } else {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "UNKNOWN_TARGET",
+            forgedAttemptIgnored,
+          );
+        }
+      } else if (matched.kind === "reserve") {
+        const itemId = (input.targetItemId || input.actionId.slice("reserve:".length)).trim();
+        if (
+          input.quantity !== undefined &&
+          (!Number.isInteger(input.quantity) || input.quantity <= 0)
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "INVALID_QUANTITY",
+            forgedAttemptIgnored,
+          );
+        }
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "UNKNOWN_TARGET",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.revision !== input.expectedItemRevision) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_ITEM_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          item.placementRevision !== input.expectedPlacementRevision
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_PLACEMENT_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.ownerPersonaId && item.ownerPersonaId !== input.personaId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FORBIDDEN_ITEM_ACCESS",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.placementType === "actor_held" && item.holderPersonaId !== input.personaId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_ALREADY_HELD",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.placeId) {
+          const iPlace = this.getPlace(item.placeId);
+          if (!this.isPlaceAuthorizedForActor(iPlace, input.personaId)) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "FORBIDDEN_PRIVATE_PLACE",
+              forgedAttemptIgnored,
+            );
+          }
+        }
+        if (item.containerId) {
+          const cont = this.getContainer(item.containerId);
+          if (cont && !this.isContainerAuthorizedForActor(cont, input.personaId)) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "FORBIDDEN_CONTAINER_ACCESS",
+              forgedAttemptIgnored,
+            );
+          }
+        }
+        const rejectReservation = (reason: string) =>
+          this.failReceipt(presence, input.idempotencyKey, input.actionId, reason, forgedAttemptIgnored);
+        if (item.placeId !== presence.currentLocationId) return rejectReservation("ITEM_NOT_AT_LOCATION");
+        if (!input.activityId?.trim()) return rejectReservation("RESERVATION_ACTIVITY_REQUIRED");
+        if (item.containerId) {
+          const source = this.getContainer(item.containerId);
+          if (!source || source.placeId !== item.placeId ||
+              (input.targetContainerId && source.containerId !== input.targetContainerId)) {
+            return rejectReservation("CONTAINER_NOT_AT_LOCATION");
+          }
+          if (!source.isOpen) return rejectReservation("CONTAINER_CLOSED");
+          if (source.revision !== input.expectedContainerRevision) return rejectReservation("STALE_CONTAINER_REVISION");
+        }
+        if (input.reservationTtlMs !== undefined && (!Number.isSafeInteger(input.reservationTtlMs) || input.reservationTtlMs <= 0)) {
+          return rejectReservation("INVALID_RESERVATION_TTL");
+        }
+        const reqQty = input.quantity ?? 1;
+        if (reqQty > item.quantity) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "INSUFFICIENT_ITEM_QUANTITY",
+            forgedAttemptIgnored,
+          );
+        }
+        // Expire any stale active reservations on this item
+        this.db
+          .prepare(
+            "UPDATE item_reservations SET status = 'expired' WHERE world_id = 'default_world' AND item_id = ? AND status = 'active' AND expires_at <= ?",
+          )
+          .run(itemId, now);
+        const activeConflict = this.db
+          .prepare(
+            "SELECT * FROM item_reservations WHERE world_id = 'default_world' AND item_id = ? AND status = 'active' AND expires_at > ? LIMIT 1",
+          )
+          .get(itemId, now) as Record<string, unknown> | undefined;
+        if (activeConflict) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_ALREADY_RESERVED",
+            forgedAttemptIgnored,
+          );
+        }
+        const ttlMs = Math.max(
+          1,
+          Math.min(30 * 60 * 1000, Math.floor(input.reservationTtlMs ?? 15 * 60 * 1000)),
+        );
+        const resvId = input.reservationId?.trim() || newToken("resv");
+        const fenceToken = newToken("fence");
+        const holderActId = input.activityId.trim();
+        this.db
+          .prepare(
+            `INSERT INTO item_reservations (
+               reservation_id, world_id, item_id, holder_activity_id, persona_id, quantity, expires_at, fence_token, status
+             ) VALUES (?, 'default_world', ?, ?, ?, ?, ?, ?, 'active')`,
+          )
+          .run(resvId, itemId, holderActId, input.personaId, reqQty, now + ttlMs, fenceToken);
+        eventKind = "item_reserved";
+        summary = `预留了「${item.name}」`;
+      } else if (matched.kind === "release") {
+        const resvId = (input.reservationId || input.actionId.slice("release:".length)).trim();
+        const resvRow = this.db
+          .prepare("SELECT * FROM item_reservations WHERE reservation_id = ?")
+          .get(resvId) as Record<string, unknown> | undefined;
+        if (!resvRow) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "RESERVATION_NOT_FOUND",
+            forgedAttemptIgnored,
+          );
+        }
+        if (String(resvRow.persona_id) !== input.personaId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "RESERVATION_FENCE_MISMATCH",
+            forgedAttemptIgnored,
+          );
+        }
+        if (String(resvRow.status) === "active" && Number(resvRow.expires_at) <= now) {
+          this.db
+            .prepare("UPDATE item_reservations SET status = 'expired' WHERE reservation_id = ?")
+            .run(resvId);
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "RESERVATION_EXPIRED",
+            forgedAttemptIgnored,
+          );
+        }
+        if (String(resvRow.status) !== "active") {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            String(resvRow.status) === "expired" ? "RESERVATION_EXPIRED" : "RESERVATION_NOT_ACTIVE",
+            forgedAttemptIgnored,
+          );
+        }
+        if (resvRow.holder_activity_id !== input.activityId?.trim()) {
+          return this.failReceipt(presence, input.idempotencyKey, input.actionId, "RESERVATION_FENCE_MISMATCH", forgedAttemptIgnored);
+        }
+        const relRes = this.db
+          .prepare("UPDATE item_reservations SET status = 'released' WHERE reservation_id = ? AND status = 'active'")
+          .run(resvId);
+        if (Number(relRes.changes) !== 1) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "RESERVATION_FENCE_MISMATCH",
+            forgedAttemptIgnored,
+          );
+        }
+        eventKind = "item_reservation_released";
+        summary = `释放了物品预留 ${resvId}`;
+      } else if (matched.kind === "take") {
+        const itemId = (input.targetItemId || input.actionId.slice("take:".length)).trim();
+        if (
+          input.quantity !== undefined &&
+          (!Number.isInteger(input.quantity) || input.quantity <= 0)
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "INVALID_QUANTITY",
+            forgedAttemptIgnored,
+          );
+        }
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "UNKNOWN_ITEM",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.revision !== input.expectedItemRevision) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_ITEM_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          item.placementRevision !== input.expectedPlacementRevision
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_PLACEMENT_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.placementType === "actor_held") {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_ALREADY_HELD",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.placementType === "consumed") {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_CONSUMED",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.ownerPersonaId && item.ownerPersonaId !== input.personaId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FORBIDDEN_ITEM_OWNERSHIP",
+            forgedAttemptIgnored,
+          );
+        }
+        const sourcePlace = item.placeId ? this.getPlace(item.placeId) : null;
+        if (!this.isPlaceAuthorizedForActor(sourcePlace, input.personaId)) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FORBIDDEN_PRIVATE_PLACE",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.placeId !== presence.currentLocationId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_NOT_AT_LOCATION",
+            forgedAttemptIgnored,
+          );
+        }
+        const sourceContainerId = item.containerId || item.slotId;
+        const sourceContainer = sourceContainerId ? this.getContainer(sourceContainerId) : null;
+        if (sourceContainer) {
+          if (!this.isContainerAuthorizedForActor(sourceContainer, input.personaId)) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "FORBIDDEN_CONTAINER_ACCESS",
+              forgedAttemptIgnored,
+            );
+          }
+          if (!sourceContainer.isOpen) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "CONTAINER_CLOSED",
+              forgedAttemptIgnored,
+            );
+          }
+          if (
+            sourceContainer.revision !== input.expectedContainerRevision
+          ) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "STALE_CONTAINER_REVISION",
+              forgedAttemptIgnored,
+            );
+          }
+        }
+        if (!item.allowedUses.includes("take") || !item.allowedUses.includes("place")) return rejectChoice("ITEM_FIXED");
+        if (sourceContainerId && (!sourceContainer || sourceContainer.placeId !== item.placeId)) return rejectChoice("INVALID_PLACEMENT");
+        // Expire stale reservations first, then validate active/requested reservation
+        this.db
+          .prepare(
+            "UPDATE item_reservations SET status = 'expired' WHERE world_id = 'default_world' AND item_id = ? AND status = 'active' AND expires_at <= ?",
+          )
+          .run(itemId, now);
+        if (input.reservationId) {
+          const reqResv = this.db
+            .prepare("SELECT * FROM item_reservations WHERE reservation_id = ?")
+            .get(input.reservationId) as Record<string, unknown> | undefined;
+          if (
+            !reqResv ||
+            String(reqResv.item_id) !== itemId ||
+            String(reqResv.persona_id) !== input.personaId ||
+            reqResv.holder_activity_id !== input.activityId?.trim()
+          ) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "RESERVATION_FENCE_MISMATCH",
+              forgedAttemptIgnored,
+            );
+          }
+          if (String(reqResv.status) === "expired" || Number(reqResv.expires_at) <= now) {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "RESERVATION_EXPIRED",
+              forgedAttemptIgnored,
+            );
+          }
+          if (String(reqResv.status) !== "active") {
+            return this.failReceipt(
+              presence,
+              input.idempotencyKey,
+              input.actionId,
+              "RESERVATION_FENCE_MISMATCH",
+              forgedAttemptIgnored,
+            );
+          }
+        }
+        const activeResv = this.db
+          .prepare(
+            "SELECT * FROM item_reservations WHERE world_id = 'default_world' AND item_id = ? AND status = 'active' AND expires_at > ? LIMIT 1",
+          )
+          .get(itemId, now) as Record<string, unknown> | undefined;
+        if (activeResv && activeResv.reservation_id !== input.reservationId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_ALREADY_RESERVED",
+            forgedAttemptIgnored,
+          );
+        }
+        const heldCountRow = this.db
+          .prepare(
+            "SELECT COUNT(*) as cnt FROM item_placements WHERE world_id = 'default_world' AND placement_type = 'actor_held' AND holder_persona_id = ?",
+          )
+          .get(input.personaId) as Record<string, unknown>;
+        if (Number(heldCountRow?.cnt ?? 0) >= 3) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "CARRY_CAPACITY_EXCEEDED",
+            forgedAttemptIgnored,
+          );
+        }
+
+        // CAS updates
+        const placeUpd = this.db
+          .prepare(
+            `UPDATE item_placements
+             SET placement_type = 'actor_held', holder_persona_id = ?, place_id = NULL, container_id = NULL, slot_id = NULL,
+                 revision = revision + 1, updated_at = ?
+             WHERE world_id = 'default_world' AND item_id = ? AND revision = ? AND placement_type != 'actor_held'`,
+          )
+          .run(input.personaId, now, itemId, item.placementRevision);
+        if (Number(placeUpd.changes) !== 1) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_PLACEMENT_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        const itemUpd = this.db
+          .prepare(
+            "UPDATE world_items SET revision = revision + 1, updated_at = ? WHERE item_id = ? AND world_id = 'default_world' AND revision = ?",
+          )
+          .run(now, itemId, item.revision);
+        if (Number(itemUpd.changes) !== 1) {
+          throw new Error("CAS_ITEM_CONFLICT");
+        }
+        if (sourceContainer) {
+          const contUpd = this.db
+            .prepare(
+              "UPDATE world_containers SET revision = revision + 1 WHERE container_id = ? AND world_id = 'default_world' AND revision = ?",
+            )
+            .run(sourceContainer.containerId, sourceContainer.revision);
+          if (Number(contUpd.changes) !== 1) {
+            throw new Error("CAS_CONTAINER_CONFLICT");
+          }
+          this.db
+            .prepare(
+              "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+            )
+            .run(sourceContainer.containerId, sourceContainer.revision + 1);
+        }
+        this.db
+          .prepare(
+            "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+          )
+          .run(itemId, item.revision + 1);
+        if (activeResv) {
+          this.db
+            .prepare("UPDATE item_reservations SET status = 'consumed' WHERE reservation_id = ?")
+            .run(String(activeResv.reservation_id));
+        }
+
+        nextPosture = "organizing";
+        eventKind = "item_taken";
+        summary = `在「${sourcePlace!.name}」拿起了「${item.name}」`;
+      } else if (matched.kind === "place") {
+        const itemId = (input.targetItemId || input.actionId.slice("place:".length)).trim();
+        if (
+          input.quantity !== undefined &&
+          (!Number.isInteger(input.quantity) || input.quantity <= 0)
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "INVALID_QUANTITY",
+            forgedAttemptIgnored,
+          );
+        }
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "UNKNOWN_ITEM",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.placementType !== "actor_held" || item.holderPersonaId !== input.personaId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_NOT_HELD",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.revision !== input.expectedItemRevision) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_ITEM_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          item.placementRevision !== input.expectedPlacementRevision
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_PLACEMENT_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        const targetContainerId =
+          input.targetContainerId?.trim() ||
+          input.targetSlotId?.trim() ||
+          `slot:${presence.currentLocationId}:surface`;
+        const targetContainer = this.getContainer(targetContainerId);
+        if (!targetContainer) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "CONTAINER_NOT_FOUND",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          targetContainer.revision !== input.expectedContainerRevision
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_CONTAINER_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        const destPlace = this.getPlace(targetContainer.placeId);
+        if (!this.isPlaceAuthorizedForActor(destPlace, input.personaId)) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FORBIDDEN_PRIVATE_PLACE",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          targetContainer.accessPolicy === "owner_only" &&
+          targetContainer.ownerPersonaId !== input.personaId
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FORBIDDEN_CONTAINER_ACCESS",
+            forgedAttemptIgnored,
+          );
+        }
+        if (targetContainer.placeId !== presence.currentLocationId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "CONTAINER_NOT_AT_LOCATION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (!targetContainer.isOpen) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "CONTAINER_CLOSED",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          targetContainer.containerId === itemId ||
+          targetContainer.anchorObjectId === itemId ||
+          this.detectContainerCycle(targetContainer.containerId, targetContainer.parentContainerId)
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "CONTAINER_CYCLE_FORBIDDEN",
+            forgedAttemptIgnored,
+          );
+        }
+        if (!item.allowedUses.includes("place")) return rejectChoice("ACTION_FORBIDDEN_FOR_ITEM");
+        if (!this.isContainerAuthorizedForActor(targetContainer, input.personaId)) return rejectChoice("FORBIDDEN_CONTAINER_ACCESS");
+        if (!acceptsType(targetContainer, item.category, item.definitionRef)) return rejectChoice("INVALID_CONTAINER_TYPE");
+        if (occupancy(this.db, targetContainerId) >= targetContainer.capacity) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "CONTAINER_FULL",
+            forgedAttemptIgnored,
+          );
+        }
+
+        const nextPlacementType: ItemPlacementType =
+          targetContainer.containerKind === "container_object"
+            ? "container_object"
+            : "place_surface";
+        const placeUpd = this.db
+          .prepare(
+            `UPDATE item_placements
+             SET placement_type = ?, holder_persona_id = NULL, place_id = ?, container_id = ?, slot_id = ?,
+                 revision = revision + 1, updated_at = ?
+             WHERE world_id = 'default_world' AND item_id = ? AND revision = ? AND placement_type = 'actor_held' AND holder_persona_id = ?`,
+          )
+          .run(
+            nextPlacementType,
+            targetContainer.placeId,
+            targetContainer.containerId,
+            targetContainer.containerId,
+            now,
+            itemId,
+            item.placementRevision,
+            input.personaId,
+          );
+        if (Number(placeUpd.changes) !== 1) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_PLACEMENT_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        const itemUpd = this.db
+          .prepare(
+            "UPDATE world_items SET revision = revision + 1, updated_at = ? WHERE item_id = ? AND world_id = 'default_world' AND revision = ?",
+          )
+          .run(now, itemId, item.revision);
+        if (Number(itemUpd.changes) !== 1) {
+          throw new Error("CAS_ITEM_CONFLICT");
+        }
+        const contUpd = this.db
+          .prepare(
+            "UPDATE world_containers SET revision = revision + 1 WHERE container_id = ? AND world_id = 'default_world' AND revision = ?",
+          )
+          .run(targetContainer.containerId, targetContainer.revision);
+        if (Number(contUpd.changes) !== 1) {
+          throw new Error("CAS_CONTAINER_CONFLICT");
+        }
+        this.db
+          .prepare(
+            "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+          )
+          .run(targetContainer.containerId, targetContainer.revision + 1);
+        this.db
+          .prepare(
+            "UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed' AND observed_revision < ?",
+          )
+          .run(itemId, item.revision + 1);
+
+        nextPosture = "organizing";
+        eventKind = "item_placed";
+        summary = `在「${destPlace!.name}」把「${item.name}」放到了「${targetContainer.label}」`;
+      } else if (matched.kind === "use" && (genericRead || input.actionId.startsWith("use:read:"))) {
+        const itemId = (input.targetItemId || input.actionId.slice("use:read:".length)).trim();
+        const item = this.getItemProjection(itemId);
+        if (!item || item.lifecycle !== "active") {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "UNKNOWN_ITEM",
+            forgedAttemptIgnored,
+          );
+        }
+        if (!item.allowedUses.includes("use:read")) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ACTION_FORBIDDEN_FOR_ITEM",
+            forgedAttemptIgnored,
+          );
+        }
+        const curPlace = this.getPlace(presence.currentLocationId);
+        if (!curPlace || !this.readingPlace(curPlace, input.personaId)) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ACTION_FORBIDDEN_AT_LOCATION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.ownerPersonaId && item.ownerPersonaId !== input.personaId) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_NOT_ACCESSIBLE",
+            forgedAttemptIgnored,
+          );
+        }
+        const isHeldByMe =
+          item.placementType === "actor_held" && item.holderPersonaId === input.personaId;
+        let isAccessibleAtPlace = false;
+        if (!isHeldByMe && item.placeId === presence.currentLocationId) {
+          const source = item.containerId ? this.getContainer(item.containerId) : null;
+          if (item.containerId && (!source || !source.isOpen || source.placeId !== item.placeId ||
+              !this.isContainerAuthorizedForActor(source, input.personaId))) {
+            return this.failReceipt(presence, input.idempotencyKey, input.actionId, "ITEM_NOT_ACCESSIBLE", forgedAttemptIgnored);
+          }
+          if (source && source.revision !== input.expectedContainerRevision) {
+            return this.failReceipt(presence, input.idempotencyKey, input.actionId, "STALE_CONTAINER_REVISION", forgedAttemptIgnored);
+          }
+          if (item.placementType === "place_surface") {
+            isAccessibleAtPlace = true;
+          } else if (item.placementType === "container_object" && item.containerId) {
+            const c = this.getContainer(item.containerId);
+            if (c && c.isOpen && this.isContainerAuthorizedForActor(c, input.personaId)) {
+              isAccessibleAtPlace = true;
+            }
+          }
+        }
+        if (!isHeldByMe && !isAccessibleAtPlace) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "ITEM_NOT_ACCESSIBLE",
+            forgedAttemptIgnored,
+          );
+        }
+        if (item.revision !== input.expectedItemRevision) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_ITEM_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+        if (
+          item.placementRevision !== input.expectedPlacementRevision
+        ) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "STALE_PLACEMENT_REVISION",
+            forgedAttemptIgnored,
+          );
+        }
+
+        if (this.isKillSwitchDisabled("s5_reality_projection")) return rejectChoice("KILL_SWITCH_ACTIVE:s5_reality_projection");
+        if (input.quantity !== undefined && input.quantity !== item.quantity) return rejectChoice("INVALID_QUANTITY");
+        const visible = [...this.listAuthorizedItems(input.personaId, { placeId: curPlace.placeId }),
+          ...this.listAuthorizedItems(input.personaId, { placementType: "actor_held" })];
+        if (!visible.some(it => it.itemId === itemId)) return rejectChoice("ITEM_NOT_ACCESSIBLE");
+        if (!readingLight(this.db, now, visible)) return rejectChoice("INSUFFICIENT_LIGHT");
+        const nextReadCount = Number(item.meta.readCount ?? 0) + 1;
+        const nextMeta = {
+          ...item.meta,
+          readCount: nextReadCount,
+          lastReadBy: input.personaId,
+          lastReadAt: now,
+          lastReadLocationId: curPlace.placeId,
+        };
+        // A read receipt records one use, not an arbitrary model-supplied book state.
+        const nextStateText = item.stateText;
+        const itemUpd = this.db
+          .prepare(
+            "UPDATE world_items SET revision = revision + 1, state_text = ?, meta_json = ?, updated_at = ? WHERE item_id = ? AND world_id = 'default_world' AND revision = ?",
+          )
+          .run(nextStateText, JSON.stringify(nextMeta), now, itemId, item.revision);
+        if (Number(itemUpd.changes) !== 1) {
+          throw new Error("CAS_ITEM_CONFLICT");
+        }
+        this.db.prepare("UPDATE item_observations SET status = 'stale' WHERE target_ref = ? AND status = 'observed'").run(itemId);
+        nextPosture = "reading";
+        eventKind = "item_used";
+        summary = `在「${curPlace.name}」阅读了《${item.name}》`;
+      } else if (matched.kind === "use") {
+        if (!matched.targetItemId) return rejectChoice("UNKNOWN_ITEM");
+        const item = this.getItemProjection(matched.targetItemId);
+        const effect = item && itemFunction(item, matched.actionId.slice(0, -item.itemId.length - 1));
+        if (!item || !effect) return rejectChoice("ACTION_FORBIDDEN_FOR_ITEM");
+        const change = this.db.prepare(`UPDATE world_items SET revision=revision+1, state_text=?, meta_json=?, updated_at=?
+          WHERE world_id='default_world' AND item_id=? AND lifecycle='active' AND revision=?`)
+          .run(effect.stateText, JSON.stringify(effect.meta), now, item.itemId, item.revision);
+        if (Number(change.changes) !== 1) throw new Error("CAS_ITEM_CONFLICT");
+        this.db.prepare("UPDATE item_observations SET status='stale' WHERE target_ref=? AND status='observed'").run(item.itemId);
+        if (item.containerId) {
+          this.db.prepare("UPDATE world_containers SET revision=revision+1 WHERE world_id='default_world' AND container_id=?").run(item.containerId);
+        }
+        nextPosture = effect.posture;
+        eventKind = "item_used";
+        summary = effect.label;
       } else {
         const meta = ACTIVITY_META[matched.actionId];
         const customMeta = meta ? undefined : this.listCustomActions().find((a) => a.actionId === matched.actionId);
@@ -4808,8 +8524,9 @@ export class EmaBetaWorldKernelStore {
         )
         .run(nextLocationId, nextPosture, nextToken, now, input.personaId);
 
+      const resolvedActivityId = input.activityId?.trim() || newToken("act");
       const activity: KernelActivity = {
-        activityId: newToken("act"),
+        activityId: resolvedActivityId,
         personaId: input.personaId,
         actionId: matched.actionId,
         title: summary,
@@ -4825,7 +8542,15 @@ export class EmaBetaWorldKernelStore {
       this.db
         .prepare(
           `INSERT INTO life_activities (activity_id, persona_id, action_id, title, location_id, status, attempt_count, last_error, goal_id, proposal_id, fact_token, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(activity_id) DO UPDATE SET
+             action_id = excluded.action_id,
+             title = excluded.title,
+             location_id = excluded.location_id,
+             status = excluded.status,
+             last_error = NULL,
+             fact_token = excluded.fact_token,
+             updated_at = excluded.updated_at`,
         )
         .run(
           activity.activityId,
@@ -4874,7 +8599,7 @@ export class EmaBetaWorldKernelStore {
         );
 
       // Goal progress advances ONLY from committed events.
-      if (input.goalId) {
+      if (input.goalId && !isS5ItemPrimitive && matched.kind !== "evolve") {
         const goalRow = this.db
           .prepare(`SELECT * FROM s3_goals WHERE persona_id = ? AND goal_id = ?`)
           .get(input.personaId, input.goalId) as Record<string, unknown> | undefined;
@@ -4948,6 +8673,180 @@ export class EmaBetaWorldKernelStore {
           );
       }
 
+      const evidencePrimitive = genericRead ? "use:read" :
+        matched.kind === "move"
+          ? "move"
+          : matched.kind === "interact"
+            ? "interact"
+            : matched.kind === "evolve"
+              ? "evolve"
+              : matched.actionId.startsWith("observe:")
+                ? "observe"
+                : matched.actionId.startsWith("reserve:")
+                  ? "reserve"
+                  : matched.actionId.startsWith("release:")
+                    ? "release"
+                    : matched.actionId.startsWith("take:")
+                      ? "take"
+                      : matched.actionId.startsWith("place:")
+                        ? "place"
+                        : matched.kind === "use"
+                          ? matched.actionId.split(":", 2).join(":")
+                          : matched.actionId.startsWith("acquire:")
+                            ? "acquire"
+                            : "activity";
+      let evItemId: string | undefined;
+      let evContainerId: string | undefined;
+      let evFromRef: string | undefined =
+        matched.kind === "move" ? presence.currentLocationId : undefined;
+      let evToRef: string | undefined =
+        matched.kind === "move" ? nextLocationId : undefined;
+      let updatedItemProj: WorldItemProjection | undefined;
+      let updatedContainerRec: WorldContainerRecord | undefined;
+      let updatedObservationRec: ItemObservationRecord | undefined;
+      let updatedReservationRec: ItemReservationRecord | undefined;
+
+      if (matched.kind === "take" || matched.kind === "place" || matched.kind === "use") {
+        evItemId = input.targetItemId ?? input.actionId.slice(evidencePrimitive.length + 1);
+        evContainerId = matched.targetContainerId;
+        updatedItemProj = this.getItemProjection(evItemId) ?? undefined;
+        if (matched.kind === "take") {
+          evFromRef = `place:${nextLocationId}`;
+          evToRef = `actor_held:${input.personaId}`;
+        } else if (matched.kind === "place") {
+          evContainerId =
+            input.targetContainerId?.trim() ||
+            input.targetSlotId?.trim() ||
+            `slot:${nextLocationId}:surface`;
+          updatedContainerRec = this.getContainer(evContainerId) ?? undefined;
+          evFromRef = `actor_held:${input.personaId}`;
+          evToRef = evContainerId;
+        } else {
+          evFromRef = updatedItemProj?.placementType === "actor_held" ? `actor_held:${input.personaId}` : `place:${nextLocationId}`;
+          evToRef = evFromRef;
+        }
+        if (updatedItemProj) {
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO item_ledger (
+                 ledger_id, effect_key, world_id, item_id, actor_id, primitive,
+                 from_ref, to_ref, quantity_delta, reason, event_id, pre_revision, post_revision, created_at
+               ) VALUES (?, ?, 'default_world', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              newToken("led"),
+              `ledger:${input.idempotencyKey}`,
+              evItemId,
+              input.personaId,
+              evidencePrimitive,
+              evFromRef || nextLocationId,
+              evToRef || nextLocationId,
+              summary,
+              event.eventId,
+              Math.max(0, updatedItemProj.revision - 1),
+              updatedItemProj.revision,
+              now,
+            );
+        }
+      } else if (matched.kind === "observe") {
+        const obsTarget = input.actionId.slice("observe:".length).trim();
+        if (this.getContainer(obsTarget)) evContainerId = obsTarget;
+        if (this.getItemProjection(obsTarget)) evItemId = obsTarget;
+        updatedObservationRec = this.getItemObservation(input.personaId, obsTarget);
+      } else if (matched.kind === "reserve") {
+        evItemId = (input.targetItemId || input.actionId.slice("reserve:".length)).trim();
+        const resvRows = this.listItemReservations(evItemId);
+        updatedReservationRec = resvRows.find((r) => r.personaId === input.personaId && r.status === "active");
+      } else if (matched.kind === "release") {
+        const resvId = (input.reservationId || input.actionId.slice("release:".length)).trim();
+        const row = this.db
+          .prepare("SELECT * FROM item_reservations WHERE reservation_id = ?")
+          .get(resvId) as Record<string, unknown> | undefined;
+        if (row) {
+          evItemId = String(row.item_id);
+          updatedReservationRec = {
+            reservationId: String(row.reservation_id),
+            worldId: String(row.world_id),
+            itemId: String(row.item_id),
+            holderActivityId: String(row.holder_activity_id),
+            personaId: String(row.persona_id),
+            quantity: Number(row.quantity),
+            expiresAt: Number(row.expires_at),
+            fenceToken: String(row.fence_token),
+            status: String(row.status) as ItemReservationStatus,
+          };
+        }
+      }
+
+      const evidenceTargetRef =
+        matched.kind === "move"
+          ? nextLocationId
+          : matched.kind === "interact"
+            ? matched.targetObjectId ?? matched.actionId.replace(/^interact:/, "")
+            : matched.kind === "place"
+              ? evContainerId ?? evItemId ?? nextLocationId
+              : matched.kind === "observe"
+                ? input.actionId.slice("observe:".length).trim()
+                : evItemId ?? nextLocationId;
+      const evidence: EffectEvidence = {
+        evidenceId: newToken("evid"),
+        worldId: "default_world",
+        actorId: input.personaId,
+        personaId: input.personaId,
+        activityId: activity.activityId,
+        stepId: input.stepId?.trim() || activity.activityId,
+        eventId: event.eventId,
+        factToken: nextToken,
+        actionId: matched.actionId,
+        primitive: evidencePrimitive,
+        targetRef: evidenceTargetRef,
+        preRevision,
+        postRevision,
+        ...(evFromRef ? { fromRef: evFromRef } : {}),
+        ...(evToRef ? { toRef: evToRef } : {}),
+        locationId: nextLocationId,
+        ...(evItemId ? { itemId: evItemId } : {}),
+        ...(evContainerId ? { containerId: evContainerId } : {}),
+        outcome: "committed",
+        occurredAt: now,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO effect_evidence (
+            evidence_id, world_id, persona_id, activity_id, step_id, event_id,
+            fact_token, action_id, primitive, target_ref, pre_revision, post_revision,
+            from_ref, to_ref, location_id, item_id, container_id, outcome, occurred_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          evidence.evidenceId,
+          evidence.worldId,
+          evidence.actorId,
+          evidence.activityId,
+          evidence.stepId,
+          evidence.eventId,
+          evidence.factToken,
+          evidence.actionId,
+          evidence.primitive,
+          evidence.targetRef,
+          evidence.preRevision,
+          evidence.postRevision,
+          evidence.fromRef ?? null,
+          evidence.toRef ?? null,
+          evidence.locationId ?? null,
+          evidence.itemId ?? null,
+          evidence.containerId ?? null,
+          evidence.outcome,
+          evidence.occurredAt,
+        );
+
+      if (matched.kind === "observe" && updatedObservationRec) {
+        this.db
+          .prepare("UPDATE item_observations SET evidence_id = ? WHERE persona_id = ? AND target_ref = ?")
+          .run(evidence.evidenceId, input.personaId, updatedObservationRec.targetRef);
+        updatedObservationRec = { ...updatedObservationRec, evidenceId: evidence.evidenceId };
+      }
+
       const receipt: CommitReceipt = {
         receiptId: newToken("rcpt"),
         personaId: input.personaId,
@@ -4964,8 +8863,13 @@ export class EmaBetaWorldKernelStore {
         activity,
         event,
         episode,
+        evidences: [evidence],
         ...(updatedObject ? { updatedObject } : {}),
         ...(updatedPlace ? { updatedPlace } : {}),
+        ...(updatedItemProj ? { item: updatedItemProj } : {}),
+        ...(updatedContainerRec ? { container: updatedContainerRec } : {}),
+        ...(updatedReservationRec ? { reservation: updatedReservationRec } : {}),
+        ...(updatedObservationRec ? { observation: updatedObservationRec } : {}),
         createdAt: now,
       };
       this.advanceExplorationProgress(input.personaId, {
@@ -4997,8 +8901,73 @@ export class EmaBetaWorldKernelStore {
       );
   }
 
+  listEffectEvidences(
+    personaId: string,
+    options?: ListEffectEvidencesOptions,
+  ): EffectEvidence[] {
+    const clauses: string[] = ["persona_id = ?"];
+    const params: Array<string | number> = [personaId];
+
+    if (options?.dayDate) {
+      const tz = options.timeZone || "Asia/Shanghai";
+      const anchor = Date.parse(`${options.dayDate}T12:00:00Z`);
+      if (Number.isFinite(anchor)) {
+        const { dayStartMs, dayEndMs } = getLocalTimeParts(anchor, tz);
+        clauses.push("occurred_at >= ? AND occurred_at < ?");
+        params.push(dayStartMs, dayEndMs);
+      }
+    }
+    if (options?.sinceMs !== undefined) {
+      clauses.push("occurred_at >= ?");
+      params.push(options.sinceMs);
+    }
+    if (options?.untilMs !== undefined) {
+      clauses.push("occurred_at <= ?");
+      params.push(options.untilMs);
+    }
+    if (options?.actionId) {
+      clauses.push("action_id = ?");
+      params.push(options.actionId);
+    }
+    if (options?.primitive) {
+      clauses.push("primitive = ?");
+      params.push(options.primitive);
+    }
+    const limit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 100)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM effect_evidence
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY occurred_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      evidenceId: String(r.evidence_id),
+      worldId: String(r.world_id || "default_world"),
+      actorId: String(r.persona_id),
+      personaId: String(r.persona_id),
+      activityId: String(r.activity_id),
+      stepId: String(r.step_id),
+      eventId: String(r.event_id),
+      factToken: String(r.fact_token),
+      actionId: String(r.action_id),
+      primitive: String(r.primitive),
+      targetRef: String(r.target_ref),
+      preRevision: Number(r.pre_revision || 0),
+      postRevision: Number(r.post_revision || 0),
+      ...(r.from_ref ? { fromRef: String(r.from_ref) } : {}),
+      ...(r.to_ref ? { toRef: String(r.to_ref) } : {}),
+      ...(r.location_id ? { locationId: String(r.location_id) } : {}),
+      ...(r.item_id ? { itemId: String(r.item_id) } : {}),
+      ...(r.container_id ? { containerId: String(r.container_id) } : {}),
+      outcome: String(r.outcome) as EffectEvidence["outcome"],
+      occurredAt: Number(r.occurred_at || 0),
+    }));
+  }
+
   private failReceipt(
-    presence: ActorPresence,
+    presence: Pick<ActorPresence, "personaId" | "factToken" | "authorityEpoch" | "runtimeGeneration">,
     idempotencyKey: string,
     actionId: string,
     reasonCode: string,
@@ -5094,6 +9063,56 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
+  /** Linearize the last check and synchronous dispatch against other kernel
+   * writers. runInTx commits before the returned promise is awaited. */
+  withAutonomousTextSubmission<T>(input: {
+    naturalKey: string;
+    tokenId: string;
+    attemptNumber: number;
+    actor: Pick<ActorPresence, "personaId" | "runtimeGeneration" | "authorityEpoch" | "factToken">;
+    switches: readonly KillSwitchKey[];
+    budget: ConsumeTaskBudgetResult;
+    spendDayStartMs: number;
+    spendDayEndMs: number;
+  }, submit: () => T): T {
+    return this.runInTx(() => {
+      const { actor, budget, naturalKey, tokenId, attemptNumber } = input;
+      const lease = this.db.prepare(`SELECT * FROM execution_guard WHERE natural_key = ?
+        ORDER BY attempt_number DESC LIMIT 1`).get(naturalKey);
+      if (!lease || lease.token_id !== tokenId || lease.attempt_number !== attemptNumber ||
+          lease.status !== "leased" || lease.settled_at !== null || attemptNumber < 1 ||
+          attemptNumber > Number(lease.maximum_attempts)) {
+        throw new Error("EXECUTION_GUARD_BLOCKED: STALE_ATTEMPT");
+      }
+      const current = this.db.prepare(`SELECT * FROM actor_presence WHERE persona_id = ?`).get(actor.personaId);
+      if (!current || current.enabled !== 1 || current.posture === "sleeping" ||
+          current.runtime_generation !== actor.runtimeGeneration || current.authority_epoch !== actor.authorityEpoch ||
+          current.fact_token !== actor.factToken) {
+        throw new Error("EXECUTION_GUARD_BLOCKED: STALE_ACTOR");
+      }
+      for (const key of ["autonomous_cycle" as const, ...input.switches]) {
+        if (this.isKillSwitchDisabled(key)) throw new Error(`KILL_SWITCH_ACTIVE:${key}`);
+      }
+      const task = this.getTaskBudgetLedger(naturalKey);
+      const day = budget.actorDaily?.dayDate;
+      if (!budget.allowed || !task || !day || !budget.ledger || task.personaId !== actor.personaId ||
+          budget.ledger.naturalKey !== naturalKey || task.taskType !== budget.ledger.taskType ||
+          task.exhausted || task.textAttempts < 1 || task.textAttempts !== budget.ledger.textAttempts ||
+          task.updatedAt !== budget.ledger.updatedAt || budget.worldDaily?.dayDate !== day ||
+          (this.getDailyBudgetTotal(day, `actor:${actor.personaId}`)?.textAttempts ?? 0) < budget.actorDaily!.textAttempts ||
+          (this.getDailyBudgetTotal(day, "world")?.textAttempts ?? 0) < budget.worldDaily.textAttempts) {
+        throw new Error("EXECUTION_GUARD_BLOCKED: STALE_TASK_BUDGET");
+      }
+      const now = Date.now();
+      if (!(Number(lease.created_at) <= now && now < Number(lease.lease_expires_at) &&
+            task.updatedAt <= now && dayString(now) === day &&
+            input.spendDayStartMs <= now && now < input.spendDayEndMs)) {
+        throw new Error("EXECUTION_GUARD_BLOCKED: EXPIRED_SUBMISSION");
+      }
+      return submit();
+    });
+  }
+
   settleExecution(
     tokenId: string,
     status: "completed" | "failed" | "delivery_unknown",
@@ -5105,6 +9124,50 @@ export class EmaBetaWorldKernelStore {
       )
       .run(status, nowMs, tokenId);
     return Number(res.changes) === 1;
+  }
+
+  recordPartialActivityState(input: {
+    personaId: string;
+    activityId: string;
+    actionId: string;
+    title: string;
+    locationId: string;
+    reasonCode: string;
+    factToken: string;
+  }): KernelActivity {
+    return this.runInTx(() => {
+      const now = Date.now();
+      this.db
+        .prepare(
+          `INSERT INTO life_activities (
+             activity_id, persona_id, action_id, title, location_id, status,
+             attempt_count, last_error, goal_id, proposal_id, fact_token, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'partial', 1, ?, NULL, NULL, ?, ?, ?)
+           ON CONFLICT(activity_id) DO UPDATE SET
+             action_id = excluded.action_id,
+             title = excluded.title,
+             location_id = excluded.location_id,
+             status = 'partial',
+             last_error = excluded.last_error,
+             fact_token = excluded.fact_token,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.activityId,
+          input.personaId,
+          input.actionId,
+          input.title,
+          input.locationId,
+          input.reasonCode,
+          input.factToken,
+          now,
+          now,
+        );
+      const row = this.db
+        .prepare("SELECT * FROM life_activities WHERE activity_id = ?")
+        .get(input.activityId) as Record<string, unknown>;
+      return this.mapActivity(row);
+    });
   }
 
   /** Bounded retry (max 5 attempts) transitioning to terminal `needs_attention`. */
@@ -5155,37 +9218,82 @@ export class EmaBetaWorldKernelStore {
     };
   }
 
+  private canRecallAt(personaId: string, placeId: string, containerId?: string | null): boolean {
+    const place = this.getPlace(placeId);
+    if (!place || place.isPrivate || !this.isPlaceAuthorizedForActor(place, personaId)) return false;
+    if (!containerId) return true;
+    const slot = this.getContainer(containerId);
+    return !!slot?.isOpen && slot.placeId === placeId && this.isContainerAuthorizedForActor(slot, personaId);
+  }
+
+  // The outlet obtains facts from the same actor/permission/evidence join as progress.
+  // Do not expose the internal proof list as part of the public world snapshot.
+  readingFactsForClaims(personaId: string) {
+    if (this.isKillSwitchDisabled("s5_reality_projection") || !this.usesReadingRules()) return [];
+    const actor = this.ensurePresence(personaId);
+    if (!actor.enabled || actor.posture === "sleeping" || !this.canRecallAt(personaId, actor.currentLocationId)) return [];
+    const now = Date.now();
+    const visible = [...this.listAuthorizedItems(personaId, { placementType: "actor_held" }),
+      ...this.listAuthorizedItems(personaId, {placeId: actor.currentLocationId})];
+    const reads = authorizedReads(this.db, personaId, visible, now,
+      (place, container) => this.canRecallAt(personaId, place, container));
+    if (!reads.length) return [];
+    const { dayStartMs } = getLocalTimeParts(now, "Asia/Shanghai");
+    const lit = readingLight(this.db, now, visible);
+    const seen = new Set<string>();
+    return reads.flatMap(r => {
+      const day: "today" | "yesterday" | "earlier" = Number(r.occurred_at) >= dayStartMs ? "today" :
+        Number(r.occurred_at) >= dayStartMs - 86400000 ? "yesterday" : "earlier";
+      const key = `${day}:${r.item_id}`;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      const item = visible.find(it => it.itemId === r.item_id)!;
+      return [{ itemId: item.itemId, title: item.name, day,
+        current: lit && actor.posture === "reading" && r.fact_token === actor.factToken &&
+          r.location_id === actor.currentLocationId && day === "today" }];
+    });
+  }
+
   getSnapshot(personaId: string): KernelSnapshot {
     const places = this.listPlaces({ personaId });
     const presence = this.ensurePresence(personaId);
     const opportunity = this.computeDecisionOpportunity(personaId);
     const goals = this.listGoals(personaId);
-    const proposals = this.listProposals(personaId);
+    const proposals = this.visibleProposals(personaId);
+    const projectItems = !this.isKillSwitchDisabled("s5_reality_projection");
+    const visibleFacts = projectItems ? "" : `AND fact_token NOT IN (
+      SELECT fact_token FROM committed_events WHERE persona_id = ? AND kind IN ${ITEM_EVENT_KINDS_SQL}
+    )`;
+    const historyParams = projectItems ? [personaId] : [personaId, personaId];
+    const visibleHistory = this.historyFilter(personaId);
     const recentActivities = (
       this.db
         .prepare(
-          `SELECT * FROM life_activities WHERE persona_id = ? ORDER BY updated_at DESC LIMIT 20`,
+          `SELECT * FROM life_activities WHERE persona_id = ? ${visibleFacts} ORDER BY updated_at DESC LIMIT 20`,
         )
-        .all(personaId) as Array<Record<string, unknown>>
-    ).map((r) => this.mapActivity(r));
+        .all(...historyParams) as Array<Record<string, unknown>>
+    ).filter(visibleHistory).map((r) => this.mapActivity(r));
     const objects = opportunity.currentLocation.isPrivate
       ? []
       : this.listObjects(opportunity.currentLocation.placeId, { personaId });
-    const allPublicObjects = this.listObjects(undefined, { personaId });
+    const allPublicObjects = this.listObjects(undefined, { personaId }).filter(obj =>
+      !obj.projectionOnly || (projectItems && obj.placeId === presence.currentLocationId));
     const recentEvents = (
       this.db
         .prepare(
-          `SELECT * FROM committed_events WHERE persona_id = ? ORDER BY occurred_at DESC, rowid DESC LIMIT 20`,
+          `SELECT * FROM committed_events WHERE persona_id = ?
+           ${projectItems ? "" : `AND kind NOT IN ${ITEM_EVENT_KINDS_SQL}`}
+           ORDER BY occurred_at DESC, rowid DESC LIMIT 20`,
         )
         .all(personaId) as Array<Record<string, unknown>>
-    ).map((r) => this.mapCommittedEvent(r));
+    ).filter(visibleHistory).map((r) => this.mapCommittedEvent(r));
     const episodes = (
       this.db
         .prepare(
-          `SELECT * FROM shared_episodes WHERE persona_id = ? ORDER BY updated_at DESC LIMIT 20`,
+          `SELECT * FROM shared_episodes WHERE persona_id = ? ${visibleFacts} ORDER BY updated_at DESC LIMIT 20`,
         )
-        .all(personaId) as Array<Record<string, unknown>>
-    ).map((r) => ({
+        .all(...historyParams) as Array<Record<string, unknown>>
+    ).filter(visibleHistory).map((r) => ({
       episodeId: String(r.episode_id),
       naturalKey: String(r.natural_key),
       personaId: String(r.persona_id),
@@ -5222,12 +9330,31 @@ export class EmaBetaWorldKernelStore {
     const explorationProgress = this.listExplorationProgress(personaId);
     const regionAffinities = this.computePersonaRegionAffinities(personaId);
 
+    const heldItems = projectItems ? this.listAuthorizedItems(personaId, { placementType: "actor_held" }) : [];
+    const placeItems = !projectItems || opportunity.currentLocation.isPrivate
+      ? []
+      : this.listAuthorizedItems(personaId, {
+          placeId: opportunity.currentLocation.placeId,
+        });
+    const authorizedContainers = projectItems ? this.listAuthorizedContainers(personaId, {placeId: presence.currentLocationId}) : [];
+    const itemObservations = projectItems ? this.listItemObservations(personaId) : [];
+    let readingContext: KernelSnapshot["readingContext"];
+    if (projectItems && presence.enabled && presence.posture !== "sleeping" && this.usesReadingRules() &&
+        !opportunity.currentLocation.isPrivate && this.isPlaceAuthorizedForActor(opportunity.currentLocation, personaId)) {
+      const now = Date.now();
+      const visible = [...heldItems, ...placeItems];
+      const lit = readingLight(this.db, now, visible);
+      const progressText = readingProgress(this.db, personaId, visible, lit, now,
+        (placeId, containerId) => this.canRecallAt(personaId, placeId, containerId));
+      readingContext = { lit, ...(progressText ? { progressText } : {}) };
+    }
+
     return {
       places,
       minimapLayout,
       presence,
       opportunity,
-      objects,
+      objects: projectItems ? objects : objects.filter(obj => !obj.projectionOnly),
       allPublicObjects,
       goals,
       proposals,
@@ -5247,6 +9374,8 @@ export class EmaBetaWorldKernelStore {
       discoverableSlots,
       explorationProgress,
       regionAffinities,
+      ...(readingContext ? { readingContext } : {}),
+      ...(projectItems ? { heldItems, placeItems, authorizedContainers, itemObservations } : {}),
     };
   }
 
@@ -5292,8 +9421,33 @@ export class EmaBetaWorldKernelStore {
       .map((g) => `${g.title} (${g.progressCount}/${g.targetCount})`)
       .join("；");
     const currentLocationObjects = snap.objects
-      .map((o) => `${o.name}：${o.stateText}`)
+      .filter((o) => !o.projectionOnly)
+      .map((o) => o.name)
       .join("；");
+    const heldItemsText = (snap.heldItems ?? [])
+      .map((it) => `${it.name}（${it.itemId}）：携带中${it.stateText ? `，${it.stateText}` : ""}`)
+      .join("；");
+    const currentPlaceItemsText = (snap.placeItems ?? [])
+      .map((it) => `${it.name}（${it.itemId} @ ${it.containerId || it.placeId}）：摆放中${it.stateText ? `，${it.stateText}` : ""}`)
+      .join("；");
+    const observedContainersText = (snap.itemObservations ?? [])
+      .filter((obs) => obs.status === "observed" && obs.snapshot.kind === "container")
+      .slice(0, 8)
+      .map((obs) => {
+        const items = Array.isArray((obs.snapshot as { items?: unknown[] }).items)
+          ? ((obs.snapshot as { items: Array<{ name?: string }> }).items)
+              .map((i) => i.name || "")
+              .filter(Boolean)
+          : [];
+        return `${obs.targetRef}=observed(${items.length === 0 ? "空" : items.join("、")})`;
+      })
+      .join("；");
+    const { dayStartMs } = getLocalTimeParts(Date.now(), "Asia/Shanghai");
+    const yesterdayReads = !snap.readingContext?.progressText ? "" : authorizedReads(this.db, personaId,
+      [...snap.heldItems ?? [], ...snap.placeItems ?? []], Date.now(),
+      (place, container) => this.canRecallAt(personaId, place, container))
+      .filter(e => e.item_id === "item:short-story-book" && Number(e.occurred_at) >= dayStartMs - 86400000 && Number(e.occurred_at) < dayStartMs)
+      .slice(0, 3).map(e => `[${e.event_id}] 昨天在${this.getPlace(String(e.location_id))?.name}读过短篇集（不证明现在的位置）`).join("；");
     const recentEvents = snap.recentEvents
       .slice(0, 5)
       .map((e) => `[${e.factToken}] ${e.summary}`)
@@ -5316,11 +9470,18 @@ export class EmaBetaWorldKernelStore {
       `  <ActorEnabled>${snap.presence.enabled ? "true" : "false"}</ActorEnabled>`,
       `  <KnownWorldPlaces>${escapeXml(knownWorldPlaces) || "无"}</KnownWorldPlaces>`,
       `  <CurrentLocationObjects>${escapeXml(currentLocationObjects) || "无"}</CurrentLocationObjects>`,
+      `  <HeldItems>${escapeXml(heldItemsText) || (snap.heldItems ? "无" : "未知")}</HeldItems>`,
+      `  <CurrentPlaceItems>${escapeXml(currentPlaceItemsText) || "未观察到"}</CurrentPlaceItems>`,
+      `  <ObservedContainers>${escapeXml(observedContainersText) || "无"}</ObservedContainers>`,
+      ...(snap.readingContext ? [
+        `  <ReadingContext lit="${snap.readingContext.lit}">${escapeXml(snap.readingContext.progressText ?? (snap.readingContext.lit ? "当前光线充足。" : "当前光线不足。"))}</ReadingContext>`,
+      ] : []),
       `  <ActiveGoals>${escapeXml(activeGoals) || "无"}</ActiveGoals>`,
       `  <TodayEvents>${escapeXml(todayEvents) || "今日暂无已提交事件"}</TodayEvents>`,
+      ...(yesterdayReads ? [`  <YesterdayReading>${escapeXml(yesterdayReads)}</YesterdayReading>`] : []),
       `  <RecentCommittedEvents>${escapeXml(recentEvents) || "暂无已提交事件"}</RecentCommittedEvents>`,
       `  <PendingProposals>${escapeXml(pendingProposals) || "无"}</PendingProposals>`,
-      "  <EpistemicBoundary>禁止把未观察到的地点、未接受的 Proposal、他人私密住所、主观想法或未在 TodayEvents 中记录的出行表述为今天已经发生过的现实事实。</EpistemicBoundary>",
+      "  <EpistemicBoundary>禁止声称前往、经过或存在 &lt;KnownWorldPlaces&gt; 之外的地点，禁止声称持有、买到、拿到、使用或放置未实际持有或未观察到的物品，也禁止把未观察到的地点、未接受的 Proposal、他人私密住所、主观想法或未在 TodayEvents 中记录的出行表述为已经发生过的现实事实。</EpistemicBoundary>",
       "</KernelRealityManifest>",
     ].join("\n");
   }
@@ -5342,10 +9503,20 @@ export class EmaBetaWorldKernelStore {
       if (map.has(key)) {
         result[key] = map.get(key)!;
       } else {
-        result[key] = key === "bilibili_write" || key === "qq_group_observer";
+        result[key] =
+          key === "bilibili_write" ||
+          key === "qq_group_observer" ||
+          key === "s5_world_evolution" ||
+          key === "s5_item_writes" ||
+          key === "s5_reality_projection";
       }
     }
     return result;
+  }
+
+  isOutboundClaimGuardEnforced(): boolean {
+    // Safety guardrail: even if s5_outbound_claim_guard switch is flipped, never bypass outbound reality validation.
+    return true;
   }
 
   isKillSwitchDisabled(key: KillSwitchKey): boolean {
@@ -5436,6 +9607,10 @@ export class EmaBetaWorldKernelStore {
         return { allowed: false, reasonCode: "UNKNOWN_TASK_TYPE" };
       }
 
+      if (!input.naturalKey?.trim() || !input.personaId?.trim() ||
+          (input.activeActorsCount !== undefined && (!Number.isSafeInteger(input.activeActorsCount) || input.activeActorsCount < 0))) {
+        return { allowed: false, reasonCode: "INVALID_BUDGET_SCOPE" };
+      }
       const dText = input.delta.textAttempts ?? 0;
       const dEmb = input.delta.embeddingAttempts ?? 0;
       const dIn = input.delta.inputTokens ?? 0;
@@ -5445,6 +9620,7 @@ export class EmaBetaWorldKernelStore {
       const dCost = input.delta.costUsd ?? 0;
 
       if (
+        ![dText, dEmb, dIn, dOut, dRet, dCtx].every(Number.isSafeInteger) ||
         [dText, dEmb, dIn, dOut, dRet, dCtx, dCost].some(
           (v) => typeof v !== "number" || !Number.isFinite(v) || v < 0,
         )
@@ -5473,6 +9649,9 @@ export class EmaBetaWorldKernelStore {
             updatedAt: now,
           };
 
+      if (current.personaId !== input.personaId || current.taskType !== input.taskType) {
+        return { allowed: false, reasonCode: "TASK_BUDGET_SCOPE_MISMATCH" };
+      }
       if (current.exhausted) {
         return {
           allowed: false,
@@ -5567,31 +9746,38 @@ export class EmaBetaWorldKernelStore {
             costUsd: 0,
             updatedAt: now,
           };
-      if (input.taskType !== "daily_journal") {
-        if (actorCur.textAttempts + dText > 6) {
-          return {
-            allowed: false,
-            reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts",
-            ledger: current,
-            actorDaily: actorCur,
-          };
-        }
-        if (actorCur.inputTokens + dIn > 64000) {
-          return {
-            allowed: false,
-            reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:inputTokens",
-            ledger: current,
-            actorDaily: actorCur,
-          };
-        }
-        if (actorCur.outputTokens + dOut > 8000) {
-          return {
-            allowed: false,
-            reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:outputTokens",
-            ledger: current,
-            actorDaily: actorCur,
-          };
-        }
+      // The journal has its own task cap, not an exemption from shared daily limits.
+      if (actorCur.textAttempts + dText > 6) {
+        return {
+          allowed: false,
+          reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts",
+          ledger: current,
+          actorDaily: actorCur,
+        };
+      }
+      if (actorCur.inputTokens + dIn > 64000) {
+        return {
+          allowed: false,
+          reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:inputTokens",
+          ledger: current,
+          actorDaily: actorCur,
+        };
+      }
+      if (actorCur.outputTokens + dOut > 8000) {
+        return {
+          allowed: false,
+          reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:outputTokens",
+          ledger: current,
+          actorDaily: actorCur,
+        };
+      }
+      if (dEmb > 0 && actorCur.embeddingAttempts + dEmb > 12) {
+        return {
+          allowed: false,
+          reasonCode: "ACTOR_DAILY_BUDGET_EXCEEDED:embeddingAttempts",
+          ledger: current,
+          actorDaily: actorCur,
+        };
       }
 
       // 3. World/day cap (text <= min(6 * activeActors, 20))
@@ -5622,10 +9808,20 @@ export class EmaBetaWorldKernelStore {
             costUsd: 0,
             updatedAt: now,
           };
-      if (input.taskType !== "daily_journal" && worldCur.textAttempts + dText > worldTextCap) {
+      const worldEmbeddingCap = Math.min(12 * activeActors, 40);
+      if (worldCur.textAttempts + dText > worldTextCap) {
         return {
           allowed: false,
           reasonCode: "WORLD_DAILY_BUDGET_EXCEEDED:textAttempts",
+          ledger: current,
+          actorDaily: actorCur,
+          worldDaily: worldCur,
+        };
+      }
+      if (dEmb > 0 && worldCur.embeddingAttempts + dEmb > worldEmbeddingCap) {
+        return {
+          allowed: false,
+          reasonCode: "WORLD_DAILY_BUDGET_EXCEEDED:embeddingAttempts",
           ledger: current,
           actorDaily: actorCur,
           worldDaily: worldCur,

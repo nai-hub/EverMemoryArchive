@@ -39,6 +39,9 @@ import {
   selectRelevantMemories,
   startParallelRouteSessionConsolidator,
   syncCompanionAgentState,
+  validateOutboundRealityClaims,
+  type ClaimValidationResult,
+  type OutboundClaimMode,
   type ActivitySchedulerStatus,
   type CommonGroundMap,
   type ConversationFlowSnapshot,
@@ -66,7 +69,14 @@ import {
   warnNonFatal,
   type UseEmaRuntimeOptions,
 } from "../shared.js";
-import { recordSessionBudgetSpend } from "./budget-ledger.js";
+import {
+  AUTONOMOUS_TEXT_DELTA, assertBoundedTextRunner, autonomousTextRoute,
+  createChatSubmission, createDreamSubmissionGate,
+} from "./budget-ledger.js";
+import {
+  admitSameDayActionCommitment, runAutonomousWorldCycle, runBudgetedAutonomousText,
+  type RunAutonomousWorldCycleOptions,
+} from "./autonomous-life.js";
 import {
   resolveEffectivePersonaLightModel,
   resolveEffectivePersonaModel,
@@ -91,7 +101,58 @@ import {
 export const sharedConversationFlowTracker = new EmaConversationFlowTracker();
 
 export const COMMITMENT_URGENCY_RE =
-  /(?:明天|后天|周[一二三四五六日天]|周末|下周|记得|答应|约定|别忘|看风景|出去玩|回来.*说|分享给我)/;
+  /(?:今天|今晚|待会|待会儿|一会儿|等下|等会儿|下午|傍晚|晚上|现在去|一会儿去|等下去|待会去|去买|去拿|去读|去看看|带去|明天|后天|周[一二三四五六日天]|周末|下周|记得|答应|约定|别忘|看风景|出去玩|回来.*说|分享给我)/;
+
+export function validateCompanionOutboundClaims(params: {
+  personaId: string;
+  globalCfg: EmaGlobalConfig;
+  mode: OutboundClaimMode;
+  bubbles: ReadonlyArray<string>;
+  actionText?: string;
+  nowMs?: number;
+}): ClaimValidationResult {
+  const safeId = assertSafeId(params.personaId, "persona id");
+  const nowMs = params.nowMs ?? Date.now();
+  const kernelStore = getOrCreateKernelStore(params.globalCfg);
+  const snap = kernelStore.getSnapshot(safeId);
+  const storedSleep = readStoredSleepScheduleOverride(safeId, params.globalCfg);
+  const personaActivityCfg = params.globalCfg.activities?.personas?.[safeId];
+  const timeZone =
+    storedSleep.timeZone ||
+    personaActivityCfg?.quietPolicy?.timeZone ||
+    DEFAULT_QUIET_POLICY.timeZone;
+  const dayDate = getLocalTimeParts(nowMs, timeZone).localTimeText.slice(0, 10);
+  const todayEvents = kernelStore.listTodayCommittedEvents(safeId, nowMs, timeZone);
+  const todayPlan = kernelStore.getDailyPlan(safeId, dayDate);
+  const turnEvidences = kernelStore.listEffectEvidences(safeId, {
+    dayDate,
+    timeZone,
+  });
+
+  const cleanBubbles = params.bubbles.map((b) => b.trim()).filter(Boolean);
+  const stageSegment = params.actionText?.trim() ? `（${params.actionText.trim()}）` : "";
+  const allSegments = [...(stageSegment ? [stageSegment] : []), ...cleanBubbles];
+  const contiguousBubbles = cleanBubbles.join("");
+  const combinedText = [stageSegment, contiguousBubbles].filter(Boolean).join("。");
+
+  return validateOutboundRealityClaims({
+    readingFacts: kernelStore.readingFactsForClaims(safeId),
+    text: combinedText,
+    bubbles: allSegments,
+    mode: params.mode,
+    snapshot: {
+      places: snap.places,
+      currentLocation: snap.opportunity.currentLocation,
+      currentLocationId: snap.presence.currentLocationId,
+      recentEvents: snap.recentEvents,
+      todayEvents,
+      objects: snap.objects,
+      allPublicObjects: snap.allPublicObjects,
+    },
+    todayPlanItems: todayPlan?.items ?? [],
+    turnEvidences,
+  });
+}
 
 const companionTurnChains = new Map<string, Promise<unknown>>();
 const activeTurnPersonas = new AsyncLocalStorage<Set<string>>();
@@ -534,7 +595,7 @@ function acquireWorldExecutionGate(
   personasDir: string,
   globalCfg?: EmaGlobalConfig,
   runtime?: UseEmaRuntimeOptions,
-): { settle: (status: "completed" | "delivery_unknown") => void } {
+): { tokenId: string; attemptNumber: number; settle: (status: "completed" | "delivery_unknown") => void } {
   const effectiveCfg =
     globalCfg ??
     ensureEmaGlobalConfig({
@@ -553,6 +614,7 @@ function acquireWorldExecutionGate(
   }
   const tokenId = lease.tokenId;
   return {
+    tokenId, attemptNumber: lease.attemptNumber,
     settle: (status) => {
       kernelStore.settleExecution(tokenId, status, Date.now());
     },
@@ -638,11 +700,22 @@ export async function dispatchWorldDeferElapsedToAgentSession(
       ? undefined
       : chat.worldRouteSessionId;
 
-  const deferGate = acquireWorldExecutionGate(safeId, `world-defer:${safeId}:${event.world}:${event.channelId}:${nowMs}`, personasDir, options?.globalCfg, options?.runtime);
+  const effectiveDeferCfg =
+    options?.globalCfg ??
+    ensureEmaGlobalConfig({
+      dataRoot: options?.runtime?.dataRoot ?? getDataRootOverride() ?? undefined,
+      configPath: options?.runtime?.configPath,
+      personasDir,
+    });
+  const submissionKey = `world-defer:${safeId}:${event.world}:${event.channelId}:${nowMs}`;
+  const budget = createChatSubmission({ personaId: safeId, personasDir, cfg: effectiveDeferCfg,
+    naturalKey: submissionKey, provider, modelId, world: event.world, promptLength: prompt.length });
+  const deferGate = acquireWorldExecutionGate(safeId, submissionKey, personasDir, effectiveDeferCfg, options?.runtime);
   const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
   let res;
   try {
     res = await client.runInPersistentSession(prompt, {
+    submitTask: budget.submit,
     sessionId: targetSessionId,
     agentId: chat.agentId,
     projectId,
@@ -652,6 +725,7 @@ export async function dispatchWorldDeferElapsedToAgentSession(
     thinkingLevel: "low",
     title: `${charName} · ${event.world || "world"} 常驻会话`,
   });
+    budget.finish(res);
     deferGate.settle("completed");
   } catch (err) {
     deferGate.settle("delivery_unknown");
@@ -659,20 +733,54 @@ export async function dispatchWorldDeferElapsedToAgentSession(
   }
 
   const postedBubbles = extractOutboundMessageTextsFromToolCalls(res.toolCalls);
+  const parsedReply = parseCompanionChatReply(res.text || "", { allowSilent: true });
+  let effectivePostedBubbles = postedBubbles;
+  let safeReplyText = res.text;
+  let safeOs = parsedReply.os;
+
+  if (postedBubbles.length > 0) {
+    const validation = validateCompanionOutboundClaims({
+      personaId: safeId,
+      globalCfg: effectiveDeferCfg,
+      mode: "controlled_world_turn",
+      bubbles: postedBubbles,
+      actionText: parsedReply.action,
+      nowMs: Date.now(),
+    });
+    if (!validation.ok) {
+      const fallback = validation.safeFallbackText || "我现在还不清楚哪里能办到这件事，也还没有实际出门或拿到对应的东西。";
+      effectivePostedBubbles = [fallback];
+      safeReplyText = fallback;
+      safeOs = "";
+    }
+  } else if (parsedReply.bubbles.length > 0 || parsedReply.action) {
+    const validation = validateCompanionOutboundClaims({
+      personaId: safeId,
+      globalCfg: effectiveDeferCfg,
+      mode: "controlled_world_turn",
+      bubbles: parsedReply.bubbles,
+      actionText: parsedReply.action,
+      nowMs: Date.now(),
+    });
+    if (!validation.ok) {
+      safeReplyText = validation.safeFallbackText || "我现在还不清楚哪里能办到这件事，也还没有实际出门或拿到对应的东西。";
+      safeOs = "";
+    }
+  }
+
   if (
-    postedBubbles.length > 0 ||
+    effectivePostedBubbles.length > 0 ||
     (res.sessionId && (res.sessionId !== chat.worldRouteSessionId || currentStyleHash !== chat.worldRouteStyleHash))
   ) {
     const latestChat = getPersonaChatState(safeId, personasDir);
-    const parsedReply = parseCompanionChatReply(res.text || "", { allowSilent: true });
     const sentIso = new Date().toISOString();
-    for (let idx = 0; idx < postedBubbles.length; idx++) {
+    for (let idx = 0; idx < effectivePostedBubbles.length; idx++) {
       latestChat.messages.push({
         id: `msg_c_defer_${nowMs}_${idx}`,
         role: "companion",
         speaker: safeId,
-        ...(idx === 0 && parsedReply.os ? { os: parsedReply.os } : {}),
-        text: postedBubbles[idx],
+        ...(idx === 0 && safeOs ? { os: safeOs } : {}),
+        text: effectivePostedBubbles[idx],
         at: sentIso,
         world: event.world || "qqbot",
         channel: event.channelId,
@@ -686,19 +794,12 @@ export async function dispatchWorldDeferElapsedToAgentSession(
     }
     latestChat.updatedAt = sentIso;
     writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
-    if (postedBubbles.length > 0) {
-      const effectiveDeferCfg =
-        options?.globalCfg ??
-        ensureEmaGlobalConfig({
-          dataRoot: options?.runtime?.dataRoot ?? getDataRootOverride() ?? undefined,
-          configPath: options?.runtime?.configPath,
-          personasDir,
-        });
+    if (effectivePostedBubbles.length > 0) {
       emitChatUpdatedInvalidation(safeId, effectiveDeferCfg);
       sharedConversationFlowTracker.recordCompanionTurn({
         world: event.world || "qqbot",
         channelId: event.channelId,
-        texts: postedBubbles,
+        texts: effectivePostedBubbles,
         nowMs: Date.now(),
       });
     }
@@ -707,10 +808,10 @@ export async function dispatchWorldDeferElapsedToAgentSession(
   return {
     personaId: safeId,
     sessionId: res.sessionId,
-    replyText: res.text,
+    replyText: safeReplyText,
     toolCallsCount: res.toolCallsCount,
     handledByAgent: true,
-    postedProactive: postedBubbles.length > 0,
+    postedProactive: effectivePostedBubbles.length > 0,
   };
   });
 }
@@ -771,6 +872,7 @@ export async function dispatchWorldIdleWakeupToAgentSession(
       ? undefined
       : chat.worldRouteSessionId;
   const idleKernel = getOrCreateKernelStore(effectiveIdleCfg);
+  const idleActor = idleKernel.ensurePresence(safeId);
   if (
     idleKernel.isKillSwitchDisabled("autonomous_cycle") ||
     idleKernel.isKillSwitchDisabled("proactive_outbound") ||
@@ -798,24 +900,13 @@ export async function dispatchWorldIdleWakeupToAgentSession(
 
   const { baseUrl, token } = resolvePenguinServerConnection(options?.runtime?.dataRoot);
 
-  await ensureRegisteredPenguinAgent(
-    safeId,
-    charName,
-    personasDir,
-    options?.globalCfg,
-    options?.runtime,
-    projectId,
+  const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
+  const run = client.runInPersistentSession;
+  const override = options?.provider !== undefined || options?.modelId !== undefined;
+  if (!override) assertBoundedTextRunner(run);
+  const { provider, modelId } = override ? options : await resolveEffectivePersonaModel(
+    safeId, personasDir, options?.runtime, projectId,
   );
-
-  const resolvedModel = await resolveEffectivePersonaModel(
-    safeId,
-    personasDir,
-    options?.runtime,
-    projectId,
-    { provider: options?.provider, modelId: options?.modelId },
-  );
-  let provider = resolvedModel.provider;
-  let modelId = resolvedModel.modelId;
 
   const readLatestOutboundCount = async (): Promise<{ replyCount: number; lastMsgId?: string; lastText?: string }> => {
     const hub = options?.runtime?.worldHub;
@@ -853,36 +944,37 @@ export async function dispatchWorldIdleWakeupToAgentSession(
     safeId,
   );
   const idleKey = `world-idle:${safeId}:${event.targetWorld}:${event.targetChannelId}:${(event as { trigger?: string; wakeupKey?: string }).wakeupKey || nowMs}`;
-  const idleBudget = idleKernel.tryConsumeTaskBudget({
-    naturalKey: idleKey,
-    taskType: "autonomous_life",
-    personaId: safeId,
-    delta: {
-      textAttempts: 1,
-      inputTokens: Math.max(1, Math.ceil(prompt.length / 3)),
-    },
-  });
-  if (!idleBudget.allowed) {
-    throw new Error(`TASK_BUDGET_EXHAUSTED: ${idleBudget.reasonCode}`);
-  }
   const idleGate = acquireWorldExecutionGate(safeId, idleKey, personasDir, effectiveIdleCfg, options?.runtime);
-  const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
   let res: Awaited<ReturnType<PenguinServerLLMClient["runInPersistentSession"]>>;
   try {
-    res = await client.runInPersistentSession(prompt, {
-      sessionId: targetSessionId,
-      agentId: chat.agentId,
-      projectId,
-      provider,
-      modelId,
-      approvalMode: "allow-all",
-      thinkingLevel: "low",
-      title: `${charName} · ${event.targetWorld || "world"} 常驻会话`,
+    const route = autonomousTextRoute(run, provider, modelId);
+    const idleBudget = idleKernel.tryConsumeTaskBudget({
+      naturalKey: idleKey,
+      taskType: "autonomous_life",
+      personaId: safeId,
+      delta: AUTONOMOUS_TEXT_DELTA,
     });
-    if (res.provider && res.modelId) {
-      provider = res.provider;
-      modelId = res.modelId;
+    if (!idleBudget.allowed) {
+      throw new Error(`TASK_BUDGET_EXHAUSTED: ${idleBudget.reasonCode}`);
     }
+    res = await runBudgetedAutonomousText({
+      safeId, personasDir, effectiveCfg: effectiveIdleCfg, naturalKey: idleKey,
+      summary: "自主巡检活动", world: event.targetWorld || "qqbot", route,
+      fence: {
+        actor: idleActor, naturalKey: idleKey, tokenId: idleGate.tokenId, attemptNumber: idleGate.attemptNumber,
+        budget: idleBudget, switches: event.targetWorld.startsWith("qq")
+          ? ["proactive_outbound", "qq_proactive"] : ["proactive_outbound"],
+      },
+    }, async gate => {
+      await ensureRegisteredPenguinAgent(safeId, charName, personasDir, effectiveIdleCfg, options?.runtime, projectId);
+      gate.check();
+      return run.call(client, prompt, {
+        submitTask: gate.submit,
+        sessionId: targetSessionId, agentId: chat.agentId, projectId, provider: route.provider, modelId: route.modelId,
+        approvalMode: "allow-all", thinkingLevel: "low",
+        title: `${charName} · ${event.targetWorld || "world"} 常驻会话`,
+      });
+    });
     idleGate.settle("completed");
   } catch (err) {
     idleGate.settle("delivery_unknown");
@@ -890,20 +982,64 @@ export async function dispatchWorldIdleWakeupToAgentSession(
   }
 
   const postedBubbles = extractOutboundMessageTextsFromToolCalls(res.toolCalls);
+  const parsedReply = parseCompanionChatReply(res.text || "", { allowSilent: true });
+  let effectivePostedBubbles = postedBubbles;
+  let safeReplyText = res.text;
+  let safeOs = parsedReply.os;
+
+  if (postedBubbles.length > 0) {
+    const validation = validateCompanionOutboundClaims({
+      personaId: safeId,
+      globalCfg: effectiveIdleCfg,
+      mode: "proactive",
+      bubbles: postedBubbles,
+      actionText: parsedReply.action,
+      nowMs: Date.now(),
+    });
+    if (!validation.ok) {
+      const fallback = validation.safeFallbackText || "我现在还不清楚哪里能办到这件事，也还没有实际出门或拿到对应的东西。";
+      effectivePostedBubbles = [fallback];
+      safeReplyText = fallback;
+      safeOs = "";
+    }
+  }
+
+  let cleanSummary = (parsedReply.text || parsedReply.action || safeOs || safeReplyText || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+  if (postedBubbles.length === 0 && (parsedReply.bubbles.length > 0 || parsedReply.action)) {
+    const summaryValidation = validateCompanionOutboundClaims({
+      personaId: safeId,
+      globalCfg: effectiveIdleCfg,
+      mode: "proactive",
+      bubbles: parsedReply.bubbles,
+      actionText: parsedReply.action,
+      nowMs: Date.now(),
+    });
+    if (!summaryValidation.ok) {
+      const fallback = summaryValidation.safeFallbackText || "我现在还不清楚哪里能办到这件事，也还没有实际出门或拿到对应的东西。";
+      safeReplyText = fallback;
+      safeOs = "";
+      cleanSummary = fallback;
+    }
+  } else if (effectivePostedBubbles !== postedBubbles) {
+    cleanSummary = effectivePostedBubbles[0];
+  }
+
   if (
-    postedBubbles.length > 0 ||
+    effectivePostedBubbles.length > 0 ||
     (res.sessionId && (res.sessionId !== chat.worldRouteSessionId || currentStyleHash !== chat.worldRouteStyleHash))
   ) {
     const latestChat = getPersonaChatState(safeId, personasDir);
-    const parsedReply = parseCompanionChatReply(res.text || "", { allowSilent: true });
     const sentIso = new Date().toISOString();
-    for (let idx = 0; idx < postedBubbles.length; idx++) {
+    for (let idx = 0; idx < effectivePostedBubbles.length; idx++) {
       latestChat.messages.push({
         id: `msg_c_idle_${nowMs}_${idx}`,
         role: "companion",
         speaker: safeId,
-        ...(idx === 0 && parsedReply.os ? { os: parsedReply.os } : {}),
-        text: postedBubbles[idx],
+        ...(idx === 0 && safeOs ? { os: safeOs } : {}),
+        text: effectivePostedBubbles[idx],
         at: sentIso,
         world: event.targetWorld || "qqbot",
         channel: event.targetChannelId,
@@ -917,13 +1053,13 @@ export async function dispatchWorldIdleWakeupToAgentSession(
     }
     latestChat.updatedAt = sentIso;
     writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
-    if (postedBubbles.length > 0) {
+    if (effectivePostedBubbles.length > 0) {
       emitChatUpdatedInvalidation(safeId, effectiveIdleCfg);
       if (event.targetWorld && event.targetChannelId) {
         sharedConversationFlowTracker.recordCompanionTurn({
           world: event.targetWorld,
           channelId: event.targetChannelId,
-          texts: postedBubbles,
+          texts: effectivePostedBubbles,
           nowMs: Date.now(),
         });
       }
@@ -932,32 +1068,10 @@ export async function dispatchWorldIdleWakeupToAgentSession(
 
   const afterOut = await readLatestOutboundCount();
   const postedProactive = afterOut.replyCount > beforeOut.replyCount;
-  const parsed = parseCompanionChatReply(res.text || "", { allowSilent: true });
-  const cleanSummary = (parsed.text || parsed.action || parsed.os || res.text || "").replace(/\s+/g, " ").trim().slice(0, 160);
-
-  recordSessionBudgetSpend({
-    personaId: safeId,
-    personasDir,
-    track: "leisure",
-    category: "world_proactive",
-    world: event.targetWorld || "qqbot",
-    provider,
-    model: modelId,
-    metrics: {
-      promptTokens: res.metrics?.promptTokens,
-      cachedTokens: res.metrics?.cachedTokens,
-      responseTokens: res.metrics?.responseTokens,
-      costUsd: res.metrics?.costUsd,
-    },
-    summary: postedProactive
-      ? `自主活动并冒泡：${cleanSummary.slice(0, 60)}`
-      : `自主巡检活动（静默）：${cleanSummary.slice(0, 60) || "无主动发言"}`,
-    trigger: "idle_wakeup",
-  });
 
   return {
     sessionId: res.sessionId,
-    replyText: res.text,
+    replyText: safeReplyText,
     acted: (res.toolCallsCount ?? 0) > 0 || Boolean(cleanSummary),
     postedProactive,
     messagePreview: postedProactive ? cleanSummary : "",
@@ -1026,7 +1140,9 @@ export function attachCompanionParallelConsolidator(options: {
     state.personality.goldenExemplars = [...trainedPersonality.goldenExemplars];
   }
 
-  const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
+  const client = new PenguinServerLLMClient({ baseUrl, token, projectId,
+    beforeCompletion: createDreamSubmissionGate(safeId, options.globalCfg, options.personasDir),
+  });
   const dreamer = new EmaDreamEngine(
     {
       targetCharacter: charName,
@@ -1227,7 +1343,9 @@ export function createCompanionMicroDreamCoordinator(options: {
     state.personality.goldenExemplars = [...trainedPersonality.goldenExemplars];
   }
 
-  const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
+  const client = new PenguinServerLLMClient({ baseUrl, token, projectId,
+    beforeCompletion: createDreamSubmissionGate(safeId, options.globalCfg, options.personasDir),
+  });
   const activityStore = options.activityStore;
   const maxSection7L0Count =
     typeof options.maxSection7L0Count === "number" &&
@@ -1288,9 +1406,14 @@ export function createCompanionMicroDreamCoordinator(options: {
           options.runtime,
           projectId,
         );
+        const provider = typeof light.provider === "string" ? light.provider.trim() : "";
+        const modelId = typeof light.modelId === "string" ? light.modelId.trim() : "";
+        if (!provider || !modelId) {
+          throw new Error("BUDGET_PRICE_UNKNOWN_FAIL_CLOSED");
+        }
         return {
-          provider: light.provider,
-          modelId: light.modelId,
+          provider,
+          modelId,
           thinkingLevel: "low",
         };
       },
@@ -1312,7 +1435,55 @@ export function createCompanionMicroDreamCoordinator(options: {
                 })
                 .map((l) => ({ id: l.id, title: l.title, summary: l.summary })),
             onOpenLoopsExtracted: (payload) => {
-              activityStore.applyD0OpenLoopDelta(payload);
+              const deltaRes = activityStore.applyD0OpenLoopDelta(payload);
+              if (
+                deltaRes.applied &&
+                payload.extracted.some((d) => d.loopKind === "action_commitment")
+              ) {
+                try {
+                  const storedSleep = readStoredSleepScheduleOverride(safeId, options.globalCfg);
+                  const personaActCfg = options.globalCfg.activities?.personas?.[safeId];
+                  const tz =
+                    storedSleep.timeZone ||
+                    personaActCfg?.quietPolicy?.timeZone ||
+                    DEFAULT_QUIET_POLICY.timeZone;
+                  const nowMs = payload.eventTimestampMs || Date.now();
+                  const dayDate = getLocalTimeParts(nowMs, tz).localTimeText.slice(0, 10);
+                  const kStore = getOrCreateKernelStore(options.globalCfg);
+                  const existingPlan = kStore.getDailyPlan(safeId, dayDate);
+                  const admittedCommitmentIds = new Set(
+                    (existingPlan?.items ?? [])
+                      .map((it) => it.commitmentId)
+                      .filter((id): id is string => Boolean(id)),
+                  );
+                  const openCommitments = activityStore.listOpenLoops({
+                    statuses: ["open"],
+                    world: payload.world,
+                    channelId: payload.channelId,
+                    scope: payload.scope,
+                    limit: 12,
+                  });
+                  for (const loop of openCommitments) {
+                    if (loop.loopKind !== "action_commitment") continue;
+                    if (loop.targetDayDate && loop.targetDayDate !== dayDate) continue;
+                    if (admittedCommitmentIds.has(loop.id)) continue;
+                    if (
+                      loop.verificationStatus === "unverifiable_legacy" ||
+                      loop.verificationStatus === "blocked"
+                    ) {
+                      continue;
+                    }
+                    admitSameDayActionCommitment(safeId, loop, {
+                      globalCfg: options.globalCfg,
+                      personasDir: options.personasDir,
+                      nowMs,
+                      sourceTurnId: loop.sourceTurnId ?? payload.sourceRef,
+                    });
+                  }
+                } catch (err) {
+                  warnNonFatal("world-dispatch:admitSameDayActionCommitment", err);
+                }
+              }
               if (payload.extracted.length > 0 || (payload.updates?.length ?? 0) > 0) {
                 options.onOpenLoopsUpdated?.();
               }
@@ -1545,6 +1716,18 @@ export async function deliverProactiveIntentToWorld(
   if (!text && !intent.attachment) {
     return { status: "abstained", reason: "empty_proactive_message" };
   }
+  if (text) {
+    const claimCheck = validateCompanionOutboundClaims({
+      personaId: safeId,
+      globalCfg: effectiveCfg,
+      mode: "proactive",
+      bubbles: [text],
+      nowMs,
+    });
+    if (!claimCheck.ok) {
+      return { status: "abstained", reason: `outbound_claim_blocked:${claimCheck.reasonCode}` };
+    }
+  }
 
   const routePath = `/world/${encodeURIComponent(safeWorld)}/actions/message.post`;
   const mountedRoutes = worldHub.router.listRoutes();
@@ -1684,6 +1867,7 @@ export function createCompanionActivityScheduler(options: {
   policy?: Partial<QuietPolicyConfig>;
   heartbeatIntervalMs?: number;
   deliverIntent?: (intent: ProactiveIntent) => Promise<DeliverIntentOutcome>;
+  decisionHost?: RunAutonomousWorldCycleOptions["host"];
   onActorWakeupCompleted?: (sessionId: string, outcome?: IdleWakeupActorSessionOutcome) => void;
   onQuietHoursTransition?: (event: { inQuietHours: boolean; nowMs: number; isInitialStart: boolean }) => void | Promise<void>;
   now?: () => number;
@@ -1758,6 +1942,33 @@ export function createCompanionActivityScheduler(options: {
       }
     },
     runIdleWakeupInActorSession: async (input) => {
+      // One scheduler window owns one decision, not a social session followed
+      // by a second model request. A deferred or invalid choice never falls through.
+      const kernel = getOrCreateKernelStore(options.globalCfg);
+      if (!input.preview && !kernel.isKillSwitchDisabled("s5_reality_projection") &&
+          !kernel.isKillSwitchDisabled("s5_item_writes")) {
+        const skip = { acted: false, postedProactive: false };
+        if (kernel.isKillSwitchDisabled("autonomous_cycle")) return skip;
+        assertKernelActorEnabled(safeId, options.personasDir, options.globalCfg, options.runtime);
+        const snap = kernel.getSnapshot(safeId);
+        if (!snap.presence.enabled || snap.presence.posture === "sleeping") return skip;
+        if (snap.readingContext) {
+          const window = Math.floor(input.nowMs / 60_000);
+          const gate = kernel.tryAcquireExecution(`household-wake:${safeId}:${window}`, 1);
+          if (!gate.tokenId) return skip;
+          // Burn once, including across crashes or an uncertain provider result.
+          if (!kernel.settleExecution(gate.tokenId, "completed")) return skip;
+          const socialDue = input.canPostProactive && input.dueOpenLoops.length > 0;
+          if (!socialDue) {
+            const result = await runSerializedPersonaTurn(safeId, () => runAutonomousWorldCycle(safeId, {
+              globalCfg: options.globalCfg, personasDir: options.personasDir,
+              runtime: options.runtime, host: options.decisionHost, projectId,
+              cycleKey: `organic_${window}`,
+            }));
+            return { acted: result.choicesApplied > 0, postedProactive: false };
+          }
+        }
+      }
       const outcome = await dispatchWorldIdleWakeupToAgentSession(
         safeId,
         {
@@ -2062,11 +2273,15 @@ export async function dispatchWorldInputToAgentSession(
   });
 
   const batchKey = normalizedBatch.map((m) => m.id || String(m.timestamp || nowMs)).join(",");
-  const inputGate = acquireWorldExecutionGate(safeId, `world-input:${safeId}:${primaryWorld}:${primaryChannel}:${batchKey}`, personasDir, options?.globalCfg, options?.runtime);
+  const submissionKey = `world-input:${safeId}:${primaryWorld}:${primaryChannel}:${batchKey}`;
+  const budget = createChatSubmission({ personaId: safeId, personasDir, cfg: effectiveInputCfg,
+    naturalKey: submissionKey, provider, modelId, world: primaryWorld, promptLength: prompt.length });
+  const inputGate = acquireWorldExecutionGate(safeId, submissionKey, personasDir, effectiveInputCfg, options?.runtime);
   const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
   let res;
   try {
     res = await client.runInPersistentSession(prompt, {
+    submitTask: budget.submit,
     sessionId: targetSessionId,
     agentId: chat.agentId,
     projectId,
@@ -2077,6 +2292,7 @@ export async function dispatchWorldInputToAgentSession(
     title: `${charName} · ${primaryWorld} 常驻会话`,
     ...(inlineImageUrls.length > 0 ? { images: inlineImageUrls } : {}),
   });
+    budget.finish(res);
     if (res.provider && res.modelId) {
       provider = res.provider;
       modelId = res.modelId;
@@ -2109,14 +2325,48 @@ export async function dispatchWorldInputToAgentSession(
   }
   const postedReplyBubbles = extractOutboundMessageTextsFromToolCalls(res.toolCalls);
   const parsedCompanionReply = parseCompanionChatReply(res.text || "", { allowSilent: true });
+  let effectivePostedBubbles = postedReplyBubbles;
+  let safeReplyText = res.text;
+  let safeOs = parsedCompanionReply.os;
+
+  if (postedReplyBubbles.length > 0) {
+    const validation = validateCompanionOutboundClaims({
+      personaId: safeId,
+      globalCfg: effectiveInputCfg,
+      mode: "controlled_world_turn",
+      bubbles: postedReplyBubbles,
+      actionText: parsedCompanionReply.action,
+      nowMs: Date.now(),
+    });
+    if (!validation.ok) {
+      const fallback = validation.safeFallbackText || "我现在还不清楚哪里能办到这件事，也还没有实际出门或拿到对应的东西。";
+      effectivePostedBubbles = [fallback];
+      safeReplyText = fallback;
+      safeOs = "";
+    }
+  } else if (parsedCompanionReply.bubbles.length > 0 || parsedCompanionReply.action) {
+    const validation = validateCompanionOutboundClaims({
+      personaId: safeId,
+      globalCfg: effectiveInputCfg,
+      mode: "controlled_world_turn",
+      bubbles: parsedCompanionReply.bubbles,
+      actionText: parsedCompanionReply.action,
+      nowMs: Date.now(),
+    });
+    if (!validation.ok) {
+      safeReplyText = validation.safeFallbackText || "我现在还不清楚哪里能办到这件事，也还没有实际出门或拿到对应的东西。";
+      safeOs = "";
+    }
+  }
+
   const replySentIso = new Date().toISOString();
-  for (let idx = 0; idx < postedReplyBubbles.length; idx++) {
+  for (let idx = 0; idx < effectivePostedBubbles.length; idx++) {
     latestChat.messages.push({
       id: `msg_c_${nowMs}_${idx}`,
       role: "companion",
       speaker: safeId,
-      ...(idx === 0 && parsedCompanionReply.os ? { os: parsedCompanionReply.os } : {}),
-      text: postedReplyBubbles[idx],
+      ...(idx === 0 && safeOs ? { os: safeOs } : {}),
+      text: effectivePostedBubbles[idx],
       at: replySentIso,
       world: primaryWorld,
       channel: primaryChannel,
@@ -2129,37 +2379,21 @@ export async function dispatchWorldInputToAgentSession(
   latestChat.updatedAt = nowIso;
   writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
   emitChatUpdatedInvalidation(safeId, effectiveInputCfg);
-  if (postedReplyBubbles.length > 0) {
+  if (effectivePostedBubbles.length > 0) {
     sharedConversationFlowTracker.recordCompanionTurn({
       world: primaryWorld,
       channelId: primaryChannel,
-      texts: postedReplyBubbles,
+      texts: effectivePostedBubbles,
       nowMs: Date.now(),
     });
   }
 
-  recordSessionBudgetSpend({
-    personaId: safeId,
-    personasDir,
-    track: "essential",
-    category: "chat_reply",
-    world: batch[0]?.world || "qqbot",
-    provider,
-    model: modelId,
-    metrics: {
-      promptTokens: res.metrics?.promptTokens,
-      cachedTokens: res.metrics?.cachedTokens,
-      responseTokens: res.metrics?.responseTokens,
-      costUsd: res.metrics?.costUsd,
-    },
-    summary: `回复 ${batch[0]?.world || "外部世界"} 消息 (${batch.length} 条)`,
-    trigger: "user_request",
-  });
+
 
   return {
     personaId: safeId,
     sessionId: res.sessionId,
-    replyText: res.text,
+    replyText: safeReplyText,
     toolCallsCount: res.toolCallsCount,
     handledByAgent: true,
   };

@@ -28,7 +28,7 @@ import {
 import { loadPersonaArchive, renderMemoryDrawer } from "./archive.js";
 import { renderTrainView } from "./train.js";
 import { loadWorldConfig } from "./worlds.js";
-import { loadKernelSnapshot } from "./kernel.js";
+import { clearKernelPersona, loadKernelSnapshot } from "./kernel.js";
 import { loadBudgetSummary, loadLifeRhythmSummary } from "./budget.js";
 import type { IdentityMode, PersonaDetail, StudioStep } from "./types.js";
 
@@ -83,7 +83,7 @@ export function switchStep(step: string | null | undefined): void {
   if (useActions) useActions.style.display = activeView === "use" ? "flex" : "none";
   if (trainActions) trainActions.style.display = activeView === "train" ? "flex" : "none";
 
-  if (activeView === "kernel") {
+  if (activeView === "kernel" || activeView === "use") {
     void loadKernelSnapshot();
   } else if (activeView === "world") {
     loadWorldConfig();
@@ -336,6 +336,8 @@ export async function fetchPersonasList(preferredId?: string): Promise<void> {
 
     syncOnboardingMode();
     if (state.personas.length === 0) {
+      state.currentId = "";
+      clearKernelPersona();
       setIdentityMode("create");
       switchStep("create");
       return;
@@ -367,6 +369,7 @@ export async function loadPersona(personaId: string): Promise<void> {
   const controller = new AbortController();
   state.personaAbortController = controller;
   state.loadingPersonaId = personaId;
+  if (personaId !== state.currentId) clearKernelPersona();
   const reqSeq = ++state.personaRequestSeq;
 
   try {
@@ -475,7 +478,7 @@ export async function loadPersona(personaId: string): Promise<void> {
       if (reqSeq !== state.personaRequestSeq || state.currentId !== personaId) return;
     } else if (state.step === "create" && state.identityMode !== "create") {
       void loadLifeRhythmSummary();
-    } else if (state.step === "kernel") {
+    } else if (state.step === "kernel" || state.step === "use") {
       void loadKernelSnapshot();
     }
     await Promise.all([loadPersonaModel(personaId), loadChatSession(personaId)]);

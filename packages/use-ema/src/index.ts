@@ -15,13 +15,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
-import { createQQBotWorld } from "@penguinharness/ema-world-qqbot/world";
+import {
+  QQBotOutboundClaimBlockedError,
+  createQQBotWorld,
+  type QQBotOutboundClaimCheckRequest,
+} from "@penguinharness/ema-world-qqbot/world";
 import { Bind, Interface, Module, Provide, Use } from "@prismshadow/penguin-core/plugin";
 import type { ClassCtx, Plugin } from "@prismshadow/penguin-core/plugin";
 import type { Hono } from "hono";
 import {
   BilibiliWorld,
-  DEFAULT_BUDGET_POLICY,
   DEFAULT_PENGUIN_PROJECT_ID,
   EMA_APP_ID,
   EmaActivityScheduler,
@@ -33,6 +36,8 @@ import {
   MiniMaxTtsSynthesizer,
   SimpleEmaInputBatcher,
   createSttTranscriber,
+  getLocalTimeParts,
+  validateOutboundRealityClaims,
   createWorldHubInstance,
   ensureEmaGlobalConfig,
   loadEmaGlobalConfig,
@@ -47,7 +52,10 @@ import {
   type EmaSttTranscriber,
   type EmaTtsSynthesizer,
   type EmaWorld,
+  type ClaimValidationResult,
+  type OutboundClaimMode,
   type SharedWorldHub,
+  type WebOutboundClaimCheckRequest,
 } from "@prism-shadow/EverMemoryArchive";
 import {
   COMMITMENT_URGENCY_RE,
@@ -76,7 +84,6 @@ import {
   readPersonaLifeRhythmConfig,
   registerLifeRhythmRescheduler,
   unregisterLifeRhythmRescheduler,
-  runAutonomousWorldCycle,
   syncActorSleepScheduleTransition,
   syncDreamTelemetryIntoBudgetLedger,
   warnNonFatal,
@@ -98,6 +105,7 @@ import {
   type RegisteredWorldPluginEntry,
 } from "./world-contract.js";
 import { createEmaBetaRoutes } from "./routes.js";
+import { resolveEffectivePersonaSleepPolicy } from "./services/autonomous-life.js";
 import { getAgentStateDir, toAgentId } from "./shared.js";
 
 export const USE_EMA_PACKAGE = "@local/ema-beta";
@@ -492,21 +500,6 @@ export class EmaBetaPlugin {
             if (sessionId && outcome?.postedProactive) {
               scheduleMicroDreamAfterBatch(personaId, sessionId, latestCfg);
             }
-            const storeNow = getOrCreateKernelStore(latestCfg);
-            if (
-              storeNow.ensurePresence(personaId).enabled &&
-              !storeNow.isKillSwitchDisabled("autonomous_cycle")
-            ) {
-              const hourKey = new Date().toISOString().slice(0, 13);
-              void runAutonomousWorldCycle(personaId, {
-                personasDir: latestCfg.personasDir,
-                globalCfg: latestCfg,
-                runtime: { dataRoot, configPath: emaConfig.configPath, worldHub: this.worldHub },
-                cycleKey: `organic_${sessionId || hourKey}`,
-              }).catch((err) => {
-                warnNonFatal("index:organic-autonomous-cycle", err);
-              });
-            }
           },
           deliverIntent: async (intent) => {
             if (!this.worldHub) {
@@ -824,9 +817,133 @@ export class EmaBetaPlugin {
 
     // Senses registry is initialized above alongside mediaScratchpad (hot-reloaded on demand).
 
+    const isPublicWorldPlaceForPersona = (
+      place: { placeId: string; isPrivate?: boolean; scope?: string | null; ownerPersonaId?: string | null },
+      personaId: string,
+    ): boolean => {
+      if (place.isPrivate || place.placeId === "private-storage") return false;
+      if (place.scope === "residence" && place.ownerPersonaId && place.ownerPersonaId !== personaId) {
+        return false;
+      }
+      if (place.placeId.startsWith("residence-")) {
+        if (place.ownerPersonaId && place.ownerPersonaId !== personaId) return false;
+        if (!place.ownerPersonaId && place.placeId !== `residence-${personaId}`) return false;
+      }
+      return true;
+    };
+
+    const validateChannelOutboundClaim = (params: {
+      worldId: string;
+      channelId: string;
+      text: string;
+      mode?: OutboundClaimMode;
+      preferredPersonaId?: string;
+    }): ClaimValidationResult | null => {
+      if (!params.text || !params.text.trim()) {
+        return { ok: true, reasonCode: "OK", violations: [], claimsChecked: [] };
+      }
+      const latestCfg = (() => {
+        try {
+          return loadEmaGlobalConfig(emaConfig.configPath);
+        } catch {
+          return emaConfig;
+        }
+      })();
+      const personas = listPersonas(latestCfg.personasDir);
+      if (personas.length === 0) {
+        return null;
+      }
+      const validIds = new Set(personas.map((p) => p.id));
+
+      const candidates: Array<string | undefined> = [];
+      if (params.preferredPersonaId?.trim()) {
+        candidates.push(params.preferredPersonaId.trim());
+      }
+      if (params.worldId === "web") {
+        const stripped = params.channelId.replace(/^web:(?:chatroom|session):/, "").trim();
+        if (stripped && stripped !== "default") {
+          candidates.push(stripped);
+        }
+      }
+      if (params.worldId === "qqbot") {
+        const openId = params.channelId.startsWith("qqbot:c2c:")
+          ? params.channelId.slice("qqbot:c2c:".length).trim()
+          : params.channelId.startsWith("qqbot:group:")
+            ? params.channelId.slice("qqbot:group:".length).trim()
+            : "";
+        if (latestCfg.world.qqbot?.personaByOpenId) {
+          candidates.push(latestCfg.world.qqbot.personaByOpenId[params.channelId]);
+          if (openId) {
+            candidates.push(latestCfg.world.qqbot.personaByOpenId[openId]);
+          }
+        }
+      }
+      candidates.push(channelLastPersona.get(routeTupleKey(params.worldId, params.channelId)));
+      if (latestCfg.world.bindings && Object.hasOwn(latestCfg.world.bindings, params.worldId)) {
+        candidates.push(latestCfg.world.bindings[params.worldId]);
+      }
+      if (params.worldId === "qqbot") {
+        candidates.push(latestCfg.world.qqbot?.defaultPersona);
+      }
+      for (const id of Object.keys(latestCfg.activities?.personas || {})) {
+        candidates.push(id);
+      }
+      if (personas.length === 1) {
+        candidates.push(personas[0]!.id);
+      }
+
+      const kStore = getOrCreateKernelStore(latestCfg);
+      let personaId = candidates.find(
+        (id): id is string => typeof id === "string" && id.trim().length > 0 && validIds.has(id.trim()),
+      );
+      if (!personaId) {
+        if (params.worldId === "web") {
+          personaId =
+            personas.find((p) => kStore.ensurePresence(p.id).enabled)?.id ?? personas[0]?.id;
+        } else {
+          // For multi-persona QQBot without explicit persona binding, treat as unbound standalone session.
+          return null;
+        }
+      }
+      if (!personaId) {
+        return null;
+      }
+      if (!kStore.isOutboundClaimGuardEnforced()) {
+        return null;
+      }
+
+      const snap = kStore.getSnapshot(personaId);
+      const sleepPolicy = resolveEffectivePersonaSleepPolicy(personaId, latestCfg);
+      const nowMs = Date.now();
+      const dayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
+      const todayEvents = kStore.listTodayCommittedEvents(personaId, nowMs, sleepPolicy.timeZone);
+      const dailyPlan = kStore.getDailyPlan(personaId, dayDate);
+      const turnEvidences = kStore.listEffectEvidences(personaId, {
+        dayDate,
+        timeZone: sleepPolicy.timeZone,
+      });
+
+      return validateOutboundRealityClaims({
+        text: params.text,
+        mode: params.mode ?? "controlled_world_turn",
+        readingFacts: kStore.readingFactsForClaims(personaId),
+        snapshot: {
+          places: snap.places.filter((p) => isPublicWorldPlaceForPersona(p, personaId)),
+          currentLocation: snap.opportunity.currentLocation,
+          currentLocationId: snap.presence.currentLocationId,
+          recentEvents: snap.recentEvents,
+          todayEvents,
+          objects: snap.objects,
+          allPublicObjects: snap.allPublicObjects,
+        },
+        todayPlanItems: dailyPlan?.items ?? [],
+        turnEvidences,
+      });
+    };
+
     const extraWorlds: Array<{ worldId: string; world: EmaWorld }> = [];
     const worldStores: SqliteWorldStore[] = [];
-    let hub: SharedWorldHub;
+    let hub!: SharedWorldHub;
     try {
       for (const [worldId, entry] of worldsById.entries()) {
         const configuredDbPath =
@@ -872,6 +989,25 @@ export class EmaBetaPlugin {
           dispatchToCompanion,
           enrichPendingMessage,
         });
+        const maybeGuardedWorld = world as EmaWorld & {
+          setOutboundClaimValidator?: (fn: (req: any) => ClaimValidationResult | null) => void;
+        };
+        if (typeof maybeGuardedWorld.setOutboundClaimValidator === "function") {
+          maybeGuardedWorld.setOutboundClaimValidator((req: any) =>
+            validateChannelOutboundClaim({
+              worldId,
+              channelId: String(req?.channelId || req?.sessionId || "default"),
+              text: String(req?.text || ""),
+              mode: req?.mode,
+              preferredPersonaId:
+                typeof req?.targetPersona === "string"
+                  ? req.targetPersona
+                  : typeof req?.actor?.id === "string"
+                    ? req.actor.id.replace(/^(actor:|web:bot:)/, "")
+                    : undefined,
+            }),
+          );
+        }
         this.mountedWorlds.set(worldId, world);
         extraWorlds.push({ worldId, world });
       }
@@ -920,6 +1056,14 @@ export class EmaBetaPlugin {
           store: qqStore,
           getTtsSynthesizer: refreshSensesFromConfig,
           importedPersonas: listPersonas(emaConfig.personasDir).map((p) => p.id),
+          outboundClaimValidator: (req: QQBotOutboundClaimCheckRequest) =>
+            validateChannelOutboundClaim({
+              worldId: "qqbot",
+              channelId: req.channelId,
+              text: req.text,
+              mode: req.mode,
+              preferredPersonaId: req.targetPersona,
+            }),
           onInbound: async (input) => {
             if (!input.content.trim() && (!input.attachments || input.attachments.length === 0)) {
               return;
@@ -944,9 +1088,17 @@ export class EmaBetaPlugin {
               throw new Error("尚未绑定回复伴侣：请在 Studio 外部世界卡片中选择一位绑定伴侣。");
             }
             if (!res.handledByAgent && res.replyText?.trim()) {
-              await qqWorld.replyToChannel(input.partId, res.replyText.trim(), {
-                replyToMsgId: input.id,
-              });
+              try {
+                await qqWorld.replyToChannel(input.partId, res.replyText.trim(), {
+                  replyToMsgId: input.id,
+                });
+              } catch (err) {
+                if (err instanceof QQBotOutboundClaimBlockedError) {
+                  warnNonFatal("qqbot:fallback-outbound-claim-blocked", err);
+                  return;
+                }
+                throw err;
+              }
             }
           },
           onObserverFaceLateMatch: async (match) => {
@@ -971,6 +1123,19 @@ export class EmaBetaPlugin {
         configPath: emaConfig.configPath,
         extraWorlds,
       });
+      if (typeof hub.webWorld?.setOutboundClaimValidator === "function") {
+        hub.webWorld.setOutboundClaimValidator((req: WebOutboundClaimCheckRequest) =>
+          validateChannelOutboundClaim({
+            worldId: "web",
+            channelId: req.channelId || req.sessionId,
+            text: req.text,
+            mode: req.mode,
+            preferredPersonaId: req.actor?.id
+              ? req.actor.id.replace(/^(actor:|web:bot:)/, "")
+              : undefined,
+          }),
+        );
+      }
 
       // Expose non-blocking `ema world defer` and factual `/world/pending` inbox peek on the hub.
       hub.router.serve(
@@ -2039,6 +2204,9 @@ export class EmaBetaPlugin {
             currentLocation: currentPlace,
             visiblePlaces,
             objects: currentObjects,
+            heldItems: snap.heldItems ?? [],
+            placeItems: snap.placeItems ?? [],
+            authorizedContainers: snap.authorizedContainers ?? [],
           });
         },
         "Read-only deterministic world kernel status (public places & current objects only)",
@@ -2180,19 +2348,30 @@ export class EmaBetaPlugin {
           }
           hops.reverse();
 
-          const batchId =
+          const explicitMoveKey =
             typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
               ? body.idempotencyKey.trim()
-              : crypto.randomUUID();
-          let expectedFactToken = initialSnap.presence.factToken;
+              : "";
+          const defaultBatchKey = `cli-kernel-move:${personaId}:${initialSnap.presence.factToken}:${startLocationId}->${targetLocationId}`;
+          let expectedFactToken =
+            typeof body.expectedFactToken === "string" && body.expectedFactToken.trim()
+              ? body.expectedFactToken.trim()
+              : initialSnap.presence.factToken;
           const receipts = [];
           for (let i = 0; i < hops.length; i++) {
             const hop = hops[i]!;
+            const hopKey = explicitMoveKey
+              ? hops.length === 1
+                ? explicitMoveKey
+                : `${explicitMoveKey}:hop:${i}:${hop}`
+              : hops.length === 1
+                ? defaultBatchKey
+                : `${defaultBatchKey}:hop:${i}:${hop}`;
             const receipt = kStore.submitIntent({
               personaId,
               actionId: `move:${hop}`,
               targetLocationId: hop,
-              idempotencyKey: `world-kernel-move:${personaId}:${batchId}:${i}:${hop}`,
+              idempotencyKey: hopKey,
               expectedFactToken,
             });
             receipts.push(receipt);
@@ -2300,6 +2479,20 @@ export class EmaBetaPlugin {
           }
 
           const currentObj = initialSnap.objects.find((o) => o.objectId === objectId);
+          if (
+            currentObj?.migratedItemId ||
+            currentObj?.projectionOnly ||
+            (objectId === "obj:short-story-book" && kStore.getItemProjection("item:short-story-book"))
+          ) {
+            return kernelJson(409, {
+              ok: false,
+              error: "LEGACY_OBJECT_MIGRATED_USE_ITEM_PRIMITIVE",
+              reasonCode: "LEGACY_OBJECT_MIGRATED_USE_ITEM_PRIMITIVE",
+              objectId,
+              migratedItemId: "item:short-story-book",
+              factToken: initialSnap.presence.factToken,
+            });
+          }
           if (!currentObj) {
             const allObjs = kStore.listObjects(undefined, { includePrivate: true });
             const anyObj = allObjs.find((o) => o.objectId === objectId);
@@ -2330,17 +2523,24 @@ export class EmaBetaPlugin {
             });
           }
 
+          const noteDigest = note
+            ? crypto.createHash("sha256").update(note).digest("hex").slice(0, 12)
+            : "plain";
           const idempotencyKey =
             typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
               ? body.idempotencyKey.trim()
-              : `world-kernel-interact:${personaId}:${crypto.randomUUID()}`;
+              : `cli-kernel-interact:${personaId}:${initialSnap.presence.factToken}:${objectId}:${noteDigest}`;
+          const expectedFactToken =
+            typeof body.expectedFactToken === "string" && body.expectedFactToken.trim()
+              ? body.expectedFactToken.trim()
+              : initialSnap.presence.factToken;
           const receipt = kStore.submitIntent({
             personaId,
             actionId: `interact:${objectId}`,
             targetObjectId: objectId,
             ...(note ? { note } : {}),
             idempotencyKey,
-            expectedFactToken: initialSnap.presence.factToken,
+            expectedFactToken,
           });
           if (!receipt.accepted) {
             return kernelJson(409, {
@@ -2366,6 +2566,182 @@ export class EmaBetaPlugin {
           });
         },
         "Interact with an object at actor current public location via deterministic world kernel",
+      );
+
+      const handleKernelItemPrimitiveRoute = (
+        routeKind: "observe" | "take" | "place" | "read",
+        ctx: { method?: string; body?: unknown; query?: URLSearchParams },
+      ): Response => {
+        if (ctx.method !== "POST") {
+          return kernelJson(405, { ok: false, error: "POST required." });
+        }
+        if (!ctx.body || typeof ctx.body !== "object" || Array.isArray(ctx.body)) {
+          return kernelJson(400, { ok: false, error: "JSON object body required." });
+        }
+        const body = ctx.body as Record<string, unknown>;
+        const latestCfg = loadLatestMemCfg();
+        const rawPersona =
+          (typeof body.personaId === "string" && body.personaId) ||
+          (typeof body.persona === "string" && body.persona) ||
+          (typeof body.id === "string" && body.id) ||
+          ctx.query?.get("persona") ||
+          undefined;
+        const resolved = resolveKernelPersonaId(rawPersona, latestCfg);
+        if (!resolved.ok) return resolved.response;
+        const personaId = resolved.personaId;
+
+        const kStore = getOrCreateKernelStore(latestCfg);
+        const initialSnap = kStore.getSnapshot(personaId);
+        if (isKernelActorDisabled(initialSnap.presence.enabled, personaId, latestCfg)) {
+          return kernelJson(409, {
+            ok: false,
+            error: "ACTOR_DISABLED_FAIL_CLOSED",
+            reasonCode: "ACTOR_DISABLED_FAIL_CLOSED",
+            personaId,
+          });
+        }
+        if (initialSnap.presence.posture === "sleeping") {
+          return kernelJson(409, {
+            ok: false,
+            error: "ACTOR_SLEEPING_LOCKED",
+            reasonCode: "ACTOR_SLEEPING_LOCKED",
+            personaId,
+          });
+        }
+
+        const note =
+          typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+        const targetContainerId = (
+          (typeof body.targetContainerId === "string" && body.targetContainerId) ||
+          (typeof body.containerId === "string" && body.containerId) ||
+          (typeof body.targetSlotId === "string" && body.targetSlotId) ||
+          (typeof body.slotId === "string" && body.slotId) ||
+          ""
+        ).trim() || undefined;
+        const targetItemId = (
+          (typeof body.targetItemId === "string" && body.targetItemId) ||
+          (typeof body.itemId === "string" && body.itemId) ||
+          ""
+        ).trim();
+
+        let actionId = "";
+        if (routeKind === "observe") {
+          const targetRef = (
+            (typeof body.targetRef === "string" && body.targetRef) ||
+            targetContainerId ||
+            targetItemId ||
+            (typeof body.placeId === "string" && body.placeId) ||
+            ""
+          ).trim();
+          if (!targetRef) {
+            return kernelJson(400, { ok: false, error: "targetRef is required." });
+          }
+          actionId = `observe:${targetRef}`;
+        } else {
+          if (!targetItemId) {
+            return kernelJson(400, { ok: false, error: "itemId is required." });
+          }
+          actionId =
+            routeKind === "take"
+              ? `take:${targetItemId}`
+              : routeKind === "place"
+                ? `place:${targetItemId}`
+                : `use:read:${targetItemId}`;
+        }
+
+        const expectedFactToken =
+          typeof body.expectedFactToken === "string" && body.expectedFactToken.trim()
+            ? body.expectedFactToken.trim()
+            : initialSnap.presence.factToken;
+        const noteDigest = note
+          ? crypto.createHash("sha256").update(note).digest("hex").slice(0, 12)
+          : "plain";
+        const idempotencyKey =
+          typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+            ? body.idempotencyKey.trim()
+            : `cli-kernel-${routeKind}:${personaId}:${initialSnap.presence.factToken}:${actionId}:${targetContainerId ?? ""}:${noteDigest}`;
+
+        if (kStore.isKillSwitchDisabled("s5_reality_projection") || idempotencyKey.startsWith("journey:")) {
+          return kernelJson(409, { ok: false, error: "ITEM_COMMAND_UNAVAILABLE" });
+        }
+        const authorizedItem = [...(initialSnap.heldItems ?? []), ...(initialSnap.placeItems ?? [])].find(it => it.itemId === targetItemId);
+        const containerRef = targetContainerId ?? authorizedItem?.containerId ?? (routeKind === "observe" ? actionId.slice(8) : undefined);
+        const authorizedContainer = initialSnap.authorizedContainers?.find(c => c.containerId === containerRef);
+        if (!initialSnap.opportunity.allowedTransitions.some(t => t.actionId === actionId &&
+            (routeKind !== "place" || t.targetContainerId === targetContainerId))) {
+          return kernelJson(409, { ok: false, error: "FORBIDDEN_OR_UNKNOWN_TRANSITION" });
+        }
+        const receipt = kStore.submitIntent({
+          personaId,
+          actionId,
+          opportunityId: initialSnap.opportunity.opportunityId,
+          ...(targetItemId ? { targetItemId } : {}),
+          ...(targetContainerId ? { targetContainerId } : {}),
+          ...(typeof body.reservationId === "string" && body.reservationId.trim()
+            ? { reservationId: body.reservationId.trim() }
+            : {}),
+          expectedItemRevision: typeof body.expectedItemRevision === "number" ? body.expectedItemRevision : authorizedItem?.revision,
+          expectedPlacementRevision: typeof body.expectedPlacementRevision === "number" ? body.expectedPlacementRevision : authorizedItem?.placementRevision,
+          expectedContainerRevision: typeof body.expectedContainerRevision === "number" ? body.expectedContainerRevision : authorizedContainer?.revision,
+          expectedGeneration: initialSnap.presence.runtimeGeneration,
+          ...(note ? { note } : {}),
+          idempotencyKey,
+          expectedFactToken,
+        });
+
+        if (!receipt.accepted) {
+          const errStatus =
+            receipt.reasonCode === "FORBIDDEN_PRIVATE_PLACE" ||
+            receipt.reasonCode === "FORBIDDEN_CONTAINER_ACCESS" ||
+            receipt.reasonCode === "FORBIDDEN_ITEM_ACCESS" ||
+            receipt.reasonCode === "FORBIDDEN_ITEM_OWNERSHIP"
+              ? 403
+              : receipt.reasonCode === "UNKNOWN_TARGET" || receipt.reasonCode === "UNKNOWN_ITEM"
+                ? 404
+                : 409;
+          return kernelJson(errStatus, {
+            ok: false,
+            error: receipt.reasonCode,
+            reasonCode: receipt.reasonCode,
+            receipt,
+            factToken: kStore.getSnapshot(personaId).presence.factToken,
+          });
+        }
+
+        const afterSnap = kStore.getSnapshot(personaId);
+        return kernelJson(200, {
+          ok: true,
+          personaId,
+          receipt,
+          item: receipt.item ?? null,
+          observation: receipt.observation ?? null,
+          heldItems: afterSnap.heldItems ?? [],
+          placeItems: afterSnap.placeItems ?? [],
+          currentLocationId: afterSnap.presence.currentLocationId,
+          posture: afterSnap.presence.posture,
+          factToken: afterSnap.presence.factToken,
+        });
+      };
+
+      hub.router.serve(
+        "/world/kernel/observe",
+        (ctx) => handleKernelItemPrimitiveRoute("observe", ctx),
+        "Observe an authorized place, container, or item via deterministic world kernel",
+      );
+      hub.router.serve(
+        "/world/kernel/take",
+        (ctx) => handleKernelItemPrimitiveRoute("take", ctx),
+        "Take an authorized item at current location via deterministic world kernel",
+      );
+      hub.router.serve(
+        "/world/kernel/place",
+        (ctx) => handleKernelItemPrimitiveRoute("place", ctx),
+        "Place a held item into an authorized container/surface at current location via deterministic world kernel",
+      );
+      hub.router.serve(
+        "/world/kernel/read",
+        (ctx) => handleKernelItemPrimitiveRoute("read", ctx),
+        "Read an accessible book item at an allowed location via deterministic world kernel",
       );
     } catch (err) {
       batchSub.dispose();
@@ -2414,14 +2790,7 @@ export class EmaBetaPlugin {
       );
       (bilibiliWorldInstance as BilibiliWorld).attachBudgetRuntime({
         projectConfigPath,
-        getPolicy: (): EmaBudgetPolicyConfig => {
-          try {
-            const latest = loadEmaGlobalConfig(emaConfig.configPath);
-            return validateBudgetPolicyConfig(latest.budget);
-          } catch {
-            return validateBudgetPolicyConfig(emaConfig.budget ?? DEFAULT_BUDGET_POLICY);
-          }
-        },
+        getPolicy: (): EmaBudgetPolicyConfig => validateBudgetPolicyConfig(loadEmaGlobalConfig(emaConfig.configPath).budget),
         getLedger: () => {
           try {
             const latest = loadEmaGlobalConfig(emaConfig.configPath);

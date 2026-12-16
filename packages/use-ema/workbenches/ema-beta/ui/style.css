@@ -2860,7 +2860,73 @@ body {
   text-align: right;
 }
 
-/* Flat Advanced Disclosure (Below Breakdown) */
+/* Keep each period's usage and limit together, separate from monetary caps. */
+.budget-submissions {
+  min-width: 0;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  padding: 12px 0 0;
+  display: grid;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-secondary);
+}
+
+.budget-submission-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.budget-submission-row > :first-child {
+  margin-right: auto;
+  color: var(--fg);
+}
+
+.budget-submission-row .field-input {
+  width: 108px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.budget-submission-row .field-input:focus-visible {
+  border-color: var(--fg-secondary);
+}
+
+.budget-submissions [aria-invalid="true"] {
+  border-color: var(--status-err);
+}
+
+#budget-submission-error {
+  color: var(--status-err);
+}
+
+#budget-submission-error:empty {
+  display: none;
+}
+
+#budget-submission-hint {
+  line-height: 1.7;
+}
+
+@media (max-width: 520px) {
+  .budget-submission-row > span:first-child {
+    flex-basis: 100%;
+  }
+
+  .budget-submission-row .toggle-inline,
+  .budget-submission-row .field-input {
+    min-height: 44px;
+  }
+
+  .budget-submission-row .field-input {
+    flex: 1;
+  }
+}
+
+/* Flat Advanced Disclosure */
 .budget-advanced {
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);

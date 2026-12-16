@@ -1,3 +1,4 @@
+import { bindBudgetFixture } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -426,6 +427,7 @@ describe("Overworld Skeleton, Region Slot Expansion & Preference Exploration (Ph
       }),
     };
 
+    bindBudgetFixture(mockHost.run!);
     const planRes = await generateDailyWorldPlan("atori", {
       globalCfg,
       personasDir,

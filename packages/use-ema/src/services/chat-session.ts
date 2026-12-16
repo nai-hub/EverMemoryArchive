@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import type { EmaGlobalConfig } from "@prism-shadow/EverMemoryArchive";
 import {
   EMA_WORLD_SKILL_NAME,
@@ -17,7 +18,22 @@ import {
   compileAndSyncPersona,
   getPersona,
   patchCompanionSystemConfigYaml,
+  syncCompanionWorldSkill,
 } from "./persona-store.js";
+
+function resolveSourceWorldSkillPath(): string | null {
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 5; i++) {
+    if (fs.existsSync(path.join(dir, "package.json"))) {
+      const candidate = path.join(dir, "skills", EMA_WORLD_SKILL_NAME, "SKILL.md");
+      return fs.existsSync(candidate) ? candidate : null;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
 import { resolvePenguinServerConnection } from "./model-catalog.js";
 
 export interface PersonaChatMessage {
@@ -425,6 +441,25 @@ export function getPersonaChatState(
   return seed;
 }
 
+// Carry a completed conversation into the next ordinary decision without creating
+// a second request. Only the same actor/route's turn identity crosses the boundary:
+// user text, stage directions and even an exact option in a bubble are not choices.
+export function recentConversationTurn(personaId: string, personasDir: string): string | undefined {
+  const chat = getPersonaChatState(personaId, personasDir);
+  if (chat.personaId !== personaId) return;
+  const reply = chat.messages.at(-1);
+  if (!reply || reply.role !== "companion" || reply.speaker !== personaId) return;
+  const age = Date.now() - Date.parse(reply.at);
+  if (!(age >= 0 && age < 3_600_000)) return;
+  for (const row of chat.messages.slice(-4, -1).reverse()) {
+    if (row.world !== reply.world || row.channel !== reply.channel) return;
+    if (row.role === "user" && Date.parse(row.at) <= Date.parse(reply.at)) {
+      return JSON.stringify([row.world, row.channel, row.id, reply.id, reply.at]);
+    }
+  }
+  return undefined;
+}
+
 export function resetPersonaChatState(
   personaId: string,
   personasDir = getPersonasDir(),
@@ -661,16 +696,34 @@ export async function ensureRegisteredPenguinAgent(
       const agentSysCfg = path.join(agentStateDir, "system_config.yaml");
       const needsAgentsSync =
         !fs.existsSync(agentAgentsMd) || fs.statSync(agentAgentsMd).size === 0;
-      const needsSkillSync = !fs.existsSync(agentWorldSkill);
+      const sourceWorldSkillPath = resolveSourceWorldSkillPath();
+      let needsSkillSync = !fs.existsSync(agentWorldSkill);
+      if (!needsSkillSync && sourceWorldSkillPath) {
+        try {
+          const srcContent = fs.readFileSync(sourceWorldSkillPath, "utf8");
+          const dstContent = fs.readFileSync(agentWorldSkill, "utf8");
+          if (srcContent !== dstContent) {
+            needsSkillSync = true;
+          }
+        } catch {
+          needsSkillSync = true;
+        }
+      }
       const sysCfgText = fs.existsSync(agentSysCfg) ? fs.readFileSync(agentSysCfg, "utf8") : "";
       const needsSysPromptPatch =
         Boolean(sysCfgText) &&
         (sysCfgText.includes("You are PenguinHarness, an agent that completes") ||
           /compaction:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+mode:\s*summarize\b/.test(sysCfgText) ||
           /^memory:\s*\n(?:[ \t]+[^\n]*\n)*?[ \t]+enabled:\s*true\b/m.test(sysCfgText));
-      if (needsAgentsSync || needsSkillSync || needsSysPromptPatch) {
+      if (needsAgentsSync || needsSysPromptPatch) {
         try {
           compileAndSyncPersona(safeId, personasDir, globalCfg);
+        } catch (err) {
+          warnNonFatal("chat-session", err);
+        }
+      } else if (needsSkillSync) {
+        try {
+          syncCompanionWorldSkill(agentStateDir);
         } catch (err) {
           warnNonFatal("chat-session", err);
         }

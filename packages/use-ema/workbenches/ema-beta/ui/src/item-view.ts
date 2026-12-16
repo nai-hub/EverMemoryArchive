@@ -1,0 +1,147 @@
+import { escapeHtml } from "./state.js";
+import type { KernelSnapshot, WorldItemProjection } from "./types.js";
+
+export interface ItemView {
+  personaId: string;
+  placeId: string;
+  html: string;
+}
+
+// A legacy object is neither another copy nor a fallback for a hidden item.
+export function visibleFixtures(snap: KernelSnapshot) {
+  const legacy = new Set(["obj:short-story-book"]);
+  for (const item of [...(snap.heldItems ?? []), ...(snap.placeItems ?? [])]) {
+    if (item.legacyObjectId) legacy.add(item.legacyObjectId);
+  }
+  return (snap.objects ?? []).filter((obj) =>
+    !obj.projectionOnly && !obj.migratedItemId && !legacy.has(obj.objectId) &&
+    obj.placeId === snap.presence.currentLocationId,
+  );
+}
+
+export function placeDescription(place: { placeId: string; description?: string }): string {
+  // Old seeds describe the book as permanently on the desk, even after migration.
+  if (place.placeId === "study-desk" && place.description?.includes("短篇")) return "物品位置以当前可见信息为准。";
+  return place.description ?? "";
+}
+
+// Only translate known primitives, never the transition's free-form label.
+const useLabels = {
+  "use:turn_on": "开启", "use:turn_off": "关闭", "use:sit": "坐下休息", "use:lie_down": "躺下休息",
+  "use:cover": "盖上", "use:draw_water": "取水", "use:lift_cup": "举杯", "use:prepare": "整理备餐用具",
+  "use:wash_hands": "洗手", "use:wipe": "擦拭台面", "use:read": "阅读", take: "拿起", place: "放下",
+};
+
+function readingSummary(context: KernelSnapshot["readingContext"]): string {
+  if (typeof context?.lit !== "boolean") return "";
+  const light = context.lit ? "当前光线充足" : "当前光线不足";
+  const progress = typeof context.progressText === "string" ? context.progressText.trim() : "";
+  // The authorized progress may already include the current obstacle.
+  const text = progress.includes(light) ? progress : `${light}。${progress}`;
+  return `<div class="meta-label" style="overflow-wrap:anywhere"><strong>阅读</strong> · ${escapeHtml(text)}</div>`;
+}
+
+export function itemView(snap: KernelSnapshot, personaId: string): ItemView | null {
+  const loc = snap.opportunity.currentLocation;
+  if (!personaId || snap.presence.personaId !== personaId || loc.placeId !== snap.presence.currentLocationId) return null;
+
+  const local = !loc.isPrivate && !snap.places?.some(p => p.placeId === loc.placeId && p.isPrivate);
+  const reading = local && snap.presence.enabled && snap.presence.posture !== "sleeping"
+    ? readingSummary(snap.readingContext) : "";
+  if (!snap.heldItems && !snap.placeItems && !snap.itemObservations) {
+    return reading ? { personaId, placeId: loc.placeId, html: reading } : null;
+  }
+  const observations = new Map((snap.itemObservations ?? [])
+    .filter(o => o.personaId === personaId).map(o => [o.targetRef, o]));
+  function observationStatus(ref: string, revision: number) {
+    const obs = observations.get(ref);
+    if (!obs || obs.status === "unknown") return "unknown";
+    return obs.status === "observed" && revision > 0 && obs.observedRevision === revision ? "observed" : "stale";
+  }
+  const statuses = { unknown: "尚未查看", observed: "已查看", stale: "需重新查看" };
+  const containers = new Map<string, { label: string; kind: string; visible: boolean; revision: number }>();
+  const notes: string[] = [];
+  for (const c of snap.authorizedContainers ?? []) {
+    if (!local || c.worldId !== "default_world" || c.placeId !== loc.placeId ||
+      (c.accessPolicy === "owner_only" && c.ownerPersonaId !== personaId)) continue;
+    const status = observationStatus(c.containerId, c.revision);
+    const surface = c.containerKind === "place_surface";
+    const label = escapeHtml(c.label);
+    containers.set(c.containerId, {
+      label, kind: c.containerKind, revision: c.revision, visible: c.isOpen && (surface || status === "observed"),
+    });
+    if (!surface || observations.has(c.containerId)) {
+      notes.push(`${label} · ${c.isOpen ? statuses[status] : "已关闭"}`);
+    }
+  }
+
+  function currentChoices(item: WorldItemProjection, uses: string[], powered?: boolean) {
+    if (!local || !uses.length) return "";
+    // Match the kernel's target tuple, not just an action ID shared by multiple destinations.
+    const options = (snap.opportunity.allowedTransitions ?? []).filter(t => {
+      if (t.targetItemId !== item.itemId || (t.targetLocationId !== undefined && t.targetLocationId !== loc.placeId) ||
+        (t.itemRevision !== undefined && t.itemRevision !== item.revision) ||
+        (t.placementRevision !== undefined && t.placementRevision !== item.placementRevision)) return false;
+      const target = t.targetContainerId ? containers.get(t.targetContainerId) : undefined;
+      if (t.containerRevision !== undefined && t.containerRevision !== target?.revision) return false;
+      if (t.kind === "place") return item.placementType === "actor_held" && target?.visible;
+      if (t.kind === "take" && item.placementType === "actor_held") return false;
+      return (t.targetContainerId ?? null) === item.containerId;
+    });
+    const choices: string[] = [];
+    for (const [use, label] of Object.entries(useLabels)) {
+      if (use === "use:read" && snap.readingContext?.lit === false) continue;
+      if (!uses.includes(use) || (use === "use:turn_on" && powered !== false) ||
+        (use === "use:turn_off" && powered !== true)) continue;
+      const kind = use.startsWith("use:") ? "use" : use;
+      if (options.some(t => t.kind === kind && t.actionId === `${use}:${item.itemId}`)) choices.push(label);
+    }
+    return choices.length ? ` · 角色可选：${choices.join("、")}` : "";
+  }
+
+  const seen = new Set<string>();
+  const held: string[] = [];
+  const nearby: string[] = [];
+  const details: string[] = [];
+  function add(item: WorldItemProjection, group: string[], where: string) {
+    if (item.worldId !== "default_world" || item.lifecycle !== "active" || !item.itemId ||
+      (item.ownerPersonaId && item.ownerPersonaId !== personaId) ||
+      !item.name?.trim() || !Number.isSafeInteger(item.quantity) || item.quantity < 1 || seen.has(item.itemId)) return;
+    seen.add(item.itemId);
+    const uses = Array.isArray(item.allowedUses) ? item.allowedUses : [];
+    // s5-household installs both switch primitives and a boolean, even when writes are disabled.
+    const powered = uses.includes("use:turn_on") && uses.includes("use:turn_off") && typeof item.meta?.powered === "boolean"
+      ? item.meta.powered : undefined;
+    const state = powered === undefined ? "" : powered ? "（已开启）" : "（已关闭）";
+    const name = escapeHtml(item.name) + (item.quantity > 1 ? ` × ${item.quantity}` : "") + state;
+    if (state) group.unshift(name); // Keep the current switch state in the two-item preview.
+    else group.push(name);
+
+    const functions = currentChoices(item, uses, powered);
+    // A past observation may annotate a currently visible item, never restore one.
+    const note = observations.has(item.itemId) ? ` · ${statuses[observationStatus(item.itemId, item.revision)]}` : "";
+    details.push(`${name} · ${where}${functions}${note}`);
+  }
+  const place = local ? escapeHtml(loc.name) : "";
+  for (const item of snap.heldItems ?? []) {
+    if (item.placementType === "actor_held" && item.holderPersonaId === personaId) {
+      add(item, held, local ? `随身携带 · ${place}` : "随身携带");
+    }
+  }
+  for (const item of snap.placeItems ?? []) {
+    if (!local || item.placeId !== loc.placeId || item.holderPersonaId) continue;
+    const container = item.containerId ? containers.get(item.containerId) : undefined;
+    if (item.containerId && (!container?.visible || container.kind !== item.placementType)) continue;
+    if (item.placementType !== "place_surface" && !(item.placementType === "container_object" && container)) continue;
+    add(item, nearby, container ? `${place} · ${container.label}` : place);
+  }
+
+  const preview = (names: string[], known: boolean) => names.length
+    ? names.slice(0, 2).join("、") + (names.length > 2 ? "等" : "") : known ? "暂无可见物品" : "未知";
+  const summary = `随身：${preview(held, !!snap.heldItems)}` + (local ? `　${place}：${preview(nearby, !!snap.placeItems)}` : "");
+  const lines = [...details, ...notes];
+  const html = lines.length
+    ? `<details class="meta-label" style="overflow-wrap:anywhere"><summary style="cursor:pointer">${summary}</summary>${lines.map(line => `<div>${line}</div>`).join("")}</details>`
+    : `<span class="meta-label">${summary}</span>`;
+  return { personaId, placeId: loc.placeId, html: reading + html };
+}

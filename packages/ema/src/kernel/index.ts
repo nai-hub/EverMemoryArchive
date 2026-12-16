@@ -1,2 +1,4 @@
 export * from "./world-kernel.js";
 export * from "./legacy-importer.js";
+export * from "./s5-sources.js";
+export * from "./s5-book-journey.js";

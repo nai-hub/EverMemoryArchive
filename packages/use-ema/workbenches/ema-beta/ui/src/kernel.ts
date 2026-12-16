@@ -23,6 +23,7 @@ import type {
   WorldRegionSummary,
   WorldSlotItem,
 } from "./types.js";
+import { itemView, placeDescription, visibleFixtures } from "./item-view.js";
 import { WorldStageController } from "./world-stage.js";
 import { loadBudgetSummary } from "./budget.js";
 import { syncChatSessionFromSse } from "./chat.js";
@@ -192,6 +193,7 @@ function esc(text: string): string {
 }
 
 async function kernelFetch<T>(subPath: string, init?: RequestInit): Promise<T> {
+  const requestPersona = state.currentId;
   const res = await fetch(apiUrl(subPath), {
     ...init,
     headers: {
@@ -200,6 +202,7 @@ async function kernelFetch<T>(subPath: string, init?: RequestInit): Promise<T> {
     },
   });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string | { message?: string; code?: string } };
+  if (init?.method === "POST" && requestPersona !== state.currentId) throw new Error("角色已切换");
   if (!res.ok && !(data as { receipt?: unknown }).receipt) {
     const errMsg = typeof data.error === "string"
       ? data.error
@@ -210,7 +213,7 @@ async function kernelFetch<T>(subPath: string, init?: RequestInit): Promise<T> {
 }
 
 function isKernelViewActive(): boolean {
-  if (state.step === "kernel") return true;
+  if (state.step === "kernel" || state.step === "use") return true;
   const view = document.getElementById("step-kernel");
   return Boolean(view && view.style.display !== "none");
 }
@@ -254,7 +257,101 @@ function closeKernelStream(): void {
   }
 }
 
+const balconyReading = "journey:balcony-reading";
+function proposalStatus(pr: KernelSnapshot["proposals"][number]): string {
+  if (pr.suggestedActionId === balconyReading) {
+    switch (pr.status) {
+      case "pending": return "等待回应";
+      case "rescheduled": return "已改期";
+      case "accepted": return "已接受邀请";
+      case "rejected": return "已拒绝邀请";
+      default: return "邀请状态未知";
+    }
+  }
+  return pr.status + (pr.rescheduledNote ? ` · ${pr.rescheduledNote}` : "");
+}
+
+function renderProjections(snap: KernelSnapshot | null, projectionDisabled = false): void {
+  const view = snap && !projectionDisabled ? itemView(snap, state.currentId) : null;
+  worldStage.setItemView(view);
+  for (const anchorId of ["quick-prompts-row", "kernel-objects-list"]) {
+    const id = `${anchorId}-items`;
+    let host = document.getElementById(id);
+    if (!host && view) {
+      const anchor = document.getElementById(anchorId);
+      if (!anchor) continue;
+      host = document.createElement("div");
+      host.id = id;
+      host.style.cssText = "min-width:0;max-height:8em;overflow:auto";
+      anchor.before(host);
+    }
+    if (host) {
+      host.hidden = !view;
+      host.innerHTML = view?.html ?? "";
+    }
+  }
+
+  // Invalidate consent controls with the snapshot, including during chat.
+  const propsEl = document.getElementById("kernel-proposals-list");
+  if (!propsEl) return;
+  if (!snap) {
+    propsEl.innerHTML = "";
+    return;
+  }
+  const proposals = (snap.proposals ?? []).filter(pr => (!pr.personaId || pr.personaId === state.currentId) &&
+    (pr.suggestedActionId !== balconyReading || (!projectionDisabled && snap.presence.enabled)));
+  propsEl.innerHTML = proposals.length
+    ? proposals
+        .map(
+          (pr) => `
+      <div class="kernel-row">
+        <div>
+          <strong>${esc(pr.title)}</strong>
+          <span class="meta-label"> [${esc(proposalStatus(pr))}]</span>
+        </div>
+        ${
+          pr.status === "pending" || pr.status === "rescheduled"
+            ? `<div class="kernel-actions-row">
+                <button class="btn btn-primary btn-sm" type="button" data-prop-dec="accept" data-prop-id="${esc(pr.proposalId)}">接受</button>
+                <button class="btn btn-ghost btn-sm" type="button" data-prop-dec="reschedule" data-prop-id="${esc(pr.proposalId)}">改期</button>
+                <button class="btn btn-ghost btn-sm" type="button" data-prop-dec="reject" data-prop-id="${esc(pr.proposalId)}">拒绝</button>
+              </div>`
+            : ""
+        }
+      </div>`,
+        )
+        .join("")
+    : `<div class="meta-label">暂无提案（未接受的提案不会生成活动）</div>`;
+
+  propsEl.querySelectorAll<HTMLButtonElement>("[data-prop-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const proposalId = btn.getAttribute("data-prop-id") || "";
+      const decision = btn.getAttribute("data-prop-dec") as "accept" | "reject" | "reschedule";
+      void respondProposal(proposalId, decision);
+    });
+  });
+}
+
+function invalidateProjections(): void {
+  ++kernelSnapshotRequestSeq;
+  renderProjections(null);
+}
+
+export function clearKernelPersona(): void {
+  invalidateProjections();
+  latestRevision = null;
+  latestOverworld = null;
+  latestPlacesCatalog = null;
+  lastRenderedPersonaId = null;
+  worldStage.setOverworldData(null);
+  renderSnapshot(null);
+  renderOverworldCatalog();
+}
+
 function scheduleSnapshotRefresh(): void {
+  // Invalidate even an outstanding GET before coalescing a burst of hints.
+  invalidateProjections();
+  if (!state.currentId || !isKernelViewActive()) return;
   if (snapshotRefreshInFlight) {
     snapshotRefreshQueued = true;
     return;
@@ -296,6 +393,7 @@ function connectKernelStream(force = false): void {
     if (kernelEventSource !== es) return;
     sseReconnectAttempts = 0;
     setSseStatus("connected");
+    scheduleSnapshotRefresh();
   };
 
   es.addEventListener("invalidate", (evt: Event) => {
@@ -304,7 +402,6 @@ function connectKernelStream(force = false): void {
     let payload: {
       personaId?: string;
       revision?: number;
-      factToken?: string;
       reason?: string;
     } = {};
     try {
@@ -312,21 +409,19 @@ function connectKernelStream(force = false): void {
     } catch {
       payload = {};
     }
-    if (typeof payload.revision === "number" && Number.isFinite(payload.revision)) {
-      latestRevision = payload.revision;
+    // Revisions are global. Another actor may have moved a shared item. Never
+    // use an SSE payload (even an old/duplicate hint) as the display model.
+    if (!payload || typeof payload !== "object") payload = {};
+    if (typeof payload.revision === "number" && Number.isSafeInteger(payload.revision)) {
+      latestRevision = Math.max(latestRevision ?? 0, payload.revision);
     }
-    const detailParts = [payload.reason, payload.factToken].filter(Boolean);
-    setSseStatus("connected", detailParts.length ? detailParts.join(" · ") : undefined);
+    scheduleSnapshotRefresh();
 
     const targetPid = payload.personaId;
     const matchesCurrentPersona =
       !targetPid ||
       targetPid === "*" ||
       (Boolean(state.currentId) && targetPid === state.currentId);
-
-    if (matchesCurrentPersona && isKernelViewActive()) {
-      scheduleSnapshotRefresh();
-    }
 
     if (
       matchesCurrentPersona &&
@@ -344,6 +439,8 @@ function connectKernelStream(force = false): void {
       setSseStatus("disabled", "sse Kill Switch 已关闭");
       return;
     }
+    snapshotRefreshQueued = false;
+    invalidateProjections();
     setSseStatus("reconnecting");
     if (es.readyState === EventSource.CLOSED) {
       try {
@@ -821,7 +918,7 @@ function renderObjects(snap: KernelSnapshotPayload["snapshot"]): void {
 
   const loc = snap.opportunity.currentLocation;
   if (placeMetaEl) {
-    placeMetaEl.textContent = `${loc.name} · ${loc.description}`;
+    placeMetaEl.textContent = `${loc.name} · ${placeDescription(loc)}`;
   }
 
   const objects = Array.isArray(snap.objects) ? snap.objects : [];
@@ -909,18 +1006,18 @@ function renderObjects(snap: KernelSnapshotPayload["snapshot"]): void {
 }
 
 function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
+  if (snap) snap = { ...snap, objects: visibleFixtures(snap) };
   latestSnapshot = snap;
   worldStage.setSnapshot(snap);
   const cards = document.getElementById("kernel-presence-cards");
   const tokenEl = document.getElementById("kernel-fact-token");
   const transEl = document.getElementById("kernel-transitions");
   const goalsEl = document.getElementById("kernel-goals-list");
-  const propsEl = document.getElementById("kernel-proposals-list");
   const epsEl = document.getElementById("kernel-episodes-list");
   const evtsEl = document.getElementById("kernel-events-list");
   const guardEl = document.getElementById("kernel-guard-summary");
 
-  if (!cards || !tokenEl || !transEl || !goalsEl || !propsEl || !epsEl || !evtsEl || !guardEl) {
+  if (!cards || !tokenEl || !transEl || !goalsEl || !epsEl || !evtsEl || !guardEl) {
     return;
   }
 
@@ -942,7 +1039,6 @@ function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
     tokenEl.textContent = "factToken: -";
     transEl.innerHTML = "";
     goalsEl.innerHTML = "";
-    propsEl.innerHTML = "";
     epsEl.innerHTML = "";
     evtsEl.innerHTML = "";
     guardEl.textContent = "";
@@ -955,7 +1051,7 @@ function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
     ["当前位置", `${esc(loc.name)} (${esc(loc.placeId)})`],
     ["状态 / 姿态", `${p.enabled ? "已启用" : "已禁用(保护)"} · ${esc(p.posture)}`],
     ["Authority / Gen", `epoch=${p.authorityEpoch} · gen=${p.runtimeGeneration}`],
-    ["位置说明", esc(loc.description)],
+    ["位置说明", esc(placeDescription(loc))],
   ]
     .map(
       ([label, val]) =>
@@ -985,7 +1081,7 @@ function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
   }
 
   const directTransitions = snap.opportunity.allowedTransitions.filter(
-    (t) => t.kind !== "interact" && t.kind !== "evolve",
+    (t) => ["move", "activity", "rest", "no_action"].includes(t.kind) && t.actionId !== "action:read_book",
   );
   transEl.innerHTML = isSleeping
     ? `<span class="meta-label">🌙 角色正在安睡整理记忆中，入睡期间暂不可操作角色。</span>`
@@ -1032,37 +1128,6 @@ function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
       const goalId = btn.getAttribute("data-goal-id") || "";
       const status = btn.getAttribute("data-goal-status") || "";
       void updateGoalStatus(goalId, status);
-    });
-  });
-
-  propsEl.innerHTML = snap.proposals.length
-    ? snap.proposals
-        .map(
-          (pr) => `
-      <div class="kernel-row">
-        <div>
-          <strong>${esc(pr.title)}</strong>
-          <span class="meta-label"> [${esc(pr.status)}${pr.rescheduledNote ? ` · ${esc(pr.rescheduledNote)}` : ""}]</span>
-        </div>
-        ${
-          pr.status === "pending" || pr.status === "rescheduled"
-            ? `<div class="kernel-actions-row">
-                <button class="btn btn-primary btn-sm" type="button" data-prop-dec="accept" data-prop-id="${esc(pr.proposalId)}">接受</button>
-                <button class="btn btn-ghost btn-sm" type="button" data-prop-dec="reschedule" data-prop-id="${esc(pr.proposalId)}">改期</button>
-                <button class="btn btn-ghost btn-sm" type="button" data-prop-dec="reject" data-prop-id="${esc(pr.proposalId)}">拒绝</button>
-              </div>`
-            : ""
-        }
-      </div>`,
-        )
-        .join("")
-    : `<div class="meta-label">暂无提案（未接受的提案不会生成活动）</div>`;
-
-  propsEl.querySelectorAll<HTMLButtonElement>("[data-prop-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const proposalId = btn.getAttribute("data-prop-id") || "";
-      const decision = btn.getAttribute("data-prop-dec") as "accept" | "reject" | "reschedule";
-      void respondProposal(proposalId, decision);
     });
   });
 
@@ -1617,17 +1682,7 @@ async function updateKernelTopology(patch: TopologyUpdatePatch): Promise<void> {
         ...patch,
       }),
     });
-    if (res.snapshot) {
-      renderSnapshot(res.snapshot);
-    } else if (latestSnapshot) {
-      renderSnapshot({
-        ...latestSnapshot,
-        ...(Array.isArray(res.places) ? { places: res.places } : {}),
-        ...(res.minimapLayout !== undefined ? { minimapLayout: res.minimapLayout } : {}),
-      });
-    } else if (pid) {
-      await loadKernelSnapshot();
-    }
+    if (pid === state.currentId) await loadKernelSnapshot(true);
     if (patch.resetLayout) {
       showToast("已重置小地图节点布局");
     } else if (patch.connect) {
@@ -1826,9 +1881,6 @@ async function expandWorldSlot(input: {
         ...(input.description ? { description: input.description } : {}),
       }),
     });
-    if (res.snapshot) {
-      renderSnapshot(res.snapshot);
-    }
     if (res.overworld && latestOverworld) {
       latestOverworld = { ...latestOverworld, overworld: res.overworld };
       worldStage.setOverworldData(latestOverworld);
@@ -1982,7 +2034,7 @@ function renderOverworldCatalog(): void {
                 </div>
               </div>
             </div>
-            <div class="kernel-slot-card-desc">${esc(isOccupied ? (occupiedPlace?.description || slot.teaser) : slot.teaser)}</div>
+            <div class="kernel-slot-card-desc">${esc(isOccupied ? ((occupiedPlace && placeDescription(occupiedPlace)) || slot.teaser) : slot.teaser)}</div>
             ${
               isOccupied
                 ? `<div class="kernel-slot-card-actions"><button type="button" class="btn btn-secondary btn-sm" data-catalog-enter-place="${esc(enterPlaceId)}" data-catalog-enter-map="${esc(enterPlaceId)}">🚪 进入地点</button></div>`
@@ -2084,10 +2136,18 @@ function renderOverworldCatalog(): void {
   });
 }
 
-export async function loadKernelSnapshot(): Promise<void> {
-  const targetPid = state.currentId;
-  const pid = targetPid;
+// Unversioned action responses cannot safely replace a newer snapshot. After
+// a mutation, and for chat, read only the authoritative snapshot endpoint.
+export async function loadKernelSnapshot(snapshotOnly = false): Promise<void> {
+  const pid = state.currentId;
+  if (!pid || (state.loadingPersonaId && state.loadingPersonaId !== pid)) {
+    clearKernelPersona();
+    return;
+  }
+  if (lastRenderedPersonaId && lastRenderedPersonaId !== pid) clearKernelPersona();
   const reqSeq = ++kernelSnapshotRequestSeq;
+  const chat = state.step === "use";
+  const full = !snapshotOnly && !chat;
   if (pid !== lastRenderedPersonaId) {
     lastRenderedPersonaId = pid || null;
     renderBilibiliResult(null);
@@ -2107,31 +2167,35 @@ export async function loadKernelSnapshot(): Promise<void> {
     renderDailyJournal(null, pid ? "loading" : "empty");
   }
 
-  const query = pid ? `?id=${encodeURIComponent(pid)}` : "";
-  const catalogQuery = pid ? `?personaId=${encodeURIComponent(pid)}` : "";
+  const query = `?id=${encodeURIComponent(pid)}`;
+  const current = () => reqSeq === kernelSnapshotRequestSeq && state.currentId === pid;
+  const fetchSnapshot = () => kernelFetch<KernelSnapshotPayload>(`/kernel/snapshot${query}`, { cache: "no-store" });
   try {
-    const [payload, overworldRes, catalogRes] = await Promise.all([
-      kernelFetch<KernelSnapshotPayload>(`/kernel/snapshot${query}`),
-      kernelFetch<OverworldPayload>(`/kernel/overworld${query}`).catch(() => null),
-      kernelFetch<PlacesCatalogPayload>(`/kernel/places/catalog${catalogQuery}`).catch(() => null),
-      pid ? loadProactiveAudit(pid) : Promise.resolve().then(() => {
-        renderProactivePreferences([]);
-        renderProactiveAudit(null);
-      }),
-      pid ? loadSleepSchedule() : Promise.resolve(),
-      pid ? loadLifeRhythm() : Promise.resolve(),
-      pid ? loadDailyPlan() : Promise.resolve(),
-      pid ? loadDailyJournal(pid) : Promise.resolve().then(() => renderDailyJournal(null, "empty")),
+    const [first, overworldRes, catalogRes] = await Promise.all([
+      fetchSnapshot(),
+      full ? kernelFetch<OverworldPayload>(`/kernel/overworld${query}`).catch(() => null) : null,
+      full ? kernelFetch<PlacesCatalogPayload>(`/kernel/places/catalog?personaId=${encodeURIComponent(pid)}`).catch(() => null) : null,
+      full && loadProactiveAudit(pid),
+      full && loadSleepSchedule(),
+      full && loadLifeRhythm(),
+      full && loadDailyPlan(),
+      full && loadDailyJournal(pid),
     ]);
-
-    if (reqSeq !== kernelSnapshotRequestSeq || (targetPid && state.currentId !== targetPid)) return;
-
+    if (!current()) return;
+    const behind = (data: KernelSnapshotPayload) => latestRevision !== null &&
+      (typeof data.revision !== "number" || !Number.isSafeInteger(data.revision) || data.revision < latestRevision);
+    const payload = behind(first) ? await fetchSnapshot() : first;
+    if (!current()) return;
+    if (behind(payload) || !payload.ok || payload.personaId !== pid || payload.snapshot?.presence.personaId !== pid) {
+      renderProjections(null);
+      return;
+    }
     if (typeof payload.revision === "number") {
       latestRevision = payload.revision;
-      if (kernelEventSource && kernelEventSource.readyState === EventSource.OPEN) {
-        setSseStatus("connected");
-      }
+      if (kernelEventSource && kernelEventSource.readyState === EventSource.OPEN) setSseStatus("connected");
     }
+    renderProjections(payload.snapshot, payload.killSwitches?.s5_reality_projection);
+    if (chat) return;
     if (payload.killSwitches) {
       renderKillSwitches(payload.killSwitches);
     } else {
@@ -2140,15 +2204,18 @@ export async function loadKernelSnapshot(): Promise<void> {
     if (Array.isArray(payload.proactivePreferences)) {
       renderProactivePreferences(payload.proactivePreferences);
     }
-    latestOverworld = overworldRes;
-    latestPlacesCatalog = catalogRes;
-    worldStage.setOverworldData(latestOverworld);
+    if (full) {
+      latestOverworld = overworldRes;
+      latestPlacesCatalog = catalogRes;
+      worldStage.setOverworldData(latestOverworld);
+    }
     renderSnapshot(payload.snapshot);
     renderOverworldCatalog();
     connectKernelStream();
   } catch (err) {
-    if (reqSeq !== kernelSnapshotRequestSeq || (targetPid && state.currentId !== targetPid)) return;
-    showError(`加载轻世界失败：${toErrorMessage(err)}`);
+    if (!current()) return;
+    renderProjections(null);
+    if (!chat) showError(`加载轻世界失败：${toErrorMessage(err)}`);
   }
 }
 
@@ -2200,9 +2267,6 @@ async function triggerBilibiliSense(): Promise<void> {
       body: JSON.stringify(body),
     });
     renderBilibiliResult(res);
-    if (res.snapshot) {
-      renderSnapshot(res.snapshot);
-    }
     await loadKernelSnapshot();
     showToast(res.degradedByBudget ? "已完成感知（零用钱已达上限，已自动降级）" : "已完成 B 站只读感知");
   } catch (err) {
@@ -2260,14 +2324,11 @@ async function triggerProactiveShadowPreview(): Promise<void> {
     }
 
     setCycleOutput({
-      text: JSON.stringify(res, null, 2),
+      text: JSON.stringify({ ok: res.ok, status: res.status, skipped: res.skipped, delivered: res.delivered }, null, 2),
       statusText: `Shadow 预演 · ${res.status || "完成"}`,
       tone: res.ok === false ? "err" : "ok",
     });
 
-    if (res.snapshot) {
-      renderSnapshot(res.snapshot);
-    }
     await loadKernelSnapshot();
     showToast("已完成 Shadow 预演（0 真实外发）");
   } catch (err) {
@@ -2315,9 +2376,10 @@ async function submitKernelIntent(
     const pre = document.getElementById("kernel-last-receipt");
     if (pre) {
       pre.style.display = "block";
-      pre.textContent = JSON.stringify(res.receipt, null, 2);
+      pre.textContent = JSON.stringify({ accepted: res.receipt?.accepted, reason: res.receipt?.reasonCode }, null, 2);
     }
-    if (res.snapshot) renderSnapshot(res.snapshot);
+    if (res.snapshot) await loadKernelSnapshot(true);
+    if (res.snapshot && res.snapshot.presence.personaId !== state.currentId) return false;
     if (res.receipt?.accepted === false) {
       showError(`动作未提交：${res.receipt.reasonCode || "REJECTED"}`);
       return false;
@@ -2353,11 +2415,7 @@ async function moveToLocation(targetLocationId: string): Promise<void> {
         targetLocationId,
       }),
     });
-    if (res.snapshot) {
-      renderSnapshot(res.snapshot);
-    } else {
-      await loadKernelSnapshot();
-    }
+    await loadKernelSnapshot(true);
     showToast("Atori 已来到这里");
   } catch (err) {
     showError(`移动失败：${toErrorMessage(err)}`);
@@ -2371,7 +2429,7 @@ async function updateGoalStatus(goalId: string, status: string): Promise<void> {
       method: "POST",
       body: JSON.stringify({ id: state.currentId, goalId, status }),
     });
-    renderSnapshot(res.snapshot);
+    await loadKernelSnapshot(true);
   } catch (err) {
     showError(toErrorMessage(err));
   }
@@ -2388,7 +2446,7 @@ async function respondProposal(proposalId: string, decision: "accept" | "reject"
       method: "POST",
       body: JSON.stringify({ id: state.currentId, proposalId, decision }),
     });
-    renderSnapshot(res.snapshot);
+    await loadKernelSnapshot(true);
     if (res.overworld && latestOverworld) {
       latestOverworld = { ...latestOverworld, overworld: res.overworld };
       worldStage.setOverworldData(latestOverworld);
@@ -2408,6 +2466,10 @@ async function respondProposal(proposalId: string, decision: "accept" | "reject"
 }
 
 export function bindKernelControls(): void {
+  document.querySelector('#kernel-proposal-action option[value="action:read_book"]')?.remove();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) scheduleSnapshotRefresh();
+  });
   renderKillSwitches();
   renderBilibiliResult(null);
   renderProactivePreferences([]);
@@ -2459,7 +2521,6 @@ export function bindKernelControls(): void {
       });
       if (nameEl) nameEl.value = "";
       if (descEl) descEl.value = "";
-      if (res.snapshot) renderSnapshot(res.snapshot);
       worldStage.invalidateMapCache();
       if (res.mapId) worldStage.selectMap(res.mapId, true);
       void loadKernelSnapshot();
@@ -2498,7 +2559,6 @@ export function bindKernelControls(): void {
         method: "POST",
         body: JSON.stringify({ personaId: state.currentId }),
       });
-      if (res.snapshot) renderSnapshot(res.snapshot);
       await loadKernelSnapshot();
       const title = res.proposal?.title || "新的地点拓展提案";
       setBuilderStatus(`已生成偏好提议：${title}`);
@@ -2583,7 +2643,7 @@ export function bindKernelControls(): void {
       });
       if (nameEl) nameEl.value = "";
       if (descEl) descEl.value = "";
-      if (res.snapshot) renderSnapshot(res.snapshot);
+      if (res.snapshot) await loadKernelSnapshot(true);
       worldStage.invalidateMapCache(res.mapId);
       if (res.mapId) worldStage.selectMap(res.mapId, true);
       void loadBudgetSummary({ silent: true });
@@ -2626,7 +2686,7 @@ export function bindKernelControls(): void {
         }),
       });
       if (titleEl) titleEl.value = "";
-      if (res.snapshot) renderSnapshot(res.snapshot);
+      if (res.snapshot) await loadKernelSnapshot(true);
       worldStage.invalidateMapCache();
       if (res.action?.actionId) {
         await submitKernelIntent(res.action.actionId);
@@ -2669,7 +2729,7 @@ export function bindKernelControls(): void {
           triggerNow,
         }),
       });
-      if (res.snapshot) renderSnapshot(res.snapshot);
+      if (res.snapshot) await loadKernelSnapshot(true);
       await loadLifeRhythm();
       if (triggerNow) {
         showToast(res.stepResult?.ok ? "Atori 刚完成了一次自由活动" : `未执行活动：${res.stepResult?.reason || "skipped"}`);
@@ -2730,7 +2790,7 @@ export function bindKernelControls(): void {
           applyNow: true,
         }),
       });
-      if (res.snapshot) renderSnapshot(res.snapshot);
+      if (res.snapshot) await loadKernelSnapshot(true);
       await loadSleepSchedule();
       const trAction = res.sleepTransition?.action;
       if (trAction === "entered_sleep" || trAction === "already_sleeping") {
@@ -2799,14 +2859,11 @@ export function bindKernelControls(): void {
         method: "POST",
         body: JSON.stringify({ id: state.currentId }),
       });
-      if (res.snapshot) {
-        renderSnapshot(res.snapshot);
-      }
       await loadKernelSnapshot();
       const statusText =
         res.skipped ? "已跳过" : res.ok === false ? "未提交" : "自主行动完成";
       setCycleOutput({
-        text: JSON.stringify(res, null, 2),
+        text: JSON.stringify({ ok: res.ok, status: res.status, skipped: res.skipped, delivered: res.delivered }, null, 2),
         statusText,
         tone: res.ok === false ? "err" : "ok",
       });
@@ -2851,9 +2908,6 @@ export function bindKernelControls(): void {
         method: "POST",
         body: JSON.stringify({ id: state.currentId, force: true }),
       });
-      if (res.snapshot) {
-        renderSnapshot(res.snapshot);
-      }
       const isSkipped =
         res.status === "no_candidate" ||
         res.status === "no_channel" ||
@@ -2864,7 +2918,7 @@ export function bindKernelControls(): void {
       const reasonSuffix = res.reason ? `（${res.reason}）` : "";
       const statusText = isDelivered ? "已发送 QQ 分享" : isSkipped ? `已跳过${reasonSuffix}` : `投递失败${reasonSuffix}`;
       setCycleOutput({
-        text: JSON.stringify(res, null, 2),
+        text: JSON.stringify({ ok: res.ok, status: res.status, skipped: res.skipped, delivered: res.delivered }, null, 2),
         statusText,
         tone: isDelivered ? "ok" : isSkipped ? "idle" : "err",
       });
@@ -2891,7 +2945,7 @@ export function bindKernelControls(): void {
         method: "POST",
         body: JSON.stringify({ id: state.currentId, enabled: !latestSnapshot.presence.enabled }),
       });
-      renderSnapshot(res.snapshot);
+      await loadKernelSnapshot(true);
     } catch (err) {
       showError(toErrorMessage(err));
     }
@@ -2945,7 +2999,7 @@ export function bindKernelControls(): void {
         }),
       });
       if (titleEl) titleEl.value = "";
-      renderSnapshot(res.snapshot);
+      await loadKernelSnapshot(true);
     } catch (err) {
       showError(toErrorMessage(err));
     }
@@ -2964,11 +3018,11 @@ export function bindKernelControls(): void {
         body: JSON.stringify({
           id: state.currentId,
           title,
-          suggestedActionId: actEl?.value || "action:read_book",
+          suggestedActionId: actEl?.value || "action:rest",
         }),
       });
       if (titleEl) titleEl.value = "";
-      renderSnapshot(res.snapshot);
+      await loadKernelSnapshot(true);
     } catch (err) {
       showError(toErrorMessage(err));
     }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>测试版EMA · EMA (Beta)</title>
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="./style.css?v=42">
+  <link rel="stylesheet" href="./style.css?v=43">
 </head>
 <body>
   <div class="ema-shell">
@@ -886,6 +886,29 @@
 
             <div id="budget-today-breakdown" class="budget-breakdown-wrap"></div>
 
+            <fieldset id="budget-submissions" class="budget-submissions" aria-labelledby="budget-submissions-title" disabled>
+              <div class="budget-submission-row">
+                <h2 id="budget-submissions-title" class="budget-section-label">模型提交次数</h2>
+                <span id="budget-submission-status" role="status"></span>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="input-model-calls-enabled">
+                  允许提交
+                </label>
+              </div>
+              <div class="budget-submission-row">
+                <span id="budget-submissions-today">今日已用 — · 剩余 —</span>
+                <label class="field-label" for="input-model-max-day">每日上限</label>
+                <input type="number" id="input-model-max-day" class="field-input field-input-sm" min="0" max="1000000" step="1" required inputmode="numeric" aria-describedby="budget-submission-hint budget-submission-error">
+              </div>
+              <div class="budget-submission-row">
+                <span id="budget-submissions-month">本月已用 — · 剩余 —</span>
+                <label class="field-label" for="input-model-max-month">每月上限</label>
+                <input type="number" id="input-model-max-month" class="field-input field-input-sm" min="0" max="1000000" step="1" required inputmode="numeric" aria-describedby="budget-submission-hint budget-submission-error">
+              </div>
+              <p id="budget-submission-error" role="alert"></p>
+              <p id="budget-submission-hint">任一上限设为 0 即禁用提交。仅统计接入统一预算的模型提交次数。每个角色单独计数，共用同一配置。预留和失败都占用次数，不含上游内部重试。次数限制不是总费用硬上限。</p>
+            </fieldset>
+
             <!-- Collapsible Advanced Settings (Below) -->
             <details class="budget-advanced" id="budget-advanced-details">
               <summary class="budget-advanced-summary">
@@ -1049,6 +1072,6 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="./dist/app.js?v=38"></script>
+  <script src="./dist/app.js?v=39"></script>
 </body>
 </html>

@@ -1,3 +1,4 @@
+import { bindBudgetFixture } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -422,6 +423,7 @@ describe("Phase 3: /world/kernel/* 受控行动, chat-archive.sqlite 热冷归�
         error: null,
       }),
     };
+    bindBudgetFixture(hostStub.run);
     const appWithHost = createUseEmaRoutes({ dataRoot: tmpRoot, host: hostStub });
     const postChatRes = await appWithHost.request(`${prefix}/persona/chat`, {
       method: "POST",

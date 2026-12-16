@@ -46,6 +46,8 @@ export interface WorkbenchResponse {
 }
 
 export interface UseEmaRuntimeOptions {
+  /** Trusted embedding host only. Never populate from HTTP or persisted persona data. */
+  boundedText?: { enabled: boolean; endpoint: import("./services/bounded-text-transport.js").BoundedTextEndpoint };
   /** Penguin server data root (e.g. Paths.root). */
   dataRoot?: string;
   /** Explicit path to global EMA config.toml. */

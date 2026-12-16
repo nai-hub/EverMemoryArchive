@@ -76,7 +76,8 @@ World & Runtime Commands:
     Schedule (or cancel/list) a non-blocking, interruptible patience timer for a channel
 
   ema world kernel <status|move|interact> [--persona <id>] [--place <placeId>] [--object <objectId>] [--note <text>] [--url <url>]
-    Inspect world kernel state or move/interact in the canonical world under kernel gates
+  ema world kernel <observe|take|place|read> [--persona <id>] [--target <targetRef>] [--item <itemId>] [--container <containerId>] [--note <text>] [--url <url>]
+    Inspect world kernel state or execute grounded move/interact/observe/take/place/read under kernel gates
 
   ema memo [add|ls|done|reopen|archive|update|rm] [options]
     Manage scoped personal todos, memos, and bookmarks via the hosted EMA Hub
@@ -239,6 +240,10 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
     let flagPersona: string | undefined;
     let flagPlace: string | undefined;
     let flagObject: string | undefined;
+    let flagItem: string | undefined;
+    let flagContainer: string | undefined;
+    let flagSlot: string | undefined;
+    let flagTarget: string | undefined;
     let flagNote: string | undefined;
     const positional: string[] = [];
 
@@ -312,6 +317,18 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
       } else if (args[i] === "--object") {
         if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --object requires an objectId.");
         flagObject = args[++i];
+      } else if (args[i] === "--item") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --item requires an itemId.");
+        flagItem = args[++i];
+      } else if (args[i] === "--container") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --container requires a containerId.");
+        flagContainer = args[++i];
+      } else if (args[i] === "--slot") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --slot requires a slotId.");
+        flagSlot = args[++i];
+      } else if (args[i] === "--target") {
+        if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --target requires a targetRef.");
+        flagTarget = args[++i];
       } else if (args[i] === "--note") {
         if (i + 1 >= args.length) throw new Error("[EMA World CLI Panic] --note requires text.");
         flagNote = args[++i];
@@ -330,21 +347,30 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
 
     if (sub === "kernel") {
       const kernelSub = (positional[0] ?? "").trim();
-      if (kernelSub !== "status" && kernelSub !== "move" && kernelSub !== "interact") {
+      const validKernelSubs = new Set([
+        "status",
+        "move",
+        "interact",
+        "observe",
+        "take",
+        "place",
+        "read",
+      ]);
+      if (!validKernelSubs.has(kernelSub)) {
         throw new Error(
-          `[EMA World CLI Panic] Unknown or missing kernel subcommand "${kernelSub || "(none)"}". Use: status | move | interact.`,
+          `[EMA World CLI Panic] Unknown or missing kernel subcommand "${kernelSub || "(none)"}". Use: status | move | interact | observe | take | place | read.`,
         );
       }
       if (kernelSub === "move") {
         const targetLocationId = (flagPlace ?? "").trim();
         if (!targetLocationId) {
           throw new Error(
-            "[EMA World CLI Panic] Missing --place <placeId> for \x27ema world kernel move\x27.",
+            "[EMA World CLI Panic] Missing --place <placeId> for 'ema world kernel move'.",
           );
         }
         if (targetLocationId.toLowerCase() === "private-storage") {
           throw new Error(
-            "[EMA World CLI Panic] Refusing move to restricted location \x27private-storage\x27.",
+            "[EMA World CLI Panic] Refusing move to restricted location 'private-storage'.",
           );
         }
       }
@@ -352,7 +378,38 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
         const objectId = (flagObject ?? "").trim();
         if (!objectId) {
           throw new Error(
-            "[EMA World CLI Panic] Missing --object <objectId> for \x27ema world kernel interact\x27.",
+            "[EMA World CLI Panic] Missing --object <objectId> for 'ema world kernel interact'.",
+          );
+        }
+      }
+      if (kernelSub === "observe") {
+        const targetRef = (
+          flagTarget ??
+          flagContainer ??
+          flagItem ??
+          flagPlace ??
+          positional[1] ??
+          ""
+        ).trim();
+        if (!targetRef) {
+          throw new Error(
+            "[EMA World CLI Panic] Missing --target <targetRef> (or --container/--item/--place) for 'ema world kernel observe'.",
+          );
+        }
+        if (
+          targetRef.toLowerCase() === "private-storage" ||
+          targetRef.toLowerCase().startsWith("slot:private-storage")
+        ) {
+          throw new Error(
+            "[EMA World CLI Panic] Refusing observe on restricted target 'private-storage'.",
+          );
+        }
+      }
+      if (kernelSub === "take" || kernelSub === "place" || kernelSub === "read") {
+        const itemId = (flagItem ?? positional[1] ?? "").trim();
+        if (!itemId) {
+          throw new Error(
+            `[EMA World CLI Panic] Missing --item <itemId> for 'ema world kernel ${kernelSub}'.`,
           );
         }
       }
@@ -819,6 +876,79 @@ export async function runEmaCli(argv: string[] = process.argv.slice(2)): Promise
           body: JSON.stringify({
             ...(personaId ? { personaId } : {}),
             objectId,
+            ...(note !== undefined ? { note } : {}),
+          }),
+        });
+        printWorldCliJson(routePath, result);
+        return;
+      }
+
+      if (kernelSub === "observe") {
+        const targetRef = (
+          flagTarget ??
+          flagContainer ??
+          flagItem ??
+          flagPlace ??
+          positional[1] ??
+          ""
+        ).trim();
+        const routePath = "/world/kernel/observe";
+        const result = await requestWorldOverHttp(routePath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(personaId ? { personaId } : {}),
+            targetRef,
+            ...(note !== undefined ? { note } : {}),
+          }),
+        });
+        printWorldCliJson(routePath, result);
+        return;
+      }
+
+      if (kernelSub === "take") {
+        const itemId = (flagItem ?? positional[1] ?? "").trim();
+        const routePath = "/world/kernel/take";
+        const result = await requestWorldOverHttp(routePath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(personaId ? { personaId } : {}),
+            itemId,
+            ...(note !== undefined ? { note } : {}),
+          }),
+        });
+        printWorldCliJson(routePath, result);
+        return;
+      }
+
+      if (kernelSub === "place") {
+        const itemId = (flagItem ?? positional[1] ?? "").trim();
+        const containerId = (flagContainer ?? flagSlot ?? "").trim() || undefined;
+        const routePath = "/world/kernel/place";
+        const result = await requestWorldOverHttp(routePath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(personaId ? { personaId } : {}),
+            itemId,
+            ...(containerId ? { containerId } : {}),
+            ...(note !== undefined ? { note } : {}),
+          }),
+        });
+        printWorldCliJson(routePath, result);
+        return;
+      }
+
+      if (kernelSub === "read") {
+        const itemId = (flagItem ?? positional[1] ?? "").trim();
+        const routePath = "/world/kernel/read";
+        const result = await requestWorldOverHttp(routePath, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(personaId ? { personaId } : {}),
+            itemId,
             ...(note !== undefined ? { note } : {}),
           }),
         });
