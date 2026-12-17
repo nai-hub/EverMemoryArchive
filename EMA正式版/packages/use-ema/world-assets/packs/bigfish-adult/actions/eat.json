@@ -1,0 +1,26 @@
+{
+  "id": "eat",
+  "name": "享用暖餐",
+  "tags": [
+    "eat",
+    "meal"
+  ],
+  "asset": "atoriEat",
+  "cell": [
+    320,
+    360
+  ],
+  "frames": [
+    {
+      "asset": "atoriEat",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 4000
+    }
+  ],
+  "loop": true
+}

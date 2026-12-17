@@ -1,0 +1,76 @@
+{
+  "name": "@local/ema-formal",
+  "version": "0.15.0",
+  "description": "EMA 正式版伴侣工坊，面向 Penguin 的角色、生活世界和渠道插件。",
+  "keywords": [
+    "penguin-plugin",
+    "penguinharness",
+    "ema",
+    "evermemoryarchive"
+  ],
+  "author": "Ema Fan Club",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EmaFanClub/EverMemoryArchive.git",
+    "directory": "EMA正式版/packages/use-ema"
+  },
+  "type": "module",
+  "main": "./dist/server-0.15.0.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/server-0.15.0.js"
+    },
+    "./module": {
+      "types": "./dist/module.d.ts",
+      "default": "./dist/module.js"
+    },
+    "./persona-contract": {
+      "types": "./dist/persona-contract.d.ts",
+      "default": "./dist/persona-contract.js"
+    },
+    "./world-contract": {
+      "types": "./dist/world-contract.d.ts",
+      "default": "./dist/world-contract.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "workbenches",
+    "icon.svg",
+    "icon.png",
+    "ifaces.json",
+    "README.md",
+    "world-assets",
+    "builtin-personas"
+  ],
+  "scripts": {
+    "gen:ifaces": "penguin-gen-ifaces --project tsconfig.json --out ifaces.json",
+    "build": "pnpm run gen:ifaces && tsup",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "peerDependencies": {
+    "@prismshadow/penguin-core": ">=0.2.21"
+  },
+  "peerDependenciesMeta": {
+    "@prismshadow/penguin-core": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@local/ema-formal-world-qqbot": "workspace:*",
+    "@prism-shadow/EverMemoryArchive": "workspace:*",
+    "@prismshadow/penguin-core": "^0.2.21",
+    "hono": "^4.13.16",
+    "playwright": "^1.65.0",
+    "smol-toml": "^1.9.1",
+    "@local/ema-study": "workspace:*"
+  }
+}

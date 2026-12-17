@@ -1,0 +1,25 @@
+{
+  "id": "back",
+  "name": "散步背影",
+  "tags": [
+    "back"
+  ],
+  "asset": "atoriWalk",
+  "cell": [
+    320,
+    360
+  ],
+  "frames": [
+    {
+      "asset": "atoriWalk",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 4000
+    }
+  ],
+  "loop": true
+}

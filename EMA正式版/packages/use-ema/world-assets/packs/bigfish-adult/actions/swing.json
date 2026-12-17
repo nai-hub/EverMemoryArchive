@@ -1,0 +1,59 @@
+{
+  "id": "swing",
+  "name": "荡秋千",
+  "tags": [
+    "swing"
+  ],
+  "asset": "atoriSwing",
+  "cell": [
+    320,
+    360
+  ],
+  "frames": [
+    {
+      "asset": "atoriSwing",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 1200,
+      "phase": "center"
+    },
+    {
+      "asset": "atoriSwing",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 1000,
+      "phase": "front"
+    },
+    {
+      "asset": "atoriSwing",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 1000,
+      "phase": "center"
+    },
+    {
+      "asset": "atoriSwing",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 1000,
+      "phase": "back"
+    }
+  ],
+  "loop": true
+}

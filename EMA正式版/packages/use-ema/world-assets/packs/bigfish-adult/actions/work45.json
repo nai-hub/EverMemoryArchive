@@ -1,0 +1,26 @@
+{
+  "id": "work45",
+  "name": "整理随笔",
+  "tags": [
+    "work45",
+    "journal"
+  ],
+  "asset": "atoriWork",
+  "cell": [
+    320,
+    360
+  ],
+  "frames": [
+    {
+      "asset": "atoriWork",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 4000
+    }
+  ],
+  "loop": true
+}

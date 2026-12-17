@@ -1,0 +1,43 @@
+{
+  "id": "lighthouse_vane",
+  "name": {
+    "zh": "夜光风向标",
+    "en": "Wind Vane"
+  },
+  "type": "furniture",
+  "parts": [
+    {
+      "id": "body",
+      "z": 88,
+      "sprite": {
+        "src": "lighthouse-vane.png",
+        "rect": [
+          230,
+          320,
+          92,
+          240
+        ]
+      }
+    }
+  ],
+  "click": {
+    "type": "kernel_interact",
+    "objectId": "obj:lighthouse-vane"
+  },
+  "interactionAnchors": [
+    {
+      "id": "use",
+      "part": "body",
+      "position": {
+        "x": 1.18,
+        "y": 0.94
+      },
+      "pivot": [
+        0,
+        0
+      ],
+      "renderLayer": 92,
+      "animation": "stargaze"
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "name": "ema-formal-workbench",
+  "version": "0.15.0",
+  "type": "module",
+  "penguin": {
+    "version": "2026.12.18.1",
+    "appCenter": {
+      "show": true,
+      "title": "EMA Studio",
+      "titleZh": "EMA 正式版",
+      "icon": "ui/icon.svg",
+      "tab": "ema-formal"
+    },
+    "modules": [
+      {
+        "name": "Workbench",
+        "requires": {
+          "host": {
+            "iface": "@prismshadow/penguin-server#WorkbenchHost",
+            "from": "Host"
+          }
+        },
+        "provides": {
+          "main": "@prismshadow/penguin-server#WorkbenchMain"
+        },
+        "contributes": {
+          "WebModule.sessionTabs": [
+            {
+              "id": "ema-formal.main",
+              "key": "ema-formal",
+              "title": "EMA Studio",
+              "titleZh": "EMA 正式版",
+              "renderer": {
+                "iframe": {
+                  "src": "ui/index.html"
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

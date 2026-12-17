@@ -1,0 +1,25 @@
+{
+  "id": "read_tired",
+  "name": "困倦阅读",
+  "tags": [
+    "read_tired"
+  ],
+  "asset": "atoriDoze",
+  "cell": [
+    320,
+    360
+  ],
+  "frames": [
+    {
+      "asset": "atoriDoze",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 4000
+    }
+  ],
+  "loop": true
+}

@@ -1,0 +1,67 @@
+{
+  "id": "forest-station",
+  "name": {
+    "zh": "林间无人站",
+    "en": "Forest Tram Station"
+  },
+  "isOutdoor": true,
+  "room": {
+    "cols": 12,
+    "rows": 10,
+    "wallHeight": 260,
+    "canvas": [
+      1000,
+      563
+    ],
+    "margin": {
+      "x": 24,
+      "top": 4
+    },
+    "projection": 0.375,
+    "camera": {
+      "mode": "fixed"
+    }
+  },
+  "background": "background.json",
+  "spots": {
+    "center": {
+      "fx": 6.0,
+      "fy": 5.8
+    }
+  },
+  "spawn": {
+    "fx": 6.0,
+    "fy": 5.8
+  },
+  "furniture": [
+    "forest-station_backdrop",
+    "forest-station_weather"
+  ],
+  "controls": [
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:station-clock",
+      "label": {
+        "zh": "看复古站台挂钟",
+        "en": "Station Clock"
+      }
+    },
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:wooden-timetable",
+      "label": {
+        "zh": "看木质时刻牌",
+        "en": "Timetable"
+      }
+    },
+    {
+      "kind": "reset",
+      "label": {
+        "zh": "回到中间",
+        "en": "Back to centre"
+      }
+    }
+  ],
+  "characterScale": 0.9,
+  "characterHeight": 195
+}

@@ -1,0 +1,24 @@
+{
+  "id": "forest-station_backdrop",
+  "name": {
+    "zh": "银杏旧电车站",
+    "en": "Forest Tram Station"
+  },
+  "type": "decor",
+  "parts": [
+    {
+      "id": "backdrop",
+      "z": -1000,
+      "sprite": {
+        "src": "forest-station-bg.png",
+        "rect": [
+          0,
+          0,
+          1000,
+          563
+        ]
+      }
+    }
+  ],
+  "locked": true
+}

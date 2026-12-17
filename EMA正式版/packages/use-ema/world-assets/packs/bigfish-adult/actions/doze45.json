@@ -1,0 +1,26 @@
+{
+  "id": "doze45",
+  "name": "打盹小憩",
+  "tags": [
+    "doze",
+    "doze45"
+  ],
+  "asset": "atoriDoze",
+  "cell": [
+    320,
+    360
+  ],
+  "frames": [
+    {
+      "asset": "atoriDoze",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 4000
+    }
+  ],
+  "loop": true
+}

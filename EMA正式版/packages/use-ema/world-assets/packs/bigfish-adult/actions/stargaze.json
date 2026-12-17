@@ -1,0 +1,26 @@
+{
+  "id": "stargaze",
+  "name": "仰望星辰/风向标",
+  "tags": [
+    "stargaze",
+    "vane"
+  ],
+  "asset": "atoriStargaze",
+  "cell": [
+    320,
+    360
+  ],
+  "frames": [
+    {
+      "asset": "atoriStargaze",
+      "rect": [
+        0,
+        0,
+        320,
+        360
+      ],
+      "durationMs": 4000
+    }
+  ],
+  "loop": true
+}

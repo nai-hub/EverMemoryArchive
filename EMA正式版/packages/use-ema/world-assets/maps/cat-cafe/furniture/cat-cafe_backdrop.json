@@ -1,0 +1,24 @@
+{
+  "id": "cat-cafe_backdrop",
+  "name": {
+    "zh": "巷尾猫咖",
+    "en": "Corner Cat Cafe"
+  },
+  "type": "decor",
+  "parts": [
+    {
+      "id": "backdrop",
+      "z": -1000,
+      "sprite": {
+        "src": "cat-cafe-bg.png",
+        "rect": [
+          0,
+          0,
+          1000,
+          563
+        ]
+      }
+    }
+  ],
+  "locked": true
+}

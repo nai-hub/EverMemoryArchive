@@ -1,0 +1,24 @@
+{
+  "id": "snow-observatory_backdrop",
+  "name": {
+    "zh": "雪山观星台",
+    "en": "Snow Observatory"
+  },
+  "type": "decor",
+  "parts": [
+    {
+      "id": "backdrop",
+      "z": -1000,
+      "sprite": {
+        "src": "snow-observatory-bg.png",
+        "rect": [
+          0,
+          0,
+          1000,
+          563
+        ]
+      }
+    }
+  ],
+  "locked": true
+}

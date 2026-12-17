@@ -1,0 +1,86 @@
+{
+  "id": "midnight-bakery",
+  "name": {
+    "zh": "深夜面包房",
+    "en": "Warm Bakery"
+  },
+  "isOutdoor": false,
+  "roomLight": {
+    "mode": "prop",
+    "prop": "customRoomLight"
+  },
+  "room": {
+    "cols": 12,
+    "rows": 10,
+    "wallHeight": 260,
+    "canvas": [
+      1000,
+      563
+    ],
+    "margin": {
+      "x": 24,
+      "top": 4
+    },
+    "projection": 0.375,
+    "camera": {
+      "mode": "fixed"
+    }
+  },
+  "background": "background.json",
+  "spots": {
+    "center": {
+      "fx": 6.0,
+      "fy": 5.8
+    }
+  },
+  "spawn": {
+    "fx": 6.0,
+    "fy": 5.8
+  },
+  "furniture": [
+    "midnight-bakery_backdrop"
+  ],
+  "controls": [
+    {
+      "kind": "toggle",
+      "key": "customRoomLight",
+      "label": {
+        "zh": "面包房暖灯",
+        "en": "Bakery light"
+      },
+      "variants": {
+        "on": {
+          "zh": "💡 面包房暖灯：开"
+        },
+        "off": {
+          "zh": "🌙 面包房暖灯：熄灯"
+        }
+      }
+    },
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:bread-oven",
+      "label": {
+        "zh": "查看石窑烤炉",
+        "en": "Bread Oven"
+      }
+    },
+    {
+      "kind": "kernel_interact",
+      "objectId": "obj:pastry-counter",
+      "label": {
+        "zh": "挑玻璃橱窗的可颂",
+        "en": "Pastry Counter"
+      }
+    },
+    {
+      "kind": "reset",
+      "label": {
+        "zh": "回到中间",
+        "en": "Back to centre"
+      }
+    }
+  ],
+  "characterScale": 0.9,
+  "characterHeight": 195
+}
