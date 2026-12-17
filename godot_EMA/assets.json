@@ -1,0 +1,1470 @@
+{
+  "version": 2,
+  "viewport": [
+    960,
+    616
+  ],
+  "logicalViewport": [
+    480,
+    308
+  ],
+  "frontOffset": [
+    0,
+    19
+  ],
+  "axonOffset": [
+    0,
+    37
+  ],
+  "coordinates": "top-left; x right, y down; pivot is a local pixel offset",
+  "roomSprite": [
+    "asset",
+    "x",
+    "y",
+    "optional interaction label",
+    "approachX",
+    "approachY",
+    "optional EMA object id"
+  ],
+  "assets": {
+    "bed": {
+      "name": "星海床铺",
+      "path": "art/props/bed.png",
+      "size": [
+        110,
+        82
+      ],
+      "pivot": [
+        55,
+        82
+      ],
+      "sha256": "cc1e7a62d1d9173f75b24960ab391c4d1ab8268b18853c9f537686fb686eaeb8"
+    },
+    "book": {
+      "name": "短篇集",
+      "path": "art/props/book.png",
+      "size": [
+        30,
+        15
+      ],
+      "pivot": [
+        15,
+        15
+      ],
+      "sha256": "a16512cfc13a9b1ebb959d52e83ebb69bbc31c4df22ae4cd035d673572570738"
+    },
+    "chair": {
+      "name": "藤椅",
+      "path": "art/props/chair.png",
+      "size": [
+        62,
+        68
+      ],
+      "pivot": [
+        31,
+        68
+      ],
+      "sha256": "f62165a20dfb8071042bfc841c814f4cbe9d185df19adaddde3957498dc55775"
+    },
+    "chime": {
+      "name": "玻璃风铃",
+      "path": "art/props/chime.png",
+      "size": [
+        16,
+        47
+      ],
+      "pivot": [
+        8,
+        47
+      ],
+      "sha256": "d98fdc2e52871876226696ce1af76621a238e626cff17ac7205639cdb69c601f"
+    },
+    "counter": {
+      "name": "厨房水槽",
+      "path": "art/props/counter.png",
+      "size": [
+        140,
+        70
+      ],
+      "pivot": [
+        70,
+        70
+      ],
+      "sha256": "6201eaea3725fa8996ee3cb64454b866a40f717eeb2528d3b192d6cd8968dd08"
+    },
+    "desk": {
+      "name": "写字桌",
+      "path": "art/props/desk.png",
+      "size": [
+        134,
+        56
+      ],
+      "pivot": [
+        67,
+        56
+      ],
+      "sha256": "b2fc9cac8ccffbe6dc434e6c2a6c48a69cdf96c3897c90b410fadf94d9d3d8b3"
+    },
+    "desk_lamp": {
+      "name": "折叠台灯",
+      "path": "art/props/desk_lamp.png",
+      "size": [
+        29,
+        32
+      ],
+      "pivot": [
+        14,
+        32
+      ],
+      "sha256": "a80a120d8196069d89be6a40e15ebdd8c0cea01940e458a0df0f68e650550b98"
+    },
+    "desk_lamp_on": {
+      "name": "台灯亮起",
+      "path": "art/props/desk_lamp_on.png",
+      "size": [
+        29,
+        32
+      ],
+      "pivot": [
+        14,
+        32
+      ],
+      "sha256": "2474b2236d552477589ff0ae90e74e5dec20c0841783ce5dece812c1ab860be2"
+    },
+    "floor_lamp": {
+      "name": "落地灯",
+      "path": "art/props/floor_lamp.png",
+      "size": [
+        32,
+        87
+      ],
+      "pivot": [
+        16,
+        87
+      ],
+      "sha256": "bdd9a97017a6f019a9fa91ca3579ac6db69eec4180d7d008f4076fb3b70135a8"
+    },
+    "floor_lamp_on": {
+      "name": "落地灯亮起",
+      "path": "art/props/floor_lamp_on.png",
+      "size": [
+        32,
+        87
+      ],
+      "pivot": [
+        16,
+        87
+      ],
+      "sha256": "17b35601b33883093843f619fa7f33b5dd78220ef5ca017f060a0b277c078758"
+    },
+    "journal": {
+      "name": "牛皮纸手账",
+      "path": "art/props/journal.png",
+      "size": [
+        23,
+        14
+      ],
+      "pivot": [
+        11,
+        14
+      ],
+      "sha256": "416630ef72de2ef34909db7605b0d7520e6be60464178f8e1725909f504f6df8"
+    },
+    "piano": {
+      "name": "旧钢琴",
+      "path": "art/props/piano.png",
+      "size": [
+        102,
+        82
+      ],
+      "pivot": [
+        51,
+        82
+      ],
+      "sha256": "cced7cb3593cdbc1a8e0eabcac01283682fa205286b3c68d53c9042a805f97a4"
+    },
+    "plant": {
+      "name": "窗台盆栽",
+      "path": "art/props/plant.png",
+      "size": [
+        34,
+        41
+      ],
+      "pivot": [
+        17,
+        41
+      ],
+      "sha256": "8c1d0939d2be2df354c70adcca2ef9572a40c667f59e736124a50393574467a2"
+    },
+    "plate": {
+      "name": "点心盘",
+      "path": "art/props/plate.png",
+      "size": [
+        32,
+        13
+      ],
+      "pivot": [
+        16,
+        13
+      ],
+      "sha256": "f5e589e88e897f7f9f174c3831d276dacb8ff070cc6effbbfa36d907e8d54e5f"
+    },
+    "sofa": {
+      "name": "湖绿沙发",
+      "path": "art/props/sofa.png",
+      "size": [
+        126,
+        66
+      ],
+      "pivot": [
+        63,
+        66
+      ],
+      "sha256": "4d18bcd6c692388e1528ca00ead50f0e8ab31bec4c1ed9704006cc9855ebc481"
+    },
+    "table": {
+      "name": "木餐台",
+      "path": "art/props/table.png",
+      "size": [
+        113,
+        54
+      ],
+      "pivot": [
+        56,
+        54
+      ],
+      "sha256": "29f0a8b10fb054f2095a4e0ba5b109fd949c6a9a49f3327a490f279bcfffad0f"
+    },
+    "tea": {
+      "name": "茶壶与茶杯",
+      "path": "art/props/tea.png",
+      "size": [
+        48,
+        24
+      ],
+      "pivot": [
+        24,
+        24
+      ],
+      "sha256": "942e843830352c9c9b91210a2b940faf24a6b58c8b7bbae73e2849d3839117df"
+    },
+    "telescope": {
+      "name": "望远镜",
+      "path": "art/props/telescope.png",
+      "size": [
+        43,
+        56
+      ],
+      "pivot": [
+        21,
+        56
+      ],
+      "sha256": "8db4fbf765019c9c23cc71423613b3c97b139f7c77af25e4f71e3fb8112516af"
+    },
+    "whale": {
+      "name": "鲸鱼玩偶",
+      "path": "art/props/whale.png",
+      "size": [
+        31,
+        21
+      ],
+      "pivot": [
+        15,
+        21
+      ],
+      "sha256": "6d6dcb04e35dba490e386a115381c7b4d7415d7c864470a13d5f3cb3ac042b3e"
+    },
+    "clock": {
+      "name": "挂钟",
+      "path": "art/env/clock.png",
+      "size": [
+        48,
+        70
+      ],
+      "pivot": [
+        24,
+        70
+      ],
+      "sha256": "9e8f34efd84a57fc0aa11f98b065456ee37a8d4aaeef2a1a263c990a7ee677e5"
+    },
+    "curtain": {
+      "name": "窗帘",
+      "path": "art/env/curtain.png",
+      "size": [
+        57,
+        123
+      ],
+      "pivot": [
+        28,
+        123
+      ],
+      "sha256": "a8e5f36767675b12f1e6dc7df94195e393de727df0d717614ae45b7d67b4df44"
+    },
+    "flowers": {
+      "name": "花槽",
+      "path": "art/env/flowers.png",
+      "size": [
+        104,
+        43
+      ],
+      "pivot": [
+        52,
+        43
+      ],
+      "sha256": "f190f2567dffefcb5b555539c3db20e82106a0a97c4a429d80e0098590803597"
+    },
+    "frame": {
+      "name": "屋梁与窗框",
+      "path": "art/env/frame.png",
+      "size": [
+        480,
+        270
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "a9b5c0862126a5eadbb3b297ce029fc59de8a768997df45efa8e514c6be77c61"
+    },
+    "glow": {
+      "name": "暖光",
+      "path": "art/env/glow.png",
+      "size": [
+        170,
+        170
+      ],
+      "pivot": [
+        85,
+        170
+      ],
+      "sha256": "27d6b69817a0ba7714af38b81199c0b1d7d881ed448a738f998a70f0fd128d14"
+    },
+    "guest": {
+      "name": "原创居民·澄夏",
+      "path": "art/env/guest.png",
+      "size": [
+        768,
+        80
+      ],
+      "pivot": [
+        32,
+        77
+      ],
+      "sha256": "694906ee8f6bb196cefb5b42763a957437357a6fdf44a290bd5b4619798d9e5f",
+      "cell": [
+        64,
+        80
+      ],
+      "frames": [
+        "idle",
+        "blink",
+        "walk_a",
+        "walk_b",
+        "breathe",
+        "sit",
+        "read",
+        "tea",
+        "sleep",
+        "page",
+        "smile",
+        "play"
+      ]
+    },
+    "oak": {
+      "name": "木地板",
+      "path": "art/env/oak.png",
+      "size": [
+        480,
+        270
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "5b51127fb11d0f180d905d4ace4f0e1f30f840e22cf221f51c07fd6821729d99"
+    },
+    "pantry": {
+      "name": "调料架",
+      "path": "art/env/pantry.png",
+      "size": [
+        128,
+        52
+      ],
+      "pivot": [
+        64,
+        52
+      ],
+      "sha256": "5a9c12f67ff844895abd3e7c2ac1dddc621ebc773d4dd73ccf46c7c3874fd990"
+    },
+    "pergola": {
+      "name": "阳台棚架",
+      "path": "art/env/pergola.png",
+      "size": [
+        480,
+        270
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "d9e76ecaa250f9760de05896db982c805fb5bfabf47c785d7b731079545ee265"
+    },
+    "print": {
+      "name": "帆船挂画",
+      "path": "art/env/print.png",
+      "size": [
+        55,
+        46
+      ],
+      "pivot": [
+        27,
+        46
+      ],
+      "sha256": "88dc2ad000f9e3a9efdeb422243712664b309c87400bc0dfeba1528a151e0b0c"
+    },
+    "rug": {
+      "name": "编织地毯",
+      "path": "art/env/rug.png",
+      "size": [
+        186,
+        72
+      ],
+      "pivot": [
+        93,
+        72
+      ],
+      "sha256": "bd07795fdc43b4b82d61f023c1f0ccdf991855c4ce94b03d33e3e47c706eac86"
+    },
+    "sea_day": {
+      "name": "晴日海景",
+      "path": "art/env/sea_day.png",
+      "size": [
+        480,
+        170
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "f08eec1ec29d693b8ddea02477561ce74584b00765827e4b06031a4688cf0987"
+    },
+    "sea_dusk": {
+      "name": "黄昏海景",
+      "path": "art/env/sea_dusk.png",
+      "size": [
+        480,
+        170
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "5a690a013fb38b9ad108c2ced663e512eaf391e4e140d777c124cbee4a8acf78"
+    },
+    "sea_night": {
+      "name": "夜间海景",
+      "path": "art/env/sea_night.png",
+      "size": [
+        480,
+        170
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "7af2e017f425a7ca1733306e2b4bdc4841faad3572807a7446f7903503061f9f"
+    },
+    "shadow": {
+      "name": "柔影",
+      "path": "art/env/shadow.png",
+      "size": [
+        64,
+        16
+      ],
+      "pivot": [
+        32,
+        16
+      ],
+      "sha256": "dfcdf8c37181c94a6bf4425e3ffcf3eb8e11f8cbb90c1ee09353c35e1af03ef2"
+    },
+    "shelf": {
+      "name": "木书架",
+      "path": "art/env/shelf.png",
+      "size": [
+        79,
+        97
+      ],
+      "pivot": [
+        39,
+        97
+      ],
+      "sha256": "4cf3d935eda64236bf2a162ae7776ef6b5f22572d3696d73005d32f58472c4a1"
+    },
+    "swing": {
+      "name": "秋千",
+      "path": "art/env/swing.png",
+      "size": [
+        104,
+        149
+      ],
+      "pivot": [
+        52,
+        149
+      ],
+      "sha256": "f5a5a0fe3557f1b738c73c98f11614db2c2f424ad4fb286f807bf330ff72742c"
+    },
+    "tree": {
+      "name": "盆栽树",
+      "path": "art/env/tree.png",
+      "size": [
+        68,
+        94
+      ],
+      "pivot": [
+        34,
+        94
+      ],
+      "sha256": "404cf1586aa5aaa06e803f3d3024289c1711171ff19ab19c453ed1e30a7af730"
+    },
+    "wall": {
+      "name": "窗洞墙纸",
+      "path": "art/env/wall.png",
+      "size": [
+        480,
+        270
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "fab96e996f068121c821268249a1d22d64347d8f0988e3b2b28b480595b35059"
+    },
+    "axon_bed": {
+      "name": "斜俯 · 星海床铺",
+      "path": "art/axon/bed.png",
+      "size": [
+        268,
+        180
+      ],
+      "pivot": [
+        134,
+        132
+      ],
+      "sha256": "979d132bb037a1dbf8dc988de31f64baf630913e2df0d848b35f9a9f6d873825",
+      "texelsPerUnit": 2,
+      "footprint": [
+        51,
+        83
+      ],
+      "surface": 28
+    },
+    "axon_book": {
+      "name": "斜俯 · 短篇集",
+      "path": "art/axon/book.png",
+      "size": [
+        72,
+        42
+      ],
+      "pivot": [
+        36,
+        26
+      ],
+      "sha256": "71d1a0142964992a3cfc21d93895528ef8362094029b272d08123ec3a58c0bf3",
+      "texelsPerUnit": 2,
+      "footprint": [
+        0,
+        0
+      ]
+    },
+    "axon_chair": {
+      "name": "斜俯 · 藤椅",
+      "path": "art/axon/chair.png",
+      "size": [
+        132,
+        140
+      ],
+      "pivot": [
+        66,
+        118
+      ],
+      "sha256": "d75f03eacf0f8c0912149754c31665e4a97353734a89eea0740efd481b1646a1",
+      "texelsPerUnit": 2,
+      "footprint": [
+        33,
+        33
+      ],
+      "seat": 19
+    },
+    "axon_chime": {
+      "name": "斜俯 · 玻璃风铃",
+      "path": "art/axon/chime.png",
+      "size": [
+        34,
+        92
+      ],
+      "pivot": [
+        16,
+        90
+      ],
+      "sha256": "3b83b683e43e46d00df44b1d9b61d0ae00ca95a2f080675ed5a592b3cc12158c",
+      "texelsPerUnit": 2,
+      "footprint": [
+        0,
+        0
+      ]
+    },
+    "axon_coffee": {
+      "name": "斜俯 · 小茶几",
+      "path": "art/axon/coffee.png",
+      "size": [
+        144,
+        94
+      ],
+      "pivot": [
+        72,
+        78
+      ],
+      "sha256": "119c34a7165176c418432db44b10ffd7abb78ca1f4d12f12a9fb1a84a24ae1e6",
+      "texelsPerUnit": 2,
+      "footprint": [
+        46,
+        34
+      ],
+      "surface": 17
+    },
+    "axon_counter": {
+      "name": "斜俯 · 厨房水槽",
+      "path": "art/axon/counter.png",
+      "size": [
+        268,
+        170
+      ],
+      "pivot": [
+        134,
+        122
+      ],
+      "sha256": "0e41a80a84ea1848e85e4f72c1820e5ac7969d08fd857d5a01cb22fe981cd1f0",
+      "texelsPerUnit": 2,
+      "footprint": [
+        99,
+        35
+      ],
+      "surface": 35
+    },
+    "axon_desk": {
+      "name": "斜俯 · 写字桌",
+      "path": "art/axon/desk.png",
+      "size": [
+        244,
+        166
+      ],
+      "pivot": [
+        122,
+        126
+      ],
+      "sha256": "f4b2a542fc30f200dc666ed945599c39c3549902b99a49534a3a95ebbc75bc01",
+      "texelsPerUnit": 2,
+      "footprint": [
+        86,
+        36
+      ],
+      "surface": 39
+    },
+    "axon_desk_lamp": {
+      "name": "斜俯 · 折叠台灯",
+      "path": "art/axon/desk_lamp.png",
+      "size": [
+        56,
+        70
+      ],
+      "pivot": [
+        20,
+        64
+      ],
+      "sha256": "7f970d75155a6aae2207c67e8dce2e435ff570f202f00e64a8770f0e7c0db5a5",
+      "texelsPerUnit": 2,
+      "footprint": [
+        14,
+        14
+      ],
+      "bulb": [
+        11,
+        -21
+      ]
+    },
+    "axon_desk_lamp_on": {
+      "name": "斜俯 · 台灯亮起",
+      "path": "art/axon/desk_lamp_on.png",
+      "size": [
+        56,
+        70
+      ],
+      "pivot": [
+        20,
+        64
+      ],
+      "sha256": "7dc5d830d1705f5b5d8344e0371192bccda52c45820f5a5c48be636e52476c59",
+      "texelsPerUnit": 2,
+      "footprint": [
+        14,
+        14
+      ],
+      "bulb": [
+        11,
+        -21
+      ]
+    },
+    "axon_floor_lamp": {
+      "name": "斜俯 · 落地灯",
+      "path": "art/axon/floor_lamp.png",
+      "size": [
+        62,
+        158
+      ],
+      "pivot": [
+        30,
+        150
+      ],
+      "sha256": "4a3060fd3192c6d77650e7319eaa2445f4b2957acf6db561672c5bf807457466",
+      "texelsPerUnit": 2,
+      "footprint": [
+        17,
+        17
+      ],
+      "bulb": [
+        0,
+        -52
+      ]
+    },
+    "axon_floor_lamp_on": {
+      "name": "斜俯 · 落地灯亮起",
+      "path": "art/axon/floor_lamp_on.png",
+      "size": [
+        62,
+        158
+      ],
+      "pivot": [
+        30,
+        150
+      ],
+      "sha256": "69136d06d27aeffe845f8dac6dbf60db23ca1c87d82c1e918378c0e38859ec6e",
+      "texelsPerUnit": 2,
+      "footprint": [
+        17,
+        17
+      ],
+      "bulb": [
+        0,
+        -52
+      ]
+    },
+    "axon_journal": {
+      "name": "斜俯 · 牛皮纸手账",
+      "path": "art/axon/journal.png",
+      "size": [
+        50,
+        36
+      ],
+      "pivot": [
+        24,
+        20
+      ],
+      "sha256": "19d1ff4f445b6f0b727b2ebecb535fa6e7ced341e2533afe66514b7c988523d2",
+      "texelsPerUnit": 2,
+      "footprint": [
+        0,
+        0
+      ]
+    },
+    "axon_piano": {
+      "name": "斜俯 · 旧钢琴",
+      "path": "art/axon/piano.png",
+      "size": [
+        216,
+        192
+      ],
+      "pivot": [
+        108,
+        158
+      ],
+      "sha256": "298a6be599fd97400fa93b4c85641cfe5ab912a20a3374b5e82f6a05da78541a",
+      "texelsPerUnit": 2,
+      "footprint": [
+        75,
+        33
+      ]
+    },
+    "axon_plant": {
+      "name": "斜俯 · 窗台盆栽",
+      "path": "art/axon/plant.png",
+      "size": [
+        76,
+        80
+      ],
+      "pivot": [
+        38,
+        74
+      ],
+      "sha256": "63ce1ee74dd746929f65af9487dc654fae2a97f4afcf4c2b6bd6c649536fb58b",
+      "texelsPerUnit": 2,
+      "footprint": [
+        20,
+        20
+      ]
+    },
+    "axon_plate": {
+      "name": "斜俯 · 点心盘",
+      "path": "art/axon/plate.png",
+      "size": [
+        62,
+        32
+      ],
+      "pivot": [
+        30,
+        22
+      ],
+      "sha256": "49c816dcfc311366b311a8f4e02026ae290ca42b00758070fdf0837fc712ce03",
+      "texelsPerUnit": 2,
+      "footprint": [
+        0,
+        0
+      ]
+    },
+    "axon_shelf": {
+      "name": "斜俯 · 木书架",
+      "path": "art/axon/shelf.png",
+      "size": [
+        156,
+        208
+      ],
+      "pivot": [
+        78,
+        180
+      ],
+      "sha256": "a80e667d8a4bfc7d292c259e181e19b7484a76e664560965aa804ce8eadb6819",
+      "texelsPerUnit": 2,
+      "footprint": [
+        57,
+        21
+      ]
+    },
+    "axon_sofa": {
+      "name": "斜俯 · 湖绿沙发",
+      "path": "art/axon/sofa.png",
+      "size": [
+        236,
+        156
+      ],
+      "pivot": [
+        118,
+        118
+      ],
+      "sha256": "271181c927fe65f4094b18000c7ff8b2954a0e7b9f3ec8b22d9c192d5d447a68",
+      "texelsPerUnit": 2,
+      "footprint": [
+        78,
+        40
+      ],
+      "seat": 21
+    },
+    "axon_swing": {
+      "name": "斜俯 · 秋千",
+      "path": "art/axon/swing.png",
+      "size": [
+        224,
+        202
+      ],
+      "pivot": [
+        112,
+        166
+      ],
+      "sha256": "377ff984c1c7e1eeb7461738c7223a15067749b6e684db38a6b120e7eecb06fb",
+      "texelsPerUnit": 2,
+      "footprint": [
+        75,
+        37
+      ],
+      "seat": 25
+    },
+    "axon_table": {
+      "name": "斜俯 · 木餐台",
+      "path": "art/axon/table.png",
+      "size": [
+        212,
+        132
+      ],
+      "pivot": [
+        106,
+        100
+      ],
+      "sha256": "369ed54308bfaddf64197007eb2d21c0f21738f1eb5415e618a7c8be46e249ae",
+      "texelsPerUnit": 2,
+      "footprint": [
+        63,
+        43
+      ],
+      "surface": 31
+    },
+    "axon_tea": {
+      "name": "斜俯 · 茶壶与茶杯",
+      "path": "art/axon/tea.png",
+      "size": [
+        84,
+        48
+      ],
+      "pivot": [
+        42,
+        38
+      ],
+      "sha256": "99e2af0ca93af83f36c08c5efa0f804e5b00746e6b17c4b0fe5401b601089077",
+      "texelsPerUnit": 2,
+      "footprint": [
+        0,
+        0
+      ]
+    },
+    "axon_telescope": {
+      "name": "斜俯 · 望远镜",
+      "path": "art/axon/telescope.png",
+      "size": [
+        94,
+        104
+      ],
+      "pivot": [
+        46,
+        92
+      ],
+      "sha256": "3bff32cee8b083e35a2917f086de30409dab7b241c4574aef6c00e3936805129",
+      "texelsPerUnit": 2,
+      "footprint": [
+        23,
+        23
+      ]
+    },
+    "axon_tree": {
+      "name": "斜俯 · 橙树",
+      "path": "art/axon/tree.png",
+      "size": [
+        108,
+        152
+      ],
+      "pivot": [
+        54,
+        144
+      ],
+      "sha256": "7d7ff2a037f0ee63a10c1278b181caae9f46e69e57d029ff97836e89c83d1803",
+      "texelsPerUnit": 2,
+      "footprint": [
+        24,
+        24
+      ]
+    },
+    "axon_whale": {
+      "name": "斜俯 · 鲸鱼玩偶",
+      "path": "art/axon/whale.png",
+      "size": [
+        60,
+        40
+      ],
+      "pivot": [
+        30,
+        34
+      ],
+      "sha256": "ef08f6a72df2c3f389d21e3c0d8d4981de0b90980df002f1bf7d330af8b58928",
+      "texelsPerUnit": 2,
+      "footprint": [
+        0,
+        0
+      ]
+    },
+    "scene_bay": {
+      "name": "海湾夜色",
+      "path": "art/scene/bay.png",
+      "size": [
+        960,
+        616
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "2f7de9cdb2412e030ef1d6c66923c155cf1f6182105f18e0a4cc440502ac51f5",
+      "texelsPerUnit": 2
+    },
+    "scene_bench": {
+      "name": "琴凳",
+      "path": "art/scene/bench.png",
+      "size": [
+        96,
+        65
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "c73084105aec5efddcdc3d31707a0b32e07c7edae88c19c7dc06a7da2705bd70",
+      "texelsPerUnit": 2
+    },
+    "scene_chair": {
+      "name": "书桌椅",
+      "path": "art/scene/chair.png",
+      "size": [
+        87,
+        124
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "c92b7041099f507dd4e5467513047e80b8a6d0e0dfe687b4fdc56685a24f41ab",
+      "texelsPerUnit": 2
+    },
+    "scene_compass": {
+      "name": "罗盘地毯",
+      "path": "art/scene/compass.png",
+      "size": [
+        458,
+        172
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "73ca3fa7e2fd10f4a217fd2f29e461a05b196644ff2472a4474cfc3521a7baa9",
+      "texelsPerUnit": 2
+    },
+    "scene_deck": {
+      "name": "阳台甲板",
+      "path": "art/scene/deck.png",
+      "size": [
+        880,
+        352
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "980e1b438c9728a5abf0a2f2231b8af2640fc6d6a795ea29857331a1cf1d061e",
+      "texelsPerUnit": 2
+    },
+    "scene_falloff": {
+      "name": "柔光",
+      "path": "art/scene/falloff.png",
+      "size": [
+        192,
+        192
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "fddc88fc6b5da7f7931b8efdedd54f762d7197e9fd90f0f678a553ab431d761a",
+      "texelsPerUnit": 2
+    },
+    "scene_fern": {
+      "name": "垂吊绿植",
+      "path": "art/scene/fern.png",
+      "size": [
+        104,
+        157
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "ac134ee509ef2007a649f57a38c1e9d99f64fbe2229a06ebc4de0ade7af9d976",
+      "texelsPerUnit": 2
+    },
+    "scene_hydrangea": {
+      "name": "绣球花",
+      "path": "art/scene/hydrangea.png",
+      "size": [
+        92,
+        103
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "1bdb86909ee0d4de4b02238726bc2f64276115ca52557d436b99e0c50a8a52fd",
+      "texelsPerUnit": 2
+    },
+    "scene_kilim": {
+      "name": "餐厅方毯",
+      "path": "art/scene/kilim.png",
+      "size": [
+        482,
+        181
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "7dfe2d06254cf3d9d4b3905dcee4cd159223b71dd819c04e1a3e47266af8bb25",
+      "texelsPerUnit": 2
+    },
+    "scene_nightstand": {
+      "name": "床头柜",
+      "path": "art/scene/nightstand.png",
+      "size": [
+        95,
+        135
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "758b833d777d2b70cf4a8b149e26c99e5f37877b9c50a13cd5c3007caefccbc4",
+      "texelsPerUnit": 2
+    },
+    "scene_oak": {
+      "name": "橡木拼板",
+      "path": "art/scene/oak.png",
+      "size": [
+        880,
+        352
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "a78e154a8a4656047848f3f10537af8518a443f5c3fd61e742ebf25bf9b791ac",
+      "texelsPerUnit": 2
+    },
+    "scene_occlusion": {
+      "name": "软阴影",
+      "path": "art/scene/occlusion.png",
+      "size": [
+        192,
+        192
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "5eaf192047c2884bb396bb64cf088da46e19391268c6defb7b6187bb613ca548",
+      "texelsPerUnit": 2
+    },
+    "scene_resident": {
+      "name": "澄夏高清动作",
+      "path": "art/scene/resident.png",
+      "size": [
+        1536,
+        160
+      ],
+      "pivot": [
+        64,
+        154
+      ],
+      "sha256": "c12b6b349876f88986096ee9a50e4be72558ad8e1d023acf010f41dbcb1cdc4b",
+      "texelsPerUnit": 2,
+      "cell": [
+        128,
+        160
+      ],
+      "frames": [
+        "idle",
+        "blink",
+        "walk_a",
+        "walk_b",
+        "breathe",
+        "sit",
+        "read",
+        "tea",
+        "sleep",
+        "page",
+        "smile",
+        "play"
+      ]
+    },
+    "scene_seat_back": {
+      "name": "椅背遮挡层",
+      "path": "art/scene/seat_back.png",
+      "size": [
+        87,
+        124
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "35d0da73af60bf450c3b0e190daf5313965ba6662a2cecc2df0d0690c7333ad2",
+      "texelsPerUnit": 2
+    },
+    "scene_sun_bedroom": {
+      "name": "卧室窗光",
+      "path": "art/scene/sun_bedroom.png",
+      "size": [
+        864,
+        324
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "9def422d14b267c90901349dbcd81dc502a8c2d7b8828ca8c9051206d4364bd6",
+      "texelsPerUnit": 2
+    },
+    "scene_sun_kitchen": {
+      "name": "厨房窗光",
+      "path": "art/scene/sun_kitchen.png",
+      "size": [
+        864,
+        324
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "cf9b44d290b18ae3505e5cb96818b8291d1fdaa67febef06741ea2203d88fbbe",
+      "texelsPerUnit": 2
+    },
+    "scene_sun_living": {
+      "name": "客厅窗光",
+      "path": "art/scene/sun_living.png",
+      "size": [
+        864,
+        324
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "6540b96e975c05346cd13fadbb3c5cf3b3e6e1f814ce0d4f8f5b6a0a0037f9cb",
+      "texelsPerUnit": 2
+    },
+    "scene_terrace": {
+      "name": "花园远海",
+      "path": "art/scene/terrace.png",
+      "size": [
+        960,
+        616
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "1212eccb16abeab260024e04471ff1fc484b315f65ba886382e43d85b5663761",
+      "texelsPerUnit": 2
+    },
+    "scene_tile": {
+      "name": "陶瓷花砖",
+      "path": "art/scene/tile.png",
+      "size": [
+        880,
+        352
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "9f3b766d936e3e55b5e3af89ab4775da7171cbfb5e6a388cab7af654e50bf81d",
+      "texelsPerUnit": 2
+    },
+    "scene_trunks": {
+      "name": "旧旅行箱",
+      "path": "art/scene/trunks.png",
+      "size": [
+        98,
+        91
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "3d04b4a853566e36a4ef29d0a5be3676ec1ec7ac5dfb36efa54a706dadc36f58",
+      "texelsPerUnit": 2
+    },
+    "scene_walls_bedroom": {
+      "name": "卧室海景窗",
+      "path": "art/scene/walls_bedroom.png",
+      "size": [
+        960,
+        416
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "16772454a27dd268a91931c632525facf6398357246a55e819c7dcc0c9f65897",
+      "texelsPerUnit": 2
+    },
+    "scene_walls_kitchen": {
+      "name": "厨房与铜锅",
+      "path": "art/scene/walls_kitchen.png",
+      "size": [
+        960,
+        416
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "45b3073d5c710eb86507b11471ac0dafbaed65677044d659b39f047380440a7f",
+      "texelsPerUnit": 2
+    },
+    "scene_walls_living": {
+      "name": "客厅落地窗",
+      "path": "art/scene/walls_living.png",
+      "size": [
+        960,
+        416
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "97cfcdc998a06c03a63ac5746a36eacb4fce1852f57d6457e15967f227220c52",
+      "texelsPerUnit": 2
+    },
+    "scene_whale": {
+      "name": "鲸鱼地毯",
+      "path": "art/scene/whale.png",
+      "size": [
+        408,
+        153
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "22d4e33aab3230d2d0a4255e0f4a4d392e25885872555b80c285c7a98f96c6e8",
+      "texelsPerUnit": 2
+    },
+    "study_apron": {
+      "name": "书桌前沿",
+      "path": "art/study/apron.png",
+      "size": [
+        244,
+        166
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "7c8daeeeb7701165c622dbe9f9822a90d74793cb2398d5244dc5813fe408c435",
+      "texelsPerUnit": 2
+    },
+    "study_back": {
+      "name": "书桌椅背",
+      "path": "art/study/back.png",
+      "size": [
+        87,
+        124
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "13b207c8922bb085a0e72968ae8bf54fe4ae6849f18280d806779fe3346fc5c7",
+      "texelsPerUnit": 2
+    },
+    "study_desktop": {
+      "name": "书桌桌面",
+      "path": "art/study/desktop.png",
+      "size": [
+        244,
+        166
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "aafff14a0e171538a62bed227c302da2945140208dbd303fb3911a476d7e28ab",
+      "texelsPerUnit": 2
+    },
+    "study_pages": {
+      "name": "短篇集·书页",
+      "path": "art/study/pages.png",
+      "size": [
+        720,
+        48
+      ],
+      "pivot": [
+        36,
+        24
+      ],
+      "sha256": "2f504351b8f5b48045cc36b9ad398f4f02b0f6e3411acbf9aeb861b21456a415",
+      "texelsPerUnit": 2,
+      "cell": [
+        72,
+        48
+      ],
+      "frames": [
+        "open",
+        "turn_1",
+        "turn_2",
+        "turn_3",
+        "turn_4",
+        "turn_5",
+        "turn_6",
+        "turn_7",
+        "settled",
+        "closed"
+      ]
+    },
+    "study_reader": {
+      "name": "澄夏·书桌动作",
+      "path": "art/study/reader.png",
+      "size": [
+        640,
+        160
+      ],
+      "pivot": [
+        64,
+        154
+      ],
+      "sha256": "f493ce12d068426f7f904bdc5fe25a1ea2ab5bdce088993d358dada26b3fb3d5",
+      "texelsPerUnit": 2,
+      "cell": [
+        128,
+        160
+      ],
+      "frames": [
+        "turn",
+        "reach",
+        "lower",
+        "read",
+        "pause"
+      ],
+      "anchors": {
+        "seat": [
+          67,
+          134
+        ],
+        "shoulder": [
+          53,
+          105
+        ],
+        "hands": [
+          [
+            25,
+            110
+          ],
+          [
+            65,
+            115
+          ]
+        ],
+        "book": [
+          44,
+          111
+        ]
+      }
+    },
+    "study_seat": {
+      "name": "书桌座面",
+      "path": "art/study/seat.png",
+      "size": [
+        87,
+        124
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "sha256": "1f357bbeb5d0581f7425e173220bb6349e1ec0521566c8ce2626356864e02b2b",
+      "texelsPerUnit": 2
+    }
+  }
+}

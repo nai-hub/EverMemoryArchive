@@ -1,0 +1,44 @@
+{
+  "name": "godot-ema-home",
+  "version": "0.2.0",
+  "type": "module",
+  "penguin": {
+    "version": "2026.12.16.4",
+    "appCenter": {
+      "show": true,
+      "title": "Godot EMA",
+      "titleZh": "Godot EMA · 海玻璃小屋",
+      "icon": "ui/icon.svg",
+      "tab": "godot-ema"
+    },
+    "modules": [
+      {
+        "name": "Workbench",
+        "provides": {
+          "main": "@prismshadow/penguin-server#WorkbenchMain"
+        },
+        "contributes": {
+          "WebModule.sessionTabs": [
+            {
+              "id": "godot-ema.main",
+              "key": "godot-ema",
+              "title": "Godot EMA",
+              "titleZh": "海玻璃小屋",
+              "renderer": {
+                "iframe": {
+                  "src": "ui/index.html"
+                }
+              }
+            }
+          ]
+        },
+        "requires": {
+          "host": {
+            "iface": "@prismshadow/penguin-server#WorkbenchHost",
+            "from": "Host"
+          }
+        }
+      }
+    ]
+  }
+}

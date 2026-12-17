@@ -1,0 +1,1073 @@
+_multiview extension");return}context.oculusMultiviewExt=ext}const ext=context.oculusMultiviewExt;ext.framebufferTextureMultisampleMultiviewOVR(target,attachment,GL.textures[texture],level,samples,base_view_index,num_views)}function _godot_webgl2_glFramebufferTextureMultiviewOVR(target,attachment,texture,level,base_view_index,num_views){const context=GL.currentContext;if(typeof context.multiviewExt==="undefined"){const ext=context.GLctx.getExtension("OVR_multiview2");if(!ext){GodotRuntime.error("Trying to call glFramebufferTextureMultiviewOVR() without the OVR_multiview2 extension");return}context.multiviewExt=ext}const ext=context.multiviewExt;ext.framebufferTextureMultiviewOVR(target,attachment,GL.textures[texture],level,base_view_index,num_views)}function _godot_webgl2_glGetBufferSubData(target,offset,size,data){const gl_context_handle=_emscripten_webgl_get_current_context();const gl=GL.getContext(gl_context_handle);if(gl){gl.GLctx["getBufferSubData"](target,offset,HEAPU8,data,size)}}var GodotWebXR={gl:null,session:null,gl_binding:null,disable_webxr_layers:false,layer:null,space:null,frame:null,pose:null,view_count:1,input_sources:[,,,,,,,,,,,,,,,],touches:[,,,,],onsimpleevent:null,orig_requestAnimationFrame:null,requestAnimationFrame:callback=>{if(GodotWebXR.session&&GodotWebXR.space){const onFrame=function(time,frame){GodotWebXR.frame=frame;GodotWebXR.pose=frame.getViewerPose(GodotWebXR.space);callback(time);GodotWebXR.frame=null;GodotWebXR.pose=null};GodotWebXR.session.requestAnimationFrame(onFrame)}else{GodotWebXR.orig_requestAnimationFrame(callback)}},monkeyPatchRequestAnimationFrame:enable=>{if(GodotWebXR.orig_requestAnimationFrame===null){GodotWebXR.orig_requestAnimationFrame=MainLoop.requestAnimationFrame}MainLoop.requestAnimationFrame=enable?GodotWebXR.requestAnimationFrame:GodotWebXR.orig_requestAnimationFrame},pauseResumeMainLoop:()=>{MainLoop.pause();runtimeKeepalivePush();window.setTimeout(function(){runtimeKeepalivePop();MainLoop.resume()},0)},getLayer:()=>{const new_view_count=GodotWebXR.pose?GodotWebXR.pose.views.length:1;let layer=GodotWebXR.layer;if(layer&&(GodotWebXR.disable_webxr_layers||GodotWebXR.view_count===new_view_count)){return layer}if(!GodotWebXR.session){return null}const gl=GodotWebXR.gl;if(GodotWebXR.disable_webxr_layers){layer=new XRWebGLLayer(GodotWebXR.session,gl,{antialias:false});GodotWebXR.session.updateRenderState({baseLayer:layer})}else{if(!GodotWebXR.gl_binding||!GodotWebXR.gl_binding.createProjectionLayer){return null}layer=GodotWebXR.gl_binding.createProjectionLayer({textureType:new_view_count>1?"texture-array":"texture",colorFormat:gl.RGBA8,depthFormat:gl.DEPTH_COMPONENT24});GodotWebXR.session.updateRenderState({layers:[layer]})}GodotWebXR.layer=layer;GodotWebXR.view_count=new_view_count;return layer},getSubImage:()=>{if(!GodotWebXR.pose||GodotWebXR.disable_webxr_layers){return null}const layer=GodotWebXR.getLayer();if(layer===null){return null}return GodotWebXR.gl_binding.getViewSubImage(layer,GodotWebXR.pose.views[0])},getViewport:()=>{if(!GodotWebXR.pose){return null}if(GodotWebXR.disable_webxr_layers){const layer=GodotWebXR.getLayer();if(layer===null){return null}return layer.getViewport(GodotWebXR.pose.views[0])}const subimage=GodotWebXR.getSubImage();if(subimage===null){return null}return subimage.viewport},shaderPrograms:{},programInfos:{},buffer:null,sampler:null,vsSource:"#version 300 es\n\t\t\tconst vec2 scale = vec2(0.5, -0.5);\n\t\t\tconst vec2 offset = vec2(0.5, 0.5);\n\t\t\tin vec4 aVertexPosition;\n\n\t\t\tout highp vec2 vTextureCoord;\n\n\t\t\tvoid main () {\n\t\t\t\tgl_Position = aVertexPosition;\n\t\t\t\tvTextureCoord = aVertexPosition.xy * scale + offset;\n\t\t\t}\n\t\t",fsSource:"#version 300 es\n\t\t\tprecision highp float;\n\n\t\t\tin highp vec2 vTextureCoord;\n\n\t\t\tuniform sampler2D uSampler;\n\n\t\t\tout vec4 fragColor;\n\n\t\t\tvoid main() {\n\t\t\t\tfragColor = texture(uSampler, vTextureCoord);\n\t\t\t}\n\t\t",fsSourceArray:"#version 300 es\n\t\t\tprecision highp float;\n\t\t\tprecision highp sampler2DArray;\n\n\t\t\tin highp vec2 vTextureCoord;\n\n\t\t\tuniform sampler2DArray uSampler;\n\t\t\tuniform float uLayer;\n\n\t\t\tout vec4 fragColor;\n\n\t\t\tvoid main() {\n\t\t\t\tfragColor = texture(uSampler, vec3(vTextureCoord, uLayer));\n\t\t\t}\n\t\t",initShaderProgram:(gl,vsSource,fsSource)=>{const vertexShader=GodotWebXR.loadShader(gl,gl.VERTEX_SHADER,vsSource);const fragmentShader=GodotWebXR.loadShader(gl,gl.FRAGMENT_SHADER,fsSource);const shaderProgram=gl.createProgram();gl.attachShader(shaderProgram,vertexShader);gl.attachShader(shaderProgram,fragmentShader);gl.linkProgram(shaderProgram);if(!gl.getProgramParameter(shaderProgram,gl.LINK_STATUS)){GodotRuntime.error(`Unable to initialize the shader program: ${gl.getProgramInfoLog(shaderProgram)}`);return null}return shaderProgram},loadShader:(gl,type,source)=>{const shader=gl.createShader(type);gl.shaderSource(shader,source);gl.compileShader(shader);if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS)){GodotRuntime.error(`An error occurred compiling the shader: ${gl.getShaderInfoLog(shader)}`);gl.deleteShader(shader);return null}return shader},initBuffer:gl=>{const positionBuffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,positionBuffer);const positions=[-1,-1,1,-1,-1,1,1,1];gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(positions),gl.STATIC_DRAW);return positionBuffer},initSampler:gl=>{const sampler=gl.createSampler();gl.samplerParameteri(sampler,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.samplerParameteri(sampler,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.samplerParameteri(sampler,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.samplerParameteri(sampler,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);return sampler},getProgramInfo:(gl,is_array)=>{const key=is_array?"array":"2d";if(!GodotWebXR.shaderPrograms[key]){const shaderProgram=GodotWebXR.initShaderProgram(gl,GodotWebXR.vsSource,is_array?GodotWebXR.fsSourceArray:GodotWebXR.fsSource);GodotWebXR.shaderPrograms[key]=shaderProgram;GodotWebXR.programInfos[key]={program:shaderProgram,attribLocations:{vertexPosition:gl.getAttribLocation(shaderProgram,"aVertexPosition")},uniformLocations:{uSampler:gl.getUniformLocation(shaderProgram,"uSampler"),uLayer:gl.getUniformLocation(shaderProgram,"uLayer")}}}return GodotWebXR.programInfos[key]},blitTexture:(gl,texture,is_array,layer)=>{const programInfo=GodotWebXR.getProgramInfo(gl,is_array);if(GodotWebXR.buffer===null){GodotWebXR.buffer=GodotWebXR.initBuffer(gl)}if(GodotWebXR.sampler===null){GodotWebXR.sampler=GodotWebXR.initSampler(gl)}const texture_target=is_array?gl.TEXTURE_2D_ARRAY:gl.TEXTURE_2D;const orig_program=gl.getParameter(gl.CURRENT_PROGRAM);gl.useProgram(programInfo.program);const orig_vertex_array=gl.getParameter(gl.VERTEX_ARRAY_BINDING);gl.bindVertexArray(null);gl.bindBuffer(gl.ARRAY_BUFFER,GodotWebXR.buffer);gl.vertexAttribPointer(programInfo.attribLocations.vertexPosition,2,gl.FLOAT,false,0,0);gl.enableVertexAttribArray(programInfo.attribLocations.vertexPosition);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(texture_target,texture);gl.bindSampler(0,GodotWebXR.sampler);gl.uniform1i(programInfo.uniformLocations.uSampler,0);if(is_array){gl.uniform1f(programInfo.uniformLocations.uLayer,layer)}const blend_enabled=gl.getParameter(gl.BLEND);if(blend_enabled){gl.disable(gl.BLEND)}const depth_test_enabled=gl.getParameter(gl.DEPTH_TEST);if(depth_test_enabled){gl.disable(gl.DEPTH_TEST)}const cull_face_enabled=gl.getParameter(gl.CULL_FACE);if(cull_face_enabled){gl.disable(gl.CULL_FACE)}const scissor_test_enabled=gl.getParameter(gl.SCISSOR_TEST);if(scissor_test_enabled){gl.disable(gl.SCISSOR_TEST)}const stencil_test_enabled=gl.getParameter(gl.STENCIL_TEST);if(stencil_test_enabled){gl.disable(gl.STENCIL_TEST)}gl.drawArrays(gl.TRIANGLE_STRIP,0,4);gl.bindSampler(0,null);gl.bindTexture(texture_target,null);gl.disableVertexAttribArray(programInfo.attribLocations.vertexPosition);gl.bindBuffer(gl.ARRAY_BUFFER,null);gl.bindVertexArray(orig_vertex_array);gl.useProgram(orig_program);if(blend_enabled){gl.enable(gl.BLEND)}if(depth_test_enabled){gl.enable(gl.DEPTH_TEST)}if(cull_face_enabled){gl.enable(gl.CULL_FACE)}if(scissor_test_enabled){gl.enable(gl.SCISSOR_TEST)}if(stencil_test_enabled){gl.enable(gl.STENCIL_TEST)}},getTextureId:texture=>{if(texture.name!==undefined){return texture.name}const id=GL.getNewId(GL.textures);texture.name=id;GL.textures[id]=texture;return id},addInputSource:input_source=>{let name=-1;if(input_source.targetRayMode==="tracked-pointer"&&input_source.handedness==="left"){name=0}else if(input_source.targetRayMode==="tracked-pointer"&&input_source.handedness==="right"){name=1}else{for(let i=2;i<16;i++){if(!GodotWebXR.input_sources[i]){name=i;break}}}if(name>=0){GodotWebXR.input_sources[name]=input_source;input_source.name=name;if(input_source.targetRayMode==="screen"){let touch_index=-1;for(let i=0;i<5;i++){if(!GodotWebXR.touches[i]){touch_index=i;break}}if(touch_index>=0){GodotWebXR.touches[touch_index]=input_source;input_source.touch_index=touch_index}}}return name},removeInputSource:input_source=>{if(input_source.name!==undefined){const name=input_source.name;if(name>=0&&name<16){GodotWebXR.input_sources[name]=null}if(input_source.touch_index!==undefined){const touch_index=input_source.touch_index;if(touch_index>=0&&touch_index<5){GodotWebXR.touches[touch_index]=null}}return name}return-1},getInputSourceId:input_source=>{if(input_source!==undefined){return input_source.name}return-1},getTouchIndex:input_source=>{if(input_source.touch_index!==undefined){return input_source.touch_index}return-1}};function _godot_webxr_commit_render_target(p_texture_id,p_layer_count){if(!GodotWebXR.session||!GodotWebXR.pose||!GodotWebXR.disable_webxr_layers){return}const glLayer=GodotWebXR.getLayer();const texture=GL.textures[p_texture_id];if(glLayer===null||!texture){return}const gl=GodotWebXR.gl;const is_array=p_layer_count>1;const orig_framebuffer=gl.getParameter(gl.FRAMEBUFFER_BINDING);const orig_viewport=gl.getParameter(gl.VIEWPORT);gl.bindFramebuffer(gl.FRAMEBUFFER,glLayer.framebuffer);GodotWebXR.pose.views.forEach((view,view_index)=>{const viewport=glLayer.getViewport(view);gl.viewport(viewport.x,viewport.y,viewport.width,viewport.height);GodotWebXR.blitTexture(gl,texture,is_array,view_index)});gl.bindFramebuffer(gl.FRAMEBUFFER,orig_framebuffer);gl.viewport(orig_viewport[0],orig_viewport[1],orig_viewport[2],orig_viewport[3])}function _godot_webxr_get_bounds_geometry(r_points){if(!GodotWebXR.space||!GodotWebXR.space.boundsGeometry){return 0}const point_count=GodotWebXR.space.boundsGeometry.length;if(point_count===0){return 0}const buf=GodotRuntime.malloc(point_count*3*4);for(let i=0;i<point_count;i++){const point=GodotWebXR.space.boundsGeometry[i];GodotRuntime.setHeapValue(buf+(i*3+0)*4,point.x,"float");GodotRuntime.setHeapValue(buf+(i*3+1)*4,point.y,"float");GodotRuntime.setHeapValue(buf+(i*3+2)*4,point.z,"float")}GodotRuntime.setHeapValue(r_points,buf,"i32");return point_count}function _godot_webxr_get_color_texture(){const subimage=GodotWebXR.getSubImage();if(subimage===null){return 0}return GodotWebXR.getTextureId(subimage.colorTexture)}function _godot_webxr_get_depth_texture(){const subimage=GodotWebXR.getSubImage();if(subimage===null){return 0}if(!subimage.depthStencilTexture){return 0}return GodotWebXR.getTextureId(subimage.depthStencilTexture)}function _godot_webxr_get_frame_rate(){if(!GodotWebXR.session||GodotWebXR.session.frameRate===undefined){return 0}return GodotWebXR.session.frameRate}function _godot_webxr_get_projection_for_view(p_view,r_transform){if(!GodotWebXR.session||!GodotWebXR.pose){return false}const matrix=GodotWebXR.pose.views[p_view].projectionMatrix;for(let i=0;i<16;i++){GodotRuntime.setHeapValue(r_transform+i*4,matrix[i],"float")}return true}function _godot_webxr_get_render_target_size(r_size){const viewport=GodotWebXR.getViewport();if(viewport===null){return false}GodotRuntime.setHeapValue(r_size+0,viewport.width,"i32");GodotRuntime.setHeapValue(r_size+4,viewport.height,"i32");return true}function _godot_webxr_get_supported_frame_rates(r_frame_rates){if(!GodotWebXR.session||GodotWebXR.session.supportedFrameRates===undefined){return 0}const frame_rate_count=GodotWebXR.session.supportedFrameRates.length;if(frame_rate_count===0){return 0}const buf=GodotRuntime.malloc(frame_rate_count*4);for(let i=0;i<frame_rate_count;i++){GodotRuntime.setHeapValue(buf+i*4,GodotWebXR.session.supportedFrameRates[i],"float")}GodotRuntime.setHeapValue(r_frame_rates,buf,"i32");return frame_rate_count}function _godot_webxr_get_transform_for_view(p_view,r_transform){if(!GodotWebXR.session||!GodotWebXR.pose){return false}const views=GodotWebXR.pose.views;let matrix;if(p_view>=0){matrix=views[p_view].transform.matrix}else{matrix=GodotWebXR.pose.transform.matrix}for(let i=0;i<16;i++){GodotRuntime.setHeapValue(r_transform+i*4,matrix[i],"float")}return true}function _godot_webxr_get_velocity_texture(){const subimage=GodotWebXR.getSubImage();if(subimage===null){return 0}if(!subimage.motionVectorTexture){return 0}return GodotWebXR.getTextureId(subimage.motionVectorTexture)}function _godot_webxr_get_view_count(){if(!GodotWebXR.session||!GodotWebXR.pose){return 1}const view_count=GodotWebXR.pose.views.length;return view_count>0?view_count:1}function _godot_webxr_get_visibility_state(){if(!GodotWebXR.session||!GodotWebXR.session.visibilityState){return 0}return GodotRuntime.allocString(GodotWebXR.session.visibilityState)}var _godot_webxr_initialize=function(p_session_mode,p_required_features,p_optional_features,p_requested_reference_spaces,p_disable_webxr_layers,p_on_session_started,p_on_session_ended,p_on_session_failed,p_on_input_event,p_on_simple_event){GodotWebXR.monkeyPatchRequestAnimationFrame(true);const session_mode=GodotRuntime.parseString(p_session_mode);const required_features=GodotRuntime.parseString(p_required_features).split(",").map(s=>s.trim()).filter(s=>s!=="");const optional_features=GodotRuntime.parseString(p_optional_features).split(",").map(s=>s.trim()).filter(s=>s!=="");const requested_reference_space_types=GodotRuntime.parseString(p_requested_reference_spaces).split(",").map(s=>s.trim());const onstarted=GodotRuntime.get_func(p_on_session_started);const onended=GodotRuntime.get_func(p_on_session_ended);const onfailed=GodotRuntime.get_func(p_on_session_failed);const oninputevent=GodotRuntime.get_func(p_on_input_event);const onsimpleevent=GodotRuntime.get_func(p_on_simple_event);let disable_webxr_layers=!!p_disable_webxr_layers;const webxr_layers_supported=typeof XRWebGLBinding!=="undefined"&&typeof XRMediaBinding!=="undefined";if(!disable_webxr_layers&&!webxr_layers_supported){console.log("WebXR: Disabling WebXR Layers because it doesn't appear to be supported");disable_webxr_layers=true}const session_init={};if(required_features.length>0){session_init["requiredFeatures"]=required_features}if(optional_features.length>0){session_init["optionalFeatures"]=optional_features}navigator.xr.requestSession(session_mode,session_init).then(function(session){GodotWebXR.session=session;session.addEventListener("end",function(evt){onended()});session.addEventListener("inputsourceschange",function(evt){evt.added.forEach(GodotWebXR.addInputSource);evt.removed.forEach(GodotWebXR.removeInputSource)});["selectstart","selectend","squeezestart","squeezeend"].forEach((input_event,index)=>{session.addEventListener(input_event,function(evt){GodotWebXR.frame=evt.frame;oninputevent(index,GodotWebXR.getInputSourceId(evt.inputSource));GodotWebXR.frame=null})});session.addEventListener("visibilitychange",function(evt){const c_str=GodotRuntime.allocString("visibility_state_changed");onsimpleevent(c_str);GodotRuntime.free(c_str)});GodotWebXR.onsimpleevent=onsimpleevent;const gl_context_handle=_emscripten_webgl_get_current_context();const gl=GL.getContext(gl_context_handle).GLctx;GodotWebXR.gl=gl;gl.makeXRCompatible().then(function(){if(!disable_webxr_layers){try{GodotWebXR.gl_binding=new XRWebGLBinding(session,gl)}catch(error){console.log("WebXR: Unable to create XRWebGLBinding (disabling WebXR Layers): ",error);disable_webxr_layers=true}}if(!disable_webxr_layers&&!GodotWebXR.gl_binding.createProjectionLayer){console.log("WebXR: XRWebGLBinding.createProjectionLayer is missing (disabling WebXR Layers)");disable_webxr_layers=true;GodotWebXR.gl_binding=null}GodotWebXR.disable_webxr_layers=disable_webxr_layers;const layer=GodotWebXR.getLayer();if(!layer){throw new Error("Unable to create WebXR Layer.")}function onReferenceSpaceSuccess(reference_space,reference_space_type){GodotWebXR.space=reference_space;reference_space.onreset=function(evt){const c_str=GodotRuntime.allocString("reference_space_reset");onsimpleevent(c_str);GodotRuntime.free(c_str)};GodotWebXR.pauseResumeMainLoop();window.setTimeout(function(){const reference_space_c_str=GodotRuntime.allocString(reference_space_type);const enabled_features="enabledFeatures"in session?Array.from(session.enabledFeatures):[];const enabled_features_c_str=GodotRuntime.allocString(enabled_features.join(","));const environment_blend_mode="environmentBlendMode"in session?session.environmentBlendMode:"";const environment_blend_mode_c_str=GodotRuntime.allocString(environment_blend_mode);onstarted(reference_space_c_str,enabled_features_c_str,environment_blend_mode_c_str);GodotRuntime.free(reference_space_c_str);GodotRuntime.free(enabled_features_c_str);GodotRuntime.free(environment_blend_mode_c_str)},0)}function requestReferenceSpace(){const reference_space_type=requested_reference_space_types.shift();session.requestReferenceSpace(reference_space_type).then(refSpace=>{onReferenceSpaceSuccess(refSpace,reference_space_type)}).catch(()=>{if(requested_reference_space_types.length===0){const c_str=GodotRuntime.allocString("Unable to get any of the requested reference space types");onfailed(c_str);GodotRuntime.free(c_str)}else{requestReferenceSpace()}})}requestReferenceSpace()}).catch(function(error){const c_str=GodotRuntime.allocString(`Unable to make WebGL context compatible with WebXR: ${error}`);onfailed(c_str);GodotRuntime.free(c_str)})}).catch(function(error){const c_str=GodotRuntime.allocString(`Unable to start session: ${error}`);onfailed(c_str);GodotRuntime.free(c_str)})};function _godot_webxr_is_session_supported(p_session_mode,p_callback){const session_mode=GodotRuntime.parseString(p_session_mode);const cb=GodotRuntime.get_func(p_callback);if(navigator.xr){navigator.xr.isSessionSupported(session_mode).then(function(supported){const c_str=GodotRuntime.allocString(session_mode);cb(c_str,supported?1:0);GodotRuntime.free(c_str)})}else{const c_str=GodotRuntime.allocString(session_mode);cb(c_str,0);GodotRuntime.free(c_str)}}function _godot_webxr_is_supported(){return!!navigator.xr}var _godot_webxr_uninitialize=function(){if(GodotWebXR.session){GodotWebXR.session.end().catch(e=>{})}GodotWebXR.disable_webxr_layers=false;GodotWebXR.session=null;GodotWebXR.gl_binding=null;GodotWebXR.layer=null;GodotWebXR.space=null;GodotWebXR.frame=null;GodotWebXR.pose=null;GodotWebXR.view_count=1;GodotWebXR.input_sources=new Array(16);GodotWebXR.touches=new Array(5);GodotWebXR.onsimpleevent=null;GodotWebXR.monkeyPatchRequestAnimationFrame(false);GodotWebXR.pauseResumeMainLoop()};function _godot_webxr_update_input_source(p_input_source_id,r_target_pose,r_target_ray_mode,r_touch_index,r_has_grip_pose,r_grip_pose,r_has_standard_mapping,r_button_count,r_buttons,r_axes_count,r_axes,r_has_hand_data,r_hand_joints,r_hand_radii){if(!GodotWebXR.session||!GodotWebXR.frame){return 0}if(p_input_source_id<0||p_input_source_id>=GodotWebXR.input_sources.length||!GodotWebXR.input_sources[p_input_source_id]){return false}const input_source=GodotWebXR.input_sources[p_input_source_id];const frame=GodotWebXR.frame;const space=GodotWebXR.space;const target_pose=frame.getPose(input_source.targetRaySpace,space);if(!target_pose){return false}const target_pose_matrix=target_pose.transform.matrix;for(let i=0;i<16;i++){GodotRuntime.setHeapValue(r_target_pose+i*4,target_pose_matrix[i],"float")}let target_ray_mode=0;switch(input_source.targetRayMode){case"gaze":target_ray_mode=1;break;case"tracked-pointer":target_ray_mode=2;break;case"screen":target_ray_mode=3;break;default:}GodotRuntime.setHeapValue(r_target_ray_mode,target_ray_mode,"i32");GodotRuntime.setHeapValue(r_touch_index,GodotWebXR.getTouchIndex(input_source),"i32");let has_grip_pose=false;if(input_source.gripSpace){const grip_pose=frame.getPose(input_source.gripSpace,space);if(grip_pose){const grip_pose_matrix=grip_pose.transform.matrix;for(let i=0;i<16;i++){GodotRuntime.setHeapValue(r_grip_pose+i*4,grip_pose_matrix[i],"float")}has_grip_pose=true}}GodotRuntime.setHeapValue(r_has_grip_pose,has_grip_pose?1:0,"i32");let has_standard_mapping=false;let button_count=0;let axes_count=0;if(input_source.gamepad){if(input_source.gamepad.mapping==="xr-standard"){has_standard_mapping=true}button_count=Math.min(input_source.gamepad.buttons.length,10);for(let i=0;i<button_count;i++){GodotRuntime.setHeapValue(r_buttons+i*4,input_source.gamepad.buttons[i].value,"float")}axes_count=Math.min(input_source.gamepad.axes.length,10);for(let i=0;i<axes_count;i++){GodotRuntime.setHeapValue(r_axes+i*4,input_source.gamepad.axes[i],"float")}}GodotRuntime.setHeapValue(r_has_standard_mapping,has_standard_mapping?1:0,"i32");GodotRuntime.setHeapValue(r_button_count,button_count,"i32");GodotRuntime.setHeapValue(r_axes_count,axes_count,"i32");let has_hand_data=false;if(input_source.hand&&r_hand_joints!==0&&r_hand_radii!==0){const hand_joint_array=new Float32Array(25*16);const hand_radii_array=new Float32Array(25);if(frame.fillPoses(input_source.hand.values(),space,hand_joint_array)&&frame.fillJointRadii(input_source.hand.values(),hand_radii_array)){GodotRuntime.heapCopy(HEAPF32,hand_joint_array,r_hand_joints);GodotRuntime.heapCopy(HEAPF32,hand_radii_array,r_hand_radii);has_hand_data=true}}GodotRuntime.setHeapValue(r_has_hand_data,has_hand_data?1:0,"i32");return true}function _godot_webxr_update_target_frame_rate(p_frame_rate){if(!GodotWebXR.session||GodotWebXR.session.updateTargetFrameRate===undefined){return}GodotWebXR.session.updateTargetFrameRate(p_frame_rate).then(()=>{const c_str=GodotRuntime.allocString("display_refresh_rate_changed");GodotWebXR.onsimpleevent(c_str);GodotRuntime.free(c_str)})}var _random_get=(buffer,size)=>randomFill(HEAPU8.subarray(buffer,buffer+size));var stackAlloc=sz=>__emscripten_stack_alloc(sz);var stringToUTF8OnStack=str=>{var size=lengthBytesUTF8(str)+1;var ret=stackAlloc(size);stringToUTF8(str,ret,size);return ret};var getCFunc=ident=>{var func=Module["_"+ident];return func};var writeArrayToMemory=(array,buffer)=>{HEAP8.set(array,buffer)};var stackSave=()=>_emscripten_stack_get_current();var stackRestore=val=>__emscripten_stack_restore(val);var ccall=(ident,returnType,argTypes,args,opts)=>{var toC={string:str=>{var ret=0;if(str!==null&&str!==undefined&&str!==0){ret=stringToUTF8OnStack(str)}return ret},array:arr=>{var ret=stackAlloc(arr.length);writeArrayToMemory(arr,ret);return ret}};function convertReturnValue(ret){if(returnType==="string"){return UTF8ToString(ret)}if(returnType==="boolean")return Boolean(ret);return ret}var func=getCFunc(ident);var cArgs=[];var stack=0;if(args){for(var i=0;i<args.length;i++){var converter=toC[argTypes[i]];if(converter){if(!stack)stack=stackSave();cArgs[i]=converter(args[i])}else{cArgs[i]=args[i]}}}var ret=func(...cArgs);function onDone(ret){if(stack)stackRestore(stack);return convertReturnValue(ret)}ret=onDone(ret);return ret};var cwrap=(ident,returnType,argTypes,opts)=>{var numericArgs=!argTypes||argTypes.every(type=>type==="number"||type==="boolean");var numericRet=returnType!=="string";if(numericRet&&numericArgs&&!opts){return getCFunc(ident)}return(...args)=>ccall(ident,returnType,argTypes,args,opts)};FS.createPreloadedFile=FS_createPreloadedFile;FS.preloadFile=FS_preloadFile;FS.staticInit();Module["requestAnimationFrame"]=MainLoop.requestAnimationFrame;Module["pauseMainLoop"]=MainLoop.pause;Module["resumeMainLoop"]=MainLoop.resume;MainLoop.init();for(let i=0;i<32;++i)tempFixedLengthArray.push(new Array(i));var miniTempWebGLIntBuffersStorage=new Int32Array(288);for(var i=0;i<=288;++i){miniTempWebGLIntBuffers[i]=miniTempWebGLIntBuffersStorage.subarray(0,i)}var miniTempWebGLFloatBuffersStorage=new Float32Array(288);for(var i=0;i<=288;++i){miniTempWebGLFloatBuffers[i]=miniTempWebGLFloatBuffersStorage.subarray(0,i)}Module["request_quit"]=function(){GodotOS.request_quit()};Module["force_quit"]=function(code){_emscripten_force_exit(code??1)};Module["onExit"]=GodotOS.cleanup;GodotOS._fs_sync_promise=Promise.resolve();Module["initConfig"]=GodotConfig.init_config;Module["initFS"]=GodotFS.init;Module["copyToFS"]=GodotFS.copy_to_fs;GodotOS.atexit(function(resolve,reject){GodotDisplayCursor.clear();resolve()});GodotOS.atexit(function(resolve,reject){GodotEventListeners.clear();resolve()});GodotOS.atexit(function(resolve,reject){GodotDisplayVK.clear();resolve()});GodotOS.atexit(function(resolve,reject){GodotIME.clear();resolve()});GodotJSWrapper.proxies=new Map;{if(Module["noExitRuntime"])noExitRuntime=Module["noExitRuntime"];if(Module["print"])out=Module["print"];if(Module["printErr"])err=Module["printErr"];if(Module["arguments"])programArgs=Module["arguments"];if(Module["thisProgram"])thisProgram=Module["thisProgram"];var preInit=Module["preInit"];if(preInit){if(typeof preInit=="function")Module["preInit"]=preInit=[preInit];while(preInit.length>0){preInit.shift()()}}}Module["callMain"]=callMain;Module["cwrap"]=cwrap;var _free,__Z14godot_web_mainiPPc,_main,_malloc,_fflush,__emwebxr_on_input_event,__emwebxr_on_simple_event,___funcs_on_exit,__emscripten_timeout,__emscripten_stack_restore,__emscripten_stack_alloc,_emscripten_stack_get_current,memory,__indirect_function_table,wasmMemory,wasmTable;function assignWasmExports(wasmExports){_free=Module["_free"]=wasmExports["zf"];__Z14godot_web_mainiPPc=Module["__Z14godot_web_mainiPPc"]=wasmExports["Af"];_main=Module["_main"]=wasmExports["Bf"];_malloc=Module["_malloc"]=wasmExports["Cf"];_fflush=wasmExports["Df"];__emwebxr_on_input_event=Module["__emwebxr_on_input_event"]=wasmExports["Ef"];__emwebxr_on_simple_event=Module["__emwebxr_on_simple_event"]=wasmExports["Ff"];___funcs_on_exit=wasmExports["Hf"];__emscripten_timeout=wasmExports["If"];__emscripten_stack_restore=wasmExports["Jf"];__emscripten_stack_alloc=wasmExports["Kf"];_emscripten_stack_get_current=wasmExports["Lf"];memory=wasmMemory=wasmExports["xf"];__indirect_function_table=wasmTable=wasmExports["Gf"]}var wasmImports={Rc:___call_sighandler,kd:___syscall_chdir,Za:___syscall_chmod,ld:___syscall_faccessat,id:___syscall_fchmod,V:___syscall_fcntl64,hd:___syscall_fstat64,cd:___syscall_ftruncate64,bd:___syscall_getcwd,Qc:___syscall_getdents64,Ca:___syscall_ioctl,fd:___syscall_lstat64,Yc:___syscall_mkdirat,Wc:___syscall_mknodat,dd:___syscall_newfstatat,Xa:___syscall_openat,Pc:___syscall_readlinkat,Nc:___syscall_renameat,Ua:___syscall_rmdir,gd:___syscall_stat64,Mc:___syscall_statfs64,Lc:___syscall_symlinkat,Va:___syscall_unlinkat,md:__abort_js,Tc:__emscripten_runtime_keepalive_clear,Uc:__gmtime_js,Vc:__localtime_js,Ic:__setitimer_js,nd:__tzset_js,jd:_clock_time_get,_e:_emscripten_cancel_main_loop,Ya:_emscripten_date_now,af:_emscripten_force_exit,Kc:_emscripten_get_heap_max,ja:_emscripten_get_now,Jc:_emscripten_resize_heap,Xc:_emscripten_set_canvas_element_size,Ma:_emscripten_set_main_loop,Qa:_emscripten_webgl_commit_frame,fc:_emscripten_webgl_create_context,Pb:_emscripten_webgl_destroy_context,dc:_emscripten_webgl_enable_extension,zd:_emscripten_webgl_get_supported_extensions,ec:_emscripten_webgl_make_context_current,_c:_environ_get,$c:_environ_sizes_get,La:_exit,na:_fd_close,Wa:_fd_fdstat_get,$a:_fd_read,Zc:_fd_seek,Ba:_fd_write,e:_glActiveTexture,gb:_glAttachShader,ga:_glBeginTransformFeedback,b:_glBindBuffer,C:_glBindBufferBase,Fa:_glBindBufferRange,d:_glBindFramebuffer,ua:_glBindRenderbuffer,c:_glBindTexture,g:_glBindVertexArray,Ud:_glBlendColor,F:_glBlendEquation,oa:_glBlendFunc,y:_glBlendFuncSeparate,ia:_glBlitFramebuffer,i:_glBufferData,R:_glBufferSubData,S:_glCheckFramebufferStatus,G:_glClear,ob:_glClearBufferfv,Q:_glClearColor,$:_glClearDepthf,lb:_glClearStencil,T:_glColorMask,ib:_glCompileShader,rd:_glCompressedTexImage2D,td:_glCompressedTexImage3D,sd:_glCompressedTexSubImage3D,vd:_glCopyBufferSubData,Ed:_glCreateProgram,kb:_glCreateShader,ma:_glCullFace,m:_glDeleteBuffers,s:_glDeleteFramebuffers,ha:_glDeleteProgram,od:_glDeleteQueries,pa:_glDeleteRenderbuffers,X:_glDeleteShader,rb:_glDeleteSync,j:_glDeleteTextures,O:_glDeleteVertexArrays,H:_glDepthFunc,x:_glDepthMask,f:_glDisable,o:_glDisableVertexAttribArray,E:_glDrawArrays,U:_glDrawArraysInstanced,da:_glDrawBuffers,L:_glDrawElements,M:_glDrawElementsInstanced,r:_glEnable,p:_glEnableVertexAttribArray,fa:_glEndTransformFeedback,qb:_glFenceSync,Nd:_glFinish,Ja:_glFramebufferRenderbuffer,t:_glFramebufferTexture2D,J:_glFramebufferTextureLayer,Ha:_glFrontFace,l:_glGenBuffers,B:_glGenFramebuffers,pd:_glGenQueries,Ka:_glGenRenderbuffers,u:_glGenTextures,N:_glGenVertexArrays,ab:_glGenerateMipmap,wd:_glGetFloatv,xd:_glGetInteger64v,ba:_glGetIntegerv,Ad:_glGetProgramInfoLog,fb:_glGetProgramiv,hb:_glGetShaderInfoLog,sa:_glGetShaderiv,_:_glGetString,Wd:_glGetSynciv,Hd:_glGetUniformBlockIndex,Ga:_glGetUniformLocation,Bd:_glLinkProgram,Da:_glPixelStorei,Ld:_glReadBuffer,Ea:_glReadPixels,Qd:_glRenderbufferStorage,cb:_glRenderbufferStorageMultisample,wa:_glScissor,jb:_glShaderSource,nb:_glStencilFunc,ca:_glStencilMask,Jd:_glStencilOp,w:_glTexImage2D,Z:_glTexImage3D,ta:_glTexParameterf,a:_glTexParameteri,Ia:_glTexStorage2D,eb:_glTexSubImage2D,bb:_glTexSubImage3D,Cd:_glTransformFeedbackVaryings,h:_glUniform1f,D:_glUniform1i,Fd:_glUniform1iv,k:_glUniform1ui,la:_glUniform1uiv,Y:_glUniform2f,I:_glUniform2fv,ka:_glUniform2iv,q:_glUniform3fv,P:_glUniform4f,A:_glUniform4fv,Gd:_glUniformBlockBinding,mb:_glUniformMatrix3fv,K:_glUniformMatrix4fv,n:_glUseProgram,va:_glVertexAttrib4f,aa:_glVertexAttribDivisor,pb:_glVertexAttribI4ui,ea:_glVertexAttribIPointer,v:_glVertexAttribPointer,z:_glViewport,Se:_godot_audio_get_sample_playback_position,Dd:_godot_audio_has_script_processor,Md:_godot_audio_has_worklet,vf:_godot_audio_init,Cc:_godot_audio_input_start,vc:_godot_audio_input_stop,wf:_godot_audio_is_available,qa:_godot_audio_resume,Zd:_godot_audio_sample_bus_add,Vd:_godot_audio_sample_bus_move,fe:_godot_audio_sample_bus_remove,pe:_godot_audio_sample_bus_set_count,Od:_godot_audio_sample_bus_set_mute,Sd:_godot_audio_sample_bus_set_send,Pd:_godot_audio_sample_bus_set_solo,Rd:_godot_audio_sample_bus_set_volume_db,$e:_godot_audio_sample_is_active,ac:_godot_audio_sample_register_stream,Td:_godot_audio_sample_set_finished_callback,kf:_godot_audio_sample_set_pause,ye:_godot_audio_sample_set_volumes_linear,Jb:_godot_audio_sample_start,uf:_godot_audio_sample_stop,lc:_godot_audio_sample_stream_is_registered,Rb:_godot_audio_sample_unregister_stream,Je:_godot_audio_sample_update_pitch_scale,yd:_godot_audio_script_create,ud:_godot_audio_script_start,Kd:_godot_audio_worklet_create,Id:_godot_audio_worklet_start_no_threads,kc:_godot_js_config_canvas_id_get,Ne:_godot_js_config_locale_get,Oe:_godot_js_config_pid_get,cf:_godot_js_debugger_active,df:_godot_js_debugger_bind,bf:_godot_js_debugger_post,zb:_godot_js_debugger_unbind,Ye:_godot_js_display_alert,wc:_godot_js_display_canvas_focus,xc:_godot_js_display_canvas_is_focused,mc:_godot_js_display_clipboard_get,nc:_godot_js_display_clipboard_set,zc:_godot_js_display_cursor_is_hidden,yc:_godot_js_display_cursor_is_locked,za:_godot_js_display_cursor_lock_set,Ta:_godot_js_display_cursor_set_custom_shape,Ac:_godot_js_display_cursor_set_shape,Aa:_godot_js_display_cursor_set_visible,Ib:_godot_js_display_desired_size_set,Ub:_godot_js_display_fullscreen_cb,Hb:_godot_js_display_fullscreen_exit,Gb:_godot_js_display_fullscreen_request,gc:_godot_js_display_has_webgl,ic:_godot_js_display_is_swap_ok_cancel,Sb:_godot_js_display_notification_cb,Lb:_godot_js_display_pixel_ratio_get,Mb:_godot_js_display_screen_dpi_get,Nb:_godot_js_display_screen_size_get,jc:_godot_js_display_setup_canvas,ed:_godot_js_display_size_update,uc:_godot_js_display_touchscreen_is_available,Ob:_godot_js_display_tts_available,Pa:_godot_js_display_vk_available,Qb:_godot_js_display_vk_cb,sc:_godot_js_display_vk_hide,tc:_godot_js_display_vk_show,Tb:_godot_js_display_window_blur_cb,Ra:_godot_js_display_window_icon_set,Oa:_godot_js_display_window_size_get,Kb:_godot_js_display_window_title_set,Ze:_godot_js_emscripten_get_version,jf:_godot_js_eval,Eb:_godot_js_fetch_create,Na:_godot_js_fetch_free,Bb:_godot_js_fetch_http_status_get,Db:_godot_js_fetch_is_chunked,Cb:_godot_js_fetch_read_chunk,tf:_godot_js_fetch_read_headers,ya:_godot_js_fetch_state_get,Xb:_godot_js_input_drop_files_cb,Wb:_godot_js_input_gamepad_cb,Fb:_godot_js_input_gamepad_sample,pc:_godot_js_input_gamepad_sample_count,oc:_godot_js_input_gamepad_sample_get,Zb:_godot_js_input_key_cb,cc:_godot_js_input_mouse_button_cb,bc:_godot_js_input_mouse_move_cb,$b:_godot_js_input_mouse_wheel_cb,Yb:_godot_js_input_paste_cb,_b:_godot_js_input_touch_cb,Qe:_godot_js_input_vibrate_handheld,Sa:_godot_js_is_ime_focused,ff:_godot_js_os_download_buffer,We:_godot_js_os_execute,yb:_godot_js_os_finish_async,Le:_godot_js_os_fs_is_persistent,Xe:_godot_js_os_fs_sync,Te:_godot_js_os_has_feature,Ue:_godot_js_os_hw_concurrency_get,Ve:_godot_js_os_kill,hc:_godot_js_os_request_quit_cb,Re:_godot_js_os_shell_open,Me:_godot_js_pwa_cb,Pe:_godot_js_pwa_update,xb:_godot_js_rtc_datachannel_close,Be:_godot_js_rtc_datachannel_connect,xe:_godot_js_rtc_datachannel_destroy,Ce:_godot_js_rtc_datachannel_get_buffered_amount,Ge:_godot_js_rtc_datachannel_id_get,De:_godot_js_rtc_datachannel_is_negotiated,He:_godot_js_rtc_datachannel_is_ordered,Ae:_godot_js_rtc_datachannel_label_get,Fe:_godot_js_rtc_datachannel_max_packet_lifetime_get,Ee:_godot_js_rtc_datachannel_max_retransmits_get,ze:_godot_js_rtc_datachannel_protocol_get,Ke:_godot_js_rtc_datachannel_ready_state_get,Ie:_godot_js_rtc_datachannel_send,wb:_godot_js_rtc_pc_close,se:_godot_js_rtc_pc_create,re:_godot_js_rtc_pc_datachannel_create,vb:_godot_js_rtc_pc_destroy,te:_godot_js_rtc_pc_ice_candidate_add,ve:_godot_js_rtc_pc_local_description_set,we:_godot_js_rtc_pc_offer_create,ue:_godot_js_rtc_pc_remote_description_set,rc:_godot_js_set_ime_active,Vb:_godot_js_set_ime_cb,qc:_godot_js_set_ime_position,Gc:_godot_js_tts_get_voices,Hc:_godot_js_tts_is_paused,Oc:_godot_js_tts_is_speaking,Ec:_godot_js_tts_pause,Dc:_godot_js_tts_resume,Fc:_godot_js_tts_speak,Bc:_godot_js_tts_stop,_a:_godot_js_webmidi_close_midi_inputs,qd:_godot_js_webmidi_open_midi_inputs,ne:_godot_js_websocket_buffered_amount,me:_godot_js_websocket_close,qe:_godot_js_websocket_create,ub:_godot_js_websocket_destroy,oe:_godot_js_websocket_send,nf:_godot_js_wrapper_create_cb,lf:_godot_js_wrapper_create_object,mf:_godot_js_wrapper_interface_get,pf:_godot_js_wrapper_object_call,rf:_godot_js_wrapper_object_get,Ab:_godot_js_wrapper_object_getvar,hf:_godot_js_wrapper_object_is_buffer,sf:_godot_js_wrapper_object_set,of:_godot_js_wrapper_object_set_cb_ret,qf:_godot_js_wrapper_object_setvar,gf:_godot_js_wrapper_object_transfer_buffer,ef:_godot_js_wrapper_object_unref,db:_godot_webgl2_glFramebufferTextureMultisampleMultiviewOVR,W:_godot_webgl2_glFramebufferTextureMultiviewOVR,ra:_godot_webgl2_glGetBufferSubData,ae:_godot_webxr_commit_render_target,je:_godot_webxr_get_bounds_geometry,$d:_godot_webxr_get_color_texture,_d:_godot_webxr_get_depth_texture,ie:_godot_webxr_get_frame_rate,sb:_godot_webxr_get_projection_for_view,be:_godot_webxr_get_render_target_size,ge:_godot_webxr_get_supported_frame_rates,xa:_godot_webxr_get_transform_for_view,Yd:_godot_webxr_get_velocity_texture,tb:_godot_webxr_get_view_count,ke:_godot_webxr_get_visibility_state,de:_godot_webxr_initialize,le:_godot_webxr_is_session_supported,ee:_godot_webxr_is_supported,ce:_godot_webxr_uninitialize,Xd:_godot_webxr_update_input_source,he:_godot_webxr_update_target_frame_rate,Sc:_proc_exit,ad:_random_get};function callMain(args=[]){var entryFunction=_main;args.unshift(thisProgram);var argc=args.length;var argv=stackAlloc((argc+1)*4);var argv_ptr=argv;for(var arg of args){HEAPU32[argv_ptr>>2]=stringToUTF8OnStack(arg);argv_ptr+=4}HEAPU32[argv_ptr>>2]=0;try{var ret=entryFunction(argc,argv);exitJS(ret,true);return ret}catch(e){return handleException(e)}}async function run(args=programArgs){preRun();if(runDependencies){await resolveRunDependencies()}var setStatus=Module["setStatus"];if(setStatus){setStatus("Running...");await new Promise(resolve=>setTimeout(resolve,1));setTimeout(setStatus,1,"")}if(ABORT)return;initRuntime();Module["onRuntimeInitialized"]?.();var noInitialRun=Module["noInitialRun"]||true;if(!noInitialRun)callMain(args);postRun()}var wasmExports;wasmExports=await createWasm();await run();addOnPostRun(function(){GL.getSource=(shader,count,string,length)=>{let source="";for(let i=0;i<count;++i){const ptr=HEAPU32[string+i*4>>2];const len=length?HEAPU32[length+i*4>>2]:undefined;if(len){const endPtr=ptr+len;const slice=HEAPU8.buffer instanceof ArrayBuffer?HEAPU8.subarray(ptr,endPtr):HEAPU8.slice(ptr,endPtr);source+=UTF8Decoder.decode(slice)}else{source+=UTF8ToString(ptr,len)}}return source}});
+;return Module}})();if(typeof exports==="object"&&typeof module==="object"){module.exports=Godot;module.exports.default=Godot}else if(typeof define==="function"&&define["amd"])define([],()=>Godot);
+
+const Features = {
+	/**
+	 * Check whether WebGL is available. Optionally, specify a particular version of WebGL to check for.
+	 *
+	 * @param {number=} [majorVersion=1] The major WebGL version to check for.
+	 * @returns {boolean} If the given major version of WebGL is available.
+	 * @function Engine.isWebGLAvailable
+	 */
+	isWebGLAvailable: function (majorVersion = 1) {
+		try {
+			const canvas = /** @type {!HTMLCanvasElement} */ (document.createElement('canvas'));
+			return !!canvas.getContext(['webgl', 'webgl2'][majorVersion - 1]);
+		} catch (e) { /* Not available */ }
+		return false;
+	},
+
+	/**
+	 * Check whether the Fetch API available and supports streaming responses.
+	 *
+	 * @returns {boolean} If the Fetch API is available and supports streaming responses.
+	 * @function Engine.isFetchAvailable
+	 */
+	isFetchAvailable: function () {
+		return 'fetch' in window && 'Response' in window && 'body' in window.Response.prototype;
+	},
+
+	/**
+	 * Check whether the engine is running in a Secure Context.
+	 *
+	 * @returns {boolean} If the engine is running in a Secure Context.
+	 * @function Engine.isSecureContext
+	 */
+	isSecureContext: function () {
+		return window['isSecureContext'] === true;
+	},
+
+	/**
+	 * Check whether the engine is cross origin isolated.
+	 * This value is dependent on Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers sent by the server.
+	 *
+	 * @returns {boolean} If the engine is running in a Secure Context.
+	 * @function Engine.isCrossOriginIsolated
+	 */
+	isCrossOriginIsolated: function () {
+		return window['crossOriginIsolated'] === true;
+	},
+
+	/**
+	 * Check whether SharedBufferArray is available.
+	 *
+	 * Most browsers require the page to be running in a secure context, and the
+	 * the server to provide specific CORS headers for SharedArrayBuffer to be available.
+	 *
+	 * @returns {boolean} If SharedArrayBuffer is available.
+	 * @function Engine.isSharedArrayBufferAvailable
+	 */
+	isSharedArrayBufferAvailable: function () {
+		return 'SharedArrayBuffer' in window;
+	},
+
+	/**
+	 * Check whether the AudioContext supports AudioWorkletNodes.
+	 *
+	 * @returns {boolean} If AudioWorkletNode is available.
+	 * @function Engine.isAudioWorkletAvailable
+	 */
+	isAudioWorkletAvailable: function () {
+		return 'AudioContext' in window && 'audioWorklet' in AudioContext.prototype;
+	},
+
+	/**
+	 * Return an array of missing required features (as string).
+	 *
+	 * @returns {!Array<string>} A list of human-readable missing features.
+	 * @function Engine.getMissingFeatures
+	 * @param {{threads: (boolean|undefined)}=} supportedFeatures
+	 */
+	getMissingFeatures: function (supportedFeatures = {}) {
+		const {
+			// Quotes are needed for the Closure compiler.
+			'threads': supportsThreads = true,
+		} = supportedFeatures;
+
+		const missing = [];
+		if (!Features.isWebGLAvailable(2)) {
+			missing.push('WebGL2 - Check web browser configuration and hardware support');
+		}
+		if (!Features.isFetchAvailable()) {
+			missing.push('Fetch - Check web browser version');
+		}
+
+		if (supportsThreads) {
+			if (!Features.isSecureContext()) {
+				missing.push('Secure Context - Check web server configuration (use HTTPS)');
+			}
+			if (!Features.isCrossOriginIsolated()) {
+				missing.push('Cross-Origin Isolation - Check that the web server configuration sends the correct headers.');
+			}
+			if (!Features.isSharedArrayBufferAvailable()) {
+				missing.push('SharedArrayBuffer - Check that the web server configuration sends the correct headers.');
+			}
+		}
+
+		// Audio is normally optional since we have a dummy fallback.
+		return missing;
+	},
+};
+
+const Preloader = /** @constructor */ function () { // eslint-disable-line no-unused-vars
+	function getTrackedResponse(response, load_status) {
+		function onloadprogress(reader, controller) {
+			return reader.read().then(function (result) {
+				if (load_status.done) {
+					return Promise.resolve();
+				}
+				if (result.value) {
+					controller.enqueue(result.value);
+					load_status.loaded += result.value.length;
+				}
+				if (!result.done) {
+					return onloadprogress(reader, controller);
+				}
+				load_status.done = true;
+				return Promise.resolve();
+			});
+		}
+		const reader = response.body.getReader();
+		return new Response(new ReadableStream({
+			start: function (controller) {
+				onloadprogress(reader, controller).then(function () {
+					controller.close();
+				});
+			},
+		}), { headers: response.headers });
+	}
+
+	function loadFetch(file, tracker, fileSize, raw) {
+		tracker[file] = {
+			total: fileSize || 0,
+			loaded: 0,
+			done: false,
+		};
+		return localFile(file).then(function (response) {
+			if (!response.ok) {
+				return Promise.reject(new Error(`Failed loading file '${file}'`));
+			}
+			const tr = getTrackedResponse(response, tracker[file]);
+			if (raw) {
+				return Promise.resolve(tr);
+			}
+			return tr.arrayBuffer();
+		});
+	}
+
+	function retry(func, attempts = 1) {
+		function onerror(err) {
+			if (attempts <= 1) {
+				return Promise.reject(err);
+			}
+			return new Promise(function (resolve, reject) {
+				setTimeout(function () {
+					retry(func, attempts - 1).then(resolve).catch(reject);
+				}, 1000);
+			});
+		}
+		return func().catch(onerror);
+	}
+
+	const DOWNLOAD_ATTEMPTS_MAX = 4;
+	const loadingFiles = {};
+	const lastProgress = { loaded: 0, total: 0 };
+	let progressFunc = null;
+
+	const animateProgress = function () {
+		let loaded = 0;
+		let total = 0;
+		let totalIsValid = true;
+		let progressIsFinal = true;
+
+		Object.keys(loadingFiles).forEach(function (file) {
+			const stat = loadingFiles[file];
+			if (!stat.done) {
+				progressIsFinal = false;
+			}
+			if (!totalIsValid || stat.total === 0) {
+				totalIsValid = false;
+				total = 0;
+			} else {
+				total += stat.total;
+			}
+			loaded += stat.loaded;
+		});
+		if (loaded !== lastProgress.loaded || total !== lastProgress.total) {
+			lastProgress.loaded = loaded;
+			lastProgress.total = total;
+			if (typeof progressFunc === 'function') {
+				progressFunc(loaded, total);
+			}
+		}
+		if (!progressIsFinal) {
+			requestAnimationFrame(animateProgress);
+		}
+	};
+
+	this.animateProgress = animateProgress;
+
+	this.setProgressFunc = function (callback) {
+		progressFunc = callback;
+	};
+
+	this.loadPromise = function (file, fileSize, raw = false) {
+		return retry(loadFetch.bind(null, file, loadingFiles, fileSize, raw), DOWNLOAD_ATTEMPTS_MAX);
+	};
+
+	this.preloadedFiles = [];
+	this.preload = function (pathOrBuffer, destPath, fileSize) {
+		let buffer = null;
+		if (typeof pathOrBuffer === 'string') {
+			const me = this;
+			return this.loadPromise(pathOrBuffer, fileSize).then(function (buf) {
+				me.preloadedFiles.push({
+					path: destPath || pathOrBuffer,
+					buffer: buf,
+				});
+				return Promise.resolve();
+			});
+		} else if (pathOrBuffer instanceof ArrayBuffer) {
+			buffer = new Uint8Array(pathOrBuffer);
+		} else if (ArrayBuffer.isView(pathOrBuffer)) {
+			buffer = new Uint8Array(pathOrBuffer.buffer);
+		}
+		if (buffer) {
+			this.preloadedFiles.push({
+				path: destPath,
+				buffer: pathOrBuffer,
+			});
+			return Promise.resolve();
+		}
+		return Promise.reject(new Error('Invalid object for preloading'));
+	};
+};
+
+/**
+ * An object used to configure the Engine instance based on godot export options, and to override those in custom HTML
+ * templates if needed.
+ *
+ * @header Engine configuration
+ * @summary The Engine configuration object. This is just a typedef, create it like a regular object, e.g.:
+ *
+ * ``const MyConfig = { executable: 'godot', unloadAfterInit: false }``
+ *
+ * @typedef {!Object} EngineConfig
+ */
+const EngineConfig = {}; // eslint-disable-line no-unused-vars
+
+/**
+ * @struct
+ * @constructor
+ * @param {?EngineConfig} initConfig
+ * @ignore
+ */
+const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-vars
+	const cfg = /** @lends {InternalConfig.prototype} */ {
+		/**
+		 * Whether to unload the engine automatically after the instance is initialized.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {boolean}
+		 */
+		unloadAfterInit: true,
+		/**
+		 * The HTML DOM Canvas object to use.
+		 *
+		 * By default, the first canvas element in the document will be used is none is specified.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {?HTMLCanvasElement}
+		 */
+		canvas: null,
+		/**
+		 * The name of the WASM file without the extension. (Set by Godot Editor export process).
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {string}
+		 */
+		executable: '',
+		/**
+		 * An alternative name for the game pck to load. The executable name is used otherwise.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {?string}
+		 */
+		mainPack: null,
+		/**
+		 * Specify a language code to select the proper localization for the game.
+		 *
+		 * The browser locale will be used if none is specified. See complete list of
+		 * :ref:`supported locales <doc_locales>`.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @type {?string}
+		 * @default
+		 */
+		locale: null,
+		/**
+		 * The canvas resize policy determines how the canvas should be resized by Godot.
+		 *
+		 * ``0`` means Godot won't do any resizing. This is useful if you want to control the canvas size from
+		 * JavaScript code in your template.
+		 *
+		 * ``1`` means Godot will resize the canvas on start, and when changing window size via engine functions.
+		 *
+		 * ``2`` means Godot will adapt the canvas size to match the whole browser window.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @type {number}
+		 * @default
+		 */
+		canvasResizePolicy: 2,
+		/**
+		 * The arguments to be passed as command line arguments on startup.
+		 *
+		 * See :ref:`command line tutorial <doc_command_line_tutorial>`.
+		 *
+		 * **Note**: :js:meth:`startGame <Engine.prototype.startGame>` will always add the ``--main-pack`` argument.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @type {!Array<string>}
+		 * @default
+		 */
+		args: [],
+		/**
+		 * When enabled, the game canvas will automatically grab the focus when the engine starts.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @type {boolean}
+		 * @default
+		 */
+		focusCanvas: true,
+		/**
+		 * When enabled, this will turn on experimental virtual keyboard support on mobile.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @type {boolean}
+		 * @default
+		 */
+		experimentalVK: false,
+		/**
+		 * The progressive web app service worker to install.
+		 *
+		 * @export
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {string}
+		 */
+		serviceWorker: '',
+		/**
+		 * @ignore
+		 * @export
+		 * @type {!Array<string>}
+		 */
+		persistentPaths: ['/userfs'],
+		/**
+		 * @ignore
+		 * @export
+		 * @type {!Array<string>}
+		 */
+		gdextensionLibs: [],
+		/**
+		 * @ignore
+		 * @export
+		 * @type {!Object<string, number>}
+		 */
+		fileSizes: {},
+		/**
+		 * @ignore
+		 * @export
+		 * @type {number}
+		 */
+		emscriptenPoolSize: 8,
+		/**
+		 * @ignore
+		 * @export
+		 * @type {number}
+		 */
+		godotPoolSize: 4,
+		/**
+		 * A MessagePort used to send debug messages when using protocol messageport://
+		 * @export
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {?MessagePort}
+		 */
+		debugPort: null,
+		/**
+		 * The Process ID assigned to this instance (useful for debugging).
+		 * @memberof EngineConfig
+		 * @export
+		 * @default
+		 * @type {number}
+		 */
+		pid: 0,
+		/**
+		 * A callback function for handling Godot's ``OS.execute`` calls.
+		 *
+		 * This is for example used in the Web Editor template to switch between Project Manager and editor, and for running the game.
+		 *
+		 * @callback EngineConfig.onExecute
+		 * @param {string} path The path that Godot's wants executed.
+		 * @param {!Array<string>} args The arguments of the "command" to execute.
+		 */
+		/**
+		 * @ignore
+		 * @export
+		 * @type {?function(string, !Array<string>):?number}
+		 */
+		onExecute: null,
+		/**
+		 * A callback function for handling Godot's ``OS.kill`` calls.
+		 *
+		 * This is for example used in the Web Editor template to forcefully terminate a running game instance.
+		 *
+		 * @callback EngineConfig.onTerminatePID
+		 * @param {number} pid The Process ID to terminate.
+		 */
+		/**
+		 * @ignore
+		 * @export
+		 * @type {?function(number)}
+		 */
+		onTerminatePID: null,
+		/**
+		 * A callback function for being notified when the Godot instance quits.
+		 *
+		 * **Note**: This function will not be called if the engine crashes or become unresponsive.
+		 *
+		 * @callback EngineConfig.onExit
+		 * @param {number} status_code The status code returned by Godot on exit.
+		 */
+		/**
+		 * @ignore
+		 * @export
+		 * @type {?function(number)}
+		 */
+		onExit: null,
+		/**
+		 * A callback function for displaying download progress.
+		 *
+		 * The function is called once per frame while downloading files, so the usage of ``requestAnimationFrame()``
+		 * is not necessary.
+		 *
+		 * If the callback function receives a total amount of bytes as 0, this means that it is impossible to calculate.
+		 * Possible reasons include:
+		 *
+		 * -  Files are delivered with server-side chunked compression
+		 * -  Files are delivered with server-side compression on Chromium
+		 * -  Not all file downloads have started yet (usually on servers without multi-threading)
+		 *
+		 * @callback EngineConfig.onProgress
+		 * @param {number} current The current amount of downloaded bytes so far.
+		 * @param {number} total The total amount of bytes to be downloaded.
+		 */
+		/**
+		 * @ignore
+		 * @export
+		 * @type {?function(number, number)}
+		 */
+		onProgress: null,
+		/**
+		 * A callback function for handling the standard output stream. This method should usually only be used in debug pages.
+		 *
+		 * By default, ``console.log()`` is used.
+		 *
+		 * @callback EngineConfig.onPrint
+		 * @param {...*} [var_args] A variadic number of arguments to be printed.
+		 */
+		/**
+		 * @ignore
+		 * @export
+		 * @type {?function(...*)}
+		 */
+		onPrint: function () {
+			console.log.apply(console, Array.from(arguments)); // eslint-disable-line no-console
+		},
+		/**
+		 * A callback function for handling the standard error stream. This method should usually only be used in debug pages.
+		 *
+		 * By default, ``console.error()`` is used.
+		 *
+		 * @callback EngineConfig.onPrintError
+		 * @param {...*} [var_args] A variadic number of arguments to be printed as errors.
+		*/
+		/**
+		 * @ignore
+		 * @export
+		 * @type {?function(...*)}
+		 */
+		onPrintError: function (var_args) {
+			console.error.apply(console, Array.from(arguments)); // eslint-disable-line no-console
+		},
+	};
+
+	/**
+	 * @ignore
+	 * @constructor
+	 * @struct
+	 * @param {?EngineConfig} opts
+	 */
+	function Config(opts) {
+		this.update(opts);
+	}
+
+	Config.prototype = cfg;
+
+	/**
+	 * @ignore
+	 * @param {?EngineConfig} opts
+	 */
+	Config.prototype.update = function (opts) {
+		const config = opts || {};
+		const me = this;
+		Object.keys(cfg).forEach((key) => {
+			/**
+			 * @ignore
+			 * @suppress {checkTypes}
+			 */
+			me[key] = typeof (config[key]) === 'undefined' ? me[key] : config[key];
+		});
+	};
+
+	/**
+	 * @ignore
+	 * @param {string} loadPath
+	 * @param {!Response} response
+	 * @return {!Object}
+	 */
+	Config.prototype.getModuleConfig = function (loadPath, response) {
+		let r = response;
+		const gdext = this.gdextensionLibs;
+		return {
+			'print': this.onPrint,
+			'printErr': this.onPrintError,
+			'thisProgram': this.executable,
+			'noExitRuntime': false,
+			'dynamicLibraries': [`${loadPath}.side.wasm`].concat(this.gdextensionLibs),
+			'emscriptenPoolSize': this.emscriptenPoolSize,
+			'instantiateWasm': function (imports, onSuccess) {
+				function done(result) {
+					onSuccess(result['instance'], result['module']);
+				}
+				if (typeof (WebAssembly.instantiateStreaming) !== 'undefined') {
+					WebAssembly.instantiateStreaming(Promise.resolve(r), imports).then(done);
+				} else {
+					r.arrayBuffer().then(function (buffer) {
+						WebAssembly.instantiate(buffer, imports).then(done);
+					});
+				}
+				r = null;
+				return {};
+			},
+			'locateFile': function (path) {
+				if (!path.startsWith('godot.')) {
+					return path;
+				} else if (path.endsWith('.audio.worklet.js')) {
+					return "data:text/javascript;base64,LyoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqLwovKiAgYXVkaW8ud29ya2xldC5qcyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICovCi8qKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKi8KLyogICAgICAgICAgICAgICAgICAgICAgICAgVGhpcyBmaWxlIGlzIHBhcnQgb2Y6ICAgICAgICAgICAgICAgICAgICAgICAgICAqLwovKiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgR09ET1QgRU5HSU5FICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICovCi8qICAgICAgICAgICAgICAgICAgICAgICAgaHR0cHM6Ly9nb2RvdGVuZ2luZS5vcmcgICAgICAgICAgICAgICAgICAgICAgICAgKi8KLyoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqLwovKiBDb3B5cmlnaHQgKGMpIDIwMTQtcHJlc2VudCBHb2RvdCBFbmdpbmUgY29udHJpYnV0b3JzIChzZWUgQVVUSE9SUy5tZCkuICovCi8qIENvcHlyaWdodCAoYykgMjAwNy0yMDE0IEp1YW4gTGluaWV0c2t5LCBBcmllbCBNYW56dXIuICAgICAgICAgICAgICAgICAgKi8KLyogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAqLwovKiBQZXJtaXNzaW9uIGlzIGhlcmVieSBncmFudGVkLCBmcmVlIG9mIGNoYXJnZSwgdG8gYW55IHBlcnNvbiBvYnRhaW5pbmcgICovCi8qIGEgY29weSBvZiB0aGlzIHNvZnR3YXJlIGFuZCBhc3NvY2lhdGVkIGRvY3VtZW50YXRpb24gZmlsZXMgKHRoZSAgICAgICAgKi8KLyogIlNvZnR3YXJlIiksIHRvIGRlYWwgaW4gdGhlIFNvZnR3YXJlIHdpdGhvdXQgcmVzdHJpY3Rpb24sIGluY2x1ZGluZyAgICAqLwovKiB3aXRob3V0IGxpbWl0YXRpb24gdGhlIHJpZ2h0cyB0byB1c2UsIGNvcHksIG1vZGlmeSwgbWVyZ2UsIHB1Ymxpc2gsICAgICovCi8qIGRpc3RyaWJ1dGUsIHN1YmxpY2Vuc2UsIGFuZC9vciBzZWxsIGNvcGllcyBvZiB0aGUgU29mdHdhcmUsIGFuZCB0byAgICAgKi8KLyogcGVybWl0IHBlcnNvbnMgdG8gd2hvbSB0aGUgU29mdHdhcmUgaXMgZnVybmlzaGVkIHRvIGRvIHNvLCBzdWJqZWN0IHRvICAqLwovKiB0aGUgZm9sbG93aW5nIGNvbmRpdGlvbnM6ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICovCi8qICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKi8KLyogVGhlIGFib3ZlIGNvcHlyaWdodCBub3RpY2UgYW5kIHRoaXMgcGVybWlzc2lvbiBub3RpY2Ugc2hhbGwgYmUgICAgICAgICAqLwovKiBpbmNsdWRlZCBpbiBhbGwgY29waWVzIG9yIHN1YnN0YW50aWFsIHBvcnRpb25zIG9mIHRoZSBTb2Z0d2FyZS4gICAgICAgICovCi8qICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKi8KLyogVEhFIFNPRlRXQVJFIElTIFBST1ZJREVEICJBUyBJUyIsIFdJVEhPVVQgV0FSUkFOVFkgT0YgQU5ZIEtJTkQsICAgICAgICAqLwovKiBFWFBSRVNTIE9SIElNUExJRUQsIElOQ0xVRElORyBCVVQgTk9UIExJTUlURUQgVE8gVEhFIFdBUlJBTlRJRVMgT0YgICAgICovCi8qIE1FUkNIQU5UQUJJTElUWSwgRklUTkVTUyBGT1IgQSBQQVJUSUNVTEFSIFBVUlBPU0UgQU5EIE5PTklORlJJTkdFTUVOVC4gKi8KLyogSU4gTk8gRVZFTlQgU0hBTEwgVEhFIEFVVEhPUlMgT1IgQ09QWVJJR0hUIEhPTERFUlMgQkUgTElBQkxFIEZPUiBBTlkgICAqLwovKiBDTEFJTSwgREFNQUdFUyBPUiBPVEhFUiBMSUFCSUxJVFksIFdIRVRIRVIgSU4gQU4gQUNUSU9OIE9GIENPTlRSQUNULCAgICovCi8qIFRPUlQgT1IgT1RIRVJXSVNFLCBBUklTSU5HIEZST00sIE9VVCBPRiBPUiBJTiBDT05ORUNUSU9OIFdJVEggVEhFICAgICAgKi8KLyogU09GVFdBUkUgT1IgVEhFIFVTRSBPUiBPVEhFUiBERUFMSU5HUyBJTiBUSEUgU09GVFdBUkUuICAgICAgICAgICAgICAgICAqLwovKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKiovCgpjbGFzcyBSaW5nQnVmZmVyIHsKCWNvbnN0cnVjdG9yKHBfYnVmZmVyLCBwX3N0YXRlLCBwX3RocmVhZHMpIHsKCQl0aGlzLmJ1ZmZlciA9IHBfYnVmZmVyOwoJCXRoaXMuYXZhaWwgPSBwX3N0YXRlOwoJCXRoaXMudGhyZWFkcyA9IHBfdGhyZWFkczsKCQl0aGlzLnJwb3MgPSAwOwoJCXRoaXMud3BvcyA9IDA7Cgl9CgoJZGF0YV9sZWZ0KCkgewoJCXJldHVybiB0aGlzLnRocmVhZHMgPyBBdG9taWNzLmxvYWQodGhpcy5hdmFpbCwgMCkgOiB0aGlzLmF2YWlsOwoJfQoKCXNwYWNlX2xlZnQoKSB7CgkJcmV0dXJuIHRoaXMuYnVmZmVyLmxlbmd0aCAtIHRoaXMuZGF0YV9sZWZ0KCk7Cgl9CgoJcmVhZChvdXRwdXQpIHsKCQljb25zdCBzaXplID0gdGhpcy5idWZmZXIubGVuZ3RoOwoJCWxldCBmcm9tID0gMDsKCQlsZXQgdG9fd3JpdGUgPSBvdXRwdXQubGVuZ3RoOwoJCWlmICh0aGlzLnJwb3MgKyB0b193cml0ZSA+IHNpemUpIHsKCQkJY29uc3QgaGlnaCA9IHNpemUgLSB0aGlzLnJwb3M7CgkJCW91dHB1dC5zZXQodGhpcy5idWZmZXIuc3ViYXJyYXkodGhpcy5ycG9zLCBzaXplKSk7CgkJCWZyb20gPSBoaWdoOwoJCQl0b193cml0ZSAtPSBoaWdoOwoJCQl0aGlzLnJwb3MgPSAwOwoJCX0KCQlpZiAodG9fd3JpdGUpIHsKCQkJb3V0cHV0LnNldCh0aGlzLmJ1ZmZlci5zdWJhcnJheSh0aGlzLnJwb3MsIHRoaXMucnBvcyArIHRvX3dyaXRlKSwgZnJvbSk7CgkJfQoJCXRoaXMucnBvcyArPSB0b193cml0ZTsKCQlpZiAodGhpcy50aHJlYWRzKSB7CgkJCUF0b21pY3MuYWRkKHRoaXMuYXZhaWwsIDAsIC1vdXRwdXQubGVuZ3RoKTsKCQkJQXRvbWljcy5ub3RpZnkodGhpcy5hdmFpbCwgMCk7CgkJfSBlbHNlIHsKCQkJdGhpcy5hdmFpbCAtPSBvdXRwdXQubGVuZ3RoOwoJCX0KCX0KCgl3cml0ZShwX2J1ZmZlcikgewoJCWNvbnN0IHRvX3dyaXRlID0gcF9idWZmZXIubGVuZ3RoOwoJCWNvbnN0IG13ID0gdGhpcy5idWZmZXIubGVuZ3RoIC0gdGhpcy53cG9zOwoJCWlmIChtdyA+PSB0b193cml0ZSkgewoJCQl0aGlzLmJ1ZmZlci5zZXQocF9idWZmZXIsIHRoaXMud3Bvcyk7CgkJCXRoaXMud3BvcyArPSB0b193cml0ZTsKCQkJaWYgKG13ID09PSB0b193cml0ZSkgewoJCQkJdGhpcy53cG9zID0gMDsKCQkJfQoJCX0gZWxzZSB7CgkJCWNvbnN0IGhpZ2ggPSBwX2J1ZmZlci5zdWJhcnJheSgwLCBtdyk7CgkJCWNvbnN0IGxvdyA9IHBfYnVmZmVyLnN1YmFycmF5KG13KTsKCQkJdGhpcy5idWZmZXIuc2V0KGhpZ2gsIHRoaXMud3Bvcyk7CgkJCXRoaXMuYnVmZmVyLnNldChsb3cpOwoJCQl0aGlzLndwb3MgPSBsb3cubGVuZ3RoOwoJCX0KCQlpZiAodGhpcy50aHJlYWRzKSB7CgkJCUF0b21pY3MuYWRkKHRoaXMuYXZhaWwsIDAsIHRvX3dyaXRlKTsKCQkJQXRvbWljcy5ub3RpZnkodGhpcy5hdmFpbCwgMCk7CgkJfSBlbHNlIHsKCQkJdGhpcy5hdmFpbCArPSB0b193cml0ZTsKCQl9Cgl9Cn0KCmNsYXNzIEdvZG90UHJvY2Vzc29yIGV4dGVuZHMgQXVkaW9Xb3JrbGV0UHJvY2Vzc29yIHsKCWNvbnN0cnVjdG9yKCkgewoJCXN1cGVyKCk7CgkJdGhpcy50aHJlYWRzID0gZmFsc2U7CgkJdGhpcy5ydW5uaW5nID0gdHJ1ZTsKCQl0aGlzLmxvY2sgPSBudWxsOwoJCXRoaXMubm90aWZpZXIgPSBudWxsOwoJCXRoaXMub3V0cHV0ID0gbnVsbDsKCQl0aGlzLm91dHB1dF9idWZmZXIgPSBuZXcgRmxvYXQzMkFycmF5KCk7CgkJdGhpcy5pbnB1dCA9IG51bGw7CgkJdGhpcy5pbnB1dF9idWZmZXIgPSBuZXcgRmxvYXQzMkFycmF5KCk7CgkJdGhpcy5wb3J0Lm9ubWVzc2FnZSA9IChldmVudCkgPT4gewoJCQljb25zdCBjbWQgPSBldmVudC5kYXRhWydjbWQnXTsKCQkJY29uc3QgZGF0YSA9IGV2ZW50LmRhdGFbJ2RhdGEnXTsKCQkJdGhpcy5wYXJzZV9tZXNzYWdlKGNtZCwgZGF0YSk7CgkJfTsKCX0KCglwcm9jZXNzX25vdGlmeSgpIHsKCQlpZiAodGhpcy5ub3RpZmllcikgewoJCQlBdG9taWNzLmFkZCh0aGlzLm5vdGlmaWVyLCAwLCAxKTsKCQkJQXRvbWljcy5ub3RpZnkodGhpcy5ub3RpZmllciwgMCk7CgkJfQoJfQoKCXBhcnNlX21lc3NhZ2UocF9jbWQsIHBfZGF0YSkgewoJCWlmIChwX2NtZCA9PT0gJ3N0YXJ0JyAmJiBwX2RhdGEpIHsKCQkJY29uc3Qgc3RhdGUgPSBwX2RhdGFbMF07CgkJCWxldCBpZHggPSAwOwoJCQl0aGlzLnRocmVhZHMgPSB0cnVlOwoJCQl0aGlzLmxvY2sgPSBzdGF0ZS5zdWJhcnJheShpZHgsICsraWR4KTsKCQkJdGhpcy5ub3RpZmllciA9IHN0YXRlLnN1YmFycmF5KGlkeCwgKytpZHgpOwoJCQljb25zdCBhdmFpbF9pbiA9IHN0YXRlLnN1YmFycmF5KGlkeCwgKytpZHgpOwoJCQljb25zdCBhdmFpbF9vdXQgPSBzdGF0ZS5zdWJhcnJheShpZHgsICsraWR4KTsKCQkJdGhpcy5pbnB1dCA9IG5ldyBSaW5nQnVmZmVyKHBfZGF0YVsxXSwgYXZhaWxfaW4sIHRydWUpOwoJCQl0aGlzLm91dHB1dCA9IG5ldyBSaW5nQnVmZmVyKHBfZGF0YVsyXSwgYXZhaWxfb3V0LCB0cnVlKTsKCQl9IGVsc2UgaWYgKHBfY21kID09PSAnc3RvcCcpIHsKCQkJdGhpcy5ydW5uaW5nID0gZmFsc2U7CgkJCXRoaXMub3V0cHV0ID0gbnVsbDsKCQkJdGhpcy5pbnB1dCA9IG51bGw7CgkJCXRoaXMubG9jayA9IG51bGw7CgkJCXRoaXMubm90aWZpZXIgPSBudWxsOwoJCX0gZWxzZSBpZiAocF9jbWQgPT09ICdzdGFydF9ub3RocmVhZHMnKSB7CgkJCXRoaXMub3V0cHV0ID0gbmV3IFJpbmdCdWZmZXIocF9kYXRhWzBdLCBwX2RhdGFbMF0ubGVuZ3RoLCBmYWxzZSk7CgkJfSBlbHNlIGlmIChwX2NtZCA9PT0gJ2NodW5rJykgewoJCQl0aGlzLm91dHB1dC53cml0ZShwX2RhdGEpOwoJCX0KCX0KCglzdGF0aWMgYXJyYXlfaGFzX2RhdGEoYXJyKSB7CgkJcmV0dXJuIGFyci5sZW5ndGggJiYgYXJyWzBdLmxlbmd0aCAmJiBhcnJbMF1bMF0ubGVuZ3RoOwoJfQoKCXByb2Nlc3MoaW5wdXRzLCBvdXRwdXRzLCBwYXJhbWV0ZXJzKSB7CgkJaWYgKCF0aGlzLnJ1bm5pbmcpIHsKCQkJcmV0dXJuIGZhbHNlOyAvLyBTdG9wIHByb2Nlc3NpbmcuCgkJfQoJCWlmICh0aGlzLm91dHB1dCA9PT0gbnVsbCkgewoJCQlyZXR1cm4gdHJ1ZTsgLy8gTm90IHJlYWR5IHlldCwga2VlcCBwcm9jZXNzaW5nLgoJCX0KCQljb25zdCBwcm9jZXNzX2lucHV0ID0gR29kb3RQcm9jZXNzb3IuYXJyYXlfaGFzX2RhdGEoaW5wdXRzKTsKCQlpZiAocHJvY2Vzc19pbnB1dCkgewoJCQljb25zdCBpbnB1dCA9IGlucHV0c1swXTsKCQkJY29uc3QgY2h1bmsgPSBpbnB1dFswXS5sZW5ndGggKiBpbnB1dC5sZW5ndGg7CgkJCWlmICh0aGlzLmlucHV0X2J1ZmZlci5sZW5ndGggIT09IGNodW5rKSB7CgkJCQl0aGlzLmlucHV0X2J1ZmZlciA9IG5ldyBGbG9hdDMyQXJyYXkoY2h1bmspOwoJCQl9CgkJCWlmICghdGhpcy50aHJlYWRzKSB7CgkJCQlHb2RvdFByb2Nlc3Nvci53cml0ZV9pbnB1dCh0aGlzLmlucHV0X2J1ZmZlciwgaW5wdXQpOwoJCQkJdGhpcy5wb3J0LnBvc3RNZXNzYWdlKHsgJ2NtZCc6ICdpbnB1dCcsICdkYXRhJzogdGhpcy5pbnB1dF9idWZmZXIgfSk7CgkJCX0gZWxzZSBpZiAodGhpcy5pbnB1dC5zcGFjZV9sZWZ0KCkgPj0gY2h1bmspIHsKCQkJCUdvZG90UHJvY2Vzc29yLndyaXRlX2lucHV0KHRoaXMuaW5wdXRfYnVmZmVyLCBpbnB1dCk7CgkJCQl0aGlzLmlucHV0LndyaXRlKHRoaXMuaW5wdXRfYnVmZmVyKTsKCQkJfSBlbHNlIHsKCQkJCS8vIHRoaXMucG9ydC5wb3N0TWVzc2FnZSgnSW5wdXQgYnVmZmVyIGlzIGZ1bGwhIFNraXBwaW5nIGlucHV0IGZyYW1lLicpOyAvLyBVbmNvbW1lbnQgdGhpcyBsaW5lIHRvIGRlYnVnIGlucHV0IGJ1ZmZlci4KCQkJfQoJCX0KCQljb25zdCBwcm9jZXNzX291dHB1dCA9IEdvZG90UHJvY2Vzc29yLmFycmF5X2hhc19kYXRhKG91dHB1dHMpOwoJCWlmIChwcm9jZXNzX291dHB1dCkgewoJCQljb25zdCBvdXRwdXQgPSBvdXRwdXRzWzBdOwoJCQljb25zdCBjaHVuayA9IG91dHB1dFswXS5sZW5ndGggKiBvdXRwdXQubGVuZ3RoOwoJCQlpZiAodGhpcy5vdXRwdXRfYnVmZmVyLmxlbmd0aCAhPT0gY2h1bmspIHsKCQkJCXRoaXMub3V0cHV0X2J1ZmZlciA9IG5ldyBGbG9hdDMyQXJyYXkoY2h1bmspOwoJCQl9CgkJCWlmICh0aGlzLm91dHB1dC5kYXRhX2xlZnQoKSA+PSBjaHVuaykgewoJCQkJdGhpcy5vdXRwdXQucmVhZCh0aGlzLm91dHB1dF9idWZmZXIpOwoJCQkJR29kb3RQcm9jZXNzb3Iud3JpdGVfb3V0cHV0KG91dHB1dCwgdGhpcy5vdXRwdXRfYnVmZmVyKTsKCQkJCWlmICghdGhpcy50aHJlYWRzKSB7CgkJCQkJdGhpcy5wb3J0LnBvc3RNZXNzYWdlKHsgJ2NtZCc6ICdyZWFkJywgJ2RhdGEnOiBjaHVuayB9KTsKCQkJCX0KCQkJfSBlbHNlIHsKCQkJCS8vIHRoaXMucG9ydC5wb3N0TWVzc2FnZSgnT3V0cHV0IGJ1ZmZlciBoYXMgbm90IGVub3VnaCBmcmFtZXMhIFNraXBwaW5nIG91dHB1dCBmcmFtZS4nKTsgLy8gVW5jb21tZW50IHRoaXMgbGluZSB0byBkZWJ1ZyBvdXRwdXQgYnVmZmVyLgoJCQl9CgkJfQoJCXRoaXMucHJvY2Vzc19ub3RpZnkoKTsKCQlyZXR1cm4gdHJ1ZTsKCX0KCglzdGF0aWMgd3JpdGVfb3V0cHV0KGRlc3QsIHNvdXJjZSkgewoJCWNvbnN0IGNoYW5uZWxzID0gZGVzdC5sZW5ndGg7CgkJZm9yIChsZXQgY2ggPSAwOyBjaCA8IGNoYW5uZWxzOyBjaCsrKSB7CgkJCWZvciAobGV0IHNhbXBsZSA9IDA7IHNhbXBsZSA8IGRlc3RbY2hdLmxlbmd0aDsgc2FtcGxlKyspIHsKCQkJCWRlc3RbY2hdW3NhbXBsZV0gPSBzb3VyY2Vbc2FtcGxlICogY2hhbm5lbHMgKyBjaF07CgkJCX0KCQl9Cgl9CgoJc3RhdGljIHdyaXRlX2lucHV0KGRlc3QsIHNvdXJjZSkgewoJCWNvbnN0IGNoYW5uZWxzID0gc291cmNlLmxlbmd0aDsKCQlmb3IgKGxldCBjaCA9IDA7IGNoIDwgY2hhbm5lbHM7IGNoKyspIHsKCQkJZm9yIChsZXQgc2FtcGxlID0gMDsgc2FtcGxlIDwgc291cmNlW2NoXS5sZW5ndGg7IHNhbXBsZSsrKSB7CgkJCQlkZXN0W3NhbXBsZSAqIGNoYW5uZWxzICsgY2hdID0gc291cmNlW2NoXVtzYW1wbGVdOwoJCQl9CgkJfQoJfQp9CgpyZWdpc3RlclByb2Nlc3NvcignZ29kb3QtcHJvY2Vzc29yJywgR29kb3RQcm9jZXNzb3IpOwo=";
+				} else if (path.endsWith('.audio.position.worklet.js')) {
+					return "data:text/javascript;base64,LyoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqLwovKiAgZ29kb3QuYXVkaW8ucG9zaXRpb24ud29ya2xldC5qcyAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICovCi8qKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKi8KLyogICAgICAgICAgICAgICAgICAgICAgICAgVGhpcyBmaWxlIGlzIHBhcnQgb2Y6ICAgICAgICAgICAgICAgICAgICAgICAgICAqLwovKiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgR09ET1QgRU5HSU5FICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICovCi8qICAgICAgICAgICAgICAgICAgICAgICAgaHR0cHM6Ly9nb2RvdGVuZ2luZS5vcmcgICAgICAgICAgICAgICAgICAgICAgICAgKi8KLyoqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqLwovKiBDb3B5cmlnaHQgKGMpIDIwMTQtcHJlc2VudCBHb2RvdCBFbmdpbmUgY29udHJpYnV0b3JzIChzZWUgQVVUSE9SUy5tZCkuICovCi8qIENvcHlyaWdodCAoYykgMjAwNy0yMDE0IEp1YW4gTGluaWV0c2t5LCBBcmllbCBNYW56dXIuICAgICAgICAgICAgICAgICAgKi8KLyogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAqLwovKiBQZXJtaXNzaW9uIGlzIGhlcmVieSBncmFudGVkLCBmcmVlIG9mIGNoYXJnZSwgdG8gYW55IHBlcnNvbiBvYnRhaW5pbmcgICovCi8qIGEgY29weSBvZiB0aGlzIHNvZnR3YXJlIGFuZCBhc3NvY2lhdGVkIGRvY3VtZW50YXRpb24gZmlsZXMgKHRoZSAgICAgICAgKi8KLyogIlNvZnR3YXJlIiksIHRvIGRlYWwgaW4gdGhlIFNvZnR3YXJlIHdpdGhvdXQgcmVzdHJpY3Rpb24sIGluY2x1ZGluZyAgICAqLwovKiB3aXRob3V0IGxpbWl0YXRpb24gdGhlIHJpZ2h0cyB0byB1c2UsIGNvcHksIG1vZGlmeSwgbWVyZ2UsIHB1Ymxpc2gsICAgICovCi8qIGRpc3RyaWJ1dGUsIHN1YmxpY2Vuc2UsIGFuZC9vciBzZWxsIGNvcGllcyBvZiB0aGUgU29mdHdhcmUsIGFuZCB0byAgICAgKi8KLyogcGVybWl0IHBlcnNvbnMgdG8gd2hvbSB0aGUgU29mdHdhcmUgaXMgZnVybmlzaGVkIHRvIGRvIHNvLCBzdWJqZWN0IHRvICAqLwovKiB0aGUgZm9sbG93aW5nIGNvbmRpdGlvbnM6ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICovCi8qICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKi8KLyogVGhlIGFib3ZlIGNvcHlyaWdodCBub3RpY2UgYW5kIHRoaXMgcGVybWlzc2lvbiBub3RpY2Ugc2hhbGwgYmUgICAgICAgICAqLwovKiBpbmNsdWRlZCBpbiBhbGwgY29waWVzIG9yIHN1YnN0YW50aWFsIHBvcnRpb25zIG9mIHRoZSBTb2Z0d2FyZS4gICAgICAgICovCi8qICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKi8KLyogVEhFIFNPRlRXQVJFIElTIFBST1ZJREVEICJBUyBJUyIsIFdJVEhPVVQgV0FSUkFOVFkgT0YgQU5ZIEtJTkQsICAgICAgICAqLwovKiBFWFBSRVNTIE9SIElNUExJRUQsIElOQ0xVRElORyBCVVQgTk9UIExJTUlURUQgVE8gVEhFIFdBUlJBTlRJRVMgT0YgICAgICovCi8qIE1FUkNIQU5UQUJJTElUWSwgRklUTkVTUyBGT1IgQSBQQVJUSUNVTEFSIFBVUlBPU0UgQU5EIE5PTklORlJJTkdFTUVOVC4gKi8KLyogSU4gTk8gRVZFTlQgU0hBTEwgVEhFIEFVVEhPUlMgT1IgQ09QWVJJR0hUIEhPTERFUlMgQkUgTElBQkxFIEZPUiBBTlkgICAqLwovKiBDTEFJTSwgREFNQUdFUyBPUiBPVEhFUiBMSUFCSUxJVFksIFdIRVRIRVIgSU4gQU4gQUNUSU9OIE9GIENPTlRSQUNULCAgICovCi8qIFRPUlQgT1IgT1RIRVJXSVNFLCBBUklTSU5HIEZST00sIE9VVCBPRiBPUiBJTiBDT05ORUNUSU9OIFdJVEggVEhFICAgICAgKi8KLyogU09GVFdBUkUgT1IgVEhFIFVTRSBPUiBPVEhFUiBERUFMSU5HUyBJTiBUSEUgU09GVFdBUkUuICAgICAgICAgICAgICAgICAqLwovKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKiovCgpjbGFzcyBHb2RvdFBvc2l0aW9uUmVwb3J0aW5nUHJvY2Vzc29yIGV4dGVuZHMgQXVkaW9Xb3JrbGV0UHJvY2Vzc29yIHsKCXN0YXRpYyBnZXQgcGFyYW1ldGVyRGVzY3JpcHRvcnMoKSB7CgkJcmV0dXJuIFsKCQkJewoJCQkJbmFtZTogJ2lkJywKCQkJCWRlZmF1bHRWYWx1ZTogMCwKCQkJCW1pblZhbHVlOiAwLAoJCQkJbWF4VmFsdWU6IDE2Nzc3MjE1LAoJCQkJYXV0b21hdGlvblJhdGU6ICdrLXJhdGUnLAoJCQl9LAoJCQl7CgkJCQluYW1lOiAnc2NhbGUnLAoJCQkJZGVmYXVsdFZhbHVlOiAxLAoJCQkJbWluVmFsdWU6IDAsCgkJCQltYXhWYWx1ZTogNCwKCQkJCWF1dG9tYXRpb25SYXRlOiAnay1yYXRlJywKCQkJfSwKCQldOwoJfQoKCXByb2Nlc3MoaW5wdXRzLCBfb3V0cHV0cywgcGFyYW1ldGVycykgewoJCWlmIChpbnB1dHMubGVuZ3RoID4gMCkgewoJCQljb25zdCBpbnB1dCA9IGlucHV0c1swXTsKCQkJaWYgKGlucHV0Lmxlbmd0aCA+IDApIHsKCQkJCWNvbnN0IHNpemUgPSBpbnB1dFswXS5sZW5ndGggKiBwYXJhbWV0ZXJzWydzY2FsZSddWzBdOwoJCQkJdGhpcy5wb3J0LnBvc3RNZXNzYWdlKFtwYXJhbWV0ZXJzWydpZCddWzBdLCBzaXplXSk7CgkJCX0KCQl9CgkJcmV0dXJuIHRydWU7Cgl9Cn0KCnJlZ2lzdGVyUHJvY2Vzc29yKCdnb2RvdC1wb3NpdGlvbi1yZXBvcnRpbmctcHJvY2Vzc29yJywgR29kb3RQb3NpdGlvblJlcG9ydGluZ1Byb2Nlc3Nvcik7Cg==";
+				} else if (path.endsWith('.js')) {
+					return `${loadPath}.js`;
+				} else if (path in gdext) {
+					return path;
+				} else if (path.endsWith('.side.wasm')) {
+					return `${loadPath}.side.wasm`;
+				} else if (path.endsWith('.wasm')) {
+					return `${loadPath}.wasm`;
+				}
+				return path;
+			},
+		};
+	};
+
+	/**
+	 * @ignore
+	 * @param {function()} cleanup
+	 * @return {!Object}
+	 */
+	Config.prototype.getGodotConfig = function (cleanup) {
+		// Try to find a canvas
+		if (!(this.canvas instanceof HTMLCanvasElement)) {
+			const nodes = document.getElementsByTagName('canvas');
+			if (nodes.length && nodes[0] instanceof HTMLCanvasElement) {
+				const first = nodes[0];
+				this.canvas = /** @type {!HTMLCanvasElement} */ (first);
+			}
+			if (!this.canvas) {
+				throw new Error('No canvas found in page');
+			}
+		}
+		// Canvas can grab focus on click, or key events won't work.
+		if (this.canvas.tabIndex < 0) {
+			this.canvas.tabIndex = 0;
+		}
+
+		// Browser locale, or custom one if defined.
+		let locale = this.locale;
+		if (!locale) {
+			locale = navigator.languages ? navigator.languages[0] : navigator.language;
+			locale = locale.split('.')[0];
+		}
+		locale = locale.replace('-', '_');
+		const onExit = this.onExit;
+
+		// Godot configuration.
+		return {
+			'pid': this.pid,
+			'canvas': this.canvas,
+			'canvasResizePolicy': this.canvasResizePolicy,
+			'locale': locale,
+			'virtualKeyboard': this.experimentalVK,
+			'godotPoolSize': this.godotPoolSize,
+			'focusCanvas': this.focusCanvas,
+			'debugPort': this.debugPort,
+			'onExecute': this.onExecute,
+			'onTerminatePID': this.onTerminatePID,
+			'onExit': function (p_code) {
+				cleanup(); // We always need to call the cleanup callback to free memory.
+				if (typeof (onExit) === 'function') {
+					onExit(p_code);
+				}
+			},
+		};
+	};
+	return new Config(initConfig);
+};
+
+/**
+ * Projects exported for the Web expose the :js:class:`Engine` class to the JavaScript environment, that allows
+ * fine control over the engine's start-up process.
+ *
+ * This API is built in an asynchronous manner and requires basic understanding
+ * of `Promises <https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Using_promises>`__.
+ *
+ * @module Engine
+ * @header Web export JavaScript reference
+ */
+const Engine = (function () {
+	const preloader = new Preloader();
+
+	let loadPromise = null;
+	let loadPath = '';
+	let initPromise = null;
+
+	/**
+	 * @classdesc The ``Engine`` class provides methods for loading and starting exported projects on the Web. For default export
+	 * settings, this is already part of the exported HTML page. To understand practical use of the ``Engine`` class,
+	 * see :ref:`Custom HTML page for Web export <doc_customizing_html5_shell>`.
+	 *
+	 * @description Create a new Engine instance with the given configuration.
+	 *
+	 * @global
+	 * @constructor
+	 * @param {?EngineConfig} initConfig The initial config for this instance.
+	 */
+	function Engine(initConfig) { // eslint-disable-line no-shadow
+		this.config = new InternalConfig(initConfig);
+		this.rtenv = null;
+	}
+
+	/**
+	 * Load the engine from the specified base path.
+	 *
+	 * @export
+	 * @param {string} basePath Base path of the engine to load.
+	 * @param {number=} [size=0] The file size if known.
+	 * @return {!Promise} A Promise that resolves once the engine is loaded.
+	 *
+	 * @function Engine.load
+	 */
+	Engine.load = function (basePath, size) {
+		if (loadPromise == null) {
+			loadPath = basePath;
+			loadPromise = preloader.loadPromise(`${loadPath}.wasm`, size, true);
+			requestAnimationFrame(preloader.animateProgress);
+		}
+		return loadPromise;
+	};
+
+	/**
+	 * Unload the engine to free memory.
+	 *
+	 * This method will be called automatically depending on the configuration. See :js:attr:`unloadAfterInit`.
+	 *
+	 * @export
+	 * @function Engine.unload
+	 */
+	Engine.unload = function () {
+		loadPromise = null;
+	};
+
+	/**
+	 * Safe Engine constructor, creates a new prototype for every new instance to avoid prototype pollution.
+	 * @ignore
+	 * @constructor
+	 */
+	function SafeEngine(initConfig) {
+		const proto = /** @lends Engine.prototype */ {
+			/**
+			 * Initialize the engine instance. Optionally, pass the base path to the engine to load it,
+			 * if it hasn't been loaded yet. See :js:meth:`Engine.load`.
+			 *
+			 * @export
+			 * @param {string=} basePath Base path of the engine to load.
+			 * @return {!Promise} A Promise that resolves once the engine is loaded and initialized.
+			 */
+			init: function (basePath) {
+				if (initPromise) {
+					return initPromise;
+				}
+				if (loadPromise == null) {
+					if (!basePath) {
+						initPromise = Promise.reject(new Error('A base path must be provided when calling `init` and the engine is not loaded.'));
+						return initPromise;
+					}
+					Engine.load(basePath, this.config.fileSizes[`${basePath}.wasm`]);
+				}
+				const me = this;
+				function doInit(promise) {
+					// Care! Promise chaining is bogus with old emscripten versions.
+					// This caused a regression with the Mono build (which uses an older emscripten version).
+					// Make sure to test that when refactoring.
+					return new Promise(function (resolve, reject) {
+						promise.then(function (response) {
+							const cloned = new Response(response.clone().body, { 'headers': [['content-type', 'application/wasm']] });
+							Godot(me.config.getModuleConfig(loadPath, cloned)).then(function (module) {
+								const paths = me.config.persistentPaths;
+								module['initFS'](paths).then(function (err) {
+									me.rtenv = module;
+									if (me.config.unloadAfterInit) {
+										Engine.unload();
+									}
+									resolve();
+								});
+							});
+						});
+					});
+				}
+				preloader.setProgressFunc(this.config.onProgress);
+				initPromise = doInit(loadPromise);
+				return initPromise;
+			},
+
+			/**
+			 * Load a file so it is available in the instance's file system once it runs. Must be called **before** starting the
+			 * instance.
+			 *
+			 * If not provided, the ``path`` is derived from the URL of the loaded file.
+			 *
+			 * @param {string|!ArrayBuffer} file The file to preload.
+			 *
+			 * If a ``string`` the file will be loaded from that path.
+			 *
+			 * If an ``ArrayBuffer`` or a view on one, the buffer will used as the content of the file.
+			 *
+			 * @export
+			 * @param {string=} path Path by which the file will be accessible. Required, if ``file`` is not a string.
+			 * @return {!Promise} A Promise that resolves once the file is loaded.
+			 */
+			preloadFile: function (file, path) {
+				const size = typeof (file) == 'string' ? this.config.fileSizes[file] : 0;
+				return preloader.preload(file, path, size);
+			},
+
+			/**
+			 * Start the engine instance using the given override configuration (if any).
+			 * :js:meth:`startGame <Engine.prototype.startGame>` can be used in typical cases instead.
+			 *
+			 * This will initialize the instance if it is not initialized. For manual initialization, see :js:meth:`init <Engine.prototype.init>`.
+			 * The engine must be loaded beforehand.
+			 *
+			 * Fails if a canvas cannot be found on the page, or not specified in the configuration.
+			 *
+			 * @export
+			 * @param {?EngineConfig} override An optional configuration override.
+			 * @return {!Promise} A Promise that resolves once the engine started.
+			 */
+			start: function (override) {
+				this.config.update(override);
+				const me = this;
+				return me.init().then(function () {
+					if (!me.rtenv) {
+						return Promise.reject(new Error('The engine must be initialized before it can be started'));
+					}
+
+					let config = {};
+					try {
+						config = me.config.getGodotConfig(function () {
+							me.rtenv = null;
+						});
+					} catch (e) {
+						return Promise.reject(e);
+					}
+					// Godot configuration.
+					me.rtenv['initConfig'](config);
+
+					// Preload GDExtension libraries.
+					if (me.config.gdextensionLibs.length > 0 && !me.rtenv['loadDynamicLibrary']) {
+						return Promise.reject(new Error('GDExtension libraries are not supported by this engine version. '
+							+ 'Enable "Extensions Support" for your export preset and/or build your custom template with "dlink_enabled=yes".'));
+					}
+					return new Promise(function (resolve, reject) {
+						for (const file of preloader.preloadedFiles) {
+							me.rtenv['copyToFS'](file.path, file.buffer);
+						}
+						preloader.preloadedFiles.length = 0; // Clear memory
+						me.rtenv['callMain'](me.config.args);
+						initPromise = null;
+						me.installServiceWorker();
+						resolve();
+					});
+				});
+			},
+
+			/**
+			 * Start the game instance using the given configuration override (if any).
+			 *
+			 * This will initialize the instance if it is not initialized. For manual initialization, see :js:meth:`init <Engine.prototype.init>`.
+			 *
+			 * This will load the engine if it is not loaded, and preload the main pck.
+			 *
+			 * This method expects the initial config (or the override) to have both the :js:attr:`executable` and :js:attr:`mainPack`
+			 * properties set (normally done by the editor during export).
+			 *
+			 * @export
+			 * @param {?EngineConfig} override An optional configuration override.
+			 * @return {!Promise} A Promise that resolves once the game started.
+			 */
+			startGame: function (override) {
+				this.config.update(override);
+				// Add main-pack argument.
+				const exe = this.config.executable;
+				const pack = this.config.mainPack || `${exe}.pck`;
+				this.config.args = ['--main-pack', pack].concat(this.config.args);
+				// Start and init with execName as loadPath if not inited.
+				const me = this;
+				return Promise.all([
+					this.init(exe),
+					this.preloadFile(pack, pack),
+				]).then(function () {
+					return me.start.apply(me);
+				});
+			},
+
+			/**
+			 * Create a file at the specified ``path`` with the passed as ``buffer`` in the instance's file system.
+			 *
+			 * @export
+			 * @param {string} path The location where the file will be created.
+			 * @param {!ArrayBuffer} buffer The content of the file.
+			 */
+			copyToFS: function (path, buffer) {
+				if (this.rtenv == null) {
+					throw new Error('Engine must be inited before copying files');
+				}
+				this.rtenv['copyToFS'](path, buffer);
+			},
+
+			/**
+			 * Request that the current instance quit.
+			 *
+			 * This is akin the user pressing the close button in the window manager, and will
+			 * have no effect if the engine has crashed, or is stuck in a loop.
+			 *
+			 * @export
+			 */
+			requestQuit: function () {
+				if (this.rtenv) {
+					this.rtenv['request_quit']();
+				}
+			},
+
+			/**
+			 * Forcibly exit the current instance.
+			 *
+			 * This is akin to terminating the process on a regular OS, and *may* be able to terminate
+			 * the engine and free resources even if the engine has crashed, or is stuck in a loop.
+			 *
+			 * @export
+			 */
+			forceQuit: function () {
+				if (this.rtenv) {
+					this.rtenv['force_quit']();
+				}
+			},
+
+			/**
+			 * Editor-Only.
+			 *
+			 * Adds a new EditorDebuggerSession connected via the given port.
+			 *
+			 * @export
+			 * @param {!MessagePort} port The port used for the debugger session.
+			 */
+			addDebuggerSession: function (port) {
+				if (this.rtenv) {
+					this.rtenv['add_debugger_session'](port);
+				}
+			},
+
+			/**
+			 * Install the progressive-web app service worker.
+			 *
+			 * @export
+			 * @return {!Promise} The service worker registration promise.
+			 */
+			installServiceWorker: function () {
+				if (this.config.serviceWorker && 'serviceWorker' in navigator) {
+					try {
+						return navigator.serviceWorker.register(this.config.serviceWorker);
+					} catch (e) {
+						return Promise.reject(e);
+					}
+				}
+				return Promise.resolve();
+			},
+		};
+
+		Engine.prototype = proto;
+		return new Engine(initConfig);
+	}
+
+	// Closure compiler exported static methods.
+	SafeEngine['load'] = Engine.load;
+	SafeEngine['unload'] = Engine.unload;
+
+	// Feature-detection utilities.
+	SafeEngine['isWebGLAvailable'] = Features.isWebGLAvailable;
+	SafeEngine['isFetchAvailable'] = Features.isFetchAvailable;
+	SafeEngine['isSecureContext'] = Features.isSecureContext;
+	SafeEngine['isCrossOriginIsolated'] = Features.isCrossOriginIsolated;
+	SafeEngine['isSharedArrayBufferAvailable'] = Features.isSharedArrayBufferAvailable;
+	SafeEngine['isAudioWorkletAvailable'] = Features.isAudioWorkletAvailable;
+	SafeEngine['getMissingFeatures'] = Features.getMissingFeatures;
+
+	return SafeEngine;
+}());
+if (typeof window !== 'undefined') {
+	window['Engine'] = Engine;
+}
+</script>
+		<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"house","experimentalVK":false,"fileSizes":{"house.pck":1564052,"house.wasm":32012415},"focusCanvas":false,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_THREADS_ENABLED = false;
+const engine = new Engine(GODOT_CONFIG);
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function setStatusNotice(text) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		const lines = text.split('\n');
+		lines.forEach((line) => {
+			statusNotice.appendChild(document.createTextNode(line));
+			statusNotice.appendChild(document.createElement('br'));
+		});
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		if (err instanceof Error) {
+			setStatusNotice(err.message);
+		} else if (typeof err === 'string') {
+			setStatusNotice(err);
+		} else {
+			setStatusNotice('An unknown error occurred.');
+		}
+		setStatusMode('notice');
+		initializing = false;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+
+	if (missing.length !== 0) {
+		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
+			let serviceWorkerRegistrationPromise;
+			try {
+				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
+			} catch (err) {
+				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
+			}
+			// There's a chance that installing the service worker would fix the issue
+			Promise.race([
+				serviceWorkerRegistrationPromise.then((registration) => {
+					if (registration != null) {
+						return Promise.reject(new Error('Service worker already exists.'));
+					}
+					return registration;
+				}).then(() => engine.installServiceWorker()),
+				// For some reason, `getRegistration()` can stall
+				new Promise((resolve) => {
+					setTimeout(() => resolve(), 2000);
+				}),
+			]).then(() => {
+				// Reload if there was no error.
+				window.location.reload();
+			}).catch((err) => {
+				console.error('Error while registering service worker:', err);
+			});
+		} else {
+			// Display the message as usual
+			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
+			displayFailureNotice(missingMsg + missing.join('\n'));
+		}
+	} else {
+		setStatusMode('progress');
+		engine.startGame({
+			'onProgress': function (current, total) {
+				if (current > 0 && total > 0) {
+					statusProgress.value = current;
+					statusProgress.max = total;
+				} else {
+					statusProgress.removeAttribute('value');
+					statusProgress.removeAttribute('max');
+				}
+			},
+		}).then(() => {
+			setStatusMode('hidden');
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>
+

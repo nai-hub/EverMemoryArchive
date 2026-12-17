@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1130" viewBox="0 0 1400 1130" role="img" aria-labelledby="title desc">
+<title id="title">EMA 系统架构建议 · 以对话为中心</title>
+<desc id="desc">消息进入角色会话，结合人格、记忆与局部感知生成回复。必要时经受控工具向唯一世界内核请求操作，凭回执确认结果。生活调度和世界进程独立运行，世界 Agent 可选。</desc>
+<defs>
+<linearGradient id="hero" x2="1" y2="1"><stop stop-color="#103c4e"/><stop offset="1" stop-color="#10595d"/></linearGradient>
+<marker id="arr" markerWidth="8" markerHeight="8" refX="6.8" refY="4" orient="auto-start-reverse"><path d="M0 0L7 4L0 8Z" fill="#597280"/></marker>
+<marker id="gr" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0L7 4L0 8Z" fill="#0a8273"/></marker>
+<style>text{font-family:'Noto Sans CJK SC','Microsoft YaHei',sans-serif} .b{font-weight:700}</style></defs>
+<rect x="0" y="0" width="1400" height="1130" fill="#f3f7f8" rx="0" stroke="none" stroke-width="2" />
+<rect x="48" y="40" width="9" height="91" fill="#088474" rx="4" stroke="none" stroke-width="2" />
+<text x="77" y="80" font-size="44" fill="#143347" text-anchor="start" class="b">EMA 系统架构</text>
+<text x="78" y="125" font-size="25" fill="#445e6d" text-anchor="start" class="">同一个角色跨渠道对话，按需行动，记住确实发生过的事。</text>
+<rect x="1102" y="49" width="250" height="54" fill="#dcefe9" rx="27" stroke="none" stroke-width="2" />
+<text x="1227" y="85" font-size="21" fill="#087565" text-anchor="middle" class="b">设计草案  /  聊天优先</text>
+<text x="228" y="190" font-size="24" fill="#445e6d" text-anchor="middle" class="b">人格与记忆</text>
+<text x="700" y="190" font-size="24" fill="#087565" text-anchor="middle" class="b">一次对话</text>
+<text x="1172" y="190" font-size="24" fill="#445e6d" text-anchor="middle" class="b">行动与世界</text>
+<rect x="465" y="209" width="470" height="694" fill="#dfefeb" rx="28" stroke="none" stroke-width="2" />
+<rect x="486" y="231" width="428" height="130" fill="#ffffff" rx="18" stroke="#b4dacf" stroke-width="2" />
+<text x="700.0" y="277" font-size="28" fill="#087565" text-anchor="middle" class="b">消息接入与会话路由</text>
+<text x="700.0" y="318" font-size="22" fill="#445e6d" text-anchor="middle" class="">Penguin 网页、QQ 等渠道</text>
+<path d="M700 361V425" stroke="#0a8273" stroke-width="4" marker-end="url(#gr)"  fill="none" stroke-linejoin="round"/>
+<rect x="486" y="428" width="428" height="258" fill="url(#hero)" rx="20" stroke="none" stroke-width="2" />
+<text x="700" y="482" font-size="35" fill="#ffffff" text-anchor="middle" class="b">角色 Agent</text>
+<text x="700" y="529" font-size="24" fill="#e4f4f3" text-anchor="middle" class="">理解当前话题、关系与情境</text>
+<text x="700" y="568" font-size="24" fill="#e4f4f3" text-anchor="middle" class="">决定回应、追问或尝试行动</text>
+<rect x="508" y="600" width="384" height="63" fill="#ffffff" rx="12" stroke="none" stroke-width="2" opacity="0.12"/>
+<text x="700" y="641" font-size="23" fill="#c2f5d8" text-anchor="middle" class="b">普通聊天可以直接回应</text>
+<path d="M700 686V749" stroke="#0a8273" stroke-width="4" marker-end="url(#gr)"  fill="none" stroke-linejoin="round"/>
+<rect x="486" y="752" width="428" height="130" fill="#fff" rx="18" stroke="#b4dacf" stroke-width="2" />
+<text x="700.0" y="798" font-size="28" fill="#087565" text-anchor="middle" class="b">回复与投递</text>
+<text x="700.0" y="839" font-size="22" fill="#445e6d" text-anchor="middle" class="">核对事实，按原渠道和对象回复</text>
+<rect x="48" y="232" width="350" height="158" fill="white" rx="18" stroke="#cbd9df" stroke-width="2" />
+<text x="223.0" y="278" font-size="28" fill="#143347" text-anchor="middle" class="b">角色身份与关系</text>
+<text x="223.0" y="319" font-size="22" fill="#445e6d" text-anchor="middle" class="">稳定人格、个人偏好</text>
+<text x="223.0" y="353" font-size="22" fill="#445e6d" text-anchor="middle" class="">关系背景与对话边界</text>
+<rect x="48" y="462" width="350" height="184" fill="white" rx="18" stroke="#cbd9df" stroke-width="2" />
+<text x="223.0" y="508" font-size="28" fill="#143347" text-anchor="middle" class="b">记忆与上下文</text>
+<text x="223.0" y="549" font-size="22" fill="#445e6d" text-anchor="middle" class="">近期对话、相关经历</text>
+<text x="223.0" y="583" font-size="22" fill="#445e6d" text-anchor="middle" class="">未完成的话题与约定</text>
+<text x="223.0" y="617" font-size="22" fill="#445e6d" text-anchor="middle" class="">区分亲历、转述和猜测</text>
+<rect x="48" y="729" width="350" height="154" fill="white" rx="18" stroke="#cbd9df" stroke-width="2" />
+<text x="223.0" y="775" font-size="28" fill="#143347" text-anchor="middle" class="b">异步记忆整理</text>
+<text x="223.0" y="816" font-size="22" fill="#445e6d" text-anchor="middle" class="">提取重要经历与新约定</text>
+<text x="223.0" y="850" font-size="22" fill="#445e6d" text-anchor="middle" class="">确认来源、去重后写入</text>
+<path d="M398 313H442V457H486" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  fill="none" stroke-linejoin="round"/>
+<path d="M398 555H486" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  fill="none" stroke-linejoin="round"/>
+<path d="M486 817H398" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  fill="none" stroke-linejoin="round"/>
+<path d="M223 729V646" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  fill="none" stroke-linejoin="round"/>
+<text x="223" y="695" font-size="19" fill="#445e6d" text-anchor="middle" class="">供以后回忆</text>
+<rect x="1002" y="232" width="350" height="158" fill="white" rx="18" stroke="#cbd9df" stroke-width="2" />
+<text x="1177.0" y="278" font-size="28" fill="#143347" text-anchor="middle" class="b">受控工具</text>
+<text x="1177.0" y="319" font-size="22" fill="#445e6d" text-anchor="middle" class="">观察、移动、拿取、创作</text>
+<text x="1177.0" y="353" font-size="22" fill="#445e6d" text-anchor="middle" class="">校验请求格式和能力范围</text>
+<rect x="1002" y="506" width="350" height="180" fill="#fff6e7" rx="18" stroke="#ebcf9a" stroke-width="2" />
+<text x="1177.0" y="552" font-size="28" fill="#975017" text-anchor="middle" class="b">确定性世界内核</text>
+<text x="1177.0" y="593" font-size="22" fill="#445e6d" text-anchor="middle" class="">唯一写入世界事实</text>
+<text x="1177.0" y="627" font-size="22" fill="#445e6d" text-anchor="middle" class="">校验权限、版本、资源</text>
+<text x="1177.0" y="661" font-size="22" fill="#445e6d" text-anchor="middle" class="">提交结果，返回行动回执</text>
+<path d="M914 465H958V313H1002" stroke="#597280" stroke-width="3" marker-end="url(#arr)" marker-start="url(#arr)" fill="none" stroke-linejoin="round"/>
+<path d="M1032 390V506" stroke="#597280" stroke-width="3" marker-end="url(#arr)" marker-start="url(#arr)" fill="none" stroke-linejoin="round"/>
+<text x="1195" y="439" font-size="20" fill="#445e6d" text-anchor="middle" class="b">操作请求  /  结果回执</text>
+<text x="1195" y="473" font-size="19" fill="#445e6d" text-anchor="middle" class="">失败也可返回角色</text>
+<path d="M1002 615H914" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  fill="none" stroke-linejoin="round"/>
+<text x="958" y="600" font-size="18" fill="#445e6d" text-anchor="middle" class="b">感知</text>
+<rect x="1002" y="729" width="350" height="154" fill="white" rx="18" stroke="#cbd9df" stroke-width="2" />
+<text x="1177.0" y="775" font-size="28" fill="#143347" text-anchor="middle" class="b">世界进程</text>
+<text x="1177.0" y="816" font-size="22" fill="#445e6d" text-anchor="middle" class="">时间、天气、生长与库存</text>
+<text x="1177.0" y="850" font-size="22" fill="#445e6d" text-anchor="middle" class="">按已定义的规则推进</text>
+<path d="M1177 729V686" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  fill="none" stroke-linejoin="round"/>
+<rect x="48" y="935" width="810" height="144" fill="#e7edf2" rx="17" stroke="none" stroke-width="2" />
+<text x="74" y="978" font-size="25" fill="#143347" text-anchor="start" class="b">角色生活调度</text>
+<text x="74" y="1019" font-size="22" fill="#445e6d" text-anchor="start" class="">到期、受阻或出现新线索时，唤醒同一个角色 Agent。</text>
+<text x="74" y="1055" font-size="22" fill="#445e6d" text-anchor="start" class="">与聊天共用预算和行动记录，日常等待不持续调用模型。</text>
+<path d="M442 935V648H486" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  stroke-dasharray="7 7" fill="none" stroke-linejoin="round"/>
+<rect x="890" y="935" width="462" height="144" fill="#fffaf2" rx="17" stroke="#c99e64" stroke-width="2" stroke-dasharray="9 7"/>
+<text x="1121" y="978" font-size="25" fill="#975017" text-anchor="middle" class="b">世界 Agent  ·  可选</text>
+<text x="1121" y="1019" font-size="22" fill="#445e6d" text-anchor="middle" class="">低频提出公共事件与地点变化</text>
+<text x="1121" y="1055" font-size="22" fill="#445e6d" text-anchor="middle" class="">内核按规则审核，提案通过才生效</text>
+<path d="M965 935V666H1002" stroke="#597280" stroke-width="3" marker-end="url(#arr)"  stroke-dasharray="7 7" fill="none" stroke-linejoin="round"/>
+</svg>
