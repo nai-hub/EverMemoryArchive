@@ -1,0 +1,45 @@
+{
+ "hash": "976fcb8c4b8b60fdd85907cf09effa844e902f81d98b3ed458033166af1d784f",
+ "ifaces": {},
+ "types": {},
+ "modules": {
+  "EmaPersonaAoiReiPlugin": {
+   "name": "EmaPersonaAoiReiPlugin",
+   "kind": "module",
+   "requires": {},
+   "provides": {},
+   "contributes": {
+    "PluginLibraryModule.cards": [
+     {
+      "id": "formal-ema-persona-aoi-rei.card",
+      "title": "EMA Persona · Aoi Rei",
+      "titleZh": "EMA 角色卡 · 苍星怜",
+      "descriptionZh": "EMA 内置角色卡：苍星怜（安静陪伴、共同成长的终身 AI 伴侣），通过 contribution 自动注册到 EMA 伴侣工坊。",
+      "shortDescription": "Built-in EMA companion character card: Aoi Rei (苍星怜).",
+      "shortDescriptionZh": "EMA 内置角色卡：苍星怜。",
+      "category": "learning-life",
+      "icon": "avatar.png",
+      "preinstall": false
+     }
+    ],
+    "EmaFormalPlugin.personas": [
+     {
+      "id": "formal-ema-persona-aoi-rei.persona",
+      "personaId": "aoi_rei",
+      "name": "苍星怜",
+      "displayName": "苍星怜",
+      "description": "安静陪伴、共同成长的终身 AI 伴侣。",
+      "packageName": "@local/ema-formal-persona-aoi-rei"
+     }
+    ]
+   },
+   "children": []
+  }
+ },
+ "plugin": {
+  "modules": [
+   "EmaPersonaAoiReiPlugin"
+  ],
+  "replaces": []
+ }
+}

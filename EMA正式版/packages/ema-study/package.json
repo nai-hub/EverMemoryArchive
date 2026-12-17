@@ -1,0 +1,61 @@
+{
+  "name": "@local/ema-study",
+  "version": "0.5.0",
+  "description": "EMA 书房 · 共同听曲、来信与共享世界",
+  "keywords": [
+    "penguin-plugin",
+    "penguinharness",
+    "ema",
+    "evermemoryarchive"
+  ],
+  "author": "Ema Fan Club",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EmaFanClub/EverMemoryArchive.git",
+    "directory": "EMA正式版/packages/ema-study"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "ifaces.json",
+    "dist",
+    "workbenches",
+    "icon.svg",
+    "README.md",
+    "local-gpu.mjs"
+  ],
+  "scripts": {
+    "gen:ifaces": "penguin-gen-ifaces --project tsconfig.json --out ifaces.json",
+    "build": "pnpm run gen:ifaces && tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "peerDependencies": {
+    "@prismshadow/penguin-core": ">=0.2.21"
+  },
+  "peerDependenciesMeta": {
+    "@prismshadow/penguin-core": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@node-llama-cpp/linux-x64-cuda": "3.22.4",
+    "@node-llama-cpp/linux-x64-cuda-ext": "3.22.4",
+    "@prism-shadow/EverMemoryArchive": "workspace:*",
+    "@prismshadow/penguin-core": "^0.2.21",
+    "@sharpee/world-model": "5.8.1",
+    "hono": "^4.13.16",
+    "node-llama-cpp": "3.22.4"
+  }
+}
