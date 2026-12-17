@@ -1108,4 +1108,87 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
     expect(wakeTick.modelCalls).toBe(0);
     expect(wakeTick.snapshot.presence.posture).not.toBe("sleeping");
   });
+
+  it("14) GET /kernel/sleep-schedule reports autonomousSleep: true & needs, and POST { clearOverride: true } / { mode: 'autonomous' } clears overrides", async () => {
+    const app = createEmaFormalRoutes({ dataRoot: root, host });
+
+    const initialGet = await reqJson(app, "GET", "/kernel/sleep-schedule?id=atori");
+    expect(initialGet.status).toBe(200);
+    expect(initialGet.data.ok).toBe(true);
+    expect(initialGet.data.hasExplicitOverride).toBe(false);
+    expect(initialGet.data.autonomousSleep).toBe(true);
+    expect(initialGet.data.needs).toBeDefined();
+    expect(typeof initialGet.data.needs.fatigue).toBe("number");
+
+    const setRes = await reqJson(app, "POST", "/kernel/sleep-schedule", {
+      id: "atori",
+      quietHoursStartMinute: 23 * 60,
+      quietHoursEndMinute: 7 * 60,
+      applyNow: false,
+    });
+    expect(setRes.status).toBe(200);
+    expect(setRes.data.hasExplicitOverride).toBe(true);
+    expect(setRes.data.autonomousSleep).toBe(false);
+
+    const overriddenGet = await reqJson(app, "GET", "/kernel/sleep-schedule?id=atori");
+    expect(overriddenGet.status).toBe(200);
+    expect(overriddenGet.data.hasExplicitOverride).toBe(true);
+    expect(overriddenGet.data.autonomousSleep).toBe(false);
+
+    const clearedRes = await reqJson(app, "POST", "/kernel/sleep-schedule", {
+      id: "atori",
+      clearOverride: true,
+    });
+    expect(clearedRes.status).toBe(200);
+    expect(clearedRes.data.ok).toBe(true);
+    expect(clearedRes.data.hasExplicitOverride).toBe(false);
+    expect(clearedRes.data.autonomousSleep).toBe(true);
+    expect(clearedRes.data.snapshot).toBeDefined();
+
+    const afterClearGet = await reqJson(app, "GET", "/kernel/sleep-schedule?id=atori");
+    expect(afterClearGet.status).toBe(200);
+    expect(afterClearGet.data.hasExplicitOverride).toBe(false);
+    expect(afterClearGet.data.autonomousSleep).toBe(true);
+
+    // Also verify { mode: "autonomous" } clears an explicit override
+    await reqJson(app, "POST", "/kernel/sleep-schedule", {
+      id: "atori",
+      quietHoursStartMinute: 22 * 60,
+      quietHoursEndMinute: 6 * 60,
+      applyNow: false,
+    });
+    const modeRes = await reqJson(app, "POST", "/kernel/sleep-schedule", {
+      id: "atori",
+      mode: "autonomous",
+    });
+    expect(modeRes.status).toBe(200);
+    expect(modeRes.data.hasExplicitOverride).toBe(false);
+    expect(modeRes.data.autonomousSleep).toBe(true);
+  });
+
+  it("15) POST /kernel/life-rhythm { triggerNow: true } delegates to runUnifiedEventDrivenLifeTick when S5 is enabled", async () => {
+    const t0900 = Date.parse("2026-12-18T09:00:00+08:00");
+    vi.setSystemTime(t0900);
+    await generateDailyWorldPlan("atori", {
+      globalCfg,
+      personasDir: globalCfg.personasDir,
+      nowMs: t0900,
+      explicitItems: [
+        { time: "19:00", placeId: "lighthouse-square", actionId: "action:stroll_square", note: "傍晚散步" },
+      ],
+    });
+
+    const app = createEmaFormalRoutes({ dataRoot: root, host });
+    const res = await reqJson(app, "POST", "/kernel/life-rhythm", {
+      id: "atori",
+      triggerNow: true,
+    });
+    expect(res.status).toBe(200);
+    expect(res.data.ok).toBe(true);
+    expect(res.data.stepResult).toBeDefined();
+    expect(res.data.stepResult.ok).toBe(true);
+    expect(res.data.stepResult.tier).toBe("tier2_habit");
+    expect(res.data.stepResult.modelCalls).toBe(0);
+    expect(res.data.snapshot.recentEvents.length).toBeGreaterThanOrEqual(1);
+  });
 });

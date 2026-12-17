@@ -1,6 +1,6 @@
 {
   "name": "@local/ema-formal",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "EMA 正式版伴侣工坊，面向 Penguin 的角色、生活世界和渠道插件。",
   "keywords": [
     "penguin-plugin",
@@ -16,12 +16,12 @@
     "directory": "EMA正式版/packages/use-ema"
   },
   "type": "module",
-  "main": "./dist/server-0.15.0.js",
+  "main": "./dist/server-0.15.1.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "default": "./dist/server-0.15.0.js"
+      "default": "./dist/server-0.15.1.js"
     },
     "./module": {
       "types": "./dist/module.d.ts",

@@ -170,6 +170,7 @@ let dailyJournalSchedulePersonaId: string | null = null;
 let latestOverworld: OverworldPayload | null = null;
 let latestPlacesCatalog: PlacesCatalogPayload | null = null;
 let expandingCatalogSlotId: string | null = null;
+let lifeEngineEnabled = true;
 let selectPersonaHandler: (personaId: string) => void = selectExistingPersona;
 
 const worldStage = new WorldStageController({
@@ -372,6 +373,24 @@ export function clearKernelPersona(): void {
   renderWorldViewPanels(null);
   renderPersonaAdminHeader(null);
   renderOverworldCatalog();
+  lifeEngineEnabled = true;
+  const sleepPill = document.getElementById("kernel-sleep-status");
+  if (sleepPill) {
+    sleepPill.textContent = "读取中…";
+    sleepPill.classList.remove("is-ok", "is-warn");
+  }
+  const clearSleepBtn = document.getElementById("btn-clear-sleep-override") as HTMLButtonElement | null;
+  if (clearSleepBtn) clearSleepBtn.style.display = "none";
+  const lifePill = document.getElementById("kernel-life-rhythm-status");
+  if (lifePill) {
+    lifePill.textContent = "事件驱动运行中（无事件 0 模型调用）";
+    lifePill.classList.remove("is-ok", "is-warn");
+  }
+  const toggleLifeBtn = document.getElementById("btn-toggle-life-engine") as HTMLButtonElement | null;
+  if (toggleLifeBtn) {
+    toggleLifeBtn.textContent = "暂停引擎";
+    toggleLifeBtn.dataset.enabled = "true";
+  }
 }
 
 function scheduleSnapshotRefresh(): void {
@@ -1706,22 +1725,6 @@ function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
     : `<div class="meta-label">暂无已提交事件</div>`;
 }
 
-function minutesToTimeInput(min: number): string {
-  const m = ((Math.round(min) % 1440) + 1440) % 1440;
-  return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
-}
-
-function timeInputToMinutes(val: string, fallback: number): number {
-  const m = /^(\d{1,2}):(\d{2})$/.exec((val || "").trim());
-  if (!m) return fallback;
-  const hh = Number(m[1]);
-  const mm = Number(m[2]);
-  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
-    return fallback;
-  }
-  return hh * 60 + mm;
-}
-
 async function loadDailyPlan(): Promise<void> {
   if (!state.currentId) return;
   const listEl = document.getElementById("kernel-daily-plan-list");
@@ -1799,27 +1802,21 @@ async function loadLifeRhythm(): Promise<void> {
     const res = await kernelFetch<{
       ok?: boolean;
       enabled: boolean;
-      minIntervalMinutes: number;
-      maxIntervalMinutes: number;
+      minIntervalMinutes?: number;
+      maxIntervalMinutes?: number;
       nextLifeStepAtMs?: number | null;
     }>(`/kernel/life-rhythm?id=${encodeURIComponent(state.currentId)}`);
-    const sel = document.getElementById("select-life-rhythm-preset") as HTMLSelectElement | null;
+    lifeEngineEnabled = Boolean(res.enabled);
     const pill = document.getElementById("kernel-life-rhythm-status");
-    if (sel && document.activeElement !== sel) {
-      if (!res.enabled) sel.value = "off";
-      else if (res.maxIntervalMinutes <= 4) sel.value = "2-4";
-      else if (res.maxIntervalMinutes <= 6) sel.value = "3-5";
-      else sel.value = "8-15";
-    }
+    const toggleBtn = document.getElementById("btn-toggle-life-engine") as HTMLButtonElement | null;
     if (pill) {
-      if (!res.enabled) {
-        pill.textContent = "已暂停自动漫步";
-      } else {
-        const nextText = res.nextLifeStepAtMs
-          ? ` · 下次约 ${new Date(res.nextLifeStepAtMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`
-          : "";
-        pill.textContent = `每 ${res.minIntervalMinutes}–${res.maxIntervalMinutes} 分钟自主漫步${nextText}`;
-      }
+      pill.textContent = lifeEngineEnabled ? "事件驱动运行中（无事件 0 模型调用）" : "已暂停";
+      pill.classList.toggle("is-ok", lifeEngineEnabled);
+      pill.classList.toggle("is-warn", !lifeEngineEnabled);
+    }
+    if (toggleBtn) {
+      toggleBtn.textContent = lifeEngineEnabled ? "暂停引擎" : "开启引擎";
+      toggleBtn.dataset.enabled = lifeEngineEnabled ? "true" : "false";
     }
   } catch {
     // non-fatal
@@ -1831,22 +1828,36 @@ async function loadSleepSchedule(): Promise<void> {
   try {
     const res = await kernelFetch<{
       ok?: boolean;
-      quietHoursStartMinute: number;
-      quietHoursEndMinute: number;
-      isInQuietHours: boolean;
-      posture: string;
+      posture?: string;
+      hasExplicitOverride?: boolean;
+      autonomousSleep?: boolean;
+      needs?: KernelNeeds | null;
     }>(`/kernel/sleep-schedule?id=${encodeURIComponent(state.currentId)}`);
-    const startEl = document.getElementById("input-sleep-start") as HTMLInputElement | null;
-    const endEl = document.getElementById("input-sleep-end") as HTMLInputElement | null;
     const pillEl = document.getElementById("kernel-sleep-status");
-    const sStr = minutesToTimeInput(res.quietHoursStartMinute);
-    const eStr = minutesToTimeInput(res.quietHoursEndMinute);
-    if (startEl && document.activeElement !== startEl) startEl.value = sStr;
-    if (endEl && document.activeElement !== endEl) endEl.value = eStr;
+    const clearBtn = document.getElementById("btn-clear-sleep-override") as HTMLButtonElement | null;
+    const hasOverride = res.hasExplicitOverride === true;
+    if (clearBtn) {
+      clearBtn.style.display = hasOverride ? "" : "none";
+    }
     if (pillEl) {
-      pillEl.textContent = res.isInQuietHours
-        ? `${sStr}–${eStr} · 夜间入睡/整理记忆时段`
-        : `${sStr} 入睡 · ${eStr} 起床`;
+      pillEl.classList.toggle("is-warn", hasOverride);
+      pillEl.classList.toggle("is-ok", !hasOverride);
+      if (hasOverride) {
+        pillEl.textContent = "存在固定作息覆盖";
+      } else if (res.posture === "sleeping") {
+        pillEl.textContent = "自主作息中（安睡中）";
+      } else {
+        const fatigue = typeof res.needs?.fatigue === "number" ? clampMetric(res.needs.fatigue) : null;
+        const energyLabel =
+          fatigue === null
+            ? "状态平稳"
+            : fatigue >= 75
+              ? "有些困倦"
+              : fatigue >= 45
+                ? "略感疲乏"
+                : "精力充沛";
+        pillEl.textContent = `自主作息中（清醒 · ${energyLabel}）`;
+      }
     }
   } catch {
     // non-fatal
@@ -3279,41 +3290,6 @@ export function bindKernelControls(onSelectPersona?: (personaId: string) => void
     }
   });
 
-  const applyLifeRhythm = async (triggerNow: boolean) => {
-    if (!state.currentId) {
-      showError("请先创建或选择一位角色");
-      return;
-    }
-    const sel = document.getElementById("select-life-rhythm-preset") as HTMLSelectElement | null;
-    const val = sel?.value || "3-5";
-    const enabled = val !== "off";
-    const [minStr, maxStr] = val === "off" ? ["3", "5"] : val.split("-");
-    try {
-      const res = await kernelFetch<{
-        ok?: boolean;
-        snapshot?: KernelSnapshotPayload["snapshot"];
-        stepResult?: { ok?: boolean; reason?: string };
-      }>("/kernel/life-rhythm", {
-        method: "POST",
-        body: JSON.stringify({
-          id: state.currentId,
-          enabled,
-          minIntervalMinutes: Number(minStr) || 3,
-          maxIntervalMinutes: Number(maxStr) || 5,
-          triggerNow,
-        }),
-      });
-      if (res.snapshot) await loadKernelSnapshot(true);
-      await loadLifeRhythm();
-      if (triggerNow) {
-        showToast(res.stepResult?.ok ? `${currentPersonaDisplayName()} 刚完成了一次自由活动` : `未执行活动：${res.stepResult?.reason || "skipped"}`);
-      } else {
-        showToast(enabled ? `已设置每 ${minStr}–${maxStr} 分钟自主活动` : "已暂停自动漫步");
-      }
-    } catch (err) {
-      showError(`更新自主活动频率失败：${toErrorMessage(err)}`);
-    }
-  };
   document.getElementById("btn-generate-daily-plan")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget as HTMLButtonElement;
     if (!state.currentId) {
@@ -3337,45 +3313,101 @@ export function bindKernelControls(onSelectPersona?: (personaId: string) => void
       btn.textContent = prev;
     }
   });
-  document.getElementById("btn-save-life-rhythm")?.addEventListener("click", () => void applyLifeRhythm(false));
-  document.getElementById("btn-trigger-life-step")?.addEventListener("click", () => void applyLifeRhythm(true));
 
-  document.getElementById("btn-save-sleep-schedule")?.addEventListener("click", async () => {
+  document.getElementById("btn-toggle-life-engine")?.addEventListener("click", async (e) => {
     if (!state.currentId) {
       showError("请先创建或选择一位角色");
       return;
     }
-    const startEl = document.getElementById("input-sleep-start") as HTMLInputElement | null;
-    const endEl = document.getElementById("input-sleep-end") as HTMLInputElement | null;
-    const startMin = timeInputToMinutes(startEl?.value || "23:30", 23 * 60 + 30);
-    const endMin = timeInputToMinutes(endEl?.value || "07:30", 7 * 60 + 30);
+    const btn = e.currentTarget as HTMLButtonElement;
+    const nextEnabled = !lifeEngineEnabled;
+    btn.disabled = true;
     try {
       const res = await kernelFetch<{
         ok?: boolean;
-        isInQuietHours?: boolean;
-        sleepTransition?: { action?: string; dreamTriggered?: boolean } | null;
+        enabled?: boolean;
+        snapshot?: KernelSnapshotPayload["snapshot"];
+      }>("/kernel/life-rhythm", {
+        method: "POST",
+        body: JSON.stringify({
+          id: state.currentId,
+          enabled: nextEnabled,
+          minIntervalMinutes: 3,
+          maxIntervalMinutes: 5,
+        }),
+      });
+      lifeEngineEnabled = typeof res.enabled === "boolean" ? res.enabled : nextEnabled;
+      if (res.snapshot) await loadKernelSnapshot(true);
+      await loadLifeRhythm();
+      showToast(lifeEngineEnabled ? "已开启三层生活引擎" : "已暂停三层生活引擎");
+    } catch (err) {
+      showError(`切换生活引擎失败：${toErrorMessage(err)}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-trigger-life-step")?.addEventListener("click", async (e) => {
+    if (!state.currentId) {
+      showError("请先创建或选择一位角色");
+      return;
+    }
+    const btn = e.currentTarget as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      const res = await kernelFetch<{
+        ok?: boolean;
+        enabled?: boolean;
+        snapshot?: KernelSnapshotPayload["snapshot"];
+        stepResult?: { ok?: boolean; reason?: string };
+      }>("/kernel/life-rhythm", {
+        method: "POST",
+        body: JSON.stringify({
+          id: state.currentId,
+          enabled: lifeEngineEnabled,
+          triggerNow: true,
+        }),
+      });
+      if (typeof res.enabled === "boolean") lifeEngineEnabled = res.enabled;
+      if (res.snapshot) await loadKernelSnapshot(true);
+      await loadLifeRhythm();
+      showToast(
+        res.stepResult?.ok
+          ? `${currentPersonaDisplayName()} 刚推进了一次生活`
+          : `未推进生活：${res.stepResult?.reason || "skipped"}`,
+      );
+    } catch (err) {
+      showError(`推进生活失败：${toErrorMessage(err)}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-clear-sleep-override")?.addEventListener("click", async (e) => {
+    if (!state.currentId) {
+      showError("请先创建或选择一位角色");
+      return;
+    }
+    const btn = e.currentTarget as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      const res = await kernelFetch<{
+        ok?: boolean;
         snapshot?: KernelSnapshotPayload["snapshot"];
       }>("/kernel/sleep-schedule", {
         method: "POST",
         body: JSON.stringify({
           id: state.currentId,
-          quietHoursStartMinute: startMin,
-          quietHoursEndMinute: endMin,
-          applyNow: true,
+          clearOverride: true,
         }),
       });
       if (res.snapshot) await loadKernelSnapshot(true);
       await loadSleepSchedule();
-      const trAction = res.sleepTransition?.action;
-      if (trAction === "entered_sleep" || trAction === "already_sleeping") {
-        showToast(res.sleepTransition?.dreamTriggered ? "已保存作息，已回卧室熄灯入睡并触发记忆整理" : "已保存作息，已回卧室熄灯入睡");
-      } else if (trAction === "woke_up") {
-        showToast("已保存作息，已切换为清晨清醒状态");
-      } else {
-        showToast("已保存作息时间");
-      }
+      showToast("已恢复自主作息节律");
     } catch (err) {
-      showError(`保存作息失败：${toErrorMessage(err)}`);
+      showError(`恢复自主作息失败：${toErrorMessage(err)}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 

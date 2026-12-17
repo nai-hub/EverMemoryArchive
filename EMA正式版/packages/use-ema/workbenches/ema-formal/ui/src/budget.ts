@@ -2,7 +2,6 @@ import {
   apiUrl,
   escapeHtml,
   fmtClock,
-  fmtMinutesToHHMM,
   fmtUsd,
   inputById,
   selectById,
@@ -321,48 +320,93 @@ export async function loadLifeRhythmSummary(): Promise<void> {
   const seq = state.personaRequestSeq;
   gridEl.innerHTML = "";
   if (ticksEl) ticksEl.innerHTML = "";
+  if (!pid) {
+    if (metaEl) metaEl.textContent = "暂未启用";
+    return;
+  }
   if (metaEl) metaEl.textContent = "读取中…";
   try {
-    const res = await fetch(apiUrl("world/activity/status?personaId="+encodeURIComponent(pid)));
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const personas = data?.personas || {};
+    const q = `id=${encodeURIComponent(pid)}`;
+    const [sleepRes, rhythmRes, planRes, activityRes] = await Promise.all([
+      fetch(apiUrl(`kernel/sleep-schedule?${q}`))
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(apiUrl(`kernel/life-rhythm?${q}`))
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(apiUrl(`kernel/daily-plan?${q}`))
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(apiUrl(`world/activity/status?personaId=${encodeURIComponent(pid)}`))
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]);
     if (seq !== state.personaRequestSeq || pid !== state.currentId) return;
-    const p = pid ? personas[pid] : null;
-    if (!p) {
-      if (metaEl) metaEl.textContent = "暂未启用";
-      gridEl.innerHTML = "";
-      if (ticksEl) ticksEl.innerHTML = "";
+    if (!sleepRes && !rhythmRes && !planRes) {
+      if (metaEl) metaEl.textContent = "生活状态暂不可用";
       return;
     }
-    const reasonMap: Record<string, string> = {
-      morning_wake: "明早醒来",
-      open_loop_due: "约定提醒",
-      organic_rhythm: "日常看看",
-      startup_catch_up: "重启后检查",
-      first_run_warmup: "首次问候",
-      self_paced: "自定节奏",
-    };
-    const nextReason = String(p.nextWakeReason || "");
-    const nextStr = p.nextWakeAtMs
-      ? `${fmtClock(p.nextWakeAtMs)}（${reasonMap[nextReason] || nextReason || "排期"}）`
-      : "未安排";
-    const quietStr = p.quietPolicy
-      ? `${fmtMinutesToHHMM(p.quietPolicy.quietHoursStartMinute)} – ${fmtMinutesToHHMM(p.quietPolicy.quietHoursEndMinute)}`
-      : "23:30 – 07:30";
+
+    const p = activityRes?.personas?.[pid] ?? null;
     if (metaEl) {
-      metaEl.textContent = p.pinnedRoute?.label
-        ? `所在群聊：${p.pinnedRoute.label}`
-        : `所在频道：${p.pinnedRoute?.channelId || "未绑定"}`;
+      const metaParts: string[] = [
+        p?.pinnedRoute?.label ? `所在群聊：${p.pinnedRoute.label}` : "三层事件驱动模式",
+      ];
+      if (p && typeof p.personaSentTodayCount === "number") {
+        metaParts.push(`今日主动消息 ${p.personaSentTodayCount} / ${p.quietPolicy?.dailyProactiveCap ?? 4}`);
+      }
+      metaEl.textContent = metaParts.join(" · ");
     }
+
+    const isSleeping = sleepRes?.posture === "sleeping";
+    const fatigue = typeof sleepRes?.needs?.fatigue === "number" ? Number(sleepRes.needs.fatigue) : null;
+    const mood = typeof sleepRes?.needs?.mood === "number" ? Number(sleepRes.needs.mood) : null;
+    const feelingLabel =
+      fatigue !== null && fatigue >= 75
+        ? "有些困倦"
+        : mood !== null && mood >= 85
+          ? "兴致高昂"
+          : "状态平稳";
+    const currentStateVal = sleepRes
+      ? isSleeping
+        ? "安睡中"
+        : `清醒活动中（${feelingLabel}）`
+      : "暂无数据";
+
+    const autonomousSleep = sleepRes
+      ? typeof sleepRes.autonomousSleep === "boolean"
+        ? sleepRes.autonomousSleep
+        : !sleepRes.hasExplicitOverride
+      : null;
+    const sleepModeVal =
+      autonomousSleep === null
+        ? "暂无数据"
+        : autonomousSleep
+          ? "自主节律（随疲劳与心情）"
+          : "固定时段覆盖";
+
+    const engineVal = rhythmRes
+      ? rhythmRes.enabled
+        ? "事件驱动运行中"
+        : "已暂停"
+      : "暂无数据";
+
+    const planItems: Array<{ status?: string }> = Array.isArray(planRes?.plan?.items)
+      ? planRes.plan.items
+      : [];
+    const validPlanItems = planItems.filter((item) => item.status !== "rejected");
+    const donePlanCount = validPlanItems.filter((item) => item.status === "completed").length;
+    const dailyPlanVal = !planRes
+      ? "暂无数据"
+      : validPlanItems.length > 0
+        ? `已完成 ${donePlanCount} / 共 ${validPlanItems.length} 项`
+        : "今日暂无规划";
+
     gridEl.innerHTML = [
-      { label: "下次醒来", val: nextStr },
-      { label: "休息时间", val: quietStr },
-      {
-        label: "今日主动发消息",
-        val: `${p.personaSentTodayCount ?? 0} / ${p.quietPolicy?.dailyProactiveCap ?? 4}`,
-      },
-      { label: "待办 / 日记", val: `${p.openLoopsCount ?? 0} 条 / ${p.journalCount ?? 0} 篇` },
+      { label: "当前状态", val: currentStateVal },
+      { label: "作息方式", val: sleepModeVal },
+      { label: "生活引擎", val: engineVal },
+      { label: "今日日程", val: dailyPlanVal },
     ]
       .map(
         (box) =>
@@ -370,7 +414,7 @@ export async function loadLifeRhythmSummary(): Promise<void> {
       )
       .join("");
 
-    const ticks: Array<Record<string, unknown>> = Array.isArray(p.recentTicks)
+    const ticks: Array<Record<string, unknown>> = Array.isArray(p?.recentTicks)
       ? p.recentTicks.slice(0, 3)
       : [];
     if (ticksEl) {
@@ -407,7 +451,7 @@ export async function loadLifeRhythmSummary(): Promise<void> {
     }
   } catch {
     if (seq !== state.personaRequestSeq || pid !== state.currentId) return;
-    if (metaEl) metaEl.textContent = "作息状态暂不可用";
+    if (metaEl) metaEl.textContent = "生活状态暂不可用";
   }
 }
 

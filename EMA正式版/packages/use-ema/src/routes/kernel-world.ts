@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_QUIET_POLICY,
   EmaBetaWorldKernelStore,
   KILL_SWITCH_KEYS,
   PRESET_UNLOCKABLE_PLACES,
@@ -46,11 +47,13 @@ import {
   executeScheduledDailyStepOrLifeStep,
   generateDailyWorldPlan,
   getLifeRhythmRescheduler,
+  hasExplicitSleepOverride,
   readPersonaLifeRhythmConfig,
   resolveEffectivePersonaSleepPolicy,
   resolveOrPlanDailyJournalTime,
   runAutonomousWorldCycle,
   runToolAutonomousLifeCycle,
+  runUnifiedEventDrivenLifeTick,
   savePersonaLifeRhythmConfig,
   syncActorSleepScheduleTransition,
   triggerDailyJournalShare,
@@ -3152,6 +3155,7 @@ export async function handleKernelWorldRoute(
       policy.quietHoursEndMinute,
     );
     const presence = store.ensurePresence(safePid);
+    const explicitOverride = hasExplicitSleepOverride(safePid, globalCfg);
     return {
       status: 200,
       body: {
@@ -3161,8 +3165,11 @@ export async function handleKernelWorldRoute(
         quietHoursEndMinute: policy.quietHoursEndMinute,
         timeZone: policy.timeZone,
         isInQuietHours,
+        hasExplicitOverride: explicitOverride,
+        autonomousSleep: !explicitOverride,
         posture: presence.posture,
         currentLocationId: presence.currentLocationId,
+        needs: store.getActorNeeds(safePid, nowMs),
         lastSleepDreamDay: store.getMeta(`sleep_dream_day:${safePid}`),
       },
     };
@@ -3176,6 +3183,8 @@ export async function handleKernelWorldRoute(
       quietHoursEndMinute?: number;
       timeZone?: string;
       applyNow?: boolean;
+      clearOverride?: boolean;
+      mode?: string;
     };
     const personaId = resolveTargetPersonaId(body.id || body.personaId, personasDir);
     if (!personaId) {
@@ -3191,6 +3200,31 @@ export async function handleKernelWorldRoute(
           ok: false,
           error: "ACTOR_DISABLED_FAIL_CLOSED",
           reasonCode: "ACTOR_DISABLED_FAIL_CLOSED",
+          snapshot: store.getSnapshot(safePid),
+        },
+      };
+    }
+    if (body.clearOverride === true || body.mode === "autonomous") {
+      store.setMeta(`sleep_schedule:${safePid}`, "");
+      const activeSched = getActiveActivityScheduler(safePid);
+      if (activeSched) {
+        activeSched.updatePolicy(
+          {
+            quietHoursStartMinute: DEFAULT_QUIET_POLICY.quietHoursStartMinute,
+            quietHoursEndMinute: DEFAULT_QUIET_POLICY.quietHoursEndMinute,
+            timeZone: DEFAULT_QUIET_POLICY.timeZone,
+          },
+          { emitTransition: false },
+        );
+      }
+      const explicitOverride = hasExplicitSleepOverride(safePid, globalCfg);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          personaId: safePid,
+          autonomousSleep: !explicitOverride,
+          hasExplicitOverride: explicitOverride,
           snapshot: store.getSnapshot(safePid),
         },
       };
@@ -3257,6 +3291,7 @@ export async function handleKernelWorldRoute(
       }) as unknown as Record<string, unknown>;
     }
 
+    const explicitOverride = hasExplicitSleepOverride(safePid, globalCfg);
     return {
       status: 200,
       body: {
@@ -3266,6 +3301,8 @@ export async function handleKernelWorldRoute(
         quietHoursEndMinute: validated.quietHoursEndMinute,
         timeZone: validated.timeZone,
         isInQuietHours,
+        hasExplicitOverride: explicitOverride,
+        autonomousSleep: !explicitOverride,
         sleepTransition,
         snapshot: store.getSnapshot(safePid),
       },
@@ -3316,14 +3353,38 @@ export async function handleKernelWorldRoute(
 
     let stepResult: Record<string, unknown> | null = null;
     if (body.triggerNow) {
-      const res = executeScheduledDailyStepOrLifeStep(safePid, {
-        globalCfg,
-        personasDir,
-        runtime,
-        nowMs: Date.now(),
-        ignoreQuietHours: true,
-      });
-      stepResult = { ok: res.ok, reason: res.reason, planItemId: res.planItemId, receipt: res.receipt };
+      const s5Enabled =
+        !store.isKillSwitchDisabled("s5_reality_projection") &&
+        !store.isKillSwitchDisabled("s5_item_writes");
+      if (s5Enabled) {
+        const tickRes = await runUnifiedEventDrivenLifeTick(safePid, {
+          globalCfg,
+          personasDir,
+          runtime,
+          host,
+          worldHub: worldHub ?? runtime?.worldHub,
+          nowMs: Date.now(),
+        });
+        stepResult = {
+          ok: tickRes.ok,
+          reason: tickRes.reason,
+          tier: tickRes.tier,
+          modelCalls: tickRes.modelCalls,
+          ...(tickRes.scheduledResult?.planItemId
+            ? { planItemId: tickRes.scheduledResult.planItemId }
+            : {}),
+          ...(tickRes.scheduledResult?.receipt ? { receipt: tickRes.scheduledResult.receipt } : {}),
+        };
+      } else {
+        const res = executeScheduledDailyStepOrLifeStep(safePid, {
+          globalCfg,
+          personasDir,
+          runtime,
+          nowMs: Date.now(),
+          ignoreQuietHours: true,
+        });
+        stepResult = { ok: res.ok, reason: res.reason, planItemId: res.planItemId, receipt: res.receipt };
+      }
     }
 
     const resched = getLifeRhythmRescheduler(safePid);

@@ -67,7 +67,7 @@
         <div class="setting-menu">
           <div class="landscape"><h1>设置</h1></div>
           <button data-open-setting="persona"><i class="glyph heart"></i><span>角色设置<small>基础身份、塑造与训练</small></span></button>
-          <button data-open-setting="kernel"><i class="glyph sun"></i><span>世界管理<small>住宅物资、大世界扩建、作息频率与调试</small></span></button>
+          <button data-open-setting="kernel"><i class="glyph sun"></i><span>世界管理<small>住宅物资、大世界扩建、生活引擎与调试</small></span></button>
           <button data-open-setting="world"><i class="glyph letter"></i><span>外部世界<small>按角色连接 QQ、B 站和其他渠道</small></span></button>
           <button data-open-setting="posting"><i class="glyph crystal"></i><span>朋友圈发布<small>自动发布、时间与手动生成</small></span></button>
           <button data-open-setting="budget"><i class="glyph coin"></i><span>预算<small>模型、零用钱与生图费用</small></span></button>
@@ -218,7 +218,7 @@
           <div id="persona-rhythm-card" class="life-rhythm-card">
             <div class="life-rhythm-head">
               <div>
-                <span class="pane-title">日常作息</span>
+                <span class="pane-title">生活状态与节律</span>
                 <span id="life-rhythm-meta" class="meta-label" style="margin-left: 8px;">加载中...</span>
               </div>
               <button id="btn-refresh-activity" class="btn btn-ghost btn-sm" type="button">刷新</button>
@@ -523,7 +523,7 @@
           <div class="world-view-header">
             <div class="world-view-title-group">
               <h1 class="world-view-title">世界管理</h1>
-              <div class="world-env-meta">住宅物资、大世界扩建、作息频率与内核调试</div>
+              <div class="world-env-meta">住宅物资、大世界扩建、生活引擎与内核调试</div>
             </div>
             <div class="world-header-actions">
               <button id="btn-goto-world-view" class="btn btn-primary btn-sm" type="button">前往「世界」视图查看舞台 →</button>
@@ -691,36 +691,26 @@
                   <div id="kernel-cycle-output" class="kernel-cycle-output"></div>
                 </details>
 
-                <!-- Companion Sleep Schedule & Dream/Memory Sync -->
+                <!-- Companion Autonomous Sleep Rhythm -->
                 <div id="kernel-sleep-schedule-bar" class="kernel-card" style="padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
                   <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                    <span style="font-weight:600; font-size:13px;">🌙 作息与入睡时间</span>
-                    <span id="kernel-sleep-status" class="kernel-status-pill">23:30 入睡 · 07:30 起床</span>
+                    <span style="font-weight:600; font-size:13px;">🌙 自主作息节律</span>
+                    <span id="kernel-sleep-status" class="kernel-status-pill">读取中…</span>
                   </div>
                   <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                    <label class="meta-label" for="input-sleep-start">入睡</label>
-                    <input id="input-sleep-start" type="time" class="field-input field-input-sm" style="width:auto;" value="23:30">
-                    <label class="meta-label" for="input-sleep-end">起床</label>
-                    <input id="input-sleep-end" type="time" class="field-input field-input-sm" style="width:auto;" value="07:30">
-                    <button id="btn-save-sleep-schedule" class="btn btn-secondary btn-sm" type="button">保存作息</button>
+                    <button id="btn-clear-sleep-override" class="btn btn-secondary btn-sm" type="button" style="display:none;">恢复自主作息</button>
                   </div>
                 </div>
 
-                <!-- Autonomous World Life Rhythm Bar -->
+                <!-- Three-Tier Event-Driven Life Engine Bar -->
                 <div id="kernel-life-rhythm-bar" class="kernel-card" style="padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
                   <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                    <span style="font-weight:600; font-size:13px;">🌿 自主活动频率</span>
-                    <span id="kernel-life-rhythm-status" class="kernel-status-pill">每 3–5 分钟自主漫步与互动</span>
+                    <span style="font-weight:600; font-size:13px;">🌿 三层生活引擎</span>
+                    <span id="kernel-life-rhythm-status" class="kernel-status-pill">事件驱动运行中（无事件 0 模型调用）</span>
                   </div>
                   <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                    <select id="select-life-rhythm-preset" class="field-select-sm" aria-label="自主活动频率">
-                      <option value="2-4">活跃（2–4 分钟）</option>
-                      <option value="3-5" selected>标准（3–5 分钟）</option>
-                      <option value="8-15">舒缓（8–15 分钟）</option>
-                      <option value="off">暂停自动漫步</option>
-                    </select>
-                    <button id="btn-save-life-rhythm" class="btn btn-secondary btn-sm" type="button">应用频率</button>
-                    <button id="btn-trigger-life-step" class="btn btn-primary btn-sm" type="button">立即自由活动</button>
+                    <button id="btn-toggle-life-engine" class="btn btn-secondary btn-sm" type="button">暂停引擎</button>
+                    <button id="btn-trigger-life-step" class="btn btn-primary btn-sm" type="button">推进一次生活</button>
                   </div>
                 </div>
 
