@@ -816,9 +816,44 @@ export async function handleKernelWorldRoute(
         (body.proposalId && store.listProposals(safePid).some(p => p.proposalId === body.proposalId && p.suggestedActionId.startsWith("journey:")))) {
       return { status: 403, body: { ok: false, error: "RESERVED_JOURNEY_SCOPE" } };
     }
-    if (/^(observe|reserve|release|take|place|use|acquire|wear|takeoff|craft):/.test(body.actionId.trim()) &&
+    const trimmedActionId = body.actionId.trim();
+    if (/^(observe|reserve|release|take|place|use|acquire|wear|takeoff|craft|goal):/.test(trimmedActionId) &&
         (store.isKillSwitchDisabled("s5_reality_projection") || fs.existsSync(path.join(getAgentStateDir(safePid, globalCfg), ".ema_disabled")))) {
       return { status: 409, body: { ok: false, error: "ITEM_PROJECTION_DISABLED" } };
+    }
+    if (trimmedActionId.startsWith("goal:")) {
+      if (store.isKillSwitchDisabled("s5_item_writes")) {
+        return { status: 409, body: { ok: false, error: "KILL_SWITCH_ACTIVE:s5_item_writes" } };
+      }
+      const goalResult = store.executeGoalIntent({
+        personaId: safePid,
+        actionId: trimmedActionId,
+        opportunityId: typeof body.opportunityId === "string" ? body.opportunityId.trim() : undefined,
+        targetLocationId: body.targetLocationId?.trim() || undefined,
+        goalId: body.goalId?.trim() || undefined,
+        idempotencyKey: body.idempotencyKey.trim(),
+        expectedFactToken: body.expectedFactToken.trim(),
+        expectedGeneration: body.expectedGeneration,
+        note: body.note?.trim() || undefined,
+      });
+      const goalStatus = goalResult.accepted
+        ? 200
+        : goalResult.reasonCode === "FORBIDDEN_PRIVATE_PLACE" ||
+            goalResult.reasonCode === "FORBIDDEN_CONTAINER_ACCESS" ||
+            goalResult.reasonCode === "FORBIDDEN_ITEM_ACCESS" ||
+            goalResult.reasonCode === "FORBIDDEN_ITEM_OWNERSHIP"
+          ? 403
+          : 409;
+      return {
+        status: goalStatus,
+        body: {
+          ok: goalResult.accepted,
+          ...(goalResult.accepted ? {} : { error: goalResult.reasonCode, reasonCode: goalResult.reasonCode }),
+          goalResult,
+          receipt: goalResult,
+          snapshot: store.getSnapshot(safePid),
+        },
+      };
     }
     const receipt = store.submitIntent({
       personaId: safePid,
@@ -921,6 +956,23 @@ export async function handleKernelWorldRoute(
     const offset = Number.isSafeInteger(offsetRaw) ? Math.max(0, offsetRaw!) : 0;
     const items = visible.slice(offset, offset + limit);
     const containers = !placeId || local ? snap.authorizedContainers ?? [] : [];
+    const privatePlaceIds = new Set(
+      (snap.places ?? [])
+        .filter(
+          (pl) =>
+            pl.isPrivate ||
+            pl.placeId === "private-storage" ||
+            (pl.scope === "residence" && Boolean(pl.ownerPersonaId) && pl.ownerPersonaId !== safePid),
+        )
+        .map((pl) => pl.placeId),
+    );
+    const recentExperiences = (snap.recentExperiences ?? [])
+      .filter(
+        (exp) =>
+          (exp.kind === "setback" || exp.kind === "highlight") &&
+          (!exp.placeId || (exp.placeId !== "private-storage" && !privatePlaceIds.has(exp.placeId))),
+      )
+      .map(({ subjectiveNote: _subjectiveNote, ...rest }) => rest);
     return {
       status: 200,
       body: {
@@ -935,6 +987,7 @@ export async function handleKernelWorldRoute(
         observations: snap.itemObservations ?? [],
         worldWeather: snap.worldWeather,
         availableRecipes: snap.availableRecipes ?? [],
+        recentExperiences,
       },
     };
   }

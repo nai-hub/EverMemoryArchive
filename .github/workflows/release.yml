@@ -28,7 +28,7 @@ jobs:
           node-version: 24
 
       - name: Install
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm run setup
 
       - name: Read version from tag
         id: tag
@@ -37,7 +37,7 @@ jobs:
       - name: Verify every package carries the tag version
         run: |
           version="${{ steps.tag.outputs.version }}"
-          for manifest in packages/*/package.json; do
+          for manifest in EMA正式版/packages/*/package.json; do
             declared=$(node -p "require('./' + process.argv[1]).version" "$manifest")
             if [ "$declared" != "$version" ]; then
               echo "$manifest says $declared, tag says $version" >&2
@@ -52,7 +52,7 @@ jobs:
           pnpm test
 
       - name: Pack every package
-        run: pnpm -r exec pnpm pack --pack-destination "$RUNNER_TEMP"
+        run: pnpm -C EMA正式版 -r exec pnpm pack --pack-destination "$RUNNER_TEMP"
 
       - name: Create GitHub release with changelog and tarballs
         env:

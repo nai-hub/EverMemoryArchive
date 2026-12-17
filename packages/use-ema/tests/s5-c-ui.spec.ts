@@ -692,4 +692,103 @@ describe("S5 C03 · read-only authorized projections", () => {
     stage.setLastAction("takeoff:item:wearable:trench-coat");
     expect(stage.behaviorId).toBe("takeoff");
   });
+
+  it("renders recent setback/highlight experiences (filtering thoughts) and activeGoals without numeric or ID leaks", async () => {
+    const now = Date.now();
+    const s = snapshot({
+      places: [
+        { placeId: desk, name: "书房", isPrivate: false },
+        { placeId: "private-vault", name: "隐私储物间", isPrivate: true },
+      ],
+      goals: [
+        {
+          goalId: "goal-salmon-1",
+          title: "去街角小市集买新鲜三文鱼",
+          status: "active",
+          progressCount: 0,
+          targetCount: 1,
+          targetPlaceId: "corner-market",
+          lastFeedback: "兴冲冲去了街角小市集，但今天的三文鱼已经卖完了",
+        },
+        {
+          goalId: "goal-done-1",
+          title: "已完成的心愿不应该出现",
+          status: "completed",
+          progressCount: 1,
+          targetCount: 1,
+        },
+      ],
+      recentExperiences: [
+        {
+          experienceId: "exp_thought_draft",
+          personaId: "a",
+          kind: "thought",
+          placeId: "corner-market",
+          summary: "内心念头：想去街角小市集买三文鱼",
+          subjectiveNote: "secret-subjective-thought",
+          occurredAt: now + 300,
+        },
+        {
+          experienceId: "exp_private_setback",
+          personaId: "a",
+          kind: "setback",
+          placeId: "private-vault",
+          summary: "隐私地点的小遗憾不应该泄露",
+          occurredAt: now + 250,
+        },
+        {
+          experienceId: "exp_highlight_old",
+          personaId: "a",
+          kind: "highlight",
+          placeId: "town-park",
+          summary: "在街角公园吹了会儿晚风",
+          occurredAt: now + 50,
+        },
+        {
+          experienceId: "exp_setback_recent",
+          personaId: "a",
+          kind: "setback",
+          reasonCode: "SOURCE_SOLD_OUT",
+          placeId: "corner-market",
+          summary: "兴冲冲去了街角小市集，但今天的三文鱼已经卖完了",
+          subjectiveNote: "secret-note-hidden",
+          occurredAt: now + 200,
+        },
+        {
+          experienceId: "exp_highlight_recent",
+          personaId: "a",
+          kind: "highlight",
+          placeId: "seaside-cafe",
+          summary: "在海边咖啡馆闻到了刚烤好的肉桂卷香气",
+          occurredAt: now + 150,
+        },
+      ],
+    });
+    s.opportunity.allowedTransitions = [
+      {
+        kind: "goal",
+        actionId: "goal:goal-salmon-1",
+        goalId: "goal-salmon-1",
+        targetLocationId: "corner-market",
+        label: "去「街角小市集」完成：去街角小市集买新鲜三文鱼",
+      },
+    ];
+
+    const rendered = items.itemView(s, "a")!.html;
+    expect(rendered).toContain("在意的事 · 去街角小市集买新鲜三文鱼");
+    expect(rendered).toContain("角色可选：前往达成目标");
+    expect(rendered).toContain("经历 · 兴冲冲去了街角小市集，但今天的三文鱼已经卖完了");
+    expect(rendered).toContain("经历 · 在海边咖啡馆闻到了刚烤好的肉桂卷香气");
+    expect(rendered).not.toContain("在街角公园吹了会儿晚风");
+    expect(rendered).not.toContain("内心念头");
+    expect(rendered).not.toContain("隐私地点的小遗憾");
+    expect(rendered).not.toContain("已完成的心愿不应该出现");
+    expect(rendered).not.toMatch(/goal:|goal-salmon-1|exp_|SOURCE_SOLD_OUT|secret-subjective-thought|secret-note-hidden|0\/1/);
+
+    const { WorldStageController } = await import("../workbenches/ema-beta/ui/src/world-stage.js");
+    const stage = new WorldStageController({ onInteractObject: vi.fn(), onMoveTo: vi.fn() }) as any;
+    stage.setSnapshot(s);
+    stage.setLastAction("goal:goal-salmon-1");
+    expect(stage.behaviorId).toBe("goal");
+  });
 });

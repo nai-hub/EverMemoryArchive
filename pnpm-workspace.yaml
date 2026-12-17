@@ -1,5 +1,5 @@
 packages:
-  - "packages/*"
+  - "."  # Root commands delegate to EMA正式版. The original packages are frozen.
 
 allowBuilds:
   '@google/genai': true

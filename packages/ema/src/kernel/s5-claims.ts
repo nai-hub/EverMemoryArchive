@@ -518,6 +518,7 @@ export interface ValidateOutboundRealityClaimsInput {
       kind?: string;
       summary?: string;
       locationId?: string;
+      factToken?: string;
       occurredAt?: number;
     }>;
     todayEvents?: ReadonlyArray<{
@@ -525,6 +526,7 @@ export interface ValidateOutboundRealityClaimsInput {
       kind?: string;
       summary?: string;
       locationId?: string;
+      factToken?: string;
       occurredAt?: number;
     }>;
     objects?: ReadonlyArray<{
@@ -572,7 +574,27 @@ export interface ValidateOutboundRealityClaimsInput {
       isRainy: boolean;
       isChilly: boolean;
     };
+    recentExperiences?: ReadonlyArray<{
+      experienceId?: string;
+      kind: "setback" | "thought" | "highlight";
+      reasonCode?: string;
+      placeId?: string;
+      sourceEventId?: string;
+      summary: string;
+      subjectiveNote?: string;
+      occurredAt?: number;
+    }>;
   };
+  recentExperiences?: ReadonlyArray<{
+    experienceId?: string;
+    kind: "setback" | "thought" | "highlight";
+    reasonCode?: string;
+    placeId?: string;
+    sourceEventId?: string;
+    summary: string;
+    subjectiveNote?: string;
+    occurredAt?: number;
+  }>;
   nowMs?: number;
   todayPlanItems?: ReadonlyArray<{
     itemId?: string;
@@ -580,6 +602,7 @@ export interface ValidateOutboundRealityClaimsInput {
     actionId?: string;
     note?: string;
     status?: string;
+    receiptFactToken?: string;
   }>;
   // Internal, actor-authorized facts only; never populated from a model or request body.
   readingFacts?: ReadonlyArray<{ itemId: string; title: string; day: "today" | "yesterday" | "earlier"; current: boolean }>;
@@ -1100,6 +1123,11 @@ export function validateOutboundRealityClaims(
   const placeItems = input.snapshot?.placeItems ?? [];
   const hasExplicitWornSnapshot = Array.isArray(input.snapshot?.wornItems);
   const evalNowMs = input.nowMs ?? Date.now();
+  // Subjective thoughts ("thought") are NEVER factual evidence and MUST NOT ground any claim.
+  const factualExperiences = [
+    ...(input.snapshot?.recentExperiences ?? []),
+    ...(input.recentExperiences ?? []),
+  ].filter((exp) => exp && (exp.kind === "setback" || exp.kind === "highlight"));
 
   const clauses = splitClauses(segments);
   const violations: ClaimValidationViolation[] = [];
@@ -1143,10 +1171,46 @@ export function validateOutboundRealityClaims(
         return true;
       }
     }
+    for (const plan of planItems) {
+      if (plan.status === "completed" && plan.receiptFactToken && plan.placeId) {
+        const matchedEv = recentEvents.find(
+          (ev) => ev.factToken && ev.factToken === plan.receiptFactToken,
+        );
+        if (matchedEv) {
+          const names = authorized.placeIdToNames.get(plan.placeId) ?? [plan.placeId];
+          if (names.some((n) => n.includes(placeCandidate) || placeCandidate.includes(n))) {
+            return true;
+          }
+        }
+      }
+    }
+    for (const exp of factualExperiences) {
+      const sum = exp.summary || "";
+      const locNames = exp.placeId
+        ? authorized.placeIdToNames.get(exp.placeId) ?? [exp.placeId]
+        : [];
+      if (
+        sum.includes(placeCandidate) ||
+        locNames.some((n) => n.includes(placeCandidate) || placeCandidate.includes(n))
+      ) {
+        return true;
+      }
+    }
     return false;
   };
 
   const hasAnyCommittedMovementOrActivity = (allowRecent: boolean): boolean => {
+    for (const plan of planItems) {
+      if (
+        plan.status === "completed" &&
+        plan.receiptFactToken &&
+        plan.actionId !== "action:rest" &&
+        plan.actionId !== "action:no_action" &&
+        recentEvents.some((ev) => ev.factToken && ev.factToken === plan.receiptFactToken)
+      ) {
+        return true;
+      }
+    }
     if (
       committedTurnEvidences.some(
         (ev) =>
@@ -1826,16 +1890,60 @@ export function validateOutboundRealityClaims(
       }
     }
 
+    if (!actionOrItemFlagged && !/[？?]$|(?:吗|么|没有)[呀呢啊]?$/.test(clause)) {
+      const rainWetMatch = /(?:淋湿了?|湿透了|淋了雨)/.exec(clause);
+      if (
+        rainWetMatch &&
+        !/(?:怕|担心|别|不要|如果|要是|差点|险些)/.test(clause.slice(0, rainWetMatch.index + 2))
+      ) {
+        const claim: UtteranceClaim = {
+          kind: "action_completed",
+          textSpan: rawClause,
+          targetRef: "rain_wet",
+          tense: "past",
+        };
+        claimsChecked.push(claim);
+        const allEvents = isPastDay ? [...todayEvents, ...recentEvents] : todayEvents;
+        const rainGrounded =
+          input.snapshot?.worldWeather?.isRainy === true ||
+          factualExperiences.some(
+            (exp) =>
+              exp.reasonCode === "OUTING_RAIN_NO_UMBRELLA" ||
+              exp.reasonCode === "RAIN_NO_UMBRELLA" ||
+              exp.reasonCode === "RAIN_UMBRELLA_CLOSED" ||
+              /(?:淋湿|没撑伞|没带伞|下雨)/.test(exp.summary || ""),
+          ) ||
+          allEvents.some((ev) => /(?:没带雨伞|还没撑开|淋湿|下雨)/.test(ev.summary || ""));
+        if (!rainGrounded) {
+          violations.push({
+            reasonCode: "CLAIM_UNGROUNDED_ACTION_OR_ITEM",
+            claim,
+            detail: "缺少真实雨天出行或淋雨经历实证",
+          });
+          actionOrItemFlagged = true;
+        }
+      }
+    }
+
     // 3. Departure / on-the-way / arrival / current-location / completed travel claims
     if (!actionOrItemFlagged && !placeFlaggedInClause) {
       // 3a. Destination-oriented travel/presence claims
       const destMotionRe =
         /(?:去了|刚去|刚刚去|已经去|到达|抵达|已到|刚到|逛了|回到了?|正前往|正在去|赶往|已经在|现在在|刚在|刚才在)\s*([^\s，。！？；,!?\n]{2,14})/;
+      const goPlaceLeRe =
+        /(?:^|[，,；;。！？\s]|今天|刚才|刚刚|顺便|早上|上午|下午|晚上|我|已经)去([^\s，。！？；,!?\n]{2,14})了(?:$|[，,；;。！？\s])/;
       const destMatch = destMotionRe.exec(clause);
-      if (destMatch) {
-        const rawPlace = cleanExtractedPlace(destMatch[1] || "");
+      const goLeMatch = !destMatch ? goPlaceLeRe.exec(clause) : null;
+      const goLePrefixOk =
+        !goLeMatch ||
+        !/(?:想|打算|准备|要|可以|能|没|别|不要|你|他|她)$/.test(
+          clause.slice(0, goLeMatch.index + (goLeMatch[0].startsWith("去") ? 0 : 1)),
+        );
+      const activeDestMatch = destMatch ?? (goLeMatch && goLePrefixOk ? goLeMatch : null);
+      if (activeDestMatch) {
+        const rawPlace = cleanExtractedPlace(activeDestMatch[1] || "");
         if (rawPlace && isKnownPlaceName(rawPlace, authorized) && !GENERIC_NON_PLACE_WORDS.has(rawPlace)) {
-          const isCurrentLocClaim = /(?:已经在|现在在|到达|抵达|已到|刚到)/.test(destMatch[0]);
+          const isCurrentLocClaim = /(?:已经在|现在在|到达|抵达|已到|刚到)/.test(activeDestMatch[0]);
           const claim: UtteranceClaim = {
             kind: isCurrentLocClaim ? "arrived" : "departed",
             textSpan: rawClause,
@@ -1845,10 +1953,10 @@ export function validateOutboundRealityClaims(
           claimsChecked.push(claim);
           const grounded =
             hasGroundedEventForPlace(rawPlace, isPastDay) ||
-            (/(?:已经在|现在在)/.test(destMatch[0]) && isAtCurrentLocation(rawPlace)) ||
+            (/(?:已经在|现在在)/.test(activeDestMatch[0]) && isAtCurrentLocation(rawPlace)) ||
             (input.mode === "proactive" &&
               !isCurrentLocClaim &&
-              !/(?:正前往|正在去|赶往)/.test(destMatch[0]) &&
+              !/(?:正前往|正在去|赶往)/.test(activeDestMatch[0]) &&
               hasAnyCommittedMovementOrActivity(isPastDay));
           if (!grounded) {
             violations.push({

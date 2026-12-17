@@ -43,10 +43,39 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { getLocalTimeParts } from "../activities/quiet-policy.js";
 import type { CommitmentSpec, EffectEvidence } from "./s5-claims.js";
+import {
+  MAX_EXPOSED_GOAL_OPTIONS,
+  executeGoalIntentInStore,
+  findShortestPublicPath,
+  listRecentActorExperiencesInDb,
+  markExperiencesSharedInDb,
+  recordActorExperienceInDb,
+  syncDerivedGoals,
+  type ActorExperienceKind,
+  type ActorExperienceRecord,
+  type ExecuteGoalIntentInput,
+  type ExecuteGoalIntentResult,
+  type ExperienceShareChannel,
+  type ListActorExperiencesOptions,
+  type RecordActorExperienceInput,
+  type SyncDerivedGoalsInput,
+  type SyncDerivedGoalsResult,
+} from "./s5-intent-goals.js";
+export type {
+  ActorExperienceKind,
+  ActorExperienceRecord,
+  ExecuteGoalIntentInput,
+  ExecuteGoalIntentResult,
+  ExperienceShareChannel,
+  ListActorExperiencesOptions,
+  RecordActorExperienceInput,
+  SyncDerivedGoalsInput,
+  SyncDerivedGoalsResult,
+} from "./s5-intent-goals.js";
 
 export type EpistemicStatus = "observed" | "reported" | "unknown";
 export type ActorPosture = "idle" | "reading" | "resting" | "walking" | "organizing" | "sleeping";
-export type GoalStatus = "active" | "paused" | "achieved" | "abandoned";
+export type GoalStatus = "active" | "paused" | "achieved" | "completed" | "abandoned";
 export type ProposalStatus = "pending" | "accepted" | "rejected" | "rescheduled";
 export type ActivityStatus = "planned" | "completed" | "partial" | "cancelled" | "needs_attention";
 export type GuardAttemptStatus = "leased" | "completed" | "failed" | "delivery_unknown";
@@ -759,8 +788,10 @@ export interface AllowedTransition {
     | "acquire"
     | "wear"
     | "takeoff"
-    | "craft";
+    | "craft"
+    | "goal";
   label: string;
+  goalId?: string;
   targetLocationId?: string;
   targetObjectId?: string;
   targetItemId?: string;
@@ -796,6 +827,11 @@ export interface KernelGoal {
   status: GoalStatus;
   progressCount: number;
   targetCount: number;
+  sourceRef?: string;
+  targetPlaceId?: string;
+  targetActionId?: string;
+  targetItemId?: string;
+  lastFeedback?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -963,6 +999,7 @@ export interface KernelSnapshot {
   worldWeather?: WorldWeatherProjection;
   wornItems?: WorldItemProjection[];
   availableRecipes?: RecipeStatusProjection[];
+  recentExperiences?: ActorExperienceRecord[];
 }
 
 export const DEFAULT_WORLD_REGIONS: WorldRegion[] = [
@@ -1861,6 +1898,11 @@ export class EmaBetaWorldKernelStore {
     }
     this.ensureColumnExists("world_objects", "migrated_item_id", "TEXT");
     this.ensureColumnExists("world_objects", "projection_only", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumnExists("s3_goals", "source_ref", "TEXT");
+    this.ensureColumnExists("s3_goals", "target_place_id", "TEXT");
+    this.ensureColumnExists("s3_goals", "target_action_id", "TEXT");
+    this.ensureColumnExists("s3_goals", "target_item_id", "TEXT");
+    this.ensureColumnExists("s3_goals", "last_feedback", "TEXT");
     this.seedDefaultRegions();
     this.seedDefaultSlots();
     this.seedDefaultPlaces();
@@ -1984,6 +2026,22 @@ export class EmaBetaWorldKernelStore {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS actor_experiences (
+        experience_id TEXT PRIMARY KEY,
+        persona_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('setback','thought','highlight')),
+        reason_code TEXT,
+        place_id TEXT,
+        source_event_id TEXT,
+        summary TEXT NOT NULL,
+        subjective_note TEXT,
+        occurred_at INTEGER NOT NULL,
+        shared_in_chat INTEGER NOT NULL DEFAULT 0,
+        shared_proactively INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_actor_experiences_persona_time
+        ON actor_experiences(persona_id, occurred_at DESC);
 
       CREATE TABLE IF NOT EXISTS s3_proposals (
         proposal_id TEXT PRIMARY KEY,
@@ -6656,12 +6714,23 @@ export class EmaBetaWorldKernelStore {
     title: string;
     category?: string;
     targetCount?: number;
+    sourceRef?: string;
+    targetPlaceId?: string;
+    targetActionId?: string;
+    targetItemId?: string;
+    lastFeedback?: string;
+    nowMs?: number;
   }): KernelGoal {
     const title = input.title.trim();
     if (!title) throw new Error("Goal title is required.");
     return this.runInTx(() => {
       const presence = this.ensurePresence(input.personaId);
-      const now = Date.now();
+      const now = input.nowMs ?? Date.now();
+      const sourceRef = input.sourceRef?.trim() || undefined;
+      const targetPlaceId = input.targetPlaceId?.trim() || undefined;
+      const targetActionId = input.targetActionId?.trim() || undefined;
+      const targetItemId = input.targetItemId?.trim() || undefined;
+      const lastFeedback = input.lastFeedback?.trim() || undefined;
       const goal: KernelGoal = {
         goalId: newToken("goal"),
         personaId: input.personaId,
@@ -6670,13 +6739,21 @@ export class EmaBetaWorldKernelStore {
         status: "active",
         progressCount: 0,
         targetCount: Math.max(1, Math.min(30, input.targetCount ?? 3)),
+        ...(sourceRef ? { sourceRef } : {}),
+        ...(targetPlaceId ? { targetPlaceId } : {}),
+        ...(targetActionId ? { targetActionId } : {}),
+        ...(targetItemId ? { targetItemId } : {}),
+        ...(lastFeedback ? { lastFeedback } : {}),
         createdAt: now,
         updatedAt: now,
       };
       this.db
         .prepare(
-          `INSERT INTO s3_goals (goal_id, persona_id, title, category, status, progress_count, target_count, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO s3_goals (
+             goal_id, persona_id, title, category, status, progress_count, target_count,
+             source_ref, target_place_id, target_action_id, target_item_id, last_feedback,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           goal.goalId,
@@ -6686,6 +6763,11 @@ export class EmaBetaWorldKernelStore {
           goal.status,
           goal.progressCount,
           goal.targetCount,
+          sourceRef ?? null,
+          targetPlaceId ?? null,
+          targetActionId ?? null,
+          targetItemId ?? null,
+          lastFeedback ?? null,
           goal.createdAt,
           goal.updatedAt,
         );
@@ -6728,9 +6810,45 @@ export class EmaBetaWorldKernelStore {
       status: String(r.status) as GoalStatus,
       progressCount: Number(r.progress_count),
       targetCount: Number(r.target_count),
+      ...(r.source_ref ? { sourceRef: String(r.source_ref) } : {}),
+      ...(r.target_place_id ? { targetPlaceId: String(r.target_place_id) } : {}),
+      ...(r.target_action_id ? { targetActionId: String(r.target_action_id) } : {}),
+      ...(r.target_item_id ? { targetItemId: String(r.target_item_id) } : {}),
+      ...(r.last_feedback ? { lastFeedback: String(r.last_feedback) } : {}),
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
     };
+  }
+
+  recordActorExperience(input: RecordActorExperienceInput): ActorExperienceRecord | null {
+    return this.runInTx(() => recordActorExperienceInDb(this.db, input));
+  }
+
+  listRecentActorExperiences(
+    personaId: string,
+    options?: ListActorExperiencesOptions,
+  ): ActorExperienceRecord[] {
+    return listRecentActorExperiencesInDb(this.db, personaId, options);
+  }
+
+  markExperiencesShared(
+    personaId: string,
+    ids: ReadonlyArray<string>,
+    channel: ExperienceShareChannel,
+  ): number {
+    return this.runInTx(() => markExperiencesSharedInDb(this.db, personaId, ids, channel));
+  }
+
+  syncDerivedGoals(
+    personaId: string,
+    input?: SyncDerivedGoalsInput,
+    nowMs?: number,
+  ): SyncDerivedGoalsResult {
+    return this.runInTx(() => syncDerivedGoals(this.db, this, personaId, input, nowMs));
+  }
+
+  executeGoalIntent(input: ExecuteGoalIntentInput): ExecuteGoalIntentResult {
+    return executeGoalIntentInStore(this.db, this, input, { stableDigest });
   }
 
   createProposal(input: {
@@ -7163,12 +7281,45 @@ export class EmaBetaWorldKernelStore {
       });
     }
 
+    const goals = this.listGoals(personaId).filter((g) => g.status === "active");
+    const boundGoals = goals.filter((g) => Boolean(g.targetPlaceId));
+    if (boundGoals.length > 0) {
+      const authorizedPlaces = this.listPlaces({ personaId });
+      const placeMap = new Map(authorizedPlaces.map((p) => [p.placeId, p]));
+      let exposedGoalCount = 0;
+      for (const g of boundGoals) {
+        if (exposedGoalCount >= MAX_EXPOSED_GOAL_OPTIONS) break;
+        const targetPlaceId = g.targetPlaceId!;
+        const targetPlace = placeMap.get(targetPlaceId);
+        if (!targetPlace || targetPlace.isPrivate) continue;
+        const atTarget = presence.currentLocationId === targetPlaceId;
+        if (atTarget) {
+          if (!g.targetActionId) continue;
+          if (!allowed.some((t) => t.actionId === g.targetActionId)) continue;
+        } else {
+          const path = findShortestPublicPath(
+            authorizedPlaces,
+            presence.currentLocationId,
+            targetPlaceId,
+          );
+          if (!path) continue;
+        }
+        allowed.push({
+          actionId: `goal:${g.goalId}`,
+          kind: "goal",
+          label: `去「${targetPlace.name}」完成：${g.title}`,
+          targetLocationId: targetPlace.placeId,
+          goalId: g.goalId,
+          ...(g.targetItemId ? { targetItemId: g.targetItemId } : {}),
+        });
+        exposedGoalCount += 1;
+      }
+    }
+
     allowed.push(
       { actionId: "action:rest", kind: "rest", label: "保持当前位置小憩" },
       { actionId: "action:no_action", kind: "no_action", label: "暂不行动（无替代活动）" },
     );
-
-    const goals = this.listGoals(personaId).filter((g) => g.status === "active");
     const proposals = this.visibleProposals(personaId).filter((p) => p.status === "pending");
 
     return {
@@ -10617,6 +10768,8 @@ export class EmaBetaWorldKernelStore {
       readingContext = { lit, ...(progressText ? { progressText } : {}) };
     }
 
+    const recentExperiences = this.listRecentActorExperiences(personaId, { limit: 15 });
+
     return {
       places,
       minimapLayout,
@@ -10643,6 +10796,7 @@ export class EmaBetaWorldKernelStore {
       explorationProgress,
       regionAffinities,
       worldWeather,
+      recentExperiences,
       ...(readingContext ? { readingContext } : {}),
       ...(projectItems ? { heldItems, wornItems, placeItems, authorizedContainers, itemObservations, placeSources, availableRecipes } : {}),
     };
@@ -10689,6 +10843,32 @@ export class EmaBetaWorldKernelStore {
       .filter((g) => g.status === "active")
       .slice(0, 5)
       .map((g) => `${g.title} (${g.progressCount}/${g.targetCount})`)
+      .join("；");
+    const activePersonalGoalsText = snap.goals
+      .filter((g) => g.status === "active")
+      .slice(0, 5)
+      .map((g) => {
+        const targetPlaceName = g.targetPlaceId
+          ? (this.getPlace(g.targetPlaceId)?.name ?? g.targetPlaceId)
+          : "";
+        return [
+          `${g.title}（${g.progressCount}/${g.targetCount}）`,
+          targetPlaceName ? `目标地点：${targetPlaceName}` : "",
+          g.lastFeedback ? `最近反馈：${g.lastFeedback}` : "",
+        ]
+          .filter(Boolean)
+          .join("，");
+      })
+      .join("；");
+    const recentExperiencesText = (snap.recentExperiences ?? [])
+      .slice(0, 8)
+      .map((exp) => {
+        const tag = exp.kind === "thought" ? "主观念头/未执行" : "真实经历";
+        const placeName = exp.placeId ? (this.getPlace(exp.placeId)?.name ?? exp.placeId) : "";
+        const locPrefix = placeName ? `@${placeName} ` : "";
+        const noteSuffix = exp.subjectiveNote ? `（想法：${exp.subjectiveNote}）` : "";
+        return `[${tag}] ${locPrefix}${exp.summary}${noteSuffix}`;
+      })
       .join("；");
     const currentLocationObjects = snap.objects
       .filter((o) => !o.projectionOnly)
@@ -10793,6 +10973,8 @@ export class EmaBetaWorldKernelStore {
         `  <ReadingContext lit="${snap.readingContext.lit}">${escapeXml(snap.readingContext.progressText ?? (snap.readingContext.lit ? "当前光线充足。" : "当前光线不足。"))}</ReadingContext>`,
       ] : []),
       `  <ActiveGoals>${escapeXml(activeGoals) || "无"}</ActiveGoals>`,
+      `  <ActivePersonalGoals>${escapeXml(activePersonalGoalsText) || "无"}</ActivePersonalGoals>`,
+      `  <RecentExperiences>${escapeXml(recentExperiencesText) || "无"}</RecentExperiences>`,
       `  <TodayEvents>${escapeXml(todayEvents) || "今日暂无已提交事件"}</TodayEvents>`,
       ...(yesterdayReads ? [`  <YesterdayReading>${escapeXml(yesterdayReads)}</YesterdayReading>`] : []),
       `  <RecentCommittedEvents>${escapeXml(recentEvents) || "暂无已提交事件"}</RecentCommittedEvents>`,

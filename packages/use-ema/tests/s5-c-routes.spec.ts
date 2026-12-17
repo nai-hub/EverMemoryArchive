@@ -10,6 +10,7 @@ import {
   setDataRootOverride,
   setPersonasDirOverride,
 } from "../src/index.js";
+import { getAgentStateDir } from "../src/shared.js";
 
 it("separates offline migration from workbench views and advances only an accepted reading proposal", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ema-s5-reading-"));
@@ -308,6 +309,150 @@ it("separates offline migration from workbench views and advances only an accept
         (it: { name: string }) => it.name === "香煎三文鱼",
       ),
     ).toBe(true);
+
+    // Goal multi-hop intent route + kill-switch / disabled gates + recentExperiences filtering on /kernel/items
+    const atHomeForGoal = await request("/kernel/move-to", { id, targetLocationId: "home-living-room" });
+    const salmonGoal = store.createGoal({
+      personaId: id,
+      title: "再去街角小市集买一份新鲜三文鱼",
+      targetPlaceId: "corner-market",
+      targetActionId: "acquire:src:market:salmon",
+      targetCount: 1,
+    });
+    const oppForGoal = (await request(`/kernel/snapshot?id=${id}`)).snapshot;
+    const goalChoice = oppForGoal.opportunity.allowedTransitions.find(
+      (t: { kind: string; goalId?: string }) => t.kind === "goal" && t.goalId === salmonGoal.goalId,
+    );
+    expect(goalChoice).toBeTruthy();
+
+    store.setKillSwitch("s5_reality_projection", true);
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: goalChoice.actionId,
+        goalId: salmonGoal.goalId,
+        opportunityId: oppForGoal.opportunity.opportunityId,
+        expectedFactToken: oppForGoal.presence.factToken,
+        expectedGeneration: oppForGoal.presence.runtimeGeneration,
+        idempotencyKey: "goal-blocked-proj",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_reality_projection", false);
+
+    store.setKillSwitch("s5_item_writes", true);
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: goalChoice.actionId,
+        goalId: salmonGoal.goalId,
+        opportunityId: oppForGoal.opportunity.opportunityId,
+        expectedFactToken: oppForGoal.presence.factToken,
+        expectedGeneration: oppForGoal.presence.runtimeGeneration,
+        idempotencyKey: "goal-blocked-writes",
+      },
+      409,
+    );
+    store.setKillSwitch("s5_item_writes", false);
+
+    const disabledMarker = path.join(getAgentStateDir(id, resolveEmaConfig({ dataRoot: root })), ".ema_disabled");
+    fs.mkdirSync(path.dirname(disabledMarker), { recursive: true });
+    fs.writeFileSync(disabledMarker, "1", "utf8");
+    await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: goalChoice.actionId,
+        goalId: salmonGoal.goalId,
+        opportunityId: oppForGoal.opportunity.opportunityId,
+        expectedFactToken: oppForGoal.presence.factToken,
+        expectedGeneration: oppForGoal.presence.runtimeGeneration,
+        idempotencyKey: "goal-blocked-disabled",
+      },
+      409,
+    );
+    fs.rmSync(disabledMarker, { force: true });
+
+    expect(atHomeForGoal.snapshot.presence.currentLocationId).toBe("home-living-room");
+    const goalRes = await request("/kernel/intent", {
+      id,
+      actionId: goalChoice.actionId,
+      goalId: salmonGoal.goalId,
+      opportunityId: oppForGoal.opportunity.opportunityId,
+      expectedFactToken: oppForGoal.presence.factToken,
+      expectedGeneration: oppForGoal.presence.runtimeGeneration,
+      idempotencyKey: "goal-salmon-route-1",
+    });
+    expect(goalRes.receipt.accepted).toBe(true);
+    expect(goalRes.goalResult.hopReceipts.map((r: { actionId: string }) => r.actionId)).toEqual([
+      "move:lighthouse-square",
+      "move:corner-market",
+    ]);
+    expect(goalRes.snapshot.presence.currentLocationId).toBe("corner-market");
+    expect(
+      goalRes.snapshot.goals.find((g: { goalId: string }) => g.goalId === salmonGoal.goalId)?.status,
+    ).toBe("completed");
+
+    // Second goal hits SOURCE_SOLD_OUT setback; /kernel/items filters out thought & private experiences
+    await request("/kernel/move-to", { id, targetLocationId: "home-living-room" });
+    const soldOutGoal = store.createGoal({
+      personaId: id,
+      title: "还想去街角小市集买三文鱼",
+      targetPlaceId: "corner-market",
+      targetActionId: "acquire:src:market:salmon",
+      targetCount: 1,
+    });
+    store.recordActorExperience({
+      personaId: id,
+      kind: "thought",
+      placeId: "corner-market",
+      summary: "心里盘算着晚饭吃三文鱼",
+      subjectiveNote: "内部草稿不可直接当成事实",
+    });
+    store.recordActorExperience({
+      personaId: id,
+      kind: "setback",
+      placeId: "private-storage",
+      summary: "私密储藏室经历不能出现在公开投影",
+    });
+    const oppForSoldOut = (await request(`/kernel/snapshot?id=${id}`)).snapshot;
+    const soldOutChoice = oppForSoldOut.opportunity.allowedTransitions.find(
+      (t: { kind: string; goalId?: string }) => t.kind === "goal" && t.goalId === soldOutGoal.goalId,
+    );
+    expect(soldOutChoice).toBeTruthy();
+
+    const soldOutRes = await request(
+      "/kernel/intent",
+      {
+        id,
+        actionId: soldOutChoice.actionId,
+        goalId: soldOutGoal.goalId,
+        opportunityId: oppForSoldOut.opportunity.opportunityId,
+        expectedFactToken: oppForSoldOut.presence.factToken,
+        expectedGeneration: oppForSoldOut.presence.runtimeGeneration,
+        idempotencyKey: "goal-salmon-soldout-route",
+      },
+      409,
+    );
+    expect(soldOutRes.reasonCode).toBe("SOURCE_SOLD_OUT");
+    expect(soldOutRes.snapshot.presence.currentLocationId).toBe("corner-market");
+    expect(
+      soldOutRes.snapshot.goals.find((g: { goalId: string }) => g.goalId === soldOutGoal.goalId)?.lastFeedback,
+    ).toContain("卖完了");
+
+    const itemsWithExp = await request(`/kernel/items?id=${id}`);
+    expect(Array.isArray(itemsWithExp.recentExperiences)).toBe(true);
+    expect(
+      itemsWithExp.recentExperiences.some(
+        (e: { kind: string; summary: string }) => e.kind === "setback" && e.summary.includes("卖完了"),
+      ),
+    ).toBe(true);
+    expect(itemsWithExp.recentExperiences.some((e: { kind: string }) => e.kind === "thought")).toBe(false);
+    expect(
+      itemsWithExp.recentExperiences.some((e: { placeId?: string }) => e.placeId === "private-storage"),
+    ).toBe(false);
   } finally {
     vi.useRealTimers();
     closeAllKernelStores();

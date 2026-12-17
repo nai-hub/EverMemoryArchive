@@ -44,6 +44,7 @@ import {
   type OutboundClaimMode,
   type ActivitySchedulerStatus,
   type CommonGroundMap,
+  type CompanionCognitiveState,
   type ConversationFlowSnapshot,
   type DeliverIntentOutcome,
   type EmaGlobalConfig,
@@ -162,6 +163,7 @@ export function validateCompanionOutboundClaims(params: {
         meta: it.meta,
       })),
       worldWeather: snap.worldWeather,
+      recentExperiences: snap.recentExperiences,
     },
     todayPlanItems: todayPlan?.items ?? [],
     turnEvidences,
@@ -2402,7 +2404,34 @@ export async function dispatchWorldInputToAgentSession(
     });
   }
 
-
+  if (
+    (effectivePostedBubbles.length > 0 || parsedCompanionReply.bubbles.length > 0) &&
+    joinedUserText.trim().length > 0
+  ) {
+    try {
+      const kStore = getOrCreateKernelStore(effectiveInputCfg);
+      const memoryHints: string[] = [joinedUserText];
+      const statePath = path.join(personasDir, safeId, "cognitive-state.json");
+      if (fs.existsSync(statePath)) {
+        const raw = JSON.parse(fs.readFileSync(statePath, "utf8")) as Partial<CompanionCognitiveState>;
+        if (Array.isArray(raw.softThreads)) {
+          for (const th of raw.softThreads.slice(-3).reverse()) {
+            if (th?.topic) memoryHints.push(`${th.topic} ${th.context || ""}`.trim());
+          }
+        }
+        if (Array.isArray(raw.memoryIndex)) {
+          for (const item of raw.memoryIndex.slice(-3).reverse()) {
+            if (item?.title || item?.summary) {
+              memoryHints.push(`${item.title || ""} ${item.summary || ""}`.trim());
+            }
+          }
+        }
+      }
+      kStore.syncDerivedGoals(safeId, { memoryHints }, Date.now());
+    } catch (err) {
+      warnNonFatal("world-dispatch:sync-derived-goals-after-chat", err);
+    }
+  }
 
   return {
     personaId: safeId,

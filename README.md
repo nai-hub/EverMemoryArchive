@@ -1,3 +1,12 @@
+# EverMemoryArchive
+
+自 2026-12-17 起，唯一维护入口为 [EMA 正式版](EMA正式版/README.md)。在仓库根目录运行 `pnpm run setup`、`pnpm check:m0`。参阅 [M0 迁移与恢复记录](EMA正式版/docs/M0迁移与恢复.md)。
+
+原 `packages/` 已退出工作区，保留现有未提交的工作和历史路径。下文为冻结的历史资料，旧发布与安装指令已失效。
+
+<details>
+<summary>测试版历史说明</summary>
+
 <h1 align="center">EverMemoryArchive (EMA)</h1>
 
 <p align="center">
@@ -101,3 +110,5 @@ Workspace build & test scripts:
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
 Copyright © 2026 Ema Fan Club.
+
+</details>

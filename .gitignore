@@ -20,3 +20,6 @@ AGENTS.md
 .DS_Store
 tmp/
 temp/
+source/ATRI.txt
+sources/ATRI.txt
+**/bilibili-storage-state.json

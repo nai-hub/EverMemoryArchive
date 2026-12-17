@@ -102,6 +102,12 @@ export interface WorldSceneSnapshotInput {
     stateText: string;
     interactionCount: number;
   }>;
+  goals?: Array<{
+    goalId: string;
+    title: string;
+    status?: string;
+    lastFeedback?: string;
+  }>;
   recentEvents?: Array<{
     eventId: string;
     summary: string;
@@ -2037,6 +2043,7 @@ const POSTURE_LABELS: Record<string, string> = {
   craft: "下厨制作中",
   open_umbrella: "撑开雨伞中",
   close_umbrella: "收起雨伞中",
+  goal: "前往达成目标中",
 };
 
 function mapActionToAnimationId(behaviorId: string, anchorAnim: string | null): string {
@@ -2062,7 +2069,7 @@ function mapActionToAnimationId(behaviorId: string, anchorAnim: string | null): 
   if (b.includes("sit") || b.includes("bench") || b.includes("watch_tv") || b === "resting") return "sit";
   if (b.includes("stretch") || b.includes("plant")) return "stretch";
   if (b.includes("arrange_flower")) return "idle";
-  if (b.includes("acquire")) return "walk";
+  if (b.includes("acquire") || b.includes("goal")) return "walk";
   if (b.includes("wear") || b.includes("takeoff") || b.includes("umbrella")) return "idle";
   if (b.includes("organizing") || b.includes("tidy")) return "idle";
   return "idle";
@@ -2105,6 +2112,7 @@ function mapSnapshotPostureToBehavior(posture?: string, lastAction?: string): st
     if (lastAction.startsWith("wear:")) return "wear";
     if (lastAction.startsWith("takeoff:")) return "takeoff";
     if (lastAction.startsWith("craft:")) return "craft";
+    if (lastAction.startsWith("goal:")) return "goal";
   }
   const p = (posture || "").toLowerCase();
   if (p === "reading") return "read";
@@ -2419,6 +2427,13 @@ export class WorldStageController {
     if (actionId.startsWith("craft:")) return "在厨房认真制作热饮餐点";
     if (actionId.startsWith("use:open_umbrella:")) return "撑开雨伞挡住微雨";
     if (actionId.startsWith("use:close_umbrella:")) return "收起了雨伞";
+    if (actionId.startsWith("goal:")) {
+      const goalId = actionId.slice("goal:".length);
+      const goal = this.snapshot?.goals?.find((g) => g.goalId === goalId);
+      if (goal?.lastFeedback) return goal.lastFeedback;
+      if (goal?.title) return `正前往完成：${goal.title}`;
+      return "向在意的地方出发了";
+    }
     return "";
   }
 

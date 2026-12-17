@@ -34,6 +34,7 @@ const useLabels = {
   "use:open_umbrella": "撑开雨伞", "use:close_umbrella": "收起雨伞",
   take: "拿起", place: "放下", acquire: "获取/购买",
   wear: "穿上", takeoff: "脱下", craft: "制作/冲泡",
+  goal: "前往达成目标",
 };
 
 export function evaluateBeverageTemperatureLabel(
@@ -135,13 +136,58 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
   if (!personaId || snap.presence.personaId !== personaId || loc.placeId !== snap.presence.currentLocationId) return null;
 
   const local = !loc.isPrivate && !snap.places?.some(p => p.placeId === loc.placeId && p.isPrivate);
+  const privatePlaceIds = new Set(
+    (snap.places ?? [])
+      .filter((pl) => pl.isPrivate || pl.placeId === "private-storage")
+      .map((pl) => pl.placeId),
+  );
+  const canAct = snap.presence.enabled && snap.presence.posture !== "sleeping";
+  const allowedTransitions = snap.opportunity.allowedTransitions ?? [];
+  const goalLines = local
+    ? (snap.goals ?? [])
+        .filter(
+          (g) =>
+            g.status === "active" &&
+            Boolean(g.title?.trim()) &&
+            (!g.targetPlaceId || (g.targetPlaceId !== "private-storage" && !privatePlaceIds.has(g.targetPlaceId))),
+        )
+        .slice(0, 3)
+        .map((g) => {
+          const title = escapeHtml(g.title.trim());
+          const feedback = typeof g.lastFeedback === "string" ? g.lastFeedback.trim() : "";
+          const feedbackText = feedback ? `（${escapeHtml(feedback)}）` : "";
+          const canGo =
+            canAct &&
+            allowedTransitions.some((t) => t.kind === "goal" && t.actionId === `goal:${g.goalId}`);
+          const choiceText = canGo ? ` · 角色可选：${useLabels.goal}` : "";
+          return `在意的事 · ${title}${feedbackText}${choiceText}`;
+        })
+    : [];
+  const experienceLines = local
+    ? [...(snap.recentExperiences ?? [])]
+        .filter(
+          (exp) =>
+            (exp.kind === "setback" || exp.kind === "highlight") &&
+            (!exp.personaId || exp.personaId === personaId) &&
+            (!exp.placeId || (exp.placeId !== "private-storage" && !privatePlaceIds.has(exp.placeId))) &&
+            Boolean(exp.summary?.trim()),
+        )
+        .sort((a, b) => (b.occurredAt ?? 0) - (a.occurredAt ?? 0))
+        .slice(0, 2)
+        .map((exp) => `经历 · ${escapeHtml(exp.summary.trim())}`)
+    : [];
+
   const weather = weatherSummary(snap, local);
-  const reading = local && snap.presence.enabled && snap.presence.posture !== "sleeping"
+  const reading = local && canAct
     ? readingSummary(snap.readingContext) : "";
   const sources = placeSourcesSummary(snap, loc.placeId, local);
   const recipes = recipesSummary(snap, loc.placeId, local);
   if (!snap.heldItems && !snap.wornItems && !snap.placeItems && !snap.itemObservations) {
-    const out = weather + reading + sources + recipes;
+    const extraLines = [...goalLines, ...experienceLines];
+    const extraHtml = extraLines.length
+      ? `<details class="meta-label" style="overflow-wrap:anywhere"><summary style="cursor:pointer">当前在意与经历</summary>${extraLines.map((line) => `<div>${line}</div>`).join("")}</details>`
+      : "";
+    const out = weather + reading + sources + recipes + extraHtml;
     return out ? { personaId, placeId: loc.placeId, html: out } : null;
   }
   const observations = new Map((snap.itemObservations ?? [])
@@ -250,7 +296,7 @@ export function itemView(snap: KernelSnapshot, personaId: string): ItemView | nu
     ? names.slice(0, 2).join("、") + (names.length > 2 ? "等" : "") : known ? "暂无可见物品" : "未知";
   const wornPart = worn.length ? `　穿着：${preview(worn, true)}` : "";
   const summary = `随身：${preview(held, !!snap.heldItems)}${wornPart}` + (local ? `　${place}：${preview(nearby, !!snap.placeItems)}` : "");
-  const lines = [...details, ...notes];
+  const lines = [...details, ...notes, ...goalLines, ...experienceLines];
   const html = lines.length
     ? `<details class="meta-label" style="overflow-wrap:anywhere"><summary style="cursor:pointer">${summary}</summary>${lines.map(line => `<div>${line}</div>`).join("")}</details>`
     : `<span class="meta-label">${summary}</span>`;

@@ -38,11 +38,14 @@ import {
   type ProactiveIntent,
   type SharedWorldHub,
   ABUNDANCE_RECIPES,
+  buildLifeSetbackFeedback,
   hasMatchingSourceOffering,
   listPlaceSourceStatuses,
   matchCommitmentRequiredEffects,
   resolveAbundanceRecipe,
   validateOutboundRealityClaims,
+  type ActorExperienceRecord,
+  type SyncDerivedGoalsInput,
   type AvailablePlanWindow,
   type CommitmentSpec,
   type DailyPlanItem,
@@ -254,6 +257,7 @@ export function selectBoundedL2Choices(
     (snapshot.authorizedContainers ?? []).map((c) => [c.containerId, c.containerKind]),
   );
 
+  const goals: AllowedTransition[] = [];
   const primaryUses: AllowedTransition[] = [];
   const crafts: AllowedTransition[] = [];
   const wears: AllowedTransition[] = [];
@@ -288,7 +292,9 @@ export function selectBoundedL2Choices(
         continue;
       }
     }
-    if (t.kind === "use") {
+    if (t.kind === "goal") {
+      goals.push(t);
+    } else if (t.kind === "use") {
       if (isCoreLifeUse(t)) primaryUses.push(t);
       else otherUses.push(t);
     } else if (t.kind === "craft") {
@@ -362,6 +368,7 @@ export function selectBoundedL2Choices(
 
   const prioritized: L2Choice[] = [
     ...readingChoices,
+    ...goals,
     ...moves,
     ...crafts,
     ...wears,
@@ -402,46 +409,106 @@ function bindL2Options(transitions: readonly L2Choice[]): L2Option[] {
   }));
 }
 
+function sanitizeL2PromptText(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/(?:goal|item|slot|container|src|action|move|interact|use|acquire|craft|wear|takeoff|observe|place|take):[a-zA-Z0-9_:-]*/gi, "")
+    .replace(/\b(?:fact|evt|act|goal|prop|rcpt|opp|exec)_[a-zA-Z0-9_-]+\b/gi, "")
+    .replace(/\b(?:actionId|targetItemId|FactToken|JSON)\b/gi, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+function readL2MemoryAndSoftThreadHints(personaDir?: string): string[] {
+  if (!personaDir) return [];
+  const statePath = path.join(personaDir, "cognitive-state.json");
+  if (!fs.existsSync(statePath)) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(statePath, "utf8")) as Partial<CompanionCognitiveState>;
+    const hints: string[] = [];
+    if (Array.isArray(raw.memoryIndex)) {
+      for (const item of raw.memoryIndex.slice(-3).reverse()) {
+        if (!item) continue;
+        const title = sanitizeL2PromptText(item.title);
+        const sum = sanitizeL2PromptText(item.summary).slice(0, 80);
+        const combined = title && sum ? `${title}：${sum}` : title || sum;
+        if (combined) hints.push(combined);
+        if (hints.length >= 3) break;
+      }
+    }
+    if (hints.length < 3 && Array.isArray(raw.softThreads)) {
+      for (const th of raw.softThreads.slice(-3).reverse()) {
+        if (!th?.topic) continue;
+        const topic = sanitizeL2PromptText(th.topic);
+        const ctx = sanitizeL2PromptText(th.context).slice(0, 60);
+        const combined = topic && ctx ? `${topic}（${ctx}）` : topic;
+        if (combined) hints.push(combined);
+        if (hints.length >= 3) break;
+      }
+    }
+    return hints.slice(0, 3);
+  } catch (err) {
+    warnNonFatal("l2-policy:read-cognitive-state", err);
+    return [];
+  }
+}
+
 function buildL2ActorPolicyPrompt(
   charName: string,
   snapshot: KernelSnapshot,
   options: readonly L2Option[],
   readingLines: string[],
+  personaDir?: string,
 ): string {
   const { currentLocation, activeGoals } = snapshot.opportunity;
+  const memoryHints = readL2MemoryAndSoftThreadHints(personaDir);
+  const experienceHints = (snapshot.recentExperiences ?? [])
+    .filter((e) => e.kind === "setback" || e.kind === "highlight")
+    .slice(0, 2)
+    .map((e) => sanitizeL2PromptText(e.summary))
+    .filter(Boolean);
+  const goalHints = activeGoals
+    .slice(0, 5)
+    .map((g) => {
+      const title = sanitizeL2PromptText(g.title);
+      const fb = g.lastFeedback ? sanitizeL2PromptText(g.lastFeedback) : "";
+      return fb ? `${title}（上次遇到：${fb}）` : title;
+    })
+    .filter(Boolean);
+
   return [
     `你是「${charName}」，现在独自在「${currentLocation.name}」度过空闲时间。`,
-    ...(snapshot.worldWeather ? [`当前天气：${snapshot.worldWeather.summary}`] : []),
-    `身上穿着：${snapshot.wornItems?.map((it) => it.name).join("、") || "无"}`,
-    `随身带着：${snapshot.heldItems?.map((it) => it.name).join("、") || "无"}`,
-    `在意的事：${
-      activeGoals
-        .slice(0, 5)
-        .map((g) => g.title)
-        .join("；") || "无"
-    }`,
+    ...(snapshot.worldWeather ? [`当前天气：${sanitizeL2PromptText(snapshot.worldWeather.summary)}`] : []),
+    `身上穿着：${snapshot.wornItems?.map((it) => sanitizeL2PromptText(it.name)).join("、") || "无"}`,
+    `随身带着：${snapshot.heldItems?.map((it) => sanitizeL2PromptText(it.name)).join("、") || "无"}`,
+    `在意的事：${goalHints.join("；") || "无"}`,
+    ...(memoryHints.length > 0 ? [`近期记忆与线索：${memoryHints.join("；")}`] : []),
+    ...(experienceHints.length > 0 ? [`近期经历与小遗憾：${experienceHints.join("；")}`] : []),
     `最近的经历：${
       snapshot.recentEvents
         .slice(0, 3)
-        .map((e) => e.summary)
+        .map((e) => sanitizeL2PromptText(e.summary))
+        .filter(Boolean)
         .join("；") || "无"
     }`,
     ...readingLines,
-    `想法可以自由，下一步只从此刻能做的事里选一件：`,
+    `想法可以自由写一句，最后一步只从此刻能做的事里选一件：`,
     ...options.map((o) => `${o.letter}/${o.number}. ${o.label}`),
-    `直接说字母、数字或完整选项名称就好，比如“我选 A”。也可以说“不选”。`,
+    `可以先自由写一句内心想法，再在最后一行写明选择（例如“想法：……\n选择：B”或“我选 A”）。也可以说“不选”。`,
   ].join("\n");
 }
 
-// Whole replies only. No extraction of commands, targets, notes or partial labels from prose.
-function parseModelAutonomousChoices(
-  rawText: string,
+function matchSingleAutonomousChoiceLine(
+  lineText: string,
   options: readonly L2Option[],
 ): L2Choice | "abstain" | null {
-  const raw = rawText.trim();
+  const raw = lineText.trim();
   const text = raw.replace(/[。.!！]$/u, "").trim();
   if (!text || /[\r\n]/u.test(text)) return null;
-  if (/^(?:我)?(?:这次)?(?:暂时|先|暂)?(?:不选(?:择)?|不行动|跳过|什么也不做)(?:了|吧)?$/u.test(text)) {
+  if (
+    /^(?:我)?(?:这次)?(?:暂时|先|暂)?(?:不选(?:择)?|不行动|跳过|什么也不做)(?:了|吧)?$/u.test(text) ||
+    /^(?:选择|选项)\s*[:：]\s*(?:暂时|先|暂)?(?:不选(?:择)?|不行动|跳过|什么也不做)(?:了|吧)?$/u.test(text)
+  ) {
     return "abstain";
   }
   const choice = text
@@ -463,6 +530,74 @@ function parseModelAutonomousChoices(
       choice === `第${o.number}个`,
   );
   return matches.length === 1 ? matches[0]!.transition : null;
+}
+
+export function parseModelAutonomousReply(
+  rawText: string,
+  options: readonly L2Option[],
+): { choice: L2Choice | "abstain" | null; thoughtText: string | null } {
+  const raw = rawText.trim();
+  if (!raw) return { choice: null, thoughtText: null };
+
+  const lines = raw
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return { choice: null, thoughtText: null };
+
+  if (lines.length === 1) {
+    const osInline = /^<OS>([\s\S]*?)<\/OS>\s+(.+)$/i.exec(lines[0]!);
+    if (osInline) {
+      const thought = osInline[1]!.replace(/\s+/gu, " ").trim();
+      return {
+        choice: matchSingleAutonomousChoiceLine(osInline[2]!, options),
+        thoughtText: thought ? thought.slice(0, 240) : null,
+      };
+    }
+    return {
+      choice: matchSingleAutonomousChoiceLine(lines[0]!, options),
+      thoughtText: null,
+    };
+  }
+
+  const lastLine = lines[lines.length - 1]!;
+  const priorLines = lines.slice(0, -1);
+
+  for (const prev of priorLines) {
+    if (
+      /^(?:选择|选项|我选择|我选|我想选|就选)\s*[:：]/u.test(prev) ||
+      (!/<\/?OS>/i.test(prev) &&
+        !/^(?:想法|内心想法|内心|思考|OS)\s*[:：]/u.test(prev) &&
+        matchSingleAutonomousChoiceLine(prev, options) !== null)
+    ) {
+      return { choice: null, thoughtText: null };
+    }
+  }
+
+  const cleanedThought = priorLines
+    .map((l) =>
+      l
+        .replace(/<\/?OS>/gi, " ")
+        .replace(/^(?:想法|内心想法|内心|思考|OS)\s*[:：]\s*/u, "")
+        .trim(),
+    )
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/gu, " ")
+    .trim();
+
+  return {
+    choice: matchSingleAutonomousChoiceLine(lastLine, options),
+    thoughtText: cleanedThought ? cleanedThought.slice(0, 240) : null,
+  };
+}
+
+// Whole replies only. No extraction of commands, targets, notes or partial labels from prose.
+function parseModelAutonomousChoices(
+  rawText: string,
+  options: readonly L2Option[],
+): L2Choice | "abstain" | null {
+  return parseModelAutonomousReply(rawText, options).choice;
 }
 
 function matchExplicitChoice(
@@ -2147,6 +2282,26 @@ export async function generateDailyWorldPlan(
   try {
     const plan = await p;
     const finalPlan = plan ?? store.getDailyPlan(safeId, dayDate);
+    if (finalPlan) {
+      try {
+        const memCtx = readMorningPlanMemoryContext(path.join(options.personasDir, safeId));
+        const bilibiliHints = store
+          .listKnowledge(safeId)
+          .filter((k) => k.topicKey.startsWith("bilibili:"))
+          .slice(0, 5)
+          .map((k) => k.statement);
+        store.syncDerivedGoals(
+          safeId,
+          {
+            memoryHints: [...memCtx.memoryIndexNotes, ...memCtx.softThreadNotes],
+            bilibiliHints,
+          },
+          nowMs,
+        );
+      } catch (err) {
+        warnNonFatal("daily-plan:sync-derived-goals", err);
+      }
+    }
     return {
       ok: Boolean(finalPlan),
       reason: finalPlan?.source === "llm" ? "planned_by_llm" : "planned_fallback",
@@ -2765,7 +2920,13 @@ export async function runAutonomousWorldCycle(
         sleepPolicy.quietHoursEndMinute,
       );
       const prompt =
-        buildL2ActorPolicyPrompt(charName, initial, menu, reading.lines) +
+        buildL2ActorPolicyPrompt(
+          charName,
+          initial,
+          menu,
+          reading.lines,
+          path.join(personasDir, safeId),
+        ) +
         (inQuietNow ? `\n现在是 ${localTimeText}，到了平常的睡眠时间，可以优先考虑休息。` : "");
       const llmRes = await invokeActorSessionText({
         safeId,
@@ -2782,7 +2943,10 @@ export async function runAutonomousWorldCycle(
         naturalKey,
         budgetSummary: `L2 自主世界决策 (${cycleId})`,
       });
-      selected = parseModelAutonomousChoices(llmRes.text, menu);
+      const parsedReply = parseModelAutonomousReply(llmRes.text, menu);
+      selected = parsedReply.choice;
+      const thoughtText = parsedReply.thoughtText;
+      let freshSnapshot: KernelSnapshot | null = null;
       if (selected && selected !== "abstain") {
         // Revalidate the
         // original menu and fences; never resolve a response against new ordinals/revisions.
@@ -2800,16 +2964,35 @@ export async function runAutonomousWorldCycle(
           !isDeepStrictEqual(initialOpportunity.allowedTransitions, now.allowedTransitions)
         ) {
           selected = null;
-        } else if (selected.kind === "invite" || selected.kind === "resume" || selected.kind === "stop") {
-          const applied = applyReadingChoice(kernelStore, fresh, selected);
-          kernelStore.settleExecution(tokenId, "completed");
-          return {
-            ok: applied, personaId: safeId, cycleId, choicesApplied: applied ? 1 : 0,
-            authorityDelta: applied && selected.kind === "resume" ? 1 : 0,
-            ...(applied ? {} : { reasonCode: "invalid_model_choice" }),
-            receipts: [], snapshot: kernelStore.getSnapshot(safeId),
-          };
+        } else {
+          freshSnapshot = fresh;
         }
+      }
+      if (thoughtText && selected !== null) {
+        const freshPlaceId =
+          freshSnapshot?.opportunity.currentLocation.placeId ??
+          initialOpportunity.currentLocation.placeId;
+        kernelStore.recordActorExperience({
+          personaId: safeId,
+          kind: "thought",
+          summary: thoughtText,
+          placeId: freshPlaceId,
+          occurredAt: Date.now(),
+        });
+      }
+      if (
+        selected &&
+        selected !== "abstain" &&
+        (selected.kind === "invite" || selected.kind === "resume" || selected.kind === "stop")
+      ) {
+        const applied = applyReadingChoice(kernelStore, freshSnapshot!, selected);
+        kernelStore.settleExecution(tokenId, "completed");
+        return {
+          ok: applied, personaId: safeId, cycleId, choicesApplied: applied ? 1 : 0,
+          authorityDelta: applied && selected.kind === "resume" ? 1 : 0,
+          ...(applied ? {} : { reasonCode: "invalid_model_choice" }),
+          receipts: [], snapshot: kernelStore.getSnapshot(safeId),
+        };
       }
     }
 
@@ -2820,6 +3003,9 @@ export async function runAutonomousWorldCycle(
     const abstained = selected === "abstain" || selected?.kind === "no_action";
     const stepCount = options.explicitChoices?.length ?? (selected && !abstained ? 1 : 0);
     let failedInvalidChoice = stepCount === 0 && !abstained;
+    let failureReasonCode: string | undefined;
+    let hasSetbackInCycle = false;
+    let cycleSetbackInput: SyncDerivedGoalsInput | undefined;
 
     // Only legacy explicit sequences can advance to a second opportunity. Even then,
     // the caller may disambiguate a target but cannot supply the submitted intent.
@@ -2831,6 +3017,57 @@ export async function runAutonomousWorldCycle(
         failedInvalidChoice = true;
         break;
       }
+
+      if (matched.kind === "goal") {
+        const resolvedGoalId =
+          explicit?.goalId?.trim() ||
+          matched.goalId ||
+          (matched.actionId.startsWith("goal:") ? matched.actionId.slice("goal:".length) : "");
+        const goalRes = kernelStore.executeGoalIntent({
+          personaId: safeId,
+          opportunityId: step.opportunityId,
+          actionId: matched.actionId,
+          targetLocationId: matched.targetLocationId,
+          expectedFactToken: currentFactToken,
+          expectedGeneration: currentGeneration,
+          goalId: resolvedGoalId,
+          idempotencyKey: `${naturalKey}:step:${i + 1}`,
+          note: explicit?.note?.trim(),
+        });
+        receipts.push(...goalRes.hopReceipts);
+        if (goalRes.finalActionReceipt) {
+          receipts.push(goalRes.finalActionReceipt);
+        }
+        totalAuthorityDelta += goalRes.authorityDelta;
+        const postPresence = kernelStore.ensurePresence(safeId);
+        currentFactToken = goalRes.factToken || postPresence.factToken;
+        currentGeneration = postPresence.runtimeGeneration;
+        if (!goalRes.accepted) {
+          failedInvalidChoice = true;
+          failureReasonCode = goalRes.reasonCode || "invalid_model_choice";
+          if (goalRes.setbackExperience) {
+            hasSetbackInCycle = true;
+          }
+          if (
+            goalRes.reasonCode === "MISSING_INGREDIENTS" &&
+            goalRes.stoppedAtActionId?.startsWith("craft:")
+          ) {
+            const recipeId = goalRes.stoppedAtActionId.slice("craft:".length);
+            const recipe = resolveAbundanceRecipe(recipeId);
+            cycleSetbackInput = {
+              setbackReasonCode: "MISSING_INGREDIENTS",
+              setbackMeta: {
+                placeId: goalRes.finalLocationId,
+                recipeId,
+                ...(recipe?.ingredient.label ? { itemName: recipe.ingredient.label } : {}),
+              },
+            };
+          }
+          break;
+        }
+        continue;
+      }
+
       const receipt = kernelStore.submitIntent({
         personaId: safeId,
         opportunityId: step.opportunityId,
@@ -2852,16 +3089,107 @@ export async function runAutonomousWorldCycle(
 
       if (!receipt.accepted) {
         failedInvalidChoice = true;
+        const placeId = matched.targetLocationId || step.currentLocation.placeId;
+        const placeName = kernelStore.getPlace(placeId)?.name || step.currentLocation.name;
+        let itemName: string | undefined;
+        let goalTitle: string | undefined;
+        let recipeId: string | undefined;
+        let sourceId: string | undefined;
+        if (matched.actionId.startsWith("craft:")) {
+          recipeId = matched.actionId.slice("craft:".length);
+          const recipe = resolveAbundanceRecipe(recipeId);
+          itemName = recipe?.ingredient.label;
+          goalTitle = recipe?.displayName;
+        } else if (matched.actionId.startsWith("acquire:")) {
+          sourceId = matched.sourceId || matched.actionId.slice("acquire:".length);
+          itemName =
+            initial?.placeSources?.find((s) => s.sourceId === sourceId)?.itemName ||
+            matched.label.match(/^取得「([^」]+)」/)?.[1];
+        } else if (matched.targetItemId) {
+          itemName = kernelStore.getItemProjection(matched.targetItemId)?.name;
+        } else if (matched.actionId.startsWith("use:read:")) {
+          const itemId = matched.actionId.slice("use:read:".length);
+          itemName = kernelStore.getItemProjection(itemId)?.name;
+        }
+        const fb = buildLifeSetbackFeedback(receipt.reasonCode, {
+          placeId,
+          placeName,
+          itemName,
+          goalTitle,
+        });
+        if (fb) {
+          failureReasonCode = receipt.reasonCode;
+          hasSetbackInCycle = true;
+          cycleSetbackInput = {
+            setbackReasonCode: fb.reasonCode,
+            setbackMeta: {
+              placeId,
+              ...(itemName ? { itemName } : {}),
+              ...(recipeId ? { recipeId } : {}),
+              ...(sourceId ? { sourceId } : {}),
+            },
+          };
+          kernelStore.recordActorExperience({
+            personaId: safeId,
+            kind: "setback",
+            reasonCode: fb.reasonCode,
+            placeId,
+            summary: fb.summary,
+            occurredAt: receipt.createdAt || Date.now(),
+          });
+        }
         break;
       }
 
       currentFactToken = receipt.factToken;
       currentGeneration = receipt.runtimeGeneration;
       totalAuthorityDelta += receipt.authorityDelta;
+
+      if (!receipt.replayed && receipt.event?.summary) {
+        const sum = receipt.event.summary;
+        const eventPlaceId =
+          receipt.event.locationId || matched.targetLocationId || step.currentLocation.placeId;
+        if (sum.includes("没带雨伞") || sum.includes("还没撑开")) {
+          const fb = buildLifeSetbackFeedback("OUTING_RAIN_NO_UMBRELLA", { placeId: eventPlaceId });
+          if (fb) {
+            hasSetbackInCycle = true;
+            kernelStore.recordActorExperience({
+              personaId: safeId,
+              kind: "setback",
+              reasonCode: fb.reasonCode,
+              placeId: eventPlaceId,
+              sourceEventId: receipt.event.eventId,
+              summary: fb.summary,
+              occurredAt: receipt.createdAt || Date.now(),
+            });
+          }
+        } else if (sum.includes("只穿单衣")) {
+          const fb = buildLifeSetbackFeedback("OUTING_CHILLY_NO_COAT", { placeId: eventPlaceId });
+          if (fb) {
+            hasSetbackInCycle = true;
+            kernelStore.recordActorExperience({
+              personaId: safeId,
+              kind: "setback",
+              reasonCode: fb.reasonCode,
+              placeId: eventPlaceId,
+              sourceEventId: receipt.event.eventId,
+              summary: fb.summary,
+              occurredAt: receipt.createdAt || Date.now(),
+            });
+          }
+        }
+      }
     }
 
     kernelStore.settleExecution(tokenId, "completed", Date.now());
     const choicesApplied = receipts.filter((r) => r.accepted).length;
+    if (choicesApplied > 0 || hasSetbackInCycle || cycleSetbackInput) {
+      try {
+        kernelStore.syncDerivedGoals(safeId, cycleSetbackInput, Date.now());
+      } catch (err) {
+        warnNonFatal("autonomous-life:sync-derived-goals", err);
+      }
+    }
 
     return {
       ok: !failedInvalidChoice,
@@ -2869,7 +3197,7 @@ export async function runAutonomousWorldCycle(
       cycleId,
       choicesApplied,
       authorityDelta: failedInvalidChoice && choicesApplied === 0 ? 0 : totalAuthorityDelta,
-      ...(failedInvalidChoice ? { reasonCode: "invalid_model_choice" } : {}),
+      ...(failedInvalidChoice ? { reasonCode: failureReasonCode || "invalid_model_choice" } : {}),
       receipts,
       snapshot: kernelStore.getSnapshot(safeId),
     };
@@ -2928,6 +3256,7 @@ function buildProactiveLifeSharePrompt(options: {
   bilibiliKnowledge: ReadonlyArray<KernelKnowledgeEntry>;
   placeNamesById: ReadonlyMap<string, string>;
   fulfilledCommitments?: ReadonlyArray<{ loopId: string; title: string; fulfilledSummary: string }>;
+  recentExperiences?: ReadonlyArray<ActorExperienceRecord>;
 }): string {
   const eventsLines =
     options.events.length > 0
@@ -2960,6 +3289,12 @@ function buildProactiveLifeSharePrompt(options: {
           .join("\n")
       : "";
 
+  const experienceLines = (options.recentExperiences ?? [])
+    .filter((e) => e.kind === "setback" || e.kind === "highlight")
+    .slice(0, 4)
+    .map((e) => `- [${e.kind === "setback" ? "小遗憾" : "真实经历"}] ${e.summary}`)
+    .join("\n");
+
   return [
     `## 主动 QQ 日常分享`,
     `你是「${options.charName}」，想在 QQ 私聊里自然地跟「${options.protagonistName}」分享你今天在生活世界里做过的事、去过的地方、照料过的小物件或刷到的 B站 见闻。`,
@@ -2970,6 +3305,13 @@ function buildProactiveLifeSharePrompt(options: {
       ? [
           `### 今日刚刚兑现的约定（请在消息中自然顺口提起已做完的事与感受）`,
           fulfilledLines,
+          ``,
+        ]
+      : []),
+    ...(experienceLines
+      ? [
+          `### 近期真实小遗憾与生活经历（可自然提起，严禁把未做过的念头说成已经发生）`,
+          experienceLines,
           ``,
         ]
       : []),
@@ -3204,6 +3546,18 @@ export async function triggerProactiveWorldShare(
     .listProposals(safeId)
     .filter((p) => p.status === "pending" || p.status === "rescheduled");
   const activeGoals = kernelStore.listGoals(safeId).filter((g) => g.status === "active");
+  const shareDayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
+  const unsharedExperiences = kernelStore
+    .listRecentActorExperiences(safeId, {
+      unsharedProactivelyOnly: true,
+      limit: 15,
+    })
+    .filter(
+      (e) =>
+        (e.kind === "setback" || e.kind === "highlight") &&
+        getLocalTimeParts(e.occurredAt, sleepPolicy.timeZone).localTimeText.slice(0, 10) ===
+          shareDayDate,
+    );
 
   if (
     !options.shadowOnly &&
@@ -3211,6 +3565,7 @@ export async function triggerProactiveWorldShare(
     pendingProposals.length === 0 &&
     activeGoals.length === 0 &&
     fulfilledItemsForPrompt.length === 0 &&
+    unsharedExperiences.length === 0 &&
     !options.force
   ) {
     return { status: "no_candidate", reason: "no_committed_events_today" };
@@ -3276,30 +3631,57 @@ export async function triggerProactiveWorldShare(
         eventsUsed: todayEvents,
       };
     }
-    if ((options.force || fulfilledItemsForPrompt.length > 0) && !options.shadowOnly) {
+    if (
+      (options.force || fulfilledItemsForPrompt.length > 0 || unsharedExperiences.length > 0) &&
+      !options.shadowOnly
+    ) {
       isManualForceShare = Boolean(options.force);
       const firstFulfilled = fulfilledItemsForPrompt[0];
+      const firstExp = unsharedExperiences[0];
       const fallbackEv = todayEvents[0] || kernelStore.getSnapshot(safeId).recentEvents[0];
-      const fallbackTitle =
-        firstFulfilled?.title ||
-        fallbackEv?.summary ||
-        `当前在「${kernelStore.getSnapshot(safeId).opportunity.currentLocation.name}」轻声陪伴`;
-      admittedCandidate = evaluation.candidates[0] || {
-        candidateId: `cand_${firstFulfilled ? "commit" : "manual"}_${nowMs.toString(36)}`,
-        personaId: safeId,
-        category: "life_share",
-        dayDate: getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10),
-        sourceType: "committed_event",
-        sourceId: firstFulfilled?.loopId || fallbackEv?.eventId || "manual_share",
-        sourceDigest: firstFulfilled ? `commit:${firstFulfilled.loopId}` : "manual",
-        businessNaturalKey: firstFulfilled
-          ? `commitment_fulfill|${safeId}|${firstFulfilled.loopId}`
-          : `manual|${safeId}|${nowMs}`,
-        title: fallbackTitle,
-        reason: firstFulfilled ? "约定完成主动分享" : "用户手动触发主动分享",
-        status: "admitted",
-        createdAt: nowMs,
-      };
+      if (
+        firstExp &&
+        !firstFulfilled &&
+        (evaluation.candidates.length === 0 ||
+          evaluation.decisions.some((d) => d.decision === "deduplicate"))
+      ) {
+        admittedCandidate = {
+          candidateId: `cand_exp_${firstExp.experienceId}`,
+          personaId: safeId,
+          category: "life_share",
+          dayDate: shareDayDate,
+          sourceType: "committed_event",
+          sourceId: firstExp.experienceId,
+          sourceDigest: `exp:${firstExp.experienceId}`,
+          businessNaturalKey: `experience_share|${safeId}|${firstExp.experienceId}`,
+          title: firstExp.summary.slice(0, 60),
+          reason: firstExp.kind === "setback" ? "今日遇到的小波折" : "今日真实生活片段",
+          status: "admitted",
+          createdAt: nowMs,
+        };
+      } else {
+        const fallbackTitle =
+          firstFulfilled?.title ||
+          firstExp?.summary.slice(0, 60) ||
+          fallbackEv?.summary ||
+          `当前在「${kernelStore.getSnapshot(safeId).opportunity.currentLocation.name}」轻声陪伴`;
+        admittedCandidate = evaluation.candidates[0] || {
+          candidateId: `cand_${firstFulfilled ? "commit" : "manual"}_${nowMs.toString(36)}`,
+          personaId: safeId,
+          category: "life_share",
+          dayDate: shareDayDate,
+          sourceType: "committed_event",
+          sourceId: firstFulfilled?.loopId || firstExp?.experienceId || fallbackEv?.eventId || "manual_share",
+          sourceDigest: firstFulfilled ? `commit:${firstFulfilled.loopId}` : "manual",
+          businessNaturalKey: firstFulfilled
+            ? `commitment_fulfill|${safeId}|${firstFulfilled.loopId}`
+            : `manual|${safeId}|${nowMs}`,
+          title: fallbackTitle,
+          reason: firstFulfilled ? "约定完成主动分享" : "用户手动触发主动分享",
+          status: "admitted",
+          createdAt: nowMs,
+        };
+      }
     } else if (evaluation.candidates.length === 0) {
       return {
         status: "no_candidate",
@@ -3404,6 +3786,12 @@ export async function triggerProactiveWorldShare(
         bilibiliKnowledge,
         placeNamesById,
         fulfilledCommitments: fulfilledItemsForPrompt,
+        recentExperiences:
+          unsharedExperiences.length > 0
+            ? unsharedExperiences
+            : (snap.recentExperiences ?? []).filter(
+                (e) => e.kind === "setback" || e.kind === "highlight",
+              ),
       });
       const llmRes = await invokeActorSessionText({
         safeId,
@@ -3435,7 +3823,6 @@ export async function triggerProactiveWorldShare(
       };
     }
 
-    const shareDayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
     const shareDayPlan = kernelStore.getDailyPlan(safeId, shareDayDate);
     const shareTurnEvidences = kernelStore.listEffectEvidences(safeId, {
       dayDate: shareDayDate,
@@ -3467,6 +3854,7 @@ export async function triggerProactiveWorldShare(
           meta: it.meta,
         })),
         worldWeather: snap.worldWeather,
+        recentExperiences: snap.recentExperiences,
       },
       todayPlanItems: shareDayPlan?.items ?? [],
       turnEvidences: shareTurnEvidences,
@@ -3545,6 +3933,18 @@ export async function triggerProactiveWorldShare(
         adapterMessageId: delivery.adapterMessageId ?? null,
         nowMs,
       });
+
+      if (unsharedExperiences.length > 0) {
+        try {
+          kernelStore.markExperiencesShared(
+            safeId,
+            unsharedExperiences.map((e) => e.experienceId),
+            "proactive",
+          );
+        } catch (err) {
+          warnNonFatal("proactive-share:mark-experiences-shared", err);
+        }
+      }
 
       if (fulfilledItemsForPrompt.length > 0) {
         try {
@@ -4297,6 +4697,7 @@ export async function triggerDailyJournalShare(
           meta: it.meta,
         })),
         worldWeather: snap.worldWeather,
+        recentExperiences: snap.recentExperiences,
       },
       todayPlanItems: todayPlan?.items ?? [],
       turnEvidences: journalTurnEvidences,

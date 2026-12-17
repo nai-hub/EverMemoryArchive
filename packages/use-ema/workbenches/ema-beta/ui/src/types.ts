@@ -737,6 +737,34 @@ export interface PlaceSourceStatus {
   description: string;
 }
 
+export interface KernelGoal {
+  goalId: string;
+  title: string;
+  status: string;
+  progressCount: number;
+  targetCount: number;
+  targetPlaceId?: string;
+  targetActionId?: string;
+  targetItemId?: string;
+  lastFeedback?: string;
+}
+
+export type ActorExperienceKind = "setback" | "thought" | "highlight";
+
+export interface ActorExperienceRecord {
+  experienceId: string;
+  personaId: string;
+  kind: ActorExperienceKind | (string & {});
+  reasonCode?: string;
+  placeId?: string;
+  sourceEventId?: string;
+  summary: string;
+  subjectiveNote?: string;
+  occurredAt: number;
+  sharedInChat?: boolean;
+  sharedProactively?: boolean;
+}
+
 export type AllowedTransitionKind =
   | "move"
   | "interact"
@@ -753,12 +781,14 @@ export type AllowedTransitionKind =
   | "wear"
   | "takeoff"
   | "craft"
+  | "goal"
   | (string & {});
 
 export interface AllowedTransition {
   actionId: string;
   kind: AllowedTransitionKind;
   label: string;
+  goalId?: string;
   targetLocationId?: string;
   targetObjectId?: string;
   targetItemId?: string;
@@ -822,13 +852,7 @@ export interface KernelSnapshot {
     lastInteractedBy?: string;
     lastInteractedAt?: number;
   }>;
-  goals: Array<{
-    goalId: string;
-    title: string;
-    status: string;
-    progressCount: number;
-    targetCount: number;
-  }>;
+  goals: KernelGoal[];
   proposals: Array<{
     proposalId: string;
     personaId?: string;
@@ -837,6 +861,7 @@ export interface KernelSnapshot {
     status: string;
     rescheduledNote?: string;
   }>;
+  recentExperiences?: ActorExperienceRecord[];
   recentEvents: Array<{
     eventId: string;
     summary: string;
