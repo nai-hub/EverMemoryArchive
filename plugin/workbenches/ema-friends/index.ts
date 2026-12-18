@@ -1,0 +1,20 @@
+import type { WorkbenchPackage, WorkbenchResponse } from '@prismshadow/penguin-server/plugin';
+
+// The lifetime belongs to Penguin's module tree, independent of browser tabs.
+const source = new URL(import.meta.url.includes('/.build/') ? '../../' : './',import.meta.url);
+export default {
+  modules:{
+    Workbench:{
+      create({use,effect}) {
+        const app = import(new URL('lib/service.mjs',source).href)
+          .then(module=>module.service(use.host)).catch(()=>null);
+        effect(()=>{void app.then(instance=>instance?.close());});
+        return {api:{main:{async handle(req):Promise<WorkbenchResponse> {
+          const instance=await app;
+          if (!instance) return {status:503,body:{error:'UNAVAILABLE'}};
+          return instance.handle(req);
+        }}}};
+      }
+    }
+  }
+} satisfies WorkbenchPackage;

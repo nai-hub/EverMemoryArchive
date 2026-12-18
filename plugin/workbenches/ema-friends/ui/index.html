@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EMA~异世界朋友收集</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+    <symbol id="heart" viewBox="0 0 9 9" shape-rendering="crispEdges"><path fill="#ed8379" d="M1 1H4V2H5V1H8V2H9V5H8V6H7V7H6V8H5V9H4V8H3V7H2V6H1V5H0V2H1Z"/><path fill="#fff8d2" d="M1 2H3V4H2V3H1Z"/></symbol>
+    <symbol id="sun" viewBox="0 0 9 9" shape-rendering="crispEdges"><path fill="#e39c42" d="M4 0H5V1H4ZM1 1H2V2H1ZM7 1H8V2H7ZM3 2H6V3H7V6H6V7H3V6H2V3H3ZM0 4H1V5H0ZM8 4H9V5H8ZM1 7H2V8H1ZM7 7H8V8H7ZM4 8H5V9H4Z"/><path fill="#fff8d2" d="M3 4H5V5H3Z"/></symbol>
+    <symbol id="letter-icon" viewBox="0 0 9 9" shape-rendering="crispEdges"><path fill="#dc9c59" d="M0 1H9V8H0Z"/><path fill="#fff8d2" d="M1 2H8V3H6V4H3V3H1Z"/><path fill="#8bd2bd" d="M1 3H2V4H3V5H6V4H7V3H8V7H1Z"/><path fill="#e27664" d="M4 6H5V7H4Z"/></symbol>
+    <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 10a8.4 8.4 0 1 0-.9 6.2M20 4v6h-6"/></symbol>
+    <symbol id="book-icon" viewBox="0 0 24 24"><path d="M2 5q5-2 10 1q5-3 10-1v14q-5-2-10 1q-5-3-10-1ZM12 6v14M17 5v7l2-1"/></symbol>
+    <symbol id="house-icon" viewBox="0 0 24 24"><path d="M2 11L12 3l10 8M5 9v11h14V9M10 20v-7h4v7"/></symbol>
+    <symbol id="calendar-icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4m8-4v4M8 14h2m4 0h2m-8 3h2"/></symbol>
+    <symbol id="apple-icon" viewBox="0 0 24 24"><path d="M12 8C3 3 1 15 7 21q2 1 5 0q3 1 5 0C23 15 21 3 12 8Z" fill="#ffd3ad"/><path d="M12 8Q12 2 18 2Q17 7 12 8ZM12 8L9 4M7 14l1-2"/></symbol>
+    <symbol id="drop-icon" viewBox="0 0 24 24"><path d="M12 2C10 6 5 10 5 15a7 7 0 0 0 14 0c0-5-5-9-7-13Z" fill="#bde9f0"/><path d="M9 15q0 2 2 3"/></symbol>
+    <symbol id="moon-icon" viewBox="0 0 24 24"><path d="M13 3a9 9 0 1 0 8 12A8 8 0 0 1 13 3Z" fill="#e4d9f6"/><path d="M19 4v5m-2.5-2.5h5"/></symbol>
+  </defs></svg>
+
+  <div class="masthead">
+    <header class="wrap">
+      <h1><img src="./icon.svg" width="44" height="44" alt=""><span>EMA~</span>异世界朋友收集</h1>
+      <span class="live"><svg class="pixel" aria-hidden="true"><use href="#sun"/></svg>真实单人生活</span>
+      <button type="button" id="refresh" disabled><svg class="line" aria-hidden="true"><use href="#refresh-icon"/></svg><span>刷新</span></button>
+    </header>
+    <div id="error" role="alert" hidden></div>
+  </div>
+  <p id="notice" class="visually-hidden" role="status"></p>
+  <noscript>请启用 JavaScript 后刷新页面，以连接你的朋友。</noscript>
+
+  <main class="wrap">
+    <section id="invitation" class="paper" aria-labelledby="intro-title" hidden>
+      <div class="cover"><div class="photo"><img src="./avatar.png" width="256" height="256" alt="新朋友的像素头像"><span aria-hidden="true">新朋友<svg class="pixel"><use href="#heart"/></svg></span></div></div>
+      <div class="intro">
+        <div class="eyebrow"><svg class="pixel" aria-hidden="true"><use href="#heart"/></svg>只属于你的单人生活</div>
+        <h2 id="intro-title">遇见<em>亚托莉</em></h2>
+        <p>书房的窗外就是海。给亚托莉写封信吧，她会自己决定要做什么，也可以晚点再聊。</p>
+        <div id="invitation-settings"></div>
+        <button class="primary start-button" id="start" type="button" aria-describedby="intro-note" disabled><svg class="line" aria-hidden="true"><use href="#book-icon"/></svg><span id="start-label">开始相遇</span></button>
+        <div id="intro-note"><strong>这是独立创建的新角色，不会读取或覆盖已有角色。</strong><p>对话上下文会发送给 Penguin DeepSeek V4 Flash。每轮最多提交 3 次。每个 UTC 日最多 60 次，预算为 1 美元。</p></div>
+      </div>
+    </section>
+
+    <div id="workbench" hidden>
+      <aside class="side-stack">
+        <article class="paper friend" aria-labelledby="name">
+          <div class="panorama"><img class="portrait" src="./avatar.png" width="128" height="128" alt="朋友的像素头像"></div>
+          <div class="inset">
+            <div class="row name-row"><h2 id="name" tabindex="-1"></h2><span class="friend-label"><svg class="pixel" aria-hidden="true"><use href="#heart"/></svg>你的朋友</span></div>
+            <p id="profile"></p>
+            <dl class="body" aria-label="身体状态"><div><dt><svg class="line" aria-hidden="true"><use href="#apple-icon"/></svg>饥饿</dt><dd id="hunger"></dd></div><div><dt><svg class="line" aria-hidden="true"><use href="#drop-icon"/></svg>口渴</dt><dd id="thirst"></dd></div><div><dt><svg class="line" aria-hidden="true"><use href="#moon-icon"/></svg>疲劳</dt><dd id="fatigue"></dd></div></dl>
+            <div class="room row"><h3><svg class="line" aria-hidden="true"><use href="#house-icon"/></svg>当前位置</h3><strong id="place"></strong></div>
+            <div class="objects"><h3>身边</h3><ul id="items"></ul></div>
+            <div class="objects"><h3>随身</h3><ul id="inventory"></ul></div>
+            <div class="objects"><h3>相邻</h3><ul id="neighbors"></ul></div>
+          </div>
+        </article>
+        <section class="paper inset settings-card" aria-labelledby="settings-title"><h2 id="settings-title">生活设置</h2><div id="workbench-settings"></div></section>
+      </aside>
+
+      <div class="content-stack">
+        <section class="paper conversation" aria-labelledby="chat-title">
+          <div class="conversation-head inset"><div><p class="kicker">和她说说话</p><h2 id="chat-title">给亚托莉的信</h2></div><div class="state-meta"><span id="availability" class="status-pill"></span><span id="updated"></span></div></div>
+          <div id="host-warning" class="host-warning" role="status" hidden>宿主暂未就绪。你仍可查看生活和保存设置，稍后刷新再发送消息。</div>
+          <ol id="messages" aria-live="polite" aria-label="会话记录"></ol>
+          <form id="composer" class="inset">
+            <label class="visually-hidden" for="draft">发给朋友的消息</label>
+            <textarea id="draft" maxlength="500" rows="2" placeholder="写给她，按 Enter 发送…" aria-describedby="compose-note count" disabled></textarea>
+            <div class="compose-actions"><span id="count">0 / 500</span><button class="primary" id="send" type="submit" disabled><svg class="pixel" aria-hidden="true"><use href="#letter-icon"/></svg>发送</button></div>
+            <p id="compose-note" class="hint">收件后会在后台处理，刷新不会重复发送。Shift + Enter 换行。</p>
+          </form>
+        </section>
+
+        <section class="paper journal" aria-label="生活、日程和客观经历">
+          <div role="tablist" aria-label="查看生活">
+            <button type="button" id="life-tab" role="tab" aria-selected="true" aria-controls="life"><svg class="line" aria-hidden="true"><use href="#book-icon"/></svg>此刻</button>
+            <button type="button" id="plans-tab" role="tab" aria-selected="false" aria-controls="plans-panel" tabindex="-1"><svg class="line" aria-hidden="true"><use href="#calendar-icon"/></svg>日程</button>
+            <button type="button" id="history-tab" role="tab" aria-selected="false" aria-controls="history" tabindex="-1">客观经历</button>
+          </div>
+          <div class="inset" id="life" role="tabpanel" aria-labelledby="life-tab" tabindex="0">
+            <div class="activity"><div class="row"><h3>当前活动</h3><strong id="action"></strong><span id="activity-status" class="badge"></span></div><div class="row" id="measure"><progress id="progress" aria-label="活动进度"></progress><span id="amount"></span></div><p id="excerpt"></p></div>
+            <div class="usage"><h3>模型用量</h3><dl><div><dt>尝试</dt><dd id="attempts"></dd></div><div><dt>保守核销</dt><dd id="spent"></dd></div><div><dt>已预留</dt><dd id="reserved"></dd></div><div><dt>待核对次数</dt><dd id="unknown"></dd></div></dl><p id="last-decision" class="hint"></p></div>
+          </div>
+          <div class="inset" id="plans-panel" role="tabpanel" aria-labelledby="plans-tab" tabindex="0" hidden><ol class="timeline" id="plans"></ol></div>
+          <div class="inset" id="history" role="tabpanel" aria-labelledby="history-tab" tabindex="0" hidden><p class="hint objective-note">这里只记录已经发生的客观事件，不展示角色私心。</p><ol class="timeline" id="memories"></ol></div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <form id="settings" class="settings-form">
+    <label for="thinking">思考强度<select id="thinking" name="thinking"><option value="low">低档</option><option value="high">高档</option><option value="max">最高</option></select></label>
+    <label class="check"><input id="autonomy" name="autonomy" type="checkbox"><span><strong>允许自主唤醒</strong><small>每半小时至多一次机会，后台使用低档。开启后关闭页面仍可能计费。</small></span></label>
+    <label class="check" id="enabled-row"><input id="enabled" name="enabled" type="checkbox"><span><strong>继续生活</strong><small>关闭会停止新的决策与会话，已确认的活动和日程继续推进。</small></span></label>
+    <div id="settings-conflict" class="settings-conflict" role="alert" hidden><p>服务端设置已变化。你的未提交修改仍保留，核对后确认使用最新版本，才能保存。</p><button id="settings-rebase" type="button">使用最新版本继续</button></div>
+    <button id="save-settings" type="submit" disabled>保存设置</button>
+  </form>
+
+  <dialog id="pair-dialog" aria-labelledby="pair-title" aria-describedby="pair-help">
+    <form id="pair-form" method="dialog">
+      <div class="pair-mark"><svg class="pixel" aria-hidden="true"><use href="#heart"/></svg></div>
+      <h2 id="pair-title">连接本机朋友</h2>
+      <p id="pair-help">输入仅本机可读的配对码。可在终端运行 <code>pnpm friends:pair</code> 查看。配对码只保留在当前页面内存中。</p>
+      <label for="pair-code">配对码</label><input id="pair-code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <p id="pair-error" role="alert" hidden></p>
+      <button class="primary" id="pair-submit" type="submit">连接</button>
+    </form>
+  </dialog>
+</body>
+</html>

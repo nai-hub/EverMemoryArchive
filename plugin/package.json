@@ -1,0 +1,11 @@
+{
+  "name": "@local/ema-friends",
+  "version": "0.2.0",
+  "description": "EMA single-companion workbench, single-user validation release",
+  "private": true,
+  "type": "module",
+  "keywords": ["penguin-plugin"],
+  "files": ["ifaces.json", "workbenches", "icon.svg"],
+  "scripts": {"build": "penguin-kit build --project tsconfig.json --out ifaces.json"},
+  "devDependencies": {"@prismshadow/penguin-core": "0.2.23", "typescript": "^5.6.0"}
+}

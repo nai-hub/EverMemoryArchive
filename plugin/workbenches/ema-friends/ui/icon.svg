@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>EMA 异世界朋友收集</title>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path fill="#498879" stroke="#356b62" stroke-width="3" d="M3 19Q16 17 32 25Q48 17 61 19V53Q48 51 32 58Q16 51 3 53Z"/>
+    <path fill="#fff7d9" stroke="#498879" stroke-width="2" d="M7 13Q21 12 32 21Q43 12 57 13V47Q44 47 32 54Q20 47 7 47Z"/>
+    <path d="M32 21V53M13 38L23 41M13 32L23 35" stroke="#e7c295" stroke-width="2"/>
+    <path d="M42 42L50 40V58L46 55L42 60Z" fill="#e57965"/>
+    <path d="M32 36Q28 18 10 21Q15 35 32 36ZM32 36Q37 24 53 25Q48 35 32 36Z" fill="#7eb585"/>
+    <path d="M32 7C38-1 49 7 44 15L32 28 20 15C15 7 26-1 32 7Z" fill="#ef8971" stroke="#fffdf3" stroke-width="2.6"/>
+    <path d="M24 12Q23 9 26 9" stroke="#ffe5b5" stroke-width="2.6"/>
+  </g>
+</svg>

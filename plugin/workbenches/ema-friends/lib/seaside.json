@@ -1,0 +1,31 @@
+{
+  "places": [
+    {"id":"study","name":"海边小屋 · 书房","neighbors":["terrace","kitchen","bedroom"]},
+    {"id":"bedroom","name":"阁楼卧室","neighbors":["study"]},
+    {"id":"kitchen","name":"小厨房","neighbors":["study","terrace"]},
+    {"id":"terrace","name":"海景露台","neighbors":["study","kitchen","beach"]},
+    {"id":"beach","name":"潮池海岸","neighbors":["terrace","square"]},
+    {"id":"square","name":"灯塔广场","neighbors":["beach"]}
+  ],
+  "items": [
+    {"id":"pool","placeId":"study","name":"《潮池手记》","kind":"book","pages":[
+      "退潮后，礁石之间留下一个个小水洼。把脸凑近水面，先看到的是一小片天空。",
+      "等倒影散开，一枚贝壳忽然迈着细腿走了。寄居蟹背着自己的家，沿石缝慢慢爬。",
+      "岸边的水位又升了起来。两片小小的海连成一片，贝壳也消失在波纹里。",
+      "第二天，我带了一只空螺壳来。沙上印着两行浅浅的点，一直通往岩缝。",
+      "新壳还在，旧壳却不见了。我在本子上把‘搬走’划掉，改成了‘没有看见’。"
+    ]},
+    {"id":"glass","placeId":"study","name":"一壶凉水","kind":"water","portions":6},
+    {"id":"bread","placeId":"study","name":"奶油面包","kind":"food","portions":4},
+    {"id":"rice","placeId":"kitchen","name":"蟹肉饭团","kind":"food","portions":40},
+    {"id":"apple","placeId":"kitchen","name":"一筐苹果","kind":"food","portions":32},
+    {"id":"water","placeId":"kitchen","name":"饮水桶","kind":"water","portions":96},
+    {"id":"plant","placeId":"terrace","name":"薄荷盆栽"},
+    {"id":"shell","placeId":"beach","name":"浅粉色扇贝壳"},
+    {"id":"wind","placeId":"square","name":"《灯塔守夜人》","kind":"book","pages":[
+      "每晚点灯之前，守夜人都要把窗玻璃擦一遍。今天的盐霜格外厚。",
+      "远处亮起了两点渔火。他照例把风向写在值班簿上。东南风，海面平缓。",
+      "天亮时，最早进港的小船顺路送来一袋橘子，纸袋上画着一座亮灯的塔。"
+    ]}
+  ]
+}

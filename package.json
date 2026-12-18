@@ -1,7 +1,7 @@
 {
   "name": "ema-next",
   "version": "1.0.0-next.1",
-  "description": "新版 EMA 设计与 Penguin 原生能力验证",
+  "description": "EMA~异世界朋友收集 · Penguin 单人生活验证版",
   "author": "Ema Fan Club",
   "license": "Apache-2.0",
   "private": true,
@@ -9,8 +9,16 @@
   "packageManager": "pnpm@12.16.1",
   "scripts": {
     "docs:governance": "node scripts/check-doc-governance.mjs",
-    "test": "node --test probes/phase3/*.test.mjs",
-    "probe:host": "node probes/phase3/run.mjs"
+    "test": "node --test probes/phase3/*.test.mjs test/*.test.mjs",
+    "probe:host": "node probes/phase3/run.mjs",
+    "test:core": "node --test test/*.test.mjs",
+    "test:sdk": "node test/sdk.mjs",
+    "build": "node scripts/check-core.mjs",
+    "build:friends": "node scripts/build-friends.mjs",
+    "preview:friends": "node scripts/preview-friends.mjs",
+    "test:friends:browser": "node scripts/browser-friends.mjs",
+    "friends:pair": "node scripts/pair-friends.mjs",
+    "friends:install": "node scripts/install-friends.mjs"
   },
   "engines": {
     "node": ">=24"
