@@ -1,0 +1,349 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fork} from 'node:child_process';
+import {once} from 'node:events';
+import {openStore} from '../src/store.mjs';
+import {runtime} from '../src/runtime.mjs';
+import {delivery} from '../src/delivery.mjs';
+import {createGate,fixturePolicy} from '../src/gate.mjs';
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(),'ema4-'));
+  const file = join(root,'test.sqlite');
+  let ms = 100, s;
+  function reopen() {
+    s?.close();
+    const store = openStore({file,projectId:'p',worldInstanceId:'w',clock:()=>ms});
+    const rt = runtime(store);
+    s = {...store,rt,events:delivery({...store,person:rt.person}),file,reopen,tick:n=>{ms=n;}};
+    return s;
+  }
+  t.after(()=>{s?.close();rmSync(root,{recursive:true});});
+  reopen();
+  for (const personaId of ['a','b']) s.rt.register({personaId,profile:'one',tools:['move']});
+  return s;
+}
+const signal = (personaId,sourceId,parentTaskRef=null) => ({personaId,sourceId,parentTaskRef,contentRef:'source',deadline:900000});
+const fact = i => ({schemaVersion:1,eventId:`e${i}`,receiptId:`r${i}`,type:'presence.moved',turnId:'t',rootEventId:'root',
+  personaId:'a',worldInstanceId:'w',occurredAt:i,visible:{to:'hall'}});
+
+test('V-R16: interrupted offer, consumption rollback, lost ACK, expiry and serial writers',t=>{
+  let s = fixture(t);
+  const w = s.rt.signal(signal('a','one'));
+  s = s.reopen();
+  s.db.exec(`CREATE TEMP TRIGGER fail BEFORE INSERT ON consumption BEGIN SELECT RAISE(ABORT,'fault'); END`);
+  assert.throws(()=>s.rt.consume(w),/fault/);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM turns').get().n,0);
+  s = s.reopen();
+  const ack = s.rt.consume(w);
+  s = s.reopen();
+  assert.deepEqual(s.rt.consume(w),ack);
+  assert.equal(s.rt.confirm(ack),true);
+  assert.throws(()=>s.rt.signal({...signal('a','one'),contentRef:'different'}),/CONFLICT/);
+  const next = s.rt.consume(s.rt.signal(signal('a','two')));
+  const first = s.rt.claim('a');
+  assert.equal(first.turnId,ack.turnId);
+  assert.equal(s.rt.claim('a'),null);
+  s.tick(70000);
+  assert.equal(s.rt.claim('a').turnId,next.turnId);
+  assert.equal(s.rt.authorize(first),false);
+  assert.equal(s.rt.consume(s.rt.signal({...signal('a','old'),deadline:12})).outcome,'EXPIRED');
+});
+
+test('V-R14: five bounded opportunities, conserved root, 1700 units; no sixth or depth four',async t=>{
+  const s=fixture(t);
+  const gate=createGate({...s,authorize:s.rt.authorize,policy:fixturePolicy});
+  const parents=[null];
+  const ids=[];
+  for(let i=0;i<7;i++) {
+    const actor=i%2?'a':'b';
+    const msg=signal(actor,`wake${i}`,parents.shift());
+    const ack=s.rt.consume(s.rt.signal(msg));
+    if(i>=5) {assert.equal(ack.outcome,'ROOT_LIMIT'); continue;}
+    const c=s.rt.claim(actor);
+    ids.push(c.rootEventId);
+    parents.push(c.turnId,c.turnId);
+    const r=await gate.run(c,{kind:'text',key:'first',round:1,wire:'x'.repeat(100)},async()=>({value:'x',outputUnits:20}));
+    assert.ok(r.ok);
+    assert.ok(s.rt.finish(c,'completed'));
+    assert.deepEqual(s.rt.consume(s.rt.signal(msg)),ack);
+  }
+  assert.equal(new Set(ids).size,1);
+  assert.equal(gate.stats().spent,1700);
+  let parent=null;
+  for(let i=0;i<=4;i++) {
+    const r=s.rt.consume(s.rt.signal(signal('a',`chain${i}`,parent)));
+    assert.equal(r.outcome,i===4?'ROOT_LIMIT':'queued');
+    parent=r.turnId;
+  }
+});
+
+test('V-R07/08: 120 backlog, cancellation, bounded batches and no restart inference',t=>{
+  let s=fixture(t);
+  s.tx(()=>{for(let i=0;i<120;i++) s.events.publish({...fact(i),personaId:i===70?'b':'a'});});
+  const sizes=[s.events.drain()];
+  assert.ok(s.rt.rotate('b',1,{enabled:false,tools:[]}));
+  for (const ms of [86399999,86400001,5,6]) {
+    s.tick(ms); s=s.reopen(); sizes.push(s.events.drain()); s.now();
+  }
+  assert.deepEqual(sizes,[32,32,32,24,0]);
+  assert.equal(s.now(),86400001);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM experiences').get().n,119);
+  assert.equal(s.events.memories('b').length,0);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM turns').get().n,0);
+});
+
+test('V-R17: immutable recipient and purpose, stale ACK, replay of consumer commit',t=>{
+  let s=fixture(t);
+  const views=['a','b'].flatMap(recipientRef=>['memory','view'].map(purpose=>({recipientRef,purpose,visible:{to:'hall'}})));
+  s.tx(()=>s.events.publish(fact(0),views));
+  const [one,two]=s.events.batch();
+  const ack=s.events.consume(one);
+  assert.ok(s.events.confirm(ack));
+  const old=s.events.consume(two);
+  assert.ok(s.events.renew(two));
+  assert.equal(s.events.confirm(old),false);
+  s=s.reopen();
+  assert.equal(s.events.batch().length,3);
+  assert.equal(s.events.consume(s.events.batch()[0]).commitRef,old.commitRef);
+  assert.equal(s.events.drain(),3);
+  assert.equal(s.events.drain(),0);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM inbox').get().n,4);
+  assert.equal(s.events.memories('a').length,1);
+  assert.equal(s.events.memories('b').length,1);
+});
+
+test('V-R11: failed personal writes terminate after three attempts across reopen',t=>{
+  let s=fixture(t);
+  s.tx(()=>s.events.publish(fact(1)));
+  s.db.exec(`CREATE TRIGGER fail BEFORE INSERT ON experiences BEGIN SELECT RAISE(ABORT,'fault'); END`);
+  for(let i=0;i<3;i++){s=s.reopen();assert.equal(s.events.drain(),1);}
+  assert.equal(s.events.drain(),0);
+  assert.equal(s.db.prepare('SELECT state FROM outbox').get().state,'NEEDS_ATTENTION');
+  assert.equal(s.db.prepare('SELECT count(*) n FROM inbox').get().n,0);
+});
+
+for (const same of [true,false]) test(`V-R02/03: independent processes, ${same?'same writer':'last 3040 units'}`,{timeout:10000},async t=>{
+  const s=fixture(t);
+  for (const actor of ['a','b']) s.rt.consume(s.rt.signal(signal(actor,'one')));
+  const workers=['a',same?'a':'b'].map(a=>fork(new URL('./worker.mjs',import.meta.url),[s.file,a],{env:{}}));
+  const exits=workers.map(w=>once(w,'exit'));
+  await Promise.all(workers.map(w=>once(w,'message')));
+  const replies=workers.map(w=>once(w,'message'));
+  workers.forEach(w=>w.send('go'));
+  const result=(await Promise.all(replies)).map(([reply])=>reply);
+  assert.equal(result.filter(r=>r.claimed).length,same?1:2);
+  assert.equal(result.filter(r=>r.ok).length,1);
+  assert.equal(result.reduce((n,r)=>n+r.received,0),1);
+  assert.deepEqual(await Promise.all(exits),[[0,null],[0,null]]);
+  assert.equal(s.db.prepare('SELECT sum(actual) cost FROM gate_attempt').get().cost,3040);
+});
+
+test('I08: unknown schema blocks later events in the same stream only',t=>{
+  const s=fixture(t);
+  s.tx(()=>{
+    s.events.publish({...fact(1),schemaVersion:2,streamId:'S',seq:1});
+    s.events.publish({...fact(2),schemaVersion:1,streamId:'S',seq:2});
+    s.events.publish(fact(3));
+  });
+  assert.equal(s.events.drain(),3);
+  assert.deepEqual(s.events.memories('a').map(m=>m.eventId),['e3']);
+  assert.equal(s.events.drain(),0);
+});
+
+test('I08: zero-row acknowledgement is bounded; no duplicate memory',t=>{
+  const s=fixture(t);
+  s.tx(()=>s.events.publish(fact(1)));
+  s.db.exec(`CREATE TRIGGER lost BEFORE UPDATE ON outbox WHEN NEW.state='confirmed' BEGIN SELECT RAISE(IGNORE); END`);
+  assert.deepEqual(Array.from({length:5},()=>s.events.drain()),[1,1,1,0,0]);
+  assert.equal(s.events.memories('a').length,1);
+});
+
+for(const offset of [31000,86400000]) test(`I04: authorization crosses submission boundary ${offset}`,async t=>{
+  const s=fixture(t);
+  s.rt.consume(s.rt.signal(signal('a','one')));
+  const c=s.rt.claim('a');
+  let checks=0,sent=0;
+  const gate=createGate({...s,policy:fixturePolicy,authorize:ctx=>{
+    const ok=s.rt.authorize(ctx);
+    if(++checks===3) s.tick(offset);
+    return ok;
+  }});
+  const r=await gate.run(c,{kind:'text',wire:'x',key:'k',round:1},async()=>{sent++;return {value:'x',outputUnits:1};});
+  assert.equal(sent,0);
+  assert.equal(r.ok,false);
+  assert.equal(gate.stats().reserved,0);
+});
+
+import {stages} from '../src/stages.mjs';
+function stageFixture(s) {
+  return stages({...s,publish:s.events.publish,authorize:(a,receipt)=>{
+    const p=s.rt.person(a.personaId);
+    return receipt===`grant:${a.turnId}` && p.enabled===1 && p.runtimeGeneration===a.runtimeGeneration && p.permissionVersion===a.permissionVersion;
+  }});
+}
+test('V-R15: five grants, 15 stages, 45 fenced attempts; no fourth stage or model',t=>{
+  let s=fixture(t), engine=stageFixture(s), attempts=0;
+  const grants=[];
+  for(let i=0;i<5;i++) {
+    const ack=s.rt.consume(s.rt.signal(signal('a',`grant${i}`,i?grants[Math.floor((i-1)/2)].turnId:null)));
+    const c=s.rt.claim('a');
+    grants.push({turnId:ack.turnId,activityId:engine.accept(c,`grant:${c.turnId}`,[1,2,3])});
+    s.rt.finish(c,'completed');
+  }
+  for(let stage=1;stage<=3;stage++) {
+    engine.advance(stage);
+    for(const {activityId} of grants) {
+      let old;
+      for(let retry=0;retry<3;retry++) {
+        const grant=engine.acquire(activityId,stage,stage);
+        assert.ok(grant); attempts++;
+        if (old) assert.equal(engine.commit(old),null);
+        old=grant;
+        if(retry<2) s.tick(86400000+1100*attempts);
+        else assert.ok(engine.commit(grant));
+      }
+    }
+    s=s.reopen(); engine=stageFixture(s);
+  }
+  assert.equal(attempts,45);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM stage_effects').get().n,15);
+  assert.equal(engine.acquire(grants[0].activityId,4,4),null);
+  assert.equal(s.events.drain(),15);
+});
+test('V-R10: stage transaction rollback, pause and fencing',t=>{
+  const s=fixture(t), engine=stageFixture(s);
+  s.rt.consume(s.rt.signal(signal('a','grant')));
+  const c=s.rt.claim('a');
+  const key=engine.accept(c,`grant:${c.turnId}`,[1]);
+  assert.equal(engine.acquire(key,1,1),null);
+  engine.advance(1);
+  const first=engine.acquire(key,1,1);
+  s.db.exec(`CREATE TEMP TRIGGER fail BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT,'fault'); END`);
+  assert.throws(()=>engine.commit(first),/fault/);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM stage_effects').get().n,0);
+  assert.ok(engine.pause(key,1));
+  assert.equal(engine.commit(first),null);
+});
+
+test('V-R10: two independent executors race a single authorized completion', {timeout:10000},async t=>{
+  const s=fixture(t),engine=stageFixture(s);
+  s.rt.consume(s.rt.signal(signal('a','race')));
+  const c=s.rt.claim('a');
+  const activityId=engine.accept(c,`grant:${c.turnId}`,[1]);
+  s.rt.finish(c,'completed');
+  engine.advance(1);
+  const workers=[0,1].map(()=>fork(new URL('./worker.mjs',import.meta.url),[s.file,'a',activityId],{env:{}}));
+  const exits=workers.map(w=>once(w,'exit'));
+  await Promise.all(workers.map(w=>once(w,'message')));
+  const replies=workers.map(w=>once(w,'message'));
+  workers.forEach(w=>w.send('go'));
+  assert.equal((await Promise.all(replies)).filter(([ok])=>ok).length,1);
+  assert.deepEqual(await Promise.all(exits),[[0,null],[0,null]]);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM stage_effects').get().n,1);
+  assert.equal(s.events.drain(),1);
+});
+
+import {openCore} from '../src/core.mjs';
+import {createWorld} from '../src/world.mjs';
+test('I05/I08: restart after effect commit only looks up durable results, missing command is quarantined',async t=>{
+  const s=fixture(t);
+  const options={file:s.file,projectId:'p',worldInstanceId:'w',clock:()=>100,policy:fixturePolicy};
+  const core=openCore(options);
+  core.seed({places:[{id:'r',name:'room'}],actors:[{personaId:'a',placeId:'r'}],items:[{id:'i',name:'book',placeId:'r'}]});
+  core.close();
+  s.rt.consume(s.rt.signal(signal('a','interrupted')));
+  const context=s.rt.claim('a');
+  const gate=createGate({...s,authorize:s.rt.authorize,policy:fixturePolicy});
+  const model=await gate.run(context,{kind:'text',round:1,key:'first',wire:'x'},async()=>({value:null,outputUnits:0}));
+  assert.ok(model.ok);
+  const c={...context,attemptId:model.attemptId};
+  const world=createWorld({...s,authorize:x=>gate.valid(x),publish:s.events.publish});
+  const itemRef=world.snapshot(c).items[0].itemRef;
+  for(const k of ['accepted','missing']) s.db.prepare(`INSERT INTO native_calls VALUES(?,?,?,?,'pending',NULL)`).run(c.turnId,k,'fixture',model.attemptId);
+  const result=world.dispatch(c,{callId:'accepted',name:'take',args:{itemRef}});
+  assert.equal(result.visible.status,'committed');
+  s.close();
+  for(let i=0;i<3;i++) {
+    const resumed=openCore(options);
+    assert.equal(resumed.reconcile(),i?0:2);
+    assert.equal(resumed.drain(),i?0:1);
+    assert.equal(resumed.stats().attempts,1);
+    resumed.close();
+  }
+  const reopened=s.reopen();
+  assert.equal(reopened.db.prepare('SELECT count(*) n FROM world_effects').get().n,1);
+  assert.equal(reopened.db.prepare("SELECT receiptId FROM native_calls WHERE callId='accepted'").get().receiptId,result.receiptId);
+  assert.equal(reopened.db.prepare("SELECT state FROM native_calls WHERE callId='missing'").get().state,'NEEDS_ATTENTION');
+});
+
+test('I08: temporary predecessor ACK loss defers, then releases its successor',t=>{
+  const s=fixture(t);
+  s.tx(()=>{
+    for(const seq of [1,2]) s.events.publish({...fact(seq),streamId:'same',seq});
+  });
+  s.db.exec(`CREATE TEMP TRIGGER fault BEFORE UPDATE ON outbox WHEN NEW.state='confirmed' AND OLD.attempts=0 AND OLD.eventId='e1' BEGIN SELECT RAISE(IGNORE); END`);
+  assert.equal(s.events.drain(),2);
+  assert.equal(s.events.memories('a').length,1);
+  assert.equal(s.events.drain(),2);
+  assert.equal(s.events.memories('a').length,2);
+  assert.equal(s.events.drain(),0);
+});
+
+test('V-R10/11: invalid grants, async/false publication, failed attempts never reused',t=>{
+  const s=fixture(t);
+  let calls=0;
+  const engine=stages({...s,authorize:()=>true,publish:()=>{
+    calls++;
+    if(calls===1) return false;
+    if(calls===2) return Promise.resolve();
+    throw Error('PUBLICATION_FAILED');
+  }});
+  s.rt.consume(s.rt.signal(signal('a','once')));
+  const c=s.rt.claim('a');
+  assert.throws(()=>engine.accept(c,'grant',[,2]),/INVALID_GRANT/);
+  const key=engine.accept(c,'grant',[1]);
+  engine.advance(1);
+  for(let i=1;i<=3;i++) {
+    const grant=engine.acquire(key,1,1);
+    assert.ok(grant);
+    assert.throws(()=>engine.commit(grant),/PUBLICATION_FAILED/);
+    assert.equal(engine.commit(grant),null);
+    assert.equal(calls,i);
+    s.tick(i*2000);
+  }
+  assert.equal(engine.acquire(key,1,1),null);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM stage_effects').get().n,0);
+  assert.equal(s.db.prepare('SELECT state FROM activities').get().state,'NEEDS_ATTENTION');
+});
+
+test('V-R10: rejected publication rolls back without terminating the worker',async t=>{
+  const s=fixture(t);
+  const engine=stages({...s,authorize:()=>true,publish:e=>{
+    s.events.publish(e);
+    return Promise.reject(Error('rejected publication'));
+  }});
+  s.rt.consume(s.rt.signal(signal('a','rejection')));
+  const c=s.rt.claim('a');
+  const key=engine.accept(c,'grant',[1]);
+  engine.advance(1);
+  assert.throws(()=>engine.commit(engine.acquire(key,1,1)),/PUBLICATION_FAILED/);
+  await new Promise(resolve=>setImmediate(resolve));
+  for (const table of ['stage_effects','facts','outbox']) {
+    assert.equal(s.db.prepare(`SELECT count(*) n FROM ${table}`).get().n,0);
+  }
+});
+
+test('private parent scope is neither transferable nor valid after rotation',t=>{
+  const {rt}=fixture(t);
+  const route={channelPluginId:'web',accountRef:'account',externalConversationRef:'chat',ownerId:'owner',
+    audienceRef:'reader',scope:'private',senderRef:'user',bindingVersion:1};
+  const parent=rt.consume(rt.signal({...signal('a','private'),route})).turnId;
+  assert.equal(rt.signal(signal('b','other',parent)),null);
+  assert.ok(rt.signal(signal('a','own',parent)));
+  assert.ok(rt.rotate('a',1,{enabled:true,tools:[]}));
+  assert.equal(rt.signal(signal('a','stale',parent)),null);
+});

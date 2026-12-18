@@ -1,0 +1,369 @@
+import {validLife} from './life-tools.mjs';
+import {digest as canonicalDigest} from './runtime.mjs';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+
+// P03/P05/P09: I03 reads local state; only I05-originated I06/I07 calls
+// enter the call ledger. I08 receives the actor's projection, not the scene.
+const LIMIT = 64; // per floor, inventory and set of outgoing edges (rules v1)
+const tools = new Map([
+  ['observe', []], ['inspect', ['targetRef']], ['move', ['destinationRef']],
+  ['take', ['itemRef']], ['put', ['itemRef', 'destinationRef']],
+]);
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const text = value => typeof value === 'string' && value.length <= 256 &&
+  value.trim().length > 0 && !value.includes('\0') && value.isWellFormed();
+const version = n => Number.isSafeInteger(n) && n >= 0;
+const rejected = reasonCode => ({ receiptId: null, visible: { status: 'rejected', reasonCode } });
+
+function exact(obj, keys) {
+  if (!obj || typeof obj !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(obj))) return false;
+  return Reflect.ownKeys(obj).length === keys.length && keys.every(k => {
+    const d = Object.getOwnPropertyDescriptor(obj, k);
+    return d?.enumerable && Object.hasOwn(d, 'value');
+  });
+}
+
+function parseCall(call) {
+  if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
+  const { callId, name, args } = call;
+  if (validLife(name,args)) return structuredClone({callId,name,args});
+  const keys = name === 'observe' && args && Object.hasOwn(args, 'areaRef') ? ['areaRef'] : tools.get(name);
+  if (!keys || !exact(args, keys) || !keys.every(k => text(args[k]))) return null;
+  return { callId, name, args: Object.fromEntries(keys.map(k => [k, args[k]])) };
+}
+
+// References survive a continuation attempt, not a different turn, lease or
+// authority. The persisted random key keeps I03 read-only, including on restart.
+function scope(c) {
+  return digest([c.worldInstanceId, c.personaId, c.turnId, c.runtimeGeneration,
+    c.permissionVersion, c.leaseId, c.rootEventId, c.expiresAt]);
+}
+const businessKey = (c, callId) => digest([c.worldInstanceId, c.personaId, c.turnId, callId]);
+
+export function createWorld({ db, tx, now, authorize, publish, clock=now, plans, body, memory, worldInstanceId }) {
+  if (![tx, now, authorize, publish].every(fn => typeof fn === 'function')) throw new TypeError('world dependencies');
+  function write(fn) {
+    return tx(() => {
+      if (!db.isTransaction) throw new Error('world requires a transaction');
+      return fn();
+    });
+  }
+  // A consistent read without acquiring a writer reservation for I03.
+  function read(fn) {
+    if (db.isTransaction) return fn();
+    db.exec('BEGIN DEFERRED');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  write(() => db.exec(`
+    CREATE TABLE IF NOT EXISTS world_seed (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), ref_key BLOB NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_places (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS world_edges (
+      src TEXT REFERENCES world_places NOT NULL, dst TEXT REFERENCES world_places NOT NULL,
+      PRIMARY KEY(src,dst), CHECK(src<>dst)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_actors (
+      id TEXT PRIMARY KEY, place TEXT NOT NULL REFERENCES world_places,
+      revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_items (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, place TEXT REFERENCES world_places,
+      holder TEXT REFERENCES world_actors, revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+      CHECK((place IS NULL) <> (holder IS NULL))
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS world_floor ON world_items(place,id);
+    CREATE INDEX IF NOT EXISTS world_inventory ON world_items(holder,id);
+    CREATE TABLE IF NOT EXISTS world_calls (
+      business_key TEXT PRIMARY KEY, scope TEXT NOT NULL, payload_digest TEXT NOT NULL,
+      receipt_id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, response TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_effects (
+      event_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL UNIQUE REFERENCES world_calls(receipt_id),
+      evidence_id TEXT NOT NULL UNIQUE, stream_id TEXT NOT NULL, seq INTEGER NOT NULL,
+      fact TEXT NOT NULL, UNIQUE(stream_id,seq)
+    ) STRICT;
+  `));
+
+  function seed({ places, actors, items }) {
+    return write(() => {
+      if (db.prepare('SELECT 1 FROM world_seed').get()) throw new Error('world already seeded');
+      if (!Array.isArray(places) || !places.length || !Array.isArray(actors) || !Array.isArray(items)) {
+        throw new TypeError('invalid world seed');
+      }
+      db.exec('INSERT INTO world_seed VALUES(1,randomblob(32))');
+      const counts = new Map();
+      for (const { id, name } of places) {
+        if (!text(id) || !text(name)) throw new TypeError('invalid place');
+        db.prepare('INSERT INTO world_places VALUES(?,?)').run(id, name);
+        counts.set(id, 0);
+      }
+      for (const { id, neighbors = [] } of places) {
+        if (!Array.isArray(neighbors) || neighbors.length > LIMIT) throw new TypeError('invalid neighbors');
+        for (const dst of neighbors) {
+          if (!counts.has(dst)) throw new TypeError('invalid destination');
+          db.prepare('INSERT INTO world_edges VALUES(?,?)').run(id, dst);
+        }
+      }
+      for (const { personaId, placeId } of actors) {
+        if (!text(personaId) || !counts.has(placeId)) throw new TypeError('invalid actor');
+        db.prepare('INSERT INTO world_actors(id,place) VALUES(?,?)').run(personaId, placeId);
+      }
+      for (const { id, name, placeId } of items) {
+        if (!text(id) || !text(name) || !counts.has(placeId) || counts.get(placeId) >= LIMIT) {
+          throw new TypeError('invalid item or full floor');
+        }
+        counts.set(placeId, counts.get(placeId) + 1);
+        db.prepare('INSERT INTO world_items(id,name,place) VALUES(?,?,?)').run(id, name, placeId);
+      }
+      body?.seed({places,actors,items});
+      return true;
+    });
+  }
+
+  function allowed(c, snapshot = false) {
+    return [c.worldInstanceId, c.personaId, c.turnId, c.leaseId, c.rootEventId].every(text) &&
+      (snapshot && c.attemptId == null || text(c.attemptId)) &&
+      version(c.permissionVersion) && version(c.runtimeGeneration) && Number.isFinite(c.expiresAt) &&
+      now() < c.expiresAt && authorize(c) === true;
+  }
+
+  // Topology is immutable after seed. Position revision fences leave/return;
+  // object revision fences take/put ABA without invalidating unrelated objects.
+  function scene(c) {
+    const actor = db.prepare(`SELECT a.place,a.revision,p.name,s.ref_key FROM world_actors a
+      JOIN world_places p ON p.id=a.place CROSS JOIN world_seed s WHERE a.id=?`).get(c.personaId);
+    if (!actor) return null;
+    const binding = [scope(c), actor.place, actor.revision];
+    const ref = (...parts) => createHmac('sha256', actor.ref_key).update(JSON.stringify([binding, ...parts])).digest('base64url');
+    const local = db.prepare('SELECT id,name,revision FROM world_items WHERE place=? ORDER BY id LIMIT ?')
+      .all(actor.place, LIMIT + 1);
+    const held = db.prepare('SELECT id,name,revision FROM world_items WHERE holder=? ORDER BY id LIMIT ?')
+      .all(c.personaId, LIMIT + 1);
+    const exits = db.prepare(`SELECT p.id,p.name FROM world_edges e JOIN world_places p ON p.id=e.dst
+      WHERE e.src=? ORDER BY e.dst LIMIT ?`).all(actor.place, LIMIT + 1);
+    if ([local, held, exits].some(list => list.length > LIMIT)) throw new Error('world scene exceeds rules v1');
+    const available = row => !body || body.available(row.id);
+    const itemRef = (kind,id,revision) => ref(kind,id,revision,body?.contentVersion(id));
+    const item = (row, kind) => ({ ...row, itemRef: itemRef(kind, row.id, row.revision) });
+    return {
+      actor, ref, itemRef, viewer:c, here: { name: actor.name, destinationRef: ref('floor') },
+      items: local.filter(available).map(row => item(row, 'floor-item')),
+      inventory: held.filter(available).map(row => item(row, 'held-item')),
+      destinations: exits.map(row => ({ ...row, destinationRef: ref('exit', row.id) })),
+    };
+  }
+
+  function observe(s, observedAt) {
+    const visibleItem = ({ name, itemRef, id }) => ({ name, itemRef, ...body?.describe(s.viewer,id) });
+    const view = {
+      place: s.here, areaRef: s.ref('area'), items: s.items.map(visibleItem),
+      inventory: s.inventory.map(visibleItem),
+      destinations: s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef })),
+    };
+    return { status: 'observed', source: 'world', scope: 'local', observedAt, version: digest(view), ...view };
+  }
+
+  function snapshot(ctx) {
+    const c = Object.freeze({ ...ctx });
+    return read(() => {
+      if (!allowed(c, true)) return rejected('FORBIDDEN').visible;
+      if (body?.sleeping(c)) return rejected('NOT_AVAILABLE').visible;
+      const s = scene(c);
+      const at = now();
+      return s && at < c.expiresAt ? observe(s, clock()) : rejected('NOT_AVAILABLE').visible;
+    });
+  }
+
+  // Resolve only against this person's current candidates. A stale, foreign,
+  // fabricated or invisible reference follows exactly the same rejection path.
+  function resolve(s, call) {
+    const {name,args}=call;
+    const c=s.viewer;
+    if (body?.sleeping(c) && name!=='controlActivity') return null;
+    if (['rememberIntent','changePlan','viewPlan'].includes(name)) return plans?.resolve(c,call,s);
+    if (name==='recall') return memory && {};
+    if (['read','eat','drink','rest','sleep','controlActivity'].includes(name)) {
+      if (!body) return null;
+      let internal=call;
+      if (args.itemRef) {
+        const item=[...s.items,...s.inventory].find(i=>i.itemRef===args.itemRef);
+        if (!item) return null;
+        internal={...call,args:{itemId:item.id}};
+      }
+      return body.check(c,internal) ? internal : null;
+    }
+    const floorItem = ref => s.items.find(i => i.itemRef === ref);
+    const heldItem = ref => s.inventory.find(i => i.itemRef === ref);
+    const exit = ref => s.destinations.find(p => p.destinationRef === ref);
+    switch (name) {
+      case 'observe': return (!args.areaRef || args.areaRef === s.ref('area')) && s.here;
+      case 'inspect': {
+        const ref = args.targetRef;
+        const item = floorItem(ref) || heldItem(ref);
+        if (item) return { kind: 'item', name: item.name, held: !!heldItem(ref), ...body?.describe(c,item.id) };
+        const place = ref === s.here.destinationRef || ref === s.ref('area') ? s.here : exit(ref);
+        return place && { kind: 'place', name: place.name };
+      }
+      case 'move': return exit(args.destinationRef);
+      case 'take': return s.inventory.length < LIMIT && floorItem(args.itemRef);
+      case 'put': return args.destinationRef === s.here.destinationRef && s.items.length < LIMIT && heldItem(args.itemRef);
+    }
+  }
+
+  function replay(c, key, payload) {
+    const row = db.prepare('SELECT scope,payload_digest,response FROM world_calls WHERE business_key=?').get(key);
+    if (!row) return null;
+    if (row.scope !== scope(c) || !(now() < c.expiresAt)) return rejected('FORBIDDEN');
+    if (payload && row.payload_digest !== payload) return rejected('CONFLICT');
+    return { ...JSON.parse(row.response), replayed: true };
+  }
+
+  function lookup(ctx, callId) {
+    const c = Object.freeze({ ...ctx });
+    return read(() => {
+      if (!allowed(c)) return rejected('FORBIDDEN');
+      if (!text(callId)) return rejected('INVALID_ARGUMENT');
+      return replay(c, businessKey(c, callId));
+    });
+  }
+
+  function apply(c, name, s, target) {
+    const { actor } = s;
+    const moving = name === 'move';
+    const taking = name === 'take';
+    const beforeRevision = moving ? actor.revision : target.revision;
+    const afterRevision = beforeRevision + 1;
+    if (!version(afterRevision)) throw new Error('world revision exhausted');
+    let change;
+    if (moving) {
+      change = db.prepare(`UPDATE world_actors SET place=?,revision=revision+1
+        WHERE id=? AND place=? AND revision=? AND EXISTS(SELECT 1 FROM world_edges WHERE src=? AND dst=?)`)
+        .run(target.id, c.personaId, actor.place, beforeRevision, actor.place, target.id);
+    } else {
+      change = db.prepare(`UPDATE world_items SET place=?,holder=?,revision=revision+1
+        WHERE id=? AND revision=? AND place IS ? AND holder IS ?`)
+        .run(taking ? null : actor.place, taking ? c.personaId : null, target.id, beforeRevision,
+          taking ? actor.place : null, taking ? null : c.personaId);
+    }
+    if (change.changes !== 1) throw new Error('world version fence');
+    const visible = moving
+      ? { status: 'committed', action: name, from: actor.name, to: target.name }
+      : { status: 'committed', action: name, item: target.name, place: actor.name };
+    const here = { place: actor.place };
+    const hand = { holder: c.personaId };
+    return {
+      visible, type: moving ? 'presence.moved' : 'item.transferred', beforeRevision, afterRevision,
+      objectRef: moving ? c.personaId : target.id, from: moving || taking ? here : hand,
+      to: moving ? { place: target.id } : taking ? hand : here,
+    };
+  }
+
+  function record(c, call, key, payload, s, target, at) {
+    const { worldInstanceId, personaId, turnId, rootEventId } = c;
+    const { name, callId } = call;
+    const origin = { worldInstanceId, personaId, turnId, rootEventId, callId, name,
+      runtimeGeneration: c.runtimeGeneration, permissionVersion: c.permissionVersion, attemptId: c.attemptId };
+    const receiptId = randomUUID();
+    let visible, effect, domain;
+    if (!target) visible = rejected(name==='changePlan' && call.args.planRef!==plans?.view(c).planRef ? 'STALE_VERSION' : 'NOT_AVAILABLE').visible;
+    else if (name === 'observe') visible = observe(s, clock());
+    else if (name === 'recall') visible=memory.recall(c,call.args);
+    else if (!tools.has(name)) {
+      domain = ['rememberIntent','viewPlan','changePlan'].includes(name)
+        ? plans.apply(c,call,target,receiptId) : body.apply(c,target,receiptId);
+      visible=domain.visible;
+    }
+    else if (name === 'inspect') {
+      visible = { status: 'inspected', source: 'world', scope: 'local', observedAt: clock(),
+        version: digest(call.args.targetRef), ...target };
+    } else {
+      effect = apply(c, name, s, target);
+      visible = { ...effect.visible };
+      if (name === 'take') visible.itemRef = s.itemRef('held-item', target.id, effect.afterRevision);
+    }
+    // Read results have an SDK correlation ID, never a synthetic action effect.
+    const response = { receiptId, callId, visible, committedAt: at };
+    if (!['observe','inspect','viewPlan','recall'].includes(name)) {
+      Object.assign(response, { commandId: randomUUID(), businessKey: key, payloadDigest: payload,
+        outcome: ['scheduled','cancelled'].includes(visible.status)?'committed':visible.status,
+        reasonCode: visible.reasonCode ?? null, eventIds: [], evidenceIds: [],...domain });
+    }
+    if (c.activityId && c.itemId) {
+      response.activityId=c.activityId;
+      origin.scheduled={itemId:c.itemId,revision:c.revision,sourceReceipt:c.receiptId,activityId:c.activityId};
+    }
+    let event;
+    if (effect) {
+      const { type, beforeRevision, afterRevision, objectRef } = effect;
+      const eventId = randomUUID();
+      const evidenceId = randomUUID();
+      Object.assign(response, { beforeRevision, afterRevision, eventIds: [eventId], evidenceIds: [evidenceId] });
+      event = { eventId, receiptId, worldInstanceId, personaId, turnId, rootEventId, type,
+        sessionId: c.sessionId, bindingVersion: c.bindingVersion,
+        occurredAt: clock(), visible: effect.visible, permissionVersion: c.permissionVersion,
+        streamId: digest([worldInstanceId, type, objectRef]), seq: afterRevision - 1,
+        revision: afterRevision, visibilityRef: 'self', evidenceId, schemaVersion: 1 };
+    }
+    db.prepare('INSERT INTO world_calls VALUES(?,?,?,?,?,?)')
+      .run(key, scope(c), payload, receiptId, JSON.stringify(origin), JSON.stringify(response));
+    if (event) {
+      const fact = { ...event, ...effect, effectKind: name, subjectRef: personaId, targetRef: effect.objectRef };
+      db.prepare('INSERT INTO world_effects VALUES(?,?,?,?,?,?)').run(event.eventId, receiptId,
+        event.evidenceId, event.streamId, event.seq, JSON.stringify(fact));
+      const result = publish(event);
+      if (typeof result?.then === 'function') Promise.resolve(result).catch(() => {});
+      if (result === false || typeof result?.then === 'function') throw new Error('world requires synchronous publication');
+    }
+    return { ...response, replayed: false };
+  }
+
+  function dispatch(ctx, raw, beforeCommit) {
+    const c = Object.freeze({ ...ctx });
+    const call = parseCall(raw);
+    if (!call) return rejected(text(raw?.name) && !tools.has(raw.name) ? 'CAPABILITY_UNAVAILABLE' : 'INVALID_ARGUMENT');
+    const payload = canonicalDigest([call.name, call.args]);
+    function check() {
+      if (!allowed(c)) return { result: rejected('FORBIDDEN') };
+      const key = businessKey(c, call.callId);
+      const result = replay(c, key, payload);
+      if (result) return { result };
+      const s = scene(c);
+      return { key, s, target: s && resolve(s, call) };
+    }
+    const first = read(check);
+    if (first.result) return first.result;
+    if (first.target) beforeCommit?.(); // test seam, never hold a writer across it
+    return write(() => {
+      if (!parseCall(call)) return rejected('INVALID_ARGUMENT');
+      const second = check();
+      if (second.result) return second.result;
+      const at = now();
+      if (!(at < c.expiresAt)) return rejected('FORBIDDEN');
+      return record(c, call, second.key, payload, second.s, first.target && second.target, at);
+    });
+  }
+
+  function executePlan(grant) {
+    return plans.settle(grant,(entry,goal)=>{
+      const c={...entry,worldInstanceId,leaseId:grant.lease,activityId:randomUUID(),
+        attemptId:`due:${entry.revision}`,expiresAt:entry.untilMs};
+      const s=scene(c);
+      if (!s || s.actor.place!==goal.from || s.actor.revision!==goal.positionRevision) return false;
+      if (body?.snapshot(c).activity?.status==='active') return false;
+      const target=s.destinations.find(p=>p.id===goal.to);
+      if (!target) return false;
+      const key=digest(['plan',entry.itemId,entry.revision]);
+      const out=record(c,{name:'move',callId:key},key,canonicalDigest(goal),s,target,now());
+      return out;
+    });
+  }
+  return { seed, snapshot, dispatch, lookup, executePlan };
+}
