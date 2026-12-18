@@ -1,3 +1,0 @@
-Godot EMA
-Includes independently copied and modified files from EverMemoryArchive, scripts/cabin-lab, under Apache-2.0. Changes include a Penguin workbench, a synthetic read-only presentation path, Web packaging and tests. This project includes no persona, chat history or user saves.
-The embedded Godot 4.8 runtime and third-party notices are described under engine-notices/ and in the generated interface.

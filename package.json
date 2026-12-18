@@ -1,37 +1,18 @@
 {
-  "name": "ema-workspace",
+  "name": "ema-next",
   "version": "1.0.0-next.1",
-  "description": "EverMemoryArchive represents Ema Fan Club's initiative to imbue agents with continuously evolving personalities via long-term memory mechanisms.",
+  "description": "新版 EMA 设计与 Penguin 原生能力验证",
   "author": "Ema Fan Club",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.16.1",
   "scripts": {
-    "build": "pnpm -C EMA正式版 run build",
-    "typecheck": "pnpm -C EMA正式版 run typecheck",
-    "test": "pnpm -C EMA正式版 run test",
-    "check:m0": "pnpm -C EMA正式版 run check:m0",
-    "format": "pnpm -C EMA正式版 run format",
-    "format:check": "pnpm -C EMA正式版 run format:check",
     "docs:governance": "node scripts/check-doc-governance.mjs",
-    "setup": "pnpm -C EMA正式版 install --frozen-lockfile --ignore-scripts",
-    "check:m1": "pnpm -C EMA正式版 run check:m1",
-    "preview:m1": "node EMA正式版/packages/ema-study/preview.mjs",
-    "check:m2": "pnpm -C EMA正式版 run check:m2",
-    "preview:m2": "node EMA正式版/packages/ema-study/preview.mjs",
-    "check:m3": "pnpm -C EMA正式版 run check:m3",
-    "preview:m3": "node EMA正式版/packages/ema-study/preview.mjs",
-    "check:m4": "pnpm -C EMA正式版 run check:m4",
-    "preview:m4": "node EMA正式版/packages/ema-study/preview.mjs",
-    "check:m5": "pnpm -C EMA正式版 run check:m5",
-    "preview:m5": "node EMA正式版/packages/use-ema/preview.mjs"
+    "test": "node --test probes/phase3/*.test.mjs",
+    "probe:host": "node probes/phase3/run.mjs"
   },
-  "devDependencies": {
-    "@types/node": "^22.13.0",
-    "prettier": "^3.5.0",
-    "tsup": "^8.3.0",
-    "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+  "engines": {
+    "node": ">=24"
   }
 }

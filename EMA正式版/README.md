@@ -52,17 +52,4 @@
 | [架构符合性验收规范](docs/verification/架构符合性验收规范.md) | 跨模块审计入口、覆盖矩阵与证据判定 |
 | [角色自主行为验收规范](docs/verification/角色自主行为验收规范.md) | 开放结局、人格和自主工具调用 |
 
-## 开发与离线检查
-
-正式版是 Penguin 伴侣工坊插件 `@local/ema-formal`，源码在本目录的 `packages/`。模型统一使用 Penguin，预览不提供本地推理。旧本地模型配置不自动切换，须在角色设置中明确重选。主对话思考强度和后台限额彼此独立。
-
-使用 Node 24 与 pnpm 12.16.1，在仓库根目录运行：
-
-```bash
-pnpm run setup
-pnpm docs:governance
-pnpm check:m5
-pnpm preview:m5
-```
-
-离线检查和预览不能证明生产模型、原生工具调用或渠道投递可用。遵循[开发守则](../AGENTS.md)与[协作分工](../docs/coordination/EMA_CODEX_TEAM.md)。不得提交个人数据、凭据与数据库快照。
+开发命令与环境要求见[仓库入口](../README.md)。设计中引用的历史实现路径均相对旧版提交 `469688e8`，仅供追溯。

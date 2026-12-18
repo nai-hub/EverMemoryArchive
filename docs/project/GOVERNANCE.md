@@ -1,7 +1,3 @@
-# 文档登记与归档操作
+# 新版 EMA 文档维护
 
-唯一原则入口：[EMA 正式版设计哲学与架构原则](../../EMA正式版/设计哲学与架构原则.md)。工程安全要求见[开发守则](../../AGENTS.md)。
-
-用 `pnpm docs:governance` 检查[登记表](document-registry.json)、入口、唯一基准与冻结归档散列。`reference` 仅为留存，`completed` 和 `superseded` 不再使用；旧路径的停用页仅供兼容链接。原测试版合同、操作记录、实验报告及授权均不能作为正式版依据。
-
-2026-12-18：[旧设计与历史入口备份](../archive/superseded/ema-principles-20261218.zip)。含归档前工作树原件及 `SHA256SUMS`；先核对登记表内 ZIP 散列，再解到独立空目录，运行 `sha256sum -c SHA256SUMS`。不得直接覆盖工作区或将历史原件重新引为规范。
+[设计哲学与架构原则](../../EMA正式版/设计哲学与架构原则.md) 是唯一基准。模块、契约和验收规范按[成套性原则](../../EMA正式版/文档体系的成套性原则.md)维护。每阶段在 [rebuild](rebuild/开发计划.md) 记录决定、证据、未覆盖项和交接，同时更新状态与[登记表](document-registry.json)。在根目录运行 `pnpm docs:governance` 检查登记、链接、模板和设计完整性。旧版归档留在 Git 提交 `469688e8`。

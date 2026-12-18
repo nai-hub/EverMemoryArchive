@@ -1,3 +1,0 @@
-{"id":"CF1","message":"Penguin failed or timed out","natural_key":"micro:yun:0","attempt_number":1,"status":"delivery_unknown","i":0,"day":1,"inputHash":"a390586bc1c722a62463fb41523ccebbad8edfcc46098b64a3134a6738f81de9"}
-{"id":"CF3","message":"Penguin failed or timed out","natural_key":"micro:yun:1","attempt_number":1,"status":"delivery_unknown","i":1,"day":1,"inputHash":"ca72599527bfaa2f5adcdf4151c9ce633693558f21d912ebb5b519f47c3d5189"}
-{"id":"BF2","message":"Penguin failed or timed out","natural_key":"micro:yun:2","attempt_number":1,"status":"delivery_unknown","i":2,"day":1,"inputHash":"17a133519132e1ac4c9842c26ab970a74ef6e7f51cdde62537ba4d823cab85dd"}
