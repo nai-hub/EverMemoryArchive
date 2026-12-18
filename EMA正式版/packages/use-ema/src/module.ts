@@ -6,6 +6,9 @@
  * (archive-backup, world-budget).
  */
 
+import { createHash, randomUUID } from "node:crypto";
+import { describePostureZh } from "./services/autonomous-life.js";
+import { rememberPrivate } from "./services/living-memory.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -53,9 +56,6 @@ import {
 } from "./shared.js";
 import { createChatSubmission, autonomousTextRoute } from "./services/budget-ledger.js";
 import {
-  LOCAL_CHAT_MODEL_OPTION,
-  LOCAL_CHAT_MODEL_PROVIDER,
-  isAllowedLocalChatModel,
   listAvailableChatModels,
   resolveEffectivePersonaLightModel,
   resolveEffectivePersonaModel,
@@ -67,7 +67,11 @@ import {
   compileAndSyncPersona,
   createPersona,
   getPersona,
+  foregroundThinkingOptions,
   getPersonaModelConfig,
+  isPersonaThinkingLevel,
+  needsPenguinModel,
+  MODEL_RESELECT_MESSAGE,
   importPersonaCard,
   listPersonaCards,
   listPersonas,
@@ -128,20 +132,13 @@ export {
   syncActorSleepScheduleTransition,
   triggerSleepMicroDreamIfNeeded,
   unregisterLifeRhythmRescheduler,
-  resolveEveningJournalWindow,
-  resolveOrPlanDailyJournalTime,
-  triggerDailyJournalShare,
   triggerProactiveWorldShare,
   type AutonomousToolCallInput,
   type AutonomousToolName,
   type AutonomousWorldChoiceInput,
   type BuildRichToolEnvironmentPromptOptions,
   type ParsedModelToolCall,
-  type ResolveDailyJournalTimeOptions,
-  type ResolveDailyJournalTimeResult,
   type RichToolStepFeedback,
-  type TriggerDailyJournalShareOptions,
-  type TriggerDailyJournalShareResult,
   type RunAutonomousWorldCycleOptions,
   type RunAutonomousWorldCycleResult,
   type RunToolAutonomousLifeCycleOptions,
@@ -195,10 +192,7 @@ export {
   type WorkbenchResponse,
 } from "./shared.js";
 export {
-  generateJournalIllustration,
   setWorldAssetImageGenRunnerForTests,
-  type GenerateJournalIllustrationInput,
-  type GenerateJournalIllustrationResult,
 } from "./services/world-asset-gen.js";
 export {
   canAffordTrackedProviderCall,
@@ -212,9 +206,6 @@ export {
   type TrackedProviderCallGateResult,
 } from "./services/budget-ledger.js";
 export {
-  LOCAL_CHAT_MODEL_OPTION,
-  LOCAL_CHAT_MODEL_PROVIDER,
-  isAllowedLocalChatModel,
   isChatCapableModelId,
   listAvailableChatModels,
   pickRecommendedLightModel,
@@ -436,6 +427,9 @@ export async function sendPersonaChatMessage(
 }> {
   const safeId = assertSafeId(personaId, "persona id");
   return runSerializedPersonaTurn(safeId, async () => {
+  if (needsPenguinModel(getPersonaModelConfig(safeId, personasDir)?.provider) || needsPenguinModel(options?.provider)) {
+    throw new Error(MODEL_RESELECT_MESSAGE);
+  }
   const preSendChat = getPersonaChatState(safeId, personasDir);
   const preSendAnchor = preSendChat.messages[preSendChat.messages.length - 1];
   const preSendCount = preSendChat.messages.length;
@@ -662,7 +656,7 @@ export async function sendPersonaChatMessage(
       provider,
       modelId,
       approvalMode: "deny-all",
-      thinkingLevel: "low",
+      ...foregroundThinkingOptions(safeId, personasDir),
       title: `${charName} · 常驻会话`,
     });
     budget.finish(res);
@@ -1006,7 +1000,10 @@ export async function handleWorkbenchRequest(
         (typeof req.query?.projectId === "string" ? req.query.projectId.trim() : "") ||
         "default_project";
       const available = await listAvailableChatModels(runtime, projectId);
-      const model = await resolveEffectivePersonaModel(
+      const saved = getPersonaModelConfig(safeId, personasDir);
+      const requiresModelSelection = needsPenguinModel(saved?.provider);
+      const requiresLightModelSelection = needsPenguinModel(saved?.lightProvider);
+      const model = requiresModelSelection ? null : await resolveEffectivePersonaModel(
         safeId,
         personasDir,
         runtime,
@@ -1014,7 +1011,7 @@ export async function handleWorkbenchRequest(
         undefined,
         available,
       );
-      const lightModel = await resolveEffectivePersonaLightModel(
+      const lightModel = requiresLightModelSelection ? null : await resolveEffectivePersonaLightModel(
         safeId,
         personasDir,
         runtime,
@@ -1028,6 +1025,8 @@ export async function handleWorkbenchRequest(
           success: true,
           personaId: safeId,
           model,
+          thinkingLevel: saved?.thinkingLevel ?? "low",
+          requiresModelSelection, requiresLightModelSelection,
           lightModel,
           available,
         },
@@ -1148,12 +1147,16 @@ export async function handleWorkbenchRequest(
       }
     }
 
-    if (!hasPrimaryInput && !hasLightInput) {
+    const thinkingLevel = rawBody.thinkingLevel;
+    if (thinkingLevel !== undefined && !isPersonaThinkingLevel(thinkingLevel)) {
+      return { status: 400, body: { error: "Invalid thinkingLevel: use low, medium, high, xhigh or max." } };
+    }
+    if (!hasPrimaryInput && !hasLightInput && thinkingLevel === undefined) {
       return {
         status: 400,
         body: {
           error:
-            "Missing model parameters: provide primary ('provider', 'modelId') or light model fields.",
+            "Missing model parameters: provide a primary model, light model or thinkingLevel.",
         },
       };
     }
@@ -1172,15 +1175,11 @@ export async function handleWorkbenchRequest(
 
     const projectId =
       (typeof rawBody.projectId === "string" ? rawBody.projectId.trim() : "") || "default_project";
+    if (needsPenguinModel(provider) || needsPenguinModel(lightProvider)) {
+      return { status: 400, body: { error: MODEL_RESELECT_MESSAGE } };
+    }
     const available = await listAvailableChatModels(runtime, projectId);
-    if (hasPrimaryInput && provider === LOCAL_CHAT_MODEL_PROVIDER) {
-      if (!isAllowedLocalChatModel(provider, modelId)) {
-        return {
-          status: 400,
-          body: { error: `Model '${provider}/${modelId}' is not in available chat models.` },
-        };
-      }
-    } else if (available.models.length > 0) {
+    if (available.models.length > 0) {
       if (hasPrimaryInput) {
         const isAllowed = available.models.some(
           (m) => m.provider === provider && m.modelId === modelId,
@@ -1208,7 +1207,11 @@ export async function handleWorkbenchRequest(
     }
 
     const existingCfg = getPersonaModelConfig(safeId, personasDir);
-    const currentEffectivePrimary = await resolveEffectivePersonaModel(
+    const replacingRetired = needsPenguinModel(existingCfg?.provider);
+    if ((replacingRetired && !hasPrimaryInput) || (needsPenguinModel(existingCfg?.lightProvider) && !hasLightInput)) {
+      return { status: 409, body: { error: MODEL_RESELECT_MESSAGE } };
+    }
+    const currentEffectivePrimary = replacingRetired ? null : await resolveEffectivePersonaModel(
       safeId,
       personasDir,
       runtime,
@@ -1218,12 +1221,11 @@ export async function handleWorkbenchRequest(
     );
     const primaryMatchesCurrent =
       hasPrimaryInput &&
-      currentEffectivePrimary.provider === provider &&
+      currentEffectivePrimary?.provider === provider &&
       currentEffectivePrimary.modelId === modelId;
     const shouldSwitchSession =
       hasPrimaryInput &&
-      provider !== LOCAL_CHAT_MODEL_PROVIDER &&
-      (!primaryMatchesCurrent || !hasLightInput);
+      (!primaryMatchesCurrent || (!hasLightInput && thinkingLevel === undefined));
 
     let switchedSession = false;
     if (shouldSwitchSession) {
@@ -1281,9 +1283,10 @@ export async function handleWorkbenchRequest(
         !primaryMatchesCurrent ||
         Boolean(existingCfg?.provider && existingCfg?.modelId));
 
-    setPersonaModelConfig(
+    const savedModelConfig = setPersonaModelConfig(
       safeId,
       {
+        ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
         ...(shouldPersistPrimary ? { provider, modelId } : {}),
         ...(hasLightInput
           ? clearLightModel
@@ -1317,6 +1320,7 @@ export async function handleWorkbenchRequest(
         success: true,
         personaId: safeId,
         model: effectiveModel,
+        thinkingLevel: savedModelConfig.thinkingLevel ?? "low",
         lightModel: effectiveLightModel,
         switchedSession,
         persona: getPersona(safeId, personasDir, globalCfg),
@@ -1473,6 +1477,7 @@ export async function handleWorkbenchRequest(
         };
       }
       const initProvider = typeof body.provider === "string" ? body.provider.trim() : "";
+      if (needsPenguinModel(initProvider)) return { status: 400, body: { error: MODEL_RESELECT_MESSAGE } };
       const initModelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
       if ((initProvider && !initModelId) || (!initProvider && initModelId)) {
         return {
@@ -1698,6 +1703,9 @@ export async function handleWorkbenchRequest(
         return { status: 400, body: { error: toErrorMessage(err) } };
       }
     }
+    if (needsPenguinModel(getPersonaModelConfig(personaId, personasDir)?.provider) || needsPenguinModel(body.provider)) {
+      return { status: 409, body: { error: MODEL_RESELECT_MESSAGE } };
+    }
     const msgText = (body.message || body.text || "").trim();
     if (!msgText) {
       return { status: 400, body: { error: "Missing required 'message' parameter." } };
@@ -1716,6 +1724,44 @@ export async function handleWorkbenchRequest(
       }
     } catch {
       // ignore non-kernel persona lookup fallback
+    }
+    // These commands are deterministic studio operations, never model prompts.
+    const memo = msgText.match(/^(?:请)?记住(?!了?[吗么])[：:，,\s]*(.+)$/u);
+    if (memo || /^\/?(?:状态|帮助)$/.test(msgText)) {
+      const requestId = (body as { requestId?: string }).requestId ?? randomUUID();
+      if (typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId) || msgText.length > 500) {
+        return { status: 400, body: { error: "消息编号无效或消息过长。" } };
+      }
+      try {
+        return await runSerializedPersonaTurn(personaId, async () => {
+          const chat = getPersonaChatState(personaId, personasDir);
+          const replyId = memo ? "memo_" + createHash("sha256").update(JSON.stringify([personaId, requestId])).digest("hex") : randomUUID();
+          const prev = chat.messages.findIndex(m => m.id === replyId);
+          if (prev >= 0) {
+            if (chat.messages[prev - 1]?.text !== msgText) return { status: 409, body: { error: "该编号已用于其他记忆。" } };
+            const reply = chat.messages[prev];
+            return { status: 200, body: { success: true, chat, reply, replies: [reply] } };
+          }
+          let text = "【工坊帮助】输入「状态」查看角色近况，用「记住：内容」保存私聊记忆。";
+          if (memo) {
+            rememberPrivate(globalCfg, personaId, requestId, memo[1]);
+            text = "记住了，你可以在我的记忆档案里查看或修改。";
+          } else if (msgText.endsWith("状态")) {
+            const { presence, places, worldWeather } = getOrCreateKernelStore(globalCfg).getSnapshot(personaId);
+            const place = places.find(p => p.placeId === presence.currentLocationId)?.name ?? presence.currentLocationId;
+            const card = getPersona(personaId, personasDir, globalCfg)?.parsed?.persona?.persona;
+            text = `【工坊状态】${card?.display_name || card?.name || personaId} · ${place} · ${describePostureZh(presence.posture)} · ${worldWeather?.summary ?? "天气未知"}`;
+          }
+          const at = new Date().toISOString();
+          const reply: PersonaChatMessage = { id: replyId, role: "companion", speaker: personaId, text, at, world: "studio" };
+          chat.messages.push({ id: randomUUID(), role: "user", speaker: "player", text: msgText, at, world: "studio" }, reply);
+          chat.updatedAt = at;
+          writeChatSessionAtomic(path.join(personasDir, personaId), chat);
+          return { status: 200, body: { success: true, chat, reply, replies: [reply] } };
+        });
+      } catch {
+        return { status: 400, body: { error: "工坊指令执行失败，请检查角色和消息编号。" } };
+      }
     }
     try {
       const res = await sendPersonaChatMessage(personaId, msgText, host, personasDir, {

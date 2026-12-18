@@ -10,10 +10,7 @@ app.use("*", async (c, next) => {
   c.set("user", { userId: "demo" });
   await next();
 });
-const gpu = process.env.EMA_STUDY_GGUF
-  ? await (await import("./local-gpu.mjs")).loadGPU(process.env.EMA_STUDY_GGUF)
-  : undefined;
-app.route(prefix, routes(root, gpu));
+app.route(prefix, routes(root));
 const server = createServer(async (req, res) => {
   try {
     const host = "127.0.0.1:" + server.address().port;

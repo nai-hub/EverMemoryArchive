@@ -76,16 +76,9 @@ export abstract class StudyPaths {
 export class EmaStudyPlugin {
   @Use() private readonly paths!: StudyPaths;
   @Bind("StudyRoutes.routes") routes!: Hono<Env>;
-  private gpu?: Brain & { close(): Promise<void> };
-  async dispose() {
-    await this.gpu?.close();
-  }
   async setup() {
     if (!this.paths.root) throw Error("Penguin storage unavailable");
-    const file = process.env.EMA_STUDY_GGUF;
-    const adapter = new URL("../local-gpu.mjs", import.meta.url);
-    if (file) this.gpu = await (await import(adapter.href)).loadGPU(file);
-    this.routes = routes(join(this.paths.root, "ema-study-m1"), this.gpu);
+    this.routes = routes(join(this.paths.root, "ema-study-m1"));
   }
 }
 const plugin: Plugin = { modules: [EmaStudyPlugin] };

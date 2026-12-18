@@ -13,11 +13,9 @@ import { DEFAULT_QUIET_POLICY, getLocalTimeParts, type EmaGlobalConfig } from "@
 import { getOrCreateKernelStore } from "../routes/kernel-world.js";
 import { recallPersona } from "./cognition.js";
 import { recordExperiences } from "./living-memory.js";
-import { listPersonas } from "./persona-store.js";
+import { getPersonaModelConfig, needsPenguinModel, MODEL_RESELECT_MESSAGE, listPersonas } from "./persona-store.js";
 import type { UseEmaRuntimeOptions } from "../shared.js";
 import {
-  LOCAL_CHAT_MODEL_OPTION,
-  LOCAL_CHAT_MODEL_PROVIDER,
   listAvailableChatModels,
   resolveEffectivePersonaModel,
   type EffectiveModelSource,
@@ -38,7 +36,6 @@ type Context = {
   apply: (command: string) => string;
 };
 export type LivingChat = {
-  private?: (body: any, context: Context) => Promise<unknown>;
   group?: (
     body: Context & { id: string; message: string; requestId: string; history: Message[] },
   ) => Promise<{ reply: string; action: string }>;
@@ -571,6 +568,9 @@ export async function groupChat(
                 if (!(e instanceof LivingError)) throw e;
                 reply = e.message;
               }
+            } else if (needsPenguinModel(getPersonaModelConfig(id, cfg.personasDir)?.provider)) {
+              failed = true;
+              reply = MODEL_RESELECT_MESSAGE;
             } else if (chat.group) {
               try {
                 context.check();
@@ -579,8 +579,7 @@ export async function groupChat(
               } catch (e) {
                 failed = true;
                 reply =
-                  e instanceof LivingError ||
-                  (e instanceof Error && e.constructor.name === "ChatError")
+                  e instanceof LivingError
                     ? e.message
                     : "本次未能取得回复，请检查模型和预算。";
               }
@@ -616,6 +615,7 @@ export async function groupChat(
     );
     const personaModels: Record<string, GroupPersonaModelInfo> = {};
     for (const id of rosterIds) {
+      if (needsPenguinModel(getPersonaModelConfig(id, cfg.personasDir)?.provider)) continue;
       const effective = await resolveEffectivePersonaModel(
         id,
         cfg.personasDir,
@@ -624,13 +624,10 @@ export async function groupChat(
         undefined,
         available,
       );
-      const isLocal = effective.provider === LOCAL_CHAT_MODEL_PROVIDER;
       personaModels[id] = {
         provider: effective.provider,
         modelId: effective.modelId,
-        displayName: isLocal
-          ? LOCAL_CHAT_MODEL_OPTION.displayName
-          : displayNames.get(`${effective.provider}::${effective.modelId}`) || effective.modelId,
+        displayName: displayNames.get(`${effective.provider}::${effective.modelId}`) || effective.modelId,
         source: effective.source,
       };
     }

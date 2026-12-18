@@ -36,7 +36,10 @@ export interface BoundedTextEndpoint extends AutonomousTextLimits {
   submitOnce: (request: BoundedTextRequest, signal: AbortSignal) => Promise<BoundedTextReceipt>;
 }
 
-type TextHost = Required<Pick<WorkbenchHost, "createSession" | "run" | "sessionResult">>;
+type TextHost = Required<Pick<WorkbenchHost, "createSession" | "sessionResult">> & {
+  run: (id: string, inputs: Array<{ text: string }>, beforeDispatch?: () => void) =>
+    Promise<{ sessionId: string; queued: boolean }>;
+};
 
 // Only plain, closed records. Do not accept connection options, accessors or
 // extra input parts, and never spread untrusted fields into a request/result.
@@ -88,7 +91,7 @@ export function createBoundedTextHost(options?: {
   let sessionId: string | undefined;
   let consumed = false;
   let answer: string | undefined;
-  async function runOnce(id: string, inputs: Array<{ text: string }>) {
+  async function runOnce(id: string, inputs: Array<{ text: string }>, beforeDispatch?: () => void) {
     if (!sessionId || id !== sessionId || consumed) throw new Error("BOUNDED_TEXT_INVALID_SESSION");
     consumed = true; // burn before any callback/await, even on ambiguous failure
     if (!Array.isArray(inputs) || inputs.length !== 1 || !exact(inputs[0], ["text"]) ||
@@ -111,10 +114,14 @@ export function createBoundedTextHost(options?: {
     });
     let receipt: BoundedTextReceipt;
     try {
-      // No await before this call: dispatch starts inside the kernel's write fence.
-      receipt = await Promise.race([submitOnce(request, controller.signal), timeout]);
-    } catch {
-      throw new Error("BOUNDED_TEXT_SUBMISSION_FAILED");
+      // Synchronous, inside the kernel write fence. Only actual dispatches count;
+      // a tokenizer, authorization or final context rejection is not a network attempt.
+      beforeDispatch?.();
+      try {
+        receipt = await Promise.race([submitOnce(request, controller.signal), timeout]);
+      } catch {
+        throw new Error("BOUNDED_TEXT_SUBMISSION_FAILED");
+      }
     } finally {
       clearTimeout(timer!);
     }

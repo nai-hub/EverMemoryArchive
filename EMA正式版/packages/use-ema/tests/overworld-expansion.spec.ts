@@ -1,3 +1,4 @@
+import { scriptedLifeText } from "./budget-fixture.js";
 import { bindBudgetFixture } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -432,6 +433,7 @@ describe("Overworld Skeleton, Region Slot Expansion & Preference Exploration (Ph
       globalCfg,
       personasDir,
       host: mockHost,
+      runtime: { boundedText: scriptedLifeText(mockHost) },
       force: true,
     });
     expect(planRes.ok).toBe(true);

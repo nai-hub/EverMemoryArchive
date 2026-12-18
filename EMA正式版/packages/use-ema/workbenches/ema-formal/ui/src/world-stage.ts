@@ -2572,7 +2572,7 @@ export class WorldStageController {
     if (actionId.includes("window-plant")) return "给窗台绿植浇了点水";
     if (actionId.includes("tea-set")) return "泡好了一壶热茶";
     if (actionId.includes("new-books-shelf")) return "在陈列架前停了下来";
-    if (actionId.includes("journal-book")) return "在牛皮纸手账本上写随笔";
+    if (actionId.includes("journal-book")) return "在牛皮纸笔记本上写随笔";
     if (actionId.includes("piano")) return "轻弹了几下旧钢琴";
     if (actionId.includes("rattan-chair")) return "在阳台藤椅上吹吹风";
     if (actionId.includes("wind-chime")) return "听着风铃声轻轻晃动";

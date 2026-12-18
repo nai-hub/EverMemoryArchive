@@ -47,7 +47,6 @@ export default defineConfig([
       if (pkg.main !== "./dist/server-" + pkg.version + ".js" || pkg.exports["."].default !== pkg.main)
         throw Error("Update the Penguin server entry to match the release version");
       fs.copyFileSync("dist/index.js", pkg.main);
-      fs.copyFileSync("local-chat.mjs", "dist/local-chat.mjs");
       for (const [src, id] of [
         ["aoi-rei", "aoi_rei"],
         ["sakana", "sakana-kawaii"],

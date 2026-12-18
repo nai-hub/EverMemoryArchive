@@ -133,7 +133,7 @@ export class OpenLoopAmbientActivity implements EmaActivityContribution {
             .slice(0, 3)
             .map((j) => `- [${j.kind} · ${j.mood}] ${j.title}: ${j.content.slice(0, 120)}`)
             .join("\n")
-        : "（近期无手账）";
+        : "（近期无随想）";
 
     const gapDesc =
       context.hoursSinceLastUserMessage !== null
@@ -151,20 +151,20 @@ export class OpenLoopAmbientActivity implements EmaActivityContribution {
       `【本作用域即将到来/待跟进事件】`,
       upcomingSummary,
       ``,
-      `【最近写过的日常手账（避免重复）】`,
+      `【最近写过的日常随想（避免重复）】`,
       recentDiary,
       ``,
       `【本作用域近期记忆摘录】`,
       context.recentScopedMemoryExcerpt || "（暂无）",
       ``,
       `请自主判断此刻最自然、像真实朋友一样的做法（三选一）：`,
-      `1. "noop" 或 "diary_only"（默认首选）：真实的人大部分时候只是顺手看一眼静悄悄的群、继续做自己的事（看番/画画/发呆/喝奶茶）或写 1~2 句第一人称小手账，绝不为了“定时打卡”硬找话聊；一天发 0~1 条完全正常！`,
+      `1. "noop" 或 "diary_only"（默认首选）：真实的人大部分时候只是顺手看一眼静悄悄的群、继续做自己的事（看番/画画/发呆/喝奶茶）或写 1~2 句第一人称小随笔，绝不为了“定时打卡”硬找话聊；一天发 0~1 条完全正常！`,
       `2. "proactive_message"（克制使用）：仅当上面有明确已到期的 Open Loop 值得顺口关心，或此刻你真心有一个具体、自然、不突兀的小念头/延续群里聊过的梗想随口说 1~2 句时才选；严禁「早安/吃了吗/在干嘛/好久没说话」这类机械套话；若关联了 Open Loop，必须原样填写对应 id。`,
       ``,
       `同时估算一个符合你当下生活节奏的 nextCheckMinutes（整数 60~240，表示你大概过多久会再随手瞄一眼群，比如工作日午后专心摸鱼可设 150~210，傍晚放松可设 70~130）。`,
       ``,
       `请严格输出纯 JSON：`,
-      `{"kind":"proactive_message|diary_only|noop","relatedLoopId":"","mood":"warm|curious|sleepy|playful|calm","title":"10字以内标题","message":"若选proactive_message则写要发的1~2句自然口语，否则空串","diaryNote":"1~2句第一人称内心手账","nextCheckMinutes":120,"reason":"简短决策原因"}`,
+      `{"kind":"proactive_message|diary_only|noop","relatedLoopId":"","mood":"warm|curious|sleepy|playful|calm","title":"10字以内标题","message":"若选proactive_message则写要发的1~2句自然口语，否则空串","diaryNote":"1~2句第一人称内心随想","nextCheckMinutes":120,"reason":"简短决策原因"}`,
     ].join("\n");
 
     const res = await this.client.complete(prompt, this.callOpts());
@@ -244,7 +244,7 @@ export class OpenLoopAmbientActivity implements EmaActivityContribution {
               ? parsed.title.trim().slice(0, 60)
               : kind === "proactive_message"
                 ? "顺口关心"
-                : "日常手账",
+                : "日常随想",
           message,
           diaryNote: diaryNote || message,
           ...(nextCheckMinutes ? { nextCheckMinutes } : {}),
@@ -955,8 +955,20 @@ export class EmaActivityScheduler {
     this.scheduleNextOrganicWake(null, true);
   }
 
+  /** Relinquish timer ownership without closing the shared activity store. */
+  pauseTimers(): void {
+    this.started = false;
+    this.quietBoundaryStarted = false;
+    this.nextWakeAtMs = null;
+    this.nextWakeReason = null;
+    if (this.timer) clearTimeout(this.timer);
+    if (this.quietBoundaryTimer) clearTimeout(this.quietBoundaryTimer);
+    this.timer = this.quietBoundaryTimer = null;
+  }
+
   startQuietBoundaryOnly(): void {
-    if (this.disposed || this.started || this.quietBoundaryStarted) return;
+    if (this.disposed || (!this.started && this.quietBoundaryStarted)) return;
+    if (this.started) this.pauseTimers();
     this.quietBoundaryStarted = true;
     this.scheduleQuietBoundaryCheck();
   }
@@ -1785,18 +1797,7 @@ export class EmaActivityScheduler {
 
   async disposeAsync(): Promise<void> {
     this.disposed = true;
-    this.started = false;
-    this.quietBoundaryStarted = false;
-    this.nextWakeAtMs = null;
-    this.nextWakeReason = null;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.quietBoundaryTimer) {
-      clearTimeout(this.quietBoundaryTimer);
-      this.quietBoundaryTimer = null;
-    }
+    this.pauseTimers();
     if (this.inFlightPromise) {
       await this.inFlightPromise.catch(() => {});
     }
@@ -1805,18 +1806,7 @@ export class EmaActivityScheduler {
 
   dispose(): void {
     this.disposed = true;
-    this.started = false;
-    this.quietBoundaryStarted = false;
-    this.nextWakeAtMs = null;
-    this.nextWakeReason = null;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.quietBoundaryTimer) {
-      clearTimeout(this.quietBoundaryTimer);
-      this.quietBoundaryTimer = null;
-    }
+    this.pauseTimers();
     if (this.inFlightPromise) {
       void this.inFlightPromise.finally(() => {
         this.store.dispose();

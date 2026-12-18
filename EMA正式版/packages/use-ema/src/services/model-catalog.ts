@@ -6,33 +6,13 @@ import {
   warnNonFatal,
   type UseEmaRuntimeOptions,
 } from "../shared.js";
-import { getPersonaModelConfig } from "./persona-store.js";
+import { getPersonaModelConfig, needsPenguinModel, MODEL_RESELECT_MESSAGE } from "./persona-store.js";
 
 export interface ChatModelOption {
   provider: string;
   modelId: string;
   displayName: string;
   configured: boolean;
-}
-
-export const LOCAL_CHAT_MODEL_PROVIDER = "local";
-export const LOCAL_CHAT_MODEL_ID = "qwen3-4b-instruct-q4_k_m";
-export const LOCAL_CHAT_MODEL_OPTION: ChatModelOption = {
-  provider: LOCAL_CHAT_MODEL_PROVIDER,
-  modelId: LOCAL_CHAT_MODEL_ID,
-  displayName: "本地 Qwen3-4B · CUDA",
-  configured: true,
-};
-const ALLOWED_LOCAL_CHAT_MODEL_IDS = new Set([
-  "qwen3-4b-instruct-q4_k_m",
-  "Qwen3-4B-Instruct-2507 Q4_K_M",
-]);
-
-export function isAllowedLocalChatModel(provider?: string, modelId?: string): boolean {
-  return (
-    (provider || "").trim() === LOCAL_CHAT_MODEL_PROVIDER &&
-    ALLOWED_LOCAL_CHAT_MODEL_IDS.has((modelId || "").trim())
-  );
 }
 
 const NON_CHAT_MODEL_RE =
@@ -221,7 +201,7 @@ export async function listAvailableChatModels(
     for (const m of payload.models ?? []) {
       const provider = String(m.provider || "").trim();
       const modelId = String(m.modelId || "").trim();
-      if (!provider || !modelId || !isChatCapableModelId(modelId)) continue;
+      if (!provider || needsPenguinModel(provider) || !modelId || !isChatCapableModelId(modelId)) continue;
       const key = `${provider}::${modelId}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -270,20 +250,14 @@ export async function resolveEffectivePersonaModel(
 ): Promise<EffectivePersonaModel> {
   const ovProvider = typeof override?.provider === "string" ? override.provider.trim() : "";
   const ovModelId = typeof override?.modelId === "string" ? override.modelId.trim() : "";
+  const configured = getPersonaModelConfig(personaId, personasDir);
+  if (needsPenguinModel(configured?.provider) || needsPenguinModel(ovProvider)) throw new Error(MODEL_RESELECT_MESSAGE);
   if (ovProvider && ovModelId) {
     return { provider: ovProvider, modelId: ovModelId, source: "override" };
   }
 
   const available = preloadedAvailable ?? (await listAvailableChatModels(runtime, projectId));
-  const configured = getPersonaModelConfig(personaId, personasDir);
   if (configured?.provider && configured?.modelId) {
-    if (isAllowedLocalChatModel(configured.provider, configured.modelId)) {
-      return {
-        provider: configured.provider,
-        modelId: configured.modelId,
-        source: "configured",
-      };
-    }
     if (available.models.length === 0) {
       return {
         provider: configured.provider,
@@ -350,12 +324,13 @@ export async function resolveEffectivePersonaLightModel(
 ): Promise<EffectivePersonaLightModel> {
   const ovProvider = typeof override?.provider === "string" ? override.provider.trim() : "";
   const ovModelId = typeof override?.modelId === "string" ? override.modelId.trim() : "";
+  const configured = getPersonaModelConfig(personaId, personasDir);
+  if (needsPenguinModel(configured?.lightProvider) || needsPenguinModel(ovProvider)) throw new Error(MODEL_RESELECT_MESSAGE);
   if (ovProvider && ovModelId) {
     return { provider: ovProvider, modelId: ovModelId, source: "override" };
   }
 
   const available = preloadedAvailable ?? (await listAvailableChatModels(runtime, projectId));
-  const configured = getPersonaModelConfig(personaId, personasDir);
   if (configured?.lightProvider && configured?.lightModelId) {
     if (available.models.length === 0) {
       return {

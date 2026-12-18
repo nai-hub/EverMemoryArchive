@@ -4,7 +4,6 @@ import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { join, resolve, extname } from "node:path";
 import { Hono } from "hono";
 import * as studio from "./dist/index.js";
-import { groupReply, localChat } from "./local-chat.mjs";
 
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
@@ -42,11 +41,7 @@ if (!existsSync(join(root, ".initialized")) && !studio.listPersonas(cfg.personas
   studio.importPersonaCard("atori", cfg.personasDir, builtinPersonas, cfg);
   mkdirSync(join(root, ".initialized"));
 }
-const gpu = process.env.EMA_STUDY_GGUF
-  ? await (await import("../ema-study/local-gpu.mjs")).loadGPU(process.env.EMA_STUDY_GGUF)
-  : undefined;
-const model = gpu ? { provider: "local", modelId: gpu.name, label: gpu.name } : null;
-const available = { models: model ? [model] : [], recommended: model, recommendedLight: model };
+const available = { models: [], recommended: null, recommendedLight: null };
 const app = new Hono();
 const denied = () =>
   Response.json(
@@ -79,7 +74,6 @@ const safeWrites = new Set([
   "/kernel/sleep-schedule",
   "/kernel/life-rhythm",
   "/kernel/daily-plan",
-  "/kernel/daily-journal/schedule",
   "/kernel/reading/advance",
   "/kernel/reading/cancel",
   "/kernel/items/observe",
@@ -96,7 +90,7 @@ app.use("*", async (c, next) => {
 
   if (path === "/models" && get) return c.json({ ...available, success: true });
   if (path === "/persona/model" && get)
-    return c.json({ success: true, available, model, lightModel: model });
+    return c.json({ success: true, available, model: null, lightModel: null, thinkingLevel: "low" });
   if (path === "/world/activity/status" && get)
     return c.json({ ok: true, personas: [], active: false });
   if (path === "/world/bilibili/auth/status" && get)
@@ -124,7 +118,7 @@ app.use("*", async (c, next) => {
           !worldPlugins.some((w) => w.worldId === body.connector)
         )
           return denied();
-      } else if (path !== "/persona/chat" && !safeWrites.has(path)) return denied();
+      } else if (!safeWrites.has(path)) return denied();
     } catch (err) {
       return c.json({ error: err.message }, 400);
     }
@@ -137,10 +131,6 @@ app.route(
     ...sandbox,
     builtinPersonas,
     worldPlugins,
-    chat: {
-      private: (body, ctx) => localChat(studio, config(), gpu, body, ctx),
-      group: (body) => groupReply(studio, config(), gpu, body),
-    },
   }),
 );
 const server = createServer(async (req, res) => {
@@ -189,7 +179,7 @@ const server = createServer(async (req, res) => {
         .toString()
         .replace(
           /<div id="local-preview-note" hidden>.*?<\/div>/,
-          '<div id="local-preview-note">本地工坊 · 角色与预算保存在本机。QQ 和 B 站需在 Penguin 中连接，预览不会外发消息。</div>',
+          '<div id="local-preview-note">本地工坊 · 角色与预算保存在本机。模型、QQ 和 B 站需在 Penguin 中连接，预览不会外发消息。</div>',
         );
     res
       .writeHead(200, {

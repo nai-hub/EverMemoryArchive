@@ -3,9 +3,6 @@ import {
   apiUrl,
   escapeHtml,
   fmtClock,
-  fmtMinutesToHHMM,
-  fmtRmbApprox,
-  fmtUsd,
   isLocalPreview,
   showError,
   showToast,
@@ -13,8 +10,6 @@ import {
   toErrorMessage,
 } from "./state.js";
 import type {
-  DailyJournalEntry,
-  DailyJournalPayload,
   ExplorationProgressItem,
   KernelLifeStepResponse,
   KernelNeeds,
@@ -40,7 +35,16 @@ import {
   renderWorldViewSocialFeed,
   syncWorldViewSsePill,
 } from "./world-view.js";
-import { loadBudgetSummary } from "./budget.js";
+import { clearLifeRhythmSummary, loadBudgetSummary } from "./budget.js";
+import {
+  dailyPlanFor,
+  describeDailyPlan,
+  describeLifeRhythm,
+  lifeRequests,
+  type DailyPlan,
+  type DailyPlanResponse,
+  type LifeRhythm,
+} from "./life-display.js";
 import { syncChatSessionFromSse } from "./chat.js";
 
 interface KernelWorldObject {
@@ -137,7 +141,7 @@ const KILL_SWITCH_ITEMS: Array<{
   { key: "proactive_candidate", label: "主动候选评估", desc: "筛选与生成主动分享候选", defaultDisabled: false },
   { key: "qq_group_observer", label: "QQ 群主动观察", desc: "默认锁定·禁群聊主动发言", defaultDisabled: true },
   { key: "dreaming", label: "记忆做梦整理", desc: "D0/D1 记忆巩固与归纳", defaultDisabled: false },
-  { key: "image_gen", label: "AI 生图总闸", desc: "控制手账配图与世界自动生图开关", defaultDisabled: false },
+  { key: "image_gen", label: "AI 生图总闸", desc: "控制朋友圈配图与世界自动生图开关", defaultDisabled: false },
   { key: "sse", label: "SSE 实时推送", desc: "内核无效化自动刷新", defaultDisabled: false },
 ];
 
@@ -165,12 +169,7 @@ let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let sseReconnectAttempts = 0;
 let snapshotRefreshInFlight = false;
 let snapshotRefreshQueued = false;
-let dailyJournalAbortController: AbortController | null = null;
-let dailyJournalRequestSeq = 0;
 let kernelSnapshotRequestSeq = 0;
-let dailyJournalData: DailyJournalPayload | null = null;
-let dailyJournalTriggerPersonaId: string | null = null;
-let dailyJournalSchedulePersonaId: string | null = null;
 let latestOverworld: OverworldPayload | null = null;
 let latestPlacesCatalog: PlacesCatalogPayload | null = null;
 let latestWorldEventsDebug: {
@@ -185,7 +184,11 @@ let lastWorldChanceTickSummary: {
   atMs: number;
 } | null = null;
 let expandingCatalogSlotId: string | null = null;
-let lifeEngineEnabled = true;
+const planRequests = lifeRequests();
+const rhythmRequests = lifeRequests();
+const sleepRequests = lifeRequests();
+let lifeRhythm: LifeRhythm | null = null;
+let planBusy = false;
 let selectPersonaHandler: (personaId: string) => void = selectExistingPersona;
 
 const worldStage = new WorldStageController({
@@ -388,7 +391,14 @@ export function clearKernelPersona(): void {
   renderWorldViewPanels(null);
   renderPersonaAdminHeader(null);
   renderOverworldCatalog();
-  lifeEngineEnabled = true;
+  planRequests.invalidate();
+  rhythmRequests.invalidate();
+  sleepRequests.invalidate();
+  clearLifeRhythmSummary();
+  planBusy = false;
+  const message = state.loadingPersonaId ? "切换中…" : "待读取";
+  renderDailyPlan(undefined, message);
+  renderLifeRhythm(null, message);
   const sleepPill = document.getElementById("kernel-sleep-status");
   if (sleepPill) {
     sleepPill.textContent = "读取中…";
@@ -396,16 +406,6 @@ export function clearKernelPersona(): void {
   }
   const clearSleepBtn = document.getElementById("btn-clear-sleep-override") as HTMLButtonElement | null;
   if (clearSleepBtn) clearSleepBtn.style.display = "none";
-  const lifePill = document.getElementById("kernel-life-rhythm-status");
-  if (lifePill) {
-    lifePill.textContent = "事件驱动运行中（无事件 0 模型调用）";
-    lifePill.classList.remove("is-ok", "is-warn");
-  }
-  const toggleLifeBtn = document.getElementById("btn-toggle-life-engine") as HTMLButtonElement | null;
-  if (toggleLifeBtn) {
-    toggleLifeBtn.textContent = "暂停引擎";
-    toggleLifeBtn.dataset.enabled = "true";
-  }
 }
 
 function scheduleSnapshotRefresh(): void {
@@ -905,6 +905,7 @@ function renderKillSwitches(switches?: Record<string, boolean>): void {
       if (!key) return;
       const curDisabled = btn.getAttribute("data-disabled") === "true";
       const nextDisabled = !curDisabled;
+      const selection = state.personaRequestSeq;
       btn.disabled = true;
       try {
         const res = await kernelFetch<{ ok: boolean; killSwitches?: Record<string, boolean> }>(
@@ -914,6 +915,7 @@ function renderKillSwitches(switches?: Record<string, boolean>): void {
             body: JSON.stringify({ key, disabled: nextDisabled }),
           },
         );
+        if (selection !== state.personaRequestSeq) return;
         if (res.killSwitches) {
           renderKillSwitches(res.killSwitches);
         } else {
@@ -931,10 +933,13 @@ function renderKillSwitches(switches?: Record<string, boolean>): void {
         if (key === "world_chance_events") {
           void loadWorldEventsDebug();
         }
-                const itemLabel = KILL_SWITCH_ITEMS.find((i) => i.key === key)?.label || key;
+        if (["autonomous_cycle", "s5_reality_projection", "s5_item_writes"].includes(key)) {
+          void loadLifeRhythm();
+        }
+        const itemLabel = KILL_SWITCH_ITEMS.find((i) => i.key === key)?.label || key;
         showToast(`${itemLabel}已${nextDisabled ? "关闭/锁定" : "放行"}`);
       } catch (err) {
-        showError(`切换开关失败：${toErrorMessage(err)}`);
+        if (selection === state.personaRequestSeq) showError(`切换开关失败：${toErrorMessage(err)}`);
       } finally {
         btn.disabled = false;
       }
@@ -1832,6 +1837,7 @@ function renderObjects(snap: KernelSnapshotPayload["snapshot"]): void {
 function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
   if (snap) snap = { ...snap, objects: visibleFixtures(snap) };
   latestSnapshot = snap;
+  syncLifeControls();
   worldStage.setSnapshot(snap);
   renderWorldEnvMeta(snap);
   renderResidentsBar(snap);
@@ -1897,10 +1903,6 @@ function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
   const chatInput = document.getElementById("use-chat-input") as HTMLTextAreaElement | null;
   if (autoCycleBtn) autoCycleBtn.disabled = isSleeping;
   if (proactiveBtn) proactiveBtn.disabled = isSleeping;
-  const lifeStepBtn = document.getElementById("btn-trigger-life-step") as HTMLButtonElement | null;
-  if (lifeStepBtn) lifeStepBtn.disabled = isSleeping;
-  const genPlanBtn = document.getElementById("btn-generate-daily-plan") as HTMLButtonElement | null;
-  if (genPlanBtn) genPlanBtn.disabled = isSleeping;
   if (chatSendBtn) chatSendBtn.disabled = isSleeping;
   if (chatInput) {
     chatInput.disabled = isSleeping;
@@ -1981,116 +1983,158 @@ function renderSnapshot(snap: KernelSnapshotPayload["snapshot"]): void {
     : `<div class="meta-label">暂无已提交事件</div>`;
 }
 
-async function loadDailyPlan(): Promise<void> {
-  if (!state.currentId) return;
-  const listEl = document.getElementById("kernel-daily-plan-list");
-  const metaEl = document.getElementById("kernel-daily-plan-meta");
-  if (!listEl) return;
+function syncLifeControls(): void {
+  const selectable = !!state.currentId && !state.loadingPersonaId && lastRenderedPersonaId === state.currentId;
+  const sleeping = latestSnapshot?.presence.posture === "sleeping";
+  const generate = document.getElementById("btn-generate-daily-plan") as HTMLButtonElement | null;
+  const toggle = document.getElementById("btn-toggle-life-engine") as HTMLButtonElement | null;
+  const step = document.getElementById("btn-trigger-life-step") as HTMLButtonElement | null;
+  if (generate) {
+    generate.disabled = !selectable || sleeping || planBusy;
+    generate.textContent = planBusy ? "读取日程中…" : "生成 / 刷新今日日程";
+  }
+  if (toggle) {
+    toggle.disabled = !selectable || !lifeRhythm;
+    toggle.textContent = !lifeRhythm ? "角色开关" : lifeRhythm.enabled ? "暂停角色引擎" : "开启角色引擎";
+  }
+  if (step) step.disabled = !selectable || sleeping || !lifeRhythm?.enabled || !lifeRhythm.engineActive;
+}
+
+async function loadDailyPlan(generate = false): Promise<void> {
+  const { pid, current } = planRequests.begin();
+  if (!current()) return;
+  planBusy = true;
+  syncLifeControls();
   try {
-    const res = await kernelFetch<{
-      ok?: boolean;
-      dayDate?: string;
-      plan?: {
-        source?: string;
-        model?: string;
-        items?: Array<{
-          itemId: string;
-          timeLabel: string;
-          placeId: string;
-          actionId: string;
-          note: string;
-          status: string;
-          rejectReason?: string;
-        }>;
-      } | null;
-    }>(`/kernel/daily-plan?id=${encodeURIComponent(state.currentId)}`);
-    renderDailyPlan(res.plan || null);
-  } catch {
-    if (metaEl) metaEl.textContent = "加载失败";
+    const res = generate
+      ? await kernelFetch<DailyPlanResponse>("/kernel/daily-plan", {
+          method: "POST", body: JSON.stringify({ id: pid }),
+        })
+      : await kernelFetch<DailyPlanResponse>(`/kernel/daily-plan?id=${encodeURIComponent(pid)}`, { cache: "no-store" });
+    if (!current()) return;
+    const plan = dailyPlanFor(res, pid);
+    if (plan === undefined) throw new Error(res.reason || "日程数据不可用");
+    renderDailyPlan(plan);
+    if (generate && plan) showToast(res.reason === "already_planned" ? "已读取今天的已有日程" : "今日日程已刷新");
+  } catch (err) {
+    if (!current()) return;
+    renderDailyPlan(undefined);
+    if (generate) showError(`获取今日日程失败：${toErrorMessage(err)}`);
+  } finally {
+    if (current()) {
+      planBusy = false;
+      syncLifeControls();
+    }
   }
 }
 
-function renderDailyPlan(plan: {
-  source?: string;
-  model?: string;
-  items?: Array<{
-    itemId: string;
-    timeLabel: string;
-    placeId: string;
-    actionId: string;
-    note: string;
-    status: string;
-    rejectReason?: string;
-  }>;
-} | null): void {
+function renderDailyPlan(plan: DailyPlan | null | undefined, message?: string): void {
   const listEl = document.getElementById("kernel-daily-plan-list");
   const metaEl = document.getElementById("kernel-daily-plan-meta");
+  if (metaEl) metaEl.textContent = message ?? describeDailyPlan(plan);
   if (!listEl) return;
-  if (!plan || !Array.isArray(plan.items) || plan.items.length === 0) {
-    if (metaEl) metaEl.textContent = "今日尚未规划";
-    listEl.innerHTML = `<div class="meta-label">今天还没有日程，点击「生成 / 重排今日日程」或等待晨间唤醒后自动规划。</div>`;
+  if (plan === undefined) {
+    listEl.innerHTML = "";
     return;
   }
-  const doneCnt = plan.items.filter((i) => i.status === "completed").length;
-  const validCnt = plan.items.filter((i) => i.status !== "rejected").length;
-  if (metaEl) {
-    metaEl.textContent = `${plan.source === "llm" ? "大模型规划" : "兜底日程"} · ${doneCnt}/${validCnt} 完成`;
+  if (plan === null || plan.items.length === 0) {
+    listEl.innerHTML = plan === null
+      ? `<div class="meta-label">可生成今日日程，或等待角色醒来后规划。</div>`
+      : `<div class="meta-label">今天没有固定安排，角色将自由生活。</div>`;
+    return;
   }
-  listEl.innerHTML = plan.items
-    .map((it) => {
-      const badge =
-        it.status === "completed"
-          ? "✅ 已完成"
-          : it.status === "rejected"
-            ? `⛔ 内核驳回(${it.rejectReason || "无效"})`
-            : "🕒 待执行";
-      return `<div class="kernel-row" style="padding:6px 10px;">
-        <div><strong>[${esc(it.timeLabel)}]</strong> <span>${esc(it.note)}</span> <span class="meta-label">@ ${esc(it.placeId)}</span></div>
-        <span class="meta-label">${esc(badge)}</span>
-      </div>`;
-    })
-    .join("");
+  listEl.innerHTML = plan.items.map((it) => {
+    const badge = it.status === "completed" ? "已完成"
+      : it.status === "rejected" ? `内核驳回（${it.rejectReason || "无效"}）`
+      : it.status === "pending" ? "待执行" : "状态未知";
+    return `<div class="kernel-row">
+      <div><strong>[${escapeHtml(it.timeLabel)}]</strong> ${escapeHtml(it.note)} <span class="meta-label">@ ${escapeHtml(it.placeId)}</span></div>
+      <span class="meta-label">${escapeHtml(badge)}</span>
+    </div>`;
+  }).join("");
 }
 
-async function loadLifeRhythm(): Promise<void> {
-  if (!state.currentId) return;
+function renderLifeRhythm(data: LifeRhythm | null, message = "读取失败"): void {
+  const display = describeLifeRhythm(data, state.currentId);
+  lifeRhythm = display ? data : null;
+  const pill = document.getElementById("kernel-life-rhythm-status");
+  if (pill) {
+    pill.textContent = display?.status ?? message;
+    pill.classList.toggle("is-ok", !!display?.active);
+    pill.classList.toggle("is-warn", !!display && !display.active);
+  }
+  const details = document.getElementById("kernel-life-rhythm-details");
+  if (details) details.textContent = display
+    ? `${display.model}\n最近检查：${display.last}\n下一次检查：${display.next}` : "";
+  syncLifeControls();
+}
+
+interface RhythmMutation {
+  ok?: boolean;
+  personaId?: string;
+  snapshot?: KernelSnapshot | null;
+  stepResult?: { ok?: boolean; reason?: string; tier?: string } | null;
+}
+
+async function loadLifeRhythm(action?: "toggle" | "step"): Promise<void> {
+  const previous = lifeRhythm;
+  if (action && (!previous || previous.personaId !== state.currentId)) return;
+  const { pid, current } = rhythmRequests.begin();
+  if (!current()) return;
+  renderLifeRhythm(null, action ? "处理中…" : "读取中…");
   try {
-    const res = await kernelFetch<{
-      ok?: boolean;
-      enabled: boolean;
-      minIntervalMinutes?: number;
-      maxIntervalMinutes?: number;
-      nextLifeStepAtMs?: number | null;
-    }>(`/kernel/life-rhythm?id=${encodeURIComponent(state.currentId)}`);
-    lifeEngineEnabled = Boolean(res.enabled);
-    const pill = document.getElementById("kernel-life-rhythm-status");
-    const toggleBtn = document.getElementById("btn-toggle-life-engine") as HTMLButtonElement | null;
-    if (pill) {
-      pill.textContent = lifeEngineEnabled ? "事件驱动运行中（无事件 0 模型调用）" : "已暂停";
-      pill.classList.toggle("is-ok", lifeEngineEnabled);
-      pill.classList.toggle("is-warn", !lifeEngineEnabled);
+    let mutation: RhythmMutation | undefined;
+    if (action) {
+      mutation = await kernelFetch<RhythmMutation>("/kernel/life-rhythm", {
+        method: "POST",
+        body: JSON.stringify(action === "toggle" ? { id: pid, enabled: !previous?.enabled } : { id: pid, triggerNow: true }),
+      });
+      if (!current()) return;
+      if (mutation.ok === false || (mutation.personaId !== undefined && mutation.personaId !== pid)) {
+        throw new Error("生活引擎未确认操作");
+      }
+      if (mutation.snapshot) void loadKernelSnapshot(true);
+      if (action === "step" && !planBusy) void loadDailyPlan();
     }
-    if (toggleBtn) {
-      toggleBtn.textContent = lifeEngineEnabled ? "暂停引擎" : "开启引擎";
-      toggleBtn.dataset.enabled = lifeEngineEnabled ? "true" : "false";
+    // Only the read endpoint reports all gates, model capability and latest tick.
+    const data = await kernelFetch<LifeRhythm>(`/kernel/life-rhythm?id=${encodeURIComponent(pid)}`, { cache: "no-store" });
+    if (!current()) return;
+    renderLifeRhythm(data);
+    if (!lifeRhythm) return;
+    if (action === "toggle") showToast(data.enabled ? "角色生活开关已开启" : "角色生活开关已关闭");
+    if (action === "step") {
+      const result = mutation?.stepResult;
+      showToast(result?.ok ? `已检查生活状态：${result.tier || "完成"}` : `未推进生活：${result?.reason || "未执行"}`);
     }
-  } catch {
-    // non-fatal
+  } catch (err) {
+    if (!current()) return;
+    renderLifeRhythm(null);
+    if (action) showError(`生活引擎操作或读取失败：${toErrorMessage(err)}`);
   }
 }
 
-async function loadSleepSchedule(): Promise<void> {
-  if (!state.currentId) return;
+async function loadSleepSchedule(clearOverride = false): Promise<void> {
+  const { pid, current } = sleepRequests.begin();
+  if (!current()) return;
+  const pillEl = document.getElementById("kernel-sleep-status");
+  const clearBtn = document.getElementById("btn-clear-sleep-override") as HTMLButtonElement | null;
+  if (clearBtn) clearBtn.disabled = true;
   try {
+    if (clearOverride) {
+      const saved = await kernelFetch<{ snapshot?: KernelSnapshot | null }>("/kernel/sleep-schedule", {
+        method: "POST", body: JSON.stringify({ id: pid, clearOverride: true }),
+      });
+      if (!current()) return;
+      if (saved.snapshot) void loadKernelSnapshot(true);
+    }
     const res = await kernelFetch<{
       ok?: boolean;
       posture?: string;
       hasExplicitOverride?: boolean;
       autonomousSleep?: boolean;
       needs?: KernelNeeds | null;
-    }>(`/kernel/sleep-schedule?id=${encodeURIComponent(state.currentId)}`);
-    const pillEl = document.getElementById("kernel-sleep-status");
-    const clearBtn = document.getElementById("btn-clear-sleep-override") as HTMLButtonElement | null;
+    }>(`/kernel/sleep-schedule?id=${encodeURIComponent(pid)}`);
+    if (!current()) return;
     const hasOverride = res.hasExplicitOverride === true;
     if (clearBtn) {
       clearBtn.style.display = hasOverride ? "" : "none";
@@ -2115,376 +2159,17 @@ async function loadSleepSchedule(): Promise<void> {
         pillEl.textContent = `自主作息中（清醒 · ${energyLabel}）`;
       }
     }
-  } catch {
-    // non-fatal
-  }
-}
-
-
-function formatClockHHMM(ms: number | null | undefined, fallbackMinute?: number): string {
-  if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
-    const d = new Date(ms);
-    if (!Number.isNaN(d.getTime())) {
-      const hh = String(d.getHours()).padStart(2, "0");
-      const mm = String(d.getMinutes()).padStart(2, "0");
-      return `${hh}:${mm}`;
-    }
-  }
-  return fmtMinutesToHHMM(fallbackMinute ?? 20 * 60 + 30);
-}
-
-function getJournalStatusMeta(entry: DailyJournalEntry | null): {
-  pillText: string;
-  toneClass: "" | "is-ok" | "is-warn" | "is-err";
-  cardBadge: string;
-} {
-  if (!entry) {
-    return { pillText: "待规划（20:00 后）", toneClass: "", cardBadge: "待规划" };
-  }
-  const timeStr = fmtMinutesToHHMM(entry.scheduledMinute);
-  switch (entry.status) {
-    case "delivered": {
-      const sentAt = formatClockHHMM(entry.deliveredAtMs, entry.scheduledMinute);
-      return {
-        pillText: `今日已发送 · ${sentAt}`,
-        toneClass: "is-ok",
-        cardBadge: `已发送 · ${sentAt}`,
-      };
-    }
-    case "generating":
-      return { pillText: "生成中...", toneClass: "is-warn", cardBadge: "生成中..." };
-    case "skipped":
-      return { pillText: "已跳过", toneClass: "is-warn", cardBadge: "已跳过" };
-    case "failed":
-      return { pillText: "分享失败", toneClass: "is-err", cardBadge: "分享失败" };
-    case "planned":
-    default:
-      return {
-        pillText: `今晚 ${timeStr} 自动分享`,
-        toneClass: "",
-        cardBadge: `今晚 ${timeStr} 计划`,
-      };
-  }
-}
-
-function syncDailyJournalActionButtons(): void {
-  const triggerBtn = document.getElementById("btn-trigger-daily-journal") as HTMLButtonElement | null;
-  const saveTimeBtn = document.getElementById("btn-save-journal-time") as HTMLButtonElement | null;
-  const timeInput = document.getElementById("input-journal-time") as HTMLInputElement | null;
-  const hasPersona = Boolean(state.currentId);
-  const todayStatus =
-    dailyJournalData && dailyJournalData.personaId === state.currentId
-      ? dailyJournalData.todayJournal?.status
-      : undefined;
-
-  const isScheduleBusy =
-    dailyJournalSchedulePersonaId !== null && dailyJournalSchedulePersonaId === state.currentId;
-  const isTriggerBusy =
-    dailyJournalTriggerPersonaId !== null && dailyJournalTriggerPersonaId === state.currentId;
-
-  if (saveTimeBtn) {
-    saveTimeBtn.disabled = !hasPersona || isScheduleBusy;
-  }
-  if (timeInput) {
-    timeInput.disabled = !hasPersona || isScheduleBusy;
-  }
-  if (triggerBtn) {
-    if (!hasPersona) {
-      triggerBtn.disabled = true;
-      triggerBtn.textContent = "立即生成并分享到 QQ";
-      triggerBtn.title = "请先创建或选择一位角色";
-    } else if (isTriggerBusy) {
-      triggerBtn.disabled = true;
-      triggerBtn.textContent = "生成并发送中...";
-      triggerBtn.title = "正在选取今日经历并生成手账配图...";
-    } else if (todayStatus === "delivered") {
-      triggerBtn.disabled = true;
-      triggerBtn.textContent = "今日手账已分享到 QQ";
-      triggerBtn.title = "每日一次手账分享已完成，明天 20:00 后会再为你准备新的一张";
-    } else if (todayStatus === "generating") {
-      triggerBtn.disabled = true;
-      triggerBtn.textContent = "手账生成中...";
-      triggerBtn.title = "正在后台生成手账配图...";
-    } else {
-      triggerBtn.disabled = false;
-      triggerBtn.textContent = "立即生成并分享到 QQ";
-      triggerBtn.title = "立即选取今天最有意义的经历生成 AI 配图并发送到 QQ";
-    }
-  }
-}
-
-function renderDailyJournal(
-  data: DailyJournalPayload | null,
-  mode: "ready" | "loading" | "empty" | "error" = "ready",
-  errorMsg?: string,
-): void {
-  const metaEl = document.getElementById("kernel-daily-journal-meta");
-  const listEl = document.getElementById("kernel-daily-journal-list");
-  const hintEl = document.getElementById("kernel-daily-journal-budget-hint");
-  const timeInput = document.getElementById("input-journal-time") as HTMLInputElement | null;
-
-  syncDailyJournalActionButtons();
-
-  if (!listEl) return;
-
-  if (mode === "empty" || (!data && mode === "ready")) {
-    if (metaEl) {
-      metaEl.classList.remove("is-ok", "is-warn", "is-err");
-      metaEl.textContent = "未选择角色";
-    }
-    if (hintEl) hintEl.textContent = "";
-    listEl.innerHTML = `<div class="kernel-empty-state">请先创建或选择一位角色以查看每日配图手账。</div>`;
-    return;
-  }
-
-  if (mode === "loading") {
-    if (metaEl) {
-      metaEl.classList.remove("is-ok", "is-warn", "is-err");
-      metaEl.textContent = "加载中...";
-    }
-    if (hintEl) hintEl.textContent = "";
-    listEl.innerHTML = `<div class="kernel-empty-state">正在读取每日手账与配图记录...</div>`;
-    return;
-  }
-
-  if (mode === "error") {
-    if (metaEl) {
-      metaEl.classList.remove("is-ok", "is-warn");
-      metaEl.classList.add("is-err");
-      metaEl.textContent = "加载失败";
-    }
-    if (hintEl) hintEl.textContent = "";
-    listEl.innerHTML = `<div class="kernel-empty-state is-error">加载每日手账失败：${escapeHtml(errorMsg || "未知错误")}</div>`;
-    return;
-  }
-
-  if (!data) return;
-
-  const statusMeta = getJournalStatusMeta(data.todayJournal);
-  if (metaEl) {
-    metaEl.classList.remove("is-ok", "is-warn", "is-err");
-    if (statusMeta.toneClass) metaEl.classList.add(statusMeta.toneClass);
-    metaEl.textContent = statusMeta.pillText;
-  }
-
-  if (timeInput && document.activeElement !== timeInput) {
-    timeInput.value = data.todayJournal
-      ? fmtMinutesToHHMM(data.todayJournal.scheduledMinute)
-      : "20:30";
-  }
-
-  if (hintEl) {
-    const s = data.imageGenSummary;
-    if (s) {
-      const enabledText = s.enabled ? "" : "（生图预算总开关未开启） · ";
-      hintEl.textContent = `${enabledText}生图预算：今日已用 ${fmtUsd(s.todayUsd)} (${fmtRmbApprox(s.todayUsd)}) / 日上限 ${fmtUsd(s.dailyCapUsd)} · 今日配图 ${s.countToday}/${s.maxPerDay} 张`;
-    } else {
-      hintEl.textContent = "";
-    }
-  }
-
-  const entries: DailyJournalEntry[] = Array.isArray(data.journals) ? [...data.journals] : [];
-  const hasTodayInList = entries.some((j) => j.dayDate === data.todayDate);
-  if (!hasTodayInList) {
-    if (data.todayJournal) {
-      entries.unshift(data.todayJournal);
-    } else if (data.todayDate) {
-      entries.unshift({
-        personaId: data.personaId,
-        dayDate: data.todayDate,
-        scheduledMinute: 20 * 60 + 30,
-        status: "planned",
-        title: "今日手账 · 待晚间绘制",
-        storyText: "20:00 后角色会自主挑一个安静的时刻，选取今天最有意义的一件事生成配图手账并发送到 QQ。",
-      });
-    }
-  }
-
-  if (entries.length === 0) {
-    listEl.innerHTML = `<div class="kernel-empty-state">暂时还没有手账记录，今晚 20:00 后会自动为你准备第一张手账。</div>`;
-    return;
-  }
-
-  const placeholderSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="12" cy="12" r="3.2"/><path d="M7.5 5l1.2-2h6.6l1.2 2"/></svg>`;
-
-  listEl.innerHTML = entries
-    .map((entry) => {
-      const isToday = entry.dayDate === data.todayDate;
-      const entryMeta = getJournalStatusMeta(entry);
-      const hasImage = Boolean(entry.imageFile);
-      const timeStr = fmtMinutesToHHMM(entry.scheduledMinute);
-      const imgUrl = hasImage
-        ? apiUrl(
-            `kernel/journal/image?personaId=${encodeURIComponent(data.personaId)}&file=${encodeURIComponent(entry.imageFile || "")}`,
-          )
-        : "";
-      const titleText =
-        entry.title ||
-        (entry.status === "delivered"
-          ? "今日手账"
-          : entry.status === "generating"
-            ? "手账绘制中..."
-            : entry.status === "skipped"
-              ? "今日手账已跳过"
-              : entry.status === "failed"
-                ? "今日手账未完成"
-                : "今晚的手账约定");
-      const storyText =
-        entry.storyText ||
-        (entry.status === "skipped"
-          ? `因条件或预算限制已跳过（${entry.reason || "skipped"}）。`
-          : entry.status === "failed"
-            ? `生成或发送失败（${entry.reason || "failed"}）。`
-            : entry.status === "generating"
-              ? "正在回想今天最值得纪念的瞬间并绘制配图..."
-              : `预定今晚 ${timeStr} 自动选取今日经历生成配图并发送至 QQ。`);
-      const costVal = Number(entry.costUsd || 0);
-      const costBadge =
-        costVal > 0
-          ? `<span class="kernel-journal-cost-tag" title="归入 image_gen_journal 预算">${escapeHtml(fmtUsd(costVal))} · ${escapeHtml(fmtRmbApprox(costVal))}</span>`
-          : "";
-      const toneTagClass =
-        entryMeta.toneClass === "is-ok"
-          ? "is-ok"
-          : entryMeta.toneClass === "is-warn" || entryMeta.toneClass === "is-err"
-            ? "is-warn"
-            : "";
-      const channelLabel = entry.channelId
-        ? entry.channelId.startsWith("qqbot")
-          ? "QQ 私聊"
-          : entry.channelId
-        : "晚间自动分享";
-      const placeholderCaption =
-        entry.status === "generating"
-          ? "正在绘制手账插画..."
-          : entry.status === "skipped"
-            ? `已跳过：${entry.reason || "预算或开关限制"}`
-            : entry.status === "failed"
-              ? `生成失败：${entry.reason || "请稍后重试"}`
-              : `今晚 ${timeStr} 自动绘制配图`;
-
-      return `<article class="kernel-journal-card${hasImage ? "" : " is-placeholder"}">
-        <div class="kernel-journal-photo-wrap">
-          ${
-            hasImage
-              ? `<img class="kernel-journal-photo" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(`${entry.dayDate} ${titleText}`)}" loading="lazy">`
-              : `<div class="kernel-journal-photo-placeholder">${placeholderSvg}<span>${escapeHtml(placeholderCaption)}</span></div>`
-          }
-        </div>
-        <div class="kernel-journal-card-body">
-          <div class="kernel-journal-card-head">
-            <span class="kernel-journal-date">${escapeHtml(entry.dayDate)}${isToday ? " · 今天" : ""}</span>
-            <div class="kernel-journal-badges">
-              ${costBadge}
-              <span class="kernel-mini-tag ${toneTagClass}">${escapeHtml(entryMeta.cardBadge)}</span>
-            </div>
-          </div>
-          <div class="kernel-journal-title">${escapeHtml(titleText)}</div>
-          <p class="kernel-journal-story">${escapeHtml(storyText)}</p>
-          <div class="kernel-journal-foot">
-            <span>${escapeHtml(channelLabel)}</span>
-            <span>${escapeHtml(entry.deliveredAtMs ? `发送于 ${formatClockHHMM(entry.deliveredAtMs, entry.scheduledMinute)}` : `计划 ${timeStr}`)}</span>
-          </div>
-        </div>
-      </article>`;
-    })
-    .join("");
-
-  listEl.querySelectorAll<HTMLImageElement>("img.kernel-journal-photo").forEach((img) => {
-    img.addEventListener("error", () => {
-      const wrap = img.parentElement;
-      if (!wrap) return;
-      wrap.innerHTML = `<div class="kernel-journal-photo-placeholder">${placeholderSvg}<span>配图暂时无法加载</span></div>`;
-    });
-  });
-}
-
-export async function loadDailyJournal(targetPersonaId = state.currentId): Promise<void> {
-  if (!targetPersonaId || (state.currentId && targetPersonaId !== state.currentId)) {
-    return;
-  }
-  if (dailyJournalAbortController) {
-    dailyJournalAbortController.abort();
-    dailyJournalAbortController = null;
-  }
-  const reqSeq = ++dailyJournalRequestSeq;
-
-  const controller = new AbortController();
-  dailyJournalAbortController = controller;
-  if (!dailyJournalData || dailyJournalData.personaId !== targetPersonaId) {
-    renderDailyJournal(null, "loading");
-  }
-
-  try {
-    const res = await fetch(
-      apiUrl(`kernel/daily-journal?personaId=${encodeURIComponent(targetPersonaId)}&limit=14`),
-      { signal: controller.signal },
-    );
-    const data = (await res.json().catch(() => ({}))) as DailyJournalPayload & { error?: string };
-    if (reqSeq !== dailyJournalRequestSeq || state.currentId !== targetPersonaId) return;
-    if (!res.ok || data.ok === false) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
-    dailyJournalData = data;
-    renderDailyJournal(data, "ready");
+    if (clearOverride && !hasOverride) showToast("已恢复自主作息节律");
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") return;
-    if (reqSeq !== dailyJournalRequestSeq || state.currentId !== targetPersonaId) return;
-    renderDailyJournal(null, "error", toErrorMessage(err));
+    if (!current()) return;
+    if (pillEl) {
+      pillEl.textContent = "读取失败";
+      pillEl.classList.remove("is-ok", "is-warn");
+    }
+    if (clearBtn) clearBtn.style.display = "none";
+    if (clearOverride) showError(`恢复自主作息失败：${toErrorMessage(err)}`);
   } finally {
-    if (dailyJournalAbortController === controller) {
-      dailyJournalAbortController = null;
-    }
-  }
-}
-
-export async function saveDailyJournalSchedule(): Promise<void> {
-  const pid = state.currentId;
-  if (!pid) {
-    showError("请先创建或选择一位角色");
-    return;
-  }
-  if (dailyJournalSchedulePersonaId === pid) return;
-  const timeInput = document.getElementById("input-journal-time") as HTMLInputElement | null;
-  const timeVal = timeInput?.value.trim() || "";
-  const m = /^(\d{1,2}):(\d{2})$/.exec(timeVal);
-  if (!m) {
-    showError("请选择有效的晚间时间（HH:MM）");
-    return;
-  }
-  const hh = Number(m[1]);
-  const mm = Number(m[2]);
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || hh * 60 + mm < 20 * 60) {
-    showError("每日手账晚间分享时间需设定在 20:00 及以后");
-    return;
-  }
-  const normalizedTime = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
-
-  dailyJournalSchedulePersonaId = pid;
-  syncDailyJournalActionButtons();
-  try {
-    const res = await kernelFetch<{
-      ok?: boolean;
-      personaId?: string;
-      journal?: DailyJournalEntry;
-      timeLabel?: string;
-    }>("/kernel/daily-journal/schedule", {
-      method: "POST",
-      body: JSON.stringify({ personaId: pid, time: normalizedTime }),
-    });
-    if (state.currentId !== pid) return;
-    showToast(`已设定今日手账晚间分享时间：${res.timeLabel || normalizedTime}`);
-    await loadDailyJournal(pid);
-  } catch (err) {
-    if (state.currentId !== pid) return;
-    showError(`设定分享时间失败：${toErrorMessage(err)}`);
-  } finally {
-    if (dailyJournalSchedulePersonaId === pid) {
-      dailyJournalSchedulePersonaId = null;
-    }
-    if (state.currentId === pid) {
-      syncDailyJournalActionButtons();
-    }
+    if (current() && clearBtn) clearBtn.disabled = false;
   }
 }
 
@@ -2514,135 +2199,6 @@ async function updateKernelTopology(patch: TopologyUpdatePatch): Promise<void> {
   } catch (err) {
     showError(`更新世界拓扑失败：${toErrorMessage(err)}`);
     throw err;
-  }
-}
-
-function formatDailyJournalFailureReason(reason?: string, error?: string, status?: string): string {
-  const code = (reason || error || "").trim();
-  if (!code) {
-    return `未能生成并分享今日手账（${status || "未知原因"}）`;
-  }
-  if (code === "NO_QQBOT_C2C_CHANNEL") {
-    return "未能分享到 QQ：尚未发现可用的 QQ 私聊渠道，请先在「World」绑定 QQ 机器人并向角色发送一条私聊消息后再试";
-  }
-  if (code === "QUIET_HOURS_ACTIVE") {
-    return "当前处于夜间静默时段，手账自动分享已暂停";
-  }
-  if (code === "actor_disabled" || code === "ACTOR_DISABLED_FAIL_CLOSED") {
-    return "当前角色已停用（保护锁定中），请先启用角色后再试";
-  }
-  if (code === "ACTOR_SLEEPING_LOCKED") {
-    return "角色正在安睡中，醒来后再生成今日手账";
-  }
-  if (code === "kill_switch_blocked") {
-    return "「主动外发总闸」「QQ 主动私聊」或「AI 生图总闸」已关闭，请先开启对应开关";
-  }
-  if (code === "CATEGORY_DISABLED") {
-    return "「日常分享」主动偏好已关闭或处于暂停状态";
-  }
-  if (code === "BEFORE_20_00") {
-    return "尚未到达晚间 20:00 分享时段";
-  }
-  if (code === "already_delivered_today" || code === "already_claimed") {
-    return "今日手账已生成或正在分享中";
-  }
-  if (code === "image_gen_disabled") {
-    return "AI 生图功能未开启，请在「预算管理」启用生图后再试";
-  }
-  if (code.startsWith("image_gen_count_cap_reached")) {
-    const detail = code.split(":")[1];
-    return detail
-      ? `今日 AI 生图次数已达上限（${detail}），无法继续生成手账配图`
-      : "今日 AI 生图次数已达上限，无法继续生成手账配图";
-  }
-  if (code.startsWith("image_gen_daily_cap_reached")) {
-    return "今日 AI 生图预算已达上限，无法继续生成手账配图";
-  }
-  if (code.startsWith("image_gen_monthly_cap_reached")) {
-    return "本月 AI 生图预算已达上限，无法继续生成手账配图";
-  }
-  if (code.startsWith("task_budget_blocked")) {
-    const detail = code.split(":").slice(1).join(":");
-    return detail
-      ? `今日手账/自主任务预算配额不足（${detail}），请稍后或调整预算后再试`
-      : "今日手账/自主任务预算配额已达上限，暂时无法触发";
-  }
-  if (code.startsWith("execution_guard_blocked")) {
-    return "手账任务并发保护拦截中，请稍后再试";
-  }
-  if (code === "persona_dir_not_found") {
-    return "未找到当前角色档案目录，请重新选择角色后再试";
-  }
-  if (code === "image_exceeds_qq_limit") {
-    return "生成的手账配图体积超出 QQ 发送限制";
-  }
-  if (code.startsWith("t2i_error")) {
-    return "手账配图生成服务调用失败，请检查生图模型配置与额度";
-  }
-  if (code.startsWith("image_postprocess_error")) {
-    return "手账配图后处理失败，请稍后重试";
-  }
-  return `未能完成手账分享：${code}`;
-}
-
-export async function triggerDailyJournalNow(): Promise<void> {
-  const pid = state.currentId;
-  if (!pid) {
-    showError("请先创建或选择一位角色");
-    return;
-  }
-  if (dailyJournalTriggerPersonaId === pid) return;
-  if (dailyJournalData?.personaId === pid && dailyJournalData.todayJournal?.status === "delivered") {
-    showToast("今日手账已经分享到 QQ 了");
-    syncDailyJournalActionButtons();
-    return;
-  }
-
-  dailyJournalTriggerPersonaId = pid;
-  syncDailyJournalActionButtons();
-  try {
-    const rawRes = await fetch(apiUrl("/kernel/daily-journal/trigger"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        personaId: pid,
-        force: true,
-        projectId: CURRENT_PROJECT_ID,
-      }),
-    });
-    const res = (await rawRes.json().catch(() => ({}))) as {
-      ok?: boolean;
-      status?: string;
-      reason?: string;
-      error?: string;
-      journal?: DailyJournalEntry | null;
-    };
-    if (state.currentId !== pid) return;
-    if (rawRes.ok && (res.ok === true || res.status === "delivered")) {
-      showToast("今日配图手账已生成并分享到 QQ");
-    } else if (res.status === "abstained" && res.reason === "already_delivered_today") {
-      showToast("今日手账已经分享到 QQ 了");
-    } else {
-      showError(
-        formatDailyJournalFailureReason(
-          res.reason,
-          typeof res.error === "string" ? res.error : (!rawRes.ok ? `HTTP ${rawRes.status}` : undefined),
-          res.status,
-        ),
-      );
-    }
-    await Promise.all([loadDailyJournal(pid), loadBudgetSummary({ silent: true })]);
-  } catch (err) {
-    if (state.currentId !== pid) return;
-    showError(`触发每日手账失败：${toErrorMessage(err)}`);
-    await Promise.all([loadDailyJournal(pid), loadBudgetSummary({ silent: true })]);
-  } finally {
-    if (dailyJournalTriggerPersonaId === pid) {
-      dailyJournalTriggerPersonaId = null;
-    }
-    if (state.currentId === pid) {
-      syncDailyJournalActionButtons();
-    }
   }
 }
 
@@ -2975,12 +2531,13 @@ export async function loadKernelSnapshot(snapshotOnly = false): Promise<void> {
   }
   if (lastRenderedPersonaId && lastRenderedPersonaId !== pid) clearKernelPersona();
   const reqSeq = ++kernelSnapshotRequestSeq;
+  const selection = state.personaRequestSeq;
   const chat = state.step === "use";
   const full = !snapshotOnly && !chat;
   if (pid !== lastRenderedPersonaId) {
     lastRenderedPersonaId = pid || null;
     renderBilibiliResult(null);
-  renderWorldEventsDebug(null);
+    renderWorldEventsDebug(null);
     const shadowOut = document.getElementById("kernel-proactive-shadow-output");
     if (shadowOut) {
       shadowOut.style.display = "none";
@@ -2993,12 +2550,10 @@ export async function loadKernelSnapshot(snapshotOnly = false): Promise<void> {
     }
     const cycleWrap = document.getElementById("kernel-cycle-wrap") as HTMLDetailsElement | null;
     if (cycleWrap) cycleWrap.style.display = "none";
-    dailyJournalData = null;
-    renderDailyJournal(null, pid ? "loading" : "empty");
   }
 
   const query = `?id=${encodeURIComponent(pid)}`;
-  const current = () => reqSeq === kernelSnapshotRequestSeq && state.currentId === pid;
+  const current = () => reqSeq === kernelSnapshotRequestSeq && state.currentId === pid && selection === state.personaRequestSeq;
   const fetchSnapshot = () => kernelFetch<KernelSnapshotPayload>(`/kernel/snapshot${query}`, { cache: "no-store" });
   try {
     const [first, overworldRes, catalogRes] = await Promise.all([
@@ -3009,7 +2564,6 @@ export async function loadKernelSnapshot(snapshotOnly = false): Promise<void> {
       full && loadSleepSchedule(),
       full && loadLifeRhythm(),
       full && loadDailyPlan(),
-      full && loadDailyJournal(pid),
       full && loadWorldEventsDebug(),
     ]);
     if (!current()) return;
@@ -3306,7 +2860,6 @@ export function bindKernelControls(onSelectPersona?: (personaId: string) => void
   renderBilibiliResult(null);
   renderProactivePreferences([]);
   renderProactiveAudit(null);
-  renderDailyJournal(null, state.currentId ? "loading" : "empty");
   renderOverworldCatalog();
   worldStage.mount();
   bindWorldViewControls({
@@ -3549,126 +3102,10 @@ export function bindKernelControls(onSelectPersona?: (personaId: string) => void
     }
   });
 
-  document.getElementById("btn-generate-daily-plan")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget as HTMLButtonElement;
-    if (!state.currentId) {
-      showError("请先创建或选择一位角色");
-      return;
-    }
-    btn.disabled = true;
-    const prev = btn.textContent || "生成 / 重排今日日程";
-    btn.textContent = "规划中...";
-    try {
-      const res = await kernelFetch<{ ok?: boolean; reason?: string; plan?: any }>("/kernel/daily-plan", {
-        method: "POST",
-        body: JSON.stringify({ id: state.currentId, force: true }),
-      });
-      if (res.plan) renderDailyPlan(res.plan);
-      showToast(res.reason === "planned_by_llm" ? "已通过大模型生成今日日程并完成内核裁决" : "已生成今日兜底日程");
-    } catch (err) {
-      showError(`生成日程失败：${toErrorMessage(err)}`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = prev;
-    }
-  });
-
-  document.getElementById("btn-toggle-life-engine")?.addEventListener("click", async (e) => {
-    if (!state.currentId) {
-      showError("请先创建或选择一位角色");
-      return;
-    }
-    const btn = e.currentTarget as HTMLButtonElement;
-    const nextEnabled = !lifeEngineEnabled;
-    btn.disabled = true;
-    try {
-      const res = await kernelFetch<{
-        ok?: boolean;
-        enabled?: boolean;
-        snapshot?: KernelSnapshotPayload["snapshot"];
-      }>("/kernel/life-rhythm", {
-        method: "POST",
-        body: JSON.stringify({
-          id: state.currentId,
-          enabled: nextEnabled,
-          minIntervalMinutes: 3,
-          maxIntervalMinutes: 5,
-        }),
-      });
-      lifeEngineEnabled = typeof res.enabled === "boolean" ? res.enabled : nextEnabled;
-      if (res.snapshot) await loadKernelSnapshot(true);
-      await loadLifeRhythm();
-      showToast(lifeEngineEnabled ? "已开启三层生活引擎" : "已暂停三层生活引擎");
-    } catch (err) {
-      showError(`切换生活引擎失败：${toErrorMessage(err)}`);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-trigger-life-step")?.addEventListener("click", async (e) => {
-    if (!state.currentId) {
-      showError("请先创建或选择一位角色");
-      return;
-    }
-    const btn = e.currentTarget as HTMLButtonElement;
-    btn.disabled = true;
-    try {
-      const res = await kernelFetch<{
-        ok?: boolean;
-        enabled?: boolean;
-        snapshot?: KernelSnapshotPayload["snapshot"];
-        stepResult?: { ok?: boolean; reason?: string };
-      }>("/kernel/life-rhythm", {
-        method: "POST",
-        body: JSON.stringify({
-          id: state.currentId,
-          enabled: lifeEngineEnabled,
-          triggerNow: true,
-        }),
-      });
-      if (typeof res.enabled === "boolean") lifeEngineEnabled = res.enabled;
-      if (res.snapshot) await loadKernelSnapshot(true);
-      await loadLifeRhythm();
-      showToast(
-        res.stepResult?.ok
-          ? `${currentPersonaDisplayName()} 刚推进了一次生活`
-          : `未推进生活：${res.stepResult?.reason || "skipped"}`,
-      );
-    } catch (err) {
-      showError(`推进生活失败：${toErrorMessage(err)}`);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-clear-sleep-override")?.addEventListener("click", async (e) => {
-    if (!state.currentId) {
-      showError("请先创建或选择一位角色");
-      return;
-    }
-    const btn = e.currentTarget as HTMLButtonElement;
-    btn.disabled = true;
-    try {
-      const res = await kernelFetch<{
-        ok?: boolean;
-        snapshot?: KernelSnapshotPayload["snapshot"];
-      }>("/kernel/sleep-schedule", {
-        method: "POST",
-        body: JSON.stringify({
-          id: state.currentId,
-          clearOverride: true,
-        }),
-      });
-      if (res.snapshot) await loadKernelSnapshot(true);
-      await loadSleepSchedule();
-      showToast("已恢复自主作息节律");
-    } catch (err) {
-      showError(`恢复自主作息失败：${toErrorMessage(err)}`);
-    } finally {
-      btn.disabled = false;
-    }
-  });
+  document.getElementById("btn-generate-daily-plan")?.addEventListener("click", () => loadDailyPlan(true));
+  document.getElementById("btn-toggle-life-engine")?.addEventListener("click", () => loadLifeRhythm("toggle"));
+  document.getElementById("btn-trigger-life-step")?.addEventListener("click", () => loadLifeRhythm("step"));
+  document.getElementById("btn-clear-sleep-override")?.addEventListener("click", () => loadSleepSchedule(true));
 
   document.getElementById("btn-kernel-refresh")?.addEventListener("click", () => {
     void loadKernelSnapshot();

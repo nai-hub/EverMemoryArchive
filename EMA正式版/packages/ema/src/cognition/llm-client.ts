@@ -236,6 +236,8 @@ export interface ForkSessionResult {
 }
 
 export interface PersistentSessionOptions extends LlmCallOptions {
+  /** A user-selected effort must not silently run with a previous session setting. */
+  requireThinkingLevelPatch?: boolean;
   /** Optional synchronous submission fence after all session setup and SSE readiness. */
   submitTask?: (send: () => Promise<unknown>) => Promise<unknown>;
   /** Reuse an existing Penguin session ID if available; creates a new one if omitted or 404. */
@@ -1421,7 +1423,9 @@ export class PenguinServerLLMClient {
       }
 
       const patchBody: Record<string, unknown> = {};
-      if (createdNewSession && options.thinkingLevel) {
+      // Thinking effort belongs to the current turn. Reused and rotated sessions
+      // must receive edits too, including a change back to low.
+      if (options.thinkingLevel) {
         patchBody.thinkingLevel = options.thinkingLevel;
       }
       if (options.onApprovalRequest || approvalMode !== "allow-all") {
@@ -1433,7 +1437,9 @@ export class PenguinServerLLMClient {
           `/api/sessions/${encodeURIComponent(sessionId)}`,
           patchBody,
           abortController.signal,
-        ).catch(() => {});
+        ).catch((error) => {
+          if (options.requireThinkingLevelPatch && options.thinkingLevel) throw error;
+        });
       }
 
       const sseRes = await fetch(

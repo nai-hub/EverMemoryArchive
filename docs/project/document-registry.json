@@ -1,25 +1,253 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-16",
-  "canonicalPlan": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
+  "updatedAt": "2026-12-18",
+  "canonicalPlan": "EMA正式版/设计哲学与架构原则.md",
   "entries": [
     {
-      "path": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
+      "path": "EMA正式版/设计哲学与架构原则.md",
       "status": "canonical",
       "owner": "ema_leader",
-      "purpose": "v2.9 唯一产品开发计划：前置 S5.5 世界丰度与日常物质底座，随后推进 S6–S10"
+      "purpose": "正式版唯一产品设计与架构基准"
+    },
+    {
+      "path": "EMA正式版/文档体系的成套性原则.md",
+      "status": "reference",
+      "owner": "ema_leader",
+      "purpose": "文档成套范围与统一模板，产品原则以 L0 为准"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/00-系统总体技术架构.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 装配、十类状态所有权、典型路径与生命周期"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/01-角色身份与人格系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 稳定身份、授权、基线修订与模型切换"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/02-角色Agent运行时.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 决策轮次、并发、上下文和工具结果配对"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/03-具身行为与工具系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 能力发现、工具粒度、可组合动作与中断"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/04-确定性世界内核.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 位置、资源、活动阶段与原子裁决"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/05-感知与认知系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 本人视角、信息来源、时效与修正"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/06-记忆与成长系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 经历检索、梦境、遗忘与可修正偏好"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/07-意愿与自主生活系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 三层时机、日程、习惯、承诺与履约"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/08-身体与物质交互系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 身体需要、材料、物品用途及持续效果"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/09-多角色社交与关系系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 发言、听见、邀请、共同经历和非对称关系"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/10-世界Agent与环境演化系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 环境提案、来源、期限与恢复"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/11-交流渠道与外部世界系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · Web、QQ、外部内容、朋友圈和外发授权"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/12-模型调用与执行治理系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · Penguin 能力证据、逐次准入与费用上界"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/13-数据持久化与事件系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · SQLite、跨库投递、迁移、备份和恢复"
+    },
+    {
+      "path": "EMA正式版/docs/architecture/14-工坊与世界可视化系统.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L1 · 授权视图、诊断与未来 Godot 边界"
+    },
+    {
+      "path": "EMA正式版/docs/contracts/世界事件与行动回执契约.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · 回执、证据、可见范围与重放"
+    },
+    {
+      "path": "EMA正式版/docs/contracts/具身工具接口契约.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · 原生参数、临时引用、效果和拒绝条件"
+    },
+    {
+      "path": "EMA正式版/docs/contracts/数据与权限契约.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · C0–C4 数据分级、权限矩阵和 D01–D16 对照"
+    },
+    {
+      "path": "EMA正式版/docs/contracts/模块交互协议.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · I01–I11 的输入、责任方、输出与失败"
+    },
+    {
+      "path": "EMA正式版/docs/verification/世界因果与连续性验收规范.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · 合成世界复演、时间、资源与共同生活"
+    },
+    {
+      "path": "EMA正式版/docs/verification/可靠性与资源上界验收规范.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · 调用上界、并发、积压、故障和恢复"
+    },
+    {
+      "path": "EMA正式版/docs/verification/架构符合性验收规范.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · 跨模块审计入口、覆盖矩阵与证据判定"
+    },
+    {
+      "path": "EMA正式版/docs/verification/角色自主行为验收规范.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "L2 · 开放结局、人格和自主工具调用"
+    },
+    {
+      "path": "docs/project/rebuild/开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "九阶段顺序、移交条件与阶段记录索引"
+    },
+    {
+      "path": "docs/project/rebuild/01-设计评审记录.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第一阶段设计认可与移交范围"
+    },
+    {
+      "path": "docs/project/rebuild/02-架构审计与资产清点.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第二阶段基线、覆盖进度与工作交接"
+    },
+    {
+      "path": "docs/project/rebuild/02-A-从聊天到世界行动.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第二阶段首批调用链审计与隔离复验证据"
+    },
+    {
+      "path": "docs/project/rebuild/02-审计基线.sha256",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第二阶段源码和设计文件校验清单"
+    },
+    {
+      "path": "docs/project/rebuild/02-B-执行治理与恢复.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "提交出口、预算上界、任务认领、跨库恢复和隔离实测"
+    },
+    {
+      "path": "docs/project/rebuild/02-C-身份认知与成长.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "角色连续性、人格、感知、记忆来源和成长审计"
+    },
+    {
+      "path": "docs/project/rebuild/02-C-生活内核与共同世界.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "内核、计划、活动、身体、物品、社交和环境提案审计"
+    },
+    {
+      "path": "docs/project/rebuild/02-D-渠道与外发.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "渠道绑定、回执、原路回复与主动分享审计"
+    },
+    {
+      "path": "docs/project/rebuild/02-D-工坊与可视化.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "工坊权限、视图、管理入口与可视化边界审计"
+    },
+    {
+      "path": "docs/project/rebuild/02-E-数据保留与迁移风险.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "旧数据所有者、备份范围、迁移核对和回退条件"
+    },
+    {
+      "path": "docs/project/rebuild/02-E-总体结论与技术验证交接.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "风险优先级、目标案例索引与第三阶段宿主验证边界"
+    },
+    {
+      "path": "docs/project/rebuild/02-离线复验.sh",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第二阶段基线校验、隔离构建与旧测试复验入口"
+    },
+    {
+      "path": "docs/project/rebuild/02-隔离对照.mjs",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第二阶段八组合成行为对照，包含旧实现反例"
     },
     {
       "path": "docs/project/STATUS.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "Penguin 内核交付基线、S5 任务状态、阻断与实际许可"
+      "purpose": "正式版入口或归档操作，无独立产品原则"
     },
     {
       "path": "docs/project/EXPERIENCE_OBSERVATION_POLICY.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "取消固定真实体验时长门禁；定义上线后观测与保留的安全硬门禁"
+      "purpose": "测试版停用路径，仅保留跳转"
     },
     {
       "path": "docs/quality/v2.1-experience-gate-policy-qa-report.md",
@@ -29,55 +257,55 @@
     },
     {
       "path": "docs/project/RB2_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "v2.0 已完成重基线、工件状态与有限执行授权台账"
+      "purpose": "测试版停用路径，仅保留跳转"
     },
     {
       "path": "docs/project/INDEX.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "人类可读文档入口"
+      "purpose": "正式版入口或归档操作，无独立产品原则"
     },
     {
       "path": "docs/project/GOVERNANCE.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "项目、文档、记忆和归档治理门禁"
+      "purpose": "正式版入口或归档操作，无独立产品原则"
     },
     {
       "path": "docs/contracts/stage-a/STAGE_A_A2_INBOX_CONTRACT.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_channels",
       "purpose": "当前 Inbox 责任与消费契约"
     },
     {
       "path": "docs/contracts/stage-a/STAGE_A_A3_CHANNEL_CONTRACT.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_channels",
       "purpose": "当前 Channel/Outbox 契约"
     },
     {
       "path": "docs/contracts/stage-a/STAGE_A_A4_ACTIVITY_CONTRACT.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "当前 LifeActivity 权威契约"
     },
     {
       "path": "docs/operations/SANDBOX_RUNTIME.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "物理隔离 sandbox 操作指南"
     },
     {
       "path": "docs/archive/completed/README.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
       "purpose": "completed archive 说明"
     },
     {
       "path": "docs/archive/superseded/README.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
       "purpose": "superseded archive 说明"
     },
@@ -163,7 +391,7 @@
       "status": "superseded",
       "owner": "ema_leader",
       "purpose": "被最终计划取代的历史材料",
-      "supersededBy": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
+      "supersededBy": "EMA正式版/设计哲学与架构原则.md",
       "sha256": "dc67a78b492621427798c5ceec247882b0b94d1c63af19235089e84a1557d871"
     },
     {
@@ -171,7 +399,7 @@
       "status": "superseded",
       "owner": "ema_leader",
       "purpose": "被最终计划取代的历史材料",
-      "supersededBy": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
+      "supersededBy": "EMA正式版/设计哲学与架构原则.md",
       "sha256": "5acf3f59555aa3e90b6d67af4d6cb13e169a5b24863bf64a942b2560d7dbd232"
     },
     {
@@ -179,7 +407,7 @@
       "status": "superseded",
       "owner": "ema_leader",
       "purpose": "被最终计划取代的历史材料",
-      "supersededBy": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
+      "supersededBy": "EMA正式版/设计哲学与架构原则.md",
       "sha256": "ca2ae81eb0623e5dabb4446a05f39eb092038b7881302763f8b09538075a4d66"
     },
     {
@@ -187,7 +415,7 @@
       "status": "superseded",
       "owner": "ema_leader",
       "purpose": "被最终计划取代的历史材料",
-      "supersededBy": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
+      "supersededBy": "EMA正式版/设计哲学与架构原则.md",
       "sha256": "497f55174141aff9b111902fcfc8af1531422259c7ac8331d2c51d44b5b020a0"
     },
     {
@@ -195,36 +423,36 @@
       "status": "superseded",
       "owner": "ema_leader",
       "purpose": "被最终计划取代的历史材料",
-      "supersededBy": "EMA_PRODUCT_DEVELOPMENT_PLAN.md",
+      "supersededBy": "EMA正式版/设计哲学与架构原则.md",
       "sha256": "d82b9b0cc3596cec57b8bc25ff2d58a6a79eeab6e35ec8f21d08e2212965f302"
     },
     {
       "path": "docs/project/S0_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S0 工作包、边界与门禁执行台账"
+      "purpose": "测试版停用路径，仅保留跳转"
     },
     {
       "path": "docs/contracts/s0/runtime-experience-contract.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_runtime",
       "purpose": "S0 runtime 体验、来源、开放环与预算契约"
     },
     {
       "path": "docs/contracts/s0/w0a-read-contract.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "S0/W0A 授权、查询、SSE 与只读 DTO 契约"
     },
     {
       "path": "docs/contracts/s0/channel-consent-contract.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_channels",
       "purpose": "S0 分类 consent、退出权与通知决策契约"
     },
     {
       "path": "docs/operations/s0-capacity-and-baseline.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "S0 服务数据基线、容量上界与回滚策略"
     },
@@ -262,7 +490,7 @@
       "path": "docs/project/S1_EXECUTION_PLAN.md",
       "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S1 工作包、边界与门禁执行台账",
+      "purpose": "测试版停用路径，仅保留跳转",
       "executionAuthorization": "scoped-engineering",
       "authorizationScope": [
         "physical-isolation",
@@ -282,9 +510,9 @@
     },
     {
       "path": "docs/project/S2_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S2 W1/W2、Knowledge、Presence、轻世界与独立验收执行台账",
+      "purpose": "测试版停用路径，仅保留跳转",
       "executionAuthorization": "scoped-engineering",
       "authorizationScope": [
         "physical-isolation",
@@ -305,9 +533,9 @@
     },
     {
       "path": "docs/project/S3_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S3 W7A、Goal-core 与跨日共同经历已完成执行台账",
+      "purpose": "测试版停用路径，仅保留跳转",
       "executionAuthorization": "scoped-engineering",
       "authorizationScope": [
         "physical-isolation",
@@ -328,7 +556,7 @@
     },
     {
       "path": "docs/operations/s2-preflight-and-rollout.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "S2 生产只读基线、隔离 rollout/rollback、快照恢复与 production-authority 门禁",
       "executionAuthorization": "scoped-engineering",
@@ -373,7 +601,7 @@
     },
     {
       "path": "docs/operations/s1-preflight-and-rollout.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "S1 启动基线、恢复演练、迁移容量与按安全覆盖度 staged rollout 门禁",
       "executionAuthorization": "scoped-engineering",
@@ -426,7 +654,7 @@
     },
     {
       "path": "docs/operations/S1_USER_14_DAY_TEST_GUIDE.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops/ema_qa",
       "purpose": "S1 用户体验上线后监测与停止指南；文件名仅为兼容旧链接，无固定 14 天门禁",
       "executionAuthorization": "scoped-engineering",
@@ -521,7 +749,7 @@
     },
     {
       "path": "docs/contracts/rb2/activity-success-policy.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "RB2 ActivitySuccessPolicy 确定性结果契约",
       "executionAuthorization": "scoped-engineering",
@@ -543,7 +771,7 @@
     },
     {
       "path": "docs/contracts/rb2/decision-action-contracts.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world/ema_runtime",
       "purpose": "RB2 DecisionOpportunity/Action/Receipt/Reducer 契约",
       "executionAuthorization": "scoped-engineering",
@@ -565,7 +793,7 @@
     },
     {
       "path": "docs/contracts/rb2/model-exit-registry.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_runtime",
       "purpose": "RB2 模型出口闭集、权限与 admission 契约",
       "executionAuthorization": "scoped-engineering",
@@ -609,7 +837,7 @@
     },
     {
       "path": "docs/operations/rb2-provider-budget-approval.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops/ema_qa",
       "purpose": "RB2 provider tuple、零 cap 与最坏剩余成本审批契约",
       "executionAuthorization": "scoped-engineering",
@@ -675,7 +903,7 @@
     },
     {
       "path": "docs/contracts/s2/README.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "S2 isolated contract set index",
       "executionAuthorization": "scoped-engineering",
@@ -698,7 +926,7 @@
     },
     {
       "path": "docs/contracts/s2/canonical-world-knowledge.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "S2/W1 canonical World、Location、Space 与 actor-local Knowledge 契约",
       "executionAuthorization": "scoped-engineering",
@@ -721,7 +949,7 @@
     },
     {
       "path": "docs/contracts/s2/presence-surfaces-sse.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "S2/W2 Presence、surface DTO 与 invalidation-only SSE 契约",
       "executionAuthorization": "scoped-engineering",
@@ -744,7 +972,7 @@
     },
     {
       "path": "docs/contracts/s2/affordance-shadow-policy.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_runtime",
       "purpose": "S2 Affordance Engine 与 zero-paid Actor Policy shadow 契约",
       "executionAuthorization": "scoped-engineering",
@@ -802,19 +1030,19 @@
     },
     {
       "path": "docs/contracts/s3/README.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "S3 W7A/Goal-core 契约索引；isolated synthetic 范围"
     },
     {
       "path": "docs/contracts/s3/life-goal-proposal-episode.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "S3 LifeActivity、Goal、Proposal-lite 与 shared episode 冻结契约"
     },
     {
       "path": "docs/operations/s3-preflight-and-rollout.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "S3 更新前只读基线、隔离、rollout/rollback 与停止条件"
     },
@@ -832,7 +1060,7 @@
     },
     {
       "path": "docs/operations/s3-post-verification.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "S3 完成后 production 不变性、writer 与隔离 artifact 核验"
     },
@@ -844,7 +1072,7 @@
     },
     {
       "path": "docs/operations/s3-production-rollout.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "S3 production 上线前只读基线、私密快照、全栈恢复/migration 演练、actor 3 冻结与 GO/NO-GO 门禁"
     },
@@ -856,7 +1084,7 @@
     },
     {
       "path": "docs/operations/s3-production-mongo-authority.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_life_world",
       "purpose": "S3 production Mongo authority 与 additive migration 运维契约"
     },
@@ -868,19 +1096,19 @@
     },
     {
       "path": "docs/operations/sleep-wake-p0-production-baseline.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "Sleep/Wake P0 与 lifecycle persistence production 基线、快照、上线及持久数据核验"
     },
     {
       "path": "docs/operations/production-composition-release-gates.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_leader",
       "purpose": "生产组合清单、实际路由 E2E、语义迁移、不可变工件与受保护数据发布门禁"
     },
     {
       "path": "docs/contracts/s3/production-authority-executor-bridge.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_life_world/ema_runtime",
       "purpose": "S3 生产活动权威、兼容桥、执行与证据提交契约"
     },
@@ -898,27 +1126,27 @@
     },
     {
       "path": "docs/project/S3_PK_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S3-PK 执行台账：安全闭合、活世界物体互动、L2 自主行动与 QQ 主动分享闭环"
+      "purpose": "测试版停用路径，仅保留跳转"
     },
     {
       "path": "docs/project/S4_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S3-PK 全面收口与 S4（Bilibili 外部感知 + 主动决策平面 + QQ 私聊 Canary）执行台账"
+      "purpose": "测试版停用路径，仅保留跳转"
     },
     {
       "path": "docs/project/SINGLE_MIND_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "单一真实心智（Single Grounded Mind）记忆/聊天/世界/日程联合重构执行台账（Phase 1-3）"
+      "purpose": "测试版停用路径，仅保留跳转"
     },
     {
       "path": "docs/project/S5_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S5 执行台账与收敛工作指南：A–D、H、E 交付依赖、v2.8 G1 收口及 G2+ 边界"
+      "purpose": "测试版停用路径，仅保留跳转"
     },
     {
       "path": "docs/quality/s5-acceptance-plan.md",
@@ -928,25 +1156,25 @@
     },
     {
       "path": "docs/contracts/s5/README.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
       "purpose": "S5 契约目录（W3 真实物质世界与言行统一）"
     },
     {
       "path": "docs/contracts/s5/grounded-actions-items-contract.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader/ema_life_world/ema_runtime",
       "purpose": "S5 核心契约：结构化承诺与效果、统一出口校验、单位置物品/容器/观察、地点能力与演进提案"
     },
     {
       "path": "docs/operations/s5-baseline-migration-runbook.md",
-      "status": "living",
+      "status": "reference",
       "owner": "ema_ops",
       "purpose": "S5 只读基线、obj:short-story-book 迁移清单、容量预算工作表、开关与回退手册"
     },
     {
       "path": "docs/contracts/s5/household-continuity-v2.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader/ema_life_world/ema_runtime",
       "purpose": "S5 v2.7 家庭照明、阅读进度、旅程与自主生活的增量契约"
     },
@@ -958,9 +1186,17 @@
     },
     {
       "path": "docs/project/S5_5_EXECUTION_PLAN.md",
-      "status": "active",
+      "status": "reference",
       "owner": "ema_leader",
-      "purpose": "S5.5（W4-Core）世界丰度与日常物质底座执行台账（Batch 1 与 Batch 2）"
+      "purpose": "测试版停用路径，仅保留跳转"
+    },
+    {
+      "path": "docs/archive/superseded/ema-principles-20261218.zip",
+      "status": "superseded",
+      "owner": "ema_leader",
+      "purpose": "原设计稿、测试版计划、阶段验收与切换前入口原件；禁止作为正式版依据",
+      "supersededBy": "EMA正式版/设计哲学与架构原则.md",
+      "sha256": "65b802c87022cd7e8ece1cad38aecf2339c23bda10e9beefb740ec708d6d56a9"
     }
   ]
 }

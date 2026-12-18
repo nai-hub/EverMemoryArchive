@@ -9,7 +9,7 @@ import type { BuiltinPersonaEntry } from "./persona-contract.js";
 import type { EmaWorldContribution } from "./world-contract.js";
 
 export const USE_EMA_SERVICE = "@local/ema-formal";
-export const USE_EMA_VERSION = "0.7.10";
+export const USE_EMA_VERSION = "0.16.1";
 
 export interface WorkbenchHost {
   listAgents?: () => Array<{ agentId: string }>;
@@ -48,6 +48,8 @@ export interface WorkbenchResponse {
 export interface UseEmaRuntimeOptions {
   /** Trusted embedding host only. Never populate from HTTP or persisted persona data. */
   boundedText?: { enabled: boolean; endpoint: import("./services/bounded-text-transport.js").BoundedTextEndpoint };
+  /** Local embedding hook; never read from request fields. Resolve the route for the target actor only. */
+  lifeTextFor?: (personaId: string) => UseEmaRuntimeOptions["boundedText"];
   /** Penguin server data root (e.g. Paths.root). */
   dataRoot?: string;
   /** Explicit path to global EMA config.toml. */

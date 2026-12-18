@@ -1,3 +1,4 @@
+import { scriptedLifeText } from "./budget-fixture.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -629,6 +630,7 @@ describe("World Agent Phase B-1: WorldChance Runner, Three-Tier Integration & Ke
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: T_ACTIVE,
       hasAvailableModel: true,
     });
@@ -645,6 +647,7 @@ describe("World Agent Phase B-1: WorldChance Runner, Three-Tier Integration & Ke
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: T_ACTIVE + 10 * 60_000,
       hasAvailableModel: true,
     });

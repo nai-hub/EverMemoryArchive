@@ -313,30 +313,30 @@ function renderHistory(personaId: string, data: Feed, todayDate: string) {
                     ? "上次生成未确认"
                     : "暂无配图";
       const bodyText = item.text
-        ? `<p class="kernel-journal-story">${h(item.text)}</p>`
+        ? `<p class="moment-story">${h(item.text)}</p>`
         : item.reason
-          ? `<p class="kernel-journal-story posting-history-reason">原因：${h(formatMomentReason(item.reason))}</p>`
-          : `<p class="kernel-journal-story posting-history-reason">${h(item.status || meta.label)}</p>`;
+          ? `<p class="moment-story posting-history-reason">原因：${h(formatMomentReason(item.reason))}</p>`
+          : `<p class="moment-story posting-history-reason">${h(item.status || meta.label)}</p>`;
       const footLabel = item.state === "done" ? "EMA 朋友圈" : item.status || meta.label;
       const timeStr = fmtShanghaiTimestamp(item.createdAt);
 
-      return `<article class="kernel-journal-card${hasImage ? "" : " is-placeholder"}" data-history-id="${h(item.id)}">
-        <div class="kernel-journal-photo-wrap">
+      return `<article class="moment-card${hasImage ? "" : " is-placeholder"}" data-history-id="${h(item.id)}">
+        <div class="moment-photo-wrap">
           ${
             hasImage
-              ? `<a class="posting-history-photo-link" href="${h(safeImgUrl)}" target="_blank" rel="noopener" title="查看原图"><img class="kernel-journal-photo" src="${h(safeImgUrl)}" alt="${h(`${item.dayDate} 朋友圈配图`)}" loading="lazy"></a>`
-              : `<div class="kernel-journal-photo-placeholder">${PLACEHOLDER_SVG}<span>${h(placeholderCaption)}</span></div>`
+              ? `<a class="posting-history-photo-link" href="${h(safeImgUrl)}" target="_blank" rel="noopener" title="查看原图"><img class="moment-photo" src="${h(safeImgUrl)}" alt="${h(`${item.dayDate} 朋友圈配图`)}" loading="lazy"></a>`
+              : `<div class="moment-photo-placeholder">${PLACEHOLDER_SVG}<span>${h(placeholderCaption)}</span></div>`
           }
         </div>
-        <div class="kernel-journal-card-body">
-          <div class="kernel-journal-card-head">
-            <span class="kernel-journal-date">${h(item.dayDate)}${isToday ? " · 今日" : ""}</span>
-            <div class="kernel-journal-badges">
+        <div class="moment-card-body">
+          <div class="moment-card-head">
+            <span class="moment-date">${h(item.dayDate)}${isToday ? " · 今日" : ""}</span>
+            <div class="moment-badges">
               <span class="kernel-mini-tag ${h(meta.tone)}">${h(meta.label)}</span>
             </div>
           </div>
           ${bodyText}
-          <div class="kernel-journal-foot">
+          <div class="moment-foot">
             <span>${h(footLabel)}</span>
             <span>${h(timeStr)}</span>
           </div>
@@ -345,11 +345,11 @@ function renderHistory(personaId: string, data: Feed, todayDate: string) {
     })
     .join("");
 
-  listEl.querySelectorAll<HTMLImageElement>("img.kernel-journal-photo").forEach((img) => {
+  listEl.querySelectorAll<HTMLImageElement>("img.moment-photo").forEach((img) => {
     img.addEventListener("error", () => {
-      const wrap = img.closest(".kernel-journal-photo-wrap");
+      const wrap = img.closest(".moment-photo-wrap");
       if (!wrap) return;
-      wrap.innerHTML = `<div class="kernel-journal-photo-placeholder">${PLACEHOLDER_SVG}<span>配图暂时无法加载</span></div>`;
+      wrap.innerHTML = `<div class="moment-photo-placeholder">${PLACEHOLDER_SVG}<span>配图暂时无法加载</span></div>`;
     });
   });
 }

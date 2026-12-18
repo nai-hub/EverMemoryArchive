@@ -74,7 +74,13 @@ it("keeps the two feeds separate from QQ and debits each publishing actor only o
   ).toBe(1);
   expect((await request({ action: "publish", personaId: "second" })).status).toBe(200);
   expect(render).toHaveBeenCalledTimes(2);
-  expect(getOrCreateKernelStore(cfg).listDailyJournals("first", 10)).toEqual([]);
+  expect(render.mock.calls[0][0].kind).toBe("moment");
+  const db = new DatabaseSync(join(cfg.world.dataDir, "world-kernel.sqlite"), { readOnly: true });
+  try {
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name='daily_journals'").get()).toBeUndefined();
+    expect(db.prepare("SELECT task_type FROM task_budget_ledger WHERE natural_key LIKE 'moments:%'").all())
+      .toEqual([{ task_type: "daily_moment" }, { task_type: "daily_moment" }]);
+  } finally { db.close(); }
 });
 it("rejects invalid settings, stops on disabled image_gen and suppresses a late response", async () => {
   const { cfg, render, request } = setup();
@@ -230,7 +236,7 @@ it("still blocks concurrent config.toml budget changes with policy_changed and n
     policy,
     cfg.configPath,
     {
-      category: "image_gen_journal",
+      category: "image_gen_moment",
       world: "moments",
       itemId: "moments:2026-12-17",
       trigger: "manual_test",
@@ -424,4 +430,23 @@ it("migrates legacy moments.sqlite without reason column automatically", async (
   const todayFirst = afterFeed.settings.find((s: any) => s.personaId === "first");
   expect(todayFirst.state).toBe("blocked");
   expect(todayFirst.reason).toMatch(/^image_gen_daily_cap_reached:/);
+});
+
+
+it("checks the formal disable marker and keeps upstream error text out of persisted/public reasons", async () => {
+  const { cfg, render, request } = setup();
+  const { getAgentStateDir } = await import("../src/shared.js");
+  for (const personaId of ["first", "second"]) await request({ personaId, enabled: true, time: "00:00" });
+  const dir = getAgentStateDir("first", cfg);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, ".ema_disabled"), "");
+  render.mockRejectedValueOnce(new Error("synthetic_private_diagnostic"));
+  await runMomentTick(cfg);
+  expect(render).toHaveBeenCalledTimes(1);
+  expect((await request({ personaId: "first", action: "publish" })).status).toBe(409);
+  expect(await (await request()).text()).not.toContain("synthetic_private_diagnostic");
+  const db = new DatabaseSync(join(cfg.world.dataDir, "moments.sqlite"), { readOnly: true });
+  try {
+    expect(db.prepare("SELECT actor,reason FROM entries").all()).toEqual([{ actor: "second", reason: "t2i_error" }]);
+  } finally { db.close(); }
 });

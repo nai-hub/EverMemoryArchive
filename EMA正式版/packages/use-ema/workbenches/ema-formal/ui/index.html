@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>EMA 正式版 · EMA Studio</title>
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="./style.css?v=47">
+  <link rel="stylesheet" href="./style.css?v=49">
 </head>
 <body data-view="use">
   <div class="ema-shell">
@@ -83,7 +83,7 @@
               <button class="btn btn-secondary btn-sm" id="posting-refresh" type="button">刷新状态</button>
             </div>
           </div>
-          <p>动态仅发到 EMA 朋友圈。配图使用 Penguin 项目的生图模型，按角色扣预算。每天最多尝试一次。QQ 手账分享单独设置。</p>
+          <p>动态仅发到 EMA 朋友圈。配图使用 Penguin 项目的生图模型，按角色扣预算。每天最多尝试一次。</p>
           <form id="posting-form">
             <fieldset disabled>
               <label><input type="checkbox" id="posting-enabled"> 每天自动发布一条图文</label>
@@ -96,7 +96,7 @@
             </fieldset>
           </form>
           <p role="status" id="posting-status"></p>
-          <p id="posting-budget-hint" class="meta-label kernel-journal-budget-hint"></p>
+          <p id="posting-budget-hint" class="meta-label moment-budget-hint"></p>
           <button class="btn btn-secondary btn-sm" id="posting-retry" type="button" hidden>重新读取设置</button>
           <div style="margin-top:1rem">
             <button class="btn btn-secondary" id="publish-now" type="button" disabled>立即发布 · 消耗生图预算</button>
@@ -109,7 +109,7 @@
           </div>
           <section class="posting-history-section" aria-labelledby="posting-history-title">
             <h3 id="posting-history-title" class="posting-history-title">生成历史</h3>
-            <div id="posting-history-list" class="kernel-journal-gallery"></div>
+            <div id="posting-history-list" class="moment-gallery"></div>
           </section>
         </div>
       </section>
@@ -195,11 +195,31 @@
             </div>
             <div class="persona-model-rows">
               <div class="persona-model-row">
-                <div class="persona-model-row-head">
-                  <label for="select-persona-model" class="persona-model-row-label">主对话模型（网页对话与 QQ 回复）</label>
-                  <span id="persona-model-status" class="archive-status-pill persona-model-status">加载中...</span>
+                <div class="persona-main-models">
+                  <div class="persona-model-row">
+                    <div class="persona-model-row-head">
+                      <label for="select-persona-model" class="persona-model-row-label">主对话模型（网页对话与 QQ 回复）</label>
+                      <span id="persona-model-status" class="archive-status-pill persona-model-status">加载中...</span>
+                    </div>
+                    <select id="select-persona-model" class="field-input persona-model-select" aria-label="主对话模型（网页对话与 QQ 回复）"></select>
+                  </div>
+                  <div class="persona-model-row">
+                    <div class="persona-model-row-head">
+                      <label for="select-persona-thinking-level" class="persona-model-row-label">思考强度</label>
+                      <span id="persona-thinking-status" class="archive-status-pill persona-model-status" role="status">加载中…</span>
+                      <button id="btn-retry-persona-thinking" class="btn btn-ghost btn-sm" type="button" hidden>重新加载</button>
+                    </div>
+                    <select id="select-persona-thinking-level" class="field-input persona-model-select" aria-describedby="persona-thinking-hint" disabled>
+                      <option value="" hidden selected>—</option>
+                      <option value="low">低（默认）</option>
+                      <option value="medium">中</option>
+                      <option value="high">高</option>
+                      <option value="xhigh">超高</option>
+                      <option value="max">最高</option>
+                    </select>
+                  </div>
                 </div>
-                <select id="select-persona-model" class="field-input persona-model-select" aria-label="主对话模型（网页对话与 QQ 回复）"></select>
+                <p id="persona-thinking-hint" class="persona-model-desc" aria-live="polite">思考强度仅用于网页、QQ 等主对话，不影响后台轻量模型。</p>
               </div>
               <div class="persona-model-row">
                 <div class="persona-model-row-head">
@@ -708,47 +728,27 @@
                 <div id="kernel-life-rhythm-bar" class="kernel-card" style="padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
                   <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                     <span style="font-weight:600; font-size:13px;">🌿 三层生活引擎</span>
-                    <span id="kernel-life-rhythm-status" class="kernel-status-pill">事件驱动运行中（无事件 0 模型调用）</span>
+                    <span id="kernel-life-rhythm-status" class="kernel-status-pill" role="status">待读取</span>
                   </div>
                   <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                    <button id="btn-toggle-life-engine" class="btn btn-secondary btn-sm" type="button">暂停引擎</button>
-                    <button id="btn-trigger-life-step" class="btn btn-primary btn-sm" type="button">推进一次生活</button>
+                    <button id="btn-toggle-life-engine" class="btn btn-secondary btn-sm" type="button" disabled>角色开关</button>
+                    <button id="btn-trigger-life-step" class="btn btn-primary btn-sm" type="button" disabled>推进一次生活</button>
                   </div>
+                  <div id="kernel-life-rhythm-details" class="meta-label kernel-tabular"></div>
                 </div>
 
                 <!-- Morning Daily LLM Plan + Kernel Adjudication Card -->
                 <details id="kernel-daily-plan-wrap" class="kernel-card kernel-cycle-wrap" open>
                   <summary class="kernel-cycle-summary">
-                    <span class="kernel-cycle-summary-title">📅 今日日程规划（晨间一次大模型选择 · 内核裁决执行）</span>
-                    <span id="kernel-daily-plan-meta" class="kernel-status-pill">待规划</span>
+                    <span class="kernel-cycle-summary-title">📅 今日日程</span>
+                    <span id="kernel-daily-plan-meta" class="kernel-status-pill" role="status">待读取</span>
                   </summary>
                   <div style="padding: 10px 4px 4px; display: grid; gap: 10px;">
                     <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
-                      <span class="meta-label">每日醒来后由角色大模型一次性选定当天想做的事，经世界内核验证裁决后在日间 0 模型消耗逐项执行。</span>
-                      <button id="btn-generate-daily-plan" class="btn btn-secondary btn-sm" type="button">生成 / 重排今日日程</button>
+                      <span class="meta-label">仅在今天尚未规划时生成日程，已有日程只刷新显示。</span>
+                      <button id="btn-generate-daily-plan" class="btn btn-secondary btn-sm" type="button" disabled>生成 / 刷新今日日程</button>
                     </div>
                     <div id="kernel-daily-plan-list" style="display:grid; gap:6px;"></div>
-                  </div>
-                </details>
-
-                <!-- Daily AI-Illustrated Journal & Evening QQ Auto-Share Card -->
-                <details id="kernel-daily-journal-wrap" class="kernel-card kernel-cycle-wrap">
-                  <summary class="kernel-cycle-summary">
-                    <span class="kernel-cycle-summary-title">📔 QQ 手账分享 · 独立于朋友圈</span>
-                    <span id="kernel-daily-journal-meta" class="kernel-status-pill">待规划</span>
-                  </summary>
-                  <div class="kernel-journal-body">
-                    <div class="kernel-journal-toolbar">
-                      <span class="meta-label kernel-journal-desc">每日 20:00 后由角色自定时间，选取今天最有意义的经历生成 AI 配图并发送到 QQ，费用归入生图预算</span>
-                      <div class="kernel-journal-controls">
-                        <label class="meta-label" for="input-journal-time">分享时间</label>
-                        <input id="input-journal-time" type="time" min="20:00" class="field-input field-input-sm kernel-journal-time-input" value="20:30" aria-label="晚间手账分享时间（20:00 后）">
-                        <button id="btn-save-journal-time" class="btn btn-secondary btn-sm" type="button">设定时间</button>
-                        <button id="btn-trigger-daily-journal" class="btn btn-primary btn-sm" type="button">立即生成并分享到 QQ</button>
-                      </div>
-                    </div>
-                    <div id="kernel-daily-journal-budget-hint" class="meta-label kernel-journal-budget-hint"></div>
-                    <div id="kernel-daily-journal-list" class="kernel-journal-gallery"></div>
                   </div>
                 </details>
 
@@ -1153,7 +1153,7 @@
                     <input type="number" id="input-img-max-day" class="field-input field-input-sm" step="1" min="0" max="500" value="20">
                   </div>
                   <div class="field-group">
-                    <label class="field-label" for="select-img-model">世界素材预算模型（手账跟随 Penguin）</label>
+                    <label class="field-label" for="select-img-model">世界素材预算模型（朋友圈配图跟随 Penguin）</label>
                     <select id="select-img-model" class="field-select-sm budget-select">
                       <option value="penguin-go::gemini-nano-banana-2.1">gemini-nano-banana-2.1</option>
                     </select>
@@ -1253,6 +1253,6 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="./dist/app.js?v=49"></script>
+  <script src="./dist/app.js?v=52"></script>
 </body>
 </html>

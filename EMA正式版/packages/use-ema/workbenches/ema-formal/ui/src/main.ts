@@ -5,6 +5,8 @@ import { initLocalPreview } from "./preview.js";
 import {
   closeModelDropdown,
   loadAvailableModels,
+  loadPersonaModel,
+  savePersonaThinkingLevel,
   onPersonaLightModelSelectChange,
   onPersonaModelSelectChange,
   savePersonaModelFromSettings,
@@ -42,7 +44,7 @@ import {
   switchArchiveTab,
 } from "./archive.js";
 import { openWorldShortcut, renderWorldCatalog } from "./worlds.js";
-import { bindKernelControls, saveDailyJournalSchedule, triggerDailyJournalNow } from "./kernel.js";
+import { bindKernelControls } from "./kernel.js";
 import { initAvatarCropper } from "./cropper.js";
 import {
   flushBudgetAutoSave,
@@ -65,20 +67,6 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("step-create")?.scrollTo(0, 0);
     });
   }
-  document.getElementById("btn-save-journal-time")?.addEventListener("click", () => {
-    void saveDailyJournalSchedule();
-  });
-  document.getElementById("btn-trigger-daily-journal")?.addEventListener("click", () => {
-    if(confirm("此操作会尝试将手账发送到 QQ，确认继续？"))void triggerDailyJournalNow();
-  });
-  document.getElementById("input-journal-time")?.addEventListener("keydown", (e) => {
-    const ke = e as KeyboardEvent;
-    if (ke.isComposing || ke.keyCode === 229) return;
-    if (ke.key === "Enter") {
-      ke.preventDefault();
-      void saveDailyJournalSchedule();
-    }
-  });
   bindMoments();
   document.querySelectorAll<HTMLButtonElement>("[data-open-setting]").forEach(btn=>btn.onclick=()=>switchStep(btn.dataset.openSetting));
   document.querySelectorAll<HTMLButtonElement>("[data-back-list]").forEach(btn=>btn.onclick=()=>{
@@ -147,6 +135,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   selectById("select-persona-model")?.addEventListener("change", () => {
     onPersonaModelSelectChange();
+  });
+  selectById("select-persona-thinking-level")?.addEventListener("change", () => {
+    void savePersonaThinkingLevel();
+  });
+  buttonById("btn-retry-persona-thinking")?.addEventListener("click", () => {
+    void loadPersonaModel(state.currentId, true);
   });
   selectById("select-persona-light-model")?.addEventListener("change", () => {
     onPersonaLightModelSelectChange();

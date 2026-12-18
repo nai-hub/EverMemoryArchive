@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ensureEmaGlobalConfig } from "@prism-shadow/EverMemoryArchive";
 import {
   EmaFormalPlugin,
@@ -26,6 +26,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
   let prevApiToken: string | undefined;
 
   let cloudModelsEnabled = true;
+  let rejectThinkingPatch = false;
   let expectedApiToken: string | null = null;
   let sessionSeq = 0;
   const createdSessions: Array<{
@@ -71,6 +72,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
                 : {},
               models: cloudModelsEnabled
                 ? [
+                    { provider: "local", modelId: "retired-chat", displayName: "Legacy" },
                     {
                       provider: "penguin-go",
                       modelId: "gemini-4-neon",
@@ -165,6 +167,11 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
           const sid = decodeURIComponent(patchMatch[1]);
           const parsed = rawBody ? JSON.parse(rawBody) : {};
           patchedSessions.push({ sessionId: sid, body: parsed });
+          if (rejectThinkingPatch && parsed.thinkingLevel) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "unsupported thinking level" }));
+            return;
+          }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -247,6 +254,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
 
   beforeEach(() => {
     cloudModelsEnabled = true;
+    rejectThinkingPatch = false;
     expectedApiToken = null;
     createdSessions.length = 0;
     patchedSessions.length = 0;
@@ -268,17 +276,14 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("exposes local option in GET /models without studioModel lock and sets recommended when cloud is empty", async () => {
+  it("exposes only Penguin models and does not fabricate a fallback for an empty catalog", async () => {
     const dataRoot = fs.mkdtempSync(path.join(tmpRoot, "case-models-"));
     const cfg = ensureEmaGlobalConfig({ dataRoot });
     setPersonasDirOverride(cfg.personasDir);
-    const localPrivate = vi.fn(async () => ({ success: true, reply: { text: "local" } }));
-
     const app = createEmaFormalRoutes({
       dataRoot,
       configPath: cfg.configPath,
       personasDir: cfg.personasDir,
-      chat: { private: localPrivate },
     });
 
     const res1 = await app.request("/api/plugins/@local/ema-formal/models");
@@ -286,28 +291,18 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
     const data1 = (await res1.json()) as any;
     expect(data1.studioModel).toBeUndefined();
     expect(data1.recommended?.modelId).toBe("gemini-4-neon");
-    const localEntries = (data1.models as any[]).filter((m) => m.provider === "local");
-    expect(localEntries).toHaveLength(1);
-    expect(localEntries[0]).toMatchObject({
-      provider: "local",
-      modelId: "qwen3-4b-instruct-q4_k_m",
-      displayName: "本地 Qwen3-4B · CUDA",
-    });
+    expect(data1.models.some((m: any) => m.provider === "local")).toBe(false);
 
     cloudModelsEnabled = false;
     const res2 = await app.request("/api/plugins/@local/ema-formal/models");
     expect(res2.status).toBe(200);
     const data2 = (await res2.json()) as any;
     expect(data2.studioModel).toBeUndefined();
-    expect(data2.models).toHaveLength(1);
-    expect(data2.recommended).toMatchObject({
-      provider: "local",
-      modelId: "qwen3-4b-instruct-q4_k_m",
-      displayName: "本地 Qwen3-4B · CUDA",
-    });
+    expect(data2.models).toEqual([]);
+    expect(data2.recommended).toBeNull();
   });
 
-  it("routes POST /persona/chat strictly by model-config.json (gemini-4-hydrogen), ignores stale local param, and only routes to local when switched or shortcut", async () => {
+  it("honors saved Penguin settings, keeps commands free and requires explicit migration of retired routes", async () => {
     const dataRoot = fs.mkdtempSync(path.join(tmpRoot, "case-routing-"));
     const cfg = ensureEmaGlobalConfig({ dataRoot });
     setPersonasDirOverride(cfg.personasDir);
@@ -322,26 +317,13 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       cfg.personasDir,
     );
 
-    const localPrivate = vi.fn(async (input: any) => ({
-      success: true,
-      reply: {
-        id: "local-1",
-        role: "companion",
-        speaker: input.id,
-        text: `LOCAL:${input.message}`,
-        at: new Date().toISOString(),
-      },
-      replies: [],
-    }));
-
     const app = createEmaFormalRoutes({
       dataRoot,
       configPath: cfg.configPath,
       personasDir: cfg.personasDir,
-      chat: { private: localPrivate },
     });
 
-    // 1. Configured penguin-go / gemini-4-hydrogen -> must call sendPersonaChatMessage, NOT localPrivate
+    // 1. Send through the saved Penguin session.
     const cloudRes = await app.request("/api/plugins/@local/ema-formal/persona/chat", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -359,7 +341,6 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       provider: "penguin-go",
       modelId: "gemini-4-hydrogen",
     });
-    expect(localPrivate).not.toHaveBeenCalled();
     expect(createdSessions).toHaveLength(1);
     expect(createdSessions[0]).toMatchObject({
       provider: "penguin-go",
@@ -377,7 +358,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
         id: "atori_route",
         message: "用星光的话题聊聊",
         provider: "local",
-        modelId: "qwen3-4b-instruct-q4_k_m",
+        modelId: "legacy",
         requestId: "req-stale-local",
       }),
     });
@@ -389,7 +370,6 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       provider: "penguin-go",
       modelId: "gemini-4-hydrogen",
     });
-    expect(localPrivate).not.toHaveBeenCalled();
     expect(capturedTasks).toHaveLength(2);
 
     // 2b. "记住了吗" must NOT be misclassified as local "记住：" shortcut
@@ -405,11 +385,10 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
     expect(askRememberedRes.status).toBe(200);
     const askRememberedData = (await askRememberedRes.json()) as any;
     expect(askRememberedData.reply?.text).toBe("云端模型回复成功");
-    expect(localPrivate).not.toHaveBeenCalled();
     expect(capturedTasks).toHaveLength(3);
     expect(fs.existsSync(path.join(cfg.personasDir, "atori_route", "budget.sqlite"))).toBe(true);
 
-    // 3. Zero-cost local shortcuts "/状态", "/帮助", "记住：..." -> route to localPrivate even when configured for cloud
+    // 3. Built-in commands must remain free without any inference bridge.
     for (const [idx, shortcutMsg] of ["/状态", "/帮助", "记住：明天想喝乌龙茶"].entries()) {
       const shortcutRes = await app.request("/api/plugins/@local/ema-formal/persona/chat", {
         method: "POST",
@@ -422,7 +401,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       });
       expect(shortcutRes.status).toBe(200);
     }
-    expect(localPrivate).toHaveBeenCalledTimes(3);
+    expect(capturedTasks).toHaveLength(3);
 
     // 4. POST /persona/model rejects invalid models with 400 (strict validation preserved)
     const badCloudRes = await app.request("/api/plugins/@local/ema-formal/persona/model", {
@@ -447,62 +426,55 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
     });
     expect(badLocalRes.status).toBe(400);
 
-    // 5. POST /persona/model switching to local skips Penguin switch-model & saves model-config.json
-    const switchLocalRes = await app.request("/api/plugins/@local/ema-formal/persona/model", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: "atori_route",
-        provider: "local",
-        modelId: "qwen3-4b-instruct-q4_k_m",
-      }),
-    });
-    expect(switchLocalRes.status).toBe(200);
-    const switchLocalData = (await switchLocalRes.json()) as any;
-    expect(switchLocalData.switchedSession).toBe(false);
-    expect(switchLocalData.model).toEqual({
-      provider: "local",
-      modelId: "qwen3-4b-instruct-q4_k_m",
-      source: "configured",
-    });
+    const post = (endpoint: string, body: Record<string, unknown>) =>
+      app.request(`/api/plugins/@local/ema-formal/persona/${endpoint}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+    const id = "atori_route";
+    const penguin = { provider: "penguin-go", modelId: "gemini-4-hydrogen" };
+    const retired = { provider: "local", modelId: "legacy" };
+    const modelFile = path.join(cfg.personasDir, id, "model-config.json");
+    const before = fs.readFileSync(modelFile, "utf8");
+    expect((await post("model", { id, ...retired })).status).toBe(400);
+    expect((await post("model", { id, ...penguin, lightProvider: " LOCAL ", lightModelId: "legacy" })).status).toBe(400);
+    expect((await post("create", { id: "invalid_legacy", name: "旧配置", ...retired })).status).toBe(400);
+    expect(() => createPersona({ id: "invalid_legacy", ...retired }, cfg.personasDir, cfg)).toThrow(/Penguin/);
+    expect(fs.existsSync(path.join(cfg.personasDir, "invalid_legacy"))).toBe(false);
+    expect(fs.readFileSync(modelFile, "utf8")).toBe(before);
     expect(switchedSessions).toHaveLength(0);
-    expect(getPersonaModelConfig("atori_route", cfg.personasDir)).toMatchObject({
-      provider: "local",
-      modelId: "qwen3-4b-instruct-q4_k_m",
-    });
 
-    // GET /persona/model includes local in available.models and reflects configured local model
-    const getModelRes = await app.request(
-      "/api/plugins/@local/ema-formal/persona/model?id=atori_route",
-    );
-    expect(getModelRes.status).toBe(200);
-    const getModelData = (await getModelRes.json()) as any;
-    expect(getModelData.model).toEqual({
-      provider: "local",
-      modelId: "qwen3-4b-instruct-q4_k_m",
-      source: "configured",
-    });
-    expect(
-      (getModelData.available.models as any[]).some(
-        (m) => m.provider === "local" && m.modelId === "qwen3-4b-instruct-q4_k_m",
-      ),
-    ).toBe(true);
-
-    // 6. Now POST /persona/chat routes to localPrivate (even if stale cloud provider param is sent)
-    const afterSwitchRes = await app.request("/api/plugins/@local/ema-formal/persona/chat", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: "atori_route",
-        message: "切换本地后的第一句话",
-        provider: "penguin-go",
-        modelId: "gemini-4-hydrogen",
-        requestId: "req-after-local-switch",
-      }),
-    });
-    expect(afterSwitchRes.status).toBe(200);
-    expect(localPrivate).toHaveBeenCalledTimes(4);
+    // Old files are read-only until the user explicitly saves a replacement.
+    const light = { lightProvider: "penguin-go", lightModelId: "gemini-4-neon" };
+    const legacy = JSON.stringify({ ...retired, ...light, thinkingLevel: "high" });
+    const read = async () => (await app.request(`/api/plugins/@local/ema-formal/persona/model?id=${id}`)).json() as Promise<any>;
+    for (const modelId of ["", undefined]) {
+      fs.writeFileSync(modelFile, JSON.stringify({ provider: "local", modelId }));
+      expect(await read()).toMatchObject({ model: null, requiresModelSelection: true });
+      expect((await post("chat", { id, ...penguin, message: "配置异常" })).status).toBe(409);
+    }
+    fs.writeFileSync(modelFile, legacy);
+    const current = await read();
+    expect(current).toMatchObject({ model: null, requiresModelSelection: true, thinkingLevel: "high" });
+    expect(current.available.models.some((m: any) => m.provider === "local")).toBe(false);
+    expect((await post("model", { id, thinkingLevel: "low" })).status).toBe(409);
+    expect((await post("chat", { id, ...penguin, message: "不应切换模型" })).status).toBe(409);
     expect(capturedTasks).toHaveLength(3);
+    expect(fs.readFileSync(modelFile, "utf8")).toBe(legacy);
+    expect((await post("model", { id, ...penguin })).status).toBe(200);
+    expect(getPersonaModelConfig(id, cfg.personasDir)).toMatchObject({ ...penguin, ...light, thinkingLevel: "high" });
+    expect((await post("chat", { id, message: "重新选择后", requestId: "req-reselected" })).status).toBe(200);
+    expect(capturedTasks).toHaveLength(4);
+    // A rejected effort on a reused session must not submit a billable turn at stale effort.
+    rejectThinkingPatch = true;
+    expect((await post("chat", { id, message: "不支持的强度", requestId: "req-bad-patch" })).status).toBeGreaterThanOrEqual(400);
+    expect(capturedTasks).toHaveLength(4);
+    rejectThinkingPatch = false;
+
+    fs.writeFileSync(modelFile, JSON.stringify({ ...penguin, lightProvider: "local", lightModelId: "legacy" }));
+    expect(await read()).toMatchObject({ lightModel: null, requiresLightModelSelection: true });
+    expect((await post("model", { id, ...penguin })).status).toBe(409);
+    expect((await post("model", { id, lightMode: "auto" })).status).toBe(200);
+    expect(getPersonaModelConfig(id, cfg.personasDir)?.lightProvider).toBeUndefined();
   });
 
   it("routes EmaFormalPlugin chat.group to configured cloud model (gemini-4-hydrogen) with deny-all and public context", async () => {
@@ -600,12 +572,10 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       expect(defaultConn.token).toBe("fresh-disk-token");
       process.env.PENGUIN_API_URL = savedUrl;
 
-      const localPrivate = vi.fn(async () => ({ success: true, reply: { text: "local" } }));
       const app = createEmaFormalRoutes({
         dataRoot,
         configPath: cfg.configPath,
         personasDir: cfg.personasDir,
-        chat: { private: localPrivate },
       });
 
       const modelsRes = await app.request("/api/plugins/@local/ema-formal/models");
@@ -616,7 +586,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       );
       expect(ids).toContain("penguin-go/gemini-4-hydrogen");
       expect(ids).toContain("penguin-go/gemini-4-neon");
-      expect(ids[ids.length - 1]).toBe("local/qwen3-4b-instruct-q4_k_m");
+      expect(ids.some(id => id.startsWith("local/"))).toBe(false);
     } finally {
       if (savedToken === undefined) delete process.env.PENGUIN_API_TOKEN;
       else process.env.PENGUIN_API_TOKEN = savedToken;
@@ -646,7 +616,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
     );
     setPersonaModelConfig(
       "sakana_g1",
-      { provider: "penguin-go", modelId: "gemini-4-hydrogen" },
+      { provider: "penguin-go", modelId: "gemini-4-hydrogen", thinkingLevel: "xhigh" },
       cfg.personasDir,
     );
     setPersonaModelConfig(
@@ -654,11 +624,8 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       { provider: "penguin-go", modelId: "gemini-4-neon" },
       cfg.personasDir,
     );
-    setPersonaModelConfig(
-      "local_g3",
-      { provider: "local", modelId: "qwen3-4b-instruct-q4_k_m" },
-      cfg.personasDir,
-    );
+    fs.writeFileSync(path.join(cfg.personasDir, "local_g3", "model-config.json"),
+      JSON.stringify({ provider: "local", modelId: "legacy" }));
 
     const effects: Array<() => void | Promise<void>> = [];
     const plugin = new EmaFormalPlugin();
@@ -689,12 +656,6 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
           displayName: "Gemini 4 Neon",
           source: "configured",
         },
-        local_g3: {
-          provider: "local",
-          modelId: "qwen3-4b-instruct-q4_k_m",
-          displayName: "本地 Qwen3-4B · CUDA",
-          source: "configured",
-        },
       });
 
       const postGroupRes = await plugin.routes.fetch(
@@ -704,7 +665,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
           body: JSON.stringify({
             id: "grp-multi-1",
             text: "@sakana_g1 @atori_g2 大家晚上好",
-            targets: ["sakana_g1", "atori_g2"],
+            targets: ["sakana_g1", "atori_g2", "local_g3"],
           }),
         }),
       );
@@ -714,6 +675,7 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
         { from: "me", text: "@sakana_g1 @atori_g2 大家晚上好" },
         { from: "sakana_g1", text: "云端群聊收到，我现在状态不错！" },
         { from: "atori_g2", text: "云端群聊收到，我现在状态不错！" },
+        { from: "local_g3", text: expect.stringContaining("Penguin") },
       ]);
       expect(postGroupData.personaModels).toEqual(getGroupData.personaModels);
 
@@ -722,6 +684,8 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       expect(hydrogenSession).toBeDefined();
       expect(neonSession).toBeDefined();
       expect(hydrogenSession?.sessionId).not.toBe(neonSession?.sessionId);
+      expect(patchedSessions.find(p => p.sessionId === hydrogenSession?.sessionId)?.body.thinkingLevel).toBe("xhigh");
+      expect(patchedSessions.find(p => p.sessionId === neonSession?.sessionId)?.body.thinkingLevel).toBe("low");
 
       // Each persona has its own budget.sqlite ledger recording its own group submission
       const g1BudgetPath = path.join(cfg.personasDir, "sakana_g1", "budget.sqlite");
@@ -736,6 +700,8 @@ describe("Model routing for studio chat, persona/model, and group chat", () => {
       );
       expect(g1Summary.submissions.today).toBe(1);
       expect(g2Summary.submissions.today).toBe(1);
+      expect(capturedTasks).toHaveLength(2);
+      expect(getOrCreateBudgetLedgerForPersona("local_g3", cfg.personasDir)!.getSummary(cfg.budget).submissions.today).toBe(0);
     } finally {
       for (const fn of effects.splice(0).reverse()) {
         await fn();

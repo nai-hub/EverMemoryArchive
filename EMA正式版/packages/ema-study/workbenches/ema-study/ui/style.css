@@ -149,7 +149,6 @@ dialog p{font-size:14px}
 }
 
 #mode{white-space:nowrap;background:#f2ead9;border-radius:12px;border:1px solid #dfd2bb;font-size:12px;padding:7px 9px;color:#604830}
-#mode[aria-pressed=true]{background:#dcebe2;color:#2c5b46;border-color:#a9c8b7}
 @media(max-width:540px){#mode{padding:6px;font-size:11px}header h1{font-size:15px}header #hint{max-width:38vw}}
 
 .ticker{flex-wrap:wrap}

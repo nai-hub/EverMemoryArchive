@@ -2488,6 +2488,30 @@ details.world-list-item > summary {
   gap: 6px;
 }
 
+.persona-main-models {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.persona-main-models > .persona-model-row {
+  flex: 1 1 168px;
+  min-width: 0;
+}
+
+.persona-main-models > .persona-model-row:first-child {
+  flex: 3 1 320px;
+}
+
+#btn-retry-persona-thinking[hidden] {
+  display: none;
+}
+
+#select-persona-thinking-level:disabled {
+  cursor: not-allowed;
+}
+
 .persona-model-row-head {
   display: flex;
   align-items: center;
@@ -2509,6 +2533,13 @@ details.world-list-item > summary {
   min-width: 0;
   min-height: 36px;
   cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .persona-model-card .persona-model-select,
+  #btn-retry-persona-thinking {
+    min-height: 44px;
+  }
 }
 
 .persona-model-card .life-rhythm-head {
@@ -2542,8 +2573,12 @@ details.world-list-item > summary {
   gap: 3px;
 }
 
+.life-stat-box:last-child {
+  grid-column: span 2;
+}
+
 .life-stat-label {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -2552,9 +2587,8 @@ details.world-list-item > summary {
   font-weight: 600;
   color: var(--fg);
   font-family: var(--font-mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .life-recent-ticks {
@@ -3422,6 +3456,27 @@ details.world-list-item > summary {
   border: 1px solid var(--border);
   color: var(--fg-secondary);
 }
+#kernel-life-rhythm-details {
+  flex-basis: 100%;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+#kernel-life-rhythm-details:empty {
+  display: none;
+}
+#kernel-daily-plan-wrap .kernel-cycle-summary {
+  flex-wrap: wrap;
+}
+#kernel-daily-plan-list,
+#kernel-daily-plan-meta {
+  overflow-wrap: anywhere;
+}
+#kernel-daily-plan-meta,
+#kernel-life-rhythm-status {
+  font-size: 12px;
+  border-radius: var(--radius-md);
+}
 .kernel-status-pill.is-ok {
   border-color: rgba(16, 185, 129, 0.4);
   color: var(--status-ok);
@@ -3802,46 +3857,19 @@ details.world-list-item > summary {
   overflow-wrap: anywhere;
 }
 
-/* Daily AI-Illustrated Journal & Evening QQ Share */
-.kernel-journal-body {
-  padding: 12px 4px 4px;
-  display: grid;
-  gap: 12px;
-}
-.kernel-journal-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.kernel-journal-desc {
-  flex: 1 1 260px;
-  line-height: 1.5;
-}
-.kernel-journal-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.kernel-journal-time-input {
-  width: auto;
-  min-width: 104px;
+/* Moments posting history */
+.moment-budget-hint {
   font-variant-numeric: tabular-nums;
 }
-.kernel-journal-budget-hint {
-  font-variant-numeric: tabular-nums;
-}
-.kernel-journal-budget-hint:empty {
+.moment-budget-hint:empty {
   display: none;
 }
-.kernel-journal-gallery {
+.moment-gallery {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
   gap: 12px;
 }
-.kernel-journal-card {
+.moment-card {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3852,14 +3880,14 @@ details.world-list-item > summary {
   min-width: 0;
   transition: border-color 0.16s ease, transform 0.16s ease;
 }
-.kernel-journal-card:hover {
+.moment-card:hover {
   border-color: rgba(244, 63, 94, 0.36);
 }
-.kernel-journal-card.is-placeholder {
+.moment-card.is-placeholder {
   border-style: dashed;
   background: var(--bg);
 }
-.kernel-journal-photo-wrap {
+.moment-photo-wrap {
   position: relative;
   width: 100%;
   aspect-ratio: 1 / 1;
@@ -3871,13 +3899,13 @@ details.world-list-item > summary {
   align-items: center;
   justify-content: center;
 }
-.kernel-journal-photo {
+.moment-photo {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
-.kernel-journal-photo-placeholder {
+.moment-photo-placeholder {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -3889,63 +3917,45 @@ details.world-list-item > summary {
   font-size: 12px;
   line-height: 1.5;
 }
-.kernel-journal-photo-placeholder svg {
+.moment-photo-placeholder svg {
   width: 28px;
   height: 28px;
   opacity: 0.72;
 }
-.kernel-journal-card-body {
+.moment-card-body {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
   flex: 1;
 }
-.kernel-journal-card-head {
+.moment-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
 }
-.kernel-journal-date {
+.moment-date {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--fg-secondary);
   font-variant-numeric: tabular-nums;
 }
-.kernel-journal-badges {
+.moment-badges {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
 }
-.kernel-journal-cost-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  background: rgba(244, 63, 94, 0.12);
-  border: 1px solid rgba(244, 63, 94, 0.3);
-  color: #fda4af;
-}
-.kernel-journal-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--fg);
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-.kernel-journal-story {
+.moment-story {
   font-size: 12.5px;
   color: var(--fg-secondary);
   line-height: 1.55;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.kernel-journal-foot {
+.moment-foot {
   margin-top: auto;
   padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
@@ -3975,14 +3985,8 @@ details.world-list-item > summary {
   .kernel-two-col,
   .kernel-kill-switches-grid,
   .kernel-proactive-layout,
-  .kernel-journal-gallery {
+  .moment-gallery {
     grid-template-columns: 1fr;
-  }
-  .kernel-journal-controls {
-    width: 100%;
-  }
-  .kernel-journal-time-input {
-    min-height: 40px;
   }
   .kernel-bilibili-form {
     flex-direction: column;
@@ -4005,7 +4009,7 @@ details.world-list-item > summary {
 @media (prefers-reduced-motion: reduce) {
   .kernel-cycle-summary-title::before,
   .kernel-switch-btn,
-  .kernel-journal-card,
+  .moment-card,
   #step-kernel .btn {
     transition: none;
   }

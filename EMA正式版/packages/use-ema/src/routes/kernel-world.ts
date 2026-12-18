@@ -13,8 +13,6 @@ import {
   getLocalTimeParts,
   inspectLegacyEjsonSnapshot,
   isMinuteInQuietHours,
-  loadEmaGlobalConfig,
-  validateBudgetPolicyConfig,
   validateQuietPolicyConfig,
   type EmaGlobalConfig,
   type GoalStatus,
@@ -44,25 +42,22 @@ import {
 } from "../services/persona-store.js";
 import { getPersonaChatState, writeChatSessionAtomic } from "../services/chat-session.js";
 import {
-  executeScheduledDailyStepOrLifeStep,
   generateDailyWorldPlan,
+  getLifeTextCapability,
   getLifeRhythmRescheduler,
   hasExplicitSleepOverride,
   readPersonaLifeRhythmConfig,
   resolveEffectivePersonaSleepPolicy,
-  resolveOrPlanDailyJournalTime,
   runAutonomousWorldCycle,
   runToolAutonomousLifeCycle,
   runUnifiedEventDrivenLifeTick,
   savePersonaLifeRhythmConfig,
   syncActorSleepScheduleTransition,
-  triggerDailyJournalShare,
   triggerProactiveWorldShare,
   type AutonomousToolCallInput,
   type AutonomousWorldChoiceInput,
 } from "../services/autonomous-life.js";
 import { getActiveActivityScheduler } from "../services/world-dispatch.js";
-import { getOrCreateBudgetLedgerForPersona } from "../services/budget-ledger.js";
 import { runWorldChanceCycle } from "../services/world-chance.js";
 import {
   runBilibiliSensingTurn,
@@ -1581,6 +1576,9 @@ export async function handleKernelWorldRoute(
       };
     }
     const killSwitches = store.setKillSwitch(key as KillSwitchKey, body.disabled);
+    if (["s5_reality_projection", "s5_item_writes", "autonomous_cycle"].includes(key)) {
+      for (const { id } of listPersonas(personasDir)) await getLifeRhythmRescheduler(id)?.(false);
+    }
     return {
       status: 200,
       body: {
@@ -3284,6 +3282,7 @@ export async function handleKernelWorldRoute(
           { emitTransition: false },
         );
       }
+      await getLifeRhythmRescheduler(safePid)?.(false);
       const explicitOverride = hasExplicitSleepOverride(safePid, globalCfg);
       return {
         status: 200,
@@ -3340,6 +3339,7 @@ export async function handleKernelWorldRoute(
       );
     }
 
+    await getLifeRhythmRescheduler(safePid)?.(false);
     const nowMs = Date.now();
     const { minuteOfDay } = getLocalTimeParts(nowMs, validated.timeZone);
     const isInQuietHours = isMinuteInQuietHours(
@@ -3377,6 +3377,9 @@ export async function handleKernelWorldRoute(
   }
 
 
+  const lifeRuntime = (id: string) => runtime?.lifeTextFor
+    ? { ...runtime, boundedText: runtime.lifeTextFor(id) } : runtime;
+
   // ---- Autonomous World Life Rhythm (Frequent 0-LLM world strolling & object care) ----
   if (req.method === "GET" && routePath === "/kernel/life-rhythm") {
     const personaId = resolveTargetPersonaId(req.query?.id, personasDir);
@@ -3387,12 +3390,29 @@ export async function handleKernelWorldRoute(
     const cfg = readPersonaLifeRhythmConfig(safePid, globalCfg);
     const nextStepAtRaw = store.getMeta(`life_rhythm_next:${safePid}`);
     const nextLifeStepAtMs = nextStepAtRaw ? Number(nextStepAtRaw) : null;
+    const capability = getLifeTextCapability(safePid, globalCfg, lifeRuntime(safePid));
+    let lastTick: { tier: string; atMs: number; lastToolAtMs?: number } | null = null;
+    try {
+      const tick = JSON.parse(store.getMeta(`life_last_tick:${safePid}`) || "null");
+      if (tick && ["gate", "idle", "tier1_plan", "tier2_scheduled", "tier2_habit", "tier3_tool"].includes(tick.tier)
+        && Number.isFinite(tick.atMs)) {
+        lastTick = { tier: tick.tier, atMs: tick.atMs,
+          ...(Number.isFinite(tick.lastToolAtMs) ? { lastToolAtMs: tick.lastToolAtMs } : {}) };
+      }
+    } catch { /* Older snapshots may have no valid observation. */ }
     return {
       status: 200,
       body: {
         ok: true,
         personaId: safePid,
         ...cfg,
+        engineActive: store.ensurePresence(safePid).enabled &&
+          !fs.existsSync(path.join(getAgentStateDir(safePid, globalCfg), ".ema_disabled")) &&
+          !store.isKillSwitchDisabled("autonomous_cycle") &&
+          !store.isKillSwitchDisabled("s5_reality_projection") && !store.isKillSwitchDisabled("s5_item_writes"),
+        modelAvailable: capability.available,
+        modelReason: capability.reason,
+        lastTick,
         nextLifeStepAtMs: Number.isFinite(nextLifeStepAtMs) ? nextLifeStepAtMs : null,
       },
     };
@@ -3419,39 +3439,18 @@ export async function handleKernelWorldRoute(
     });
 
     let stepResult: Record<string, unknown> | null = null;
-    if (body.triggerNow) {
-      const s5Enabled =
-        !store.isKillSwitchDisabled("s5_reality_projection") &&
-        !store.isKillSwitchDisabled("s5_item_writes");
-      if (s5Enabled) {
-        const tickRes = await runUnifiedEventDrivenLifeTick(safePid, {
-          globalCfg,
-          personasDir,
-          runtime,
-          host,
-          worldHub: worldHub ?? runtime?.worldHub,
-          nowMs: Date.now(),
-        });
-        stepResult = {
-          ok: tickRes.ok,
-          reason: tickRes.reason,
-          tier: tickRes.tier,
-          modelCalls: tickRes.modelCalls,
-          ...(tickRes.scheduledResult?.planItemId
-            ? { planItemId: tickRes.scheduledResult.planItemId }
-            : {}),
-          ...(tickRes.scheduledResult?.receipt ? { receipt: tickRes.scheduledResult.receipt } : {}),
-        };
-      } else {
-        const res = executeScheduledDailyStepOrLifeStep(safePid, {
-          globalCfg,
-          personasDir,
-          runtime,
-          nowMs: Date.now(),
-          ignoreQuietHours: true,
-        });
-        stepResult = { ok: res.ok, reason: res.reason, planItemId: res.planItemId, receipt: res.receipt };
-      }
+    if (body.triggerNow && saved.enabled) {
+      const explicit = hasExplicitSleepOverride(safePid, globalCfg);
+      const tick = await runUnifiedEventDrivenLifeTick(safePid, {
+        globalCfg, personasDir, runtime: lifeRuntime(safePid), host,
+        worldHub: worldHub ?? runtime?.worldHub, nowMs: Date.now(),
+        allowAutonomousSleepWake: !explicit, enforceQuietHoursGate: explicit,
+      });
+      stepResult = {
+        ok: tick.ok, reason: tick.reason, tier: tick.tier, modelCalls: tick.modelCalls,
+        ...(tick.scheduledResult?.planItemId ? { planItemId: tick.scheduledResult.planItemId } : {}),
+        ...(tick.scheduledResult?.receipt ? { receipt: tick.scheduledResult.receipt } : {}),
+      };
     }
 
     const resched = getLifeRhythmRescheduler(safePid);
@@ -3496,7 +3495,7 @@ export async function handleKernelWorldRoute(
   }
 
   if (req.method === "POST" && routePath === "/kernel/daily-plan") {
-    const body = (req.body || {}) as { id?: string; personaId?: string; force?: boolean };
+    const body = (req.body || {}) as { id?: string; personaId?: string };
     const personaId = resolveTargetPersonaId(body.id || body.personaId, personasDir);
     if (!personaId) {
       return { status: 400, body: { ok: false, error: "personaId is required." } };
@@ -3505,9 +3504,11 @@ export async function handleKernelWorldRoute(
     const res = await generateDailyWorldPlan(safePid, {
       globalCfg,
       personasDir,
-      runtime,
+      runtime: lifeRuntime(safePid),
       host,
-      force: body.force === true,
+      requireActiveEngine: true,
+      // Old clients may send force. Never replay a completed activity or replace a live commitment.
+      force: false,
     });
     if (!res.ok && res.reason === "ACTOR_DISABLED_FAIL_CLOSED") {
       return {
@@ -3527,250 +3528,6 @@ export async function handleKernelWorldRoute(
     };
   }
 
-  // ---- Daily AI-Illustrated Journal & Evening QQ Share ----
-  if (req.method === "GET" && routePath === "/kernel/daily-journal") {
-    const rawPid = (req.query?.personaId || req.query?.id || "").trim();
-    let safePid: string;
-    try {
-      const resolved = resolveTargetPersonaId(rawPid, personasDir);
-      if (!resolved) {
-        return { status: 400, body: { ok: false, error: "personaId is required." } };
-      }
-      safePid = assertSafeId(resolved, "personaId");
-    } catch (err) {
-      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
-    }
-    const rawLimit = Number(req.query?.limit);
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(60, Math.floor(rawLimit)) : 14;
-    const policy = resolveEffectivePersonaSleepPolicy(safePid, globalCfg);
-    const todayDate = getLocalTimeParts(Date.now(), policy.timeZone).localTimeText.slice(0, 10);
-    const todayJournal = store.getDailyJournal(safePid, todayDate);
-    const journals = store.listDailyJournals(safePid, limit);
-
-    const latestCfg = (() => {
-      try {
-        return loadEmaGlobalConfig(globalCfg.configPath);
-      } catch {
-        return globalCfg;
-      }
-    })();
-    const budgetPolicy = validateBudgetPolicyConfig(latestCfg.budget);
-    const ledger = getOrCreateBudgetLedgerForPersona(safePid, personasDir);
-    const imageGenSummary = ledger
-      ? ledger.getSummary(budgetPolicy).imageGen
-      : {
-          enabled: budgetPolicy.imageGenEnabled,
-          todayUsd: 0,
-          monthUsd: 0,
-          countToday: 0,
-          maxPerDay: budgetPolicy.maxImageGenPerDay,
-          dailyCapUsd: budgetPolicy.imageGenDailyCapUsd,
-          monthlyCapUsd: budgetPolicy.imageGenMonthlyCapUsd,
-          dailyRemainingUsd: budgetPolicy.imageGenDailyCapUsd,
-          monthlyRemainingUsd: budgetPolicy.imageGenMonthlyCapUsd,
-          dailyPercent: 0,
-          monthPercent: 0,
-          dailyCapped: false,
-          monthlyCapped: false,
-          countCapped: false,
-          unitCostUsd: budgetPolicy.imageGenUnitCostUsd,
-          todayBreakdown: [],
-          monthBreakdown: [],
-        };
-
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        personaId: safePid,
-        todayDate,
-        todayJournal,
-        journals,
-        imageGenSummary,
-      },
-    };
-  }
-
-  if (req.method === "GET" && routePath === "/kernel/journal/image") {
-    const rawPid = (req.query?.personaId || req.query?.id || "").trim();
-    let safePid: string;
-    try {
-      const resolved = rawPid || resolveTargetPersonaId("", personasDir) || "";
-      if (!resolved) {
-        return { status: 400, body: { ok: false, error: "personaId is required." } };
-      }
-      safePid = assertSafeId(resolved, "personaId");
-    } catch (err) {
-      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
-    }
-
-    const rawFile = (req.query?.file || "").trim();
-    if (!/^\d{4}-\d{2}-\d{2}(?:-[a-z0-9-]+)?\.png$/.test(rawFile)) {
-      return { status: 400, body: { ok: false, error: "Invalid journal image file name." } };
-    }
-
-    const journalsDir = path.resolve(personasDir, safePid, "journals");
-    if (!fs.existsSync(journalsDir)) {
-      return { status: 404, body: { ok: false, error: "Journal image not found." } };
-    }
-    let realRoot: string;
-    let realCandidate: string;
-    try {
-      realRoot = fs.realpathSync(journalsDir);
-      const candidate = path.resolve(realRoot, rawFile);
-      realCandidate = fs.realpathSync(candidate);
-    } catch {
-      return { status: 404, body: { ok: false, error: "Journal image not found." } };
-    }
-    if (!realCandidate.startsWith(realRoot + path.sep)) {
-      return { status: 403, body: { ok: false, error: "Forbidden journal image path." } };
-    }
-    try {
-      if (!fs.statSync(realCandidate).isFile()) {
-        return { status: 404, body: { ok: false, error: "Journal image not found." } };
-      }
-      const bytes = fs.readFileSync(realCandidate);
-      return {
-        status: 200,
-        headers: {
-          "content-type": "image/png",
-          "cache-control": "private, max-age=300",
-        },
-        bytes: new Uint8Array(bytes),
-      };
-    } catch (err) {
-      return { status: 500, body: { ok: false, error: toErrorMessage(err) } };
-    }
-  }
-
-  if (req.method === "POST" && routePath === "/kernel/daily-journal/trigger") {
-    const body = (req.body || {}) as {
-      id?: string;
-      personaId?: string;
-      force?: boolean;
-      ignoreQuietHours?: boolean;
-      channelId?: string;
-      nowMs?: number;
-      provider?: string;
-      modelId?: string;
-      projectId?: string;
-      explicitDraft?: { title?: string; shareText?: string; imagePrompt?: string };
-    };
-    let safePid: string;
-    try {
-      const resolved = resolveTargetPersonaId(body.personaId || body.id, personasDir);
-      if (!resolved) {
-        return { status: 400, body: { ok: false, error: "personaId is required." } };
-      }
-      safePid = assertSafeId(resolved, "personaId");
-    } catch (err) {
-      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
-    }
-
-    try {
-      const res = await triggerDailyJournalShare(safePid, {
-        personasDir,
-        globalCfg,
-        runtime,
-        worldHub: worldHub ?? runtime?.worldHub,
-        host,
-        provider: body.provider,
-        modelId: body.modelId,
-        projectId: body.projectId,
-        channelId: body.channelId,
-        force: body.force !== undefined ? Boolean(body.force) : true,
-        ignoreQuietHours: body.ignoreQuietHours === true,
-        nowMs: typeof body.nowMs === "number" && Number.isFinite(body.nowMs) ? body.nowMs : undefined,
-        trigger: "manual_test",
-        explicitDraft: body.explicitDraft,
-      });
-      if (res.status === "abstained" && res.reason === "actor_disabled") {
-        return {
-          status: 409,
-          body: { ok: false, error: "ACTOR_DISABLED_FAIL_CLOSED", ...res },
-        };
-      }
-      return {
-        status: 200,
-        body: {
-          ok: res.status === "delivered",
-          ...res,
-        },
-      };
-    } catch (err) {
-      return { status: 500, body: { ok: false, error: toErrorMessage(err) } };
-    }
-  }
-
-  if (req.method === "POST" && routePath === "/kernel/daily-journal/schedule") {
-    const body = (req.body || {}) as { id?: string; personaId?: string; time?: string };
-    let safePid: string;
-    try {
-      const resolved = resolveTargetPersonaId(body.personaId || body.id, personasDir);
-      if (!resolved) {
-        return { status: 400, body: { ok: false, error: "personaId is required." } };
-      }
-      safePid = assertSafeId(resolved, "personaId");
-    } catch (err) {
-      return { status: 400, body: { ok: false, error: toErrorMessage(err) } };
-    }
-
-    if (body.time === undefined) {
-      const planned = resolveOrPlanDailyJournalTime(safePid, { globalCfg });
-      return {
-        status: 200,
-        body: {
-          ok: true,
-          personaId: safePid,
-          journal: planned,
-          timeLabel: planned.timeLabel,
-        },
-      };
-    }
-
-    if (typeof body.time !== "string") {
-      return { status: 400, body: { ok: false, error: "time must be an HH:MM string." } };
-    }
-    const m = /^(\d{1,2}):(\d{2})$/.exec(body.time.trim());
-    if (!m) {
-      return { status: 400, body: { ok: false, error: "Invalid time format; expected HH:MM." } };
-    }
-    const hh = Number(m[1]);
-    const mm = Number(m[2]);
-    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
-      return { status: 400, body: { ok: false, error: "Invalid HH:MM hour or minute." } };
-    }
-    const minute = hh * 60 + mm;
-    if (minute < 1200) {
-      return {
-        status: 400,
-        body: { ok: false, error: "Daily journal schedule time must be >= 20:00." },
-      };
-    }
-    const policy = resolveEffectivePersonaSleepPolicy(safePid, globalCfg);
-    if (isMinuteInQuietHours(minute, policy.quietHoursStartMinute, policy.quietHoursEndMinute)) {
-      return {
-        status: 400,
-        body: { ok: false, error: "Daily journal schedule time cannot be inside quiet hours." },
-      };
-    }
-
-    const updated = resolveOrPlanDailyJournalTime(safePid, {
-      globalCfg,
-      preferredMinute: minute,
-      forceUpdate: true,
-      reason: "user_schedule",
-    });
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        personaId: safePid,
-        journal: updated,
-        timeLabel: updated.timeLabel,
-      },
-    };
-  }
 
   return null;
 }

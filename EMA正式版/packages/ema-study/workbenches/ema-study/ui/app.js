@@ -18,17 +18,6 @@ let seq;
 let generation = 0;
 let life;
 let social;
-let ai;
-function showMode(model) {
- if(ai===undefined)ai=!!model;
- el("mode").disabled=!model;
- el("mode").textContent=ai&&model?"AI 对话":"指令模式";
- el("mode").setAttribute("aria-pressed",String(ai&&!!model));
- el("mode").title=model||"宿主未加载模型";
- document.querySelector(".local").textContent=model?model+" · 每人每天 6 次推理":"本地指令模式";
-}
-el("mode").onclick=()=>{ai=!ai;showMode(el("mode").title);};
-
 let controlling;
 const activityNames = { read: "读书", tea: "泡茶", eat: "吃饭", sleep: "睡觉" };
 const steps = document.querySelectorAll("[data-advance]");
@@ -162,7 +151,6 @@ function intro() {
 }
 
 function display(data) {
-  showMode(data.model);
   readScene(data);
   historyBox.replaceChildren();
   el("notice").textContent = "";
@@ -250,11 +238,10 @@ form.onsubmit = event => {
   const ticket = generation;
   const saved = draft.value;
   const last = uncertain.get(target);
-  const payload = last?.text === text && last.ai===ai ? last : { room, text, ai, id: crypto.randomUUID(), expected: seq };
+  const payload = last?.text === text ? last : { room, text, id: crypto.randomUUID(), expected: seq };
   uncertain.set(target,payload);
   menu(false);
   el("notice").textContent = "";
-  if(ai) el("notice").textContent="正在想怎么回应…";
   const sending = request(target,payload).then(data => {
     uncertain.delete(target);
     if (drafts.get(target) === saved) {
@@ -293,7 +280,6 @@ async function adjust(change) {
   controlling = request(room, operation, "/control").then(data => {
     if (generation !== ticket) return;
     // Time controls do not navigate, overwrite drafts or add text to the chat.
-    showMode(data.model);
     readScene(data);
   }).catch(error => {
     if (generation !== ticket) return;

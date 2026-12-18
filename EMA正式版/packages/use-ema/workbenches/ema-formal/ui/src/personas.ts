@@ -23,11 +23,12 @@ import {
   renderWorkspaceBar,
 } from "./chat.js";
 import {
-  isPersonaModelSaving,
+  resetPersonaModelSettings,
   loadPersonaModel,
   parseModelKey,
   renderModelSelector,
   renderPersonaModelSettings,
+  renderThinkingLevel,
 } from "./models.js";
 import { loadPersonaArchive, renderMemoryDrawer } from "./archive.js";
 import {
@@ -91,6 +92,7 @@ function setSwitching(pending: boolean) {
   }
   const status = document.getElementById("settings-loading");
   if (status) status.hidden = !pending;
+  renderThinkingLevel();
   renderSettingsRoster();
 }
 
@@ -524,6 +526,7 @@ export async function loadPersona(personaId: string): Promise<void> {
     stashTrainingDraft();
     state.currentId = personaId;
     state.persona = persona;
+    resetPersonaModelSettings();
     state.loadingPersonaId = null;
     restoreTrainingDraft();
     setSwitching(false);
@@ -532,49 +535,6 @@ export async function loadPersona(personaId: string): Promise<void> {
     state.expandedOsIds.clear();
     renderUseChatStream();
 
-    if (!isPersonaModelSaving(personaId)) {
-      if (persona.model?.provider && persona.model?.modelId) {
-        state.selectedModel = {
-          provider: persona.model.provider,
-          modelId: persona.model.modelId,
-        };
-        state.personaModelSource = "configured";
-      } else if (state.recommendedModel) {
-        state.selectedModel = {
-          provider: state.recommendedModel.provider,
-          modelId: state.recommendedModel.modelId,
-        };
-        state.personaModelSource = "recommended";
-      } else if (state.models[0]) {
-        state.selectedModel = {
-          provider: state.models[0].provider,
-          modelId: state.models[0].modelId,
-        };
-        state.personaModelSource = "fallback";
-      } else {
-        state.selectedModel = null;
-        state.personaModelSource = null;
-      }
-
-      if (persona.lightModel?.provider && persona.lightModel?.modelId) {
-        state.selectedLightModel = {
-          provider: persona.lightModel.provider,
-          modelId: persona.lightModel.modelId,
-        };
-        state.personaLightModelSource = "configured";
-      } else {
-        state.selectedLightModel = null;
-        if (state.recommendedLight) {
-          state.personaLightModelSource = "auto_light";
-        } else if (state.recommendedModel) {
-          state.personaLightModelSource = "recommended";
-        } else if (state.models[0]) {
-          state.personaLightModelSource = "fallback";
-        } else {
-          state.personaLightModelSource = null;
-        }
-      }
-    }
     renderModelSelector();
     renderPersonaModelSettings();
 

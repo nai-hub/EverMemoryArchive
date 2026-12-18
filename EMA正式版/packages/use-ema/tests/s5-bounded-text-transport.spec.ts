@@ -202,3 +202,58 @@ it("uses the real autonomous task, money and final submission gates with only a 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+it.each(["valid", "rejected", "timeout", "budget", "denied", "midnight"])("one fenced morning attempt: %s", async mode => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(mode === "midnight" ? "2026-12-15T23:59:40+08:00" : "2026-12-15T09:00:00+08:00"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ema-morning-"));
+  try {
+    const { generateDailyWorldPlan } = await import("../src/services/autonomous-life.js");
+    setDataRootOverride(root);
+    const globalCfg = resolveEmaConfig({ dataRoot: root });
+    const { personasDir } = globalCfg;
+    createPersona({ id: personaId, name: "合成角色", owner: "测试" }, personasDir, globalCfg);
+    setPersonaModelConfig(personaId, { lightProvider: limits.provider, lightModelId: limits.modelId }, personasDir);
+    updateEmaBudgetConfig(globalCfg.configPath, { leisureDailyCapUsd: mode === "budget" ? 0.001 : 0.1 });
+    const store = getOrCreateKernelStore(globalCfg);
+    const endpoint = fixture();
+    if (mode === "denied") endpoint.authorize.mockReturnValue(false);
+    endpoint.submitOnce.mockImplementation(async request => {
+      if (mode === "timeout") return new Promise(() => {});
+      if (mode === "midnight") await new Promise(resolve => setTimeout(resolve, 30_000));
+      return { ...receipt(request), text: JSON.stringify({ plan: Array.from({ length: 8 }, (_, i) => ({
+        placeId: mode === "rejected" ? "forbidden" : "lighthouse-square", actionId: "action:stroll_square",
+        scheduledMinute: 600 + i * 40, note: "散步",
+      })) }) };
+    });
+    const plan = () => generateDailyWorldPlan(personaId, {
+      globalCfg, personasDir, hasAvailableModel: true, runtime: { dataRoot: root, boundedText: { enabled: true, endpoint } },
+    });
+    const flight = Promise.all(Array.from({ length: 105 }, plan));
+    await vi.advanceTimersByTimeAsync(90_001);
+    const results = await flight;
+    const attempted = mode !== "budget" && mode !== "denied";
+    expect(results.filter(r => r.usedModel)).toHaveLength(attempted ? 1 : 0);
+    expect(endpoint.submitOnce).toHaveBeenCalledTimes(attempted ? 1 : 0);
+    if (mode === "midnight") {
+      expect(store.getDailyPlan(personaId, "2026-12-15")).toBeNull();
+      expect(store.getDailyPlan(personaId, "2026-12-16")).toBeNull();
+    } else {
+      const saved = store.getDailyPlan(personaId, "2026-12-15");
+      expect(saved?.source).toBe(mode === "valid" ? "llm" : "fallback");
+      expect(saved?.items).toHaveLength(mode === "valid" ? 4 : 0);
+      if (mode === "timeout") expect(endpoint.submitOnce.mock.calls[0]![1].aborted).toBe(true);
+      for (let i = 0; i < 3; i++) {
+        closeAllKernelStores();
+        expect((await plan()).plan).toEqual(saved);
+      }
+      expect(endpoint.submitOnce).toHaveBeenCalledTimes(attempted ? 1 : 0);
+    }
+  } finally {
+    closeAllKernelStores();
+    closeAllBudgetLedgers();
+    setDataRootOverride(null);
+    setPersonasDirOverride(null);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

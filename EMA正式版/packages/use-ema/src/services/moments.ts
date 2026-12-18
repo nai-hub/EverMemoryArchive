@@ -8,10 +8,10 @@ import {
   type EmaGlobalConfig,
 } from "@prism-shadow/EverMemoryArchive";
 import type { UseEmaRuntimeOptions } from "../shared.js";
-import { SAFE_SEGMENT_RE } from "../shared.js";
+import { getAgentStateDir, SAFE_SEGMENT_RE } from "../shared.js";
 import { getOrCreateKernelStore } from "../routes/kernel-world.js";
 import { getOrCreateBudgetLedgerForPersona } from "./budget-ledger.js";
-import { generateJournalIllustration } from "./world-asset-gen.js";
+import { generateMomentIllustration } from "./world-asset-gen.js";
 import { listPersonas } from "./persona-store.js";
 
 type Cfg = EmaGlobalConfig;
@@ -105,7 +105,7 @@ function feed(cfg: Cfg, db: DatabaseSync, now: number) {
         ? "expired"
         : String(entry.status);
     const presence = kernel.ensurePresence(personaId);
-    const disabledFile = existsSync(join(cfg.personasDir, personaId, ".ema_disabled"));
+    const disabledFile = actorDisabled(cfg, personaId);
     const summary = getOrCreateBudgetLedgerForPersona(personaId, cfg.personasDir)?.getSummary(
       policy,
       now,
@@ -215,7 +215,7 @@ function draft(cfg: Cfg, id: string, day: string) {
     ],
     eat: ["吃饭时间，先把手里的事放一放。", "a simple cozy meal on a wooden table"],
     music: [
-      "八音盒正响着，想把这一小段旋律也夹进手账。",
+      "八音盒正响着，想把这一小段旋律也分享给你。",
       "an open clockwork music box playing under fairy lights",
     ],
     hall: [
@@ -246,12 +246,16 @@ function draft(cfg: Cfg, id: string, day: string) {
   };
 }
 type Options = { runtime?: UseEmaRuntimeOptions; now?: () => number; active?: () => boolean };
+function actorDisabled(cfg: Cfg, id: string) {
+  return existsSync(join(getAgentStateDir(id, cfg), ".ema_disabled")) ||
+    existsSync(join(cfg.personasDir, id, ".ema_disabled"));
+}
 function allowed(cfg: Cfg, id: string, auto: boolean) {
   const kernel = getOrCreateKernelStore(cfg);
   const policy = validateBudgetPolicyConfig(loadEmaGlobalConfig(cfg.configPath).budget);
   return (
     valid(cfg, id) &&
-    !existsSync(join(cfg.personasDir, id, ".ema_disabled")) &&
+    !actorDisabled(cfg, id) &&
     kernel.ensurePresence(id).enabled &&
     policy.imageGenEnabled &&
     policy.modelCallsEnabled &&
@@ -322,23 +326,21 @@ export async function publishMoment(cfg: Cfg, id: string, auto: boolean, opts: O
       const budget = kernel.tryConsumeTaskBudget({
         naturalKey: key,
         personaId: id,
-        taskType: "daily_journal",
+        taskType: "daily_moment",
         delta: { contextItems: 1 },
       });
       if (!budget.allowed) {
         finish("blocked", "budget_exhausted");
         return statusText.blocked;
       }
-      const image = await generateJournalIllustration({
+      const image = await generateMomentIllustration({
         personaId: id,
         dayDate: day,
-        title: "每日手账",
         imagePrompt: prompt,
         personasDir: cfg.personasDir,
         globalCfg: cfg,
         runtime: opts.runtime,
         executionAttempt: lease.attemptNumber,
-        destination: "moments",
         canSubmit,
         trigger: auto ? "idle_wakeup" : "manual_test",
       });
@@ -453,7 +455,7 @@ export function startMoments(cfg: Cfg) {
   const timer = setInterval(() => {
     if (!active || running) return;
     running = runMomentTick(cfg, { active: () => active })
-      .catch(() => console.warn("[EMA] 手账任务未完成"))
+      .catch(() => console.warn("[EMA] 朋友圈发布未完成"))
       .finally(() => {
         running = undefined;
       });

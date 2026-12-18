@@ -87,3 +87,55 @@ it("locks the old object against generic upserts once linked", () => {
     store.close();
   }
 });
+
+it("fences the morning writer against lease expiry, another process and a newer commitment", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "ema-daily-fence-"));
+  const file = join(dir, "world.sqlite");
+  const first = new EmaBetaWorldKernelStore(file);
+  const other = new EmaBetaWorldKernelStore(file);
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const fixture = new DatabaseSync(file);
+    try {
+      fixture.exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<120)
+        INSERT INTO world_events(event_id,natural_key,event_kind,scope,place_id,title,description,
+          provenance_kind,provenance_ref,payload_json,starts_at,expires_at,created_at)
+        SELECT 'e'||n,'k'||n,'notice','public','lighthouse-square','fixture','','fixture','','{}',1,2,1 FROM seq`);
+    } finally { fixture.close(); }
+    const batches = [first, other, first, other, first].map(s => s.expireDueWorldEvents(10).eventIds);
+    expect(batches.map(batch => batch.length)).toEqual([32, 32, 32, 24, 0]);
+    expect(new Set(batches.flat()).size).toBe(120);
+    const actor = "alpha", day = "2026-12-18", key = `daily-plan:${actor}:${day}:v0`;
+    first.ensurePresence(actor);
+    const intent = { key: `pending_chat_intent:${actor}`, value: "first" };
+    const event = { cooldownKey: `chat_intent_last_at:${actor}`, previousAt: 0, intent };
+    first.setMeta(intent.key, intent.value);
+    expect(first.claimLifeEvent(event, 1000)).toBe(true);
+    other.setMeta(intent.key, "second");
+    expect(other.claimLifeEvent(event, 1010)).toBe(false);
+    expect(other.claimLifeEvent({ ...event, previousAt: 1000 }, 2000)).toBe(false);
+    expect(first.getMeta(intent.key)).toBe("second");
+    const lease = first.tryAcquireExecution(key, 1, 120_000);
+    expect(lease.admitted).toBe(true);
+    expect(other.tryAcquireExecution(key, 1, 120_000).admitted).toBe(false);
+    const guard = { source: "llm" as const, expectedRevision: 0, leaseTokenId: lease.tokenId! };
+    const item = { scheduledMinute: 600, actionId: "action:stroll_square", placeId: "lighthouse-square", note: "散步" };
+    first.adjudicateAndSaveDailyPlan(actor, day, [{ ...item, placeId: "unavailable" }], { ...guard, skipIfAllRejected: true });
+    expect(other.getDailyPlan(actor, day)).toBeNull();
+    expect(() => first.adjudicateAndSaveDailyPlan(actor, day, [], { ...guard, leaseTokenId: "unknown" })).toThrow("STALE_PLAN_LEASE");
+    const next = "2026-12-19";
+    const expired = first.tryAcquireExecution(`daily-plan:${actor}:${next}:v0`, 1, 5000, Date.now() - 130_000);
+    expect(() => first.adjudicateAndSaveDailyPlan(actor, next, [], { ...guard, leaseTokenId: expired.tokenId! })).toThrow("STALE_PLAN_LEASE");
+    expect(other.appendOrRescheduleDailyPlanItem(actor, day, { ...item, commitmentId: "reserved" }).accepted).toBe(true);
+    const prior = other.getDailyPlan(actor, day);
+    expect(() => first.adjudicateAndSaveDailyPlan(actor, day, [], { ...guard, replace: true })).toThrow("STALE_PLAN_REVISION");
+    expect(first.getDailyPlan(actor, day)).toEqual(prior);
+  } finally {
+    first.close();
+    other.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -22,7 +22,7 @@ export function initLocalPreview(): void {
       </details>`).join("");
   }
   for (const id of [
-    "model-trigger-label", "memory-count-label", "persona-model-status", "persona-light-model-status",
+    "model-trigger-label", "memory-count-label", "persona-model-status", "persona-thinking-status", "persona-light-model-status",
     "life-rhythm-meta", "kernel-builder-budget-pill", "kernel-sse-status", "world-status-text",
   ]) {
     const el = document.getElementById(id);

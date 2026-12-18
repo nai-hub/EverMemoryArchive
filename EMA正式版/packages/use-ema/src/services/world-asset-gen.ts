@@ -72,7 +72,7 @@ export interface CustomWorldAssetsManifest {
 }
 
 export interface ImageGenRunInput {
-  kind: "place" | "object" | "action" | "journal";
+  kind: "place" | "object" | "action" | "moment";
   prompt: string;
   aspectRatio: "1:1" | "16:9";
   provider?: string;
@@ -271,7 +271,7 @@ export function reserveImage(
     model: route.model,
     // Manual redraws are separate requests; automatic retries must use a new kernel lease.
     attemptKey:
-      request.category === "image_gen_journal" && request.trigger === "idle_wakeup"
+      request.category === "image_gen_moment" && request.trigger === "idle_wakeup"
         ? `image:${request.itemId}:${request.executionAttempt ?? 1}`
         : `image:${crypto.randomUUID()}`,
     maxCostMicros: Math.ceil(route.reservedUnitCostUsd * 1e6),
@@ -1181,26 +1181,22 @@ export async function generateOverworldBaseAsset(
   });
 }
 
-const JOURNAL_DAY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const MAX_QQ_IMAGE_BYTES = 4 * 1024 * 1024;
+const MOMENT_DAY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_MOMENT_IMAGE_BYTES = 4 * 1024 * 1024;
 
-export interface GenerateJournalIllustrationInput {
-  destination?: "moments";
-  canSubmit?: () => boolean;
-  /** Internal journal lease number; a second bounded delivery attempt is a separate charge. */
-  executionAttempt?: number;
+export interface GenerateMomentIllustrationInput {
+  canSubmit: () => boolean;
+  executionAttempt: number;
   personaId: string;
   dayDate: string;
-  title: string;
   imagePrompt: string;
   personasDir: string;
   globalCfg: EmaGlobalConfig;
   runtime?: UseEmaRuntimeOptions;
   trigger?: "idle_wakeup" | "manual_test";
-  nowMs?: number;
 }
 
-export type GenerateJournalIllustrationResult =
+export type GenerateMomentIllustrationResult =
   | {
       generated: true;
       fileName: string;
@@ -1220,7 +1216,7 @@ export type GenerateJournalIllustrationResult =
       budgetDecision?: BudgetAuthorizationDecision;
     };
 
-async function postProcessJournalPng(
+async function postProcessMomentPng(
   rawPng: Buffer,
   destPath: string,
 ): Promise<{ width: number; height: number; sizeBytes: number }> {
@@ -1255,14 +1251,14 @@ print(f"{final_im.size[0]}x{final_im.size[1]}:{os.path.getsize(dst)}")
     const m = stdout.trim().match(/^(\d+)x(\d+):(\d+)$/);
     if (m && fs.existsSync(tmpOut)) {
       const sizeBytes = Number(m[3]);
-      if (sizeBytes >= MAX_QQ_IMAGE_BYTES) {
-        throw new Error("Generated journal PNG exceeds 4 MiB QQ upload limit.");
+      if (sizeBytes >= MAX_MOMENT_IMAGE_BYTES) {
+        throw new Error("Generated moment PNG exceeds 4 MiB image size limit.");
       }
       fs.renameSync(tmpOut, destPath);
       return { width: Number(m[1]), height: Number(m[2]), sizeBytes };
     }
   } catch (err) {
-    warnNonFatal("world-asset-gen:journal-pil-fallback", err);
+    warnNonFatal("world-asset-gen:moment-pil-fallback", err);
   } finally {
     fs.rmSync(tmpIn, { force: true });
     fs.rmSync(tmpOut, { force: true });
@@ -1270,15 +1266,15 @@ print(f"{final_im.size[0]}x{final_im.size[1]}:{os.path.getsize(dst)}")
 
   // Pure-Node fallback when python3/PIL is unavailable: verify strict PNG magic & atomic rename
   if (rawPng.length < 24 || rawPng.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
-    throw new Error("Generated journal image is not a valid PNG payload.");
+    throw new Error("Generated moment image is not a valid PNG payload.");
   }
-  if (rawPng.byteLength >= MAX_QQ_IMAGE_BYTES) {
-    throw new Error("Generated journal PNG exceeds 4 MiB QQ upload limit without PIL compression.");
+  if (rawPng.byteLength >= MAX_MOMENT_IMAGE_BYTES) {
+    throw new Error("Generated moment PNG exceeds 4 MiB image size limit without PIL compression.");
   }
   const w = rawPng.readUInt32BE(16);
   const h = rawPng.readUInt32BE(20);
   if (w <= 0 || h <= 0) {
-    throw new Error("Generated journal PNG has invalid IHDR dimensions.");
+    throw new Error("Generated moment PNG has invalid IHDR dimensions.");
   }
   const fallbackTmp = `${destPath}.fallback.${crypto.randomUUID()}.png`;
   try {
@@ -1290,16 +1286,16 @@ print(f"{final_im.size[0]}x{final_im.size[1]}:{os.path.getsize(dst)}")
   return { width: w, height: h, sizeBytes: rawPng.byteLength };
 }
 
-export async function generateJournalIllustration(
-  input: GenerateJournalIllustrationInput,
-): Promise<GenerateJournalIllustrationResult> {
+export async function generateMomentIllustration(
+  input: GenerateMomentIllustrationInput,
+): Promise<GenerateMomentIllustrationResult> {
   const safeId = assertSafeId(input.personaId, "personaId");
   const dayDate = input.dayDate.trim();
-  if (!JOURNAL_DAY_DATE_RE.test(dayDate)) {
-    throw new Error(`Invalid journal dayDate: '${input.dayDate}'`);
+  if (!MOMENT_DAY_DATE_RE.test(dayDate)) {
+    throw new Error(`Invalid moment dayDate: '${input.dayDate}'`);
   }
 
-  return withAssetGenLock(`journal-budget:${safeId}`, async () => {
+  return withAssetGenLock(`moment-budget:${safeId}`, async () => {
     const runner: ImageGenRunner =
       globalImageGenRunnerOverride ??
       ((input.runtime as { imageGenRunner?: ImageGenRunner } | undefined)?.imageGenRunner) ??
@@ -1325,7 +1321,7 @@ export async function generateJournalIllustration(
       };
     }
 
-    if(input.canSubmit && !input.canSubmit())return {generated:false,costUsd:0,skippedReason:"cancelled"};
+    if (!input.canSubmit()) return { generated: false, costUsd: 0, skippedReason: "cancelled" };
     const reservation = reserveImage(
       ledger,
       latestCfg.budget as ImageBudgetPolicyWithMax | undefined,
@@ -1333,9 +1329,9 @@ export async function generateJournalIllustration(
       input.globalCfg.configPath,
       {
         executionAttempt: input.executionAttempt,
-        category: "image_gen_journal",
-        world: input.destination ?? "qqbot",
-        itemId: (input.destination ?? "journal")+":"+dayDate,
+        category: "image_gen_moment",
+        world: "moments",
+        itemId: `moments:${dayDate}`,
         trigger: input.trigger ?? "idle_wakeup",
         attribution: { scope: "persona", personaId: safeId },
       },
@@ -1351,28 +1347,27 @@ export async function generateJournalIllustration(
       };
     }
 
-    const cleanPrompt = (input.imagePrompt || "").trim() || `Warm hand-painted Japanese storybook journal illustration: ${input.title}`;
+    const cleanPrompt = input.imagePrompt.trim();
     const finalPrompt = cleanPrompt.includes("NO text")
       ? cleanPrompt
-      : `${cleanPrompt}. Warm hand-painted Japanese slice-of-life watercolor journal illustration, soft cozy lighting, NO text, NO watermark.`;
+      : `${cleanPrompt}. Warm hand-painted Japanese slice-of-life watercolor illustration, soft cozy lighting, NO text, NO watermark.`;
 
     let runOut: ImageGenRunResult;
     try {
       runOut = await runner({
-        kind: "journal",
+        kind: "moment",
         prompt: finalPrompt,
         aspectRatio: "1:1",
         provider: expectedProvider,
         model: expectedModel,
         dataRoot: input.runtime?.dataRoot,
       });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      warnNonFatal("world-asset-gen:journal-t2i-failed", "Penguin t2i failed");
+    } catch {
+      warnNonFatal("world-asset-gen:moment-t2i-failed", "Penguin t2i failed");
       return {
         generated: false,
         costUsd: 0,
-        skippedReason: `t2i_error:${msg}`,
+        skippedReason: "t2i_error",
         budgetDecision: decision,
       };
     }
@@ -1384,33 +1379,34 @@ export async function generateJournalIllustration(
       reservedUnitCostUsd,
       { provider: expectedProvider, model: expectedModel },
     );
-    const journalsDir = path.resolve(input.personasDir, safeId, input.destination ?? "journals");
-    if(input.destination && fs.existsSync(journalsDir)&&!fs.lstatSync(journalsDir).isDirectory()) throw Error("Unexpected moments directory");
+    const momentsDir = path.resolve(input.personasDir, safeId, "moments");
+    if (fs.existsSync(momentsDir) && !fs.lstatSync(momentsDir).isDirectory()) {
+      throw new Error("Unexpected moments directory");
+    }
     const fileName = `${dayDate}.png`;
-    const destPath = path.resolve(journalsDir, fileName);
-    if (!destPath.startsWith(journalsDir + path.sep)) {
-      throw new Error("Invalid journal illustration destination path.");
+    const destPath = path.resolve(momentsDir, fileName);
+    if (!destPath.startsWith(momentsDir + path.sep)) {
+      throw new Error("Invalid moment illustration destination path.");
     }
 
     let dims: { width: number; height: number; sizeBytes: number };
     try {
-      dims = await postProcessJournalPng(runOut.pngBytes, destPath);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      dims = await postProcessMomentPng(runOut.pngBytes, destPath);
+    } catch {
       return {
         generated: false,
         costUsd: 0,
-        skippedReason: `image_postprocess_error:${msg}`,
+        skippedReason: "image_postprocess_error",
         budgetDecision: decision,
       };
     }
 
-    if (dims.sizeBytes >= MAX_QQ_IMAGE_BYTES) {
+    if (dims.sizeBytes >= MAX_MOMENT_IMAGE_BYTES) {
       fs.rmSync(destPath, { force: true });
       return {
         generated: false,
         costUsd: 0,
-        skippedReason: "image_exceeds_qq_limit",
+        skippedReason: "image_exceeds_size_limit",
         budgetDecision: decision,
       };
     }

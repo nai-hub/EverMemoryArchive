@@ -143,7 +143,7 @@ export interface ProactiveIntent {
   message: string;
   diaryNote: string;
   reason: string;
-  /** Optional media attachment (e.g. daily journal illustration) delivered alongside the proactive message. */
+  /** Optional media attachment delivered alongside the proactive message. */
   attachment?: EmaAttachment;
   /** Optional organic self-paced delay (minutes) before glancing at the channel next. */
   nextCheckMinutes?: number;

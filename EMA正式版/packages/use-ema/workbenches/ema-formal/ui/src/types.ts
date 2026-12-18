@@ -479,50 +479,6 @@ export interface AppState {
   activitySummary: Record<string, unknown> | null;
 }
 
-export type DailyJournalStatus = "planned" | "generating" | "delivered" | "skipped" | "failed";
-
-export interface DailyJournalEntry {
-  personaId: string;
-  dayDate: string;
-  scheduledMinute: number;
-  status: DailyJournalStatus | string;
-  title?: string | null;
-  storyText?: string | null;
-  imageFile?: string | null;
-  costUsd?: number | null;
-  channelId?: string | null;
-  reason?: string | null;
-  deliveredAtMs?: number | null;
-  updatedAtMs?: number | null;
-}
-
-export interface DailyJournalImageGenSummary {
-  enabled: boolean;
-  todayUsd: number;
-  countToday: number;
-  maxPerDay: number;
-  dailyCapUsd: number;
-  unitCostUsd: number;
-  monthUsd?: number;
-  monthlyCapUsd?: number;
-  dailyRemainingUsd?: number;
-  monthlyRemainingUsd?: number;
-  dailyPercent?: number;
-  monthPercent?: number;
-  dailyCapped?: boolean;
-  monthlyCapped?: boolean;
-  countCapped?: boolean;
-}
-
-export interface DailyJournalPayload {
-  ok: boolean;
-  personaId: string;
-  todayDate: string;
-  todayJournal: DailyJournalEntry | null;
-  journals: DailyJournalEntry[];
-  imageGenSummary: DailyJournalImageGenSummary;
-}
-
 export interface TopologyUpdatePatch {
   connect?: [string, string];
   disconnect?: [string, string];

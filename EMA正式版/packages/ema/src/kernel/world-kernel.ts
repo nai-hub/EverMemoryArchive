@@ -155,7 +155,7 @@ export type TaskBudgetType =
   | "subjective_review"
   | "proactive_candidate"
   | "autonomous_life"
-  | "daily_journal"
+  | "daily_moment"
   | "world_event"
   | "recovery";
 
@@ -193,7 +193,7 @@ export const TASK_BUDGET_CAPS: Record<TaskBudgetType, TaskBudgetCaps> = {
     retrievalTokens: 16000,
     contextItems: 192,
   },
-  daily_journal: {
+  daily_moment: {
     textAttempts: 2,
     embeddingAttempts: 0,
     inputTokens: 16000,
@@ -603,27 +603,6 @@ export interface ListEffectEvidencesOptions {
   dayDate?: string;
   timeZone?: string;
   limit?: number;
-}
-
-export type DailyJournalStatus = "planned" | "generating" | "delivered" | "skipped" | "failed";
-
-export interface DailyJournalRecord {
-  personaId: string;
-  dayDate: string;
-  scheduledMinute: number;
-  status: DailyJournalStatus;
-  title: string;
-  storyText: string;
-  imagePrompt: string;
-  imageFile: string;
-  costUsd: number;
-  channelId: string;
-  messageId: string;
-  sourceSummary: string;
-  reason: string;
-  createdAtMs: number;
-  updatedAtMs: number;
-  deliveredAtMs: number | null;
 }
 
 export interface CustomWorldAction {
@@ -1851,8 +1830,8 @@ const DEFAULT_OBJECTS: DefaultObjectSeed[] = [
   {
     objectId: "obj:journal-book",
     placeId: "study-desk",
-    name: "牛皮纸手账本",
-    description: "用来记录每日零碎念头与发现的厚实手账本。",
+    name: "牛皮纸笔记本",
+    description: "用来记录每日零碎念头与发现的厚实笔记本。",
     stateText: "摊开在空白新页旁，钢笔压在折痕上",
   },
   {
@@ -2424,26 +2403,6 @@ export class EmaBetaWorldKernelStore {
         requires_model_call INTEGER NOT NULL DEFAULT 0,
         shadow_only INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS daily_journals (
-        persona_id TEXT NOT NULL,
-        day_date TEXT NOT NULL,
-        scheduled_minute INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        title TEXT NOT NULL DEFAULT '',
-        story_text TEXT NOT NULL DEFAULT '',
-        image_prompt TEXT NOT NULL DEFAULT '',
-        image_file TEXT NOT NULL DEFAULT '',
-        cost_usd REAL NOT NULL DEFAULT 0,
-        channel_id TEXT NOT NULL DEFAULT '',
-        message_id TEXT NOT NULL DEFAULT '',
-        source_summary TEXT NOT NULL DEFAULT '',
-        reason TEXT NOT NULL DEFAULT '',
-        created_at_ms INTEGER NOT NULL,
-        updated_at_ms INTEGER NOT NULL,
-        delivered_at_ms INTEGER,
-        PRIMARY KEY (persona_id, day_date)
       );
 
       CREATE TABLE IF NOT EXISTS item_definitions (
@@ -3221,7 +3180,7 @@ export class EmaBetaWorldKernelStore {
     const isKitchenHint = /(厨房|茶|点心|喝茶|做饭|咖啡|面包|kitchen|tea|cafe|bakery)/i.test(hint);
     const isBalconyHint = /(阳台|风铃|藤椅|balcony)/i.test(hint);
     const isHomeHint = /(客厅|家里|回家|小屋|living|home|residence)/i.test(hint);
-    const isStudyHint = /(书房|书桌|手账|study|desk)/i.test(hint);
+    const isStudyHint = /(书房|书桌|笔记|手账|study|desk)/i.test(hint);
 
     const scopeOrder = (p: WorldPlace): number => {
       if (p.scope === "region_spot") return 0;
@@ -3315,6 +3274,25 @@ export class EmaBetaWorldKernelStore {
       .run(key, value);
   }
 
+  /** Match the observation made by Tier 3 under the same writer lock as consumption.
+   * A racing process or a replacement intent must not cause a duplicate or lost reaction. */
+  claimLifeEvent(event: {
+    cooldownKey: string;
+    previousAt: number;
+    intent?: { key: string; value: string };
+  }, nowMs: number): boolean {
+    return this.runInTx(() => {
+      const previous = Number(this.getMeta(event.cooldownKey) || "0");
+      if (!Object.is(previous, event.previousAt) || previous >= nowMs) return false;
+      if (event.intent) {
+        if (this.getMeta(event.intent.key) !== event.intent.value) return false;
+        this.setMeta(event.intent.key, "");
+      }
+      this.setMeta(event.cooldownKey, String(nowMs));
+      return true;
+    });
+  }
+
   setWeatherOverride(weather?: WeatherOverrideInput | null): WorldWeatherOverride | null {
     if (weather === undefined || weather === null || weather === "") {
       this.db.prepare(`DELETE FROM kernel_meta WHERE key = 'weather_override'`).run();
@@ -3403,10 +3381,31 @@ export class EmaBetaWorldKernelStore {
       commitmentId?: string;
       notifyOnComplete?: boolean;
     }>,
-    metadata?: { model?: string; source?: "llm" | "fallback"; replace?: boolean },
+    metadata?: {
+      model?: string;
+      source?: "llm" | "fallback";
+      replace?: boolean;
+      skipIfAllRejected?: boolean;
+      expectedRevision?: number;
+      leaseTokenId?: string;
+    },
   ): DailyPlanRecord {
     return this.runInTx(() => {
       const existing = this.getDailyPlan(personaId, dayDate);
+      // A slow response must never win over a newer plan, a commitment or an expired lease.
+      if (metadata?.expectedRevision !== undefined && metadata.expectedRevision !== (existing?.revision ?? 0)) {
+        throw new Error("STALE_PLAN_REVISION");
+      }
+      if (metadata?.leaseTokenId !== undefined) {
+        const lease = this.db.prepare(
+          `SELECT natural_key FROM execution_guard WHERE token_id = ? AND status = 'leased' AND lease_expires_at > ?`,
+        ).get(metadata.leaseTokenId, Date.now()) as { natural_key: string } | undefined;
+        const key = `daily-plan:${personaId}:${dayDate}`;
+        if (!lease || (lease.natural_key !== key && lease.natural_key !== `${key}:v${existing?.revision ?? 0}` &&
+            !(metadata.source === "fallback" && !existing && lease.natural_key === `${key}:local`))) {
+          throw new Error("STALE_PLAN_LEASE");
+        }
+      }
       if (existing && !metadata?.replace) {
         return existing;
       }
@@ -3499,6 +3498,14 @@ export class EmaBetaWorldKernelStore {
       const planId = existing?.planId || newToken("plan");
       const source = metadata?.source === "llm" ? "llm" : "fallback";
       const nextRevision = (existing?.revision ?? 0) + 1;
+      // Do not let invalid model output occupy today's unique row and suppress a legal fallback.
+      if (metadata?.skipIfAllRejected && !adjudicated.some(it => it.status === "pending")) {
+        return {
+          planId, personaId, dayDate, items: adjudicated, source,
+          model: metadata.model, revision: existing?.revision ?? 0,
+          createdAt: existing?.createdAt ?? now, updatedAt: now,
+        };
+      }
       this.db
         .prepare(
           `INSERT INTO daily_plans (plan_id, persona_id, day_date, items_json, model, source, revision, created_at, updated_at)
@@ -4117,13 +4124,21 @@ export class EmaBetaWorldKernelStore {
       }
       const itemRef = !hop && item.targetItemId ? this.listAuthorizedItems(personaId).find(it => it.itemId === item.targetItemId) : undefined;
       const containerId = !hop ? item.targetContainerId ?? itemRef?.containerId ?? undefined : undefined;
-      return this.commitIntent({
+      const receipt = this.commitIntent({
         personaId, actionId, idempotencyKey: key, activityId: `plan:${item.itemId}:v${revision}`, stepId: key,
         expectedFactToken: presence.factToken, expectedGeneration: presence.runtimeGeneration,
         ...(hop ? { targetLocationId: hop } : { targetItemId: item.targetItemId, targetContainerId: containerId,
           expectedItemRevision: itemRef?.revision, expectedPlacementRevision: itemRef?.placementRevision,
           expectedContainerRevision: containerId ? this.getContainer(containerId)?.revision : undefined }),
       });
+      // Rest changes posture/needs but deliberately produces no activity or event.
+      // Only the actual writer may finish this schedule item, in this same transaction.
+      // Never turn a rest receipt into evidence of fulfilling a commitment.
+      if (!hop && !item.commitmentId && actionId === "action:rest" && receipt.accepted &&
+          !receipt.replayed && receipt.reasonCode === "REST_COMMITTED") {
+        this.finishPlanItemInTx(personaId, dayDate, item.itemId, receipt.factToken);
+      }
+      return receipt;
     });
   }
 
@@ -4150,234 +4165,19 @@ export class EmaBetaWorldKernelStore {
               AND event_id = ? AND fact_token = ? AND action_id = ? AND location_id = ? AND outcome = 'committed'`)
               .get(personaId, activityId, key, receipt.event.eventId, factToken, item.actionId, item.placeId)) return plan;
       }
-      const now = Date.now();
-      const nextItems = plan.items.map(it => it === item ? { ...it, status: "completed", executedAt: now, receiptFactToken: factToken } : it);
-      this.db.prepare(`UPDATE daily_plans SET items_json = ?, updated_at = ?, revision = revision + 1 WHERE plan_id = ?`)
-        .run(JSON.stringify(nextItems), now, plan.planId);
-      return this.getDailyPlan(personaId, dayDate);
+      return this.finishPlanItemInTx(personaId, dayDate, itemId, factToken);
     });
   }
 
-  private mapDailyJournal(r: Record<string, unknown>): DailyJournalRecord {
-    return {
-      personaId: String(r.persona_id),
-      dayDate: String(r.day_date),
-      scheduledMinute: Number(r.scheduled_minute),
-      status: String(r.status) as DailyJournalStatus,
-      title: String(r.title || ""),
-      storyText: String(r.story_text || ""),
-      imagePrompt: String(r.image_prompt || ""),
-      imageFile: String(r.image_file || ""),
-      costUsd: Number(r.cost_usd || 0),
-      channelId: String(r.channel_id || ""),
-      messageId: String(r.message_id || ""),
-      sourceSummary: String(r.source_summary || ""),
-      reason: String(r.reason || ""),
-      createdAtMs: Number(r.created_at_ms),
-      updatedAtMs: Number(r.updated_at_ms),
-      deliveredAtMs:
-        r.delivered_at_ms !== null && r.delivered_at_ms !== undefined
-          ? Number(r.delivered_at_ms)
-          : null,
-    };
-  }
-
-  getDailyJournal(personaId: string, dayDate: string): DailyJournalRecord | null {
-    const row = this.db
-      .prepare(`SELECT * FROM daily_journals WHERE persona_id = ? AND day_date = ?`)
-      .get(personaId, dayDate) as Record<string, unknown> | undefined;
-    return row ? this.mapDailyJournal(row) : null;
-  }
-
-  listDailyJournals(personaId: string, limit = 14): DailyJournalRecord[] {
-    const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM daily_journals WHERE persona_id = ? ORDER BY day_date DESC LIMIT ?`,
-      )
-      .all(personaId, boundedLimit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapDailyJournal(r));
-  }
-
-  upsertDailyJournalSchedule(
-    personaId: string,
-    dayDate: string,
-    scheduledMinute: number,
-    reason = "",
-    nowMs = Date.now(),
-  ): DailyJournalRecord {
-    const clampedMin = Math.max(0, Math.min(1439, Math.round(scheduledMinute)));
-    return this.runInTx(() => {
-      const existing = this.getDailyJournal(personaId, dayDate);
-      if (existing) {
-        if (existing.status === "generating" || existing.status === "delivered") {
-          return existing;
-        }
-        const nextReason = reason.trim() || existing.reason;
-        this.db
-          .prepare(
-            `UPDATE daily_journals
-             SET scheduled_minute = ?, reason = ?, updated_at_ms = ?
-             WHERE persona_id = ? AND day_date = ?`,
-          )
-          .run(clampedMin, nextReason, nowMs, personaId, dayDate);
-        return this.getDailyJournal(personaId, dayDate)!;
-      }
-
-      this.db
-        .prepare(
-          `INSERT INTO daily_journals (
-             persona_id, day_date, scheduled_minute, status, reason, created_at_ms, updated_at_ms
-           ) VALUES (?, ?, ?, 'planned', ?, ?, ?)`,
-        )
-        .run(personaId, dayDate, clampedMin, reason.trim(), nowMs, nowMs);
-      return this.getDailyJournal(personaId, dayDate)!;
-    });
-  }
-
-  claimDailyJournalExecution(
-    personaId: string,
-    dayDate: string,
-    nowMs = Date.now(),
-  ): { claimed: boolean; record: DailyJournalRecord | null; reason?: string } {
-    return this.runInTx(() => {
-      const existing = this.getDailyJournal(personaId, dayDate);
-      if (existing) {
-        if (existing.status === "delivered") {
-          return { claimed: false, record: existing, reason: "already_delivered_today" };
-        }
-        if (
-          existing.status === "generating" &&
-          nowMs - existing.updatedAtMs < 10 * 60_000
-        ) {
-          return { claimed: false, record: existing, reason: "already_generating" };
-        }
-        this.db
-          .prepare(
-            `UPDATE daily_journals
-             SET status = 'generating', reason = '', updated_at_ms = ?
-             WHERE persona_id = ? AND day_date = ?`,
-          )
-          .run(nowMs, personaId, dayDate);
-        return { claimed: true, record: this.getDailyJournal(personaId, dayDate) };
-      }
-
-      this.db
-        .prepare(
-          `INSERT INTO daily_journals (
-             persona_id, day_date, scheduled_minute, status, created_at_ms, updated_at_ms
-           ) VALUES (?, ?, 1200, 'generating', ?, ?)`,
-        )
-        .run(personaId, dayDate, nowMs, nowMs);
-      return { claimed: true, record: this.getDailyJournal(personaId, dayDate) };
-    });
-  }
-
-  completeDailyJournal(
-    personaId: string,
-    dayDate: string,
-    patch: {
-      title: string;
-      storyText: string;
-      imagePrompt: string;
-      imageFile: string;
-      costUsd: number;
-      channelId: string;
-      messageId: string;
-      sourceSummary: string;
-      deliveredAtMs: number;
-    },
-  ): DailyJournalRecord | null {
-    return this.runInTx(() => {
-      const existing = this.getDailyJournal(personaId, dayDate);
-      if (!existing) return null;
-      const deliveredAtMs = Math.floor(patch.deliveredAtMs);
-      this.db
-        .prepare(
-          `UPDATE daily_journals
-           SET status = 'delivered',
-               title = ?,
-               story_text = ?,
-               image_prompt = ?,
-               image_file = ?,
-               cost_usd = ?,
-               channel_id = ?,
-               message_id = ?,
-               source_summary = ?,
-               reason = '',
-               updated_at_ms = ?,
-               delivered_at_ms = ?
-           WHERE persona_id = ? AND day_date = ?`,
-        )
-        .run(
-          patch.title,
-          patch.storyText,
-          patch.imagePrompt,
-          patch.imageFile,
-          Number.isFinite(patch.costUsd) ? Math.max(0, patch.costUsd) : 0,
-          patch.channelId,
-          patch.messageId,
-          patch.sourceSummary,
-          deliveredAtMs,
-          deliveredAtMs,
-          personaId,
-          dayDate,
-        );
-      const presence = this.ensurePresence(personaId);
-      this.queueInvalidation(personaId, presence.factToken, "daily_journal_delivered");
-      return this.getDailyJournal(personaId, dayDate);
-    });
-  }
-
-  failDailyJournal(
-    personaId: string,
-    dayDate: string,
-    status: "failed" | "skipped",
-    reason: string,
-    extra?: {
-      title?: string;
-      storyText?: string;
-      imagePrompt?: string;
-      imageFile?: string;
-      costUsd?: number;
-    },
-  ): DailyJournalRecord | null {
-    return this.runInTx(() => {
-      const existing = this.getDailyJournal(personaId, dayDate);
-      if (!existing) return null;
-      if (existing.status === "delivered") {
-        return existing;
-      }
-      const now = Date.now();
-      this.db
-        .prepare(
-          `UPDATE daily_journals
-           SET status = ?,
-               reason = ?,
-               title = COALESCE(?, title),
-               story_text = COALESCE(?, story_text),
-               image_prompt = COALESCE(?, image_prompt),
-               image_file = COALESCE(?, image_file),
-               cost_usd = COALESCE(?, cost_usd),
-               updated_at_ms = ?
-           WHERE persona_id = ? AND day_date = ? AND status != 'delivered'`,
-        )
-        .run(
-          status,
-          reason,
-          extra?.title ?? null,
-          extra?.storyText ?? null,
-          extra?.imagePrompt ?? null,
-          extra?.imageFile ?? null,
-          extra?.costUsd !== undefined && Number.isFinite(extra.costUsd)
-            ? Math.max(0, extra.costUsd)
-            : null,
-          now,
-          personaId,
-          dayDate,
-        );
-      return this.getDailyJournal(personaId, dayDate);
-    });
+  private finishPlanItemInTx(personaId: string, dayDate: string, itemId: string, factToken: string): DailyPlanRecord | null {
+    const plan = this.getDailyPlan(personaId, dayDate);
+    if (!plan) return null;
+    const now = Date.now();
+    const nextItems = plan.items.map(it => it.itemId === itemId
+      ? { ...it, status: "completed", executedAt: now, receiptFactToken: factToken } : it);
+    this.db.prepare(`UPDATE daily_plans SET items_json = ?, updated_at = ?, revision = revision + 1 WHERE plan_id = ?`)
+      .run(JSON.stringify(nextItems), now, plan.planId);
+    return this.getDailyPlan(personaId, dayDate);
   }
 
   listCustomActions(): CustomWorldAction[] {
@@ -12539,7 +12339,7 @@ export class EmaBetaWorldKernelStore {
             costUsd: 0,
             updatedAt: now,
           };
-      // The journal has its own task cap, not an exemption from shared daily limits.
+      // A moment has its own task cap, not an exemption from shared daily limits.
       if (actorCur.textAttempts + dText > 6) {
         return {
           allowed: false,
@@ -13840,7 +13640,7 @@ export class EmaBetaWorldKernelStore {
         .prepare(
           `SELECT * FROM world_events
            WHERE status = 'active' AND expires_at <= ?
-           ORDER BY expires_at ASC, created_at ASC`,
+           ORDER BY expires_at ASC, created_at ASC, event_id ASC LIMIT 32`,
         )
         .all(nowMs) as Array<Record<string, unknown>>;
 

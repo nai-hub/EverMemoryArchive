@@ -1,3 +1,4 @@
+import { scriptedLifeText } from "./budget-fixture.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -341,6 +342,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: tMorning + 5_000,
     });
     expect(tickRes.ok).toBe(true);
@@ -368,9 +370,8 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       return JSON.stringify({
         plan: [
           { time: "16:00", placeId: "lighthouse-square", actionId: "action:stroll_square", note: "傍晚去灯塔广场吹吹海风" },
-          { time: "19:30", placeId: "home-living-room", actionId: "action:journal", note: "晚上写今日手账" },
+          { time: "19:30", placeId: "home-living-room", actionId: "action:journal", note: "晚上写随笔" },
         ],
-        journalTime: "21:00",
       });
     };
 
@@ -378,6 +379,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: t0830,
     });
     expect(tick1.ok).toBe(true);
@@ -392,6 +394,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: t0900,
     });
     expect(tick2.ok).toBe(true);
@@ -446,6 +449,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: t1000,
     });
     expect(tick3.ok).toBe(true);
@@ -459,6 +463,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: t1000 + 5 * 60_000,
     });
     expect(tick3Cooldown.modelCalls).toBe(0);
@@ -476,6 +481,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: t1000 + 6 * 60_000,
     });
     expect(peerTick.ok).toBe(true);
@@ -527,6 +533,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: t1100,
     });
     expect(tick4.ok).toBe(true);
@@ -540,6 +547,7 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: t1100 + 5 * 60_000,
     });
     expect(tick4Cooldown.modelCalls).toBe(0);
@@ -749,6 +757,217 @@ describe("Decoupled Communication Window & Three-Tier Event-Driven Living Engine
         await dispose();
       }
     }
+  });
+
+  it("uses each residence without a template or unbounded transport, and never rewrites a finished activity", async () => {
+    const untrustedRun = vi.fn(async () => { throw new Error("unbounded"); });
+    bindBudgetFixture(untrustedRun); // Metadata alone cannot opt into the autonomous transport.
+    const app = createEmaFormalRoutes({ dataRoot: root });
+    for (const id of ["atori", "sakana-kawaii"]) {
+      expect(store.listPlaces({ personaId: id }).some(p => p.placeId === "kitchen")).toBe(id === "atori");
+      const result = await runUnifiedEventDrivenLifeTick(id, {
+        globalCfg, personasDir: globalCfg.personasDir, hasAvailableModel: true,
+        host: { ...host, run: untrustedRun },
+      });
+      expect(result.modelCalls).toBe(0);
+      expect(["tier2_habit", "idle"]).toContain(result.tier);
+      const plan = store.getDailyPlan(id, "2026-12-18");
+      expect(plan).toMatchObject({ source: "fallback", items: [] });
+      expect(store.getTaskBudgetLedger(`daily-plan:${id}:2026-12-18:v0`)).toBeFalsy();
+      const state = await reqJson(app, "GET", `/kernel/life-rhythm?id=${id}`);
+      expect(state.data).toMatchObject({ personaId: id, modelAvailable: false, engineActive: true,
+        lastTick: { atMs: Date.now(), tier: result.tier } });
+    }
+    expect(untrustedRun).not.toHaveBeenCalled();
+    const id = "atori", day = "2026-12-18";
+    const addItem = store.appendOrRescheduleDailyPlanItem(id, day, {
+      actionId: "action:rest", placeId: store.getSnapshot(id).opportunity.currentLocation.placeId, note: "休息", scheduledMinute: 410,
+    });
+    expect(addItem).toMatchObject({ accepted: true });
+    const item = addItem.item!;
+    const receipt = store.submitDailyPlanStep(id, day, item);
+    expect(receipt.accepted).toBe(true);
+    expect(receipt.activity).toBeUndefined();
+    expect(receipt.event).toBeUndefined();
+    expect(store.submitDailyPlanStep(id, day, item).accepted).toBe(false);
+    const original = store.getDailyPlan(id, day);
+    expect(original?.items[0]?.status).toBe("completed");
+    expect((await reqJson(app, "POST", "/kernel/daily-plan", { id, force: true })).data.reason).toBe("already_planned");
+    expect(store.getDailyPlan(id, day)).toEqual(original);
+  });
+
+  it("never substitutes paid text for a retired main or light route, even with an authorized endpoint", async () => {
+    for (const id of ["atori", "sakana-kawaii"]) {
+      const modelPath = path.join(globalCfg.personasDir, id, "model-config.json");
+      const bytes = JSON.stringify(id === "atori"
+        ? { provider: "local", modelId: "legacy" }
+        : { lightProvider: "local", lightModelId: "legacy" });
+      fs.writeFileSync(modelPath, bytes);
+      const options = { globalCfg, personasDir: globalCfg.personasDir, runtime: { boundedText: scriptedLifeText(host) } };
+      const result = await runUnifiedEventDrivenLifeTick(id, options);
+      expect(result.modelCalls).toBe(0);
+      expect(store.getDailyPlan(id, "2026-12-18")).toMatchObject({ source: "fallback", items: [] });
+      expect(fs.readFileSync(modelPath, "utf8")).toBe(bytes);
+    }
+    expect(hostCalls).toHaveLength(0);
+    expect(capturedHttpTaskPayloads).toHaveLength(0);
+  });
+
+  it("starts staggered unified timers, uses only the injected endpoint, preserves per-actor pause and cleans up", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    vi.setSystemTime(Date.parse("2026-12-18T08:30:00+08:00"));
+    for (const [id, minutes] of [["atori", 3], ["sakana-kawaii", 8]] as const) {
+      store.setMeta(`life_rhythm:${id}`, JSON.stringify({ enabled: true, minIntervalMinutes: minutes, maxIntervalMinutes: minutes }));
+    }
+    const submissions: string[] = [];
+    const plugin = new EmaFormalPlugin();
+    (plugin as any).paths = { root };
+    (plugin as any).appData = {
+      dataPaths: async (projectId: string, appId: string) => {
+        const dataDir = path.join(root, "projects", projectId, "agents", "system_agent", "app", "data", appId);
+        fs.mkdirSync(dataDir, { recursive: true });
+        return { dataDir, cacheDir: path.join(root, "cache"), stateDir: path.join(root, "state") };
+      },
+    };
+    const disposers: Array<() => void | Promise<void>> = [];
+    plugin.lifeTextEndpointFor = id => ({
+      protocol: "ema.bounded-text/v1", provider: "penguin-go", modelId: "gemini-3.8-flash",
+      maxAttempts: 1, maxInputTokens: 8000, maxOutputTokens: 1024,
+      authorize: () => true, countTotalInputTokens: () => 8000,
+      submitOnce: async request => {
+        submissions.push(id);
+        return { requestId: request.requestId, provider: request.provider, modelId: request.modelId,
+          attempts: 1, inputTokens: request.inputTokens, outputTokens: 42,
+          text: JSON.stringify({ plan: [{ time: "16:00", actionId: "action:stroll_square", placeId: "lighthouse-square" }] }) };
+      },
+    });
+    await plugin.setup({
+      contributions: { personas: [], worlds: [] },
+      effect: (fn: () => void | Promise<void>) => {
+        disposers.push(fn);
+      },
+    } as any);
+    try {
+      const next = (id: string) => Number(store.getMeta(`life_rhythm_next:${id}`));
+      expect(next("atori") - Date.now()).toBe(3 * 60_000);
+      expect(next("sakana-kawaii") - Date.now()).toBe(8 * 60_000);
+      expect(submissions).toEqual([]);
+      await vi.advanceTimersByTimeAsync(3 * 60_000 + 5);
+      await runSerializedPersonaTurn("atori", async () => {});
+      expect(submissions).toEqual(["atori"]);
+      expect(store.getDailyPlan("atori", "2026-12-18")?.source).toBe("llm");
+      const app = createEmaFormalRoutes({ dataRoot: root });
+      const pause = await reqJson(app, "POST", "/kernel/life-rhythm", { id: "sakana-kawaii", enabled: false });
+      expect(pause.data).toMatchObject({ enabled: false, minIntervalMinutes: 8, maxIntervalMinutes: 8 });
+      expect(next("sakana-kawaii")).toBe(0);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(store.getDailyPlan("sakana-kawaii", "2026-12-18")).toBeNull();
+      expect(submissions).toEqual(["atori"]);
+    } finally {
+      for (const dispose of disposers) await dispose();
+    }
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(submissions).toEqual(["atori"]);
+  });
+
+  it("recovers an abandoned day locally and never calls a provider on behalf of a stale lease", async () => {
+    const id = "atori", day = "2026-12-18";
+    const key = `daily-plan:${id}:${day}:v0`;
+    const lease = store.tryAcquireExecution(key, 1, 120_000);
+    expect(lease.admitted).toBe(true);
+    const plan = () => generateDailyWorldPlan(id, {
+      globalCfg, personasDir: globalCfg.personasDir, runtime: { boundedText: scriptedLifeText(host) },
+    });
+    expect((await plan()).reason).toBe("LEASE_ACTIVE");
+    vi.setSystemTime(Date.now() + 121_000);
+    expect(await plan()).toMatchObject({ usedModel: false, plan: { source: "fallback" } });
+    expect((await plan()).reason).toBe("already_planned");
+    expect(hostCalls).toHaveLength(0);
+    expect(store.getTaskBudgetLedger(key)).toBeFalsy();
+  });
+
+  it("counts only dispatched calls when the final tokenizer rejects a morning or tool request", async () => {
+    const id = "atori";
+    const boundedText = scriptedLifeText(host);
+    boundedText.endpoint.countTotalInputTokens = () => 9000;
+    const opts = { globalCfg, personasDir: globalCfg.personasDir, runtime: { boundedText } };
+    const morning = await runUnifiedEventDrivenLifeTick(id, opts);
+    expect(morning.modelCalls).toBe(0);
+    expect(morning.planResult?.usedModel).toBe(false);
+    store.setMeta(`pending_chat_intent:${id}`, "fixture");
+    const event = await runUnifiedEventDrivenLifeTick(id, opts);
+    expect(event).toMatchObject({ tier: "tier3_tool", modelCalls: 0 });
+    expect(hostCalls).toHaveLength(0);
+    const states = (store as any).db.prepare("SELECT status FROM execution_guard WHERE status='delivery_unknown'").all();
+    expect(states).toEqual([]);
+  });
+
+  it("recovers insert failure and an interrupted local lease across restarts without resubmitting", async () => {
+    const id = "atori", day = "2026-12-18";
+    const opts = { globalCfg, personasDir: globalCfg.personasDir, runtime: { boundedText: scriptedLifeText(host) } };
+    (store as any).db.exec(`CREATE TEMP TRIGGER fail_plan BEFORE INSERT ON daily_plans
+      BEGIN SELECT RAISE(ABORT, 'fixture insertion blocked'); END;`);
+    hostResponder = () => JSON.stringify({ plan: [{ time: "15:30", actionId: "action:stroll_square", placeId: "lighthouse-square" }] });
+    expect(await generateDailyWorldPlan(id, opts)).toMatchObject({ usedModel: true, plan: null });
+    expect(store.tryAcquireExecution(`daily-plan:${id}:${day}:local`, 3, 120_000).admitted).toBe(true);
+    closeAllKernelStores();
+    expect((await generateDailyWorldPlan(id, opts)).reason).toBe("LEASE_ACTIVE");
+    vi.setSystemTime(Date.now() + 121_000);
+    for (let i = 0; i < 3; i++) {
+      closeAllKernelStores();
+      expect(await generateDailyWorldPlan(id, opts)).toMatchObject({ usedModel: false, plan: { source: "fallback" } });
+    }
+    expect(hostCalls).toHaveLength(1);
+  });
+
+  it("recovers missing rows after an old completed attempt and limits failed local recovery to three leases", async () => {
+    const day = "2026-12-18";
+    const opts = { globalCfg, personasDir: globalCfg.personasDir, runtime: { boundedText: scriptedLifeText(host) } };
+    for (const id of ["atori", "sakana-kawaii"]) {
+      const lease = store.tryAcquireExecution(`daily-plan:${id}:${day}:v0`, 1, 120_000);
+      store.settleExecution(lease.tokenId!, "completed");
+    }
+    expect(await generateDailyWorldPlan("atori", opts)).toMatchObject({ usedModel: false, plan: { source: "fallback" } });
+    (store as any).db.exec(`CREATE TEMP TRIGGER fail_local BEFORE INSERT ON daily_plans
+      BEGIN SELECT RAISE(ABORT, 'fixture write failed'); END;`);
+    for (let i = 0; i < 3; i++) expect((await generateDailyWorldPlan("sakana-kawaii", opts)).reason).toBe("stale_plan");
+    expect((await generateDailyWorldPlan("sakana-kawaii", opts)).reason).toBe("LOCAL_RECOVERY_EXHAUSTED");
+    expect(hostCalls).toHaveLength(0);
+  });
+
+  it.each(["pause", "s5", "recall-invalid"])("rechecks long response fences and counts submitted calls: %s", async mode => {
+    const id = "atori";
+    const opts = { globalCfg, personasDir: globalCfg.personasDir, runtime: { boundedText: scriptedLifeText(host) } };
+    const pause = () => store.setMeta(`life_rhythm:${id}`, JSON.stringify({ enabled: false }));
+    hostResponder = () => {
+      if (mode === "pause") pause();
+      return JSON.stringify({ plan: [{ time: "16:00", actionId: "action:stroll_square", placeId: "lighthouse-square" }] });
+    };
+    const result = await runUnifiedEventDrivenLifeTick(id, opts);
+    expect(result.modelCalls).toBe(1);
+    if (mode === "pause") {
+      expect(store.getDailyPlan(id, "2026-12-18")).toBeNull();
+      store.setMeta(`life_rhythm:${id}`, JSON.stringify({ enabled: true }));
+      closeAllKernelStores();
+      expect(await generateDailyWorldPlan(id, opts)).toMatchObject({ usedModel: false, plan: { source: "fallback" } });
+      expect(hostCalls).toHaveLength(1);
+      return;
+    }
+    const original = store.ensurePresence(id).factToken;
+    store.setMeta(`pending_chat_intent:${id}`, "fixture");
+    hostResponder = () => {
+      if (mode === "s5") {
+        store.setKillSwitch("s5_item_writes", true);
+        return JSON.stringify({ tool: "rest" });
+      }
+      return hostCalls.length === 2 ? JSON.stringify({ tool: "recall", target: "fixture" }) : "not valid";
+    };
+    const tick = await runUnifiedEventDrivenLifeTick(id, opts);
+    expect(tick.tier).toBe("tier3_tool");
+    expect(tick.modelCalls).toBe(mode === "s5" ? 1 : 2);
+    expect(hostCalls.length).toBe(1 + tick.modelCalls);
+    expect(store.ensurePresence(id).factToken).toBe(original);
   });
 
   it("6) syncActorSleepScheduleTransition passes runtime and serializes wake-up generateDailyWorldPlan", async () => {

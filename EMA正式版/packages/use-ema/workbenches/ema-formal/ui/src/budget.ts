@@ -11,6 +11,7 @@ import {
   toErrorMessage,
 } from "./state.js";
 import type { BudgetLedgerEntry, BudgetSummaryData, BudgetSummaryPayload } from "./types.js";
+import { dailyPlanFor, describeDailyPlan, describeLifeRhythm, lifeRequests } from "./life-display.js";
 
 const USD_TO_RMB = 7.25;
 
@@ -32,7 +33,8 @@ const CATEGORY_COLORS: Record<string, string> = {
   image_gen_object: "#ec4899",
   image_gen_action: "#f97316",
   image_gen_manual: "#a855f7",
-  image_gen_journal: "#f43f5e",
+  image_gen_moment: "#f43f5e",
+  image_gen_journal: "#94a3b8",
 };
 
 function getCategoryColor(category: string): string {
@@ -88,7 +90,8 @@ export const BUDGET_CATEGORY_LABELS: Record<string, string> = {
   image_gen_object: "新物品贴图",
   image_gen_action: "新动作贴图",
   image_gen_manual: "状态贴图补绘",
-  image_gen_journal: "每日手账配图",
+  image_gen_moment: "朋友圈配图",
+  image_gen_journal: "历史配图",
 };
 
 function humanizeLedgerTitle(entry: BudgetLedgerEntry): string {
@@ -311,19 +314,25 @@ export function markBudgetDirty(dirty: boolean): void {
   }
 }
 
+const summaryRequests = lifeRequests();
+
+export function clearLifeRhythmSummary(): void {
+  summaryRequests.invalidate();
+  const metaEl = document.getElementById("life-rhythm-meta");
+  if (metaEl) metaEl.textContent = state.loadingPersonaId ? "切换中…" : "待读取";
+  for (const id of ["life-rhythm-grid", "life-recent-ticks"]) {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = "";
+  }
+}
+
 export async function loadLifeRhythmSummary(): Promise<void> {
+  clearLifeRhythmSummary();
   const metaEl = document.getElementById("life-rhythm-meta");
   const gridEl = document.getElementById("life-rhythm-grid");
   const ticksEl = document.getElementById("life-recent-ticks");
-  if (!gridEl) return;
-  const pid = state.currentId;
-  const seq = state.personaRequestSeq;
-  gridEl.innerHTML = "";
-  if (ticksEl) ticksEl.innerHTML = "";
-  if (!pid) {
-    if (metaEl) metaEl.textContent = "暂未启用";
-    return;
-  }
+  const { pid, current } = summaryRequests.begin();
+  if (!gridEl || !current()) return;
   if (metaEl) metaEl.textContent = "读取中…";
   try {
     const q = `id=${encodeURIComponent(pid)}`;
@@ -341,7 +350,7 @@ export async function loadLifeRhythmSummary(): Promise<void> {
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null),
     ]);
-    if (seq !== state.personaRequestSeq || pid !== state.currentId) return;
+    if (!current()) return;
     if (!sleepRes && !rhythmRes && !planRes) {
       if (metaEl) metaEl.textContent = "生活状态暂不可用";
       return;
@@ -350,7 +359,7 @@ export async function loadLifeRhythmSummary(): Promise<void> {
     const p = activityRes?.personas?.[pid] ?? null;
     if (metaEl) {
       const metaParts: string[] = [
-        p?.pinnedRoute?.label ? `所在群聊：${p.pinnedRoute.label}` : "三层事件驱动模式",
+        p?.pinnedRoute?.label ? `所在群聊：${p.pinnedRoute.label}` : "三层生活引擎",
       ];
       if (p && typeof p.personaSentTodayCount === "number") {
         metaParts.push(`今日主动消息 ${p.personaSentTodayCount} / ${p.quietPolicy?.dailyProactiveCap ?? 4}`);
@@ -385,27 +394,15 @@ export async function loadLifeRhythmSummary(): Promise<void> {
           ? "自主节律（随疲劳与心情）"
           : "固定时段覆盖";
 
-    const engineVal = rhythmRes
-      ? rhythmRes.enabled
-        ? "事件驱动运行中"
-        : "已暂停"
-      : "暂无数据";
-
-    const planItems: Array<{ status?: string }> = Array.isArray(planRes?.plan?.items)
-      ? planRes.plan.items
-      : [];
-    const validPlanItems = planItems.filter((item) => item.status !== "rejected");
-    const donePlanCount = validPlanItems.filter((item) => item.status === "completed").length;
-    const dailyPlanVal = !planRes
-      ? "暂无数据"
-      : validPlanItems.length > 0
-        ? `已完成 ${donePlanCount} / 共 ${validPlanItems.length} 项`
-        : "今日暂无规划";
-
+    const rhythm = describeLifeRhythm(rhythmRes, pid);
+    const dailyPlanVal = describeDailyPlan(dailyPlanFor(planRes, pid));
     gridEl.innerHTML = [
       { label: "当前状态", val: currentStateVal },
       { label: "作息方式", val: sleepModeVal },
-      { label: "生活引擎", val: engineVal },
+      { label: "生活引擎", val: rhythm?.status ?? "读取失败" },
+      { label: "文本模型", val: rhythm?.model ?? "暂无数据" },
+      { label: "最近检查", val: rhythm?.last ?? "暂无数据" },
+      { label: "下一次检查", val: rhythm?.next ?? "暂无数据" },
       { label: "今日日程", val: dailyPlanVal },
     ]
       .map(
@@ -450,7 +447,9 @@ export async function loadLifeRhythmSummary(): Promise<void> {
         : `<div class="meta-label">暂无近期动态</div>`;
     }
   } catch {
-    if (seq !== state.personaRequestSeq || pid !== state.currentId) return;
+    if (!current()) return;
+    gridEl.innerHTML = "";
+    if (ticksEl) ticksEl.innerHTML = "";
     if (metaEl) metaEl.textContent = "生活状态暂不可用";
   }
 }

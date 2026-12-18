@@ -14,6 +14,7 @@ import {
   type ModelPricingEstimate,
 } from "@prism-shadow/EverMemoryArchive";
 import { asRecord, assertSafeId, warnNonFatal } from "../shared.js";
+import { getPersonaModelConfig, needsPenguinModel, MODEL_RESELECT_MESSAGE } from "./persona-store.js";
 
 const budgetLedgersByPath = new Map<string, EmaBudgetLedger>();
 const syncedDreamTelemetryOffsetByPath = new Map<string, number>();
@@ -554,6 +555,9 @@ export function createChatSubmission(input: {
   return {
     submit<T>(send: () => Promise<T>): Promise<T> {
       if (reservationId) throw new Error("BUDGET_SUBMISSION_ALREADY_USED");
+      if (needsPenguinModel(provider) || needsPenguinModel(getPersonaModelConfig(personaId, personasDir)?.provider)) {
+        throw new Error(MODEL_RESELECT_MESSAGE);
+      }
       const policy = liveSubmissionPolicy(cfg, personasDir);
       const hold = ledger.reserveProviderSubmission({ attemptKey, provider, model: modelId, world,
         readPolicy: () => liveSubmissionPolicy(cfg, personasDir),
@@ -585,6 +589,10 @@ export function createChatSubmission(input: {
  * A completion has one submission; separate evaluation passes are not free. */
 export function createDreamSubmissionGate(personaId: string, cfg: EmaGlobalConfig, personasDir: string) {
   return (call: { provider?: string; modelId?: string; promptLength: number; dreamStage?: "dream_d0" | "dream_d1" }) => {
+    const selected = getPersonaModelConfig(personaId, personasDir);
+    if (needsPenguinModel(call.provider) || needsPenguinModel(selected?.provider) || needsPenguinModel(selected?.lightProvider)) {
+      throw new Error(MODEL_RESELECT_MESSAGE);
+    }
     const policy = liveSubmissionPolicy(cfg, personasDir);
     const ledger = getOrCreateBudgetLedgerForPersona(personaId, personasDir);
     if (!ledger) throw new Error("BUDGET_LEDGER_UNAVAILABLE_FAIL_CLOSED");

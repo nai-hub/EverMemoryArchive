@@ -89,6 +89,10 @@ import {
   EMA_D0_SUMMARIZER_AGENT_ID,
   ensureMinimalD0EvaluatorAgentSync,
   getPersona,
+  foregroundThinkingOptions,
+  getPersonaModelConfig,
+  needsPenguinModel,
+  MODEL_RESELECT_MESSAGE,
   resolveMinimalD0EvaluatorAppDataDir,
   writeMinimalD0EvaluatorDiskFiles,
 } from "./persona-store.js";
@@ -758,7 +762,7 @@ export async function dispatchWorldDeferElapsedToAgentSession(
         provider,
         modelId,
         approvalMode: "allow-all",
-        thinkingLevel: "low",
+        ...foregroundThinkingOptions(safeId, personasDir),
         title: `${charName} · ${event.world || "world"} 常驻会话`,
       }),
     );
@@ -939,6 +943,9 @@ export async function dispatchWorldIdleWakeupToAgentSession(
 
   const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
   const run = client.runInPersistentSession;
+  if (needsPenguinModel(options?.provider) || needsPenguinModel(getPersonaModelConfig(safeId, personasDir)?.provider)) {
+    throw new Error(MODEL_RESELECT_MESSAGE);
+  }
   const override = options?.provider !== undefined || options?.modelId !== undefined;
   if (!override) assertBoundedTextRunner(run);
   const { provider, modelId } = override ? options : await resolveEffectivePersonaModel(
@@ -1436,6 +1443,9 @@ export function createCompanionMicroDreamCoordinator(options: {
               ).catch(() => evaluatorAgentId);
             }
           }
+        }
+        if (needsPenguinModel(getPersonaModelConfig(safeId, options.personasDir)?.provider)) {
+          throw new Error(MODEL_RESELECT_MESSAGE);
         }
         const light = await resolveEffectivePersonaLightModel(
           safeId,
@@ -2352,7 +2362,7 @@ export async function dispatchWorldInputToAgentSession(
         provider,
         modelId,
         approvalMode: "allow-all",
-        thinkingLevel: "low",
+        ...foregroundThinkingOptions(safeId, personasDir),
         title: `${charName} · ${primaryWorld} 常驻会话`,
         ...(inlineImageUrls.length > 0 ? { images: inlineImageUrls } : {}),
       }),

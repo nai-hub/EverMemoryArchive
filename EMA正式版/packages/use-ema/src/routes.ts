@@ -1,7 +1,6 @@
 import { handleMoments } from "./services/moments.js";
 import {
   checkRequest,
-  contextFor,
   lifeView,
   groupChat,
   LivingError,
@@ -25,7 +24,6 @@ import {
   getOrCreateKernelStore,
   getPersonaModelConfig,
   handleWorkbenchRequest,
-  listAvailableChatModels,
   resolveEmaConfig,
   type UseEmaRuntimeOptions,
   type WorkbenchHost,
@@ -46,15 +44,6 @@ const ASSET_CONTENT_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".txt": "text/plain; charset=utf-8",
 };
-
-const LOCAL_CHAT_MODEL = {
-  provider: "local",
-  modelId: "qwen3-4b-instruct-q4_k_m",
-  displayName: "本地 Qwen3-4B · CUDA",
-  configured: true,
-} as const;
-
-const LOCAL_SHORTCUT_RE = /^(?:\/?(?:状态|帮助)$|(?:请)?记住(?!了?[吗么])[：:，,\s]*.+$)/u;
 
 const BILIBILI_WRITE_ACTION_RE =
   /^\/world\/bilibili\/actions\/(?:comment|dynamic|dm|post|reply|like|danmaku)(?:$|[./])/i;
@@ -374,71 +363,10 @@ export function createEmaFormalRoutes(deps: EmaFormalRoutesDeps = {}): Hono {
         input?.action !== "reset"
       ) {
         const cfg = resolveEmaConfig(deps);
-        const rawMsg =
-          typeof input?.message === "string"
-            ? input.message
-            : typeof input?.text === "string"
-              ? input.text
-              : "";
-        const msg = rawMsg.trim();
-        const requestedProvider =
-          typeof input?.provider === "string" ? input.provider.trim() : "";
-        let configuredProvider = "";
-        let resolvedTargetId: string | null = null;
-        try {
-          resolvedTargetId = resolveTargetPersonaId(
-            typeof input?.id === "string" ? input.id : undefined,
-            cfg.personasDir,
-          );
-          const targetId = resolvedTargetId;
-          if (targetId) {
-            configuredProvider =
-              getPersonaModelConfig(targetId, cfg.personasDir)?.provider?.trim() || "";
-          }
-        } catch {
-          configuredProvider = "";
-        }
-
-        let useLocalPrivate = false;
-        if (deps.chat?.private) {
-          if (LOCAL_SHORTCUT_RE.test(msg)) {
-            useLocalPrivate = true;
-          } else if (configuredProvider === LOCAL_CHAT_MODEL.provider) {
-            useLocalPrivate = true;
-          } else if (configuredProvider) {
-            useLocalPrivate = false;
-          } else if (requestedProvider === LOCAL_CHAT_MODEL.provider) {
-            useLocalPrivate = true;
-          } else {
-            const projectId =
-              (typeof input?.projectId === "string" ? input.projectId.trim() : "") ||
-              "default_project";
-            const available = await listAvailableChatModels(deps, projectId);
-            if (available.models.length === 0) {
-              useLocalPrivate = true;
-            }
-          }
-        }
-
-        if (useLocalPrivate && deps.chat?.private) {
-          const localInput = {
-            ...input,
-            ...(resolvedTargetId && !input?.id ? { id: resolvedTargetId } : {}),
-            ...(msg && typeof input?.message !== "string" ? { message: msg } : {}),
-          };
-          checkRequest(localInput);
-          const context = contextFor(cfg, localInput.id, localInput.requestId);
-          return c.json((await deps.chat.private(localInput, context)) as object);
-        }
-
-        if (
-          configuredProvider &&
-          configuredProvider !== LOCAL_CHAT_MODEL.provider &&
-          input &&
-          typeof input === "object" &&
-          !Array.isArray(input)
-        ) {
-          const { provider: _p, modelId: _m, ...rest } = input as Record<string, unknown>;
+        const target = resolveTargetPersonaId(typeof input?.id === "string" ? input.id : undefined, cfg.personasDir);
+        // The saved route wins over stale model selectors in open workbench tabs.
+        if (target && getPersonaModelConfig(target, cfg.personasDir)?.provider && input && typeof input === "object") {
+          const { provider: _provider, modelId: _model, ...rest } = input;
           forwardBody = rest;
         }
       }
@@ -446,9 +374,9 @@ export function createEmaFormalRoutes(deps: EmaFormalRoutesDeps = {}): Hono {
       return c.json(
         {
           error:
-            e instanceof LivingError || (e instanceof Error && e.constructor.name === "ChatError")
+            e instanceof LivingError
               ? e.message
-              : "暂时无法读取角色或本地模型。",
+              : "暂时无法读取角色或模型设置。",
         },
         400,
       );
@@ -466,95 +394,12 @@ export function createEmaFormalRoutes(deps: EmaFormalRoutesDeps = {}): Hono {
 
     const status = (res.status ?? 200) as 200;
     if (
-      deps.chat?.private &&
-      status === 200 &&
-      c.req.method === "GET" &&
-      res.body &&
-      typeof res.body === "object"
-    ) {
-      if (subPath === "/models") {
-        const bodyObj = res.body as {
-          models?: Array<{ provider?: string; modelId?: string; displayName?: string; configured?: boolean }>;
-          recommended?: unknown;
-          [k: string]: unknown;
-        };
-        const existingModels = Array.isArray(bodyObj.models) ? [...bodyObj.models] : [];
-        const hasLocal = existingModels.some(
-          (m) =>
-            m?.provider === LOCAL_CHAT_MODEL.provider &&
-            m?.modelId === LOCAL_CHAT_MODEL.modelId,
-        );
-        const nextModels = hasLocal
-          ? existingModels
-          : [...existingModels, { ...LOCAL_CHAT_MODEL }];
-        const nextRecommended =
-          existingModels.length === 0 && !bodyObj.recommended
-            ? { ...LOCAL_CHAT_MODEL }
-            : bodyObj.recommended;
-        return c.json({
-          ...bodyObj,
-          models: nextModels,
-          recommended: nextRecommended,
-        });
-      }
-      if (subPath === "/persona/model") {
-        const bodyObj = res.body as {
-          personaId?: string;
-          model?: { provider?: string; modelId?: string; source?: string };
-          available?: {
-            models?: Array<{ provider?: string; modelId?: string; displayName?: string; configured?: boolean }>;
-            recommended?: unknown;
-            [k: string]: unknown;
-          };
-          [k: string]: unknown;
-        };
-        const available =
-          bodyObj.available && typeof bodyObj.available === "object"
-            ? { ...bodyObj.available }
-            : {};
-        const existingModels = Array.isArray(available.models) ? [...available.models] : [];
-        const hasLocal = existingModels.some(
-          (m) =>
-            m?.provider === LOCAL_CHAT_MODEL.provider &&
-            m?.modelId === LOCAL_CHAT_MODEL.modelId,
-        );
-        available.models = hasLocal
-          ? existingModels
-          : [...existingModels, { ...LOCAL_CHAT_MODEL }];
-        if (existingModels.length === 0 && !available.recommended) {
-          available.recommended = { ...LOCAL_CHAT_MODEL };
-        }
-        let nextModel = bodyObj.model;
-        if (typeof bodyObj.personaId === "string" && bodyObj.personaId.trim()) {
-          try {
-            const cfg = resolveEmaConfig(deps);
-            const configured = getPersonaModelConfig(bodyObj.personaId, cfg.personasDir);
-            if (configured?.provider === LOCAL_CHAT_MODEL.provider && configured.modelId) {
-              nextModel = {
-                provider: LOCAL_CHAT_MODEL.provider,
-                modelId: configured.modelId,
-                source: "configured",
-              };
-            }
-          } catch {
-            // ignore
-          }
-        }
-        return c.json({
-          ...bodyObj,
-          model: nextModel,
-          available,
-        });
-      }
-    }
-    if (
       status < 300 &&
       c.req.method === "POST" &&
       [
         "/persona/create",
         "/persona/import",
         "/kernel/actor-enabled",
-        "/kernel/life-rhythm",
       ].includes(subPath)
     )
       deps.onRosterChange?.();

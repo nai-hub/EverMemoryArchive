@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureEmaGlobalConfig } from "@prism-shadow/EverMemoryArchive";
 import { createEmaFormalRoutes } from "../src/routes.js";
 import { closeAllBudgetLedgers } from "../src/services/budget-ledger.js";
@@ -14,6 +14,7 @@ describe("Local-Day Proactive Share, Auto QQ Route, and Frequent Autonomous Life
   const tempRoots: string[] = [];
 
   afterEach(() => {
+    vi.useRealTimers();
     closeAllKernelStores();
     closeAllBudgetLedgers();
     for (const dir of tempRoots.splice(0)) {
@@ -79,6 +80,8 @@ describe("Local-Day Proactive Share, Auto QQ Route, and Frequent Autonomous Life
   });
 
   it("auto-binds QQ C2C route with 20-45m organic wake band and supports frequent life-rhythm steps & forced manual share", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.parse("2026-12-18T10:00:00+08:00"));
     const { globalCfg, app } = setupApp();
     await reqJson(app, "POST", "/persona/create", {
       id: "atori",
@@ -122,6 +125,15 @@ describe("Local-Day Proactive Share, Auto QQ Route, and Frequent Autonomous Life
     expect(snap!.status.minWakeMinutes).toBe(20);
     expect(snap!.status.maxWakeMinutes).toBe(45);
 
+    const kernel = getOrCreateKernelStore(globalCfg);
+    kernel.setKillSwitch("s5_reality_projection", false);
+    kernel.setKillSwitch("s5_item_writes", false);
+    // A free-life tick can choose rest, which deliberately emits no event. Use a
+    // due action with an observable receipt as the share source, independent of the clock.
+    await generateDailyWorldPlan("atori", {
+      globalCfg, personasDir: globalCfg.personasDir,
+      explicitItems: [{ time: "09:55", placeId: "home-living-room", actionId: "action:brew_tea" }],
+    });
     // Life rhythm endpoint: configure 2-4 min & triggerNow executes 0-LLM world step
     const lifeRes = await reqJson(app, "POST", "/kernel/life-rhythm", {
       id: "atori",
@@ -133,7 +145,7 @@ describe("Local-Day Proactive Share, Auto QQ Route, and Frequent Autonomous Life
     expect(lifeRes.status).toBe(200);
     expect(lifeRes.data.minIntervalMinutes).toBe(2);
     expect(lifeRes.data.maxIntervalMinutes).toBe(4);
-    expect(lifeRes.data.stepResult.ok).toBe(true);
+    expect(lifeRes.data.stepResult).toMatchObject({ ok: true, tier: "tier2_scheduled", modelCalls: 0 });
     expect(lifeRes.data.snapshot.recentEvents.length).toBeGreaterThanOrEqual(1);
 
     // Forced manual proactive-share must succeed even without pre-existing candidates or on repeat shadow checks

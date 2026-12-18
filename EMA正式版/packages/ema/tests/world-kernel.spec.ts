@@ -896,93 +896,7 @@ describe("EMA 正式版 Deterministic World-Actor-Kernel", () => {
     }
   });
 
-  it("supports daily_journals migration, atomic claimDailyJournalExecution lock, complete/fail, and daily idempotency", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ema-journal-kernel-"));
-    const dbPath = path.join(tmpDir, "world-kernel.sqlite");
-    try {
-      const store1 = new EmaBetaWorldKernelStore(dbPath);
-      const t0 = 1_700_000_000_000;
-
-      // 1. Upsert initial schedule
-      const planned = store1.upsertDailyJournalSchedule("atori", "2026-12-11", 1235, "evening_auto", t0);
-      expect(planned.status).toBe("planned");
-      expect(planned.scheduledMinute).toBe(1235);
-
-      // Update schedule while still planned
-      const rescheduled = store1.upsertDailyJournalSchedule("atori", "2026-12-11", 1260, "user_rescheduled", t0 + 1000);
-      expect(rescheduled.scheduledMinute).toBe(1260);
-      expect(rescheduled.reason).toBe("user_rescheduled");
-
-      // 2. Claim execution atomically -> generating
-      const c1 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 2000);
-      expect(c1.claimed).toBe(true);
-      expect(c1.record?.status).toBe("generating");
-
-      // Concurrent claim within 10 minutes is rejected with already_generating
-      const c2 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 2000 + 60_000);
-      expect(c2.claimed).toBe(false);
-      expect(c2.reason).toBe("already_generating");
-
-      // Schedule update cannot overwrite generating state
-      const noOverwrite = store1.upsertDailyJournalSchedule("atori", "2026-12-11", 1300, "ignored", t0 + 70_000);
-      expect(noOverwrite.scheduledMinute).toBe(1260);
-      expect(noOverwrite.status).toBe("generating");
-
-      // Stale generating lock (> 10 minutes) can be reclaimed, and failDailyJournal records skipped/failed
-      const c3 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 2000 + 11 * 60_000);
-      expect(c3.claimed).toBe(true);
-
-      const skipped = store1.failDailyJournal("atori", "2026-12-11", "skipped", "image_gen_daily_cap_reached", {
-        title: "今日小记",
-      });
-      expect(skipped?.status).toBe("skipped");
-      expect(skipped?.reason).toBe("image_gen_daily_cap_reached");
-
-      // Re-claim after skipped -> allowed -> completeDailyJournal
-      const c4 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 800_000);
-      expect(c4.claimed).toBe(true);
-      const hints: KernelInvalidationHint[] = [];
-      store1.onInvalidate((h) => hints.push(h));
-
-      const delivered = store1.completeDailyJournal("atori", "2026-12-11", {
-        title: "窗台绿植的新芽",
-        storyText: "今天给窗台上的绿植浇水时发现又冒出了嫩绿的新芽，晚上顺手画成了手账。",
-        imagePrompt: "warm cozy japanese journal illustration",
-        imageFile: "2026-12-11.png",
-        costUsd: 0.02,
-        channelId: "qqbot:c2c:U1",
-        messageId: "msg_123",
-        sourceSummary: "事件1条",
-        deliveredAtMs: t0 + 810_000,
-      });
-      expect(delivered?.status).toBe("delivered");
-      expect(delivered?.imageFile).toBe("2026-12-11.png");
-      expect(delivered?.deliveredAtMs).toBe(t0 + 810_000);
-      expect(hints.some((h) => h.reason === "daily_journal_delivered")).toBe(true);
-
-      // Once delivered, neither claim nor failDailyJournal nor schedule update can overwrite
-      const c5 = store1.claimDailyJournalExecution("atori", "2026-12-11", t0 + 900_000);
-      expect(c5.claimed).toBe(false);
-      expect(c5.reason).toBe("already_delivered_today");
-      const failAfter = store1.failDailyJournal("atori", "2026-12-11", "failed", "should_not_overwrite");
-      expect(failAfter?.status).toBe("delivered");
-
-      // Earlier day entry for listDailyJournals ordering
-      store1.upsertDailyJournalSchedule("atori", "2026-12-10", 1215, "prev", t0 - 86_400_000);
-      store1.close();
-
-      // Reopen DB to verify migration idempotency and persistence
-      const store2 = new EmaBetaWorldKernelStore(dbPath);
-      const list = store2.listDailyJournals("atori", 14);
-      expect(list.map((j) => j.dayDate)).toEqual(["2026-12-11", "2026-12-10"]);
-      expect(store2.getDailyJournal("atori", "2026-12-11")?.title).toBe("窗台绿植的新芽");
-      store2.close();
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("applies shared daily caps before journal execution and retains its independent task cap", () => {
+  it("applies shared daily caps before moment execution and retains its independent task cap", () => {
     const store = new EmaBetaWorldKernelStore(":memory:");
     try {
       // Exhaust all 6 actor daily textAttempts via daytime autonomous_life + proactive_candidate
@@ -1020,27 +934,27 @@ describe("EMA 正式版 Deterministic World-Actor-Kernel", () => {
       expect(blockedPro.allowed).toBe(false);
       expect(blockedPro.reasonCode).toBe("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
 
-      // Journals may not exceed a full actor or world day.
-      const journalRes = store.tryConsumeTaskBudget({
-        naturalKey: "daily-journal:atori:2026-12-11",
-        taskType: "daily_journal",
+      // Moments may not exceed a full actor or world day.
+      const momentRes = store.tryConsumeTaskBudget({
+        naturalKey: "moments:atori:2026-12-11",
+        taskType: "daily_moment",
         personaId: "atori",
         dayDate: day,
         activeActorsCount: 1,
         delta: { textAttempts: 1, inputTokens: 1400, outputTokens: 320, contextItems: 1, costUsd: 0.015 },
       });
-      expect(journalRes.allowed).toBe(false);
-      expect(journalRes.reasonCode).toBe("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
-      expect(journalRes.actorDaily?.inputTokens).toBe(6000);
-      expect(journalRes.actorDaily?.outputTokens).toBe(1200);
-      expect(journalRes.actorDaily?.costUsd).toBeCloseTo(0.03, 6);
-      const nextJournal = () => store.tryConsumeTaskBudget({
-        naturalKey: "daily-journal:atori:2026-12-12", taskType: "daily_journal", personaId: "atori",
+      expect(momentRes.allowed).toBe(false);
+      expect(momentRes.reasonCode).toBe("ACTOR_DAILY_BUDGET_EXCEEDED:textAttempts");
+      expect(momentRes.actorDaily?.inputTokens).toBe(6000);
+      expect(momentRes.actorDaily?.outputTokens).toBe(1200);
+      expect(momentRes.actorDaily?.costUsd).toBeCloseTo(0.03, 6);
+      const nextMoment = () => store.tryConsumeTaskBudget({
+        naturalKey: "moments:atori:2026-12-12", taskType: "daily_moment", personaId: "atori",
         dayDate: "2026-12-12", activeActorsCount: 1, delta: { textAttempts: 1 },
       });
-      expect(nextJournal().allowed).toBe(true);
-      expect(nextJournal().allowed).toBe(true);
-      expect(nextJournal()).toMatchObject({ allowed:false, reasonCode:"TASK_BUDGET_EXCEEDED:textAttempts" });
+      expect(nextMoment().allowed).toBe(true);
+      expect(nextMoment().allowed).toBe(true);
+      expect(nextMoment()).toMatchObject({ allowed:false, reasonCode:"TASK_BUDGET_EXCEEDED:textAttempts" });
     } finally {
       store.close();
     }

@@ -22,7 +22,6 @@ import {
   validateQuietPolicyConfig,
   type BudgetAuthorizationDecision,
   type CompanionCognitiveState,
-  type DailyJournalRecord,
   type EmaMicroDreamCoordinator,
   type QuietPolicyConfig,
   type AllowedTransition,
@@ -85,7 +84,7 @@ import {
 } from "./chat-session.js";
 import { resolveEffectivePersonaLightModel, resolvePenguinServerConnection } from "./model-catalog.js";
 import { recallPersona } from "./cognition.js";
-import { getPersona, getPersonaModelConfig, listPersonas } from "./persona-store.js";
+import { getPersona, getPersonaModelConfig, listPersonas, needsPenguinModel, MODEL_RESELECT_MESSAGE } from "./persona-store.js";
 import {
   applyReadingChoice,
   readingView,
@@ -98,7 +97,6 @@ import {
   readStoredSleepScheduleOverride,
   runSerializedPersonaTurn,
 } from "./world-dispatch.js";
-import { generateJournalIllustration } from "./world-asset-gen.js";
 
 export interface AutonomousWorldChoiceInput {
   actionId: string;
@@ -644,6 +642,7 @@ export async function runBudgetedAutonomousText<T extends AutonomousTextResult>(
   world: string;
   route: ReturnType<typeof autonomousTextRoute>;
   fence: TextFence;
+  onSubmit?: () => void;
 }, execute: (gate: TextSubmission) => Promise<T>): Promise<T> {
   const { safeId, personasDir, effectiveCfg, naturalKey, summary, world, route } = options;
   const { provider, modelId, maxInputTokens, maxOutputTokens, costMicros } = route;
@@ -680,6 +679,7 @@ export async function runBudgetedAutonomousText<T extends AutonomousTextResult>(
         throw new Error("BUDGET_POLICY_CHANGED_FAIL_CLOSED");
       }
       submitted = true;
+      options.onSubmit?.();
       return send();
     }),
   };
@@ -708,17 +708,18 @@ export async function runBudgetedAutonomousText<T extends AutonomousTextResult>(
 }
 
 async function runHostPrompt(
-  run: NonNullable<WorkbenchHost["run"]>,
+  run: NonNullable<ReturnType<typeof createBoundedTextHost>>["run"],
   host: WorkbenchHost,
   agentId: string,
   prompt: string,
   gate: TextSubmission,
+  beforeDispatch?: () => void,
 ): Promise<AutonomousTextResult> {
   if (!host.createSession || !host.sessionResult) {
     throw new Error("WorkbenchHost does not support session execution.");
   }
   const created = await host.createSession({ agentId });
-  await gate.submit(() => run.call(host, created.sessionId, [{ text: prompt }]));
+  await gate.submit(() => run.call(host, created.sessionId, [{ text: prompt }], beforeDispatch));
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
     const res = await host.sessionResult(created.sessionId);
@@ -740,20 +741,24 @@ async function prepareActorText(safeId: string, personasDir: string, options: {
   provider?: string; modelId?: string; projectId?: string;
 }) {
   const { runtime, projectId = "default_project" } = options;
-  const host = createBoundedTextHost(runtime?.boundedText && {
+  const configured = getPersonaModelConfig(safeId, personasDir);
+  if (needsPenguinModel(configured?.provider) || needsPenguinModel(configured?.lightProvider) || needsPenguinModel(options.provider)) {
+    throw new Error(MODEL_RESELECT_MESSAGE);
+  }
+  const bounded = createBoundedTextHost(runtime?.boundedText && {
     enabled: runtime.boundedText.enabled, personaId: safeId, endpoint: runtime.boundedText.endpoint,
-  }) ?? options.host;
+  });
+  const host = bounded ?? options.host;
   const override = options.provider !== undefined || options.modelId !== undefined;
   if (host) {
     const run = host.run;
     if (!host.createSession || !run || !host.sessionResult) throw new Error("BUDGET_UNSUPPORTED_HOST_FAIL_CLOSED");
-    const configured = getPersonaModelConfig(safeId, personasDir);
     const route = autonomousTextRoute(run,
       override ? options.provider : configured?.lightProvider,
       override ? options.modelId : configured?.lightModelId,
       true,
     );
-    return { kind: "host" as const, route, host, run };
+    return { kind: "host" as const, route, host, run, bounded: !!bounded };
   }
   const { baseUrl, token } = resolvePenguinServerConnection(runtime?.dataRoot ?? getDataRootOverride() ?? undefined);
   const client = new PenguinServerLLMClient({ baseUrl, token, projectId });
@@ -785,15 +790,18 @@ async function invokeActorSessionText(options: {
   budgetSummary: string;
   prepared: PreparedText;
   fence: TextFence;
+  onSubmit?: () => void;
 }): Promise<{ text: string; provider?: string; modelId?: string }> {
   const { safeId, charName, personasDir, effectiveCfg, runtime, projectId = "default_project",
     prompt, sessionTitle, naturalKey, budgetSummary, prepared, fence } = options;
   const chat = getPersonaChatState(safeId, personasDir);
   const { route } = prepared;
-  const budget = { safeId, personasDir, effectiveCfg, naturalKey, summary: budgetSummary, world: "qqbot", route, fence };
+  const budget = { safeId, personasDir, effectiveCfg, naturalKey, summary: budgetSummary, world: "qqbot", route, fence, onSubmit: options.onSubmit };
   if (prepared.kind === "host") {
-    const result = await runBudgetedAutonomousText(budget, gate =>
-      runHostPrompt(prepared.run, prepared.host, chat.agentId, prompt, gate));
+    // A bounded transport performs final local validation inside gate.submit;
+    // mark provider usage in that transport only after those checks pass.
+    const result = await runBudgetedAutonomousText(prepared.bounded ? { ...budget, onSubmit: undefined } : budget, gate =>
+      runHostPrompt(prepared.run, prepared.host, chat.agentId, prompt, gate, prepared.bounded ? options.onSubmit : undefined));
     return { text: result.text || "", provider: route.provider, modelId: route.modelId };
   }
   return runBudgetedAutonomousText(budget, async gate => {
@@ -893,7 +901,7 @@ const OBJECT_NATURAL_NOTES: Record<string, string[]> = {
   "obj:window-plant": ["给窗台绿植浇了一点清水，叶片显得很精神。", "轻轻擦拭了窗台绿植的叶子，查看了一下土壤湿度。"],
   "obj:piano": ["打开琴盖轻轻弹了一小段温柔的旋律。", "仔细擦了擦旧钢琴的黑白琴键。"],
   "obj:short-story-book": ["翻开书桌上的短篇小说集读了新的一章。", "给短篇集换了个舒服的书签位置。"],
-  "obj:journal-book": ["翻开牛皮纸手账本记下了一句随想。", "整理了一下手账本里的零碎便签。"],
+  "obj:journal-book": ["翻开牛皮纸笔记本记下了一句随想。", "整理了一下笔记本里的零碎便签。"],
   "obj:desk-lamp": ["调节了一下台灯角度，让桌面光线更柔和。"],
   "obj:tea-set": ["把陶瓷茶具烫洗温热，泡了一壶清香的热茶。"],
   "obj:dessert-plate": ["往小点心盘里摆了几块小饼干。"],
@@ -1158,26 +1166,102 @@ function safeReadPendingActionCommitments(
   }
 }
 
-function safeReadFulfilledActionCommitments(
+// A wake-up may resume one previously deferred receipt, never an arbitrary
+// fulfilled loop. Inspect IDs only; do not load other conversations' text.
+function findDeferredQQCommitmentId(
   personaId: string,
   personasDir: string,
-): OpenLoopRecord[] {
+  isDeferred: (id: string) => boolean,
+): string | undefined {
   const dbPath = path.join(personasDir, personaId, "activities.sqlite");
+  if (!fs.existsSync(dbPath)) return;
+  let db: DatabaseSync | undefined;
   try {
-    const activeStore = getActiveActivityScheduler(personaId)?.store;
-    if (activeStore) {
-      return activeStore.listActionCommitments({
-        onlyFulfilled: true,
-        statuses: ["open", "followed_up"],
-        limit: 10,
-      });
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare(`SELECT id FROM open_loops
+      WHERE loop_kind = 'action_commitment' AND status IN ('open', 'followed_up')
+        AND world = 'qqbot' AND channel_id GLOB 'qqbot:c2c:?*' AND scope = channel_id
+        AND notify_on_complete = 1 AND fulfilled_at_ms IS NOT NULL
+      ORDER BY fulfilled_at_ms, id LIMIT 100`).iterate();
+    for (const row of rows) {
+      if (typeof row.id === "string" && isDeferred(row.id)) return row.id;
     }
-    return readActivityCommitmentsSnapshot(dbPath, { limit: 100 })
-      .filter((c) => c.fulfilledAtMs !== null)
-      .slice(0, 10);
   } catch (err) {
-    warnNonFatal("proactive-share:read-fulfilled-commitments", err);
-    return [];
+    warnNonFatal("proactive-share:read-deferred-ids", err);
+  } finally {
+    db?.close();
+  }
+  return undefined;
+}
+
+// A receipt's event may also appear in the ordinary life manifest or a
+// highlight. Only inspect IDs, never the private text of those commitments.
+function privateCommitmentEventIds(personasDir: string, personaId: string, ids: string[]): Set<string> {
+  const dbPath = path.join(personasDir, personaId, "activities.sqlite");
+  if (!ids.length || !fs.existsSync(dbPath)) return new Set();
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare(`SELECT DISTINCT fulfilled_event_id FROM open_loops
+      WHERE loop_kind = 'action_commitment' AND fulfilled_event_id IN (${ids.map(() => "?").join(",")})`)
+      .all(...ids);
+    return new Set(rows.map(row => String(row.fulfilled_event_id)));
+  } catch (err) {
+    warnNonFatal("proactive-share:check-private-events", err);
+    return new Set(ids);
+  } finally {
+    db?.close();
+  }
+}
+
+function safeReadFulfilledActionCommitment(
+  personaId: string,
+  personasDir: string,
+  loopId: string,
+): OpenLoopRecord | null {
+  if (!loopId || (!getActiveActivityScheduler(personaId) &&
+      !fs.existsSync(path.join(personasDir, personaId, "activities.sqlite")))) return null;
+  try {
+    const loop = withPersonaActivityStore(personaId, personasDir, store => store.getOpenLoop(loopId));
+    if (!loop || loop.loopKind !== "action_commitment" || !loop.notifyOnComplete ||
+        loop.fulfilledAtMs == null || (loop.status !== "open" && loop.status !== "followed_up") ||
+        loop.verificationStatus === "blocked" || loop.verificationStatus === "unverifiable_legacy" ||
+        loop.world !== "qqbot" || !/^qqbot:c2c:[a-zA-Z0-9_-]+$/.test(loop.channelId) ||
+        loop.scope !== loop.channelId) return null;
+    return loop;
+  } catch (err) {
+    warnNonFatal("proactive-share:read-fulfilled-commitment", err);
+    return null;
+  }
+}
+
+// QQ openids are account-local. Pin the owner and account store by value, not
+// just by hub identity (a legacy hub may survive a binding change).
+function commitmentQQBinding(
+  personaId: string,
+  cfg: EmaGlobalConfig,
+  loop: OpenLoopRecord,
+): string | null {
+  const qq = cfg.world.qqbot;
+  if (!qq?.appId?.trim() || !qq.dbPath || !fs.existsSync(qq.dbPath)) return null;
+  const openId = loop.channelId.slice("qqbot:c2c:".length);
+  const owner = qq.personaByOpenId?.[loop.channelId] || qq.personaByOpenId?.[openId] ||
+    qq.defaultPersona || cfg.world.bindings?.qqbot;
+  if (owner !== personaId) return null;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(qq.dbPath, { readOnly: true });
+    if (!db.prepare(`SELECT 1 FROM channels WHERE world_id = 'qqbot' AND kind = 'c2c' AND channel_id = ?`)
+      .get(loop.channelId)) return null;
+    return crypto.createHash("sha256").update(JSON.stringify([
+      personaId, cfg.configPath, qq.appId, qq.sandbox, qq.dbPath,
+      loop.world, loop.channelId, loop.scope, loop.id, loop.fulfilledAtMs, loop.fulfilledEventId,
+    ])).digest("hex");
+  } catch (err) {
+    warnNonFatal("proactive-share:check-qq-binding", err);
+    return null;
+  } finally {
+    db?.close();
   }
 }
 
@@ -1868,48 +1952,30 @@ function parseTimeToMinute(raw: unknown, fallbackMinute: number): number {
   return fallbackMinute;
 }
 
-function buildFallbackDailyPlanItems(
-  store: ReturnType<typeof getOrCreateKernelStore>,
-  quietEndMin: number,
-  quietStartMin: number,
-  personaId?: string,
-  pendingCommitments: ReadonlyArray<OpenLoopRecord> = [],
-): RawPlanDraftItem[] {
-  const startBase = Math.max(quietEndMin + 30, 8 * 60);
-  const endBound = quietStartMin > startBase ? quietStartMin - 30 : 22 * 60;
-  const slots = [
-    { offset: 0, placeId: "kitchen", actionId: "action:brew_tea", note: "清晨起床先泡一杯暖胃热茶，开启美好一天" },
-    { offset: 90, placeId: "study-desk", actionId: "action:journal", note: "坐在书桌前在牛皮纸手账本上记录今日想法" },
-    { offset: 180, placeId: "home-living-room", actionId: "interact:obj:window-plant", note: "给客厅窗台的绿植浇水松土" },
-    { offset: 300, placeId: "lighthouse-square", actionId: "interact:obj:lighthouse-vane", note: "下午去灯塔广场散散步，抬头看看夜光风向标" },
-    { offset: 420, placeId: "bookshop", actionId: "interact:obj:new-books-shelf", note: "逛逛街角书店的新书展示台，挑几本想读的短篇" },
-    { offset: 570, placeId: "home-living-room", actionId: "interact:obj:piano", note: "傍晚回家在客厅弹一会旧钢琴放松" },
-    { offset: 720, placeId: "balcony", actionId: "interact:obj:rattan-chair", note: "晚风微凉，坐在阳台藤椅上歇息片刻" },
-  ];
-  const places = store.listPlaces(personaId ? { personaId } : undefined);
-  const publicIds = new Set(places.map((pl) => pl.placeId));
-  const baseItems: RawPlanDraftItem[] = slots
-    .filter((it) => publicIds.has(it.placeId))
-    .map((it) => ({
-      scheduledMinute: Math.min(endBound, startBase + it.offset),
-      placeId: it.placeId,
-      actionId: it.actionId,
-      note: it.note,
-    }));
-  if (!personaId || pendingCommitments.length === 0) {
-    return baseItems;
+/** Capability check only. A live connection is not proof of enforceable cost limits. */
+export function getLifeTextCapability(
+  personaId: string, globalCfg: EmaGlobalConfig, runtime?: UseEmaRuntimeOptions,
+): { available: boolean; reason: string } {
+  try {
+    if (!liveSubmissionPolicy(globalCfg, globalCfg.personasDir).modelCallsEnabled) {
+      return { available: false, reason: "MODEL_CALLS_DISABLED" };
+    }
+    const transport = runtime?.boundedText;
+    const candidate = createBoundedTextHost(transport && {
+      enabled: transport.enabled, personaId, endpoint: transport.endpoint,
+    });
+    if (!candidate?.run || !candidate.createSession || !candidate.sessionResult) {
+      return { available: false, reason: "BOUNDED_TEXT_UNAVAILABLE" };
+    }
+    const selected = getPersonaModelConfig(personaId, globalCfg.personasDir);
+    if (needsPenguinModel(selected?.provider) || needsPenguinModel(selected?.lightProvider)) {
+      return { available: false, reason: "MODEL_RESELECTION_REQUIRED" };
+    }
+    autonomousTextRoute(candidate.run, selected?.lightProvider, selected?.lightModelId, true);
+    return { available: true, reason: "BOUNDED_TEXT_AVAILABLE" };
+  } catch {
+    return { available: false, reason: "BOUNDED_TEXT_NOT_AUTHORIZED" };
   }
-  return ensurePendingCommitmentsInPlanItems({
-    store,
-    personaId,
-    items: baseItems,
-    pendingCommitments,
-    quietEndMin,
-    quietStartMin,
-    places,
-    objects: store.listObjects(undefined, { personaId }),
-    customActions: store.listCustomActions(),
-  });
 }
 
 export async function generateDailyWorldPlan(
@@ -1921,6 +1987,8 @@ export async function generateDailyWorldPlan(
     host?: WorkbenchHost;
     nowMs?: number;
     force?: boolean;
+    hasAvailableModel?: boolean;
+    requireActiveEngine?: boolean;
     explicitItems?: Array<{
       scheduledMinute?: number;
       time?: string;
@@ -1951,7 +2019,7 @@ export async function generateDailyWorldPlan(
 
   const sleepPolicy = resolveEffectivePersonaSleepPolicy(safeId, options.globalCfg);
   const dayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
-  if (!options.force) {
+  if (!options.force || !options.explicitItems) {
     const existing = store.getDailyPlan(safeId, dayDate);
     if (existing) {
       return { ok: true, reason: "already_planned", usedModel: false, plan: existing };
@@ -1983,16 +2051,14 @@ export async function generateDailyWorldPlan(
         model: "explicit-test",
         replace: options.force,
       });
-      resolveOrPlanDailyJournalTime(safeId, { globalCfg: options.globalCfg, nowMs });
       return { ok: true, reason: "planned_explicit", usedModel: false, plan };
     }
 
     const personaDir = path.join(options.personasDir, safeId);
     const pendingCommitments = safeReadPendingActionCommitments(safeId, options.personasDir, dayDate);
-    const memoryContext = readMorningPlanMemoryContext(personaDir);
 
-    const existingPlanRevision = store.getDailyPlan(safeId, dayDate)?.revision ?? 0;
-    const naturalKey = `daily-plan:${safeId}:${dayDate}:v${existingPlanRevision}`;
+    // Ordinary generation is create-only, even when an older caller sends force.
+    const naturalKey = `daily-plan:${safeId}:${dayDate}:v0`;
     const places = store.listPlaces({ personaId: safeId });
     const objects = store.listObjects(undefined, { personaId: safeId });
     const customActions = store.listCustomActions();
@@ -2002,194 +2068,269 @@ export async function generateDailyWorldPlan(
       persona?.parsed?.persona?.persona?.name ||
       safeId;
     const snap = store.getSnapshot(safeId);
-
-    const recentWindowMs = 48 * 3600_000;
-    const recentlyUnlockedPlaceIds = new Set<string>();
-    const olderUnlockedPlaceIds = new Set<string>();
-    for (const evt of snap.recentEvents) {
-      if (evt.kind === "place_unlocked") {
-        if (nowMs - evt.occurredAt <= recentWindowMs) {
-          recentlyUnlockedPlaceIds.add(evt.locationId);
-        } else {
-          olderUnlockedPlaceIds.add(evt.locationId);
-        }
-      }
+    const canPlan = options.hasAvailableModel !== false &&
+      getLifeTextCapability(safeId, options.globalCfg, options.runtime).available;
+    // A losing process must never persist a fallback while the winner is still thinking.
+    const attempt = store.tryAcquireExecution(naturalKey, 1, 120_000);
+    // Crash recovery is local-only. Never bump the provider attempt ceiling or
+    // race an active writer. The recovery key cannot authorize an LLM plan.
+    // ALREADY_COMPLETED may describe a response consumed before the plan was
+    // persisted. A missing row is recoverable, but never by a second model call.
+    const recover = !attempt.admitted && (attempt.reasonCode === "ATTEMPT_BUDGET_EXHAUSTED" ||
+      attempt.reasonCode === "ALREADY_COMPLETED" || attempt.reasonCode === "QUARANTINED_DELIVERY_UNKNOWN");
+    const leaseKey = recover ? `daily-plan:${safeId}:${dayDate}:local` : naturalKey;
+    const lease = recover ? store.tryAcquireExecution(leaseKey, 3, 120_000) : attempt;
+    if (!lease.admitted || !lease.tokenId) {
+      const existing = store.getDailyPlan(safeId, dayDate);
+      const reason = recover && lease.reasonCode === "ATTEMPT_BUDGET_EXHAUSTED"
+        ? "LOCAL_RECOVERY_EXHAUSTED" : lease.reasonCode;
+      return { ok: Boolean(existing), reason: existing ? "already_planned" : reason, usedModel: false, plan: existing };
     }
-    for (const ep of snap.explorationProgress ?? []) {
-      if (ep.unlockedAt !== null) {
-        if (nowMs - ep.unlockedAt <= recentWindowMs) {
-          recentlyUnlockedPlaceIds.add(ep.targetId);
-        } else {
-          olderUnlockedPlaceIds.add(ep.targetId);
-        }
-      }
-    }
-    const isRecentlyUnlockedPlace = (pl: (typeof places)[number]): boolean => {
-      if (recentlyUnlockedPlaceIds.has(pl.placeId)) return true;
-      if (
-        pl.discoveredBy === safeId &&
-        pl.scope !== "residence" &&
-        !olderUnlockedPlaceIds.has(pl.placeId)
-      ) {
-        return true;
-      }
-      return false;
+    const planToken = lease.tokenId;
+    const guard = { expectedRevision: 0, leaseTokenId: planToken };
+    const startedAt = Date.now();
+    const stillCurrent = () => {
+      const localNow = getLocalTimeParts(nowMs + (Date.now() - startedAt), sleepPolicy.timeZone);
+      const current = store.ensurePresence(safeId);
+      return localNow.localTimeText.slice(0, 10) === dayDate && !fs.existsSync(disabledMarker) &&
+        current.enabled && current.runtimeGeneration === presence.runtimeGeneration &&
+        current.authorityEpoch === presence.authorityEpoch && !store.isKillSwitchDisabled("autonomous_cycle") &&
+        (!options.requireActiveEngine || (current.posture !== "sleeping" && readPersonaLifeRhythmConfig(safeId, options.globalCfg).enabled &&
+          !store.isKillSwitchDisabled("s5_reality_projection") && !store.isKillSwitchDisabled("s5_item_writes")));
     };
-
-    const pendingExpandSlotIds = new Set(
-      snap.proposals
-        .filter((pr) => pr.status === "pending" && pr.suggestedActionId.startsWith("expand:"))
-        .map((pr) => pr.suggestedActionId.slice(7)),
-    );
-    const publicNonResidenceCount = store
-      .listPlaces()
-      .filter((pl) => pl.scope !== "residence").length;
-    const candidateExpandSlots =
-      !store.isKillSwitchDisabled("world_evolution") && publicNonResidenceCount < 30
-        ? store
-            .listDiscoverableSlots()
-            .filter((s) => !pendingExpandSlotIds.has(s.slotId))
-        : [];
-
-    const sleepLocId = store.resolveSleepLocationId(safeId);
-    const planNeeds = snap.needs ?? store.getActorNeeds(safeId, nowMs);
-
-    const commitmentPromptLines =
-      pendingCommitments.length > 0
-        ? pendingCommitments.map((c) => {
-            let candidates = store.resolvePlaceHintToCandidatePlaces(
-              safeId,
-              c.placeHint || c.summary,
-            );
-            if (candidates.length === 0 && c.placeHint && c.summary) {
-              candidates = store.resolvePlaceHintToCandidatePlaces(safeId, c.summary);
-            }
-            const candidateLabel =
-              candidates.length > 0
-                ? candidates
-                    .slice(0, 5)
-                    .map((p) => `${p.placeId}（${p.name}）`)
-                    .join("、")
-                : "可从可用地点中选择合适去处";
-            const actionPart = c.actionHint ? `｜动作线索：${c.actionHint}` : "";
-            return `- commitmentId="${c.id}"｜约定：${c.title}（${c.summary}）${actionPart}｜推荐候选 placeId：${candidateLabel}｜"notifyOnComplete": true`;
-          })
-        : ["- 暂无今日待履约的特别约定"];
-
-    const pendingChatIntentRaw = store.getMeta(`pending_chat_intent:${safeId}`);
-    let pendingChatIntentSummary = "";
-    if (pendingChatIntentRaw) {
-      try {
-        const parsedIntent = JSON.parse(pendingChatIntentRaw) as { summary?: unknown; userText?: unknown };
-        pendingChatIntentSummary = String(parsedIntent?.summary || parsedIntent?.userText || "").trim();
-      } catch {
-        pendingChatIntentSummary = pendingChatIntentRaw.trim();
-      }
-    }
-    const recentExperienceCues = store
-      .listRecentActorExperiences(safeId, { limit: 6 })
-      .map((e) => {
-        const tag = e.kind === "thought" ? "[心头想法]" : e.kind === "setback" ? "[近期受阻]" : "[难忘瞬间]";
-        return `- ${tag} ${e.summary}`;
+    const savePlan = (items: RawPlanDraftItem[], source: "llm" | "fallback", model?: string) =>
+      store.withExecutionLeaseSubmission({ naturalKey: leaseKey, tokenId: planToken, attemptNumber: lease.attemptNumber }, () => {
+        if (!stillCurrent()) throw new Error("STALE_PLAN_CONTEXT");
+        return store.adjudicateAndSaveDailyPlan(safeId, dayDate, items, {
+          ...guard, source, model, skipIfAllRejected: source === "llm",
+        });
       });
-    const peerNamesForPlan = buildPeerNameMap(options.personasDir);
-    const homeInventoryLines: string[] = [];
-    if (!store.isKillSwitchDisabled("s5_reality_projection")) {
-      const allAuthItems = store.listAuthorizedItems(safeId, { includeUnobservedContainers: true });
-      const containersById = new Map(
-        store.listAuthorizedContainers(safeId).map((c) => [c.containerId, c]),
-      );
-      const supplies = allAuthItems.filter(
-        (it) =>
-          it.quantity > 0 &&
-          (it.category === "food" ||
-            it.category === "drink" ||
-            it.category === "ingredient" ||
-            (it.containerId && it.containerId.includes("fridge"))),
-      );
-      for (const it of supplies.slice(0, 12)) {
-        const cLabel = it.containerId ? containersById.get(it.containerId)?.label : undefined;
-        const qtyText = it.stateText || `剩余 ${it.quantity} 份`;
-        homeInventoryLines.push(`- ${it.name}（${qtyText}${cLabel ? `，在${cLabel}` : ""}）`);
+    const withCommitments = (items: RawPlanDraftItem[]) => ensurePendingCommitmentsInPlanItems({
+      store, personaId: safeId, items, pendingCommitments,
+      quietEndMin: sleepPolicy.quietHoursEndMinute, quietStartMin: sleepPolicy.quietHoursStartMinute,
+      places, objects, customActions,
+    }).sort((a, b) => Number(Boolean(b.commitmentId)) - Number(Boolean(a.commitmentId)));
+    let attemptedLocal = false;
+    const localPlan = () => {
+      attemptedLocal = true;
+      // Only promised or personally meaningful activities belong here. Needs and routines are Tier 2.
+      if (!stillCurrent()) throw new Error("STALE_PLAN_CONTEXT");
+      const items = withCommitments([]);
+      const minute = getLocalTimeParts(nowMs, sleepPolicy.timeZone).minuteOfDay;
+      const goal = snap.goals.find(g => g.status === "active" && g.targetPlaceId && !g.targetItemId &&
+        !items.some(i => i.placeId === g.targetPlaceId) && isPlanItemPairValid(
+          g.targetPlaceId, g.targetActionId || "action:rest", new Map(places.map(p => [p.placeId, p])),
+          new Map(objects.map(o => [o.objectId, o])), new Map(customActions.map(a => [a.actionId, a])),
+          store, safeId,
+        ));
+      if (goal?.targetPlaceId && minute < 21 * 60 && items.length < 2) {
+        const scheduledMinute = Math.max(minute + 45, pickFreePlanMinute(items, sleepPolicy.quietHoursEndMinute, sleepPolicy.quietHoursStartMinute));
+        if (scheduledMinute < 1440 && items.every(i => Math.abs(i.scheduledMinute - scheduledMinute) >= 15)) {
+          items.push({ scheduledMinute, placeId: goal.targetPlaceId, actionId: goal.targetActionId || "action:rest", note: `去看看：${goal.title}` });
+        }
       }
-    }
-    const socialBondLines = (snap.socialContext?.bonds ?? []).slice(0, 6).map((b) => {
-      const peerLabel = resolvePeerLabel(b.peerId, peerNamesForPlan);
-      return `- ${peerLabel}（亲近度 ${b.warmth}，熟悉度 ${b.familiarity}${b.lastSummary ? `，最近互动：${b.lastSummary}` : ""}）`;
-    });
-
-    const recentMemoryLines = [
-      ...(pendingChatIntentSummary ? [`- [待回应聊天意愿] ${pendingChatIntentSummary}`] : []),
-      ...recentExperienceCues,
-      ...memoryContext.memoryIndexNotes.map((m) => `- [近期回忆] ${m}`),
-      ...memoryContext.softThreadNotes.map((t) => `- [软线索] ${t}`),
-      ...memoryContext.memoNotes.map((n) => `- [备忘录] ${n}`),
-    ];
-
-    const prompt = [
-      `你是「${charName}」。今天是 ${dayDate}，作息与睡眠完全由你自己的节律、疲劳感与心情决定（可早睡，也可因兴致高熬夜）。你正在规划今天的日常世界安排。`,
-      `当前身心状态：${describeNeeds(planNeeds)}`,
-      `为了体现你的真实性格与从容的生活节奏，请从下方世界系统提供的地点、物品与动作白名单中挑选当天 2~4 件重要锚点事（其余时间留白，留给自由生活与临场决定，不要塞满日程），给出具体时间（HH:MM）和简短生动的中文心情/做法。`,
-      `你选择后将由世界内核裁决合法性并按时间自动执行。`,
-      `### 今日待履约的约定（来自近期聊天记忆，请务必优先安排到今日日程并在对应 item 中保留 "commitmentId" 与 "notifyOnComplete": true）`,
-      commitmentPromptLines.join("\n"),
-      `### 近期聊天记忆与软线索`,
-      recentMemoryLines.join("\n") || "- 暂无近期聊天记忆与软线索",
-      `### 冰箱与居家余量`,
-      homeInventoryLines.length > 0 ? homeInventoryLines.join("\n") : "- 暂无可消耗居家余量",
-      `### 同伴关系印象`,
-      socialBondLines.length > 0 ? socialBondLines.join("\n") : "- 暂无特别同伴互动记录",
-      `### 可用地点（placeId）`,
-      places
-        .map(
-          (pl) =>
-            `- ${pl.placeId}: ${pl.name}（${pl.description}）${isRecentlyUnlockedPlace(pl) ? " [新发现·可以去逛逛]" : ""}`,
-        )
-        .join("\n"),
-      `### 可交互物品（actionId = interact:<objectId>，必须在对应 placeId 使用）`,
-      objects.map((o) => `- interact:${o.objectId} @ ${o.placeId} — ${o.name}（${o.stateText}）`).join("\n"),
-      `### 可选通用/自定义活动（actionId）`,
-      [
-        `- action:read_book（地点: home-living-room, study-desk, bookshop, balcony）`,
-        `- action:journal（地点: home-living-room, study-desk）`,
-        `- action:tidy_room（地点: home-living-room, study-desk, kitchen）`,
-        `- action:brew_tea（地点: kitchen, home-living-room, balcony）`,
-        `- action:stroll_square（地点: lighthouse-square, balcony）`,
-        `- action:sleep（地点: ${sleepLocId} — 自己决定今晚想睡觉的时间，不强制）`,
-        ...customActions.map((ca) => `- ${ca.actionId}: ${ca.title}`),
-      ].join("\n"),
-      `### 当前目标`,
-      snap.goals.filter((g) => g.status === "active").map((g) => `- ${g.title}`).join("\n") || "- 暂无特殊目标",
-      ...(candidateExpandSlots.length > 0
-        ? [
-            `### 可选大世界探索/拓建插槽（如今天有兴趣前往或开辟新地点，可在 JSON 可选字段 "expansionProposal" 中提出 1 条提案，不选则省略）`,
-            candidateExpandSlots
-              .slice(0, 8)
-              .map((s) => `- ${s.slotId}: ${s.label}（${s.teaser}）`)
-              .join("\n"),
-          ]
-        : []),
-      `同时可在 "journalTime" 字段可选规划今晚 20:00 后（睡前）发送每日配图手账的时间（HH:MM），不填则按默认晚间作息安排。`,
-      `### 严格输出 JSON（不要额外解释）`,
-      candidateExpandSlots.length > 0
-        ? `{"plan":[{"time":"08:30","placeId":"kitchen","actionId":"action:brew_tea","note":"泡一壶暖茶开启今天"}],"journalTime":"20:45","expansionProposal":{"slotId":"可选slotId","title":"提案标题","reason":"简短理由"}}`
-        : `{"plan":[{"time":"08:30","placeId":"kitchen","actionId":"action:brew_tea","note":"泡一壶暖茶开启今天"}],"journalTime":"20:45"}`,
-    ].join("\n\n");
-
-    let planToken: string | undefined;
+      return savePlan(items, "fallback");
+    };
     let planStatus: "failed" | "completed" | "delivery_unknown" = "failed";
+    let submitted = false;
     try {
-      const prepared = await prepareActorText(safeId, options.personasDir, options);
-      const lease = store.tryAcquireExecution(naturalKey, 1, 120_000);
-      if (!lease.admitted || !lease.tokenId) throw new Error(`EXECUTION_GUARD_BLOCKED: ${lease.reasonCode}`);
-      planToken = lease.tokenId;
+      const concurrentPlan = store.getDailyPlan(safeId, dayDate);
+      if (concurrentPlan) {
+        planStatus = "completed";
+        return { ok: true, reason: "already_planned", usedModel: false, plan: concurrentPlan };
+      }
+      if (!canPlan || recover) {
+        const plan = localPlan();
+        planStatus = "completed";
+        return { ok: true, reason: "planned_local", usedModel: false, plan };
+      }
+      const memoryContext = readMorningPlanMemoryContext(personaDir);
+      const recentWindowMs = 48 * 3600_000;
+      const recentlyUnlockedPlaceIds = new Set<string>();
+      const olderUnlockedPlaceIds = new Set<string>();
+      for (const evt of snap.recentEvents) {
+        if (evt.kind === "place_unlocked") {
+          if (nowMs - evt.occurredAt <= recentWindowMs) {
+            recentlyUnlockedPlaceIds.add(evt.locationId);
+          } else {
+            olderUnlockedPlaceIds.add(evt.locationId);
+          }
+        }
+      }
+      for (const ep of snap.explorationProgress ?? []) {
+        if (ep.unlockedAt !== null) {
+          if (nowMs - ep.unlockedAt <= recentWindowMs) {
+            recentlyUnlockedPlaceIds.add(ep.targetId);
+          } else {
+            olderUnlockedPlaceIds.add(ep.targetId);
+          }
+        }
+      }
+      const isRecentlyUnlockedPlace = (pl: (typeof places)[number]): boolean => {
+        if (recentlyUnlockedPlaceIds.has(pl.placeId)) return true;
+        if (
+          pl.discoveredBy === safeId &&
+          pl.scope !== "residence" &&
+          !olderUnlockedPlaceIds.has(pl.placeId)
+        ) {
+          return true;
+        }
+        return false;
+      };
+
+      const pendingExpandSlotIds = new Set(
+        snap.proposals
+          .filter((pr) => pr.status === "pending" && pr.suggestedActionId.startsWith("expand:"))
+          .map((pr) => pr.suggestedActionId.slice(7)),
+      );
+      const publicNonResidenceCount = store
+        .listPlaces()
+        .filter((pl) => pl.scope !== "residence").length;
+      const candidateExpandSlots =
+        !store.isKillSwitchDisabled("world_evolution") && publicNonResidenceCount < 30
+          ? store
+              .listDiscoverableSlots()
+              .filter((s) => !pendingExpandSlotIds.has(s.slotId))
+          : [];
+
+      const sleepLocId = store.resolveSleepLocationId(safeId);
+      const planNeeds = snap.needs ?? store.getActorNeeds(safeId, nowMs);
+
+      const commitmentPromptLines =
+        pendingCommitments.length > 0
+          ? pendingCommitments.map((c) => {
+              let candidates = store.resolvePlaceHintToCandidatePlaces(
+                safeId,
+                c.placeHint || c.summary,
+              );
+              if (candidates.length === 0 && c.placeHint && c.summary) {
+                candidates = store.resolvePlaceHintToCandidatePlaces(safeId, c.summary);
+              }
+              const candidateLabel =
+                candidates.length > 0
+                  ? candidates
+                      .slice(0, 5)
+                      .map((p) => `${p.placeId}（${p.name}）`)
+                      .join("、")
+                  : "可从可用地点中选择合适去处";
+              const actionPart = c.actionHint ? `｜动作线索：${c.actionHint}` : "";
+              return `- commitmentId="${c.id}"｜约定：${c.title}（${c.summary}）${actionPart}｜推荐候选 placeId：${candidateLabel}｜"notifyOnComplete": true`;
+            })
+          : ["- 暂无今日待履约的特别约定"];
+
+      const pendingChatIntentRaw = store.getMeta(`pending_chat_intent:${safeId}`);
+      let pendingChatIntentSummary = "";
+      if (pendingChatIntentRaw) {
+        try {
+          const parsedIntent = JSON.parse(pendingChatIntentRaw) as { summary?: unknown; userText?: unknown };
+          pendingChatIntentSummary = String(parsedIntent?.summary || parsedIntent?.userText || "").trim();
+        } catch {
+          pendingChatIntentSummary = pendingChatIntentRaw.trim();
+        }
+      }
+      const recentExperienceCues = store
+        .listRecentActorExperiences(safeId, { limit: 6 })
+        .map((e) => {
+          const tag = e.kind === "thought" ? "[心头想法]" : e.kind === "setback" ? "[近期受阻]" : "[难忘瞬间]";
+          return `- ${tag} ${e.summary}`;
+        });
+      const peerNamesForPlan = buildPeerNameMap(options.personasDir);
+      const homeInventoryLines: string[] = [];
+      if (!store.isKillSwitchDisabled("s5_reality_projection")) {
+        const allAuthItems = store.listAuthorizedItems(safeId, { includeUnobservedContainers: true });
+        const containersById = new Map(
+          store.listAuthorizedContainers(safeId).map((c) => [c.containerId, c]),
+        );
+        const supplies = allAuthItems.filter(
+          (it) =>
+            it.quantity > 0 &&
+            (it.category === "food" ||
+              it.category === "drink" ||
+              it.category === "ingredient" ||
+              (it.containerId && it.containerId.includes("fridge"))),
+        );
+        for (const it of supplies.slice(0, 12)) {
+          const cLabel = it.containerId ? containersById.get(it.containerId)?.label : undefined;
+          const qtyText = it.stateText || `剩余 ${it.quantity} 份`;
+          homeInventoryLines.push(`- ${it.name}（${qtyText}${cLabel ? `，在${cLabel}` : ""}）`);
+        }
+      }
+      const socialBondLines = (snap.socialContext?.bonds ?? []).slice(0, 6).map((b) => {
+        const peerLabel = resolvePeerLabel(b.peerId, peerNamesForPlan);
+        return `- ${peerLabel}（亲近度 ${b.warmth}，熟悉度 ${b.familiarity}${b.lastSummary ? `，最近互动：${b.lastSummary}` : ""}）`;
+      });
+
+      const recentMemoryLines = [
+        ...(pendingChatIntentSummary ? [`- [待回应聊天意愿] ${pendingChatIntentSummary}`] : []),
+        ...recentExperienceCues,
+        ...memoryContext.memoryIndexNotes.map((m) => `- [近期回忆] ${m}`),
+        ...memoryContext.softThreadNotes.map((t) => `- [软线索] ${t}`),
+        ...memoryContext.memoNotes.map((n) => `- [备忘录] ${n}`),
+      ];
+
+      const prompt = [
+        `你是「${charName}」。今天是 ${dayDate}，作息与睡眠完全由你自己的节律、疲劳感与心情决定（可早睡，也可因兴致高熬夜）。你正在规划今天的日常世界安排。`,
+        `当前身心状态：${describeNeeds(planNeeds)}`,
+        `为了体现你的真实性格与从容的生活节奏，请从下方世界系统提供的地点、物品与动作白名单中挑选当天 2~4 件重要锚点事（其余时间留白，留给自由生活与临场决定，不要塞满日程），给出具体时间（HH:MM）和简短生动的中文心情/做法。`,
+        `你选择后将由世界内核裁决合法性并按时间自动执行。`,
+        `### 今日待履约的约定（来自近期聊天记忆，请务必优先安排到今日日程并在对应 item 中保留 "commitmentId" 与 "notifyOnComplete": true）`,
+        commitmentPromptLines.join("\n"),
+        `### 近期聊天记忆与软线索`,
+        recentMemoryLines.join("\n") || "- 暂无近期聊天记忆与软线索",
+        `### 冰箱与居家余量`,
+        homeInventoryLines.length > 0 ? homeInventoryLines.join("\n") : "- 暂无可消耗居家余量",
+        `### 同伴关系印象`,
+        socialBondLines.length > 0 ? socialBondLines.join("\n") : "- 暂无特别同伴互动记录",
+        `### 可用地点（placeId）`,
+        places
+          .map(
+            (pl) =>
+              `- ${pl.placeId}: ${pl.name}（${pl.description}）${isRecentlyUnlockedPlace(pl) ? " [新发现·可以去逛逛]" : ""}`,
+          )
+          .join("\n"),
+        `### 可交互物品（actionId = interact:<objectId>，必须在对应 placeId 使用）`,
+        objects.map((o) => `- interact:${o.objectId} @ ${o.placeId} — ${o.name}（${o.stateText}）`).join("\n"),
+        `### 可选通用/自定义活动（actionId）`,
+        [
+          ...Object.entries(PLAN_ACTIVITY_ALLOWED_LOCATIONS).flatMap(([action, ids]) => {
+            const visible = (ids ?? []).filter(id => places.some(p => p.placeId === id));
+            return visible.length ? [`- ${action}（地点: ${visible.join(", ")}）`] : [];
+          }),
+          `- action:rest（可在任意可用地点休息）`,
+          `- action:sleep（地点: ${sleepLocId} — 自己决定今晚想睡觉的时间，不强制）`,
+          ...customActions.map((ca) => `- ${ca.actionId}: ${ca.title}`),
+        ].join("\n"),
+        `### 当前目标`,
+        snap.goals.filter((g) => g.status === "active").map((g) => `- ${g.title}`).join("\n") || "- 暂无特殊目标",
+        ...(candidateExpandSlots.length > 0
+          ? [
+              `### 可选大世界探索/拓建插槽（如今天有兴趣前往或开辟新地点，可在 JSON 可选字段 "expansionProposal" 中提出 1 条提案，不选则省略）`,
+              candidateExpandSlots
+                .slice(0, 8)
+                .map((s) => `- ${s.slotId}: ${s.label}（${s.teaser}）`)
+                .join("\n"),
+            ]
+          : []),
+        `### 严格输出 JSON（不要额外解释；地点与动作必须来自本人上方可选项）`,
+        JSON.stringify({
+          plan: [{ time: "10:30", placeId: store.resolveSleepLocationId(safeId), actionId: "action:rest", note: "静坐片刻" }],
+          ...(candidateExpandSlots.length ? { expansionProposal: { slotId: "可选slotId", title: "提案标题", reason: "简短理由" } } : {}),
+        }),
+      ].join("\n\n");
+
+      const prepared = await prepareActorText(safeId, options.personasDir, { runtime: options.runtime });
+      if (!stillCurrent()) throw new Error("STALE_PLAN_CONTEXT");
       const budget = store.tryConsumeTaskBudget({
         naturalKey, taskType: "autonomous_life", personaId: safeId,
         delta: { ...AUTONOMOUS_TEXT_DELTA, contextItems: 1 },
       });
       if (!budget.allowed) throw new Error(`TASK_BUDGET_EXHAUSTED: ${budget.reasonCode}`);
-      planStatus = "delivery_unknown";
       const llmRes = await invokeActorSessionText({
+        onSubmit: () => {
+          if (!stillCurrent() || store.getDailyPlan(safeId, dayDate)) throw new Error("STALE_PLAN_CONTEXT");
+          submitted = true;
+          planStatus = "delivery_unknown";
+        },
         safeId,
         charName,
         personasDir: options.personasDir,
@@ -2203,7 +2344,8 @@ export async function generateDailyWorldPlan(
         naturalKey,
         budgetSummary: `晨间每日日程规划 (${dayDate})`,
       });
-      planStatus = "completed";
+      // Provider succeeded, but the plan may still be rejected or fail to commit.
+      planStatus = "failed";
       const text = llmRes.text.trim();
       const candidates: string[] = [text];
       const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -2221,13 +2363,11 @@ export async function generateDailyWorldPlan(
         commitmentId?: string;
         notifyOnComplete?: boolean;
       }> | null = null;
-      let parsedJournalTime: string | undefined;
       let parsedExpansionProposal: { slotId?: string; title?: string; reason?: string } | null = null;
       for (const c of candidates) {
         try {
           const obj = JSON.parse(c) as {
             plan?: unknown;
-            journalTime?: unknown;
             expansionProposal?: unknown;
           };
           if (Array.isArray(obj?.plan) && obj.plan.length > 0) {
@@ -2240,9 +2380,6 @@ export async function generateDailyWorldPlan(
               commitmentId?: string;
               notifyOnComplete?: boolean;
             }>;
-            if (typeof obj.journalTime === "string" && obj.journalTime.trim()) {
-              parsedJournalTime = obj.journalTime.trim();
-            }
             if (obj.expansionProposal && typeof obj.expansionProposal === "object" && !Array.isArray(obj.expansionProposal)) {
               const ep = obj.expansionProposal as { slotId?: unknown; title?: unknown; reason?: unknown };
               if (typeof ep.slotId === "string" && ep.slotId.trim()) {
@@ -2281,23 +2418,15 @@ export async function generateDailyWorldPlan(
             ...(notifyOnComplete !== undefined ? { notifyOnComplete } : {}),
           };
         });
-        const normalized = ensurePendingCommitmentsInPlanItems({
-          store,
-          personaId: safeId,
-          items: normalizedRaw,
-          pendingCommitments,
-          quietEndMin: sleepPolicy.quietHoursEndMinute,
-          quietStartMin: sleepPolicy.quietHoursStartMinute,
-          places,
-          objects,
-          customActions,
-        });
-        const plan = store.adjudicateAndSaveDailyPlan(safeId, dayDate, normalized, {
-          source: "llm",
-          model: llmRes.modelId || "penguin-go",
-          replace: options.force,
-        });
+        const pendingIds = new Set(pendingCommitments.map(c => c.id));
+        const promised = normalizedRaw.filter(it => it.commitmentId && pendingIds.delete(it.commitmentId));
+        const anchors = normalizedRaw.filter(it => !it.commitmentId).slice(0, 4);
+        const prioritized = withCommitments([...promised, ...anchors]);
+        const promisedCount = prioritized.filter(i => i.commitmentId).length;
+        const normalized = prioritized.slice(0, Math.max(4, promisedCount));
+        const plan = savePlan(normalized, "llm", llmRes.modelId || "penguin-go");
         if (plan.items.some((it) => it.status === "pending")) {
+          planStatus = "completed";
           if (parsedExpansionProposal?.slotId) {
             const matchedSlot = candidateExpandSlots.find(
               (s) => s.slotId === parsedExpansionProposal!.slotId,
@@ -2312,38 +2441,27 @@ export async function generateDailyWorldPlan(
               });
             }
           }
-          const parsedMin = parsedJournalTime ? parseTimeToMinute(parsedJournalTime, -1) : -1;
-          const win = resolveEveningJournalWindow(sleepPolicy);
-          resolveOrPlanDailyJournalTime(safeId, {
-            globalCfg: options.globalCfg,
-            nowMs,
-            ...(parsedMin >= win.minMinute && parsedMin <= win.maxMinute
-              ? { preferredMinute: parsedMin, forceUpdate: true, reason: "morning_llm_plan" }
-              : {}),
-          });
           return { ok: true, reason: "planned_by_llm", usedModel: true, plan };
         }
       }
+      const plan = localPlan();
+      planStatus = "completed";
+      return { ok: true, reason: "planned_fallback", usedModel: true, plan };
     } catch (err) {
       warnNonFatal("daily-plan:llm-fallback", err);
+      const existing = store.getDailyPlan(safeId, dayDate);
+      if (existing) return { ok: true, reason: "already_planned", usedModel: submitted, plan: existing };
+      if (attemptedLocal) return { ok: false, reason: "stale_plan", usedModel: submitted, plan: null };
+      try {
+        const plan = localPlan();
+        if (planStatus === "failed") planStatus = "completed";
+        return { ok: true, reason: "planned_fallback", usedModel: submitted, plan };
+      } catch {
+        return { ok: false, reason: "stale_plan", usedModel: submitted, plan: null };
+      }
     } finally {
-      if (planToken) store.settleExecution(planToken, planStatus);
+      store.settleExecution(planToken, planStatus);
     }
-
-    const fb = store.adjudicateAndSaveDailyPlan(
-      safeId,
-      dayDate,
-      buildFallbackDailyPlanItems(
-        store,
-        sleepPolicy.quietHoursEndMinute,
-        sleepPolicy.quietHoursStartMinute,
-        safeId,
-        pendingCommitments,
-      ),
-      { source: "fallback", replace: options.force },
-    );
-    resolveOrPlanDailyJournalTime(safeId, { globalCfg: options.globalCfg, nowMs });
-    return { ok: true, reason: "planned_fallback", usedModel: false, plan: fb };
   };
 
   const p = run();
@@ -2353,7 +2471,7 @@ export async function generateDailyWorldPlan(
   try {
     const runRes = await p;
     const finalPlan = runRes.plan ?? store.getDailyPlan(safeId, dayDate);
-    if (finalPlan) {
+    if (runRes.plan && runRes.reason.startsWith("planned_")) {
       try {
         const memCtx = readMorningPlanMemoryContext(path.join(options.personasDir, safeId));
         const bilibiliHints = store
@@ -2386,7 +2504,6 @@ export async function generateDailyWorldPlan(
   }
 }
 
-const inFlightDailyJournals = new Map<string, Promise<TriggerDailyJournalShareResult | void>>();
 const inFlightCommitmentShares = new Map<string, Promise<TriggerProactiveWorldShareResult | void>>();
 
 export function executeScheduledDailyStepOrLifeStep(
@@ -2400,7 +2517,7 @@ export function executeScheduledDailyStepOrLifeStep(
     nowMs?: number;
     ignoreQuietHours?: boolean;
     allowBackgroundDailyPlan?: boolean;
-    allowBackgroundDailyJournal?: boolean;
+    allowBackgroundCommitmentShare?: boolean;
     skipDeterministicFallback?: boolean;
   },
 ): {
@@ -2409,7 +2526,6 @@ export function executeScheduledDailyStepOrLifeStep(
   planItemId?: string;
   receipt?: CommitReceipt;
   snapshot: KernelSnapshot;
-  dailyJournalPromise?: Promise<TriggerDailyJournalShareResult | void>;
   commitmentSharePromise?: Promise<TriggerProactiveWorldShareResult | void>;
 } {
   const safeId = assertSafeId(personaId, "personaId");
@@ -2446,40 +2562,6 @@ export function executeScheduledDailyStepOrLifeStep(
     const reading = scheduledReadingStep(store, safeId, nowMs);
     if (reading) return reading;
   }
-  const dailyJournal = resolveOrPlanDailyJournalTime(safeId, {
-    globalCfg: options.globalCfg,
-    nowMs,
-  });
-  let dailyJournalPromise: Promise<TriggerDailyJournalShareResult | void> | undefined;
-  const journalFlightKey = `${options.globalCfg.world.dataDir}:${safeId}:${dayDate}`;
-  if (
-    options.allowBackgroundDailyJournal !== false &&
-    minuteOfDay >= 1200 &&
-    minuteOfDay >= dailyJournal.scheduledMinute &&
-    dailyJournal.status === "planned" &&
-    !inQuiet
-  ) {
-    if (!inFlightDailyJournals.has(journalFlightKey)) {
-      const jp = triggerDailyJournalShare(safeId, {
-        globalCfg: options.globalCfg,
-        personasDir: options.personasDir,
-        runtime: options.runtime,
-        host: options.host,
-        worldHub: options.worldHub ?? options.runtime?.worldHub,
-        nowMs,
-        trigger: "idle_wakeup",
-      })
-        .catch((err) => warnNonFatal("life-loop:daily-journal", err))
-        .finally(() => {
-          if (inFlightDailyJournals.get(journalFlightKey) === jp) {
-            inFlightDailyJournals.delete(journalFlightKey);
-          }
-        });
-      inFlightDailyJournals.set(journalFlightKey, jp);
-    }
-    dailyJournalPromise = inFlightDailyJournals.get(journalFlightKey);
-  }
-
   if (!plan && options.allowBackgroundDailyPlan && !inQuiet) {
     void generateDailyWorldPlan(safeId, {
       globalCfg: options.globalCfg,
@@ -2576,7 +2658,7 @@ export function executeScheduledDailyStepOrLifeStep(
     if (
       !commitmentFulfilled ||
       item.notifyOnComplete === false ||
-      options.allowBackgroundDailyJournal === false
+      options.allowBackgroundCommitmentShare === false
     ) {
       return undefined;
     }
@@ -2598,18 +2680,6 @@ export function executeScheduledDailyStepOrLifeStep(
           fulfilledSummary,
         },
       })
-        .then((res) => {
-          if (res.status === "delivered") {
-            try {
-              withPersonaActivityStore(safeId, options.personasDir, (actStore) => {
-                actStore.resolveCommitmentById(commitmentId, Date.now());
-              });
-            } catch (err) {
-              warnNonFatal("life-loop:resolve-commitment", err);
-            }
-          }
-          return res;
-        })
         .catch((err) => warnNonFatal("life-loop:commitment-share", err))
         .finally(() => {
           if (inFlightCommitmentShares.get(shareFlightKey) === sp) {
@@ -2666,7 +2736,6 @@ export function executeScheduledDailyStepOrLifeStep(
             planItemId: dueItem.itemId,
             receipt: actRcpt,
             snapshot: store.getSnapshot(safeId),
-            ...(dailyJournalPromise ? { dailyJournalPromise } : {}),
             ...(commitmentSharePromise ? { commitmentSharePromise } : {}),
           };
         }
@@ -2693,7 +2762,6 @@ export function executeScheduledDailyStepOrLifeStep(
           planItemId: dueItem.itemId,
           receipt: lastRcpt,
           snapshot: store.getSnapshot(safeId),
-          ...(dailyJournalPromise ? { dailyJournalPromise } : {}),
         };
       } else {
         store.markDailyPlanItemRejected(
@@ -2707,7 +2775,6 @@ export function executeScheduledDailyStepOrLifeStep(
           reason: "UNREACHABLE_PLACE",
           planItemId: dueItem.itemId,
           snapshot: store.getSnapshot(safeId),
-          ...(dailyJournalPromise ? { dailyJournalPromise } : {}),
         };
       }
     } else {
@@ -2735,7 +2802,6 @@ export function executeScheduledDailyStepOrLifeStep(
         planItemId: dueItem.itemId,
         receipt: actRcpt,
         snapshot: store.getSnapshot(safeId),
-        ...(dailyJournalPromise ? { dailyJournalPromise } : {}),
         ...(commitmentSharePromise ? { commitmentSharePromise } : {}),
       };
     }
@@ -2746,13 +2812,11 @@ export function executeScheduledDailyStepOrLifeStep(
       ok: false,
       reason: "no_due_plan_item",
       snapshot: store.getSnapshot(safeId),
-      ...(dailyJournalPromise ? { dailyJournalPromise } : {}),
     };
   }
   const lifeRes = performDeterministicLifeStep(safeId, options);
   return {
     ...lifeRes,
-    ...(dailyJournalPromise ? { dailyJournalPromise } : {}),
   };
 }
 
@@ -3390,7 +3454,7 @@ function buildProactiveLifeSharePrompt(options: {
   interactedObjects: ReadonlyArray<WorldObject>;
   bilibiliKnowledge: ReadonlyArray<KernelKnowledgeEntry>;
   placeNamesById: ReadonlyMap<string, string>;
-  fulfilledCommitments?: ReadonlyArray<{ loopId: string; title: string; fulfilledSummary: string }>;
+  fulfilledCommitment: OpenLoopRecord | null;
   recentExperiences?: ReadonlyArray<ActorExperienceRecord>;
 }): string {
   const eventsLines =
@@ -3402,6 +3466,20 @@ function buildProactiveLifeSharePrompt(options: {
           })
           .join("\n")
       : "- 今日暂未记录具体新事件（请自然打个简短招呼，不编造未做过的事）";
+
+  const fulfilled = options.fulfilledCommitment;
+  if (fulfilled) {
+    // A private receipt has one source. Do not mix in the persona-wide manifest,
+    // unrelated events, other conversations' experiences or suggestions.
+    return [
+      `## 主动 QQ 日常分享`,
+      `你是「${options.charName}」，请在原 QQ 私聊里简短自然地向「${options.protagonistName}」分享履约感受。`,
+      `### 今日刚刚兑现的约定（请在消息中自然顺口提起已做完的事与感受）`,
+      `- 约定「${fulfilled.title}」：${fulfilled.fulfilledSummary || fulfilled.summary}`,
+      ...(options.events.length ? [eventsLines] : []),
+      `只讲上述约定已完成的事实，不编造细节，不输出内部 ID 或标签，直接输出中文消息。`,
+    ].join("\n");
+  }
 
   const objectsLines =
     options.interactedObjects.length > 0
@@ -3417,13 +3495,6 @@ function buildProactiveLifeSharePrompt(options: {
           .join("\n")
       : "- 暂无 B站 感知记录";
 
-  const fulfilledLines =
-    options.fulfilledCommitments && options.fulfilledCommitments.length > 0
-      ? options.fulfilledCommitments
-          .map((c) => `- 约定「${c.title}」：${c.fulfilledSummary}`)
-          .join("\n")
-      : "";
-
   const experienceLines = (options.recentExperiences ?? [])
     .filter((e) => e.kind === "setback" || e.kind === "highlight")
     .slice(0, 4)
@@ -3436,13 +3507,6 @@ function buildProactiveLifeSharePrompt(options: {
     ``,
     options.manifestXml,
     ``,
-    ...(fulfilledLines
-      ? [
-          `### 今日刚刚兑现的约定（请在消息中自然顺口提起已做完的事与感受）`,
-          fulfilledLines,
-          ``,
-        ]
-      : []),
     ...(experienceLines
       ? [
           `### 近期真实小遗憾与生活经历（可自然提起，严禁把未做过的念头说成已经发生）`,
@@ -3597,7 +3661,7 @@ export async function triggerProactiveWorldShare(
   const { effectiveCfg, personasDir } = resolveEffectiveConfig(options);
   const kernelStore = getOrCreateKernelStore(effectiveCfg);
 
-  const sharePresence = kernelStore.ensurePresence(safeId);
+  let sharePresence = kernelStore.ensurePresence(safeId);
   const disabledMarker = path.join(getAgentStateDir(safeId, effectiveCfg), ".ema_disabled");
   if (!sharePresence.enabled || fs.existsSync(disabledMarker)) {
     return { status: "abstained", reason: "actor_disabled" };
@@ -3636,30 +3700,47 @@ export async function triggerProactiveWorldShare(
     sleepPolicy.quietHoursStartMinute,
     sleepPolicy.quietHoursEndMinute,
   );
-  const effectiveQuietHours =
-    options.isQuietHours === true ||
-    ((options.commitmentContext !== undefined || options.isQuietHours === undefined) &&
-      computedInQuiet);
+  const manager = options.runtime?.personaWorlds;
+  const qqRoute = manager?.qqRoute(safeId);
+  const routeCfg = qqRoute?.cfg ?? effectiveCfg;
+  const requested = options.commitmentContext;
+  const requestedChannel = options.channelId?.trim();
+  const deferredKey = (id: string) => `qq-commitment-deferred:${safeId}:${id}`;
+  const automaticWake = !requested && !options.force && !options.shadowOnly &&
+    !options.explicitMessage && !options.naturalKey && !requestedChannel;
+  const loopId = automaticWake
+    ? findDeferredQQCommitmentId(safeId, personasDir, id => !!kernelStore.getMeta(deferredKey(id)))
+    : requested?.loopId;
+  const commitment = loopId ? safeReadFulfilledActionCommitment(safeId, personasDir, loopId) : null;
+  const binding = commitment && (!manager || qqRoute)
+    ? commitmentQQBinding(safeId, routeCfg, commitment) : null;
+  const deferred = loopId && kernelStore.getMeta(deferredKey(loopId));
+  if ((requested || loopId) && (!commitment || !binding ||
+      (requestedChannel && requestedChannel !== commitment.channelId) ||
+      (deferred && deferred !== binding))) {
+    return { status: "no_channel", reason: "COMMITMENT_ROUTE_UNVERIFIED" };
+  }
+  const channelId = manager && !qqRoute ? "" :
+    commitment?.channelId || requestedChannel || resolveMostRecentQQC2CChannel(routeCfg) || "";
+  if (!options.shadowOnly && options.force && !channelId) {
+    return { status: "no_channel", reason: "NO_QQBOT_C2C_CHANNEL" };
+  }
+  const pinnedHub = qqRoute?.hub;
+  const routeStillCurrent = () => {
+    const live = manager?.qqRoute(safeId);
+    if (manager && (!live || live.hub !== pinnedHub)) return false;
+    if (!commitment) return true;
+    const current = safeReadFulfilledActionCommitment(safeId, personasDir, commitment.id);
+    return !!current && isDeepStrictEqual(current, commitment) &&
+      commitmentQQBinding(safeId, live?.cfg ?? effectiveCfg, current) === binding;
+  };
+  const effectiveQuietHours = options.isQuietHours === true ||
+    ((commitment || options.isQuietHours === undefined) && computedInQuiet);
   if (!options.shadowOnly && effectiveQuietHours) {
-    return { status: "abstained", reason: "QUIET_HOURS_ACTIVE" };
-  }
-
-  const dbFulfilledCommitments = safeReadFulfilledActionCommitments(safeId, personasDir);
-  const fulfilledItemsForPrompt: Array<{ loopId: string; title: string; fulfilledSummary: string }> = [];
-  const seenCommitmentIds = new Set<string>();
-  if (options.commitmentContext?.loopId) {
-    seenCommitmentIds.add(options.commitmentContext.loopId);
-    fulfilledItemsForPrompt.push(options.commitmentContext);
-  }
-  for (const c of dbFulfilledCommitments) {
-    if (!seenCommitmentIds.has(c.id)) {
-      seenCommitmentIds.add(c.id);
-      fulfilledItemsForPrompt.push({
-        loopId: c.id,
-        title: c.title,
-        fulfilledSummary: c.fulfilledSummary || c.summary,
-      });
+    if (requested && commitment && binding && !deferred) {
+      kernelStore.setMeta(deferredKey(commitment.id), binding);
     }
+    return { status: "abstained", reason: "QUIET_HOURS_ACTIVE" };
   }
 
   let todayEvents = kernelStore.listTodayCommittedEvents(safeId, nowMs, sleepPolicy.timeZone);
@@ -3667,14 +3748,19 @@ export async function triggerProactiveWorldShare(
     options.force &&
     !options.shadowOnly &&
     todayEvents.length === 0 &&
-    fulfilledItemsForPrompt.length === 0
+    !commitment
   ) {
-    performDeterministicLifeStep(safeId, {
+    const step = performDeterministicLifeStep(safeId, {
       globalCfg: effectiveCfg,
       personasDir,
       nowMs,
       ignoreQuietHours: true,
     });
+    // Only our own synchronous step may advance the actor fence before drafting.
+    if (step.ok && step.receipt?.factToken === step.snapshot.presence.factToken &&
+        sharePresence.runtimeGeneration === step.snapshot.presence.runtimeGeneration) {
+      sharePresence = step.snapshot.presence;
+    }
     todayEvents = kernelStore.listTodayCommittedEvents(safeId, nowMs, sleepPolicy.timeZone);
   }
   const pendingProposals = kernelStore
@@ -3682,7 +3768,7 @@ export async function triggerProactiveWorldShare(
     .filter((p) => p.status === "pending" || p.status === "rescheduled");
   const activeGoals = kernelStore.listGoals(safeId).filter((g) => g.status === "active");
   const shareDayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
-  const unsharedExperiences = kernelStore
+  let unsharedExperiences = commitment ? [] : kernelStore
     .listRecentActorExperiences(safeId, {
       unsharedProactivelyOnly: true,
       limit: 15,
@@ -3699,17 +3785,13 @@ export async function triggerProactiveWorldShare(
     todayEvents.length === 0 &&
     pendingProposals.length === 0 &&
     activeGoals.length === 0 &&
-    fulfilledItemsForPrompt.length === 0 &&
+    !commitment &&
     unsharedExperiences.length === 0 &&
     !options.force
   ) {
     return { status: "no_candidate", reason: "no_committed_events_today" };
   }
 
-  const manager = options.runtime?.personaWorlds;
-  const qqRoute = manager?.qqRoute(safeId);
-  const channelId = manager && !qqRoute ? "" :
-    options.channelId?.trim() || resolveMostRecentQQC2CChannel(qqRoute?.cfg ?? effectiveCfg) || "";
   if (!options.shadowOnly && !channelId) {
     return { status: "no_channel", reason: "NO_QQBOT_C2C_CHANNEL" };
   }
@@ -3743,7 +3825,7 @@ export async function triggerProactiveWorldShare(
     nowMs,
     shadowOnly: options.shadowOnly,
     channelId: channelId || "qq",
-    isQuietHours: options.isQuietHours ?? (options.commitmentContext !== undefined ? computedInQuiet : undefined),
+    isQuietHours: options.isQuietHours ?? (commitment ? computedInQuiet : undefined),
   });
 
   if (options.shadowOnly && evaluation.admittedCandidate === null) {
@@ -3769,16 +3851,15 @@ export async function triggerProactiveWorldShare(
       };
     }
     if (
-      (options.force || fulfilledItemsForPrompt.length > 0 || unsharedExperiences.length > 0) &&
+      (options.force || commitment || unsharedExperiences.length > 0) &&
       !options.shadowOnly
     ) {
       isManualForceShare = Boolean(options.force);
-      const firstFulfilled = fulfilledItemsForPrompt[0];
       const firstExp = unsharedExperiences[0];
       const fallbackEv = todayEvents[0] || kernelStore.getSnapshot(safeId).recentEvents[0];
       if (
         firstExp &&
-        !firstFulfilled &&
+        !commitment &&
         (evaluation.candidates.length === 0 ||
           evaluation.decisions.some((d) => d.decision === "deduplicate"))
       ) {
@@ -3798,23 +3879,23 @@ export async function triggerProactiveWorldShare(
         };
       } else {
         const fallbackTitle =
-          firstFulfilled?.title ||
+          commitment?.title ||
           firstExp?.summary.slice(0, 60) ||
           fallbackEv?.summary ||
           `当前在「${kernelStore.getSnapshot(safeId).opportunity.currentLocation.name}」轻声陪伴`;
         admittedCandidate = evaluation.candidates[0] || {
-          candidateId: `cand_${firstFulfilled ? "commit" : "manual"}_${nowMs.toString(36)}`,
+          candidateId: `cand_${commitment ? "commit" : "manual"}_${nowMs.toString(36)}`,
           personaId: safeId,
           category: "life_share",
           dayDate: shareDayDate,
           sourceType: "committed_event",
-          sourceId: firstFulfilled?.loopId || firstExp?.experienceId || fallbackEv?.eventId || "manual_share",
-          sourceDigest: firstFulfilled ? `commit:${firstFulfilled.loopId}` : "manual",
-          businessNaturalKey: firstFulfilled
-            ? `commitment_fulfill|${safeId}|${firstFulfilled.loopId}`
+          sourceId: commitment?.id || firstExp?.experienceId || fallbackEv?.eventId || "manual_share",
+          sourceDigest: commitment ? `commit:${commitment.id}` : "manual",
+          businessNaturalKey: commitment
+            ? `commitment_fulfill|${safeId}|${commitment.id}`
             : `manual|${safeId}|${nowMs}`,
           title: fallbackTitle,
-          reason: firstFulfilled ? "约定完成主动分享" : "用户手动触发主动分享",
+          reason: commitment ? "约定完成主动分享" : "用户手动触发主动分享",
           status: "admitted",
           createdAt: nowMs,
         };
@@ -3847,6 +3928,7 @@ export async function triggerProactiveWorldShare(
   }
 
   const naturalKey =
+    commitment ? `commitment-fulfill:${commitment.id}` :
     options.naturalKey?.trim() ||
     (isManualForceShare
       ? `proactive-qq-manual:${safeId}:${nowMs}:${crypto.randomBytes(2).toString("hex")}`
@@ -3914,21 +3996,27 @@ export async function triggerProactiveWorldShare(
     if (options.explicitMessage?.trim()) {
       message = stripInternalIdsAndFormatting(options.explicitMessage);
     } else {
+      const experiences = unsharedExperiences.length ? unsharedExperiences :
+        (snap.recentExperiences ?? []).filter(e => e.kind === "setback" || e.kind === "highlight");
+      const events = [...todayEvents, ...snap.recentEvents];
+      const privateIds = commitment ? new Set<string>() : privateCommitmentEventIds(personasDir, safeId, [
+        ...events.map(e => e.eventId),
+        ...[...experiences, ...(snap.recentExperiences ?? [])].flatMap(e => e.sourceEventId ? [e.sourceEventId] : []),
+      ]);
+      const shareable = (e: ActorExperienceRecord) => !e.sourceEventId || !privateIds.has(e.sourceEventId);
+      unsharedExperiences = unsharedExperiences.filter(shareable);
       const prompt = buildProactiveLifeSharePrompt({
         charName,
         protagonistName,
-        manifestXml: kernelStore.buildContextManifestXml(safeId, { nowMs }),
-        events: todayEvents,
+        manifestXml: commitment || privateIds.size ? "" : kernelStore.buildContextManifestXml(safeId, { nowMs }),
+        events: commitment
+          ? events.filter(e => e.eventId === commitment.fulfilledEventId).slice(0, 1)
+          : todayEvents.filter(e => !privateIds.has(e.eventId)),
         interactedObjects,
         bilibiliKnowledge,
         placeNamesById,
-        fulfilledCommitments: fulfilledItemsForPrompt,
-        recentExperiences:
-          unsharedExperiences.length > 0
-            ? unsharedExperiences
-            : (snap.recentExperiences ?? []).filter(
-                (e) => e.kind === "setback" || e.kind === "highlight",
-              ),
+        fulfilledCommitment: commitment,
+        recentExperiences: experiences.filter(shareable),
       });
       const llmRes = await invokeActorSessionText({
         safeId,
@@ -3940,6 +4028,9 @@ export async function triggerProactiveWorldShare(
         prepared: prepared!,
         fence: { actor: sharePresence, naturalKey, tokenId: lease.tokenId, attemptNumber: lease.attemptNumber,
           budget: taskBudget, switches: ["proactive_outbound", "qq_proactive", "proactive_candidate"] },
+        onSubmit: () => {
+          if (!routeStillCurrent()) throw new Error("QQ_BINDING_CHANGED");
+        },
         prompt,
         sessionTitle: `${charName} · 主动 QQ 生活分享`,
         naturalKey,
@@ -4009,10 +4100,12 @@ export async function triggerProactiveWorldShare(
     }
 
     // A new binding must not receive output prepared for the previous account.
-    if (manager && (!qqRoute || manager.qqRoute(safeId)?.hub !== qqRoute.hub))
-      throw new Error("QQ_BINDING_CHANGED");
+    if (!routeStillCurrent()) {
+      kernelStore.settleExecution(tokenId, "failed", Date.now());
+      return { status: "abstained", reason: "QQ_BINDING_CHANGED" };
+    }
     const worldHub =
-      qqRoute?.hub ??
+      pinnedHub ??
       options.worldHub ??
       options.runtime?.worldHub ??
       getOrCreateSharedWorldHub({ configPath: effectiveCfg.configPath });
@@ -4025,7 +4118,7 @@ export async function triggerProactiveWorldShare(
       world: "qqbot",
       channelId,
       mood: "warm",
-      title: admittedCandidate.title || "今日生活分享",
+      title: commitment?.title || admittedCandidate.title || "今日生活分享",
       message,
       diaryNote: message,
       reason: admittedCandidate.category,
@@ -4063,12 +4156,13 @@ export async function triggerProactiveWorldShare(
       writeChatSessionAtomic(path.join(personasDir, safeId), latestChat);
       emitKernelInvalidation(kernelStore, safeId, "chat_updated");
 
+      const settleCommitment = commitment && routeStillCurrent() ? commitment : null;
       syncDeliveredShareToActivityStore(safeId, personasDir, {
         world: "qqbot",
         channelId,
         intentId: intent.id,
         activityId: intent.activityId,
-        loopId: fulfilledItemsForPrompt[0]?.loopId ?? null,
+        loopId: settleCommitment?.id ?? null,
         title: intent.title,
         messagePreview: message,
         adapterMessageId: delivery.adapterMessageId ?? null,
@@ -4087,16 +4181,14 @@ export async function triggerProactiveWorldShare(
         }
       }
 
-      if (fulfilledItemsForPrompt.length > 0) {
+      if (settleCommitment) {
         try {
           withPersonaActivityStore(safeId, personasDir, (actStore) => {
-            const resolvedAtMs = Date.now();
-            for (const item of fulfilledItemsForPrompt) {
-              actStore.resolveCommitmentById(item.loopId, resolvedAtMs);
-            }
+            actStore.resolveOpenLoop(settleCommitment.id, settleCommitment, Date.now());
           });
+          if (deferred) kernelStore.setMeta(deferredKey(settleCommitment.id), "");
         } catch (err) {
-          warnNonFatal("proactive-share:resolve-commitments", err);
+          warnNonFatal("proactive-share:resolve-commitment", err);
         }
       }
 
@@ -4137,927 +4229,12 @@ export async function triggerProactiveWorldShare(
       admittedCandidate,
     };
   } catch (err) {
+    if (err instanceof Error && err.message === "QQ_BINDING_CHANGED") {
+      kernelStore.settleExecution(tokenId, "failed", Date.now());
+      return { status: "abstained", reason: err.message };
+    }
     kernelStore.settleExecution(tokenId, "delivery_unknown", Date.now());
     throw err;
-  }
-}
-
-
-function formatMinuteLabel(minute: number): string {
-  const clamped = Math.max(0, Math.min(1439, Math.round(minute)));
-  return `${String(Math.floor(clamped / 60)).padStart(2, "0")}:${String(clamped % 60).padStart(2, "0")}`;
-}
-
-export function resolveEveningJournalWindow(sleepPolicy: QuietPolicyConfig): {
-  minMinute: number;
-  maxMinute: number;
-} {
-  const minMinute = 1200; // 20:00
-  const quietStart = sleepPolicy.quietHoursStartMinute;
-  if (quietStart < 1200) {
-    return { minMinute, maxMinute: 1365 };
-  }
-  const maxMinute =
-    quietStart <= 1215
-      ? Math.max(1200, quietStart - 5)
-      : Math.min(quietStart - 15, 1365);
-  return { minMinute, maxMinute };
-}
-
-export interface ResolveDailyJournalTimeOptions {
-  globalCfg: EmaGlobalConfig;
-  nowMs?: number;
-  preferredMinute?: number;
-  forceUpdate?: boolean;
-  reason?: string;
-}
-
-export interface ResolveDailyJournalTimeResult extends DailyJournalRecord {
-  timeLabel: string;
-  minMinute: number;
-  maxMinute: number;
-}
-
-export function resolveOrPlanDailyJournalTime(
-  personaId: string,
-  options: ResolveDailyJournalTimeOptions,
-): ResolveDailyJournalTimeResult {
-  const safeId = assertSafeId(personaId, "personaId");
-  const nowMs = options.nowMs ?? Date.now();
-  const store = getOrCreateKernelStore(options.globalCfg);
-  const sleepPolicy = resolveEffectivePersonaSleepPolicy(safeId, options.globalCfg);
-  const dayDate = getLocalTimeParts(nowMs, sleepPolicy.timeZone).localTimeText.slice(0, 10);
-  const { minMinute, maxMinute } = resolveEveningJournalWindow(sleepPolicy);
-
-  const existing = store.getDailyJournal(safeId, dayDate);
-  if (existing && !options.forceUpdate) {
-    return {
-      ...existing,
-      timeLabel: formatMinuteLabel(existing.scheduledMinute),
-      minMinute,
-      maxMinute,
-    };
-  }
-
-  let scheduledMinute: number;
-  if (typeof options.preferredMinute === "number" && Number.isFinite(options.preferredMinute)) {
-    const upper =
-      options.forceUpdate && sleepPolicy.quietHoursStartMinute >= 1200
-        ? Math.max(minMinute, sleepPolicy.quietHoursStartMinute - 1)
-        : options.forceUpdate
-          ? 1439
-          : maxMinute;
-    scheduledMinute = Math.max(minMinute, Math.min(upper, Math.round(options.preferredMinute)));
-  } else {
-    const low = Math.min(maxMinute, Math.max(1200, 1205));
-    const high = Math.max(low, Math.min(maxMinute, 1305));
-    const hash = crypto
-      .createHash("sha256")
-      .update(`${safeId}:${dayDate}`)
-      .digest()
-      .readUInt32BE(0);
-    scheduledMinute = low + (hash % (high - low + 1));
-  }
-
-  const record = store.upsertDailyJournalSchedule(
-    safeId,
-    dayDate,
-    scheduledMinute,
-    options.reason || "evening_auto",
-    nowMs,
-  );
-  return {
-    ...record,
-    timeLabel: formatMinuteLabel(record.scheduledMinute),
-    minMinute,
-    maxMinute,
-  };
-}
-
-export interface TriggerDailyJournalShareOptions {
-  personasDir?: string;
-  globalCfg?: EmaGlobalConfig;
-  runtime?: UseEmaRuntimeOptions;
-  worldHub?: SharedWorldHub;
-  host?: WorkbenchHost;
-  provider?: string;
-  modelId?: string;
-  projectId?: string;
-  channelId?: string;
-  force?: boolean;
-  respectSchedulerCooldown?: boolean;
-  ignoreQuietHours?: boolean;
-  nowMs?: number;
-  trigger?: "idle_wakeup" | "manual_test";
-  explicitDraft?: {
-    title?: string;
-    shareText?: string;
-    imagePrompt?: string;
-  };
-}
-
-export interface TriggerDailyJournalShareResult {
-  status: "delivered" | "abstained" | "skipped" | "no_channel" | "failed";
-  reason?: string;
-  dayDate: string;
-  channelId?: string;
-  journal: DailyJournalRecord | null;
-  delivery?: DeliverIntentOutcome;
-  budgetDecision?: BudgetAuthorizationDecision;
-}
-
-function readTodayCognitiveInsights(
-  personaDir: string,
-  dayDate: string,
-  timeZone: string,
-): { memoryNotes: string[]; threadNotes: string[] } {
-  const statePath = path.join(personaDir, "cognitive-state.json");
-  if (!fs.existsSync(statePath)) {
-    return { memoryNotes: [], threadNotes: [] };
-  }
-  try {
-    const raw = JSON.parse(fs.readFileSync(statePath, "utf8")) as Partial<CompanionCognitiveState>;
-    const isTodayIso = (iso?: string): boolean => {
-      if (!iso) return false;
-      const ts = Date.parse(iso);
-      if (!Number.isFinite(ts)) return false;
-      return getLocalTimeParts(ts, timeZone).localTimeText.slice(0, 10) === dayDate;
-    };
-
-    const threadNotes: string[] = [];
-    if (Array.isArray(raw.softThreads)) {
-      for (const th of raw.softThreads) {
-        if (th && isTodayIso(th.updatedAt) && th.topic) {
-          threadNotes.push(`${th.topic}（${String(th.context || "").slice(0, 60)}）`);
-        }
-      }
-    }
-    if (Array.isArray(raw.commonGround?.explored)) {
-      for (const cg of raw.commonGround.explored) {
-        if (cg && isTodayIso(cg.updatedAt) && cg.summary) {
-          threadNotes.push(`${cg.dimension}：${cg.summary.slice(0, 60)}`);
-        }
-      }
-    }
-
-    const memoryNotes: string[] = [];
-    if (Array.isArray(raw.memoryIndex) && raw.memoryIndex.length > 0 && isTodayIso(raw.updatedAt)) {
-      for (const item of raw.memoryIndex.slice(-3)) {
-        if (item?.summary) {
-          memoryNotes.push(`${item.title ? item.title + "：" : ""}${item.summary.slice(0, 100)}`);
-        }
-      }
-    }
-
-    return {
-      memoryNotes: memoryNotes.slice(0, 4),
-      threadNotes: threadNotes.slice(0, 4),
-    };
-  } catch {
-    return { memoryNotes: [], threadNotes: [] };
-  }
-}
-
-function sanitizeJournalShareText(raw: string): string {
-  const cleaned = stripInternalIdsAndFormatting(raw)
-    .replace(/[（(][^）)]*[）)]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (cleaned.length <= 95) return cleaned;
-  return cleaned.slice(0, 92).replace(/[，、；,;\s]+$/, "") + "。";
-}
-
-function parseJournalDraftJson(
-  rawText: string,
-  fallbackTitle: string,
-  isAtori: boolean,
-): { title: string; shareText: string; imagePrompt: string } | null {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-  const candidates: string[] = [trimmed];
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch?.[1]) candidates.push(fenceMatch[1].trim());
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
-  }
-
-  const defaultAppearance = isAtori
-    ? "Atori, a cute anime girl with chestnut-brown shoulder-length hair, small red side ribbon, warm reddish-amber eyes, white sailor-collar blouse with red bow tie, navy pleated skirt"
-    : "a warm anime companion in cozy casual indoor attire";
-
-  for (const cand of candidates) {
-    try {
-      const obj = JSON.parse(cand) as Record<string, unknown>;
-      if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
-      const rawShare = typeof obj.shareText === "string" ? obj.shareText : "";
-      const shareText = sanitizeJournalShareText(rawShare);
-      if (!shareText) continue;
-      const title =
-        (typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : fallbackTitle)
-          .replace(/[\r\n]+/g, " ")
-          .slice(0, 28);
-      const rawPrompt =
-        typeof obj.imagePrompt === "string" && obj.imagePrompt.trim()
-          ? obj.imagePrompt.trim()
-          : `Warm Japanese slice-of-life watercolor journal illustration of ${defaultAppearance} enjoying a quiet cozy evening moment`;
-      const imagePrompt =
-        isAtori && !/atori|chestnut|sailor/i.test(rawPrompt)
-          ? `${defaultAppearance}, ${rawPrompt}`
-          : rawPrompt;
-      return { title, shareText, imagePrompt };
-    } catch {
-      // try next candidate
-    }
-  }
-  return null;
-}
-
-function buildDailyJournalSelectionPrompt(options: {
-  safeId: string;
-  charName: string;
-  protagonistName: string;
-  dayDate: string;
-  manifestXml: string;
-  events: ReadonlyArray<KernelCommittedEvent>;
-  completedPlanNotes: ReadonlyArray<string>;
-  chatExcerpts: ReadonlyArray<string>;
-  memoryNotes: ReadonlyArray<string>;
-  threadNotes: ReadonlyArray<string>;
-  bilibiliKnowledge: ReadonlyArray<KernelKnowledgeEntry>;
-  placeNamesById: ReadonlyMap<string, string>;
-}): string {
-  const isAtori =
-    options.safeId === "atori" ||
-    options.charName.includes("亚托莉") ||
-    options.charName.toLowerCase().includes("atori");
-
-  const eventsLines =
-    options.events.length > 0
-      ? options.events
-          .slice(0, 12)
-          .map((e) => `- 在「${options.placeNamesById.get(e.locationId) || "家里"}」：${e.summary}`)
-          .join("\n")
-      : "- 今日世界事件较少，主要在熟悉的空间里静静度过。";
-
-  const planLines =
-    options.completedPlanNotes.length > 0
-      ? options.completedPlanNotes.map((n) => `- ${n}`).join("\n")
-      : "- 暂无已完成日程条目";
-
-  const chatLines =
-    options.chatExcerpts.length > 0
-      ? options.chatExcerpts.map((l) => `- ${l}`).join("\n")
-      : "- 今日暂未有特别对话记录";
-
-  const memoryLines =
-    options.memoryNotes.length > 0 || options.threadNotes.length > 0
-      ? [...options.memoryNotes, ...options.threadNotes].map((m) => `- ${m}`).join("\n")
-      : "- 暂无新增记忆摘录";
-
-  const bilibiliLines =
-    options.bilibiliKnowledge.length > 0
-      ? options.bilibiliKnowledge
-          .slice(0, 5)
-          .map((k) => `- [${k.epistemicStatus}] ${k.statement}`)
-          .join("\n")
-      : "- 暂无 B站 感知记录";
-
-  const appearanceHint = isAtori
-    ? "若画面中有主角本人，请在 imagePrompt 中自然包含她的外观特征：Atori, cute anime girl with chestnut-brown shoulder-length hair, small red side ribbon, warm reddish-amber eyes, white sailor-collar blouse with red bow tie, navy pleated skirt。"
-    : "若画面中有主角本人，请在 imagePrompt 中描述温暖温柔的日系伴侣形象。";
-
-  return [
-    `## 晚间「每日手账 & 配图分享」创作`,
-    `你是「${options.charName}」，今天是 ${options.dayDate} 的晚上。你想挑出「今天最有意义、最想和 ${options.protagonistName} 分享的一段真实经历」，画一幅 1:1 温暖手账小插画，并在 QQ 私聊发给对方。`,
-    "",
-    options.manifestXml,
-    "",
-    `### 今日真实发生过的事（仅可从中挑选，严禁编造未发生的事）`,
-    eventsLines,
-    "",
-    `### 今日完成的日程计划`,
-    planLines,
-    "",
-    `### 今日互动对话片段`,
-    chatLines,
-    "",
-    `### 今日新增记忆与共同话题`,
-    memoryLines,
-    "",
-    `<BilibiliHonestyBoundary>`,
-    `若提及 B站 见闻，严格遵守证据级别：title_only/metadata_only 只能诚实说刷到标题或简介，绝不能说看过视频或听过声音。`,
-    bilibiliLines,
-    `</BilibiliHonestyBoundary>`,
-    "",
-    `### 输出要求（严格只输出 JSON，不要附加任何解释）`,
-    `1. "title": 简短手账标题（4～16 个中文字符）。`,
-    `2. "shareText": 30～90 字的自然第一人称中文见闻分享（像在 QQ 给亲近的人发睡前手账图时配的一句话；严禁任何圆括号/动作描写、严禁内部 ID 或 XML 标签）。`,
-    `3. "imagePrompt": 温暖日式手账水彩绘本插画的英文画面描述（1:1 构图，具体描绘那件真实经历的场景、光线与氛围，不要出现文字/水印）。${appearanceHint}`,
-    `输出格式示例：`,
-    `{"title":"窗台新芽小记","shareText":"今天给客厅窗台的绿植浇水时，发现叶子中间悄悄冒出了新芽，晚上画进手账里给你看。","imagePrompt":"Warm Japanese watercolor journal illustration of a cozy sunlit windowsill plant with fresh green sprouts..."}`,
-  ].join("\n");
-}
-
-export async function triggerDailyJournalShare(
-  personaId: string,
-  options: TriggerDailyJournalShareOptions = {},
-): Promise<TriggerDailyJournalShareResult> {
-  const safeId = assertSafeId(personaId, "personaId");
-  const { effectiveCfg, personasDir } = resolveEffectiveConfig(options);
-  const kernelStore = getOrCreateKernelStore(effectiveCfg);
-  const nowMs = options.nowMs ?? Date.now();
-  const sleepPolicy = resolveEffectivePersonaSleepPolicy(safeId, effectiveCfg);
-  const { minuteOfDay, localTimeText } = getLocalTimeParts(nowMs, sleepPolicy.timeZone);
-  const dayDate = localTimeText.slice(0, 10);
-
-  // 1. Actor enabled + disk lock
-  const presence = kernelStore.ensurePresence(safeId);
-  const disabledMarker = path.join(getAgentStateDir(safeId, effectiveCfg), ".ema_disabled");
-  if (!presence.enabled || fs.existsSync(disabledMarker)) {
-    return {
-      status: "abstained",
-      reason: "actor_disabled",
-      dayDate,
-      journal: kernelStore.getDailyJournal(safeId, dayDate),
-    };
-  }
-
-  // 2. Sleep lock
-  if (presence.posture === "sleeping") {
-    return {
-      status: "abstained",
-      reason: "ACTOR_SLEEPING_LOCKED",
-      dayDate,
-      journal: kernelStore.getDailyJournal(safeId, dayDate),
-    };
-  }
-
-  // 3. Kill switches
-  if (
-    kernelStore.isKillSwitchDisabled("proactive_outbound") ||
-    kernelStore.isKillSwitchDisabled("qq_proactive") ||
-    kernelStore.isKillSwitchDisabled("image_gen")
-  ) {
-    return {
-      status: "abstained",
-      reason: "kill_switch_blocked",
-      dayDate,
-      journal: kernelStore.getDailyJournal(safeId, dayDate),
-    };
-  }
-
-  // 4. Proactive preference (life_share)
-  const lifeSharePref = kernelStore
-    .getProactivePreferences(safeId)
-    .find((p) => p.category === "life_share");
-  if (
-    lifeSharePref &&
-    (!lifeSharePref.enabled ||
-      (lifeSharePref.pausedUntilMs !== null && lifeSharePref.pausedUntilMs > nowMs))
-  ) {
-    return {
-      status: "abstained",
-      reason: lifeSharePref.pauseReason || "CATEGORY_DISABLED",
-      dayDate,
-      journal: kernelStore.getDailyJournal(safeId, dayDate),
-    };
-  }
-
-  // 5. Quiet hours gate (unless force && ignoreQuietHours)
-  const inQuiet = isMinuteInQuietHours(
-    minuteOfDay,
-    sleepPolicy.quietHoursStartMinute,
-    sleepPolicy.quietHoursEndMinute,
-  );
-  if (inQuiet && !(options.force && options.ignoreQuietHours)) {
-    return {
-      status: "abstained",
-      reason: "QUIET_HOURS_ACTIVE",
-      dayDate,
-      journal: kernelStore.getDailyJournal(safeId, dayDate),
-    };
-  }
-
-  // 6. Evening gate >= 20:00 (minuteOfDay >= 1200) unless force: true
-  if (minuteOfDay < 1200 && !options.force) {
-    return {
-      status: "abstained",
-      reason: "BEFORE_20_00",
-      dayDate,
-      journal: kernelStore.getDailyJournal(safeId, dayDate),
-    };
-  }
-
-  // 7. QQ C2C route existence
-  const manager = options.runtime?.personaWorlds;
-  const qqRoute = manager?.qqRoute(safeId);
-  const channelId = manager && !qqRoute ? "" :
-    options.channelId?.trim() || resolveMostRecentQQC2CChannel(qqRoute?.cfg ?? effectiveCfg) || "";
-  if (!channelId) {
-    return {
-      status: "no_channel",
-      reason: "NO_QQBOT_C2C_CHANNEL",
-      dayDate,
-      journal: kernelStore.getDailyJournal(safeId, dayDate),
-    };
-  }
-
-  // 7b. Shared ActivityScheduler anti-disturbance gate (before claiming lock / LLM / t2i)
-  if (!options.force || options.respectSchedulerCooldown === true) {
-    const gate = checkSharedActivitySchedulerGate({
-      personaId: safeId,
-      personasDir,
-      globalCfg: effectiveCfg,
-      channelId,
-      nowMs,
-      activityId: "daily_journal_share",
-      reason: "life_share",
-      ignoreQuietHours: Boolean(options.force && options.ignoreQuietHours),
-    });
-    if (!gate.allow) {
-      return {
-        status: "abstained",
-        reason: gate.reason,
-        dayDate,
-        channelId,
-        journal: kernelStore.getDailyJournal(safeId, dayDate),
-      };
-    }
-  }
-
-  // 8. Atomic daily execution claim (at most once per day)
-  const claim = kernelStore.claimDailyJournalExecution(safeId, dayDate, nowMs);
-  if (!claim.claimed) {
-    return {
-      status: "abstained",
-      reason: claim.reason || "already_claimed",
-      dayDate,
-      channelId,
-      journal: claim.record,
-    };
-  }
-
-  const personaDir = path.join(personasDir, safeId);
-  let tokenId: string | null = null;
-  let tokenSettled = false;
-
-  try {
-    // Pre-check image_gen budget BEFORE spending any LLM call so capped/disabled days cost 0 LLM & 0 t2i
-    const latestCfg = (() => {
-      try {
-        return loadEmaGlobalConfig(effectiveCfg.configPath);
-      } catch {
-        return effectiveCfg;
-      }
-    })();
-    const budgetPolicy = validateBudgetPolicyConfig(latestCfg.budget);
-    const ledger = getOrCreateBudgetLedgerForPersona(safeId, personasDir);
-    if (!ledger) {
-      const skipped = kernelStore.failDailyJournal(safeId, dayDate, "skipped", "persona_dir_not_found");
-      return {
-        status: "skipped",
-        reason: "persona_dir_not_found",
-        dayDate,
-        channelId,
-        journal: skipped,
-      };
-    }
-
-    const preDecision = authorizeBudgetSpend(
-      {
-        track: "image_gen",
-        category: "image_gen_journal",
-        world: "qqbot",
-        itemId: `journal:${dayDate}`,
-        estimatedUsd: budgetPolicy.imageGenUnitCostUsd,
-        trigger: options.trigger ?? "idle_wakeup",
-        nowMs,
-      },
-      budgetPolicy,
-      ledger,
-    );
-    if (!preDecision.allow) {
-      const skipped = kernelStore.failDailyJournal(safeId, dayDate, "skipped", preDecision.reason);
-      return {
-        status: "skipped",
-        reason: preDecision.reason,
-        dayDate,
-        channelId,
-        journal: skipped,
-        budgetDecision: preDecision,
-      };
-    }
-
-    // ExecutionGuard + task budget gate for bounded LLM attempt
-    const naturalKey = `daily-journal:${safeId}:${dayDate}`;
-    const lease = kernelStore.tryAcquireExecution(naturalKey, 5, 120_000);
-    if (!lease.admitted || !lease.tokenId) {
-      const failed = kernelStore.failDailyJournal(
-        safeId,
-        dayDate,
-        "failed",
-        `execution_guard_blocked:${lease.reasonCode}`,
-      );
-      return {
-        status: "abstained",
-        reason: `execution_guard_blocked:${lease.reasonCode}`,
-        dayDate,
-        channelId,
-        journal: failed,
-      };
-    }
-    tokenId = lease.tokenId;
-
-    const hasExplicitDraft = Boolean(
-      options.explicitDraft?.shareText?.trim() && options.explicitDraft?.imagePrompt?.trim(),
-    );
-    const prepared = hasExplicitDraft ? null : await prepareActorText(safeId, personasDir, options);
-    const taskBudget = kernelStore.tryConsumeTaskBudget({
-      naturalKey,
-      taskType: "daily_journal",
-      personaId: safeId,
-      delta: {
-        ...(!hasExplicitDraft ? AUTONOMOUS_TEXT_DELTA : {}),
-        contextItems: 1,
-      },
-    });
-    if (!taskBudget.allowed) {
-      kernelStore.settleExecution(tokenId, "failed", Date.now());
-      tokenSettled = true;
-      const skipped = kernelStore.failDailyJournal(
-        safeId,
-        dayDate,
-        "skipped",
-        `task_budget_blocked:${taskBudget.reasonCode}`,
-      );
-      return {
-        status: "abstained",
-        reason: `task_budget_blocked:${taskBudget.reasonCode}`,
-        dayDate,
-        channelId,
-        journal: skipped,
-      };
-    }
-
-    // Gather today's grounded experiences
-    const snap = kernelStore.getSnapshot(safeId, { nowMs });
-    const placeNamesById = new Map<string, string>(snap.places.map((p) => [p.placeId, p.name]));
-    const todayEvents = kernelStore.listTodayCommittedEvents(safeId, nowMs, sleepPolicy.timeZone);
-    const todayPlan = kernelStore.getDailyPlan(safeId, dayDate);
-    const completedPlanNotes = (todayPlan?.items || [])
-      .filter((it) => it.status === "completed")
-      .map((it) => `${it.timeLabel} @ ${placeNamesById.get(it.placeId) || it.placeId}：${it.note}`);
-
-    const chat = getPersonaChatState(safeId, personasDir);
-    const todayChatExcerpts = chat.messages
-      .filter((m) => {
-        if (!m.text || m.text.startsWith("[手账配图]")) return false;
-        const ts = Date.parse(m.at);
-        if (!Number.isFinite(ts)) return false;
-        return getLocalTimeParts(ts, sleepPolicy.timeZone).localTimeText.slice(0, 10) === dayDate;
-      })
-      .slice(-8)
-      .map((m) => `${m.role === "user" ? "对方" : "我"}：${m.text.slice(0, 80)}`);
-
-    const { memoryNotes, threadNotes } = readTodayCognitiveInsights(
-      personaDir,
-      dayDate,
-      sleepPolicy.timeZone || "Asia/Shanghai",
-    );
-    const bilibiliKnowledge = kernelStore
-      .listKnowledge(safeId)
-      .filter((k) => k.topicKey.startsWith("bilibili:"));
-
-    const sourceSummary = [
-      `事件${todayEvents.length}条`,
-      `日程完成${completedPlanNotes.length}项`,
-      `对话${todayChatExcerpts.length}轮`,
-      `记忆${memoryNotes.length + threadNotes.length}条`,
-      `B站${bilibiliKnowledge.length}条`,
-    ].join("，");
-
-    const persona = getPersona(safeId, personasDir, effectiveCfg);
-    const charName =
-      persona?.parsed?.persona?.persona?.display_name ||
-      persona?.parsed?.persona?.persona?.name ||
-      safeId;
-    const protagonistName = persona?.profile?.owner || "主人";
-    const isAtori =
-      safeId === "atori" ||
-      charName.includes("亚托莉") ||
-      charName.toLowerCase().includes("atori");
-
-    const fallbackTitle = todayEvents[0]?.summary?.slice(0, 14) || "今日暖心手账";
-    let title = options.explicitDraft?.title?.trim() || fallbackTitle;
-    let shareText = options.explicitDraft?.shareText?.trim()
-      ? sanitizeJournalShareText(options.explicitDraft.shareText)
-      : "";
-    let imagePrompt = options.explicitDraft?.imagePrompt?.trim() || "";
-
-    if (!shareText || !imagePrompt) {
-      const prompt = buildDailyJournalSelectionPrompt({
-        safeId,
-        charName,
-        protagonistName,
-        dayDate,
-        manifestXml: kernelStore.buildContextManifestXml(safeId, { nowMs }),
-        events: todayEvents,
-        completedPlanNotes,
-        chatExcerpts: todayChatExcerpts,
-        memoryNotes,
-        threadNotes,
-        bilibiliKnowledge,
-        placeNamesById,
-      });
-      const llmRes = await invokeActorSessionText({
-        safeId,
-        charName,
-        personasDir,
-        effectiveCfg,
-        runtime: options.runtime,
-        projectId: options.projectId,
-        prepared: prepared!,
-        fence: { actor: { ...snap.presence, runtimeGeneration: presence.runtimeGeneration },
-          naturalKey, tokenId: lease.tokenId, attemptNumber: lease.attemptNumber,
-          budget: taskBudget, switches: ["proactive_outbound", "qq_proactive", "image_gen"] },
-        prompt,
-        sessionTitle: `${charName} · 每日配图手账挑选`,
-        // A skipped delivery may be retried within the journal's two-attempt cap.
-        naturalKey: `${naturalKey}:text:${taskBudget.ledger?.textAttempts ?? 1}`,
-        budgetSummary: `每日手账经历挑选与配文 (${dayDate})`,
-      });
-      const parsed = parseJournalDraftJson(llmRes.text, fallbackTitle, isAtori);
-      if (parsed) {
-        title = options.explicitDraft?.title?.trim() || parsed.title;
-        shareText = shareText || parsed.shareText;
-        imagePrompt = imagePrompt || parsed.imagePrompt;
-      } else {
-        const plainText = sanitizeJournalShareText(llmRes.text);
-        const groundedSnippet =
-          todayEvents[0]?.summary ||
-          completedPlanNotes[0] ||
-          `今天在${snap.opportunity.currentLocation.name}安静地度过了一段时光`;
-        shareText =
-          shareText ||
-          (plainText.length >= 12
-            ? plainText
-            : `今天印象最深的是${groundedSnippet}，晚上顺手记进手账画下来给你看看。`);
-        imagePrompt =
-          imagePrompt ||
-          `Warm Japanese watercolor journal illustration of ${isAtori ? "Atori, a cute anime girl with chestnut-brown shoulder-length hair, small red side ribbon, warm reddish-amber eyes, white sailor-collar blouse with red bow tie, navy pleated skirt" : "a cozy anime companion"} in ${snap.opportunity.currentLocation.name} during a peaceful evening`;
-      }
-    }
-
-    const journalTurnEvidences = kernelStore.listEffectEvidences(safeId, {
-      dayDate,
-      timeZone: sleepPolicy.timeZone,
-    });
-    const journalClaimCheck = validateOutboundRealityClaims({
-      readingFacts: kernelStore.readingFactsForClaims(safeId),
-      text: shareText,
-      mode: "proactive",
-      nowMs,
-      snapshot: {
-        places: snap.places,
-        currentLocation: snap.opportunity.currentLocation,
-        currentLocationId: snap.presence.currentLocationId,
-        recentEvents: snap.recentEvents,
-        todayEvents,
-        objects: snap.objects,
-        allPublicObjects: snap.allPublicObjects,
-        heldItems: snap.heldItems,
-        wornItems: snap.wornItems,
-        placeItems: snap.placeItems?.map((it) => ({
-          itemId: it.itemId,
-          name: it.name,
-          category: it.category,
-          placeId: it.placeId ?? undefined,
-          containerId: it.containerId ?? undefined,
-          definitionRef: it.definitionRef,
-          stateText: it.stateText,
-          meta: it.meta,
-        })),
-        worldWeather: snap.worldWeather,
-        recentExperiences: snap.recentExperiences,
-      },
-      todayPlanItems: todayPlan?.items ?? [],
-      turnEvidences: journalTurnEvidences,
-    });
-    if (!journalClaimCheck.ok) {
-      kernelStore.settleExecution(tokenId, "failed", Date.now());
-      tokenSettled = true;
-      const skipped = kernelStore.failDailyJournal(
-        safeId,
-        dayDate,
-        "skipped",
-        `outbound_claim_blocked:${journalClaimCheck.reasonCode}`,
-      );
-      return {
-        status: "abstained",
-        reason: `outbound_claim_blocked:${journalClaimCheck.reasonCode}`,
-        dayDate,
-        channelId,
-        journal: skipped,
-      };
-    }
-
-    // Generate 1:1 journal illustration (enforces image_gen budget track)
-    const imgRes = await generateJournalIllustration({
-      executionAttempt: lease.attemptNumber,
-      personaId: safeId,
-      dayDate,
-      title,
-      imagePrompt,
-      personasDir,
-      globalCfg: effectiveCfg,
-      runtime: options.runtime,
-      trigger: options.trigger ?? "idle_wakeup",
-      nowMs,
-    });
-
-    if (!imgRes.generated) {
-      kernelStore.settleExecution(tokenId, "failed", Date.now());
-      tokenSettled = true;
-      const skipped = kernelStore.failDailyJournal(
-        safeId,
-        dayDate,
-        "skipped",
-        imgRes.skippedReason,
-        { title, storyText: shareText, imagePrompt },
-      );
-      return {
-        status: "skipped",
-        reason: imgRes.skippedReason,
-        dayDate,
-        channelId,
-        journal: skipped,
-        budgetDecision: imgRes.budgetDecision,
-      };
-    }
-
-    const pngBytes = fs.readFileSync(imgRes.filePath);
-    // A new binding must not receive output prepared for the previous account.
-    if (manager && (!qqRoute || manager.qqRoute(safeId)?.hub !== qqRoute.hub))
-      throw new Error("QQ_BINDING_CHANGED");
-    const worldHub =
-      qqRoute?.hub ??
-      options.worldHub ??
-      options.runtime?.worldHub ??
-      getOrCreateSharedWorldHub({ configPath: effectiveCfg.configPath });
-
-    const intent: ProactiveIntent = {
-      id: `journal_${dayDate}_${crypto.randomUUID().slice(0, 6)}`,
-      activityId: "daily_journal_share",
-      kind: "proactive_message",
-      scope: channelId,
-      world: "qqbot",
-      channelId,
-      mood: "warm",
-      title,
-      message: shareText,
-      diaryNote: `[${title}] ${shareText}`,
-      reason: "life_share",
-      attachment: {
-        kind: "image",
-        mimeType: "image/png",
-        fileName: imgRes.fileName,
-        size: pngBytes.byteLength,
-        width: imgRes.width,
-        height: imgRes.height,
-        fileDataBase64: pngBytes.toString("base64"),
-      },
-    };
-
-    const delivery = await deliverProactiveIntentToWorld(
-      safeId,
-      intent,
-      worldHub,
-      personasDir,
-      effectiveCfg,
-      nowMs,
-    );
-
-    if (delivery.status === "delivered") {
-      const deliveredAtMs = Date.now();
-      kernelStore.settleExecution(tokenId, "completed", deliveredAtMs);
-      tokenSettled = true;
-      kernelStore.recordProactiveReplyOutcome(safeId, "life_share", "sent", nowMs);
-
-      const completed = kernelStore.completeDailyJournal(safeId, dayDate, {
-        title,
-        storyText: shareText,
-        imagePrompt,
-        imageFile: imgRes.fileName,
-        costUsd: imgRes.costUsd,
-        channelId,
-        messageId: delivery.adapterMessageId || "",
-        sourceSummary,
-        deliveredAtMs,
-      });
-
-      const latestChat = getPersonaChatState(safeId, personasDir);
-      const deliveredIso = new Date(deliveredAtMs).toISOString();
-      latestChat.messages.push({
-        id: delivery.adapterMessageId || `msg_journal_${deliveredAtMs}`,
-        role: "companion",
-        speaker: safeId,
-        text: `[手账配图] ${shareText}`,
-        at: deliveredIso,
-        world: "qqbot",
-        channel: channelId,
-      });
-      latestChat.updatedAt = deliveredIso;
-      writeChatSessionAtomic(personaDir, latestChat);
-      emitKernelInvalidation(kernelStore, safeId, "chat_updated");
-
-      syncDeliveredShareToActivityStore(safeId, personasDir, {
-        world: "qqbot",
-        channelId,
-        intentId: intent.id,
-        activityId: intent.activityId,
-        loopId: null,
-        title,
-        messagePreview: shareText,
-        adapterMessageId: delivery.adapterMessageId ?? null,
-        nowMs,
-      });
-
-      return {
-        status: "delivered",
-        dayDate,
-        channelId,
-        journal: completed,
-        delivery,
-        budgetDecision: imgRes.budgetDecision,
-      };
-    }
-
-    if (delivery.status === "abstained") {
-      kernelStore.settleExecution(tokenId, "failed", Date.now());
-      tokenSettled = true;
-      const skipped = kernelStore.failDailyJournal(
-        safeId,
-        dayDate,
-        "skipped",
-        delivery.reason,
-        {
-          title,
-          storyText: shareText,
-          imagePrompt,
-          imageFile: imgRes.fileName,
-          costUsd: imgRes.costUsd,
-        },
-      );
-      return {
-        status: "abstained",
-        reason: delivery.reason,
-        dayDate,
-        channelId,
-        journal: skipped,
-        delivery,
-        budgetDecision: imgRes.budgetDecision,
-      };
-    }
-
-    kernelStore.settleExecution(tokenId, "delivery_unknown", Date.now());
-    tokenSettled = true;
-    const failed = kernelStore.failDailyJournal(
-      safeId,
-      dayDate,
-      "failed",
-      delivery.reason,
-      {
-        title,
-        storyText: shareText,
-        imagePrompt,
-        imageFile: imgRes.fileName,
-        costUsd: imgRes.costUsd,
-      },
-    );
-    return {
-      status: "failed",
-      reason: delivery.reason,
-      dayDate,
-      channelId,
-      journal: failed,
-      delivery,
-      budgetDecision: imgRes.budgetDecision,
-    };
-  } catch (err) {
-    if (tokenId && !tokenSettled) {
-      kernelStore.settleExecution(tokenId, "failed", Date.now());
-    }
-    const errMsg = err instanceof Error ? err.message : String(err);
-    const failed = kernelStore.failDailyJournal(safeId, dayDate, "failed", errMsg);
-    return {
-      status: "failed",
-      reason: errMsg,
-      dayDate,
-      channelId,
-      journal: failed,
-    };
   }
 }
 
@@ -5126,6 +4303,8 @@ export interface BuildRichToolEnvironmentPromptOptions {
 }
 
 export interface RunToolAutonomousLifeCycleOptions {
+  /** Set only by the unified event loop; recheck its controls on every step. */
+  lifeTick?: { submitted: number };
   personasDir?: string;
   globalCfg?: EmaGlobalConfig;
   runtime?: UseEmaRuntimeOptions;
@@ -5209,7 +4388,7 @@ function describeNeeds(needs?: KernelSnapshot["needs"]): string {
   return `${hungerDesc}；${fatigueDesc}；${moodDesc}`;
 }
 
-function describePostureZh(posture: string): string {
+export function describePostureZh(posture: string): string {
   switch (posture) {
     case "sleeping":
       return "正在睡觉";
@@ -7047,6 +6226,13 @@ export async function runToolAutonomousLifeCycle(
   // Model-driven path: max 1 recall (step 0) + 1 world action (step 0 or step 1).
   // Every model step individually acquires ExecutionGuard, consumes TaskBudget, prepares text route,
   // and passes through invokeActorSessionText + EmaBudgetLedger.
+  const lifeTick = options.lifeTick;
+  const assertCurrentTick = () => {
+    if (lifeTick && (fs.existsSync(disabledMarker) || !readPersonaLifeRhythmConfig(safeId, effectiveCfg).enabled ||
+        kernelStore.isKillSwitchDisabled("s5_reality_projection") || kernelStore.isKillSwitchDisabled("s5_item_writes"))) {
+      throw new Error("LIFE_TICK_REVOKED");
+    }
+  };
   const persona = getPersona(safeId, personasDir, effectiveCfg);
   const charName =
     persona?.parsed?.persona?.persona?.display_name ||
@@ -7078,9 +6264,10 @@ export async function runToolAutonomousLifeCycle(
       throw new Error(`EXECUTION_GUARD_BLOCKED: ${stepLease.reasonCode}`);
     }
     const tokenId = stepLease.tokenId;
-
+    let stepSubmitted = false;
     try {
-      const prepared = await prepareActorText(safeId, personasDir, options);
+      assertCurrentTick();
+      const prepared = await prepareActorText(safeId, personasDir, lifeTick ? { runtime: options.runtime } : options);
       const taskBudget = kernelStore.tryConsumeTaskBudget({
         naturalKey: stepNaturalKey,
         taskType: "autonomous_life",
@@ -7125,6 +6312,11 @@ export async function runToolAutonomousLifeCycle(
       });
 
       const llmRes = await invokeActorSessionText({
+        onSubmit: () => {
+          assertCurrentTick();
+          stepSubmitted = true;
+          if (lifeTick) lifeTick.submitted++;
+        },
         safeId,
         charName,
         personasDir,
@@ -7146,6 +6338,7 @@ export async function runToolAutonomousLifeCycle(
         budgetSummary: `自主生活 Tool-Use 决策 (${cycleId}#${stepIdx})`,
       });
 
+      assertCurrentTick();
       const parsed = parseModelToolCall(llmRes.text);
       if (!parsed) {
         kernelStore.settleExecution(tokenId, "completed", Date.now());
@@ -7212,15 +6405,17 @@ export async function runToolAutonomousLifeCycle(
         break;
       }
 
-      const stepOutcome = executeSingleWorldToolStep({
-        kernelStore,
-        safeId,
-        personasDir,
-        naturalKey: baseNaturalKey,
-        stepIndex: stepIdx,
-        call: parsed,
-        nowMs,
-        peerNames,
+      const stepOutcome = kernelStore.withExecutionLeaseSubmission({
+        naturalKey: stepNaturalKey, tokenId, attemptNumber: stepLease.attemptNumber, switches: ["autonomous_cycle"],
+      }, () => {
+        assertCurrentTick();
+        const current = kernelStore.ensurePresence(safeId);
+        if (!current.enabled || current.posture === "sleeping" || fs.existsSync(disabledMarker) ||
+            current.factToken !== stepSnap.presence.factToken || current.runtimeGeneration !== stepSnap.presence.runtimeGeneration ||
+            current.authorityEpoch !== stepSnap.presence.authorityEpoch) throw new Error("STALE_FACT_TOKEN");
+        return executeSingleWorldToolStep({
+          kernelStore, safeId, personasDir, naturalKey: baseNaturalKey, stepIndex: stepIdx, call: parsed, nowMs, peerNames,
+        });
       });
       const stepRes: ToolAutonomousLifeStepResult = { ...stepOutcome, usedModel: true };
       steps.push(stepRes);
@@ -7238,7 +6433,7 @@ export async function runToolAutonomousLifeCycle(
       kernelStore.settleExecution(tokenId, "completed", Date.now());
       break;
     } catch (err) {
-      kernelStore.settleExecution(tokenId, "delivery_unknown", Date.now());
+      kernelStore.settleExecution(tokenId, stepSubmitted ? "delivery_unknown" : "failed", Date.now());
       throw err;
     }
   }
@@ -7661,36 +6856,11 @@ export function runZeroCostHabitStep(
   return commitTransition(chosen, "habit_leisure_rotation");
 }
 
-function isModelExecutionAvailable(
-  options: UnifiedEventDrivenLifeTickOptions,
-  effectiveCfg: EmaGlobalConfig,
-  personasDir: string,
-): boolean {
-  if (options.hasAvailableModel === false) return false;
-  try {
-    const policy = liveSubmissionPolicy(effectiveCfg, personasDir);
-    if (!policy.modelCallsEnabled) return false;
-  } catch {
-    return false;
-  }
-  if (options.hasAvailableModel === true) return true;
-  if (options.host?.createSession && options.host?.run && options.host?.sessionResult) {
-    return true;
-  }
-  if (options.runtime?.boundedText?.enabled) {
-    return true;
-  }
-  if (options.runtime) {
-    const conn = resolvePenguinServerConnection(options.runtime.dataRoot ?? effectiveCfg.appDataDir);
-    return Boolean(conn.baseUrl && !conn.baseUrl.endsWith(":0"));
-  }
-  return false;
-}
-
 interface DetectedTier3Event {
   event: UnifiedLifeEventKind;
   cooldownKey: string;
-  consumeMetaKey?: string;
+  previousAt: number;
+  intent?: { key: string; value: string };
   feedback?: RichToolStepFeedback;
 }
 
@@ -7707,7 +6877,6 @@ function detectReadyTier3Event(
     if (
       !Number.isFinite(lastIntentAt) ||
       lastIntentAt <= 0 ||
-      nowMs < lastIntentAt ||
       nowMs - lastIntentAt >= CHAT_INTENT_COOLDOWN_MS
     ) {
       let summary = rawPendingIntent.trim();
@@ -7720,7 +6889,8 @@ function detectReadyTier3Event(
       return {
         event: "chat_intent",
         cooldownKey: `chat_intent_last_at:${safeId}`,
-        consumeMetaKey: `pending_chat_intent:${safeId}`,
+        previousAt: lastIntentAt,
+        intent: { key: `pending_chat_intent:${safeId}`, value: rawPendingIntent },
         feedback: {
           stepIndex: 0,
           tool: "recall",
@@ -7744,12 +6914,11 @@ function detectReadyTier3Event(
     if (
       !Number.isFinite(lastInvAt) ||
       lastInvAt <= 0 ||
-      nowMs < lastInvAt ||
       nowMs - lastInvAt >= SOCIAL_INVITE_COOLDOWN_MS
     ) {
       return {
         event: "social_encounter_or_invite",
-        cooldownKey: invCooldownKey,
+        cooldownKey: invCooldownKey, previousAt: lastInvAt,
       };
     }
   }
@@ -7763,12 +6932,11 @@ function detectReadyTier3Event(
       if (
         !Number.isFinite(lastEncAt) ||
         lastEncAt <= 0 ||
-        nowMs < lastEncAt ||
         nowMs - lastEncAt >= SOCIAL_ENCOUNTER_COOLDOWN_MS
       ) {
         return {
           event: "social_encounter_or_invite",
-          cooldownKey: encCooldownKey,
+          cooldownKey: encCooldownKey, previousAt: lastEncAt,
         };
       }
     }
@@ -7781,7 +6949,7 @@ function detectReadyTier3Event(
     if (!store.getMeta(worldEventKey)) {
       return {
         event: "world_event",
-        cooldownKey: worldEventKey,
+        cooldownKey: worldEventKey, previousAt: 0,
         feedback: {
           stepIndex: 0,
           tool: "use",
@@ -7801,12 +6969,11 @@ function detectReadyTier3Event(
     if (
       !Number.isFinite(lastSetbackAt) ||
       lastSetbackAt <= 0 ||
-      nowMs < lastSetbackAt ||
       nowMs - lastSetbackAt >= SETBACK_REPLAN_COOLDOWN_MS
     ) {
       return {
         event: "setback_or_need",
-        cooldownKey: setbackKey,
+        cooldownKey: setbackKey, previousAt: lastSetbackAt,
         feedback: {
           stepIndex: 0,
           tool: "use",
@@ -7820,13 +6987,6 @@ function detectReadyTier3Event(
   }
 
   return null;
-}
-
-function countToolModelCalls(res: RunToolAutonomousLifeCycleResult): number {
-  const stepCalls = res.steps.filter((s) => s.usedModel).length;
-  if (stepCalls > 0) return stepCalls;
-  if (res.reasonCode === "invalid_model_tool_call") return 1;
-  return 0;
 }
 
 /**
@@ -7845,262 +7005,284 @@ export async function runUnifiedEventDrivenLifeTick(
     const { effectiveCfg, personasDir } = resolveEffectiveConfig(options);
     const store = getOrCreateKernelStore(effectiveCfg);
     const nowMs = options.nowMs ?? Date.now();
-    store.expireDueWorldEvents(nowMs);
-    let presence = store.ensurePresence(safeId);
-    const disabledMarker = path.join(getAgentStateDir(safeId, effectiveCfg), ".ema_disabled");
+    const result = await advanceLifeTick(safeId, options, effectiveCfg, personasDir, store, nowMs);
+    const key = `life_last_tick:${safeId}`;
+    let lastToolAtMs: number | undefined;
+    try { lastToolAtMs = JSON.parse(store.getMeta(key) || "null")?.lastToolAtMs; } catch { /* old observation */ }
+    if (result.tier === "tier3_tool" && result.modelCalls > 0) lastToolAtMs = nowMs;
+    store.setMeta(key, JSON.stringify({ tier: result.tier, atMs: nowMs, lastToolAtMs }));
+    return result;
+  });
+}
 
-    if (!presence.enabled || fs.existsSync(disabledMarker)) {
+async function advanceLifeTick(
+  safeId: string, options: UnifiedEventDrivenLifeTickOptions, effectiveCfg: EmaGlobalConfig,
+  personasDir: string, store: ReturnType<typeof getOrCreateKernelStore>, nowMs: number,
+): Promise<UnifiedEventDrivenLifeTickResult> {
+  store.expireDueWorldEvents(nowMs);
+  let presence = store.ensurePresence(safeId);
+  const disabledMarker = path.join(getAgentStateDir(safeId, effectiveCfg), ".ema_disabled");
+
+  if (!readPersonaLifeRhythmConfig(safeId, effectiveCfg).enabled) {
+    return { ok: false, personaId: safeId, modelCalls: 0, tier: "gate", reason: "LIFE_RHYTHM_PAUSED",
+      snapshot: store.getSnapshot(safeId, { nowMs }) };
+  }
+  if (!presence.enabled || fs.existsSync(disabledMarker)) {
+    return {
+      ok: false,
+      personaId: safeId,
+      modelCalls: 0,
+      tier: "gate",
+      reason: "ACTOR_DISABLED_FAIL_CLOSED",
+      snapshot: store.getSnapshot(safeId, { nowMs }),
+    };
+  }
+  for (const sw of ["autonomous_cycle", "s5_reality_projection", "s5_item_writes"] as const) {
+    if (store.isKillSwitchDisabled(sw)) {
       return {
         ok: false,
         personaId: safeId,
         modelCalls: 0,
         tier: "gate",
-        reason: "ACTOR_DISABLED_FAIL_CLOSED",
+        reason: `KILL_SWITCH_ACTIVE:${sw}`,
         snapshot: store.getSnapshot(safeId, { nowMs }),
       };
     }
-    for (const sw of ["autonomous_cycle", "s5_reality_projection", "s5_item_writes"] as const) {
-      if (store.isKillSwitchDisabled(sw)) {
-        return {
-          ok: false,
+  }
+
+  const sleepPolicy = resolveEffectivePersonaSleepPolicy(safeId, effectiveCfg);
+  const { minuteOfDay, localTimeText } = getLocalTimeParts(nowMs, sleepPolicy.timeZone);
+  const inQuiet = isMinuteInQuietHours(
+    minuteOfDay,
+    sleepPolicy.quietHoursStartMinute,
+    sleepPolicy.quietHoursEndMinute,
+  );
+  const dayDate = localTimeText.slice(0, 10);
+
+  if (presence.posture === "sleeping") {
+    let wokeUp = false;
+    if (options.allowAutonomousSleepWake !== false) {
+      const needs = store.getActorNeeds(safeId, nowMs);
+      const elapsedSleepMs = Math.max(0, nowMs - presence.updatedAt);
+      const restedEnough =
+        (elapsedSleepMs >= 5 * 3600_000 && needs.fatigue <= 18) ||
+        (elapsedSleepMs >= 4 * 3600_000 && minuteOfDay >= 7 * 60 && minuteOfDay < 12 * 60 && needs.fatigue <= 30) ||
+        elapsedSleepMs >= 9 * 3600_000;
+      if (restedEnough) {
+        const wakeRcpt = store.submitIntent({
           personaId: safeId,
-          modelCalls: 0,
-          tier: "gate",
-          reason: `KILL_SWITCH_ACTIVE:${sw}`,
-          snapshot: store.getSnapshot(safeId, { nowMs }),
-        };
-      }
-    }
-
-    const sleepPolicy = resolveEffectivePersonaSleepPolicy(safeId, effectiveCfg);
-    const { minuteOfDay, localTimeText } = getLocalTimeParts(nowMs, sleepPolicy.timeZone);
-    const inQuiet = isMinuteInQuietHours(
-      minuteOfDay,
-      sleepPolicy.quietHoursStartMinute,
-      sleepPolicy.quietHoursEndMinute,
-    );
-    const dayDate = localTimeText.slice(0, 10);
-
-    if (presence.posture === "sleeping") {
-      let wokeUp = false;
-      if (options.allowAutonomousSleepWake !== false) {
-        const needs = store.getActorNeeds(safeId, nowMs);
-        const elapsedSleepMs = Math.max(0, nowMs - presence.updatedAt);
-        const restedEnough =
-          (elapsedSleepMs >= 5 * 3600_000 && needs.fatigue <= 18) ||
-          (elapsedSleepMs >= 4 * 3600_000 && minuteOfDay >= 7 * 60 && minuteOfDay < 12 * 60 && needs.fatigue <= 30) ||
-          elapsedSleepMs >= 9 * 3600_000;
-        if (restedEnough) {
-          const wakeRcpt = store.submitIntent({
-            personaId: safeId,
-            actionId: "action:wake_up",
-            idempotencyKey: `auto-wake:${safeId}:${dayDate}:${nowMs}`,
-            expectedFactToken: presence.factToken,
-            note: "睡饱了，自然醒来伸了个懒腰",
-            nowMs,
-          });
-          if (wakeRcpt.accepted) {
-            presence = store.ensurePresence(safeId);
-            wokeUp = presence.posture !== "sleeping";
-          }
+          actionId: "action:wake_up",
+          idempotencyKey: `auto-wake:${safeId}:${dayDate}:${nowMs}`,
+          expectedFactToken: presence.factToken,
+          note: "睡饱了，自然醒来伸了个懒腰",
+          nowMs,
+        });
+        if (wakeRcpt.accepted) {
+          presence = store.ensurePresence(safeId);
+          wokeUp = presence.posture !== "sleeping";
         }
       }
-      if (!wokeUp) {
-        return {
-          ok: false,
-          personaId: safeId,
-          modelCalls: 0,
-          tier: "gate",
-          reason: "ACTOR_SLEEPING_LOCKED",
-          snapshot: store.getSnapshot(safeId, { nowMs }),
-        };
-      }
     }
-
-    if (options.enforceQuietHoursGate === true && !options.ignoreQuietHours && inQuiet) {
+    if (!wokeUp) {
       return {
         ok: false,
         personaId: safeId,
         modelCalls: 0,
         tier: "gate",
-        reason: "QUIET_HOURS_ACTIVE",
+        reason: "ACTOR_SLEEPING_LOCKED",
         snapshot: store.getSnapshot(safeId, { nowMs }),
       };
     }
+  }
 
-    const canCallModel = isModelExecutionAvailable(options, effectiveCfg, personasDir);
-    const existingPlan = store.getDailyPlan(safeId, dayDate);
+  if (options.enforceQuietHoursGate === true && !options.ignoreQuietHours && inQuiet) {
+    return {
+      ok: false,
+      personaId: safeId,
+      modelCalls: 0,
+      tier: "gate",
+      reason: "QUIET_HOURS_ACTIVE",
+      snapshot: store.getSnapshot(safeId, { nowMs }),
+    };
+  }
 
-    // Tier 1: Morning coarse DailyPlan (at most once per day when model/host is available)
-    if (!existingPlan && canCallModel) {
-      const planResult = await generateDailyWorldPlan(safeId, {
-        globalCfg: effectiveCfg,
-        personasDir,
-        runtime: options.runtime,
-        host: options.host,
-        nowMs,
-      });
-      return {
-        ok: planResult.ok,
-        personaId: safeId,
-        modelCalls: planResult.usedModel ? 1 : 0,
-        tier: "tier1_plan",
-        reason: planResult.reason,
-        planResult,
-        snapshot: store.getSnapshot(safeId, { nowMs }),
-      };
-    }
+  const canCallModel = options.hasAvailableModel !== false &&
+    getLifeTextCapability(safeId, effectiveCfg, options.runtime).available;
+  const existingPlan = store.getDailyPlan(safeId, dayDate);
 
-    // Tier 2a: Scheduled DailyPlan / Commitment step (0 LLM)
-    const scheduledResult = executeScheduledDailyStepOrLifeStep(safeId, {
+  // Tier 1: one create-only attempt per local day. A blocked lease must not starve Tier 2.
+  if (!existingPlan) {
+    const planResult = await generateDailyWorldPlan(safeId, {
+      hasAvailableModel: canCallModel,
+      requireActiveEngine: true,
       globalCfg: effectiveCfg,
       personasDir,
       runtime: options.runtime,
       host: options.host,
-      worldHub: options.worldHub ?? options.runtime?.worldHub,
       nowMs,
-      ignoreQuietHours: options.ignoreQuietHours ?? true,
-      allowBackgroundDailyPlan: false,
-      allowBackgroundDailyJournal: canCallModel ? undefined : false,
-      skipDeterministicFallback: true,
     });
+    if (planResult.usedModel || (canCallModel && planResult.plan)) return {
+      ok: planResult.ok,
+      personaId: safeId,
+      modelCalls: planResult.usedModel ? 1 : 0,
+      tier: "tier1_plan",
+      reason: planResult.reason,
+      planResult,
+      snapshot: store.getSnapshot(safeId, { nowMs }),
+    };
+  }
 
-    if (scheduledResult.ok) {
-      if (scheduledResult.snapshot.presence.posture === "sleeping" && options.coordinator) {
-        void triggerSleepMicroDreamIfNeeded(safeId, {
-          nowMs,
-          globalCfg: effectiveCfg,
-          personasDir,
-          coordinator: options.coordinator,
-        }).catch((err) => warnNonFatal("life-tick:tier2a-sleep-dream", err));
-      }
-      return {
-        ok: true,
-        personaId: safeId,
-        modelCalls: 0,
-        tier: "tier2_scheduled",
-        reason: scheduledResult.reason,
-        scheduledResult,
-        snapshot: scheduledResult.snapshot,
-      };
-    }
+  // Tier 2a: Scheduled DailyPlan / Commitment step (0 LLM)
+  const scheduledResult = executeScheduledDailyStepOrLifeStep(safeId, {
+    globalCfg: effectiveCfg,
+    personasDir,
+    runtime: options.runtime,
+    host: options.host,
+    worldHub: options.worldHub ?? options.runtime?.worldHub,
+    nowMs,
+    ignoreQuietHours: options.ignoreQuietHours ?? true,
+    allowBackgroundDailyPlan: false,
+    allowBackgroundCommitmentShare: canCallModel ? undefined : false,
+    skipDeterministicFallback: true,
+  });
 
-    let tier2Setback: { code: string; feedback: string } | undefined;
-    if (scheduledResult.reason !== "no_due_plan_item") {
-      tier2Setback = {
-        code: scheduledResult.reason,
-        feedback: `今日日程项执行受阻（${scheduledResult.reason}），需要换个方式或调整。`,
-      };
-    }
-
-    // Check high-priority Event A / Event B before running Tier 2b habit step so actor does not wander away
-    const preTier3Event =
-      canCallModel && !tier2Setback ? detectReadyTier3Event(store, safeId, nowMs) : null;
-
-    let habitResult: ZeroCostHabitStepResult | undefined;
-    if (!preTier3Event && scheduledResult.reason === "no_due_plan_item") {
-      habitResult = runZeroCostHabitStep(store, safeId, nowMs);
-      if (habitResult.needReplanReason) {
-        tier2Setback = {
-          code: habitResult.needReplanReason,
-          feedback:
-            habitResult.needReplanReason === "hungry_no_food"
-              ? "肚子饿了，但家里和身上没有可直接吃的食物，需要去外面买点吃的或补货。"
-              : `日常行动受阻（${habitResult.needReplanReason}），需要调整绕行。`,
-        };
-      } else if (habitResult.acted) {
-        if (
-          (habitResult.enteredSleep || habitResult.snapshot.presence.posture === "sleeping") &&
-          options.coordinator
-        ) {
-          void triggerSleepMicroDreamIfNeeded(safeId, {
-            nowMs,
-            globalCfg: effectiveCfg,
-            personasDir,
-            coordinator: options.coordinator,
-          }).catch((err) => warnNonFatal("life-tick:tier2b-sleep-dream", err));
-        }
-        return {
-          ok: true,
-          personaId: safeId,
-          modelCalls: 0,
-          tier: "tier2_habit",
-          reason: habitResult.reason,
-          scheduledResult,
-          habitResult,
-          snapshot: habitResult.snapshot,
-        };
-      }
-    }
-
-    // Tier 3: Event-driven Tool-Use decision (only if model/host is available AND a real event passed cooldown)
-    const readyEvent = canCallModel
-      ? preTier3Event ?? detectReadyTier3Event(store, safeId, nowMs, tier2Setback)
-      : null;
-
-    if (!readyEvent) {
-      return {
-        ok: true,
-        personaId: safeId,
-        modelCalls: 0,
-        tier: "idle",
-        reason: habitResult?.reason || scheduledResult.reason || "no_event_0_llm",
-        scheduledResult,
-        ...(habitResult ? { habitResult } : {}),
-        snapshot: store.getSnapshot(safeId, { nowMs }),
-      };
-    }
-
-    // Atomically consume pending intent & record cooldown BEFORE calling the model to prevent retry storms
-    if (readyEvent.consumeMetaKey) {
-      store.setMeta(readyEvent.consumeMetaKey, "");
-    }
-    store.setMeta(readyEvent.cooldownKey, String(nowMs));
-
-    try {
-      const toolResult = await runToolAutonomousLifeCycle(safeId, {
+  if (scheduledResult.ok) {
+    if (scheduledResult.snapshot.presence.posture === "sleeping" && options.coordinator) {
+      void triggerSleepMicroDreamIfNeeded(safeId, {
+        nowMs,
         globalCfg: effectiveCfg,
         personasDir,
-        runtime: options.runtime,
-        host: options.host,
-        projectId: options.projectId,
-        nowMs,
-        cycleKey: `evt_${readyEvent.event}_${nowMs}`,
-        ...(readyEvent.feedback ? { recentFeedback: [readyEvent.feedback] } : {}),
-      });
-      if (toolResult.ok && toolResult.snapshot.presence.posture === "sleeping" && options.coordinator) {
+        coordinator: options.coordinator,
+      }).catch((err) => warnNonFatal("life-tick:tier2a-sleep-dream", err));
+    }
+    return {
+      ok: true,
+      personaId: safeId,
+      modelCalls: 0,
+      tier: "tier2_scheduled",
+      reason: scheduledResult.reason,
+      scheduledResult,
+      snapshot: scheduledResult.snapshot,
+    };
+  }
+
+  let tier2Setback: { code: string; feedback: string } | undefined;
+  if (scheduledResult.reason !== "no_due_plan_item") {
+    tier2Setback = {
+      code: scheduledResult.reason,
+      feedback: `今日日程项执行受阻（${scheduledResult.reason}），需要换个方式或调整。`,
+    };
+  }
+
+  // Check high-priority Event A / Event B before running Tier 2b habit step so actor does not wander away
+  const preTier3Event =
+    canCallModel && !tier2Setback ? detectReadyTier3Event(store, safeId, nowMs) : null;
+
+  let habitResult: ZeroCostHabitStepResult | undefined;
+  if (!preTier3Event && scheduledResult.reason === "no_due_plan_item") {
+    habitResult = runZeroCostHabitStep(store, safeId, nowMs);
+    if (habitResult.needReplanReason) {
+      tier2Setback = {
+        code: habitResult.needReplanReason,
+        feedback:
+          habitResult.needReplanReason === "hungry_no_food"
+            ? "肚子饿了，但家里和身上没有可直接吃的食物，需要去外面买点吃的或补货。"
+            : `日常行动受阻（${habitResult.needReplanReason}），需要调整绕行。`,
+      };
+    } else if (habitResult.acted) {
+      if (
+        (habitResult.enteredSleep || habitResult.snapshot.presence.posture === "sleeping") &&
+        options.coordinator
+      ) {
         void triggerSleepMicroDreamIfNeeded(safeId, {
           nowMs,
           globalCfg: effectiveCfg,
           personasDir,
           coordinator: options.coordinator,
-        }).catch((err) => warnNonFatal("life-tick:tier3-sleep-dream", err));
+        }).catch((err) => warnNonFatal("life-tick:tier2b-sleep-dream", err));
       }
       return {
-        ok: toolResult.ok,
-        personaId: safeId,
-        modelCalls: countToolModelCalls(toolResult),
-        tier: "tier3_tool",
-        reason: `event_${readyEvent.event}`,
-        triggeredEvent: readyEvent.event,
-        scheduledResult,
-        ...(habitResult ? { habitResult } : {}),
-        toolResult,
-        snapshot: toolResult.snapshot,
-      };
-    } catch (err) {
-      warnNonFatal(`life-tick:tier3:${readyEvent.event}`, err);
-      return {
-        ok: false,
+        ok: true,
         personaId: safeId,
         modelCalls: 0,
-        tier: "tier3_tool",
-        reason: `tier3_error:${toErrorMessage(err)}`,
-        triggeredEvent: readyEvent.event,
+        tier: "tier2_habit",
+        reason: habitResult.reason,
         scheduledResult,
-        ...(habitResult ? { habitResult } : {}),
-        snapshot: store.getSnapshot(safeId, { nowMs }),
+        habitResult,
+        snapshot: habitResult.snapshot,
       };
     }
-  });
+  }
+
+  // Tier 3: Event-driven Tool-Use decision (only if model/host is available AND a real event passed cooldown)
+  const readyEvent = canCallModel
+    ? preTier3Event ?? detectReadyTier3Event(store, safeId, nowMs, tier2Setback)
+    : null;
+
+  if (!readyEvent) {
+    return {
+      ok: true,
+      personaId: safeId,
+      modelCalls: 0,
+      tier: "idle",
+      reason: habitResult?.reason || scheduledResult.reason || "no_event_0_llm",
+      scheduledResult,
+      ...(habitResult ? { habitResult } : {}),
+      snapshot: store.getSnapshot(safeId, { nowMs }),
+    };
+  }
+
+  // Atomically consume pending intent & record cooldown BEFORE calling the model to prevent retry storms
+  if (!store.claimLifeEvent(readyEvent, nowMs)) {
+    return { ok: true, personaId: safeId, modelCalls: 0, tier: "idle", reason: "event_already_claimed",
+      scheduledResult, snapshot: store.getSnapshot(safeId, { nowMs }) };
+  }
+
+  const lifeTick = { submitted: 0 };
+  try {
+    const toolResult = await runToolAutonomousLifeCycle(safeId, {
+      lifeTick,
+      globalCfg: effectiveCfg,
+      personasDir,
+      runtime: options.runtime,
+      host: options.host,
+      projectId: options.projectId,
+      nowMs,
+      cycleKey: `evt_${readyEvent.event}_${nowMs}`,
+      ...(readyEvent.feedback ? { recentFeedback: [readyEvent.feedback] } : {}),
+    });
+    if (toolResult.ok && toolResult.snapshot.presence.posture === "sleeping" && options.coordinator) {
+      void triggerSleepMicroDreamIfNeeded(safeId, {
+        nowMs,
+        globalCfg: effectiveCfg,
+        personasDir,
+        coordinator: options.coordinator,
+      }).catch((err) => warnNonFatal("life-tick:tier3-sleep-dream", err));
+    }
+    return {
+      ok: toolResult.ok,
+      personaId: safeId,
+      modelCalls: lifeTick.submitted,
+      tier: "tier3_tool",
+      reason: `event_${readyEvent.event}`,
+      triggeredEvent: readyEvent.event,
+      scheduledResult,
+      ...(habitResult ? { habitResult } : {}),
+      toolResult,
+      snapshot: toolResult.snapshot,
+    };
+  } catch (err) {
+    warnNonFatal(`life-tick:tier3:${readyEvent.event}`, err);
+    return {
+      ok: false,
+      personaId: safeId,
+      modelCalls: lifeTick.submitted,
+      tier: "tier3_tool",
+      reason: `tier3_error:${toErrorMessage(err)}`,
+      triggeredEvent: readyEvent.event,
+      scheduledResult,
+      ...(habitResult ? { habitResult } : {}),
+      snapshot: store.getSnapshot(safeId, { nowMs }),
+    };
+  }
 }

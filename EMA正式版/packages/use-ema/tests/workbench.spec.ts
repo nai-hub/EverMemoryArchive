@@ -1345,7 +1345,7 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
     });
   });
 
-  it("persists persona model-config.json via GET/POST /persona/model, validates inputs, preserves across applyPersonaCardPreservingData, and applies unified model across chat/world/autonomous-life", async () => {
+  it("persists persona model-config.json via GET/POST /persona/model, validates inputs, preserves across applyPersonaCardPreservingData, uses the chat model for conversations and requires separate bounded life transport", async () => {
     const http = await import("node:http");
     const {
       dispatchWorldDeferElapsedToAgentSession,
@@ -1604,6 +1604,24 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
         modelId: "gemini-3.8-flash",
       });
 
+      const modelRoute = "/api/plugins/@local/ema-formal/persona/model";
+      const setEffort = (thinkingLevel: unknown) => app.request(modelRoute, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: "atori", thinkingLevel }),
+      });
+      const readModel = async () => (await app.request(`${modelRoute}?id=atori`)).json();
+      expect(await readModel()).toMatchObject({ thinkingLevel: "low" });
+      for (const invalid of ["", "unknown", "HIGH", true, 3, null, ["low"]]) {
+        expect((await setEffort(invalid)).status).toBe(400);
+      }
+      expect(getPersonaModelConfig("atori", globalCfg.personasDir)?.thinkingLevel).toBeUndefined();
+      for (const thinkingLevel of ["low", "medium", "xhigh", "max", "high"]) {
+        expect(await (await setEffort(thinkingLevel)).json()).toMatchObject({
+          thinkingLevel, switchedSession: false, model: { modelId: "gemini-3.8-flash" },
+        });
+      }
+      expect(await readModel()).toMatchObject({ thinkingLevel: "high" });
+
       // Pre-mark agent system_config.yaml and seed an existing worldRouteSessionId using gemini-3.8-flash
       const agentStateDir = path.join(globalCfg.appDataDir, "agents", "ema_formal_atori", "agent_state");
       fs.mkdirSync(agentStateDir, { recursive: true });
@@ -1711,6 +1729,8 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
         modelId: "deepseek-v4-pro",
       });
 
+      // Updating the primary and applying a persona card must preserve the effort setting.
+      expect(getPersonaModelConfig("atori", globalCfg.personasDir)?.thinkingLevel).toBe("high");
       // 5. Simulate an external stale session model on sess-route-2 so sendPersonaChatMessage triggers switch-model automatically
       sessionModels.set("sess-route-2", {
         provider: "penguin-go",
@@ -1736,7 +1756,14 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
         ),
       ).toBe(true);
 
-      // 6. world-dispatch (input / defer / idle) and autonomous-life (generateDailyWorldPlan) default to saved deepseek-v4-pro
+      const patchEfforts = () => recordedRequests.filter(r => r.method === "PATCH" && r.url === "/api/sessions/sess-route-2")
+        .map(r => r.body?.thinkingLevel);
+      expect(patchEfforts()).toEqual(["high"]);
+      recordedRequests.length = 0;
+      expect((await setEffort("medium")).status).toBe(200);
+      expect(recordedRequests.some(r => r.url.includes("/sessions"))).toBe(false);
+
+      // 6. Foreground dispatch uses the saved primary. Autonomous planning must never inherit it.
       recordedRequests.length = 0;
       await dispatchWorldInputToAgentSession(
         "atori",
@@ -1764,6 +1791,8 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
       );
       expect(sessionModels.get("sess-route-2")?.modelId).toBe("deepseek-v4-pro");
 
+      expect(patchEfforts()).toEqual(["medium", "medium"]);
+      recordedRequests.length = 0;
       mockBoundedPenguin("deepseek-v4-pro", "gemini-3.8-flash");
       await dispatchWorldIdleWakeupToAgentSession(
         "atori",
@@ -1780,7 +1809,8 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
       );
       expect(sessionModels.get("sess-route-2")?.modelId).toBe("deepseek-v4-pro");
 
-      // autonomous-life generateDailyWorldPlan creates an isolated session with light model (gemini-3.8-flash) rather than heavy primary deepseek-v4-pro
+      expect(recordedRequests.filter(r => r.method === "PATCH").map(r => r.body?.thinkingLevel)).toEqual(["low"]);
+      // Neither the primary nor the light catalog entry authorizes an unbounded Penguin session.
       const planRes = await generateDailyWorldPlan("atori", {
         personasDir: globalCfg.personasDir,
         globalCfg,
@@ -1794,8 +1824,8 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
           /\/api\/projects\/[^/]+\/agents\/[^/]+\/sessions$/.test(r.url) &&
           String(r.body?.title || "").includes("晨间今日日程规划"),
       );
-      expect(planCreateReq?.body?.provider).toBe("penguin-go");
-      expect(planCreateReq?.body?.modelId).toBe("gemini-3.8-flash");
+      expect(planCreateReq).toBeUndefined();
+      expect(planRes).toMatchObject({ usedModel: false, plan: { source: "fallback" } });
 
       // 7. POST /persona/model returns 409 when active session switch rejects with 409 model_unavailable,
       //    and does not block config save when session returns 404
@@ -2575,18 +2605,28 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
       expect(setUnchangedPrimaryWithLight.status).toBe(200);
       expect(switchCalls).toBe(switchCallsBeforeUnchanged);
 
-      mockBoundedPenguin("gemini-3.8-flash", "deepseek-flash");
-      // autonomous-life uses configured custom lightModel (gemini-3.8-flash)
-      await generateDailyWorldPlan("sakana_light", {
+      // Catalog selection is not permission to call a persistent session. Use the
+      // same single-use capability contract as the scheduled plugin (synthetic only).
+      const calls: string[] = [];
+      const planWith = (modelId: string) => generateDailyWorldPlan("sakana_light", {
         personasDir: globalCfg.personasDir,
         globalCfg,
-        runtime,
+        runtime: { ...runtime, boundedText: { enabled: true, endpoint: {
+          protocol: "ema.bounded-text/v1", provider: "penguin-go", modelId,
+          maxAttempts: 1, maxInputTokens: 8000, maxOutputTokens: 1024,
+          authorize: () => true, countTotalInputTokens: () => 8000,
+          submitOnce: async r => {
+            calls.push(r.modelId);
+            return { requestId: r.requestId, provider: r.provider, modelId: r.modelId, attempts: 1,
+              inputTokens: r.inputTokens, outputTokens: 42,
+              text: JSON.stringify({ plan: [{ time: "16:00", placeId: "lighthouse-square", actionId: "action:stroll_square" }] }) };
+          },
+        } } },
         force: true,
       });
-      const customPlanReq = recordedRequests.find(
-        (r) => r.method === "POST" && r.url.includes("/sessions") && String(r.body?.title || "").includes("晨间今日日程规划"),
-      );
-      expect(customPlanReq?.body?.modelId).toBe("gemini-3.8-flash");
+      const customPlan = await planWith("gemini-3.8-flash");
+      expect(customPlan).toMatchObject({ usedModel: true, plan: { source: "llm", model: "gemini-3.8-flash" } });
+      expect(calls).toEqual(["gemini-3.8-flash"]);
 
       // Reject invalid lightModel input types or unavailable light model
       expect(
@@ -2634,18 +2674,13 @@ describe("Penguin Hybrid Plugin (@local/ema-formal)", () => {
       });
       expect(getPersonaModelConfig("sakana_light", globalCfg.personasDir)?.lightModelId).toBeUndefined();
 
-      // autonomous-life after clearing lightModel uses auto_light (deepseek-flash)
+      // Changing the selected model must not re-bill or overwrite today's existing anchors.
       recordedRequests.length = 0;
-      await generateDailyWorldPlan("sakana_light", {
-        personasDir: globalCfg.personasDir,
-        globalCfg,
-        runtime,
-        force: true,
-      });
-      const autoPlanReq = recordedRequests.find(
-        (r) => r.method === "POST" && r.url.includes("/sessions") && String(r.body?.title || "").includes("晨间今日日程规划"),
-      );
-      expect(autoPlanReq?.body?.modelId).toBe("deepseek-flash");
+      const sameDay = await planWith("deepseek-flash");
+      expect(sameDay.reason).toBe("already_planned");
+      expect(sameDay.plan).toEqual(customPlan.plan);
+      expect(calls).toEqual(["gemini-3.8-flash"]);
+      expect(recordedRequests.some(r => r.method === "POST" && r.url.includes("/sessions"))).toBe(false);
 
       // 3. Unwritable appDataDir degrades safely, and valid appDataDir creates minimal zero-skill/zero-tool ema_formal_d0_summarizer
       const blockedFile = path.join(freshRoot, "not-a-dir");

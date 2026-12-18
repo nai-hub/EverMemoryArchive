@@ -69,7 +69,7 @@ function cycle(decision: string | typeof choose, cycleKey?: string) {
 function tick() {
   return executeScheduledDailyStepOrLifeStep(id, {
     globalCfg, personasDir: globalCfg.personasDir, host,
-    allowBackgroundDailyJournal: false,
+    allowBackgroundCommitmentShare: false,
   });
 }
 function later() {

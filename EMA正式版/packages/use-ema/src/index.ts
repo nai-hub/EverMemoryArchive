@@ -1,5 +1,3 @@
-import { pathToFileURL } from "node:url";
-import os from "node:os";
 /**
  * @local/ema-formal — Penguin Hybrid Plugin for EverMemoryArchive (EMA).
  *
@@ -13,6 +11,7 @@ import os from "node:os";
  */
 
 import crypto from "node:crypto";
+import { foregroundThinkingOptions } from "./services/persona-store.js";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,8 +115,9 @@ import {
   type RegisteredWorldPluginEntry,
 } from "./world-contract.js";
 import { connectors, inactiveLegacyQQ, PersonaWorlds } from "./services/persona-worlds.js";
+import type { BoundedTextEndpoint } from "./services/bounded-text-transport.js";
 import { startMoments } from "./services/moments.js";
-import { LivingError, contextFor, tickLiving, tickClock } from "./services/living.js";
+import { LivingError, contextFor, tickClock } from "./services/living.js";
 import { createChatSubmission } from "./services/budget-ledger.js";
 import { recallPersona } from "./services/cognition.js";
 import { ensureMinimalD0EvaluatorAgent } from "./services/world-dispatch.js";
@@ -234,6 +234,8 @@ export class EmaFormalPlugin {
   @Bind("EmaFormalRoutes.routes") routes!: Hono;
   worldHub!: SharedWorldHub;
   private personaWorlds?: PersonaWorlds;
+  /** Trusted embedding host only. No HTTP, persisted settings or session-runner fallback. */
+  lifeTextEndpointFor?: (personaId: string) => BoundedTextEndpoint | undefined;
   private mountedWorlds = new Map<string, EmaWorld>();
 
   /**
@@ -287,6 +289,13 @@ export class EmaFormalPlugin {
     }
     const emaConfig = ensureEmaGlobalConfig({ dataRoot, emaDataDir });
 
+    // Resolve on each turn so revocation or a different persona's light model cannot be bypassed.
+    const lifeTextFor = (personaId: string) => {
+      try {
+        const endpoint = this.lifeTextEndpointFor?.(personaId);
+        return endpoint ? { enabled: true, endpoint } : undefined;
+      } catch { return undefined; }
+    };
     const RESERVED_WORLD_IDS = new Set(["channel", "routes"]);
     const worldsById = new Map<string, RegisteredWorldPluginEntry>();
     for (const entry of contributions.worlds ?? []) {
@@ -529,21 +538,24 @@ export class EmaFormalPlugin {
     const getOrCreateActivityScheduler = (
       personaId: string,
       latestCfg: ReturnType<typeof loadEmaGlobalConfig>,
-      options?: { startTimer?: boolean; startQuietBoundaryOnly?: boolean },
+      syncTimers = true,
     ): EmaActivityScheduler | null => {
-      const kStore = getOrCreateKernelStore(latestCfg);
-      const actorEnabled = kStore.ensurePresence(personaId).enabled;
+      const sync = (scheduler: EmaActivityScheduler) => {
+        // The life loop owns all autonomous decisions. Keep the activity store for
+        // conversations, delivery fences and dreams, never a second organic timer.
+        if (!syncTimers) return;
+        const enabled = getOrCreateKernelStore(latestCfg).ensurePresence(personaId).enabled;
+        if (enabled && hasExplicitSleepOverride(personaId, latestCfg)) scheduler.startQuietBoundaryOnly();
+        else scheduler.pauseTimers();
+      };
       const existing = activitySchedulers.get(personaId);
       if (existing) {
-        if (options?.startTimer && actorEnabled) {
-          existing.start();
-        } else if (!options?.startTimer && options?.startQuietBoundaryOnly && actorEnabled) {
-          existing.startQuietBoundaryOnly();
-        }
+        sync(existing);
         return existing;
       }
       try {
         const buildSchedulerRuntime = () => ({
+          get boundedText() { return lifeTextFor(personaId); },
           dataRoot,
           configPath: emaConfig.configPath,
           ...(this.worldHub ? { worldHub: this.worldHub } : {}),
@@ -563,11 +575,12 @@ export class EmaFormalPlugin {
                 return latestCfg;
               }
             })();
-            if (isS5ThreeTierLifeOwned(freshCfg) && !hasExplicitSleepOverride(personaId, freshCfg)) {
+            if (pluginDisposed || !hasExplicitSleepOverride(personaId, freshCfg)) {
               return;
             }
             // Boot invariant: zero model calls during setup() initial boot; schedule dream consolidation on timer crossing only
-            const coordinator = isInitialStart ? null : getOrCreateMicroDreamCoordinator(personaId, freshCfg);
+            // Wake only changes posture; the next unified tick owns daily planning.
+            const coordinator = isInitialStart || !inQuietHours ? null : getOrCreateMicroDreamCoordinator(personaId, freshCfg);
             await syncActorSleepScheduleTransition(personaId, {
               inQuietHours,
               nowMs,
@@ -602,11 +615,7 @@ export class EmaFormalPlugin {
             );
           },
         });
-        if (options?.startTimer && actorEnabled) {
-          scheduler.start();
-        } else if (!options?.startTimer && options?.startQuietBoundaryOnly && actorEnabled) {
-          scheduler.startQuietBoundaryOnly();
-        }
+        sync(scheduler);
         activitySchedulers.set(personaId, scheduler);
         registerActiveActivityScheduler(personaId, scheduler);
         return scheduler;
@@ -626,11 +635,7 @@ export class EmaFormalPlugin {
       const existing = microDreamCoordinators.get(personaId);
       if (existing) return existing;
       try {
-        const s5Owned = isS5ThreeTierLifeOwned(latestCfg);
-        const activityScheduler = getOrCreateActivityScheduler(personaId, latestCfg, {
-          startTimer: !s5Owned,
-          startQuietBoundaryOnly: s5Owned && hasExplicitSleepOverride(personaId, latestCfg),
-        });
+        const activityScheduler = getOrCreateActivityScheduler(personaId, latestCfg);
         const coordinator = createCompanionMicroDreamCoordinator({
           personaId,
           personasDir: latestCfg.personasDir,
@@ -792,11 +797,7 @@ export class EmaFormalPlugin {
         }
         // Record per-route inbound watermark safely (never block or fail foreground chat on SQLite error).
         try {
-          const s5Owned = isS5ThreeTierLifeOwned(latestCfg);
-          const activityScheduler = getOrCreateActivityScheduler(personaId, latestCfg, {
-            startTimer: !s5Owned,
-            startQuietBoundaryOnly: s5Owned && hasExplicitSleepOverride(personaId, latestCfg),
-          });
+          const activityScheduler = getOrCreateActivityScheduler(personaId, latestCfg);
           const uniqueRoutes = new Map<string, { world: string; channelId: string; nowMs: number }>();
           for (const item of enrichedBatch) {
             const key = `${item.world}|${item.partId}`;
@@ -2128,12 +2129,7 @@ export class EmaFormalPlugin {
           // Default to zero-side-effect local dryRun=true; `preview: true` runs read-only eval; live requires `dryRun: false`!
           const preview = body.preview === true;
           const dryRun = preview ? false : body.dryRun !== false;
-          const s5Owned = isS5ThreeTierLifeOwned(latestCfg);
-          const liveRun = !dryRun && !preview;
-          const scheduler = getOrCreateActivityScheduler(personaId, latestCfg, {
-            startTimer: liveRun && !s5Owned,
-            startQuietBoundaryOnly: liveRun && s5Owned && hasExplicitSleepOverride(personaId, latestCfg),
-          });
+          const scheduler = getOrCreateActivityScheduler(personaId, latestCfg, !dryRun && !preview);
           if (!scheduler) {
             return new Response(
               JSON.stringify({ error: `Unable to initialize activity scheduler for ${personaId}.` }),
@@ -2984,124 +2980,66 @@ export class EmaFormalPlugin {
     effect(()=>clearInterval(sharedClock));
     const registeredLifePersonas = new Set<string>();
     const lifeLoopTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
+    const lifeWork = new Set<Promise<unknown>>();
     const startOrRescheduleLifeLoop = (
       personaId: string,
       latestCfg: ReturnType<typeof loadEmaGlobalConfig>,
     ): void => {
       if (pluginDisposed) return;
-      const prevTimer = lifeLoopTimers.get(personaId);
-      if (prevTimer) {
-        clearTimeout(prevTimer);
-        lifeLoopTimers.delete(personaId);
-      }
-      const kStore = getOrCreateKernelStore(latestCfg);
-      const presence = kStore.ensurePresence(personaId);
-      const lifeCfg = readPersonaLifeRhythmConfig(personaId, latestCfg);
-      if (!presence.enabled || !lifeCfg.enabled) {
-        kStore.setMeta(`life_rhythm_next:${personaId}`, "");
+      const prev = lifeLoopTimers.get(personaId);
+      if (prev) clearTimeout(prev);
+      lifeLoopTimers.delete(personaId);
+      const store = getOrCreateKernelStore(latestCfg);
+      const enabled = store.ensurePresence(personaId).enabled;
+      if (enabled || activitySchedulers.has(personaId)) getOrCreateActivityScheduler(personaId, latestCfg);
+      const rhythm = readPersonaLifeRhythmConfig(personaId, latestCfg);
+      const nextKey = `life_rhythm_next:${personaId}`;
+      if (!enabled || !rhythm.enabled || !isS5ThreeTierLifeOwned(latestCfg) || store.isKillSwitchDisabled("autonomous_cycle")) {
+        store.setMeta(nextKey, "");
         return;
       }
-
-      const scheduleNext = (initialDelayMs?: number) => {
-        const minMs = Math.max(60_000, lifeCfg.minIntervalMinutes * 60_000);
-        const maxMs = Math.max(minMs, lifeCfg.maxIntervalMinutes * 60_000);
-        const delayMs =
-          typeof initialDelayMs === "number"
-            ? initialDelayMs
-            : Math.round(minMs + Math.random() * (maxMs - minMs));
-        const nextAtMs = Date.now() + delayMs;
-        try {
-          getOrCreateKernelStore(latestCfg).setMeta(`life_rhythm_next:${personaId}`, String(nextAtMs));
-        } catch {
-          // ignore
-        }
-        const timer = setTimeout(() => {
-          lifeLoopTimers.delete(personaId);
-          if (pluginDisposed) return;
-          const freshCfg = (() => {
-            try {
-              return loadEmaGlobalConfig(emaConfig.configPath);
-            } catch {
-              return latestCfg;
+      // Stagger first wakeups too; boot and overdue restoration never fan out to the provider.
+      const delay = Math.round(60_000 * (rhythm.minIntervalMinutes +
+        Math.random() * (rhythm.maxIntervalMinutes - rhythm.minIntervalMinutes)));
+      store.setMeta(nextKey, String(Date.now() + delay));
+      const timer = setTimeout(() => {
+        if (pluginDisposed || lifeLoopTimers.get(personaId) !== timer) return;
+        const work = runSerializedPersonaTurn(personaId, async () => {
+          if (pluginDisposed || lifeLoopTimers.get(personaId) !== timer) return;
+          const cfg = loadEmaGlobalConfig(emaConfig.configPath);
+          const kernel = getOrCreateKernelStore(cfg);
+          if (!readPersonaLifeRhythmConfig(personaId, cfg).enabled || !kernel.ensurePresence(personaId).enabled ||
+              !isS5ThreeTierLifeOwned(cfg) || kernel.isKillSwitchDisabled("autonomous_cycle")) return;
+          const nowMs = Date.now();
+          const runtime = { dataRoot, configPath: cfg.configPath, worldHub: this.worldHub,
+            personaWorlds: this.personaWorlds, boundedText: lifeTextFor(personaId) };
+          const explicit = hasExplicitSleepOverride(personaId, cfg);
+          if (explicit) {
+            const policy = resolveEffectivePersonaSleepPolicy(personaId, cfg);
+            const { minuteOfDay } = getLocalTimeParts(nowMs, policy.timeZone);
+            if (isMinuteInQuietHours(minuteOfDay, policy.quietHoursStartMinute, policy.quietHoursEndMinute)) return;
+            if (kernel.ensurePresence(personaId).posture === "sleeping") {
+              await syncActorSleepScheduleTransition(personaId, {
+                inQuietHours: false, nowMs, globalCfg: cfg, personasDir: cfg.personasDir, coordinator: null, runtime,
+              });
             }
-          })();
-          const latestLifeCfg = readPersonaLifeRhythmConfig(personaId, freshCfg);
-          if (!latestLifeCfg.enabled) return;
-          try {
-            const kStoreFresh = getOrCreateKernelStore(freshCfg);
-            if (kStoreFresh.ensurePresence(personaId).enabled) {
-              const s5Enabled =
-                !kStoreFresh.isKillSwitchDisabled("s5_reality_projection") &&
-                !kStoreFresh.isKillSwitchDisabled("s5_item_writes");
-              if (s5Enabled) {
-                const nowMs = Date.now();
-                const sleepPolicy = resolveEffectivePersonaSleepPolicy(personaId, freshCfg);
-                const { minuteOfDay } = getLocalTimeParts(nowMs, sleepPolicy.timeZone);
-                const inQuietNow = isMinuteInQuietHours(
-                  minuteOfDay,
-                  sleepPolicy.quietHoursStartMinute,
-                  sleepPolicy.quietHoursEndMinute,
-                );
-                const loopRuntime = {
-                  dataRoot,
-                  configPath: emaConfig.configPath,
-                  ...(this.worldHub ? { worldHub: this.worldHub } : {}),
-                  ...(this.personaWorlds ? { personaWorlds: this.personaWorlds } : {}),
-                };
-                const budgetPolicy = validateBudgetPolicyConfig(freshCfg.budget);
-                const conn = resolvePenguinServerConnection(dataRoot);
-                const modelAvailable =
-                  budgetPolicy.modelCallsEnabled &&
-                  Boolean(conn.baseUrl && !conn.baseUrl.endsWith(":0")) &&
-                  Boolean(conn.token || fs.existsSync(path.join(dataRoot, "server.lock")));
-                const explicitSleepOverride = hasExplicitSleepOverride(personaId, freshCfg);
-                const coordinator = getOrCreateMicroDreamCoordinator(personaId, freshCfg);
-                void runSerializedPersonaTurn(personaId, async () => {
-                  if (explicitSleepOverride && !inQuietNow && kStoreFresh.ensurePresence(personaId).posture === "sleeping") {
-                    await syncActorSleepScheduleTransition(personaId, {
-                      inQuietHours: false,
-                      nowMs,
-                      globalCfg: freshCfg,
-                      personasDir: freshCfg.personasDir,
-                      coordinator: null,
-                      runtime: loopRuntime,
-                    });
-                  }
-                  return runUnifiedEventDrivenLifeTick(personaId, {
-                    globalCfg: freshCfg,
-                    personasDir: freshCfg.personasDir,
-                    coordinator,
-                    ...(modelAvailable
-                      ? {
-                          runtime: loopRuntime,
-                          hasAvailableModel: true,
-                        }
-                      : { hasAvailableModel: false }),
-                    worldHub: this.worldHub,
-                    nowMs,
-                  });
-                })
-                  .catch((err) => warnNonFatal("index:life-loop-unified-tick", err))
-                  .finally(() => {
-                    if (!pluginDisposed) startOrRescheduleLifeLoop(personaId, freshCfg);
-                  });
-                return;
-              }
-              tickLiving(freshCfg, personaId, Date.now());
-            }
-          } catch (err) {
-            warnNonFatal("index:life-loop-step", err);
           }
-          startOrRescheduleLifeLoop(personaId, freshCfg);
-        }, delayMs);
-        timer.unref?.();
-        lifeLoopTimers.set(personaId, timer);
-      };
-
-      // Non-blocking warmup step 25s after boot (0 LLM calls) so companions quickly come alive
-      const existingNext = kStore.getMeta(`life_rhythm_next:${personaId}`);
-      scheduleNext(existingNext ? undefined : 25_000);
+          if (pluginDisposed || lifeLoopTimers.get(personaId) !== timer) return;
+          await runUnifiedEventDrivenLifeTick(personaId, {
+            globalCfg: cfg, personasDir: cfg.personasDir, coordinator: getOrCreateMicroDreamCoordinator(personaId, cfg),
+            runtime, worldHub: this.worldHub, nowMs, allowAutonomousSleepWake: !explicit, enforceQuietHoursGate: explicit,
+          });
+        }).catch(err => warnNonFatal("index:life-loop-unified-tick", err));
+        lifeWork.add(work);
+        void work.finally(() => {
+          lifeWork.delete(work);
+          if (pluginDisposed || lifeLoopTimers.get(personaId) !== timer) return;
+          try { startOrRescheduleLifeLoop(personaId, loadEmaGlobalConfig(emaConfig.configPath)); }
+          catch (err) { warnNonFatal("index:life-reschedule", err); }
+        });
+      }, delay);
+      timer.unref?.();
+      lifeLoopTimers.set(personaId, timer);
     };
 
     registerDefaultDreamNotifierFactory((pid: string, sid: string, opts?: { urgent?: boolean }) => {
@@ -3123,29 +3061,17 @@ export class EmaFormalPlugin {
     } catch (err) {
       warnNonFatal("index:boot-expire-world-events", err);
     }
-    const s5BootOwned = isS5ThreeTierLifeOwned(emaConfig);
-    for (const pid of startupActivityPersonas) {
-      if (bootKernelStore.ensurePresence(pid).enabled) {
-        getOrCreateActivityScheduler(pid, emaConfig, {
-          startTimer: !s5BootOwned,
-          startQuietBoundaryOnly: s5BootOwned && hasExplicitSleepOverride(pid, emaConfig),
-        });
-        ensureDreamNotifierRegistered(pid);
+    const registerLifePersona = (pid: string, cfg: typeof emaConfig) => {
+      if (!registeredLifePersonas.has(pid)) {
         registeredLifePersonas.add(pid);
         registerLifeRhythmRescheduler(pid, () => {
-          if (pluginDisposed) return;
-          const freshCfg = (() => {
-            try {
-              return loadEmaGlobalConfig(emaConfig.configPath);
-            } catch {
-              return emaConfig;
-            }
-          })();
-          startOrRescheduleLifeLoop(pid, freshCfg);
+          if (!pluginDisposed) startOrRescheduleLifeLoop(pid, loadEmaGlobalConfig(emaConfig.configPath));
         });
-        startOrRescheduleLifeLoop(pid, emaConfig);
       }
-    }
+      if (getOrCreateKernelStore(cfg).ensurePresence(pid).enabled) ensureDreamNotifierRegistered(pid);
+      startOrRescheduleLifeLoop(pid, cfg);
+    };
+    for (const pid of startupActivityPersonas) registerLifePersona(pid, emaConfig);
 
     let worldChanceInFlight = false;
     const worldChanceTimer = setInterval(() => {
@@ -3190,8 +3116,9 @@ export class EmaFormalPlugin {
     worldChanceTimer.unref?.();
     effect(() => clearInterval(worldChanceTimer));
 
-    effect(() => {
+    effect(async () => {
       pluginDisposed = true;
+      await Promise.allSettled(lifeWork);
       registerDefaultDreamNotifierFactory(null);
       try {
         batchSub.dispose();
@@ -3236,7 +3163,7 @@ export class EmaFormalPlugin {
         }
         personalMemoStores.clear();
         closeAllBudgetLedgers();
-      closeAllKernelStores();
+        closeAllKernelStores();
         hub.dispose();
       } finally {
         closeStoresReverse(worldStores);
@@ -3329,30 +3256,7 @@ export class EmaFormalPlugin {
       list: () => builtinPersonas,
       get: (personaId: string) => byId.get(personaId),
     };
-    const modelRoot = path.join(os.homedir(), ".local", "share", "ema-formal");
-    let gpu: Promise<any> | undefined;
-    const local = async (load:boolean) => {
-      const studio = await import(import.meta.url);
-      const bridge = await import(new URL("./local-chat.mjs",import.meta.url).href);
-      if(load && !gpu){
-        gpu = import(pathToFileURL(path.join(modelRoot,"local-gpu.mjs")).href)
-          .then(m=>m.loadGPU(path.join(modelRoot,"model.gguf")));
-      }
-      return { studio,bridge,model:load?await gpu:undefined,cfg:loadEmaGlobalConfig(emaConfig.configPath) };
-    };
-    effect(async ()=>{await gpu?.then(m=>m.close()).catch(()=>{});});
-    const hasLocalModel =
-      fs.existsSync(path.join(modelRoot, "local-gpu.mjs")) &&
-      fs.existsSync(path.join(modelRoot, "model.gguf"));
     const chat: import("./services/living.js").LivingChat = {};
-    if (hasLocalModel) {
-      chat.private = async (body, ctx) => {
-        const { studio, bridge, model, cfg } = await local(
-          !/^(?:\/?(?:状态|帮助)$|(?:请)?记住(?!了[吗么])[：:，,\s]*.+$)/u.test(body.message?.trim()),
-        );
-        return bridge.localChat(studio, cfg, model, body, ctx);
-      };
-    }
     chat.group = async (body) => {
       const id = body?.id;
       const message = typeof body?.message === "string" ? body.message.trim() : "";
@@ -3387,14 +3291,6 @@ export class EmaFormalPlugin {
         undefined,
         available,
       );
-
-      if (effective.provider === "local" || (effective.source !== "configured" && available.models.length === 0 && hasLocalModel)) {
-        if (!hasLocalModel) {
-          throw new LivingError("本地模型未加载，可检查模型设置。");
-        }
-        const { studio, bridge, model, cfg } = await local(true);
-        return bridge.groupReply(studio, cfg, model, body);
-      }
 
       const cfg = loadEmaGlobalConfig(emaConfig.configPath);
       const actions = Array.isArray(body.actions)
@@ -3501,7 +3397,7 @@ export class EmaFormalPlugin {
             provider: effective.provider,
             modelId: effective.modelId,
             approvalMode: "deny-all",
-            thinkingLevel: "low",
+            ...foregroundThinkingOptions(id, cfg.personasDir),
             timeoutMs: 30_000,
           });
           budget.finish(res);
@@ -3564,17 +3460,14 @@ export class EmaFormalPlugin {
     effect(() => personaWorlds.dispose());
     personaWorlds.restore();
     this.routes = createEmaFormalRoutes({
+      lifeTextFor,
       personaWorlds,
       chat,
       onRosterChange: () => {
         personaWorlds.reconcile();
         const cfg = loadEmaGlobalConfig(emaConfig.configPath);
         for (const { id } of listPersonas(cfg.personasDir)) {
-          if (!registeredLifePersonas.has(id)) {
-            registeredLifePersonas.add(id);
-            registerLifeRhythmRescheduler(id, () => startOrRescheduleLifeLoop(id, loadEmaGlobalConfig(cfg.configPath)));
-          }
-          startOrRescheduleLifeLoop(id, cfg);
+          registerLifePersona(id, cfg);
         }
       },
       dataRoot,

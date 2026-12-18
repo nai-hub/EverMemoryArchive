@@ -55,7 +55,20 @@ export function resolvePersonaAvatarDataUrl(personaPath: string, pkg?: any): str
   return null;
 }
 
+// Compatibility guard only: never execute a retired route or silently bill a different model.
+export function needsPenguinModel(provider: unknown): boolean {
+  return typeof provider === "string" && provider.trim().toLowerCase() === "local";
+}
+export const MODEL_RESELECT_MESSAGE = "原模型已停用，请在「设置 → 角色设置」中选择并保存 Penguin 模型。";
+
+export const THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type PersonaThinkingLevel = (typeof THINKING_LEVELS)[number];
+export function isPersonaThinkingLevel(value: unknown): value is PersonaThinkingLevel {
+  return THINKING_LEVELS.some(level => level === value);
+}
+
 export interface PersonaModelConfig {
+  thinkingLevel?: PersonaThinkingLevel;
   provider?: string;
   modelId?: string;
   lightProvider?: string;
@@ -80,11 +93,14 @@ export function getPersonaModelConfig(
       typeof parsed?.lightProvider === "string" ? parsed.lightProvider.trim() : "";
     const lightModelId =
       typeof parsed?.lightModelId === "string" ? parsed.lightModelId.trim() : "";
-    const hasPrimary = Boolean(provider && modelId);
-    const hasLight = Boolean(lightProvider && lightModelId);
-    if (!hasPrimary && !hasLight) return null;
+    // Preserve the retirement barrier even if a legacy file lost its model ID.
+    const hasPrimary = Boolean(provider && modelId) || needsPenguinModel(provider);
+    const hasLight = Boolean(lightProvider && lightModelId) || needsPenguinModel(lightProvider);
+    const thinkingLevel = isPersonaThinkingLevel(parsed?.thinkingLevel) ? parsed.thinkingLevel : undefined;
+    if (!hasPrimary && !hasLight && !thinkingLevel) return null;
     const updatedAt = typeof parsed?.updatedAt === "string" ? parsed.updatedAt : "";
     return {
+      ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(hasPrimary ? { provider, modelId } : {}),
       ...(hasLight ? { lightProvider, lightModelId } : {}),
       updatedAt,
@@ -95,9 +111,16 @@ export function getPersonaModelConfig(
   }
 }
 
+/** Apply foreground effort across fresh, reused and rotated Penguin sessions. */
+export function foregroundThinkingOptions(personaId: string, personasDir: string) {
+  const selected = getPersonaModelConfig(personaId, personasDir)?.thinkingLevel;
+  return { thinkingLevel: selected ?? "low", requireThinkingLevelPatch: selected !== undefined } as const;
+}
+
 export function setPersonaModelConfig(
   personaId: string,
   model: {
+    thinkingLevel?: PersonaThinkingLevel;
     provider?: string;
     modelId?: string;
     lightProvider?: string | null;
@@ -115,6 +138,9 @@ export function setPersonaModelConfig(
     throw new Error(`Persona '${safeId}' not found`);
   }
 
+  if (needsPenguinModel(model.provider) || needsPenguinModel(model.lightProvider)) {
+    throw new Error(MODEL_RESELECT_MESSAGE);
+  }
   const existing = getPersonaModelConfig(safeId, personasDir);
 
   let nextProvider = existing?.provider;
@@ -166,13 +192,18 @@ export function setPersonaModelConfig(
     }
   }
 
-  if (!hasPrimaryInput && !hasLightInput) {
-    throw new Error("Invalid model config: expected primary or light model fields.");
+  if (needsPenguinModel(nextProvider) || needsPenguinModel(nextLightProvider)) throw new Error(MODEL_RESELECT_MESSAGE);
+  if (model.thinkingLevel !== undefined && !isPersonaThinkingLevel(model.thinkingLevel)) {
+    throw new Error("Invalid thinkingLevel");
+  }
+  const thinkingLevel = model.thinkingLevel ?? existing?.thinkingLevel;
+  if (!hasPrimaryInput && !hasLightInput && model.thinkingLevel === undefined) {
+    throw new Error("Invalid model config: expected a model or thinkingLevel.");
   }
 
   const target = path.join(personaPath, PERSONA_MODEL_CONFIG_FILE);
   const updatedAt = new Date().toISOString();
-  if ((!nextProvider || !nextModelId) && (!nextLightProvider || !nextLightModelId)) {
+  if (!thinkingLevel && (!nextProvider || !nextModelId) && (!nextLightProvider || !nextLightModelId)) {
     try {
       if (fs.existsSync(target)) fs.unlinkSync(target);
     } catch (cleanupErr) {
@@ -182,6 +213,7 @@ export function setPersonaModelConfig(
   }
 
   const next: PersonaModelConfig = {
+    ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(nextProvider && nextModelId ? { provider: nextProvider, modelId: nextModelId } : {}),
     ...(nextLightProvider && nextLightModelId
       ? { lightProvider: nextLightProvider, lightModelId: nextLightModelId }
@@ -577,10 +609,10 @@ export function listPersonas(personasDir = getPersonasDir()) {
       description: pkg.description || "",
       archetype: pkg.archetype || "",
       avatarDataUrl: resolvePersonaAvatarDataUrl(personaPath, pkg),
-      ...(modelCfg?.provider && modelCfg?.modelId
+      ...(modelCfg?.provider && !needsPenguinModel(modelCfg.provider) && modelCfg?.modelId
         ? { model: { provider: modelCfg.provider, modelId: modelCfg.modelId } }
         : {}),
-      ...(modelCfg?.lightProvider && modelCfg?.lightModelId
+      ...(modelCfg?.lightProvider && !needsPenguinModel(modelCfg.lightProvider) && modelCfg?.lightModelId
         ? { lightModel: { provider: modelCfg.lightProvider, modelId: modelCfg.lightModelId } }
         : {}),
       hasScript: fs.existsSync(scriptIndexPath) && fs.existsSync(scriptChaptersPath),
@@ -800,10 +832,10 @@ export function getPersona(
     id: safeId,
     agentId: toAgentId(safeId),
     path: personaPath,
-    ...(modelCfg?.provider && modelCfg?.modelId
+    ...(modelCfg?.provider && !needsPenguinModel(modelCfg.provider) && modelCfg?.modelId
       ? { model: { provider: modelCfg.provider, modelId: modelCfg.modelId } }
       : {}),
-    ...(modelCfg?.lightProvider && modelCfg?.lightModelId
+    ...(modelCfg?.lightProvider && !needsPenguinModel(modelCfg.lightProvider) && modelCfg?.lightModelId
       ? { lightModel: { provider: modelCfg.lightProvider, modelId: modelCfg.lightModelId } }
       : {}),
     avatarDataUrl: resolvePersonaAvatarDataUrl(personaPath, parsedPackageJson),
@@ -1400,6 +1432,7 @@ export function createPersona(
   personasDir = getPersonasDir(),
   cfg?: EmaGlobalConfig,
 ) {
+  if (needsPenguinModel(body.provider)) throw new Error(MODEL_RESELECT_MESSAGE);
   const normalizedId = (body.id || "")
     .trim()
     .toLowerCase()

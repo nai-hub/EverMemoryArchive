@@ -59,6 +59,40 @@ export function modelDisplayName(
 
 export function closeModelDropdown(): void {}
 
+// A model list supplies choices, never confirmation of a role's effective model.
+interface RequiredSelection {
+  main: boolean;
+  light: boolean;
+}
+const requiredSelections = new Map<string, RequiredSelection>();
+
+function updateRequiredSelection(personaId: string, data: {
+  requiresModelSelection?: boolean;
+  requiresLightModelSelection?: boolean;
+}): void {
+  const main = data.requiresModelSelection === true;
+  const light = data.requiresLightModelSelection === true;
+  if (!main && !light) {
+    requiredSelections.delete(personaId);
+    return;
+  }
+  requiredSelections.set(personaId, { main, light });
+  for (const entry of [state.persona, state.personas.find((p) => p.id === personaId)]) {
+    if (entry?.id !== personaId) continue;
+    if (main) delete entry.model;
+    if (light) delete entry.lightModel;
+  }
+  if (state.currentId !== personaId) return;
+  if (main) {
+    state.selectedModel = null;
+    state.personaModelSource = null;
+  }
+  if (light) {
+    state.selectedLightModel = null;
+    state.personaLightModelSource = null;
+  }
+}
+
 function getPersonaModelBadgeMeta(
   pendingChanges: boolean,
 ): { text: string; toneClass: "" | "status-configured" | "status-pending" } {
@@ -82,6 +116,9 @@ function getPersonaModelBadgeMeta(
   }
   if (pendingChanges) {
     return { text: "待保存", toneClass: "status-pending" };
+  }
+  if (requiredSelections.get(state.currentId)?.main) {
+    return { text: "待重选", toneClass: "status-pending" };
   }
   const source = state.personaModelSource;
   if (source === "configured") {
@@ -124,6 +161,9 @@ function getPersonaLightModelBadgeMeta(
   if (pendingChanges) {
     return { text: "待保存", toneClass: "status-pending" };
   }
+  if (requiredSelections.get(state.currentId)?.light) {
+    return { text: "待重选", toneClass: "status-pending" };
+  }
   const source = state.personaLightModelSource;
   if (source === "configured" && state.selectedLightModel) {
     return { text: "已指定", toneClass: "status-configured" };
@@ -140,6 +180,118 @@ function getPersonaLightModelBadgeMeta(
   return { text: "加载中...", toneClass: "" };
 }
 
+type ThinkingLevel = "low" | "medium" | "high" | "xhigh" | "max";
+interface ThinkingSetting {
+  personaId: string;
+  level: ThinkingLevel | null;
+  status: "自动保存" | "保存中…" | "已保存" | "保存失败" | "读取失败";
+}
+
+function isThinkingLevel(value: unknown): value is ThinkingLevel {
+  return value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max";
+}
+
+let thinking: ThinkingSetting | null = null;
+const thinkingWrites = new Map<string, ThinkingSetting>();
+
+function currentThinking(): ThinkingSetting | null {
+  return state.identityMode === "edit" && !state.loadingPersonaId && thinking?.personaId === state.currentId
+    ? thinking : null;
+}
+
+export function renderThinkingLevel(): void {
+  const select = selectById("select-persona-thinking-level");
+  const badge = document.getElementById("persona-thinking-status");
+  const hint = document.getElementById("persona-thinking-hint");
+  const retry = buttonById("btn-retry-persona-thinking");
+  if (!select || !badge || !hint || !retry) return;
+
+  const create = state.identityMode === "create";
+  const setting = currentThinking();
+  const picked = parseModelKey(selectById("select-persona-model")?.value || "");
+  const required = !create && !state.loadingPersonaId && requiredSelections.get(state.currentId);
+  const busy = isPersonaModelSaving() || thinkingWrites.has(state.currentId);
+  select.disabled = !setting?.level || !picked || !!required || busy;
+  select.value = create ? "low" : required ? "" : setting?.level ?? "";
+  retry.hidden = setting?.status !== "读取失败";
+  retry.disabled = busy;
+
+  let status: string = setting?.status ?? "加载中…";
+  let message = "思考强度仅用于网页、QQ 等主对话，不影响后台轻量模型。实际效果取决于模型支持。";
+  if (create) {
+    status = "默认低";
+    message = "新角色的思考强度默认为低，创建后可在这里调整。";
+  } else if (required) {
+    status = "待重选";
+    const target = required.main && required.light ? "主对话模型和后台轻量模型"
+      : required.main ? "主对话模型" : "后台轻量模型";
+    message = `原模型已停用，请重选 Penguin ${target}并点击「保存模型」后再调整思考强度。`;
+    if (required.light) message += "后台轻量模型也可选「自动选择低价模型」。";
+  } else if (setting?.status === "读取失败") {
+    message = "未能读取思考强度，请重新加载后再调整。";
+  } else if (setting && !picked) {
+    status = "未配置模型";
+    message = "请先配置主对话模型。";
+  } else if (setting?.status === "保存失败") {
+    message = "思考强度保存失败，已恢复原值。请重新选择。";
+  }
+  hint.textContent = message;
+  badge.textContent = status;
+  badge.classList.toggle("status-configured", status === "已保存");
+  badge.classList.toggle("status-pending", status === "保存失败" || status === "读取失败");
+}
+
+export async function savePersonaThinkingLevel(): Promise<void> {
+  const select = selectById("select-persona-thinking-level");
+  const setting = currentThinking();
+  const level = select?.value;
+  if (
+    !select || select.disabled || !setting?.level || !isThinkingLevel(level) ||
+    level === setting.level || requiredSelections.has(setting.personaId) ||
+    thinkingWrites.has(setting.personaId) || isPersonaModelSaving()
+  ) {
+    renderThinkingLevel();
+    return;
+  }
+
+  const { personaId, level: previous } = setting;
+  const seq = state.personaRequestSeq;
+  setting.level = level;
+  setting.status = "保存中…";
+  thinkingWrites.set(personaId, setting);
+  renderPersonaModelSettings(true);
+  try {
+    const res = await fetch(apiUrl("persona/model"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: personaId, thinkingLevel: level }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false || data.thinkingLevel !== level) throw new Error("未确认思考强度");
+    setting.status = "已保存";
+  } catch {
+    setting.level = previous;
+    setting.status = "保存失败";
+  } finally {
+    thinkingWrites.delete(personaId);
+    if (state.currentId === personaId && state.identityMode === "edit") {
+      renderPersonaModelSettings(true);
+      if (setting === currentThinking() && seq === state.personaRequestSeq) {
+        if (setting.status === "已保存") showToast("已保存主对话思考强度");
+        else showError("思考强度保存失败，已恢复原值");
+      }
+    }
+  }
+}
+
+export function resetPersonaModelSettings(): void {
+  thinking = null;
+  state.selectedModel = null;
+  state.selectedLightModel = null;
+  state.personaModelSource = null;
+  state.personaLightModelSource = null;
+}
+
 export function renderPersonaModelSettings(preserveSelectValue = false): void {
   const select = selectById("select-persona-model");
   const statusEl = document.getElementById("persona-model-status");
@@ -148,59 +300,38 @@ export function renderPersonaModelSettings(preserveSelectValue = false): void {
 
   const isCreate = state.identityMode === "create";
   const savingCurrent = !isCreate && isPersonaModelSaving();
-  const targetModel: PersonaModelConfig | null = isCreate
-    ? state.createModel || state.recommendedModel || state.models[0] || null
-    : state.selectedModel ||
-      state.persona?.model ||
-      state.recommendedModel ||
-      state.models[0] ||
-      null;
-
-  const currentSelectVal = preserveSelectValue ? select.value : "";
-  const chosenKey =
-    preserveSelectValue && parseModelKey(currentSelectVal)
-      ? currentSelectVal
-      : modelKeyOf(targetModel);
-
-  const options: ChatModelOption[] = [...state.models];
-  const parsedChosen = parseModelKey(chosenKey);
-  if (parsedChosen && !options.some((m) => modelKeyOf(m) === chosenKey)) {
-    options.push({
-      provider: parsedChosen.provider,
-      modelId: parsedChosen.modelId,
-    });
-  }
-
-  if (!options.length) {
-    select.innerHTML = `<option value="">未配置可用模型</option>`;
-    select.value = "";
-    select.disabled = true;
-    saveBtn.disabled = true;
-  } else {
-    select.innerHTML = options
-      .map((m) => {
-        const key = modelKeyOf(m);
-        const label = `${m.displayName || m.modelId} (${m.provider})`;
-        return `<option value="${escapeHtml(key)}">${escapeHtml(label)}</option>`;
-      })
-      .join("");
-    select.value = chosenKey || modelKeyOf(options[0]);
-    const disabled = savingCurrent || (!isCreate && !state.currentId);
-    select.disabled = disabled;
-    saveBtn.disabled = disabled;
-  }
+  const required = isCreate ? undefined : requiredSelections.get(state.currentId);
+  const targetModel = isCreate
+    ? state.createModel || state.recommendedModel || state.models[0]
+    : required?.main ? null : state.selectedModel;
+  const activeKey = modelKeyOf(targetModel);
+  const draft = preserveSelectValue && findModelOption(parseModelKey(select.value));
+  const chosenKey = draft ? select.value : activeKey;
+  const options = state.models.map((m) => {
+    const label = `${m.displayName || m.modelId} (${m.provider})`;
+    return `<option value="${escapeHtml(modelKeyOf(m))}">${escapeHtml(label)}</option>`;
+  });
+  const mainPlaceholder = !options.length ? "未配置可用模型"
+    : required?.main ? "请重选 Penguin 主对话模型" : "请选择主对话模型";
+  select.innerHTML = [
+    `<option value="" disabled>${mainPlaceholder}</option>`,
+    ...options,
+  ].join("");
+  select.value = chosenKey;
+  select.disabled = !options.length || savingCurrent || (!isCreate && !state.currentId);
+  saveBtn.disabled = select.disabled || (!isCreate && thinkingWrites.has(state.currentId));
 
   saveBtn.textContent = savingCurrent ? "保存中..." : "保存模型";
 
-  const activeKey = modelKeyOf(targetModel);
-  const pendingChanges =
-    !isCreate && Boolean(select.value) && Boolean(activeKey) && select.value !== activeKey;
+  const pendingChanges = !isCreate && Boolean(select.value) && select.value !== activeKey;
   const badge = getPersonaModelBadgeMeta(pendingChanges);
   statusEl.textContent = badge.text;
   statusEl.classList.remove("status-configured", "status-pending");
   if (badge.toneClass) {
     statusEl.classList.add(badge.toneClass);
   }
+
+  renderThinkingLevel();
 
   const lightSelect = selectById("select-persona-light-model");
   const lightStatusEl = document.getElementById("persona-light-model-status");
@@ -211,34 +342,19 @@ export function renderPersonaModelSettings(preserveSelectValue = false): void {
       ? `自动选择低价模型（推荐：${modelDisplayName(autoTarget)}）`
       : "自动选择低价模型";
 
-    const activeLightKey =
-      !isCreate && state.selectedLightModel ? modelKeyOf(state.selectedLightModel) : "auto";
-    const currentLightVal = preserveSelectValue ? lightSelect.value : "";
-    const chosenLightKey = isCreate
-      ? "auto"
-      : preserveSelectValue &&
-          (currentLightVal === "auto" || Boolean(parseModelKey(currentLightVal)))
-        ? currentLightVal
-        : activeLightKey;
-
-    const lightOptions: ChatModelOption[] = [...state.models];
-    const parsedChosenLight = chosenLightKey !== "auto" ? parseModelKey(chosenLightKey) : null;
-    if (parsedChosenLight && !lightOptions.some((m) => modelKeyOf(m) === chosenLightKey)) {
-      lightOptions.push({
-        provider: parsedChosenLight.provider,
-        modelId: parsedChosenLight.modelId,
-      });
-    }
-
+    const activeLightKey = isCreate ? "auto" : required?.light ? ""
+      : state.selectedLightModel ? modelKeyOf(state.selectedLightModel)
+      : state.personaLightModelSource ? "auto" : "";
+    const lightDraft = !isCreate && preserveSelectValue &&
+      (lightSelect.value === "auto" || findModelOption(parseModelKey(lightSelect.value)));
+    const lightKey = lightDraft ? lightSelect.value : activeLightKey;
+    const placeholder = required?.light ? "请重选 Penguin 后台轻量模型" : "请选择后台轻量模型";
     lightSelect.innerHTML = [
+      `<option value="" disabled>${placeholder}</option>`,
       `<option value="auto">${escapeHtml(autoLabel)}</option>`,
-      ...lightOptions.map((m) => {
-        const key = modelKeyOf(m);
-        const label = `${m.displayName || m.modelId} (${m.provider})`;
-        return `<option value="${escapeHtml(key)}">${escapeHtml(label)}</option>`;
-      }),
+      ...options,
     ].join("");
-    lightSelect.value = chosenLightKey || "auto";
+    lightSelect.value = lightKey;
     lightSelect.disabled = isCreate || savingCurrent || !state.currentId || !state.models.length;
 
     if (lightHintEl) {
@@ -308,8 +424,12 @@ export async function persistPersonaModel(
     body: JSON.stringify(payload),
   });
   const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok || data.ok === false || (data.persona?.id && data.persona.id !== personaId)) {
+    throw new Error(data.error || "模型配置未保存");
+  }
+  updateRequiredSelection(personaId, data);
+  if (requiredSelections.has(personaId)) {
+    throw new Error("原模型已停用，请重选并保存 Penguin 模型");
   }
 
   const effective: PersonaEffectiveModel = {
@@ -327,6 +447,11 @@ export async function persistPersonaModel(
       : null;
 
   if (state.currentId === personaId) {
+    // A confirmed model POST supersedes a still-pending initial GET for this persona.
+    state.personaModelRequestSeq++;
+    if (isThinkingLevel(data.thinkingLevel) && !thinkingWrites.has(personaId)) {
+      thinking = { personaId, level: data.thinkingLevel, status: "自动保存" };
+    }
     state.selectedModel = {
       provider: effective.provider,
       modelId: effective.modelId,
@@ -397,8 +522,8 @@ export async function persistPersonaModel(
 export async function savePersonaModelFromSettings(): Promise<void> {
   const select = selectById("select-persona-model");
   const picked = parseModelKey(select?.value || "");
-  if (!picked) {
-    showError("请选择一个可用模型");
+  if (!picked || !findModelOption(picked)) {
+    showError("请选择一个可用的 Penguin 主对话模型");
     return;
   }
 
@@ -411,14 +536,14 @@ export async function savePersonaModelFromSettings(): Promise<void> {
   }
 
   const lightSelect = selectById("select-persona-light-model");
-  const lightVal = lightSelect?.value || "auto";
+  const lightVal = lightSelect?.value || "";
   let lightSelection: LightModelSelection;
-  if (lightVal === "auto" || !lightVal) {
+  if (lightVal === "auto") {
     lightSelection = { mode: "auto" };
   } else {
     const pickedLight = parseModelKey(lightVal);
-    if (!pickedLight) {
-      showError("请选择一个可用的后台轻量模型");
+    if (!pickedLight || !findModelOption(pickedLight)) {
+      showError("请选择 Penguin 后台轻量模型或自动选择低价模型");
       return;
     }
     lightSelection = {
@@ -433,24 +558,21 @@ export async function savePersonaModelFromSettings(): Promise<void> {
     showError("请先选择或创建角色");
     return;
   }
-  if (isPersonaModelSaving(targetPersonaId)) return;
+  if (isPersonaModelSaving(targetPersonaId) || thinkingWrites.has(targetPersonaId)) return;
 
-  const prevModel = state.selectedModel ? { ...state.selectedModel } : null;
-  const prevSource = state.personaModelSource;
-  const prevPersonaModel = state.persona?.model ? { ...state.persona.model } : undefined;
-  const prevLightModel = state.selectedLightModel ? { ...state.selectedLightModel } : null;
-  const prevLightSource = state.personaLightModelSource;
-  const prevPersonaLightModel = state.persona?.lightModel
-    ? { ...state.persona.lightModel }
-    : undefined;
-
+  if (state.loadingPersonaId) return;
+  const seq = state.personaRequestSeq;
+  const stillHere = () => state.currentId === targetPersonaId && state.identityMode === "edit" &&
+    state.personaRequestSeq === seq && !state.loadingPersonaId;
+  let saved = false;
   state.savingModelPersonaIds.add(targetPersonaId);
   renderModelSelector();
   renderPersonaModelSettings(true);
 
   try {
     await persistPersonaModel(targetPersonaId, picked, lightSelection);
-    if (state.currentId === targetPersonaId) {
+    saved = true;
+    if (stillHere()) {
       const pEntry = state.personas.find((p) => p.id === targetPersonaId);
       const personaName =
         state.persona?.profile?.displayName ||
@@ -460,26 +582,15 @@ export async function savePersonaModelFromSettings(): Promise<void> {
       showToast(`已保存「${personaName}」的模型配置`);
     }
   } catch (err) {
-    if (state.currentId === targetPersonaId) {
-      state.selectedModel = prevModel;
-      state.personaModelSource = prevSource;
-      state.selectedLightModel = prevLightModel;
-      state.personaLightModelSource = prevLightSource;
-      if (state.persona) {
-        state.persona.model = prevPersonaModel;
-        if (prevPersonaLightModel) {
-          state.persona.lightModel = prevPersonaLightModel;
-        } else {
-          delete state.persona.lightModel;
-        }
-      }
+    if (stillHere()) {
       showError(`保存模型失败: ${toErrorMessage(err)}`);
     }
   } finally {
     state.savingModelPersonaIds.delete(targetPersonaId);
     if (state.currentId === targetPersonaId) {
       renderModelSelector();
-      renderPersonaModelSettings();
+      // Only POST confirmation updates the effective state. Keep failed choices as editable drafts.
+      renderPersonaModelSettings(!saved && stillHere());
     }
   }
 }
@@ -494,52 +605,29 @@ export function renderModelSelector(): void {
 
   trig.title = READONLY_MODEL_HINT;
 
-  if (studioModel && !state.models.length) {
-    labelEl.textContent = studioModel;
-    return;
+  if (requiredSelections.get(state.currentId)?.main) {
+    labelEl.textContent = "原模型已停用，请重选";
+  } else if (isPersonaModelSaving()) {
+    labelEl.textContent = "保存中...";
+  } else if (state.selectedModel) {
+    labelEl.textContent = `${modelDisplayName(state.selectedModel)} (${state.selectedModel.provider})`;
+  } else {
+    labelEl.textContent = state.currentId && !currentThinking() ? "加载中..." : studioModel || "未配置模型";
   }
-
-  if (!state.models.length) {
-    if (state.selectedModel?.provider && state.selectedModel?.modelId) {
-      labelEl.textContent = `${state.selectedModel.modelId} (${state.selectedModel.provider})`;
-    } else {
-      labelEl.textContent = "未配置模型";
-    }
-    return;
-  }
-
-  const savingCurrent = isPersonaModelSaving();
-  const currentKey = modelKeyOf(state.selectedModel);
-  let activeModel = state.models.find((m) => modelKeyOf(m) === currentKey);
-  if (!activeModel && state.persona?.model) {
-    const personaKey = modelKeyOf(state.persona.model);
-    activeModel = state.models.find((m) => modelKeyOf(m) === personaKey);
-  }
-  if (!activeModel && state.recommendedModel) {
-    const recKey = modelKeyOf(state.recommendedModel);
-    activeModel = state.models.find((m) => modelKeyOf(m) === recKey);
-  }
-  if (!activeModel) {
-    activeModel = state.models[0];
-  }
-
-  state.selectedModel = {
-    provider: activeModel.provider,
-    modelId: activeModel.modelId,
-  };
-
-  const displayTitle = activeModel.displayName || activeModel.modelId;
-  labelEl.textContent = savingCurrent ? "保存中..." : `${displayTitle} (${activeModel.provider})`;
 }
 
-export async function loadPersonaModel(personaId: string): Promise<void> {
-  if (!personaId) return;
+export async function loadPersonaModel(personaId: string, preserveSelectValue = false): Promise<void> {
+  if (!personaId || personaId !== state.currentId) return;
   if (state.personaModelAbortController) {
     state.personaModelAbortController.abort();
   }
   const controller = new AbortController();
   state.personaModelAbortController = controller;
   const reqSeq = ++state.personaModelRequestSeq;
+  // A → B → A: a GET started during the first save may return its pre-save value even after POST.
+  const pendingWrite = thinkingWrites.get(personaId);
+  thinking = null;
+  renderThinkingLevel();
 
   try {
     const res = await fetch(
@@ -550,9 +638,14 @@ export async function loadPersonaModel(personaId: string): Promise<void> {
     );
     const data = await res.json();
     if (reqSeq !== state.personaModelRequestSeq || state.currentId !== personaId) return;
-    if (!res.ok) {
+    if (controller.signal.aborted || !res.ok || data.ok === false) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
+    thinking = pendingWrite ?? {
+      personaId,
+      level: isThinkingLevel(data.thinkingLevel) ? data.thinkingLevel : "low",
+      status: "自动保存",
+    };
 
     if (Array.isArray(data.available?.models)) {
       state.models = data.available.models;
@@ -563,108 +656,48 @@ export async function loadPersonaModel(personaId: string): Promise<void> {
     if (data.available && "recommendedLight" in data.available) {
       state.recommendedLight = data.available.recommendedLight || null;
     }
-    if (!isPersonaModelSaving(personaId)) {
-      if (data.model?.provider && data.model?.modelId) {
-        state.selectedModel = {
-          provider: data.model.provider,
-          modelId: data.model.modelId,
-        };
-        state.personaModelSource = (data.model.source as PersonaModelSource) || "recommended";
-        if (state.persona && state.personaModelSource === "configured") {
-          state.persona.model = {
-            provider: data.model.provider,
-            modelId: data.model.modelId,
-          };
-        }
-      }
-
-      if (data.lightModel && typeof data.lightModel === "object") {
-        const lightSource =
-          (data.lightModel.source as PersonaLightModelSource) || "auto_light";
-        state.personaLightModelSource = lightSource;
-        if (
-          lightSource === "configured" &&
-          data.lightModel.provider &&
-          data.lightModel.modelId
-        ) {
-          state.selectedLightModel = {
-            provider: data.lightModel.provider,
-            modelId: data.lightModel.modelId,
-          };
-          if (state.persona) {
-            state.persona.lightModel = {
-              provider: data.lightModel.provider,
-              modelId: data.lightModel.modelId,
-            };
-          }
-        } else {
-          state.selectedLightModel = null;
-          if (
-            !state.recommendedLight &&
-            lightSource === "auto_light" &&
-            data.lightModel.provider &&
-            data.lightModel.modelId
-          ) {
-            state.recommendedLight = {
-              provider: data.lightModel.provider,
-              modelId: data.lightModel.modelId,
-            };
-          }
-          if (state.persona) {
-            delete state.persona.lightModel;
-          }
-        }
-      } else {
-        state.selectedLightModel = null;
-        state.personaLightModelSource = state.recommendedLight
-          ? "auto_light"
-          : state.recommendedModel
-            ? "recommended"
-            : state.models[0]
-              ? "fallback"
-              : null;
+    const previous = requiredSelections.get(personaId);
+    updateRequiredSelection(personaId, data);
+    const required = requiredSelections.get(personaId);
+    // Never carry an implicit recommendation or automatic light choice into a newly retired slot.
+    if ((required?.main && !previous?.main) || (required?.light && !previous?.light)) {
+      preserveSelectValue = false;
+    }
+    if (!required?.main) {
+      const model = data.model;
+      state.selectedModel = model?.provider && model?.modelId
+        ? { provider: model.provider, modelId: model.modelId } : null;
+      state.personaModelSource = state.selectedModel ? model.source || "recommended" : null;
+      if (state.persona?.id === personaId && state.selectedModel && state.personaModelSource === "configured") {
+        state.persona.model = { ...state.selectedModel };
       }
     }
-  } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") return;
+    if (!required?.light) {
+      const light = data.lightModel;
+      state.personaLightModelSource = light?.source || (state.recommendedLight ? "auto_light"
+        : state.recommendedModel ? "recommended" : state.models.length ? "fallback" : null);
+      state.selectedLightModel = light?.source === "configured" && light.provider && light.modelId
+        ? { provider: light.provider, modelId: light.modelId } : null;
+      if (!state.recommendedLight && light?.source === "auto_light" && light.provider && light.modelId) {
+        state.recommendedLight = { provider: light.provider, modelId: light.modelId };
+      }
+      if (state.persona?.id === personaId) {
+        if (state.selectedLightModel) state.persona.lightModel = { ...state.selectedLightModel };
+        else delete state.persona.lightModel;
+      }
+    }
+  } catch {
     if (reqSeq !== state.personaModelRequestSeq || state.currentId !== personaId) return;
-    if (!isPersonaModelSaving(personaId)) {
-      if (state.persona?.model?.provider && state.persona?.model?.modelId) {
-        state.selectedModel = { ...state.persona.model };
-        state.personaModelSource = "configured";
-      } else if (state.recommendedModel) {
-        state.selectedModel = {
-          provider: state.recommendedModel.provider,
-          modelId: state.recommendedModel.modelId,
-        };
-        state.personaModelSource = "recommended";
-      } else if (state.models[0]) {
-        state.selectedModel = {
-          provider: state.models[0].provider,
-          modelId: state.models[0].modelId,
-        };
-        state.personaModelSource = "fallback";
-      }
-
-      if (state.persona?.lightModel?.provider && state.persona?.lightModel?.modelId) {
-        state.selectedLightModel = { ...state.persona.lightModel };
-        state.personaLightModelSource = "configured";
-      } else {
-        state.selectedLightModel = null;
-        state.personaLightModelSource = state.recommendedLight
-          ? "auto_light"
-          : state.recommendedModel
-            ? "recommended"
-            : state.models[0]
-              ? "fallback"
-              : null;
-      }
+    thinking = pendingWrite ?? { personaId, level: null, status: "读取失败" };
+    if (controller.signal.aborted) {
+      renderThinkingLevel();
+      return;
     }
   }
 
   if (reqSeq !== state.personaModelRequestSeq || state.currentId !== personaId) return;
   renderModelSelector();
-  renderPersonaModelSettings();
+  renderPersonaModelSettings(preserveSelectValue);
 }
 
 export async function loadAvailableModels(): Promise<void> {
@@ -678,39 +711,6 @@ export async function loadAvailableModels(): Promise<void> {
     state.models = Array.isArray(data.models) ? data.models : [];
     state.recommendedModel = data.recommended || null;
     state.recommendedLight = data.recommendedLight || null;
-
-    if (!state.selectedModel) {
-      if (state.currentId && state.persona?.model) {
-        state.selectedModel = { ...state.persona.model };
-        state.personaModelSource = "configured";
-      } else {
-        const pick = state.recommendedModel || state.models[0] || null;
-        state.selectedModel = pick ? { provider: pick.provider, modelId: pick.modelId } : null;
-        if (!state.personaModelSource && pick) {
-          state.personaModelSource = state.recommendedModel ? "recommended" : "fallback";
-        }
-      }
-    }
-
-    if (!state.personaLightModelSource) {
-      if (
-        state.currentId &&
-        state.persona?.lightModel?.provider &&
-        state.persona?.lightModel?.modelId
-      ) {
-        state.selectedLightModel = { ...state.persona.lightModel };
-        state.personaLightModelSource = "configured";
-      } else {
-        state.selectedLightModel = null;
-        if (state.recommendedLight) {
-          state.personaLightModelSource = "auto_light";
-        } else if (state.recommendedModel) {
-          state.personaLightModelSource = "recommended";
-        } else if (state.models[0]) {
-          state.personaLightModelSource = "fallback";
-        }
-      }
-    }
 
     renderModelSelector();
     renderPersonaModelSettings(state.identityMode === "edit");

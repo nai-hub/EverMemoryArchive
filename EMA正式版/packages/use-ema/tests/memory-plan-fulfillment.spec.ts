@@ -1,4 +1,4 @@
-import { bindBudgetFixture } from "./budget-fixture.js";
+import { bindBudgetFixture, scriptedLifeText } from "./budget-fixture.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,7 @@ import {
   EmaActivityStore,
   EmaPersonalMemoStore,
   SimpleEmaRouter,
+  SqliteWorldStore,
   ensureEmaGlobalConfig,
   getLocalTimeParts,
   readActivityStoreSnapshot,
@@ -25,22 +26,15 @@ import {
   admitSameDayActionCommitment,
   executeScheduledDailyStepOrLifeStep,
   generateDailyWorldPlan,
-  triggerDailyJournalShare,
   triggerProactiveWorldShare,
 } from "../src/services/autonomous-life.js";
-import { setWorldAssetImageGenRunnerForTests } from "../src/services/world-asset-gen.js";
 import type { WorkbenchHost } from "../src/shared.js";
 
-const TINY_PNG = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-  "base64",
-);
 
 describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive Share -> Auto-Resolution", () => {
   const tempRoots: string[] = [];
 
   afterEach(() => {
-    setWorldAssetImageGenRunnerForTests(null);
     closeAllKernelStores();
     closeAllBudgetLedgers();
     for (const dir of tempRoots.splice(0)) {
@@ -53,18 +47,11 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     tempRoots.push(dataRoot);
     const globalCfg = ensureEmaGlobalConfig({ dataRoot });
 
-    fs.mkdirSync(path.dirname(globalCfg.world.qqbot!.dbPath), { recursive: true });
-    const qdb = new DatabaseSync(globalCfg.world.qqbot!.dbPath);
-    qdb.exec(`
-      CREATE TABLE IF NOT EXISTS channels (
-        channel_id TEXT PRIMARY KEY,
-        updated_at INTEGER NOT NULL
-      );
-    `);
-    qdb.prepare(`INSERT INTO channels (channel_id, updated_at) VALUES (?, ?)`).run(
-      "qqbot:c2c:TEST_COMMIT_USER",
-      Date.now(),
-    );
+    const qq = globalCfg.world.qqbot!;
+    qq.appId = "10001";
+    qq.defaultPersona = "atori";
+    const qdb = SqliteWorldStore.open(qq.dbPath, "qqbot");
+    qdb.upsertChannel({ channelId: "qqbot:c2c:TEST_COMMIT_USER", kind: "c2c", updatedAt: 1 });
     qdb.close();
 
     const postedMessages: Array<{ channelId: string; message: string; proactive?: boolean }> = [];
@@ -267,6 +254,7 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: sundayMorningMs,
     });
     expect(llmPlanRes.ok).toBe(true);
@@ -298,16 +286,19 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
       ),
     ).toBe(true);
 
-    // 2b) Sunday fallback path: even when LLM fails, fallback plan includes outdoor scenery commitment
+    // 2b) A repeated request cannot replace the existing commitments or spend a second attempt.
     setFailHost(true);
     const fbPlanRes = await generateDailyWorldPlan("atori", {
       globalCfg,
       personasDir: globalCfg.personasDir,
       host,
+      runtime: { boundedText: scriptedLifeText(host) },
       nowMs: sundayMorningMs,
       force: true,
     });
     expect(fbPlanRes.ok).toBe(true);
+    expect(fbPlanRes.plan).toEqual(llmPlanRes.plan);
+    expect(capturedPrompts).toHaveLength(1);
     expect(fbPlanRes.usedModel).toBe(false);
     const sundayItemInFb = fbPlanRes.plan!.items.find(
       (it) => it.commitmentId === sundayCommitment.id,
@@ -317,36 +308,24 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     expect(sundayItemInFb!.notifyOnComplete).toBe(true);
     expect(["seaside-pier", "lighthouse-square", "balcony"]).toContain(sundayItemInFb!.placeId);
 
-    // 2c) LLM path where LLM explicitly preserves commitmentId and explicitItems passthrough
+    // 2c) Supply an isolated execution fixture, not another provider attempt.
     setFailHost(false);
-    setHostTextFn((p) => {
-      if (p.includes("主动 QQ 日常分享")) {
-        return "我刚才照着昨晚答应你的，去灯塔广场散步看风景了，海风吹过来特别舒服！";
-      }
-      return JSON.stringify({
-        plan: [
-          {
-            time: "08:15",
-            placeId: "lighthouse-square",
-            actionId: "action:stroll_square",
-            note: "履行约定去灯塔广场散步看海景",
-            commitmentId: sundayCommitment.id,
-            notifyOnComplete: true,
-          },
-        ],
-      });
-    });
-
+    setHostTextFn(() => "我刚才照着昨晚答应你的，去灯塔广场散步看风景了，海风吹过来特别舒服！");
     const explicitLlmRes = await generateDailyWorldPlan("atori", {
-      globalCfg,
-      personasDir: globalCfg.personasDir,
-      host,
-      nowMs: sundayMorningMs,
-      force: true,
+      globalCfg, personasDir: globalCfg.personasDir, nowMs: sundayMorningMs, force: true,
+      explicitItems: [{
+        time: "08:15", placeId: "lighthouse-square", actionId: "action:stroll_square",
+        note: "履行约定去灯塔广场散步看海景", commitmentId: sundayCommitment.id, notifyOnComplete: true,
+      }],
     });
     expect(explicitLlmRes.ok).toBe(true);
     expect(explicitLlmRes.plan!.items[0]?.commitmentId).toBe(sundayCommitment.id);
     expect(explicitLlmRes.plan!.items[0]?.placeId).toBe("lighthouse-square");
+
+    // Another chat is more recent by the time the plan executes.
+    const qqStore = SqliteWorldStore.open(globalCfg.world.qqbot!.dbPath, "qqbot");
+    qqStore.upsertChannel({ channelId: "qqbot:c2c:OTHER_USER", kind: "c2c", updatedAt: 2 });
+    qqStore.close();
 
     // 3) Sunday execution -> fulfilled -> QQ share -> chat-session.json + chat_updated SSE -> resolved
     const kernelStore = getOrCreateKernelStore(globalCfg);
@@ -731,18 +710,8 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     expect(postedMessages).toHaveLength(1);
   });
 
-  it("blocks both triggerProactiveWorldShare and non-forced triggerDailyJournalShare with SHARED_UNANSWERED_SUPPRESSED when targetUnansweredStreak = 2 across categories", async () => {
+  it("blocks triggerProactiveWorldShare with SHARED_UNANSWERED_SUPPRESSED when targetUnansweredStreak = 2 across categories", async () => {
     const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv();
-    let t2iCalls = 0;
-    setWorldAssetImageGenRunnerForTests(async () => {
-      t2iCalls += 1;
-      return {
-        pngBytes: TINY_PNG,
-        provider: "penguin-go",
-        model: "gemini-nano-banana-2.1",
-        costUsd: 0.02,
-      };
-    });
 
     await reqJson(app, "POST", "/persona/create", {
       id: "atori",
@@ -827,33 +796,10 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     expect(capturedPrompts).toHaveLength(0);
     expect(postedMessages).toHaveLength(0);
 
-    const journalRes = await triggerDailyJournalShare("atori", {
-      globalCfg,
-      personasDir: globalCfg.personasDir,
-      worldHub,
-      host,
-      nowMs: eveningMs,
-    });
-    expect(journalRes.status).toBe("abstained");
-    expect(journalRes.reason).toBe("SHARED_UNANSWERED_SUPPRESSED");
-    expect(capturedPrompts).toHaveLength(0);
-    expect(t2iCalls).toBe(0);
-    expect(postedMessages).toHaveLength(0);
-    expect(kernelStore.getDailyJournal("atori", dayDate)).toBeNull();
   });
 
-  it("enforces exponential backoff (90 * 2 = 180m) at 120m elapsed when targetUnansweredStreak = 1 for both triggerProactiveWorldShare and non-forced triggerDailyJournalShare", async () => {
+  it("enforces exponential backoff (90 * 2 = 180m) at 120m elapsed when targetUnansweredStreak = 1 for triggerProactiveWorldShare", async () => {
     const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv();
-    let t2iCalls = 0;
-    setWorldAssetImageGenRunnerForTests(async () => {
-      t2iCalls += 1;
-      return {
-        pngBytes: TINY_PNG,
-        provider: "penguin-go",
-        model: "gemini-nano-banana-2.1",
-        costUsd: 0.02,
-      };
-    });
 
     await reqJson(app, "POST", "/persona/create", {
       id: "atori",
@@ -923,127 +869,8 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     expect(capturedPrompts).toHaveLength(0);
     expect(postedMessages).toHaveLength(0);
 
-    const journalRes = await triggerDailyJournalShare("atori", {
-      globalCfg,
-      personasDir: globalCfg.personasDir,
-      worldHub,
-      host,
-      nowMs: eveningMs,
-    });
-    expect(journalRes.status).toBe("abstained");
-    expect(journalRes.reason).toBe("SHARED_COOLDOWN_ACTIVE");
-    expect(capturedPrompts).toHaveLength(0);
-    expect(t2iCalls).toBe(0);
-    expect(postedMessages).toHaveLength(0);
-    expect(kernelStore.getDailyJournal("atori", dayDate)).toBeNull();
   });
 
-  it("blocks non-forced triggerDailyJournalShare with SHARED_DAILY_CAP_REACHED (0 LLM / 0 t2i, unclaimed lock) when dailyProactiveCap=4 is reached, while force: true without respectSchedulerCooldown succeeds", async () => {
-    const { globalCfg, worldHub, host, app, postedMessages, capturedPrompts } = setupEnv({
-      hostTextFn: (prompt) => {
-        if (prompt.includes("每日手账")) {
-          return JSON.stringify({
-            title: "夜晚手账小记",
-            shareText: "今天虽然忙碌，但晚上画了张暖暖的小手账想发给你看看。",
-            imagePrompt: "Warm Japanese watercolor journal illustration of a cozy desk lamp at night",
-          });
-        }
-        return "ok";
-      },
-    });
-    let t2iCalls = 0;
-    setWorldAssetImageGenRunnerForTests(async () => {
-      t2iCalls += 1;
-      return {
-        pngBytes: TINY_PNG,
-        provider: "penguin-go",
-        model: "gemini-nano-banana-2.1",
-        costUsd: 0.02,
-      };
-    });
-
-    await reqJson(app, "POST", "/persona/create", {
-      id: "atori",
-      name: "亚托莉",
-      displayName: "亚托莉",
-      gender: "female",
-      relationship: "伴侣",
-      summary: "每日上限与手工强制放行测试角色",
-    });
-
-    const channelId = "qqbot:c2c:TEST_COMMIT_USER";
-    const route = { world: "qqbot", channelId, scope: channelId };
-    globalCfg.activities = {
-      personas: {
-        atori: {
-          world: "qqbot",
-          channelId,
-          scope: channelId,
-          quietPolicy: { timeZone: "Asia/Shanghai" },
-        },
-      },
-    };
-
-    const personaDir = path.join(globalCfg.personasDir, "atori");
-    const activitiesDbPath = path.join(personaDir, "activities.sqlite");
-    const { dayStartMs, localTimeText } = getLocalTimeParts(Date.now(), "Asia/Shanghai");
-    const dayDate = localTimeText.slice(0, 10);
-    const eveningMs = dayStartMs + 21 * 3600_000;
-
-    // Seed 4 deliveries today (dailyProactiveCap = 4) and a user reply so only daily cap triggers
-    const actStore = new EmaActivityStore(activitiesDbPath);
-    for (let i = 1; i <= 4; i += 1) {
-      actStore.commitProactiveDelivery({
-        intentId: `cap_pro_${i}`,
-        world: "qqbot",
-        channelId,
-        scope: channelId,
-        activityId: "actor-session-idle-wakeup",
-        momentKind: "life_snippet",
-        mood: "warm",
-        title: `今日消息${i}`,
-        messagePreview: `第${i}条消息`,
-        diaryNote: `第${i}条消息`,
-        adapterMessageId: `qq_cap_${i}`,
-        nowMs: dayStartMs + (8 + i * 2) * 3600_000,
-      });
-    }
-    actStore.recordUserInbound({ ...route, nowMs: dayStartMs + 17 * 3600_000 });
-    actStore.dispose();
-
-    const kernelStore = getOrCreateKernelStore(globalCfg);
-
-    // 1) Non-forced triggerDailyJournalShare -> blocked by SHARED_DAILY_CAP_REACHED, 0 LLM / 0 t2i, lock unclaimed
-    const blockedRes = await triggerDailyJournalShare("atori", {
-      globalCfg,
-      personasDir: globalCfg.personasDir,
-      worldHub,
-      host,
-      nowMs: eveningMs,
-    });
-    expect(blockedRes.status).toBe("abstained");
-    expect(blockedRes.reason).toBe("SHARED_DAILY_CAP_REACHED");
-    expect(capturedPrompts).toHaveLength(0);
-    expect(t2iCalls).toBe(0);
-    expect(postedMessages).toHaveLength(0);
-    expect(kernelStore.getDailyJournal("atori", dayDate)).toBeNull();
-
-    // 2) Manual trigger with force: true (without respectSchedulerCooldown) -> still allowed and delivers
-    const forcedRes = await triggerDailyJournalShare("atori", {
-      globalCfg,
-      personasDir: globalCfg.personasDir,
-      worldHub,
-      host,
-      nowMs: eveningMs + 60_000,
-      force: true,
-      trigger: "manual_test",
-    });
-    expect(forcedRes.status).toBe("delivered");
-    expect(forcedRes.journal?.status).toBe("delivered");
-    expect(capturedPrompts).toHaveLength(1);
-    expect(t2iCalls).toBe(1);
-    expect(postedMessages).toHaveLength(1);
-  });
 
   it("S5-A (F0/F1): rejects ungrounded salmon purchase admission, blocks stroll/note fake fulfillment, and handles incremental same-day admission with conflict windows", async () => {
     const { globalCfg, worldHub, host, app, postedMessages } = setupEnv();
@@ -1221,18 +1048,8 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     ).toBe(1);
   });
 
-  it("S5-A (P1-1 & Outbound Guard): uses deterministic idempotency keys on replay and blocks ungrounded proactive/journal claims while preserving wishes", async () => {
+  it("S5-A (P1-1 & Outbound Guard): uses deterministic idempotency keys on replay and blocks ungrounded proactive claims while preserving wishes", async () => {
     const { globalCfg, worldHub, host, app, postedMessages } = setupEnv();
-    let t2iCalls = 0;
-    setWorldAssetImageGenRunnerForTests(async () => {
-      t2iCalls += 1;
-      return {
-        pngBytes: TINY_PNG,
-        provider: "penguin-go",
-        model: "gemini-nano-banana-2.1",
-        costUsd: 0.02,
-      };
-    });
 
     await reqJson(app, "POST", "/persona/create", {
       id: "atori",
@@ -1313,26 +1130,7 @@ describe("Memory & Action Commitment -> Morning Plan -> Execution -> Proactive S
     expect(blockedShare.reason).toContain("outbound_claim_blocked");
     expect(postedMessages).toHaveLength(0);
 
-    // Outbound guard in triggerDailyJournalShare: block hallucinated salmon claim before t2i or chat write
-    const blockedJournal = await triggerDailyJournalShare("atori", {
-      globalCfg,
-      personasDir: globalCfg.personasDir,
-      worldHub,
-      host,
-      nowMs: eveningMs,
-      force: true,
-      ignoreQuietHours: true,
-      explicitDraft: {
-        title: "假装买鱼记",
-        shareText: "今天去了海鲜市场买到三文鱼，厨房里还放着两条呢。",
-        imagePrompt: "salmon on a kitchen counter",
-      },
-    });
-    expect(blockedJournal.status).toBe("abstained");
-    expect(blockedJournal.reason).toContain("outbound_claim_blocked");
-    expect(t2iCalls).toBe(0);
-    expect(postedMessages).toHaveLength(0);
-    expect(kernelStore.getDailyJournal("atori", dayDate)?.storyText || "").not.toContain("三文鱼");
+
 
     const chat = getPersonaChatState("atori", globalCfg.personasDir);
     expect(chat.messages.some((m) => m.text.includes("三文鱼"))).toBe(false);
