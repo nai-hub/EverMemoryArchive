@@ -156,6 +156,17 @@ export {
   type TriggerProactiveWorldShareResult,
 } from "./services/autonomous-life.js";
 export { livingPerception } from "./services/living.js";
+export {
+  buildWorldAgentPrompt,
+  ensureWorldAgentRegistered,
+  parseWorldAgentProposal,
+  resolveWorldAgentProposalToInput,
+  runWorldChanceCycle,
+  type ParsedWorldAgentProposal,
+  type ResolveWorldAgentProposalResult,
+  type RunWorldChanceCycleOptions,
+  type RunWorldChanceCycleResult,
+} from "./services/world-chance.js";
 import { handleArchiveAndBackupRoute } from "./routes/archive-backup.js";
 import { handleWorldAndBudgetRoute } from "./routes/world-budget.js";
 import { closeAllKernelStores, getOrCreateKernelStore, handleKernelWorldRoute } from "./routes/kernel-world.js";
@@ -220,10 +231,13 @@ export {
 } from "./services/model-catalog.js";
 export {
   EMA_D0_SUMMARIZER_AGENT_ID,
+  EMA_WORLD_AGENT_ID,
   appendChapterLine,
   buildMinimalD0SystemConfigYaml,
+  buildMinimalWorldAgentSystemConfigYaml,
   compileAndSyncPersona,
   ensureMinimalD0EvaluatorAgentSync,
+  ensureMinimalWorldAgentDiskFiles,
   extractPersonaRegionHintKeywords,
   createPersona,
   getPersona,

@@ -6,6 +6,7 @@ import {
   fmtMinutesToHHMM,
   fmtRmbApprox,
   fmtUsd,
+  isLocalPreview,
   showError,
   showToast,
   state,
@@ -21,6 +22,7 @@ import type {
   KernelSnapshot,
   KernelSocialContext,
   OverworldPayload,
+  WorldEventItem,
   PlacesCatalogPayload,
   PresetPlaceCatalogItem,
   TopologyUpdatePatch,
@@ -34,6 +36,7 @@ import {
   bindWorldViewControls,
   renderWorldViewFocusSummary,
   renderWorldViewSharedBar,
+  renderWorldViewActiveEvents,
   renderWorldViewSocialFeed,
   syncWorldViewSsePill,
 } from "./world-view.js";
@@ -130,6 +133,7 @@ const KILL_SWITCH_ITEMS: Array<{
   { key: "bilibili_write", label: "B站公开发布", desc: "默认锁定·禁发评论动态", defaultDisabled: true },
   { key: "qq_proactive", label: "QQ 主动私聊", desc: "QQ 主动分享触达", defaultDisabled: false },
   { key: "world_evolution", label: "角落世界演变", desc: "环境与事物状态演变", defaultDisabled: false },
+  { key: "world_chance_events", label: "世界偶然事件（WorldAgent）", desc: "允许独立世界模型在白名单与冷却内制造短时环境变化或选择留白", defaultDisabled: false },
   { key: "proactive_candidate", label: "主动候选评估", desc: "筛选与生成主动分享候选", defaultDisabled: false },
   { key: "qq_group_observer", label: "QQ 群主动观察", desc: "默认锁定·禁群聊主动发言", defaultDisabled: true },
   { key: "dreaming", label: "记忆做梦整理", desc: "D0/D1 记忆巩固与归纳", defaultDisabled: false },
@@ -169,6 +173,17 @@ let dailyJournalTriggerPersonaId: string | null = null;
 let dailyJournalSchedulePersonaId: string | null = null;
 let latestOverworld: OverworldPayload | null = null;
 let latestPlacesCatalog: PlacesCatalogPayload | null = null;
+let latestWorldEventsDebug: {
+  ok?: boolean;
+  killSwitchDisabled?: boolean;
+  activeEvents?: WorldEventItem[];
+  recentEvents?: WorldEventItem[];
+} | null = null;
+let lastWorldChanceTickSummary: {
+  ok: boolean;
+  text: string;
+  atMs: number;
+} | null = null;
 let expandingCatalogSlotId: string | null = null;
 let lifeEngineEnabled = true;
 let selectPersonaHandler: (personaId: string) => void = selectExistingPersona;
@@ -913,7 +928,10 @@ function renderKillSwitches(switches?: Record<string, boolean>): void {
             connectKernelStream(true);
           }
         }
-        const itemLabel = KILL_SWITCH_ITEMS.find((i) => i.key === key)?.label || key;
+        if (key === "world_chance_events") {
+          void loadWorldEventsDebug();
+        }
+                const itemLabel = KILL_SWITCH_ITEMS.find((i) => i.key === key)?.label || key;
         showToast(`${itemLabel}已${nextDisabled ? "关闭/锁定" : "放行"}`);
       } catch (err) {
         showError(`切换开关失败：${toErrorMessage(err)}`);
@@ -972,6 +990,239 @@ function renderBilibiliResult(res: KernelBilibiliSenseResponse | null, errorMsg?
       <div class="kernel-bilibili-title">${esc(res.title || "未获取到视频标题")}</div>
       <div class="kernel-bilibili-summary">${esc(res.summary || "暂无感知摘要")}</div>
     </div>`;
+}
+
+const WORLD_CHANCE_KIND_LABELS: Record<string, string> = {
+  weather_gust: "🌦️ 短时天气",
+  supply_shift: "📦 铺面变动",
+  facility_pause: "🔧 临时维护",
+  town_board_notice: "🪧 小镇公告",
+  lost_or_washed_ashore: "🐚 偶遇漂流物",
+};
+
+const WORLD_CHANCE_STATUS_META: Record<string, { label: string; tone: string }> = {
+  active: { label: "生效中", tone: "is-ok" },
+  expired: { label: "已过期", tone: "is-warn" },
+  resolved: { label: "已恢复", tone: "" },
+  rejected: { label: "已拒绝", tone: "is-err" },
+};
+
+function resolveWorldEventPlaceLabel(placeId: string): string {
+  const places = latestOverworld?.overworld?.places || latestSnapshot?.places || [];
+  const matched = places.find((pl) => pl.placeId === placeId);
+  if (matched) return matched.isPrivate ? "私密地点" : matched.name || placeId;
+  return placeId || "未知地点";
+}
+
+function renderWorldEventsDebug(
+  res: {
+    ok?: boolean;
+    killSwitchDisabled?: boolean;
+    activeEvents?: WorldEventItem[];
+    recentEvents?: WorldEventItem[];
+  } | null,
+  errorMsg?: string,
+): void {
+  const listEl = document.getElementById("kernel-world-chance-list");
+  const statusPill = document.getElementById("kernel-world-chance-status");
+  if (!listEl) return;
+
+  if (errorMsg) {
+    if (statusPill) {
+      statusPill.textContent = "读取失败";
+      statusPill.classList.remove("is-ok", "is-warn");
+      statusPill.classList.add("is-err");
+    }
+    listEl.innerHTML = `<div class="kernel-empty-state is-error">读取世界偶然事件失败：${esc(errorMsg)}</div>`;
+    return;
+  }
+
+  if (!res) {
+    if (statusPill) {
+      statusPill.textContent = "待命";
+      statusPill.classList.remove("is-ok", "is-err", "is-warn");
+    }
+    listEl.innerHTML = `<div class="kernel-empty-state">点击上方按钮可进行只读机会预检或抽样执行一次世界事件。</div>`;
+    return;
+  }
+
+  const activeEvents = Array.isArray(res.activeEvents) ? res.activeEvents : [];
+  const recentEvents = Array.isArray(res.recentEvents) ? res.recentEvents : [];
+  const disabled = Boolean(res.killSwitchDisabled);
+
+  if (statusPill) {
+    statusPill.classList.remove("is-ok", "is-err", "is-warn");
+    if (disabled) {
+      statusPill.textContent = "开关已熔断";
+      statusPill.classList.add("is-err");
+    } else if (activeEvents.length > 0) {
+      statusPill.textContent = `生效中 ${activeEvents.length} 条`;
+      statusPill.classList.add("is-ok");
+    } else {
+      statusPill.textContent = "待命 · 暂无活跃事件";
+    }
+  }
+
+  const tickBannerHtml = lastWorldChanceTickSummary
+    ? `<div class="kernel-world-chance-tick-banner ${lastWorldChanceTickSummary.ok ? "is-ok" : "is-warn"}">
+        <span>${esc(lastWorldChanceTickSummary.text)}</span>
+        <span class="meta-label kernel-tabular">${esc(fmtClock(lastWorldChanceTickSummary.atMs))}</span>
+      </div>`
+    : "";
+
+  const renderItem = (ev: WorldEventItem): string => {
+    const kindLabel = WORLD_CHANCE_KIND_LABELS[ev.eventKind] || ev.eventKind || "世界事件";
+    const statusMeta = WORLD_CHANCE_STATUS_META[ev.status] || { label: ev.status || "未知", tone: "" };
+    const placeLabel = resolveWorldEventPlaceLabel(ev.placeId);
+    const startText = ev.startsAt ? fmtClock(ev.startsAt) : "—";
+    const expireText = ev.expiresAt ? fmtClock(ev.expiresAt) : "—";
+    return `
+      <div class="kernel-world-chance-item">
+        <div class="kernel-world-chance-item-head">
+          <div class="kernel-world-chance-badges">
+            <span class="kernel-mini-tag">${esc(kindLabel)}</span>
+            <span class="kernel-mini-tag ${esc(statusMeta.tone)}">${esc(statusMeta.label)}</span>
+            <span class="meta-label">📍 ${esc(placeLabel)}</span>
+          </div>
+          <span class="meta-label kernel-tabular">${esc(startText)} ~ ${esc(expireText)}</span>
+        </div>
+        <div class="kernel-world-chance-title">${esc(ev.title)}</div>
+        <div class="kernel-world-chance-desc">${esc(ev.description)}</div>
+      </div>`;
+  };
+
+  if (activeEvents.length === 0 && recentEvents.length === 0) {
+    listEl.innerHTML = `${tickBannerHtml}<div class="kernel-empty-state">暂无世界偶然事件记录（日常大多数时刻保持安静留白）。</div>`;
+    return;
+  }
+
+  const activeIds = new Set(activeEvents.map((e) => e.eventId));
+  const historyEvents = recentEvents.filter((e) => !activeIds.has(e.eventId));
+
+  const sections: string[] = [];
+  if (activeEvents.length > 0) {
+    sections.push(`
+      <div class="kernel-world-chance-section">
+        <div class="kernel-world-chance-section-title">当前生效事件（${activeEvents.length}）</div>
+        <div class="kernel-world-chance-items">${activeEvents.map(renderItem).join("")}</div>
+      </div>`);
+  }
+  if (historyEvents.length > 0) {
+    sections.push(`
+      <div class="kernel-world-chance-section">
+        <div class="kernel-world-chance-section-title">近期事件记录（${historyEvents.length}）</div>
+        <div class="kernel-world-chance-items">${historyEvents.slice(0, 10).map(renderItem).join("")}</div>
+      </div>`);
+  }
+
+  listEl.innerHTML = `${tickBannerHtml}${sections.join("")}`;
+}
+
+async function loadWorldEventsDebug(): Promise<void> {
+  if (isLocalPreview) {
+    renderWorldEventsDebug(null);
+    return;
+  }
+  try {
+    const res = await kernelFetch<{
+      ok?: boolean;
+      killSwitchDisabled?: boolean;
+      activeEvents?: WorldEventItem[];
+      recentEvents?: WorldEventItem[];
+    }>("/kernel/world-events", { cache: "no-store" });
+    latestWorldEventsDebug = res;
+    renderWorldEventsDebug(res);
+  } catch (err) {
+    renderWorldEventsDebug(null, toErrorMessage(err));
+  }
+}
+
+async function triggerWorldChanceTick(mode: "dryrun" | "sample"): Promise<void> {
+  const dryBtn = document.getElementById("btn-world-chance-dryrun") as HTMLButtonElement | null;
+  const sampleBtn = document.getElementById("btn-world-chance-sample") as HTMLButtonElement | null;
+  const statusPill = document.getElementById("kernel-world-chance-status");
+  const isDry = mode === "dryrun";
+
+  const prevDry = dryBtn?.textContent || "只读机会预检";
+  const prevSample = sampleBtn?.textContent || "抽样执行一次世界事件";
+  if (dryBtn) {
+    dryBtn.disabled = true;
+    if (isDry) dryBtn.textContent = "预检中...";
+  }
+  if (sampleBtn) {
+    sampleBtn.disabled = true;
+    if (!isDry) sampleBtn.textContent = "抽样执行中...";
+  }
+  if (statusPill) {
+    statusPill.textContent = isDry ? "预检中..." : "抽样执行中...";
+    statusPill.classList.remove("is-ok", "is-err", "is-warn");
+  }
+
+  try {
+    const body = isDry
+      ? { dryRun: true, ignoreActiveHours: true }
+      : { dryRun: false, forceRollEligible: true, ignoreActiveHours: true };
+    const res = await kernelFetch<{
+      ok?: boolean;
+      usedModel?: boolean;
+      expiredCount?: number;
+      resolvedCount?: number;
+      skippedNone?: boolean;
+      proposedEvent?: WorldEventItem;
+      reason?: string;
+      slotKey?: string;
+      activeEvents?: WorldEventItem[];
+    }>("/kernel/world-chance/tick", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+
+    const reason = res.reason || "ok";
+    const summaryText = isDry
+      ? `只读预检结果：${reason}${res.slotKey ? ` · slot=${res.slotKey}` : ""}`
+      : res.proposedEvent
+        ? `已生成事件：${res.proposedEvent.title}（${reason}）`
+        : res.skippedNone
+          ? `WorldAgent 选择留白（${reason}）`
+          : `抽样执行完成：${reason}${res.usedModel ? " · 已调用 WorldAgent" : " · 0 模型调用"}`;
+
+    lastWorldChanceTickSummary = {
+      ok: Boolean(res.ok),
+      text: summaryText,
+      atMs: Date.now(),
+    };
+
+    await Promise.all([
+      loadWorldEventsDebug(),
+      state.currentId ? loadKernelSnapshot() : Promise.resolve(),
+    ]);
+    if (!state.currentId) {
+      renderWorldViewActiveEvents({
+        events: res.activeEvents || latestWorldEventsDebug?.activeEvents || [],
+        places: latestOverworld?.overworld?.places || latestSnapshot?.places || [],
+        onJumpToPlace: jumpStageToPlace,
+      });
+    }
+    showToast(summaryText);
+  } catch (err) {
+    const msg = toErrorMessage(err);
+    lastWorldChanceTickSummary = {
+      ok: false,
+      text: `${isDry ? "预检" : "抽样执行"}失败：${msg}`,
+      atMs: Date.now(),
+    };
+    renderWorldEventsDebug(latestWorldEventsDebug, msg);
+    showError(`世界偶然事件操作失败：${msg}`);
+  } finally {
+    if (dryBtn) {
+      dryBtn.disabled = false;
+      dryBtn.textContent = prevDry;
+    }
+    if (sampleBtn) {
+      sampleBtn.disabled = false;
+      sampleBtn.textContent = prevSample;
+    }
+  }
 }
 
 function renderProactivePreferences(prefs?: KernelProactivePreference[]): void {
@@ -1336,6 +1587,11 @@ function jumpStageToPlace(placeId: string): void {
 
 function renderWorldViewPanels(snap: KernelSnapshotPayload["snapshot"]): void {
   const pid = state.loadingPersonaId || state.currentId || "";
+  renderWorldViewActiveEvents({
+    events: latestOverworld?.activeWorldEvents || snap?.activeWorldEvents || [],
+    places: latestOverworld?.overworld?.places || snap?.places || [],
+    onJumpToPlace: jumpStageToPlace,
+  });
   renderWorldViewFocusSummary({
     snap,
     overworld: latestOverworld,
@@ -2724,6 +2980,7 @@ export async function loadKernelSnapshot(snapshotOnly = false): Promise<void> {
   if (pid !== lastRenderedPersonaId) {
     lastRenderedPersonaId = pid || null;
     renderBilibiliResult(null);
+  renderWorldEventsDebug(null);
     const shadowOut = document.getElementById("kernel-proactive-shadow-output");
     if (shadowOut) {
       shadowOut.style.display = "none";
@@ -2753,6 +3010,7 @@ export async function loadKernelSnapshot(snapshotOnly = false): Promise<void> {
       full && loadLifeRhythm(),
       full && loadDailyPlan(),
       full && loadDailyJournal(pid),
+      full && loadWorldEventsDebug(),
     ]);
     if (!current()) return;
     const behind = (data: KernelSnapshotPayload) => latestRevision !== null &&
@@ -3057,6 +3315,7 @@ export function bindKernelControls(onSelectPersona?: (personaId: string) => void
     },
     onOpenAdmin: () => {
       switchStep("kernel");
+      void loadWorldEventsDebug();
     },
   });
   document.getElementById("btn-goto-world-view")?.addEventListener("click", () => {
@@ -3417,6 +3676,20 @@ export function bindKernelControls(onSelectPersona?: (personaId: string) => void
 
   document.getElementById("btn-kernel-bilibili-sense")?.addEventListener("click", () => {
     void triggerBilibiliSense();
+  });
+
+  document.getElementById("btn-world-chance-dryrun")?.addEventListener("click", () => {
+    void triggerWorldChanceTick("dryrun");
+  });
+
+  document.getElementById("btn-world-chance-sample")?.addEventListener("click", () => {
+    void triggerWorldChanceTick("sample");
+  });
+
+  document.getElementById("world-admin-debug")?.addEventListener("toggle", (e) => {
+    if ((e.currentTarget as HTMLDetailsElement).open) {
+      void loadWorldEventsDebug();
+    }
   });
 
   const bilibiliKeywordEl = document.getElementById("kernel-bilibili-keyword") as HTMLInputElement | null;

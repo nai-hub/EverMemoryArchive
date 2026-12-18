@@ -64,6 +64,44 @@ import {
   type SyncDerivedGoalsInput,
   type SyncDerivedGoalsResult,
 } from "./s5-intent-goals.js";
+import {
+  DAILY_WORLD_EVENT_CAP,
+  MAX_WORLD_EVENT_DURATION_MS,
+  WORLD_CHANCE_ACTIVE_END_HOUR,
+  WORLD_CHANCE_ACTIVE_START_HOUR,
+  WORLD_CHANCE_QUIET_SKIP_RATE,
+  WORLD_EVENT_DRIFT_COOLDOWN_MS,
+  WORLD_EVENT_GLOBAL_COOLDOWN_MS,
+  WORLD_EVENT_PLACE_COOLDOWN_MS,
+  computeChanceWindowRoll,
+  computeWorldEventRequestDigest,
+  expectedProvenanceKindForEventKind,
+  hasCleanText,
+  isDriftAllowedPlace,
+  isPublicWorldEventPlace,
+  isValidWeatherGustCondition,
+  isValidWorldEventKind,
+  isValidWorldEventScope,
+  mapWeatherGustToOverride,
+  mapWorldEventRow,
+  type EvaluateWorldChanceOptions,
+  type EvaluateWorldChanceResult,
+  type ExpireWorldEventsResult,
+  type ListWorldEventsOptions,
+  type ProposeWorldEventInput,
+  type ProposeWorldEventResult,
+  type WorldAgentPublicContext,
+  type WorldChanceCandidates,
+  type WorldChanceObjectCandidate,
+  type WorldChancePlaceCandidate,
+  type WorldChanceSourceCandidate,
+  type WorldEventKind,
+  type WorldEventProposalKind,
+  type WorldEventProvenanceKind,
+  type WorldEventRecord,
+  type WorldEventScope,
+  type WorldEventStatus,
+} from "./s5-world-events.js";
 export type {
   ActorExperienceKind,
   ActorExperienceRecord,
@@ -75,6 +113,7 @@ export type {
   SyncDerivedGoalsInput,
   SyncDerivedGoalsResult,
 } from "./s5-intent-goals.js";
+export * from "./s5-world-events.js";
 
 export type EpistemicStatus = "observed" | "reported" | "unknown";
 export type ActorPosture = "idle" | "reading" | "resting" | "walking" | "organizing" | "sleeping";
@@ -107,6 +146,7 @@ export const KILL_SWITCH_KEYS = [
   "s5_world_evolution",
   "s5_reality_projection",
   "s5_outbound_claim_guard",
+  "world_chance_events",
 ] as const;
 
 export type KillSwitchKey = (typeof KILL_SWITCH_KEYS)[number];
@@ -116,6 +156,7 @@ export type TaskBudgetType =
   | "proactive_candidate"
   | "autonomous_life"
   | "daily_journal"
+  | "world_event"
   | "recovery";
 
 export interface TaskBudgetCaps {
@@ -159,6 +200,14 @@ export const TASK_BUDGET_CAPS: Record<TaskBudgetType, TaskBudgetCaps> = {
     outputTokens: 4000,
     retrievalTokens: 0,
     contextItems: 4,
+  },
+  world_event: {
+    textAttempts: 2,
+    embeddingAttempts: 0,
+    inputTokens: 16000,
+    outputTokens: 2000,
+    retrievalTokens: 0,
+    contextItems: 32,
   },
   recovery: {
     textAttempts: 0,
@@ -1126,6 +1175,7 @@ export interface KernelSnapshot {
   recentExperiences?: ActorExperienceRecord[];
   needs?: ActorNeedsRecord;
   socialContext?: SocialSnapshot;
+  activeWorldEvents?: WorldEventRecord[];
 }
 
 export const DEFAULT_WORLD_REGIONS: WorldRegion[] = [
@@ -2588,6 +2638,30 @@ export class EmaBetaWorldKernelStore {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (persona_id, peer_id)
       );
+
+      CREATE TABLE IF NOT EXISTS world_events (
+        event_id TEXT PRIMARY KEY,
+        natural_key TEXT NOT NULL UNIQUE,
+        world_id TEXT NOT NULL DEFAULT 'default_world',
+        event_kind TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        place_id TEXT NOT NULL,
+        target_ref TEXT,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        provenance_kind TEXT NOT NULL,
+        provenance_ref TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        starts_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_world_events_status_expires
+        ON world_events(status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_world_events_place_status
+        ON world_events(place_id, status);
     `);
   }
 
@@ -8357,6 +8431,27 @@ export class EmaBetaWorldKernelStore {
             forgedAttemptIgnored,
           );
         }
+        const activeFacilityPause = this.db
+          .prepare(
+            `SELECT event_id FROM world_events
+             WHERE world_id = 'default_world'
+               AND event_kind = 'facility_pause'
+               AND target_ref = ?
+               AND status = 'active'
+               AND starts_at <= ?
+               AND expires_at > ?
+             LIMIT 1`,
+          )
+          .get(obj.objectId, now, now) as { event_id?: string } | undefined;
+        if (activeFacilityPause) {
+          return this.failReceipt(
+            presence,
+            input.idempotencyKey,
+            input.actionId,
+            "FACILITY_PAUSED",
+            forgedAttemptIgnored,
+          );
+        }
         const sanitizedNote = sanitizeBoundedNote(input.note, 120);
         const nextStateText =
           sanitizedNote || `刚刚被${input.personaId}照料/互动过`.slice(0, 120);
@@ -10802,6 +10897,46 @@ export class EmaBetaWorldKernelStore {
     });
   }
 
+  /** Linearize execution-lease verification and synchronous submission for non-persona scopes (e.g. WorldAgent). */
+  withExecutionLeaseSubmission<T>(input: {
+    naturalKey: string;
+    tokenId: string;
+    attemptNumber: number;
+    switches?: readonly KillSwitchKey[];
+    nowMs?: number;
+  }, submit: () => T): T {
+    return this.runInTx(() => {
+      const { naturalKey, tokenId, attemptNumber } = input;
+      const lease = this.db
+        .prepare(
+          `SELECT * FROM execution_guard WHERE natural_key = ?
+           ORDER BY attempt_number DESC LIMIT 1`,
+        )
+        .get(naturalKey) as Record<string, unknown> | undefined;
+      if (
+        !lease ||
+        lease.token_id !== tokenId ||
+        Number(lease.attempt_number) !== attemptNumber ||
+        lease.status !== "leased" ||
+        lease.settled_at !== null ||
+        attemptNumber < 1 ||
+        attemptNumber > Number(lease.maximum_attempts)
+      ) {
+        throw new Error("EXECUTION_GUARD_BLOCKED: STALE_ATTEMPT");
+      }
+      for (const key of input.switches ?? []) {
+        if (this.isKillSwitchDisabled(key)) {
+          throw new Error(`KILL_SWITCH_ACTIVE:${key}`);
+        }
+      }
+      const now = input.nowMs ?? Date.now();
+      if (!(Number(lease.created_at) <= now && now < Number(lease.lease_expires_at))) {
+        throw new Error("EXECUTION_GUARD_BLOCKED: EXPIRED_SUBMISSION");
+      }
+      return submit();
+    });
+  }
+
   settleExecution(
     tokenId: string,
     status: "completed" | "failed" | "delivery_unknown",
@@ -11053,6 +11188,12 @@ export class EmaBetaWorldKernelStore {
     const recentExperiences = this.listRecentActorExperiences(personaId, { limit: 15 });
     const needs = this.getActorNeeds(personaId, snapshotNow);
     const socialContext = this.getSocialSnapshot(personaId, snapshotNow);
+    const activeWorldEvents = this.listWorldEvents({
+      status: "active",
+      activeAtMs: snapshotNow,
+    }).filter(
+      (evt) => evt.eventKind === "weather_gust" || evt.placeId === presence.currentLocationId,
+    );
 
     return {
       places,
@@ -11083,6 +11224,7 @@ export class EmaBetaWorldKernelStore {
       recentExperiences,
       needs,
       socialContext,
+      activeWorldEvents,
       ...(readingContext ? { readingContext } : {}),
       ...(projectItems ? { heldItems, wornItems, placeItems, authorizedContainers, itemObservations, placeSources, availableRecipes } : {}),
     };
@@ -12097,6 +12239,12 @@ export class EmaBetaWorldKernelStore {
       .slice(0, 3)
       .map((p) => `${p.title} (未接受)`)
       .join("；");
+    const activeWorldEventsText = (snap.activeWorldEvents ?? [])
+      .map((evt) => {
+        const placeName = this.getPlace(evt.placeId)?.name ?? evt.placeId;
+        return `[${evt.eventKind}@${placeName}] ${evt.title}：${evt.description}`;
+      })
+      .join("；");
 
     return [
       "<KernelRealityManifest>",
@@ -12107,6 +12255,7 @@ export class EmaBetaWorldKernelStore {
       `  <ActorEnabled>${snap.presence.enabled ? "true" : "false"}</ActorEnabled>`,
       `  <KnownWorldPlaces>${escapeXml(knownWorldPlaces) || "无"}</KnownWorldPlaces>`,
       ...(snap.worldWeather ? [`  <WorldWeather condition="${snap.worldWeather.condition}" temperature="${snap.worldWeather.temperature}" rainy="${snap.worldWeather.isRainy}" chilly="${snap.worldWeather.isChilly}">${escapeXml(snap.worldWeather.summary)}</WorldWeather>`] : []),
+      ...(activeWorldEventsText ? [`  <ActiveWorldEvents>${escapeXml(activeWorldEventsText)}</ActiveWorldEvents>`] : []),
       `  <CurrentLocationObjects>${escapeXml(currentLocationObjects) || "无"}</CurrentLocationObjects>`,
       ...(snap.wornItems !== undefined ? [`  <WornItems>${escapeXml(wornItemsText) || "无"}</WornItems>`] : []),
       `  <HeldItems>${escapeXml(heldItemsText) || (snap.heldItems ? "无" : "未知")}</HeldItems>`,
@@ -13243,6 +13392,945 @@ export class EmaBetaWorldKernelStore {
         shadowOnly: Number(r.shadow_only) === 1,
         createdAt: Number(r.created_at),
       })),
+    };
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // World Agent Chance Events (Phase A)
+  // ---------------------------------------------------------------------------
+
+  listWorldEvents(options?: ListWorldEventsOptions): WorldEventRecord[] {
+    const worldId = options?.worldId?.trim() || "default_world";
+    const limit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 100)));
+    const clauses = ["world_id = ?"];
+    const params: Array<string | number> = [worldId];
+
+    if (options?.status) {
+      clauses.push("status = ?");
+      params.push(options.status);
+    }
+    if (options?.placeId?.trim()) {
+      clauses.push("place_id = ?");
+      params.push(options.placeId.trim());
+    }
+    if (options?.eventKind) {
+      clauses.push("event_kind = ?");
+      params.push(options.eventKind);
+    }
+    if (options?.activeAtMs !== undefined && Number.isFinite(options.activeAtMs)) {
+      clauses.push("starts_at <= ? AND expires_at > ?");
+      params.push(options.activeAtMs, options.activeAtMs);
+    }
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM world_events
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => mapWorldEventRow(r));
+  }
+
+  proposeWorldEvent(input: ProposeWorldEventInput): ProposeWorldEventResult {
+    if (input.eventKind === "none") {
+      return {
+        accepted: true,
+        skippedNone: true,
+        reasonCode: "WORLD_EVENT_QUIET_NONE",
+      };
+    }
+
+    if (this.isKillSwitchDisabled("world_chance_events")) {
+      return {
+        accepted: false,
+        reasonCode: "KILL_SWITCH_ACTIVE:world_chance_events",
+      };
+    }
+
+    if (!isValidWorldEventKind(input.eventKind)) {
+      return {
+        accepted: false,
+        reasonCode: "INVALID_EVENT_KIND",
+      };
+    }
+
+    if (input.naturalKey !== undefined && !hasCleanText(input.naturalKey)) {
+      return {
+        accepted: false,
+        reasonCode: "INVALID_NATURAL_KEY",
+      };
+    }
+
+    const eventKind: WorldEventKind = input.eventKind;
+    const worldId = input.worldId?.trim() || "default_world";
+    const naturalKey = input.naturalKey ? input.naturalKey.trim() : newToken("wevt_nk");
+    const requestDigest = computeWorldEventRequestDigest(input);
+
+    return this.runInTx(() => {
+      const existingRow = this.db
+        .prepare(`SELECT * FROM world_events WHERE natural_key = ?`)
+        .get(naturalKey) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        let storedDigest: string | null = null;
+        try {
+          const parsed = JSON.parse(String(existingRow.payload_json || "{}")) as Record<string, unknown>;
+          if (typeof parsed._requestDigest === "string") {
+            storedDigest = parsed._requestDigest;
+          }
+        } catch {
+          storedDigest = null;
+        }
+        if (storedDigest && storedDigest === requestDigest) {
+          return {
+            accepted: true,
+            replayed: true,
+            reasonCode: "WORLD_EVENT_REPLAYED",
+            event: mapWorldEventRow(existingRow),
+          };
+        }
+        return {
+          accepted: false,
+          reasonCode: "IDEMPOTENCY_CONFLICT",
+        };
+      }
+
+      const scopeRaw = input.scope ?? "public";
+      if (!isValidWorldEventScope(scopeRaw)) {
+        return {
+          accepted: false,
+          reasonCode: "FORBIDDEN_PRIVATE_PLACE",
+        };
+      }
+      const scope: WorldEventScope = scopeRaw;
+
+      const placeId = typeof input.placeId === "string" ? input.placeId.trim() : "";
+      const place = placeId ? this.getPlace(placeId) : null;
+      if (!isPublicWorldEventPlace(place)) {
+        return {
+          accepted: false,
+          reasonCode: "FORBIDDEN_PRIVATE_PLACE",
+        };
+      }
+
+      const nowMs = input.nowMs ?? Date.now();
+      const startsAt = input.startsAt ?? nowMs;
+      const expiresAt = input.expiresAt;
+      if (
+        typeof startsAt !== "number" ||
+        !Number.isFinite(startsAt) ||
+        typeof expiresAt !== "number" ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= startsAt ||
+        expiresAt - startsAt > MAX_WORLD_EVENT_DURATION_MS ||
+        (input.nowMs !== undefined && expiresAt <= nowMs)
+      ) {
+        return {
+          accepted: false,
+          reasonCode: "INVALID_EVENT_DURATION",
+        };
+      }
+
+      const expectedProvKind = expectedProvenanceKindForEventKind(eventKind);
+      if (input.provenanceKind !== expectedProvKind || !hasCleanText(input.provenanceRef)) {
+        return {
+          accepted: false,
+          reasonCode: "MISSING_PROVENANCE",
+        };
+      }
+      const provenanceKind: WorldEventProvenanceKind = expectedProvKind;
+      const provenanceRef = input.provenanceRef.trim();
+
+      if (!hasCleanText(input.title) || !hasCleanText(input.description)) {
+        return {
+          accepted: false,
+          reasonCode: "INVALID_EVENT_PAYLOAD",
+        };
+      }
+      const title = input.title.trim();
+      const description = input.description.trim();
+
+      if (!input.bypassCooldown) {
+        const { dayStartMs, dayEndMs } = getLocalTimeParts(nowMs, "Asia/Shanghai");
+        const dailyRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM world_events
+             WHERE world_id = ? AND status != 'rejected' AND created_at >= ? AND created_at < ?`,
+          )
+          .get(worldId, dayStartMs, dayEndMs) as { cnt?: number } | undefined;
+        if (Number(dailyRow?.cnt ?? 0) >= DAILY_WORLD_EVENT_CAP) {
+          return {
+            accepted: false,
+            reasonCode: "DAILY_WORLD_EVENT_CAP_REACHED",
+          };
+        }
+
+        const lastGlobalRow = this.db
+          .prepare(
+            `SELECT created_at FROM world_events
+             WHERE world_id = ? AND status != 'rejected'
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(worldId) as { created_at?: number } | undefined;
+        if (
+          lastGlobalRow &&
+          nowMs - Number(lastGlobalRow.created_at) < WORLD_EVENT_GLOBAL_COOLDOWN_MS
+        ) {
+          return {
+            accepted: false,
+            reasonCode: "WORLD_EVENT_COOLDOWN_ACTIVE",
+          };
+        }
+
+        const lastPlaceRow = this.db
+          .prepare(
+            `SELECT created_at FROM world_events
+             WHERE world_id = ? AND place_id = ? AND status != 'rejected'
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(worldId, placeId) as { created_at?: number } | undefined;
+        if (
+          lastPlaceRow &&
+          nowMs - Number(lastPlaceRow.created_at) < WORLD_EVENT_PLACE_COOLDOWN_MS
+        ) {
+          return {
+            accepted: false,
+            reasonCode: "PLACE_EVENT_COOLDOWN_ACTIVE",
+          };
+        }
+
+        if (eventKind === "lost_or_washed_ashore") {
+          const lastDriftRow = this.db
+            .prepare(
+              `SELECT created_at FROM world_events
+               WHERE world_id = ? AND event_kind = 'lost_or_washed_ashore' AND status != 'rejected'
+               ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(worldId) as { created_at?: number } | undefined;
+          if (
+            lastDriftRow &&
+            nowMs - Number(lastDriftRow.created_at) < WORLD_EVENT_DRIFT_COOLDOWN_MS
+          ) {
+            return {
+              accepted: false,
+              reasonCode: "DRIFT_EVENT_COOLDOWN_ACTIVE",
+            };
+          }
+        }
+      }
+
+      const eventId = newToken("wevt");
+      const targetRef = hasCleanText(input.targetRef) ? input.targetRef.trim() : null;
+      const basePayload: Record<string, unknown> =
+        input.payload && typeof input.payload === "object" && !Array.isArray(input.payload)
+          ? { ...input.payload }
+          : {};
+      let payloadToStore: Record<string, unknown> = {
+        ...basePayload,
+        _requestDigest: requestDigest,
+      };
+
+      if (eventKind === "supply_shift") {
+        if (!targetRef) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_TARGET" };
+        }
+        const offering = getOfferingBySourceId(this.db, targetRef, worldId);
+        if (!offering || !offering.enabled || offering.placeId !== placeId) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_TARGET" };
+        }
+        if (provenanceRef !== `source:${targetRef}`) {
+          return { accepted: false, reasonCode: "MISSING_PROVENANCE" };
+        }
+        const rawDelay = input.delayHours ?? basePayload.delayHours;
+        if (rawDelay !== 1 && rawDelay !== 2) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_PAYLOAD" };
+        }
+        const originalOpensHour = offering.opensHour;
+        const nextOpensHour = Math.min(22, originalOpensHour + rawDelay);
+        this.db
+          .prepare(
+            `UPDATE world_source_offerings
+             SET opens_hour = ?
+             WHERE world_id = ? AND source_id = ?`,
+          )
+          .run(nextOpensHour, worldId, targetRef);
+        this.db
+          .prepare(
+            `INSERT INTO world_social_events (
+               event_id, world_id, place_id, actor_id, target_id, kind, summary, text, created_at
+             ) VALUES (?, ?, ?, 'world_agent', ?, 'world_event', ?, ?, ?)`,
+          )
+          .run(newToken("soc"), worldId, placeId, targetRef, title, description, nowMs);
+        payloadToStore = {
+          ...payloadToStore,
+          originalOpensHour,
+          nextOpensHour,
+          delayHours: rawDelay,
+        };
+      } else if (eventKind === "facility_pause") {
+        if (!targetRef) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_TARGET" };
+        }
+        const obj = this.getObjectRaw(targetRef);
+        if (!obj || obj.projectionOnly || obj.migratedItemId || obj.placeId !== placeId) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_TARGET" };
+        }
+        const originalStateText = obj.stateText;
+        const pausedStateText = `暂停使用（${title}）`;
+        this.db
+          .prepare(`UPDATE world_objects SET state_text = ? WHERE object_id = ?`)
+          .run(pausedStateText, obj.objectId);
+        payloadToStore = {
+          ...payloadToStore,
+          originalStateText,
+          pausedStateText,
+        };
+      } else if (eventKind === "weather_gust") {
+        if (!isOutdoorOrTownOpenPlace(place)) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_TARGET" };
+        }
+        const activeWeatherGust = this.db
+          .prepare(
+            `SELECT 1 FROM world_events
+             WHERE world_id = ? AND event_kind = 'weather_gust' AND status = 'active' AND expires_at > ?
+             LIMIT 1`,
+          )
+          .get(worldId, startsAt);
+        if (activeWeatherGust) {
+          return { accepted: false, reasonCode: "WEATHER_GUST_ALREADY_ACTIVE" };
+        }
+        const rawCondition = input.weatherCondition ?? basePayload.condition;
+        if (!isValidWeatherGustCondition(rawCondition)) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_PAYLOAD" };
+        }
+        const previousWeatherOverride = this.getMeta("weather_override");
+        const mappedOverride = mapWeatherGustToOverride({
+          condition: rawCondition,
+          temperature:
+            typeof (input.weatherTemperature ?? basePayload.temperature) === "string"
+              ? String(input.weatherTemperature ?? basePayload.temperature)
+              : undefined,
+          summary:
+            typeof (input.weatherSummary ?? basePayload.summary) === "string"
+              ? String(input.weatherSummary ?? basePayload.summary)
+              : undefined,
+          fallbackSummary: title,
+        });
+        this.setMeta("weather_override", JSON.stringify(mappedOverride));
+        payloadToStore = {
+          ...payloadToStore,
+          condition: rawCondition,
+          mappedCondition: mappedOverride.condition,
+          temperature: mappedOverride.temperature,
+          summary: mappedOverride.summary,
+          previousWeatherOverride,
+        };
+      } else if (eventKind === "town_board_notice") {
+        payloadToStore = {
+          ...payloadToStore,
+          noticeTitle: title,
+          noticeBody: description,
+        };
+      } else if (eventKind === "lost_or_washed_ashore") {
+        if (!isDriftAllowedPlace(placeId)) {
+          return { accepted: false, reasonCode: "INVALID_EVENT_TARGET" };
+        }
+        const driftItemId = `drift:${eventId}`;
+        const defRef = `def:drift:${eventId}`;
+        const itemName = hasCleanText(input.itemName)
+          ? input.itemName.trim()
+          : hasCleanText(basePayload.itemName)
+            ? String(basePayload.itemName).trim()
+            : title;
+        const itemMeta = {
+          portable: true,
+          description,
+          driftEventId: eventId,
+        };
+        this.db
+          .prepare(
+            `INSERT INTO item_definitions (
+               type_id, revision, display_name, category, unit, stack_policy, allowed_uses_json, default_meta_json
+             ) VALUES (?, 1, ?, 'drift', 'piece', 'singleton', ?, ?)`,
+          )
+          .run(
+            defRef,
+            itemName,
+            JSON.stringify(["observe", "take", "place", "use:inspect"]),
+            JSON.stringify(itemMeta),
+          );
+        this.db
+          .prepare(
+            `INSERT INTO world_items (
+               item_id, world_id, definition_ref, owner_persona_id, quantity,
+               lifecycle, origin_event_id, legacy_object_id, revision, state_text, meta_json, created_at, updated_at
+             ) VALUES (?, ?, ?, NULL, 1, 'active', ?, NULL, 1, ?, ?, ?, ?)`,
+          )
+          .run(
+            driftItemId,
+            worldId,
+            defRef,
+            eventId,
+            description.slice(0, 120),
+            JSON.stringify(itemMeta),
+            nowMs,
+            nowMs,
+          );
+        this.db
+          .prepare(
+            `INSERT INTO item_placements (
+               world_id, item_id, placement_type, holder_persona_id, place_id, container_id, slot_id, revision, updated_at
+             ) VALUES (?, ?, 'place_surface', NULL, ?, NULL, NULL, 1, ?)`,
+          )
+          .run(worldId, driftItemId, placeId, nowMs);
+        payloadToStore = {
+          ...payloadToStore,
+          driftItemId,
+          itemName,
+          placementType: "place_surface",
+          portable: true,
+        };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO world_events (
+             event_id, natural_key, world_id, event_kind, scope, place_id, target_ref,
+             title, description, provenance_kind, provenance_ref, payload_json,
+             status, starts_at, expires_at, created_at, resolved_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL)`,
+        )
+        .run(
+          eventId,
+          naturalKey,
+          worldId,
+          eventKind,
+          scope,
+          placeId,
+          targetRef,
+          title,
+          description,
+          provenanceKind,
+          provenanceRef,
+          JSON.stringify(payloadToStore),
+          startsAt,
+          expiresAt,
+          nowMs,
+        );
+
+      this.queueInvalidation("*", "global", "world_event_proposed");
+      const createdRow = this.db
+        .prepare(`SELECT * FROM world_events WHERE event_id = ?`)
+        .get(eventId) as Record<string, unknown>;
+      return {
+        accepted: true,
+        replayed: false,
+        reasonCode: "WORLD_EVENT_ACCEPTED",
+        event: mapWorldEventRow(createdRow),
+      };
+    });
+  }
+
+  expireDueWorldEvents(nowMs = Date.now()): ExpireWorldEventsResult {
+    return this.runInTx(() => {
+      const dueRows = this.db
+        .prepare(
+          `SELECT * FROM world_events
+           WHERE status = 'active' AND expires_at <= ?
+           ORDER BY expires_at ASC, created_at ASC`,
+        )
+        .all(nowMs) as Array<Record<string, unknown>>;
+
+      if (dueRows.length === 0) {
+        return { expiredCount: 0, resolvedCount: 0, eventIds: [] };
+      }
+
+      let expiredCount = 0;
+      let resolvedCount = 0;
+      const eventIds: string[] = [];
+
+      for (const row of dueRows) {
+        const eventId = String(row.event_id);
+        const worldId = String(row.world_id || "default_world");
+        const eventKind = String(row.event_kind) as WorldEventKind;
+        const targetRef =
+          row.target_ref !== null && row.target_ref !== undefined ? String(row.target_ref) : null;
+        let payload: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(String(row.payload_json || "{}"));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            payload = parsed as Record<string, unknown>;
+          }
+        } catch {
+          payload = {};
+        }
+
+        let nextStatus: "expired" | "resolved" = "expired";
+
+        if (eventKind === "supply_shift") {
+          if (targetRef && typeof payload.originalOpensHour === "number") {
+            this.db
+              .prepare(
+                `UPDATE world_source_offerings
+                 SET opens_hour = ?
+                 WHERE world_id = ? AND source_id = ?`,
+              )
+              .run(payload.originalOpensHour, worldId, targetRef);
+          }
+        } else if (eventKind === "facility_pause") {
+          if (targetRef && typeof payload.originalStateText === "string") {
+            this.db
+              .prepare(`UPDATE world_objects SET state_text = ? WHERE object_id = ?`)
+              .run(payload.originalStateText, targetRef);
+          }
+        } else if (eventKind === "weather_gust") {
+          const otherActiveWeatherGust = this.db
+            .prepare(
+              `SELECT 1 FROM world_events
+               WHERE world_id = ? AND event_kind = 'weather_gust' AND status = 'active'
+                 AND event_id != ? AND expires_at > ?
+               LIMIT 1`,
+            )
+            .get(worldId, eventId, nowMs);
+          if (!otherActiveWeatherGust) {
+            if (typeof payload.previousWeatherOverride === "string") {
+              this.setMeta("weather_override", payload.previousWeatherOverride);
+            } else {
+              this.db.prepare(`DELETE FROM kernel_meta WHERE key = 'weather_override'`).run();
+            }
+          }
+        } else if (eventKind === "lost_or_washed_ashore") {
+          const driftItemId =
+            typeof payload.driftItemId === "string" ? payload.driftItemId : `drift:${eventId}`;
+          const placement = this.db
+            .prepare(
+              `SELECT placement_type, holder_persona_id, place_id, container_id
+               FROM item_placements
+               WHERE world_id = ? AND item_id = ?`,
+            )
+            .get(worldId, driftItemId) as
+            | {
+                placement_type?: string;
+                holder_persona_id?: string | null;
+                place_id?: string | null;
+                container_id?: string | null;
+              }
+            | undefined;
+          const ledgerMoved = this.db
+            .prepare(
+              `SELECT 1 FROM item_ledger
+               WHERE world_id = ? AND item_id = ? AND primitive IN ('take', 'place', 'wear')
+               LIMIT 1`,
+            )
+            .get(worldId, driftItemId);
+
+          const stillAtOriginalPlace =
+            Boolean(placement) &&
+            (placement!.placement_type === "place_surface" || placement!.placement_type === "place") &&
+            placement!.place_id === String(row.place_id) &&
+            !placement!.holder_persona_id &&
+            !ledgerMoved;
+
+          if (stillAtOriginalPlace) {
+            this.db
+              .prepare(
+                `UPDATE world_items
+                 SET lifecycle = 'archived', revision = revision + 1, state_text = '已被清理', updated_at = ?
+                 WHERE world_id = ? AND item_id = ?`,
+              )
+              .run(nowMs, worldId, driftItemId);
+            this.db
+              .prepare(`DELETE FROM item_placements WHERE world_id = ? AND item_id = ?`)
+              .run(worldId, driftItemId);
+            nextStatus = "expired";
+          } else {
+            nextStatus = "resolved";
+          }
+        }
+
+        this.db
+          .prepare(
+            `UPDATE world_events
+             SET status = ?, resolved_at = ?
+             WHERE event_id = ? AND status = 'active'`,
+          )
+          .run(nextStatus, nowMs, eventId);
+
+        if (nextStatus === "resolved") resolvedCount += 1;
+        else expiredCount += 1;
+        eventIds.push(eventId);
+      }
+
+      this.queueInvalidation("*", "global", "world_event_expired");
+      return { expiredCount, resolvedCount, eventIds };
+    });
+  }
+
+  private collectPublicChanceCandidates(nowMs: number, worldId = "default_world"): WorldChanceCandidates {
+    const allPlaceRows = this.db
+      .prepare(`SELECT * FROM world_places ORDER BY place_id`)
+      .all() as Array<Record<string, unknown>>;
+    const publicPlaces = allPlaceRows
+      .map((r) => this.mapPlace(r))
+      .filter((p) => isPublicWorldEventPlace(p));
+
+    const placeLastEventRows = this.db
+      .prepare(
+        `SELECT place_id, MAX(created_at) AS last_created_at
+         FROM world_events
+         WHERE world_id = ? AND status != 'rejected'
+         GROUP BY place_id`,
+      )
+      .all(worldId) as Array<{ place_id: string; last_created_at: number }>;
+    const lastPlaceEventMap = new Map<string, number>(
+      placeLastEventRows.map((r) => [String(r.place_id), Number(r.last_created_at)]),
+    );
+
+    const eligiblePlaces: WorldChancePlaceCandidate[] = [];
+    const eligiblePlaceIds = new Set<string>();
+    for (const p of publicPlaces) {
+      const lastAt = lastPlaceEventMap.get(p.placeId);
+      if (lastAt !== undefined && nowMs - lastAt < WORLD_EVENT_PLACE_COOLDOWN_MS) {
+        continue;
+      }
+      eligiblePlaceIds.add(p.placeId);
+      eligiblePlaces.push({
+        placeId: p.placeId,
+        name: p.name,
+        kind: p.kind,
+        description: p.description,
+        regionId: p.regionId || "town",
+        scope: p.scope ?? "town_public",
+        isOutdoor: isOutdoorOrTownOpenPlace(p),
+        isDriftAllowed: isDriftAllowedPlace(p.placeId),
+      });
+    }
+
+    const sources: WorldChanceSourceCandidate[] = [];
+    for (const p of eligiblePlaces) {
+      for (const st of listPlaceSourceStatuses(this.db, p.placeId, nowMs, worldId)) {
+        const rawOffering = getOfferingBySourceId(this.db, st.sourceId, worldId);
+        if (!rawOffering || !rawOffering.enabled) continue;
+        sources.push({
+          sourceId: st.sourceId,
+          placeId: st.placeId,
+          displayName: st.displayName,
+          itemName: st.itemName,
+          category: st.category,
+          opensHour: st.opensHour,
+          closesHour: st.closesHour,
+          dailyQuota: st.dailyQuota,
+          remainingStock: st.remainingStock,
+          isOpen: st.isOpen,
+        });
+      }
+    }
+
+    const activePausedObjects = new Set(
+      (
+        this.db
+          .prepare(
+            `SELECT target_ref FROM world_events
+             WHERE world_id = ? AND event_kind = 'facility_pause' AND status = 'active'
+               AND starts_at <= ? AND expires_at > ? AND target_ref IS NOT NULL`,
+          )
+          .all(worldId, nowMs, nowMs) as Array<{ target_ref: string }>
+      ).map((r) => String(r.target_ref)),
+    );
+
+    const objectRows = this.db
+      .prepare(
+        `SELECT o.* FROM world_objects o
+         JOIN world_places p ON p.place_id = o.place_id
+         WHERE COALESCE(o.projection_only, 0) = 0
+           AND o.migrated_item_id IS NULL
+           AND p.is_private = 0
+           AND p.place_id != 'private-storage'
+           AND p.scope != 'residence'
+           AND p.owner_persona_id IS NULL
+           AND p.place_id NOT LIKE 'residence-%'
+         ORDER BY o.object_id`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const objects: WorldChanceObjectCandidate[] = [];
+    for (const r of objectRows) {
+      const obj = this.mapObject(r);
+      if (!eligiblePlaceIds.has(obj.placeId)) continue;
+      if (activePausedObjects.has(obj.objectId)) continue;
+      objects.push({
+        objectId: obj.objectId,
+        placeId: obj.placeId,
+        name: obj.name,
+        description: obj.description,
+        stateText: obj.stateText,
+      });
+    }
+
+    const activeWeatherGustRow = this.db
+      .prepare(
+        `SELECT 1 FROM world_events
+         WHERE world_id = ? AND event_kind = 'weather_gust' AND status = 'active' AND expires_at > ?
+         LIMIT 1`,
+      )
+      .get(worldId, nowMs);
+    const weatherGustPlaceIds = activeWeatherGustRow
+      ? []
+      : eligiblePlaces
+          .filter((p) => p.isOutdoor)
+          .map((p) => p.placeId);
+    const weatherGustEligible = !activeWeatherGustRow && weatherGustPlaceIds.length > 0;
+
+    const lastDriftRow = this.db
+      .prepare(
+        `SELECT created_at FROM world_events
+         WHERE world_id = ? AND event_kind = 'lost_or_washed_ashore' AND status != 'rejected'
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(worldId) as { created_at?: number } | undefined;
+    const driftOnCooldown =
+      lastDriftRow !== undefined &&
+      nowMs - Number(lastDriftRow.created_at) < WORLD_EVENT_DRIFT_COOLDOWN_MS;
+    const driftPlaceIds = driftOnCooldown
+      ? []
+      : eligiblePlaces.filter((p) => p.isDriftAllowed).map((p) => p.placeId);
+    const driftEligible = driftPlaceIds.length > 0;
+
+    return {
+      sources,
+      objects,
+      places: eligiblePlaces,
+      worldWeather: evaluateWorldWeather(nowMs, { db: this.db }),
+      weatherGustEligible,
+      weatherGustPlaceIds,
+      driftEligible,
+      driftPlaceIds,
+    };
+  }
+
+  buildWorldAgentPublicContext(
+    nowMs = Date.now(),
+    candidates?: WorldChanceCandidates,
+    worldId = "default_world",
+  ): WorldAgentPublicContext {
+    const resolvedCandidates = candidates ?? this.collectPublicChanceCandidates(nowMs, worldId);
+    const local = getLocalTimeParts(nowMs, "Asia/Shanghai");
+    const dayDate = local.localTimeText.slice(0, 10);
+
+    const allPlaceRows = this.db
+      .prepare(`SELECT * FROM world_places ORDER BY place_id`)
+      .all() as Array<Record<string, unknown>>;
+    const publicPlaceRecords = allPlaceRows
+      .map((r) => this.mapPlace(r))
+      .filter((p) => isPublicWorldEventPlace(p));
+
+    const publicPlaces = publicPlaceRecords.map((p) => ({
+      placeId: p.placeId,
+      name: p.name,
+      kind: p.kind,
+      description: p.description,
+      regionId: p.regionId || "town",
+      scope: p.scope ?? "town_public",
+    }));
+
+    const publicSources: PlaceSourceStatus[] = [];
+    for (const p of publicPlaceRecords) {
+      publicSources.push(...listPlaceSourceStatuses(this.db, p.placeId, nowMs, worldId));
+    }
+
+    const facilityRows = this.db
+      .prepare(
+        `SELECT o.* FROM world_objects o
+         JOIN world_places p ON p.place_id = o.place_id
+         WHERE COALESCE(o.projection_only, 0) = 0
+           AND o.migrated_item_id IS NULL
+           AND p.is_private = 0
+           AND p.place_id != 'private-storage'
+           AND p.scope != 'residence'
+           AND p.owner_persona_id IS NULL
+           AND p.place_id NOT LIKE 'residence-%'
+         ORDER BY o.object_id`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    const publicFacilities: WorldChanceObjectCandidate[] = facilityRows.map((r) => {
+      const obj = this.mapObject(r);
+      return {
+        objectId: obj.objectId,
+        placeId: obj.placeId,
+        name: obj.name,
+        description: obj.description,
+        stateText: obj.stateText,
+      };
+    });
+
+    const socialRows = this.db
+      .prepare(
+        `SELECT e.event_id, e.place_id, e.kind, e.summary, e.created_at
+         FROM world_social_events e
+         JOIN world_places p ON p.place_id = e.place_id
+         WHERE e.world_id = ?
+           AND p.is_private = 0
+           AND p.place_id != 'private-storage'
+           AND p.scope != 'residence'
+           AND p.owner_persona_id IS NULL
+           AND p.place_id NOT LIKE 'residence-%'
+         ORDER BY e.created_at DESC, e.rowid DESC
+         LIMIT 5`,
+      )
+      .all(worldId) as Array<Record<string, unknown>>;
+    const recentPublicSocialEvents = socialRows.map((r) => ({
+      eventId: String(r.event_id),
+      placeId: String(r.place_id),
+      kind: String(r.kind),
+      summary: String(r.summary),
+      createdAt: Number(r.created_at),
+    }));
+
+    const worldEventRows = this.db
+      .prepare(
+        `SELECT * FROM world_events
+         WHERE world_id = ?
+           AND (status = 'active' OR (created_at >= ? AND created_at < ?))
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 20`,
+      )
+      .all(worldId, local.dayStartMs, local.dayEndMs) as Array<Record<string, unknown>>;
+    const recentWorldEvents = worldEventRows.map((r) => {
+      const evt = mapWorldEventRow(r);
+      return {
+        eventId: evt.eventId,
+        eventKind: evt.eventKind,
+        scope: evt.scope,
+        placeId: evt.placeId,
+        targetRef: evt.targetRef,
+        title: evt.title,
+        description: evt.description,
+        status: evt.status,
+        startsAt: evt.startsAt,
+        expiresAt: evt.expiresAt,
+      };
+    });
+
+    const awakeRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM actor_presence
+         WHERE enabled = 1 AND posture != 'sleeping'`,
+      )
+      .get() as { cnt?: number } | undefined;
+
+    return {
+      nowMs,
+      dayDate,
+      localTimeText: local.localTimeText,
+      worldWeather: evaluateWorldWeather(nowMs, { db: this.db }),
+      awakeResidentCount: Number(awakeRow?.cnt ?? 0),
+      publicPlaces,
+      publicSources,
+      publicFacilities,
+      recentPublicSocialEvents,
+      recentWorldEvents,
+      candidates: resolvedCandidates,
+    };
+  }
+
+  evaluateWorldChanceOpportunity(
+    nowMs = Date.now(),
+    options?: EvaluateWorldChanceOptions,
+  ): EvaluateWorldChanceResult {
+    const worldId = options?.worldId?.trim() || "default_world";
+    if (this.isKillSwitchDisabled("world_chance_events")) {
+      return {
+        eligible: false,
+        reason: "KILL_SWITCH_ACTIVE:world_chance_events",
+      };
+    }
+
+    const local = getLocalTimeParts(nowMs, "Asia/Shanghai");
+    const dayDate = local.localTimeText.slice(0, 10);
+    const hour = Math.floor(local.minuteOfDay / 60);
+    const { slotKey, roll } = computeChanceWindowRoll(dayDate, hour);
+
+    if (
+      !options?.ignoreActiveHours &&
+      (hour < WORLD_CHANCE_ACTIVE_START_HOUR || hour >= WORLD_CHANCE_ACTIVE_END_HOUR)
+    ) {
+      return {
+        eligible: false,
+        reason: "OUTSIDE_ACTIVE_HOURS",
+        slotKey,
+        dayDate,
+      };
+    }
+
+    const dailyRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM world_events
+         WHERE world_id = ? AND status != 'rejected' AND created_at >= ? AND created_at < ?`,
+      )
+      .get(worldId, local.dayStartMs, local.dayEndMs) as { cnt?: number } | undefined;
+    if (Number(dailyRow?.cnt ?? 0) >= DAILY_WORLD_EVENT_CAP) {
+      return {
+        eligible: false,
+        reason: "DAILY_WORLD_EVENT_CAP_REACHED",
+        slotKey,
+        dayDate,
+      };
+    }
+
+    const lastGlobalRow = this.db
+      .prepare(
+        `SELECT created_at FROM world_events
+         WHERE world_id = ? AND status != 'rejected'
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(worldId) as { created_at?: number } | undefined;
+    if (
+      lastGlobalRow &&
+      nowMs - Number(lastGlobalRow.created_at) < WORLD_EVENT_GLOBAL_COOLDOWN_MS
+    ) {
+      return {
+        eligible: false,
+        reason: "WORLD_EVENT_COOLDOWN_ACTIVE",
+        slotKey,
+        dayDate,
+      };
+    }
+
+    if (!options?.forceRollEligible && roll < WORLD_CHANCE_QUIET_SKIP_RATE) {
+      return {
+        eligible: false,
+        reason: "QUIET_WINDOW_SKIP",
+        slotKey,
+        dayDate,
+      };
+    }
+
+    const candidates = this.collectPublicChanceCandidates(nowMs, worldId);
+    const hasAnyCandidate =
+      candidates.places.length > 0 ||
+      candidates.sources.length > 0 ||
+      candidates.objects.length > 0 ||
+      candidates.weatherGustEligible ||
+      candidates.driftEligible;
+    if (!hasAnyCandidate) {
+      return {
+        eligible: false,
+        reason: "NO_ELIGIBLE_CANDIDATES",
+        slotKey,
+        dayDate,
+      };
+    }
+
+    const publicContext = this.buildWorldAgentPublicContext(nowMs, candidates, worldId);
+    return {
+      eligible: true,
+      slotKey,
+      dayDate,
+      candidates,
+      publicContext,
     };
   }
 

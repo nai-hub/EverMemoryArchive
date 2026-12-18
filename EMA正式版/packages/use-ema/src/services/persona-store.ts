@@ -1854,6 +1854,89 @@ export function ensureMinimalD0EvaluatorAgentSync(
     : "default_agent";
 }
 
+export const EMA_WORLD_AGENT_ID = "ema_world_agent";
+
+export function buildMinimalWorldAgentSystemConfigYaml(): string {
+  return [
+    "version: 1",
+    "kernel_version: 2026-11-26",
+    "system_prompt: |",
+    "  You are Starbay Town's stateless World Chance Observer (WorldAgent).",
+    "  Follow the public context instructions strictly and output only valid JSON with no tool calls or extra prose.",
+    "max_turns: 1",
+    "compaction:",
+    "  mode: discard",
+    "tools:",
+    "  builtin: []",
+    "memory:",
+    "  enabled: false",
+    "vault:",
+    "  enabled: false",
+    "skills:",
+    "  enabled: false",
+    "schedules:",
+    "  enabled: false",
+    "",
+  ].join("\n");
+}
+
+export function resolveMinimalWorldAgentAppDataDir(
+  globalCfg?: EmaGlobalConfig,
+  runtime?: UseEmaRuntimeOptions,
+  projectId = "default_project",
+): string | null {
+  if (runtime?.appDataDir) return runtime.appDataDir;
+  if (globalCfg?.appDataDir) {
+    if (projectId === "default_project" || path.basename(globalCfg.appDataDir) === projectId) {
+      return globalCfg.appDataDir;
+    }
+    const dataRoot = runtime?.dataRoot ?? getDataRootOverride();
+    if (dataRoot) {
+      return path.join(dataRoot, "projects", projectId);
+    }
+    return globalCfg.appDataDir;
+  }
+  const dataRoot = runtime?.dataRoot ?? getDataRootOverride();
+  if (dataRoot) {
+    return path.join(dataRoot, "projects", projectId);
+  }
+  return null;
+}
+
+export function ensureMinimalWorldAgentDiskFiles(
+  appDataDir: string,
+  projectId = "default_project",
+): boolean {
+  try {
+    if (!appDataDir || !appDataDir.trim()) return false;
+    assertSafeId(projectId, "project id");
+    const agentStateDir = path.join(
+      appDataDir,
+      "agents",
+      EMA_WORLD_AGENT_ID,
+      "agent_state",
+    );
+    fs.mkdirSync(agentStateDir, { recursive: true });
+    const sysCfgPath = path.join(agentStateDir, "system_config.yaml");
+    const expectedYaml = buildMinimalWorldAgentSystemConfigYaml();
+    if (!fs.existsSync(sysCfgPath) || fs.readFileSync(sysCfgPath, "utf8") !== expectedYaml) {
+      fs.writeFileSync(sysCfgPath, expectedYaml, "utf8");
+    }
+    const agentsMdPath = path.join(agentStateDir, "AGENTS.md");
+    if (!fs.existsSync(agentsMdPath) || fs.readFileSync(agentsMdPath, "utf8") !== "") {
+      fs.writeFileSync(agentsMdPath, "", "utf8");
+    }
+    const skillsDir = path.join(agentStateDir, "skills");
+    if (fs.existsSync(skillsDir)) {
+      fs.rmSync(skillsDir, { recursive: true, force: true });
+    }
+    return true;
+  } catch (err) {
+    warnNonFatal("persona-store:ensureMinimalWorldAgentDiskFiles", err);
+    return false;
+  }
+}
+
 
 const REGION_HINT_MAX_KEYWORDS = 64;
 const REGION_HINT_MAX_FRAGMENT_LEN = 240;

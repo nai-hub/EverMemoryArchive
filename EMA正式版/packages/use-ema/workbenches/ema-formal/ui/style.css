@@ -6355,3 +6355,212 @@ body:not(.chat-options-open) #topbar-use-actions {display:none!important}
     transition: none;
   }
 }
+
+
+/* World View Active Events Strip */
+.world-active-events-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+  min-width: 0;
+}
+
+.world-event-card {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  text-align: left;
+  font: inherit;
+  min-width: 0;
+}
+
+.world-event-card.is-clickable {
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.world-event-card.is-clickable:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-focus);
+}
+
+.world-event-card.is-clickable:focus-visible {
+  outline: 2px solid #d79c63;
+  outline-offset: 2px;
+}
+
+.world-event-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.world-event-kind-tag.is-weather {
+  border-color: rgba(56, 189, 248, 0.4);
+  color: #7dd3fc;
+}
+
+.world-event-kind-tag.is-supply {
+  border-color: rgba(245, 158, 11, 0.42);
+  color: #fbbf24;
+}
+
+.world-event-kind-tag.is-facility {
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fca5a5;
+}
+
+.world-event-kind-tag.is-notice {
+  border-color: rgba(167, 139, 250, 0.42);
+  color: #c4b5fd;
+}
+
+.world-event-kind-tag.is-drift {
+  border-color: rgba(16, 185, 129, 0.42);
+  color: #6ee7b7;
+}
+
+.world-event-expire {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
+.world-event-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.world-event-desc {
+  font-size: 12.5px;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.world-event-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.world-event-place {
+  color: var(--fg-secondary);
+  overflow-wrap: anywhere;
+}
+
+.world-event-jump-hint {
+  color: var(--primary-bg);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Kernel World Chance Debug Card */
+.kernel-world-chance-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.kernel-world-chance-tick-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.kernel-world-chance-tick-banner.is-ok {
+  border-color: rgba(16, 185, 129, 0.4);
+}
+
+.kernel-world-chance-tick-banner.is-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.kernel-world-chance-section {
+  display: grid;
+  gap: 6px;
+}
+
+.kernel-world-chance-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+}
+
+.kernel-world-chance-items {
+  display: grid;
+  gap: 8px;
+}
+
+.kernel-world-chance-item {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.kernel-world-chance-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.kernel-world-chance-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.kernel-world-chance-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.kernel-world-chance-desc {
+  font-size: 12px;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .world-active-events-strip {
+    grid-template-columns: 1fr;
+  }
+  .world-event-card.is-clickable {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .world-event-card.is-clickable {
+    transition: none;
+  }
+}

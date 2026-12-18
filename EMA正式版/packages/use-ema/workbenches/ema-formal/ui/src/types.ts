@@ -654,12 +654,38 @@ export interface WorldSceneActorInPlace {
   bubbleAt?: number;
 }
 
+export type WorldEventKind =
+  | "supply_shift"
+  | "facility_pause"
+  | "weather_gust"
+  | "town_board_notice"
+  | "lost_or_washed_ashore"
+  | (string & {});
+
+export interface WorldEventItem {
+  eventId: string;
+  eventKind: WorldEventKind;
+  scope: "public" | "shared_town" | (string & {});
+  placeId: string;
+  targetRef: string | null;
+  title: string;
+  description: string;
+  provenanceKind: string;
+  provenanceRef: string;
+  status: "active" | "expired" | "resolved" | "rejected" | (string & {});
+  startsAt: number;
+  expiresAt: number;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
 export interface OverworldPayload {
   ok?: boolean;
   personaId: string | null;
   baseImageUrl: string;
   worldWeather?: WorldWeatherProjection | null;
   publicSocialFeed?: PublicSocialFeedItem[];
+  activeWorldEvents?: WorldEventItem[];
   needs?: KernelNeeds | null;
   socialContext?: KernelSocialContext | null;
   overworld: {
@@ -958,6 +984,7 @@ export interface KernelSnapshot {
   placeItems?: WorldItemProjection[];
   placeSources?: PlaceSourceStatus[];
   worldWeather?: WorldWeatherProjection;
+  activeWorldEvents?: WorldEventItem[];
   availableRecipes?: RecipeStatusProjection[];
   authorizedContainers?: Array<{
     worldId: string;

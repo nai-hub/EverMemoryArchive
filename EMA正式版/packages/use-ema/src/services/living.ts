@@ -297,6 +297,13 @@ export function livingPerception(cfg: EmaGlobalConfig, id: string) {
         parts.push(`最近经历：${exps.join("；")}`);
       }
 
+      const activeWorldEvents = (snap.activeWorldEvents ?? []).map((ev) =>
+        ev.description ? `${ev.title}（${ev.description}）` : ev.title,
+      );
+      if (activeWorldEvents.length > 0) {
+        parts.push(`眼前环境变化：${activeWorldEvents.join("；")}`);
+      }
+
       return parts.join("；");
     }
   } catch {

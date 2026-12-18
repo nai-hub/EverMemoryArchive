@@ -63,6 +63,7 @@ import {
 } from "../services/autonomous-life.js";
 import { getActiveActivityScheduler } from "../services/world-dispatch.js";
 import { getOrCreateBudgetLedgerForPersona } from "../services/budget-ledger.js";
+import { runWorldChanceCycle } from "../services/world-chance.js";
 import {
   runBilibiliSensingTurn,
   type BilibiliSenseMode,
@@ -626,6 +627,56 @@ export async function handleKernelWorldRoute(
   }
 
 
+  if (req.method === "GET" && routePath === "/kernel/world-events") {
+    const nowMs = Date.now();
+    store.expireDueWorldEvents(nowMs);
+    const activeEvents = store.listWorldEvents({
+      status: "active",
+      activeAtMs: nowMs,
+      limit: 50,
+    });
+    const recentEvents = store.listWorldEvents({ limit: 50 });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        killSwitchDisabled: store.isKillSwitchDisabled("world_chance_events"),
+        activeEvents,
+        recentEvents,
+      },
+    };
+  }
+
+  if (req.method === "POST" && routePath === "/kernel/world-chance/tick") {
+    const body = (req.body || {}) as {
+      dryRun?: boolean;
+      forceRollEligible?: boolean;
+      ignoreActiveHours?: boolean;
+      nowMs?: number;
+      naturalKey?: string;
+    };
+    const dryRun = body.dryRun !== undefined ? Boolean(body.dryRun) : true;
+    const nowMs =
+      typeof body.nowMs === "number" && Number.isFinite(body.nowMs) ? body.nowMs : Date.now();
+    const result = await runWorldChanceCycle({
+      globalCfg,
+      personasDir,
+      runtime,
+      host,
+      nowMs,
+      dryRun,
+      forceRollEligible: body.forceRollEligible === true,
+      ignoreActiveHours: body.ignoreActiveHours === true,
+      ...(typeof body.naturalKey === "string" && body.naturalKey.trim()
+        ? { naturalKey: body.naturalKey.trim() }
+        : {}),
+    });
+    return {
+      status: result.ok ? 200 : 400,
+      body: result,
+    };
+  }
+
   if (req.method === "GET" && routePath === "/kernel/overworld") {
     const rawPid =
       typeof req.query?.id === "string" && req.query.id.trim()
@@ -679,8 +730,12 @@ export async function handleKernelWorldRoute(
       };
     });
 
+    store.expireDueWorldEvents(nowMs);
     const worldWeather = evaluateWorldWeather(nowMs, { db });
     const publicSocialFeed = readPublicSocialFeed(db, personaNameById, nowMs, 20);
+    const activeWorldEvents = store
+      .listWorldEvents({ status: "active", activeAtMs: nowMs, limit: 50 })
+      .filter((evt) => evt.scope === "public" || evt.scope === "shared_town");
 
     return {
       status: 200,
@@ -692,6 +747,7 @@ export async function handleKernelWorldRoute(
         residents,
         worldWeather,
         publicSocialFeed,
+        activeWorldEvents,
         killSwitches: store.getKillSwitches(),
         ...(safePid
           ? {
@@ -2558,6 +2614,16 @@ export async function handleKernelWorldRoute(
       }
     }
 
+    store.expireDueWorldEvents(sceneNowMs);
+    const sceneActiveWorldEvents = store
+      .listWorldEvents({ status: "active", activeAtMs: sceneNowMs, limit: 50 })
+      .filter(
+        (evt) =>
+          (evt.scope === "public" || evt.scope === "shared_town") &&
+          (evt.eventKind === "weather_gust" ||
+            (sceneTargetPlaceId && evt.placeId === sceneTargetPlaceId)),
+      );
+
     return {
       status: 200,
       body: {
@@ -2574,6 +2640,7 @@ export async function handleKernelWorldRoute(
         characterThumb: "thumb-atori-pin.png",
         customActions: store.listCustomActions(),
         actorsInPlace,
+        activeWorldEvents: sceneActiveWorldEvents,
         ...(safePid
           ? {
               personaId: safePid,

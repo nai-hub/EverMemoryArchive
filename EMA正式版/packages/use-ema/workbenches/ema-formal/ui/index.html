@@ -484,6 +484,8 @@
             </div>
           </div>
 
+          <div id="world-active-events-strip" class="world-active-events-strip" aria-label="小镇突发动态" style="display: none;"></div>
+
           <div id="kernel-residents-bar" class="world-residents-bar" role="group" aria-label="居民镜头切换"></div>
 
           <!-- Interactive Isometric World Stage & Map Switcher -->
@@ -754,7 +756,7 @@
                 <details id="world-admin-debug" class="kernel-card kernel-cycle-wrap">
                   <summary class="kernel-cycle-summary">
                     <span class="kernel-cycle-summary-title">内核调试、感知与审计轨迹</span>
-                    <span class="kernel-status-pill">B 站 · 行动 · 目标 · 审计 · 快照</span>
+                    <span class="kernel-status-pill">B 站 · 世界事件 · 行动 · 目标 · 审计 · 快照</span>
                   </summary>
                   <div class="world-admin-body">
                     <div id="kernel-bilibili-card" class="kernel-card">
@@ -785,6 +787,23 @@
                       </form>
                       <div id="kernel-bilibili-result" class="kernel-bilibili-result">
                         <div class="kernel-empty-state">选择模式后点击「逛 B 站感知」，展示真实 evidenceTier 与预算降级状态。</div>
+                      </div>
+                    </div>
+
+                    <div id="kernel-world-chance-card" class="kernel-card">
+                      <div class="kernel-card-head">
+                        <div>
+                          <h3>🎲 世界偶然事件（第二路 WorldAgent）</h3>
+                          <div class="meta-label">独立世界模型仅读取公开城镇上下文，在白名单与冷却内制造短时环境变化或选择留白。</div>
+                        </div>
+                        <span id="kernel-world-chance-status" class="kernel-status-pill">读取中</span>
+                      </div>
+                      <div class="kernel-actions-row">
+                        <button id="btn-world-chance-dryrun" class="btn btn-secondary btn-sm" type="button">只读机会预检</button>
+                        <button id="btn-world-chance-sample" class="btn btn-primary btn-sm" type="button">抽样执行一次世界事件</button>
+                      </div>
+                      <div id="kernel-world-chance-list" class="kernel-world-chance-list">
+                        <div class="kernel-empty-state">正在读取世界偶然事件记录...</div>
                       </div>
                     </div>
 

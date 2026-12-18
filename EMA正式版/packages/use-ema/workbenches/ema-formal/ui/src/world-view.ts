@@ -2,9 +2,11 @@ import { itemView } from "./item-view.js";
 import { escapeHtml } from "./state.js";
 import type {
   KernelNeeds,
+  KernelPlaceSummary,
   KernelSnapshot,
   OverworldPayload,
   PublicSocialFeedItem,
+  WorldEventItem,
   WorldItemProjection,
   WorldWeatherProjection,
 } from "./types.js";
@@ -59,6 +61,14 @@ const INVITATION_STATUS_LABELS: Record<string, string> = {
   cancelled: "已取消",
 };
 
+const WORLD_EVENT_KIND_META: Record<string, { label: string; tone: string }> = {
+  weather_gust: { label: "🌦️ 短时天气", tone: "is-weather" },
+  supply_shift: { label: "📦 铺面变动", tone: "is-supply" },
+  facility_pause: { label: "🔧 临时维护", tone: "is-facility" },
+  town_board_notice: { label: "🪧 小镇公告", tone: "is-notice" },
+  lost_or_washed_ashore: { label: "🐚 偶遇漂流物", tone: "is-drift" },
+};
+
 function getBeijingClockParts(nowMs = Date.now()): { hh: string; mm: string; hour: number } {
   try {
     const parts = new Intl.DateTimeFormat("en-GB", {
@@ -79,6 +89,13 @@ function getBeijingClockParts(nowMs = Date.now()): { hh: string; mm: string; hou
       hour: d.getHours(),
     };
   }
+}
+
+function formatBeijingHHMM(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const { hh, mm, hour } = getBeijingClockParts(ms);
+  const normalizedHour = Number.isFinite(hour) ? String(hour).padStart(2, "0") : hh;
+  return `${normalizedHour}:${mm}`;
 }
 
 function formatBeijingTimeShort(ms: number): string {
@@ -346,6 +363,83 @@ export function renderWorldViewSocialFeed(opts: {
   listEl.querySelectorAll<HTMLButtonElement>("[data-feed-place]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const placeId = btn.getAttribute("data-feed-place") || "";
+      if (placeId) opts.onJumpToPlace(placeId);
+    });
+  });
+}
+
+export function renderWorldViewActiveEvents(opts: {
+  events: WorldEventItem[];
+  places: KernelPlaceSummary[];
+  onJumpToPlace: (placeId: string) => void;
+}): void {
+  const stripEl = document.getElementById("world-active-events-strip");
+  if (!stripEl) return;
+
+  const nowMs = Date.now();
+  const activeEvents = (Array.isArray(opts.events) ? opts.events : []).filter(
+    (ev) => ev && ev.status === "active" && (!ev.expiresAt || ev.expiresAt > nowMs),
+  );
+  if (activeEvents.length === 0) {
+    stripEl.style.display = "none";
+    stripEl.innerHTML = "";
+    return;
+  }
+
+  const places = Array.isArray(opts.places) ? opts.places : [];
+  const placeById = new Map(places.map((p) => [p.placeId, p]));
+
+  stripEl.style.display = "";
+  stripEl.innerHTML = activeEvents
+    .map((ev) => {
+      const meta = WORLD_EVENT_KIND_META[ev.eventKind] || {
+        label: ev.eventKind || "✨ 小镇动态",
+        tone: "",
+      };
+      const rawPlaceId = typeof ev.placeId === "string" ? ev.placeId.trim() : "";
+      const placeObj = rawPlaceId ? placeById.get(rawPlaceId) : undefined;
+      const isKnownPrivate =
+        Boolean(placeObj?.isPrivate) ||
+        rawPlaceId === "private-storage" ||
+        rawPlaceId.startsWith("residence-");
+      const canJump =
+        Boolean(rawPlaceId) &&
+        !isKnownPrivate &&
+        (placeObj ? !placeObj.isPrivate : ev.scope === "public" || ev.scope === "shared_town");
+      const placeLabel = isKnownPrivate
+        ? "小镇一角"
+        : placeObj?.name || rawPlaceId || "小镇公共区域";
+      const expiresHHMM = formatBeijingHHMM(ev.expiresAt);
+      const expiresText = expiresHHMM ? `预计 ${expiresHHMM} 恢复` : "短时变化";
+
+      const innerHtml = `
+        <div class="world-event-card-head">
+          <span class="kernel-mini-tag world-event-kind-tag ${escapeHtml(meta.tone)}">${escapeHtml(meta.label)}</span>
+          <span class="world-event-expire kernel-tabular">${escapeHtml(expiresText)}</span>
+        </div>
+        <div class="world-event-title">${escapeHtml(ev.title)}</div>
+        <div class="world-event-desc">${escapeHtml(ev.description)}</div>
+        <div class="world-event-foot">
+          <span class="world-event-place">📍 ${escapeHtml(placeLabel)}</span>
+          ${canJump ? `<span class="world-event-jump-hint">查看舞台 →</span>` : ""}
+        </div>`;
+
+      if (canJump) {
+        return `
+          <button
+            type="button"
+            class="world-event-card is-clickable"
+            data-world-event-place="${escapeHtml(rawPlaceId)}"
+            title="跳转到「${escapeHtml(placeLabel)}」舞台画布"
+          >${innerHtml}</button>`;
+      }
+      return `<article class="world-event-card">${innerHtml}</article>`;
+    })
+    .join("");
+
+  stripEl.querySelectorAll<HTMLButtonElement>("[data-world-event-place]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const placeId = btn.getAttribute("data-world-event-place") || "";
       if (placeId) opts.onJumpToPlace(placeId);
     });
   });

@@ -88,6 +88,7 @@ import {
   registerDefaultDreamNotifierFactory,
   runSerializedPersonaTurn,
   runUnifiedEventDrivenLifeTick,
+  runWorldChanceCycle,
   unregisterActiveActivityScheduler,
   unregisterCompanionDreamNotifier,
 
@@ -3117,6 +3118,11 @@ export class EmaFormalPlugin {
       scheduleMicroDreamAfterBatch(pid, sid, freshCfg, opts);
     });
     const bootKernelStore = getOrCreateKernelStore(emaConfig);
+    try {
+      bootKernelStore.expireDueWorldEvents(Date.now());
+    } catch (err) {
+      warnNonFatal("index:boot-expire-world-events", err);
+    }
     const s5BootOwned = isS5ThreeTierLifeOwned(emaConfig);
     for (const pid of startupActivityPersonas) {
       if (bootKernelStore.ensurePresence(pid).enabled) {
@@ -3140,6 +3146,49 @@ export class EmaFormalPlugin {
         startOrRescheduleLifeLoop(pid, emaConfig);
       }
     }
+
+    let worldChanceInFlight = false;
+    const worldChanceTimer = setInterval(() => {
+      if (pluginDisposed || worldChanceInFlight) return;
+      const freshCfg = (() => {
+        try {
+          return loadEmaGlobalConfig(emaConfig.configPath);
+        } catch {
+          return emaConfig;
+        }
+      })();
+      const kStoreFresh = getOrCreateKernelStore(freshCfg);
+      const s5AndChanceEnabled =
+        !kStoreFresh.isKillSwitchDisabled("s5_reality_projection") &&
+        !kStoreFresh.isKillSwitchDisabled("s5_item_writes") &&
+        !kStoreFresh.isKillSwitchDisabled("world_chance_events");
+      if (!s5AndChanceEnabled) return;
+      const budgetPolicy = validateBudgetPolicyConfig(freshCfg.budget);
+      const conn = resolvePenguinServerConnection(dataRoot);
+      const modelAvailable =
+        budgetPolicy.modelCallsEnabled &&
+        Boolean(conn.baseUrl && !conn.baseUrl.endsWith(":0")) &&
+        Boolean(conn.token || fs.existsSync(path.join(dataRoot, "server.lock")));
+      if (!modelAvailable) return;
+      worldChanceInFlight = true;
+      void runWorldChanceCycle({
+        globalCfg: freshCfg,
+        personasDir: freshCfg.personasDir,
+        runtime: {
+          dataRoot,
+          configPath: emaConfig.configPath,
+          ...(this.worldHub ? { worldHub: this.worldHub } : {}),
+          ...(this.personaWorlds ? { personaWorlds: this.personaWorlds } : {}),
+        },
+        nowMs: Date.now(),
+      })
+        .catch((err) => warnNonFatal("index:world-chance-cycle", err))
+        .finally(() => {
+          worldChanceInFlight = false;
+        });
+    }, 20 * 60_000);
+    worldChanceTimer.unref?.();
+    effect(() => clearInterval(worldChanceTimer));
 
     effect(() => {
       pluginDisposed = true;

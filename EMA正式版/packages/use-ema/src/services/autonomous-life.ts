@@ -5558,6 +5558,15 @@ export function buildRichToolEnvironmentPrompt(options: BuildRichToolEnvironment
     `- 同处同伴：${peersHereText}`,
     ...(knownPeersPublic.length > 0 ? [`- 其他已知同伴动向：${knownPeersPublic.join("；")}`] : []),
     ...(roomEvents.length > 0 ? [`- 现场公开动态：${roomEvents.join("；")}`] : []),
+    ...((snapshot.activeWorldEvents ?? []).length > 0
+      ? [
+          `- 眼前突发状况：${(snapshot.activeWorldEvents ?? [])
+            .slice(0, 4)
+            .map((ev) => sanitizeToolPromptText(`${ev.title}：${ev.description}`))
+            .filter(Boolean)
+            .join("；")}`,
+        ]
+      : []),
     ``,
     `### 2. 眼前事物与自身`,
     `- 自身状态：${describeNeeds(snapshot.needs)}${(snapshot.needs?.mood ?? 0) >= 85 && (snapshot.needs?.fatigue ?? 0) < 90 ? "（此刻心情高涨很兴奋，即使夜深想熬夜继续做事或聊天也完全可以）" : (snapshot.needs?.fatigue ?? 0) >= 75 ? "（身体有些累了，若想早点休息可选 sleep 回住处睡觉）" : ""}`,
@@ -7274,6 +7283,7 @@ export interface ZeroCostHabitStepResult {
 export type UnifiedLifeEventKind =
   | "chat_intent"
   | "social_encounter_or_invite"
+  | "world_event"
   | "setback_or_need";
 
 export interface UnifiedEventDrivenLifeTickOptions {
@@ -7764,6 +7774,26 @@ function detectReadyTier3Event(
     }
   }
 
+  // Event W: world_event (trigger at most once per persona per event)
+  const activeWorldEvents = snap.activeWorldEvents ?? [];
+  for (const ev of activeWorldEvents) {
+    const worldEventKey = `world_event_react_last_at:${safeId}:${ev.eventId}`;
+    if (!store.getMeta(worldEventKey)) {
+      return {
+        event: "world_event",
+        cooldownKey: worldEventKey,
+        feedback: {
+          stepIndex: 0,
+          tool: "use",
+          target: ev.title,
+          accepted: true,
+          reasonCode: "WORLD_EVENT_OBSERVED",
+          feedback: `眼前注意到一个新状况「${ev.title}」：${ev.description}。请自主决定是否留意或调整自己的行动。`,
+        },
+      };
+    }
+  }
+
   // Event C: setback_or_need (cooldown >= 15 min)
   if (setbackHint) {
     const setbackKey = `setback_replan_last_at:${safeId}`;
@@ -7815,6 +7845,7 @@ export async function runUnifiedEventDrivenLifeTick(
     const { effectiveCfg, personasDir } = resolveEffectiveConfig(options);
     const store = getOrCreateKernelStore(effectiveCfg);
     const nowMs = options.nowMs ?? Date.now();
+    store.expireDueWorldEvents(nowMs);
     let presence = store.ensurePresence(safeId);
     const disabledMarker = path.join(getAgentStateDir(safeId, effectiveCfg), ".ema_disabled");
 
