@@ -6,7 +6,7 @@ const int = (minimum,maximum) => ({type:'integer',minimum,maximum});
 const window = object({startAt:int(0,Number.MAX_SAFE_INTEGER),endAt:int(1,Number.MAX_SAFE_INTEGER),timeZone:{enum:['UTC']}});
 const action = (...values) => ({type:'string',enum:values});
 const duration = int(1,86400);
-const schemas = new Map([
+const personaSchemas = new Map([
   ['recall',object({query:{...text,maxLength:128}})],
   ['rememberIntent',object({operation:action('create','revise','withdraw'),text,intentRef:ref},['operation'])],
   ['viewPlan',object({timeWindow:window})],
@@ -14,15 +14,41 @@ const schemas = new Map([
   ...['read','eat','drink'].map(name=>[name,object({itemRef:ref})]),
   ...['rest','sleep'].map(name=>[name,object({duration})]),
   ['controlActivity',object({activityRef:ref,operation:action('pause','resume','cancel')})],
+  ['listen',object({directionRef:ref},[])],
+  ['say',object({text,targetRef:ref},['text'])],
+  ['invite',object({targetRef:ref,goalRef:ref,timeWindow:window,text,invitationRef:ref},['targetRef','goalRef','timeWindow'])],
+  ['respond',object({invitationRef:ref,decision:action('accept','decline','reschedule'),timeWindow:window},['invitationRef','decision'])],
+  ['startJoint',object({invitationRef:ref})],
+  ['leaveJoint',object({activityRef:ref})],
+]);
+const worldAgentSchemas = new Map([
+  ['proposeEvent',object({opportunityRef:ref,kind:ref,sourceRef:ref,scopeRef:ref,effectiveWindow:window,recoveryRef:ref})],
 ]);
 const explanations={
   rememberIntent:'create: text; revise: intentRef + text; withdraw: intentRef. No plan is made.',
   changePlan:'add: goalRef + timeWindow; reschedule: itemRef + timeWindow; cancel: itemRef. Adjacent travel authorizes one move. Intent goals are reminders only.',
   viewPlan:'Your own plans in a half-open UTC window, using world seconds.',
   recall:'Search your own past evidence; not a current observation.',
+  listen:'Listen for sounds audible to you here when spoken. Adjacent sounds remain indistinct.',
+  say:'Speak at your current place; optional targetRef must be presently visible.',
+  invite:'Propose a timed joint activity to a visible peer; include invitationRef to reschedule an existing invitation.',
+  respond:'Respond to a visible proposer for the current invitation revision. Supply timeWindow only for rescheduling.',
+  startJoint:'Start an agreed joint activity for a mutually accepted invitation within its timeWindow.',
+  leaveJoint:'Leave an active joint activity without cancelling the other participant.',
+  proposeEvent:'World agent only: propose a sourced environment change for an active opportunity.',
 };
-export function lifeDefinition(name) {
-  if (schemas.has(name)) return {name,description:explanations[name]??`Local ${name}`,parameters:structuredClone(schemas.get(name))};
+function kindOf(subject) {
+  return typeof subject==='string' ? subject : subject?.subjectKind ?? 'persona';
+}
+function mapFor(subject) {
+  const kind = kindOf(subject);
+  if (kind==='persona') return personaSchemas;
+  if (kind==='world_agent') return worldAgentSchemas;
+  return null;
+}
+export function lifeDefinition(name,subject='persona') {
+  const map = mapFor(subject);
+  if (map?.has(name)) return {name,description:explanations[name]??`Local ${name}`,parameters:structuredClone(map.get(name))};
 }
 function conforms(v,s) {
   if (s.enum) return s.enum.includes(v);
@@ -32,12 +58,14 @@ function conforms(v,s) {
   return v!==null && typeof v==='object' && Object.getPrototypeOf(v)===Object.prototype &&
     s.required.every(k=>Object.hasOwn(v,k)) && Object.keys(v).every(k=>Object.hasOwn(s.properties,k) && conforms(v[k],s.properties[k]));
 }
-export function validLife(name,args) {
-  if (!schemas.has(name) || !conforms(args,schemas.get(name))) return false;
-  const w=args.timeWindow;
+export function validLife(name,args,subject='persona') {
+  const map = mapFor(subject);
+  if (!map?.has(name) || !conforms(args,map.get(name))) return false;
+  const w=args.timeWindow ?? args.effectiveWindow;
   if (w && w.startAt>=w.endAt) return false;
   if (name==='rememberIntent') return ('intentRef' in args)===(args.operation!=='create') && ('text' in args)===(args.operation!=='withdraw');
-  if (name==='changePlan') return ('itemRef' in args)===(args.operation!=='add') && ('goalRef' in args)===(args.operation==='add') && !!w===(args.operation!=='cancel');
+  if (name==='changePlan') return ('itemRef' in args)===(args.operation!=='add') && ('goalRef' in args)===(args.operation==='add') && !!args.timeWindow===(args.operation!=='cancel');
+  if (name==='respond') return ('timeWindow' in args)===(args.decision==='reschedule');
   return true;
 }
 // Arguments are the SDK's completed native field, never assistant text. Compare

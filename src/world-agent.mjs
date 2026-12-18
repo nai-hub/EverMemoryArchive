@@ -1,0 +1,536 @@
+import { createHmac, randomUUID as uid } from 'node:crypto';
+import { digest } from './runtime.mjs';
+
+const LIMIT = 64;
+const BATCH = 32;
+const FORBIDDEN_KINDS = new Set(['plan', 'intent', 'relationship', 'force_meet', 'appointment', 'persona_action']);
+const RECOVERY_KINDS = new Set(['restore_light', 'revert_effect', 'natural_decay']);
+const text = v => typeof v === 'string' && v.length <= 256 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
+
+export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish, body, enabled = false, person, scopeOf }) {
+  if (!text(worldInstanceId) || ![tx, clock, now, publish].every(fn => typeof fn === 'function')) {
+    throw new TypeError('world-agent dependencies');
+  }
+  const get = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+  function writing() {
+    if (!db.isTransaction) throw new Error('world-agent requires a transaction');
+  }
+  const write = fn => tx(() => { writing(); return fn(); });
+  const read = fn => {
+    if (db.isTransaction) return fn();
+    db.exec('BEGIN DEFERRED');
+    try {
+      const out = fn();
+      db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    }
+  };
+
+  write(() => db.exec(`
+    CREATE TABLE IF NOT EXISTS world_agent_seed (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+      ref_key BLOB NOT NULL
+    ) STRICT;
+    INSERT OR IGNORE INTO world_agent_seed VALUES(1, randomblob(32));
+    CREATE TABLE IF NOT EXISTS world_sources (
+      sourceId TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      allowedKinds TEXT NOT NULL,
+      scopePlaceId TEXT REFERENCES world_places,
+      validFrom INTEGER NOT NULL,
+      validUntil INTEGER NOT NULL,
+      allowSpawn INTEGER NOT NULL DEFAULT 0 CHECK(allowSpawn IN (0,1)),
+      CHECK(validFrom < validUntil)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_opportunities (
+      opportunityId TEXT PRIMARY KEY,
+      naturalKey TEXT UNIQUE NOT NULL,
+      reasonClass TEXT NOT NULL,
+      scopePlaceId TEXT NOT NULL REFERENCES world_places,
+      allowedKinds TEXT NOT NULL,
+      submitStart INTEGER NOT NULL,
+      submitEnd INTEGER NOT NULL,
+      effectiveStart INTEGER NOT NULL,
+      effectiveEnd INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('pending','leased','resolved')),
+      resolution TEXT CHECK(resolution IN ('no_proposal','proposed','failed','expired')),
+      leaseId TEXT,
+      leaseUntilMs INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      createdAt INTEGER NOT NULL,
+      resolvedAt INTEGER,
+      CHECK(submitStart < submitEnd),
+      CHECK(effectiveStart < effectiveEnd)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_proposals (
+      proposalId TEXT PRIMARY KEY,
+      businessKey TEXT UNIQUE NOT NULL,
+      payloadDigest TEXT NOT NULL,
+      opportunityId TEXT NOT NULL REFERENCES world_opportunities(opportunityId),
+      kind TEXT NOT NULL,
+      sourceId TEXT NOT NULL REFERENCES world_sources(sourceId),
+      scopePlaceId TEXT NOT NULL REFERENCES world_places,
+      startAt INTEGER NOT NULL,
+      endAt INTEGER NOT NULL,
+      recoveryKind TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('accepted','rejected','expired')),
+      reasonCode TEXT,
+      receiptId TEXT NOT NULL UNIQUE,
+      eventId TEXT,
+      evidenceId TEXT,
+      turnId TEXT NOT NULL,
+      rootEventId TEXT NOT NULL,
+      committedAt INTEGER NOT NULL,
+      CHECK(startAt < endAt)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS environment_effects (
+      effectId TEXT PRIMARY KEY,
+      proposalId TEXT NOT NULL UNIQUE REFERENCES world_proposals(proposalId),
+      kind TEXT NOT NULL,
+      sourceId TEXT NOT NULL REFERENCES world_sources(sourceId),
+      scopePlaceId TEXT NOT NULL REFERENCES world_places,
+      startAt INTEGER NOT NULL,
+      endAt INTEGER NOT NULL,
+      recoveryKind TEXT NOT NULL,
+      ruleVersion INTEGER NOT NULL DEFAULT 1,
+      state TEXT NOT NULL CHECK(state IN ('scheduled','active','ended','cancelled')),
+      appliedEventId TEXT,
+      expiredEventId TEXT,
+      appliedEvidenceId TEXT,
+      expiredEvidenceId TEXT,
+      CHECK(startAt < endAt)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS env_due ON environment_effects(state, startAt, endAt);
+    CREATE INDEX IF NOT EXISTS env_end ON environment_effects(state, endAt, effectId);
+    CREATE TABLE IF NOT EXISTS world_agent_streams (
+      streamId TEXT PRIMARY KEY,
+      seq INTEGER NOT NULL CHECK(seq >= 0)
+    ) STRICT;
+  `));
+
+  const isEnabled = () => Boolean(enabled);
+  const hasTable = name => !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", name);
+
+  function insertSource(src) {
+    const { sourceId, kind, allowedKinds, scopePlaceId = null, validFrom, validUntil, allowSpawn = false } = src ?? {};
+    if (!text(sourceId) || !text(kind) || !Array.isArray(allowedKinds) || !allowedKinds.length || !allowedKinds.every(text) ||
+        (scopePlaceId !== null && !text(scopePlaceId)) || !Number.isSafeInteger(validFrom) || !Number.isSafeInteger(validUntil) ||
+        validFrom >= validUntil || typeof allowSpawn !== 'boolean') {
+      throw new TypeError('invalid world source');
+    }
+    run('INSERT INTO world_sources VALUES(?,?,?,?,?,?,?)',
+      sourceId, kind, JSON.stringify([...new Set(allowedKinds)]), scopePlaceId, validFrom, validUntil, +allowSpawn);
+  }
+
+  function seed({ sources = [] } = {}) {
+    writing();
+    if (!Array.isArray(sources)) throw new TypeError('invalid sources');
+    for (const src of sources) insertSource(src);
+  }
+
+  function registerSource(src) {
+    return write(() => {
+      insertSource(src);
+      return true;
+    });
+  }
+
+  function createOpportunity({ opportunityId = uid(), naturalKey, reasonClass, scopePlaceId, allowedKinds, submitWindow, effectiveWindow }) {
+    if (!text(opportunityId) || !text(naturalKey) || !text(reasonClass) || !text(scopePlaceId) ||
+        !Array.isArray(allowedKinds) || !allowedKinds.length || !allowedKinds.every(text) ||
+        !Number.isSafeInteger(submitWindow?.startAt) || !Number.isSafeInteger(submitWindow?.endAt) || submitWindow.startAt >= submitWindow.endAt ||
+        !Number.isSafeInteger(effectiveWindow?.startAt) || !Number.isSafeInteger(effectiveWindow?.endAt) || effectiveWindow.startAt >= effectiveWindow.endAt) {
+      throw new TypeError('invalid opportunity');
+    }
+    const kinds = [...new Set(allowedKinds)];
+    const payload = digest({ reasonClass, scopePlaceId, allowedKinds: kinds, submitWindow, effectiveWindow });
+    return write(() => {
+      const prior = get('SELECT * FROM world_opportunities WHERE naturalKey=?', naturalKey);
+      if (prior) {
+        const priorPayload = digest({
+          reasonClass: prior.reasonClass,
+          scopePlaceId: prior.scopePlaceId,
+          allowedKinds: JSON.parse(prior.allowedKinds),
+          submitWindow: { startAt: prior.submitStart, endAt: prior.submitEnd, timeZone: 'UTC' },
+          effectiveWindow: { startAt: prior.effectiveStart, endAt: prior.effectiveEnd, timeZone: 'UTC' },
+        });
+        if (priorPayload !== payload) throw new Error('CONFLICT');
+        return prior;
+      }
+      if (!get('SELECT 1 FROM world_places WHERE id=?', scopePlaceId)) throw new Error('NOT_AVAILABLE');
+      run(`INSERT INTO world_opportunities VALUES(?,?,?,?,?,?,?,?,?,'pending',NULL,NULL,0,0,?,NULL)`,
+        opportunityId, naturalKey, reasonClass, scopePlaceId, JSON.stringify(kinds),
+        submitWindow.startAt, submitWindow.endAt, effectiveWindow.startAt, effectiveWindow.endAt, clock());
+      return get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
+    });
+  }
+
+  function leaseOpportunity(opportunityId, { leaseId, leaseUntilMs } = {}) {
+    if (!isEnabled()) return null;
+    return write(() => {
+      const opp = get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
+      if (!opp || opp.state === 'resolved') return null;
+      const at = clock();
+      if (at < opp.submitStart) return null;
+      if (at >= opp.submitEnd) {
+        run("UPDATE world_opportunities SET state='resolved',resolution='expired',resolvedAt=? WHERE opportunityId=?", at, opportunityId);
+        return null;
+      }
+      const host = now();
+      if (opp.state === 'leased' && opp.leaseUntilMs > host) return null;
+      if (opp.attempts >= 3) {
+        run("UPDATE world_opportunities SET state='resolved',resolution='failed',resolvedAt=? WHERE opportunityId=?", at, opportunityId);
+        return null;
+      }
+      const nextLease = leaseId ?? uid();
+      const until = leaseUntilMs ?? (host + 30000);
+      run("UPDATE world_opportunities SET state='leased',leaseId=?,leaseUntilMs=?,attempts=attempts+1 WHERE opportunityId=?",
+        nextLease, until, opportunityId);
+      return get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
+    });
+  }
+
+  function resolveNoProposal(opportunityId, leaseId) {
+    return write(() => {
+      const opp = get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
+      if (!opp || opp.state === 'resolved') return false;
+      if (opp.state === 'leased' && leaseId && opp.leaseId !== leaseId) return false;
+      run("UPDATE world_opportunities SET state='resolved',resolution='no_proposal',resolvedAt=? WHERE opportunityId=?",
+        clock(), opportunityId);
+      return true;
+    });
+  }
+
+  function refMaker(binding) {
+    const keyRow = get('SELECT ref_key FROM world_agent_seed WHERE singleton=1');
+    if (!keyRow) throw new Error('NOT_AVAILABLE');
+    return (...parts) => createHmac('sha256', keyRow.ref_key).update(JSON.stringify([binding, ...parts])).digest('base64url');
+  }
+
+  function ctxBinding(c) {
+    return [worldInstanceId, 'world_agent', c.turnId, c.leaseId, c.permissionVersion, c.runtimeGeneration];
+  }
+
+  function oppBinding(opportunityId) {
+    return [worldInstanceId, 'world_agent', opportunityId];
+  }
+
+  function isPrivatePlace(placeId) {
+    if (!hasTable('world_place_meta')) return false;
+    return !!get('SELECT isPrivate FROM world_place_meta WHERE placeId=?', placeId)?.isPrivate;
+  }
+
+  function defaultRecoveryFor(allowedKinds) {
+    return allowedKinds.includes('blackout') ? 'restore_light' : 'revert_effect';
+  }
+
+  // Strict allowlist: physically queries ONLY public place/light/capacity/effect/source/opportunity tables.
+  // Never queries letters, intentions, appointments, cognition_history, experiences, mat_bodies or channel creds.
+  function publicContext(opportunityId, ctx) {
+    return read(() => {
+      const opp = get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
+      if (!opp || isPrivatePlace(opp.scopePlaceId) || backlogged()) return null;
+      const at = clock();
+      const ref = refMaker(ctx ? ctxBinding(ctx) : oppBinding(opportunityId));
+      const hasMeta = hasTable('world_place_meta');
+      const hasLights = hasTable('mat_lights');
+      const placeRows = all(hasMeta
+        ? `SELECT p.id, p.name FROM world_places p LEFT JOIN world_place_meta m ON m.placeId=p.id
+           WHERE coalesce(m.isPrivate, 0)=0 ORDER BY p.id LIMIT ?`
+        : `SELECT id, name FROM world_places ORDER BY id LIMIT ?`, LIMIT);
+      const countRows = all('SELECT place, count(*) n FROM world_items WHERE place IS NOT NULL GROUP BY place');
+      const countMap = new Map(countRows.map(r => [r.place, r.n]));
+      const lightMap = hasLights
+        ? new Map(all('SELECT place, lit FROM mat_lights').map(r => [r.place, Boolean(r.lit)]))
+        : new Map();
+      const places = placeRows.map(p => ({
+        name: p.name,
+        scopeRef: ref('scope', p.id),
+        lit: lightMap.get(p.id) ?? true,
+        capacity: LIMIT,
+        itemCount: countMap.get(p.id) ?? 0,
+      }));
+      const sourceRows = all(hasMeta
+        ? `SELECT s.* FROM world_sources s LEFT JOIN world_place_meta m ON m.placeId=s.scopePlaceId
+           WHERE s.validUntil>? AND (s.scopePlaceId IS NULL OR coalesce(m.isPrivate,0)=0)
+           ORDER BY s.sourceId LIMIT ?`
+        : `SELECT * FROM world_sources WHERE validUntil>? ORDER BY sourceId LIMIT ?`, at, LIMIT);
+      const sources = sourceRows.map(s => ({
+        sourceRef: ref('source', s.sourceId),
+        kind: s.kind,
+        allowedKinds: JSON.parse(s.allowedKinds),
+        ...(s.scopePlaceId && { scopeRef: ref('scope', s.scopePlaceId) }),
+        allowedEffectiveWindow: { startAt: s.validFrom, endAt: s.validUntil, timeZone: 'UTC' },
+        allowSpawn: Boolean(s.allowSpawn),
+      }));
+      const effectRows = all(hasMeta
+        ? `SELECT e.kind, p.name placeName, e.state, e.startAt, e.endAt, e.ruleVersion
+           FROM environment_effects e JOIN world_places p ON p.id=e.scopePlaceId
+           LEFT JOIN world_place_meta m ON m.placeId=e.scopePlaceId
+           WHERE coalesce(m.isPrivate,0)=0 ORDER BY e.rowid DESC LIMIT 16`
+        : `SELECT e.kind, p.name placeName, e.state, e.startAt, e.endAt, e.ruleVersion
+           FROM environment_effects e JOIN world_places p ON p.id=e.scopePlaceId
+           ORDER BY e.rowid DESC LIMIT 16`);
+      const recentEvents = effectRows.map(e => ({
+        kind: e.kind,
+        place: e.placeName,
+        state: e.state,
+        effectiveWindow: { startAt: e.startAt, endAt: e.endAt, timeZone: 'UTC' },
+        ruleVersion: e.ruleVersion,
+      }));
+      const allowedKinds = JSON.parse(opp.allowedKinds);
+      const recoveryKind = defaultRecoveryFor(allowedKinds);
+      return {
+        worldTime: at,
+        places,
+        recentEvents,
+        sources,
+        opportunity: {
+          opportunityRef: ref('opportunity', opp.opportunityId),
+          reasonClass: opp.reasonClass,
+          allowedKinds,
+          scopeRef: ref('scope', opp.scopePlaceId),
+          recoveryRef: ref('recovery', recoveryKind),
+          recoveryOptions: [...RECOVERY_KINDS].map(k => ({ kind: k, recoveryRef: ref('recovery', k) })),
+          submitWindow: { startAt: opp.submitStart, endAt: opp.submitEnd, timeZone: 'UTC' },
+          allowedEffectiveWindow: { startAt: opp.effectiveStart, endAt: opp.effectiveEnd, timeZone: 'UTC' },
+        },
+      };
+    });
+  }
+
+  function matchOppRef(c, targetRef) {
+    const opps = all('SELECT * FROM world_opportunities ORDER BY rowid DESC LIMIT 128');
+    const cMaker = refMaker(ctxBinding(c));
+    for (const opp of opps) {
+      if (cMaker('opportunity', opp.opportunityId) === targetRef) return { opp, ref: cMaker };
+      const oMaker = refMaker(oppBinding(opp.opportunityId));
+      if (oMaker('opportunity', opp.opportunityId) === targetRef) return { opp, ref: oMaker };
+    }
+    return null;
+  }
+
+  function resolve(c, call) {
+    if (!isEnabled()) return { rejected: 'CAPABILITY_UNAVAILABLE' };
+    if (c.subjectKind !== 'world_agent') return { rejected: 'FORBIDDEN' };
+    const { args } = call;
+    const matched = matchOppRef(c, args.opportunityRef);
+    if (!matched) return { rejected: 'NOT_AVAILABLE' };
+    const { opp, ref } = matched;
+    if (opp.state === 'resolved') {
+      return { rejected: opp.resolution === 'expired' ? 'STALE_VERSION' : 'NOT_AVAILABLE' };
+    }
+    if (opp.state === 'leased') {
+      if (opp.leaseUntilMs <= now()) return { rejected: 'STALE_VERSION' };
+      if (opp.leaseId && opp.leaseId !== c.leaseId) return { rejected: 'FORBIDDEN' };
+    }
+    const at = clock();
+    if (at < opp.submitStart || at >= opp.submitEnd) return { rejected: 'NOT_AVAILABLE' };
+    if (FORBIDDEN_KINDS.has(args.kind)) return { rejected: 'FORBIDDEN' };
+
+    const places = all('SELECT id, name FROM world_places LIMIT ?', LIMIT);
+    const scopePlace = places.find(p => ref('scope', p.id) === args.scopeRef);
+    if (!scopePlace) return { rejected: 'NOT_AVAILABLE' };
+    if (scopePlace.id !== opp.scopePlaceId || isPrivatePlace(scopePlace.id)) return { rejected: 'FORBIDDEN' };
+
+    const sources = all('SELECT * FROM world_sources LIMIT ?', LIMIT);
+    const source = sources.find(s => ref('source', s.sourceId) === args.sourceRef);
+    if (!source) return { rejected: 'NOT_AVAILABLE' };
+
+    const recoveryKind = [...RECOVERY_KINDS].find(k => ref('recovery', k) === args.recoveryRef);
+    if (!recoveryKind) return { rejected: 'INVALID_ARGUMENT' };
+    if (args.kind !== 'blackout' && recoveryKind === 'restore_light') return { rejected: 'NOT_AVAILABLE' };
+
+    if (source.scopePlaceId && source.scopePlaceId !== opp.scopePlaceId) return { rejected: 'FORBIDDEN' };
+
+    const oppKinds = JSON.parse(opp.allowedKinds);
+    const srcKinds = JSON.parse(source.allowedKinds);
+    if (!oppKinds.includes(args.kind) || !srcKinds.includes(args.kind)) return { rejected: 'INVALID_ARGUMENT' };
+
+    if ((args.kind.startsWith('spawn_') || args.kind.includes('item') || args.kind.includes('place')) && !source.allowSpawn) {
+      return { rejected: 'CAPABILITY_UNAVAILABLE' };
+    }
+
+    const w = args.effectiveWindow;
+    if (w.startAt < at || w.startAt < opp.effectiveStart || w.endAt > opp.effectiveEnd ||
+        w.startAt < source.validFrom || w.endAt > source.validUntil) {
+      return { rejected: 'INVALID_ARGUMENT' };
+    }
+
+    const overlap = get(`SELECT 1 FROM environment_effects
+      WHERE scopePlaceId=? AND kind=? AND state IN ('scheduled','active') AND startAt<? AND endAt>?`,
+      scopePlace.id, args.kind, w.endAt, w.startAt);
+    if (overlap) return { rejected: 'CONFLICT' };
+
+    return { opp, source, scopePlace, recoveryKind };
+  }
+
+  function nextSeq(streamId) {
+    return get(`INSERT INTO world_agent_streams(streamId, seq) VALUES(?,1)
+      ON CONFLICT(streamId) DO UPDATE SET seq=seq+1 RETURNING seq`, streamId).seq;
+  }
+
+  function audienceViews(placeId, visible) {
+    const actors = all('SELECT id FROM world_actors WHERE place=? ORDER BY id LIMIT ?', placeId, LIMIT);
+    const views = [];
+    for (const a of actors) {
+      if (person && !person(a.id)?.enabled) continue;
+      views.push({ recipientRef: a.id, purpose: 'memory', visible });
+    }
+    return views;
+  }
+
+  function emitEnv(c, receiptId, type, effectId, placeId, visible, occurredAt, evidenceId = uid()) {
+    const eventId = uid();
+    const streamId = digest([worldInstanceId, 'environment', effectId]);
+    const seq = nextSeq(streamId);
+    const event = {
+      schemaVersion: 1,
+      eventId,
+      receiptId,
+      worldInstanceId,
+      turnId: c.turnId,
+      rootEventId: c.rootEventId,
+      type,
+      occurredAt,
+      visible,
+      permissionVersion: c.permissionVersion,
+      streamId,
+      seq,
+      revision: seq,
+      visibilityRef: 'public',
+      evidenceId,
+    };
+    const views = audienceViews(placeId, visible);
+    const result = publish(event, views);
+    if (typeof result?.then === 'function') Promise.resolve(result).catch(() => {});
+    if (result === false || typeof result?.then === 'function') throw new Error('world requires synchronous publication');
+    return { eventId, evidenceId };
+  }
+
+  function apply(c, call, target, receiptId, key, payloadDigest) {
+    writing();
+    if (!isEnabled()) return { visible: { status: 'rejected', reasonCode: 'CAPABILITY_UNAVAILABLE' }, eventIds: [], evidenceIds: [] };
+    if (target?.rejected) {
+      return { visible: { status: 'rejected', reasonCode: target.rejected }, eventIds: [], evidenceIds: [] };
+    }
+    const { opp, source, scopePlace, recoveryKind } = target;
+    const { args } = call;
+    const w = args.effectiveWindow;
+    const at = clock();
+    const proposalId = uid();
+    const effectId = uid();
+    const bKey = key ?? digest([worldInstanceId, 'world_agent', c.turnId, call.callId]);
+    const pDigest = payloadDigest ?? digest([call.name, call.args]);
+
+    const updated = run(`UPDATE world_opportunities SET state='resolved',resolution='proposed',resolvedAt=?
+      WHERE opportunityId=? AND state IN ('pending','leased')`, at, opp.opportunityId).changes;
+    if (updated !== 1) return { visible: { status: 'rejected', reasonCode: 'STALE_VERSION' }, eventIds: [], evidenceIds: [] };
+
+    const visible = {
+      status: 'committed',
+      action: 'proposeEvent',
+      stage: 'scheduled',
+      kind: args.kind,
+      place: scopePlace.name,
+      source: source.kind,
+      recovery: recoveryKind,
+      effectiveWindow: w,
+      ruleVersion: 1,
+    };
+    const emitted = emitEnv(c, receiptId, 'environment.applied', effectId, scopePlace.id, visible, at);
+    run(`INSERT INTO world_proposals VALUES(?,?,?,?,?,?,?,?,?,?,'accepted',NULL,?,?,?,?,?,?)`,
+      proposalId, bKey, pDigest, opp.opportunityId, args.kind, source.sourceId, scopePlace.id,
+      w.startAt, w.endAt, recoveryKind, receiptId, emitted.eventId, emitted.evidenceId,
+      c.turnId, c.rootEventId, at);
+    run(`INSERT INTO environment_effects VALUES(?,?,?,?,?,?,?,?,1,'scheduled',?,NULL,?,NULL)`,
+      effectId, proposalId, args.kind, source.sourceId, scopePlace.id, w.startAt, w.endAt,
+      recoveryKind, emitted.eventId, emitted.evidenceId);
+    return { visible, proposalId, effectId, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
+  }
+
+  function applyPhysical(eff, active, atTick) {
+    if (!body) return;
+    if (eff.kind === 'blackout') {
+      body.blackout(eff.scopePlaceId, eff.effectId, active, atTick);
+    } else if (active && eff.kind === 'noise') {
+      body.noise(eff.scopePlaceId, `env:apply:${eff.effectId}`, atTick);
+    }
+  }
+
+  // Recompute from durable state so a restart cannot expose a partially
+  // settled world as a fresh observation or grant an action in that gap.
+  function backlogged() {
+    const at = clock();
+    return !!get(`SELECT 1 FROM environment_effects WHERE state='scheduled' AND startAt<=?
+      UNION ALL SELECT 1 FROM environment_effects WHERE state='active' AND endAt<=? LIMIT 1`, at, at);
+  }
+
+  function advance(tick = clock()) {
+    if (!Number.isSafeInteger(tick) || tick < 0) throw new Error('INVALID_WORLD_TIME');
+    function settle() {
+      writing();
+      run("UPDATE world_opportunities SET state='resolved',resolution='expired',resolvedAt=? WHERE state IN ('pending','leased') AND submitEnd<=?",
+        tick, tick);
+      // Include both edges when recovering across a whole window. At equal
+      // times [start,end) requires removing the previous effect first.
+      const edges = all(`SELECT effectId, startAt AS at, 1 AS activating FROM environment_effects
+          WHERE state='scheduled' AND startAt<=?
+        UNION ALL SELECT effectId, endAt AS at, 0 AS activating FROM environment_effects
+          WHERE state IN ('scheduled','active') AND endAt<=?
+        ORDER BY at, activating, effectId LIMIT ?`, tick, tick, BATCH + 1);
+      let activated = 0, expired = 0;
+      for (const edge of edges.slice(0, BATCH)) {
+        const active = !!edge.activating;
+        const eff = get(`SELECT e.*, p.turnId, p.rootEventId, pl.name placeName
+          FROM environment_effects e JOIN world_proposals p USING(proposalId) JOIN world_places pl ON pl.id=e.scopePlaceId
+          WHERE e.effectId=? AND e.state=?`, edge.effectId, active ? 'scheduled' : 'active');
+        if (!eff) throw Error('NEEDS_ATTENTION');
+        applyPhysical(eff, active, edge.at);
+        const visible = {
+          status: active ? 'active' : 'ended',
+          kind: eff.kind,
+          place: eff.placeName,
+          effectiveWindow: { startAt: eff.startAt, endAt: eff.endAt, timeZone: 'UTC' },
+          recovery: eff.recoveryKind,
+          ruleVersion: eff.ruleVersion,
+        };
+        const ctx = { turnId: eff.turnId, rootEventId: eff.rootEventId, permissionVersion: 1 };
+        const emitted = emitEnv(ctx, uid(), active ? 'environment.applied' : 'environment.expired',
+          eff.effectId, eff.scopePlaceId, visible, edge.at);
+        if (active) {
+          run("UPDATE environment_effects SET state='active',appliedEventId=?,appliedEvidenceId=? WHERE effectId=?",
+            emitted.eventId, emitted.evidenceId, eff.effectId);
+          activated++;
+        } else {
+          run("UPDATE environment_effects SET state='ended',expiredEventId=?,expiredEvidenceId=? WHERE effectId=?",
+            emitted.eventId, emitted.evidenceId, eff.effectId);
+          expired++;
+        }
+      }
+      return { activated, expired, ...(edges.length > BATCH && { pending: true }) };
+    }
+    return db.isTransaction ? settle() : write(settle);
+  }
+
+  return {
+    isEnabled,
+    seed,
+    registerSource,
+    createOpportunity,
+    leaseOpportunity,
+    resolveNoProposal,
+    publicContext,
+    resolve,
+    apply,
+    advance,
+    backlogged,
+    opportunityOf: opportunityId => get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId),
+    effectOf: effectId => get('SELECT * FROM environment_effects WHERE effectId=?', effectId),
+  };
+}

@@ -44,7 +44,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   function writing() {
     if (!db.isTransaction) throw Error('material requires a transaction');
   }
-  const write = fn => tx(() => { writing(); return fn(); });
+  const write = fn => db.isTransaction ? fn() : tx(() => { writing(); return fn(); });
   function time() {
     const n = clock();
     if (!Number.isSafeInteger(n) || n < 0) throw Error('INVALID_WORLD_TIME');
@@ -53,6 +53,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   write(() => db.exec(`
     CREATE TABLE IF NOT EXISTS mat_lights(place TEXT PRIMARY KEY REFERENCES world_places,
       lit INTEGER NOT NULL CHECK(lit IN (0,1)), revision INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS mat_blackouts(place TEXT PRIMARY KEY REFERENCES mat_lights,
+      effectId TEXT UNIQUE NOT NULL, requestedLit INTEGER NOT NULL CHECK(requestedLit IN (0,1))) STRICT;
     CREATE TABLE IF NOT EXISTS mat_environment(sourceId TEXT PRIMARY KEY, eventId TEXT UNIQUE NOT NULL,
       place TEXT NOT NULL, change TEXT NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS mat_bodies(personaId TEXT PRIMARY KEY REFERENCES world_actors,
@@ -423,14 +425,18 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
 
   // Reserve in a separate durable transaction. A crash/publication failure
   // consumes an attempt; the due index and activity revision are the cursor.
-  function advance() {
+  function advance(at = time(), environmentPending = () => false) {
+    // Pin the time certified by this advance. Another writer may move the
+    // clock between discovery, lease reservation and the final transaction.
+    const ready = () => time() === at && !environmentPending();
     const due = db.prepare(`SELECT activityId,revision,generation FROM mat_activities WHERE status='active' AND due<=?
-      ORDER BY due,activityId LIMIT ?`).all(time(), BATCH);
+      ORDER BY due,activityId LIMIT ?`).all(at, BATCH);
     let count = 0;
     for (const key of due) {
       const current = () => get(`SELECT * FROM mat_activities WHERE activityId=? AND status='active'
-        AND revision=? AND generation=? AND due<=?`, key.activityId, key.revision, key.generation, time());
+        AND revision=? AND generation=? AND due<=?`, key.activityId, key.revision, key.generation, at);
       const token = write(() => {
+        if (!ready()) return;
         const a = current(), host = now();
         if (!a || a.untilMs > host) return;
         if (a.attempts >= MAX_ATTEMPTS || !valid(a)) return attention(a);
@@ -442,7 +448,13 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       count += write(() => {
         const a = current();
         if (!a || a.lease !== token || now() >= a.untilMs) return 0;
-        settle(a, time());
+        if (!ready()) {
+          // Yield only our unused lease. No progress or evidence was written.
+          run(`UPDATE mat_activities SET lease=NULL,untilMs=0,attempts=attempts-1
+            WHERE activityId=? AND revision=? AND generation=? AND lease=?`, a.activityId, a.revision, a.generation, token);
+          return 0;
+        }
+        settle(a, at);
         if (now() >= a.untilMs) throw Error('EXPIRED_STAGE_LEASE');
         return +(a.status !== 'NEEDS_ATTENTION');
       });
@@ -453,9 +465,13 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   // Trusted fixture changes are audited locally, not invented persona calls.
   // Bound the affected set *before* changing anything, then cut affected
   // intervals and change the fixture in the same transaction. No auto-resume.
-  function environment(place, change, sourceId) {
+  function environment(place, change, sourceId, atTick) {
     return write(() => {
-      if (!text(place) || (sourceId !== undefined && !text(sourceId))) throw TypeError('invalid environment');
+      const currentTick = time();
+      if (!text(place) || (sourceId !== undefined && !text(sourceId)) ||
+          (atTick !== undefined && (!Number.isSafeInteger(atTick) || atTick < 0 || atTick > currentTick))) {
+        throw TypeError('invalid environment');
+      }
       const old = sourceId && get('SELECT * FROM mat_environment WHERE sourceId=?', sourceId);
       if (old) {
         if (old.place !== place || old.change !== change) throw Error('CONFLICT');
@@ -463,26 +479,60 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       }
       const l = get('SELECT * FROM mat_lights WHERE place=?', place);
       if (!l) throw Error('NOT_AVAILABLE');
-      const at = time(), deadline = now() + LEASE_MS, environmentEventId = uid();
-      const noise = change === 'noise', lit = change === 'on';
+      const at = atTick ?? currentTick, deadline = now() + LEASE_MS, environmentEventId = uid();
+      const noise = change === 'noise';
+      const covered = !noise && get('SELECT requestedLit FROM mat_blackouts WHERE place=?', place);
+      const requested = change === 'on';
+      const lit = requested && !covered;
       const changed = noise || !!l.lit !== lit;
-      if (!changed && !sourceId) return false;
+      const switchChanged = covered && !!covered.requestedLit !== requested;
+      if (switchChanged) run('UPDATE mat_blackouts SET requestedLit=? WHERE place=?', +requested, place);
+      if (!changed && !switchChanged && !sourceId) return false;
       if (changed && !lit) {
         const rows = db.prepare(`SELECT * FROM mat_activities WHERE place=? AND action=? AND status='active'
           ORDER BY rowid LIMIT ?`).all(place, noise ? 'sleep' : 'read', BATCH + 1);
         if (rows.length > BATCH) throw Error('ENVIRONMENT_LIMIT');
-        for (const a of rows) settle(a, at, { reason: noise ? 'NOISE' : 'TOO_DARK', environmentEventId });
+        for (const a of rows) settle(a, Math.max(a.since, at), { reason: noise ? 'NOISE' : 'TOO_DARK', environmentEventId });
       }
       if (!noise && changed) run('UPDATE mat_lights SET lit=?,revision=revision+1 WHERE place=?', +lit, place);
       run('INSERT INTO mat_environment VALUES(?,?,?,?,?,?)', sourceId ?? uid(), environmentEventId, place, change, at,
         !noise && changed ? l.revision + 1 : l.revision);
       if (now() >= deadline) throw Error('EXPIRED_STAGE_LEASE');
-      return changed;
+      return changed || !!switchChanged;
     });
   }
-  function light(place, lit, sourceId) {
+  // The switch and the effective illumination can differ during an outage.
+  // The kernel serializes non-overlapping outages for each place.
+  function blackout(place, effectId, active, at) {
+    writing();
+    const sourceId = `env:apply:${effectId}`;
+    if (active) {
+      const prior = get('SELECT lit FROM mat_lights WHERE place=?', place);
+      if (!prior) throw Error('NOT_AVAILABLE');
+      environment(place, 'off', sourceId, at);
+      run('INSERT INTO mat_blackouts VALUES(?,?,?)', place, effectId, prior.lit);
+      return;
+    }
+    const saved = get('SELECT * FROM mat_blackouts WHERE place=?', place);
+    if (saved && saved.effectId !== effectId) throw Error('CONFLICT');
+    let restore = saved?.requestedLit;
+    if (saved) {
+      run('DELETE FROM mat_blackouts WHERE place=? AND effectId=?', place, effectId);
+    } else {
+      // Pre-upgrade outages have only the material log. Restore only a proven
+      // on -> off transition with no later switch operation.
+      const cut = get(`SELECT rowid,revision FROM mat_environment WHERE place=? AND sourceId=? AND change='off'`, place, sourceId);
+      if (!cut) throw Error('NEEDS_ATTENTION');
+      const previous = get('SELECT revision FROM mat_environment WHERE place=? AND rowid<? ORDER BY rowid DESC LIMIT 1', place, cut.rowid);
+      const later = get("SELECT 1 FROM mat_environment WHERE place=? AND rowid>? AND change!='noise' LIMIT 1", place, cut.rowid);
+      if (later) return;
+      restore = cut.revision === (previous?.revision ?? 1) + 1;
+    }
+    environment(place, restore ? 'on' : 'off', `env:expire:${effectId}`, at);
+  }
+  function light(place, lit, sourceId, atTick) {
     if (typeof lit !== 'boolean') throw TypeError('invalid light');
-    return environment(place, lit ? 'on' : 'off', sourceId);
+    return environment(place, lit ? 'on' : 'off', sourceId, atTick);
   }
   const backlogged = () => !!get("SELECT 1 FROM mat_activities WHERE status='active' AND due<=? LIMIT 1",time());
   const contentVersion = id => get('SELECT contentRevision FROM mat_items WHERE itemId=?',id)?.contentRevision ?? null;
@@ -490,6 +540,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const a=latest(c.personaId);
     return a?.status==='active' && a.action==='sleep';
   }
-  return { backlogged, contentVersion, sleeping, seed, snapshot, describe, available, check, apply, advance, light,
-    noise: (place, sourceId) => environment(place, 'noise', sourceId) };
+  return { backlogged, contentVersion, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout,
+    noise: (place, sourceId, atTick) => environment(place, 'noise', sourceId, atTick) };
 }

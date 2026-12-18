@@ -82,5 +82,7 @@ if (!process.permission) {
   }
   const {lifeScenarios}=await import('./life-sdk.mjs');
   await lifeScenarios(sdk);
+  const {phase6Scenarios}=await import('./phase6-sdk.mjs');
+  await phase6Scenarios(sdk);
   await import('./seed-friends.mjs');
 }

@@ -36,15 +36,17 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
   `);
   const get = (sql,...args) => db.prepare(sql).get(...args);
   const run = (sql,...args) => db.prepare(sql).run(...args);
+  const write = fn => db.isTransaction ? fn() : tx(fn);
   const person = key => get('SELECT * FROM people WHERE personaId=?',key);
   function register({personaId,profile,tools}) {
-    if (!id(personaId) || typeof profile !== 'string' || !profile || profile.length > 2048 ||
+    if (!id(personaId) || personaId === 'world_agent' || personaId === 'world-agent' ||
+        typeof profile !== 'string' || !profile || profile.length > 2048 ||
         !Array.isArray(tools) || !tools.every(id)) throw Error('INVALID_IDENTITY');
     tx(() => run('INSERT INTO people VALUES(?,?,1,1,1,?)',personaId,profile,JSON.stringify([...new Set(tools)])));
   }
   function rotate(personaId,expected,{enabled,tools}) {
     if (typeof enabled !== 'boolean' || !Array.isArray(tools) || !tools.every(id)) throw Error('INVALID_POLICY');
-    return tx(() => {
+    return write(() => {
       const changed = run(`UPDATE people SET permissionVersion=permissionVersion+1,
         runtimeGeneration=runtimeGeneration+1,enabled=?,tools=? WHERE personaId=? AND permissionVersion=?`,
       +enabled,JSON.stringify([...new Set(tools)]),personaId,expected);
@@ -53,16 +55,17 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       return true;
     });
   }
-  function signal({personaId,sourceId,contentRef,deadline,parentTaskRef=null,route=null,reminder=null}) {
+  function signal({personaId,sourceId,contentRef,deadline,parentTaskRef=null,route=null,reminder=null,worldCausal=false}) {
     if (![personaId,sourceId,contentRef].every(id) || !Number.isSafeInteger(deadline) ||
-        (parentTaskRef !== null && !id(parentTaskRef))) throw Error('INVALID_SIGNAL');
+        (parentTaskRef !== null && !id(parentTaskRef)) || typeof worldCausal !== 'boolean' ||
+        (worldCausal && (route || reminder))) throw Error('INVALID_SIGNAL');
     if (route && (!['channelPluginId','accountRef','externalConversationRef','ownerId','audienceRef','scope','senderRef'].every(k => id(route[k])) ||
       !Number.isSafeInteger(route.bindingVersion) || route.bindingVersion < 1 || parentTaskRef)) throw Error('INVALID_ROUTE');
     const sourceKey = digest(route ? ['inbox',route.channelPluginId,route.accountRef,route.externalConversationRef,sourceId]
       : ['wake',personaId,sourceId]);
     if (reminder && (!id(reminder.itemId) || !parentTaskRef || route)) throw Error('INVALID_REMINDER');
-    const hash = digest({personaId,contentRef,deadline,parentTaskRef,route,...(reminder && {reminder})});
-    return tx(() => {
+    const hash = digest({personaId,contentRef,deadline,parentTaskRef,route,...(reminder && {reminder}),...(worldCausal && {worldCausal:true})});
+    return write(() => {
       const p = person(personaId);
       if (!p?.enabled) throw Error('FORBIDDEN');
       const prior = get('SELECT * FROM stimuli WHERE sourceKey=?',sourceKey);
@@ -72,7 +75,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       }
       const parent = parentTaskRef && scopeOf(parentTaskRef);
       if (parentTaskRef && !parent) return null;
-      if (parent && (parent.sessionId || parent.reminderId)) {
+      if (!worldCausal && parent && (parent.sessionId || parent.reminderId)) {
         // A causal edge may cross actors, a private session grant may not.
         const source=get(`SELECT t.personaId,s.permissionVersion,s.runtimeGeneration FROM turns t
           JOIN stimuli s USING(wakeId) WHERE t.turnId=?`,parentTaskRef);
@@ -81,12 +84,13 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       }
       if (reminder && (p.permissionVersion!==reminder.permissionVersion || p.runtimeGeneration!==reminder.runtimeGeneration ||
           !validReminder?.(reminder.itemId,personaId,parentTaskRef))) return null;
-      const sessionId = route ? sessionKey(route) : parent?.sessionId;
+      const sessionId = worldCausal ? null : (route ? sessionKey(route) : parent?.sessionId);
+      const bindingVersion = worldCausal ? null : (route?.bindingVersion ?? parent?.bindingVersion ?? null);
+      const reminderId = worldCausal ? null : (reminder?.itemId ?? parent?.reminderId ?? null);
       const wakeId = uid();
       run('INSERT INTO stimuli VALUES(?,?,?,?,?,?,?,?,?,0)',sourceKey,hash,wakeId,personaId,p.permissionVersion,
         p.runtimeGeneration,parentTaskRef,deadline,contentRef);
-      run('INSERT INTO wake_scope VALUES(?,?,?,?)',wakeId,sessionId??null,route?.bindingVersion??parent?.bindingVersion??null,
-        reminder?.itemId??parent?.reminderId??null);
+      run('INSERT INTO wake_scope VALUES(?,?,?,?)',wakeId,sessionId??null,bindingVersion,reminderId);
       run('INSERT INTO scope_proof VALUES(?,?)',wakeId,digest(get('SELECT * FROM wake_scope WHERE wakeId=?',wakeId)));
       return wakeId;
     });
@@ -105,7 +109,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     return !!row && (!row.reminderId || !!validReminder?.(row.reminderId,s.personaId,s.parentTaskRef));
   }
   function consume(wakeId) {
-    return tx(() => {
+    return write(() => {
       const previous = get('SELECT * FROM consumption WHERE wakeId=?',wakeId);
       if (previous) return {...previous};
       const s = get('SELECT * FROM stimuli WHERE wakeId=?',wakeId);
@@ -129,7 +133,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       return {wakeId,outcome,turnId,commitRef};
     });
   }
-  const confirm = ({wakeId,commitRef}) => tx(() => !!run(`UPDATE stimuli SET confirmed=1 WHERE wakeId=? AND
+  const confirm = ({wakeId,commitRef}) => write(() => !!run(`UPDATE stimuli SET confirmed=1 WHERE wakeId=? AND
     EXISTS(SELECT 1 FROM consumption WHERE wakeId=stimuli.wakeId AND commitRef=?)`,wakeId,commitRef).changes);
   function claim(personaId,expectedTurn=null) {
     return tx(() => {

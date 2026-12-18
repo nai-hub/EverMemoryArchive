@@ -43,9 +43,13 @@ function perception(d, at) {
       inventory:names(d.inventory), destinations:names(d.destinations)},
       claim:{subject:d.place.name, attribute:'visibleItems', value:items.toSorted()}};
   }
-  requireEvidence(d.status === 'inspected' && ['item','place'].includes(d.kind) && text(d.name));
+  requireEvidence(d.status === 'inspected' && ['item','place','actor'].includes(d.kind) && text(d.name));
   const description = {...base, kind:d.kind, name:d.name};
   if (d.kind === 'place') return {category:'direct', description};
+  if (d.kind === 'actor') {
+    requireEvidence(text(d.posture));
+    return {category:'direct', description:{...description, posture:d.posture}};
+  }
   requireEvidence(typeof d.held === 'boolean');
   return {category:'direct', description:{...description, held:d.held},
     claim:{subject:d.name, attribute:'observedHeld', value:d.held}};
@@ -64,7 +68,36 @@ const stages = new Map([
 
 // Only the terminal event producer can attest a voluntary choice. A page,
 // an acceptance, a pause or a plan never constitutes an independent vote.
-function activity(source, d) {
+function jointActivity(source, d, at) {
+  const { status, goal, place, startAt, endAt, joinedAt, endedAt, leftAt } = d;
+  if (source === 'activity.started') {
+    requireEvidence(status === 'active');
+    const joined = joinedAt ?? at;
+    requireEvidence(time(joined));
+    const description = { status, action: 'joint', joinedAt: joined };
+    if (text(goal)) description.goal = goal;
+    if (text(place)) description.place = place;
+    if (startAt !== undefined) { requireEvidence(time(startAt)); description.startAt = startAt; }
+    if (endAt !== undefined) { requireEvidence(time(endAt)); description.endAt = endAt; }
+    return { category: 'activity', description };
+  }
+  requireEvidence(source === 'activity.ended' && stages.get(source).includes(status));
+  const joined = joinedAt ?? startAt;
+  requireEvidence(time(joined) && (endedAt !== undefined || leftAt !== undefined));
+  const description = { status, action: 'joint', joinedAt: joined };
+  if (endedAt !== undefined) { requireEvidence(time(endedAt) && endedAt >= joined); description.endedAt = endedAt; }
+  if (leftAt !== undefined) { requireEvidence(time(leftAt) && leftAt >= joined); description.leftAt = leftAt; }
+  if (text(goal)) description.goal = goal;
+  if (text(place)) description.place = place;
+  if (startAt !== undefined) { requireEvidence(time(startAt)); description.startAt = startAt; }
+  if (endAt !== undefined) { requireEvidence(time(endAt)); description.endAt = endAt; }
+  return { category: 'activity', description };
+}
+
+function activity(source, d, at) {
+  if (d.action === 'joint' && (source === 'activity.started' || source === 'activity.ended')) {
+    return jointActivity(source, d, at);
+  }
   const {status,action,stage,progress,total,reasonCode,choice:c} = d;
   requireEvidence(stages.get(source).includes(status));
   const description = {status};
@@ -97,7 +130,7 @@ function activity(source, d) {
 // Explicit allowlist, including nested fields: no temporary handles, raw
 // scene hashes, private explanations, identities or audit metadata in recall.
 function project(source, d, at) {
-  if (stages.has(source)) return activity(source,d);
+  if (stages.has(source)) return activity(source,d,at);
   switch (source) {
     case 'perception.local': return perception(d,at);
     case 'presence.moved': {
@@ -141,6 +174,79 @@ function project(source, d, at) {
         w.startAt < w.endAt && w.timeZone === 'UTC');
       return {category:'plan',description:{status,operation,startAt:w.startAt,endAt:w.endAt,timeZone:'UTC'}};
     }
+    case 'social.spoken': {
+      if (d.status === 'committed' && d.action === 'say') {
+        requireEvidence(text(d.place) && text(d.text, 1024));
+        if (d.target !== undefined) requireEvidence(text(d.target));
+        return {
+          category: 'expression',
+          description: {
+            status: 'committed',
+            action: 'say',
+            place: d.place,
+            text: d.text,
+            ...(d.target !== undefined && { target: d.target }),
+          },
+        };
+      }
+      requireEvidence(d.status === 'heard' && text(d.speaker) && text(d.place) && text(d.text, 1024) &&
+        typeof d.muffled === 'boolean' && typeof d.directed === 'boolean');
+      return {
+        category: 'reported',
+        description: {
+          status: 'heard',
+          speaker: d.speaker,
+          place: d.place,
+          text: d.text,
+          muffled: d.muffled,
+          directed: d.directed,
+          ...(d.muffled === true && { uncertain: true }),
+        },
+      };
+    }
+    case 'invitation.changed': {
+      const w = d.timeWindow;
+      requireEvidence(['committed', 'received'].includes(d.status) && ['invite', 'respond'].includes(d.operation) &&
+        ['open', 'accepted', 'declined', 'expired', 'withdrawn', 'superseded'].includes(d.state) &&
+        time(d.revision) && d.revision >= 1 && text(d.goal) &&
+        time(w?.startAt) && time(w?.endAt) && w.startAt < w.endAt && w.timeZone === 'UTC');
+      if (d.decision !== undefined) requireEvidence(['accept', 'decline', 'reschedule'].includes(d.decision));
+      if (d.from !== undefined) requireEvidence(text(d.from));
+      if (d.to !== undefined) requireEvidence(text(d.to));
+      if (d.text !== undefined) requireEvidence(text(d.text));
+      return {
+        category: 'social',
+        description: {
+          status: d.status,
+          operation: d.operation,
+          state: d.state,
+          revision: d.revision,
+          goal: d.goal,
+          timeWindow: { startAt: w.startAt, endAt: w.endAt, timeZone: 'UTC' },
+          ...(d.decision !== undefined && { decision: d.decision }),
+          ...(d.from !== undefined && { from: d.from }),
+          ...(d.to !== undefined && { to: d.to }),
+          ...(d.text !== undefined && { text: d.text }),
+        },
+      };
+    }
+    case 'environment.applied':
+    case 'environment.expired': {
+      const expected = source === 'environment.applied' ? ['committed', 'scheduled', 'active'] : ['ended', 'expired', 'cancelled'];
+      const w = d.effectiveWindow;
+      requireEvidence(expected.includes(d.status) && text(d.kind) && text(d.place) &&
+        time(w?.startAt) && time(w?.endAt) && w.startAt < w.endAt && w.timeZone === 'UTC');
+      return {
+        category: 'environment',
+        description: {
+          kind: d.kind,
+          place: d.place,
+          status: d.status,
+          effectiveWindow: { startAt: w.startAt, endAt: w.endAt, timeZone: 'UTC' },
+          ...(text(d.stage) && { stage: d.stage }),
+        },
+      };
+    }
     default: throw Error('NEEDS_ATTENTION');
   }
 }
@@ -173,7 +279,11 @@ function fragment(row,query) {
     description,assertion:row.assertion};
 }
 
-export function cognition({db,tx,person,worldInstanceId,now}) {
+const REL_DIMENSIONS = ['trust', 'familiarity', 'warmth', 'caution'];
+const REL_POLARITIES = ['positive', 'neutral', 'negative', 'uncertain'];
+const DEFAULT_DECAY = Object.freeze({ version: 1, halfLifeSec: 7 * 86400, minWeight: 0.05 });
+
+export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer}) {
   if (!text(worldInstanceId) || ![tx,person,now].every(fn => typeof fn === 'function')) throw Error('INVALID_SCOPE');
   const setup = () => db.exec(`CREATE TABLE IF NOT EXISTS cognition_history(
     worldInstanceId TEXT NOT NULL, personaId TEXT NOT NULL, permissionVersion INTEGER NOT NULL,
@@ -190,7 +300,30 @@ export function cognition({db,tx,person,worldInstanceId,now}) {
     CREATE INDEX IF NOT EXISTS cognition_disputes ON cognition_history(
       worldInstanceId,personaId,permissionVersion,session,topic,version) WHERE opposesVersion IS NOT NULL;
     CREATE INDEX IF NOT EXISTS cognition_settings ON cognition_history(
-      worldInstanceId,personaId,permissionVersion,session,topic,choice,setting,version) WHERE topic IS NOT NULL;`);
+      worldInstanceId,personaId,permissionVersion,session,topic,choice,setting,version) WHERE topic IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS relationship_evidence(
+      worldInstanceId TEXT NOT NULL,
+      ownerPersonaId TEXT NOT NULL,
+      permissionVersion INTEGER NOT NULL,
+      targetSubjectId TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      eventId TEXT NOT NULL,
+      evidenceId TEXT NOT NULL,
+      source TEXT NOT NULL,
+      polarity TEXT NOT NULL CHECK(polarity IN ('positive','neutral','negative','uncertain')),
+      dimension TEXT NOT NULL CHECK(dimension IN ('trust','familiarity','warmth','caution')),
+      uncertain INTEGER NOT NULL CHECK(uncertain IN (0,1)),
+      occurredAt INTEGER NOT NULL,
+      recordedAt INTEGER NOT NULL,
+      interpretation TEXT NOT NULL,
+      clarifiedByVersion INTEGER,
+      clarifiesVersion INTEGER,
+      PRIMARY KEY(worldInstanceId,ownerPersonaId,permissionVersion,targetSubjectId,version),
+      UNIQUE(worldInstanceId,ownerPersonaId,permissionVersion,targetSubjectId,eventId,evidenceId)
+    );
+    CREATE INDEX IF NOT EXISTS rel_subject_time ON relationship_evidence(
+      worldInstanceId,ownerPersonaId,permissionVersion,targetSubjectId,occurredAt DESC,version DESC
+    );`);
   if (db.isTransaction) setup();
   else tx(setup);
   const scope = 'worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=?';
@@ -331,6 +464,225 @@ export function cognition({db,tx,person,worldInstanceId,now}) {
     const memories = valid ? history(c,normalize(args.query.trim()),'recall') : [];
     return {status:memories.length ? 'recalled' : 'unknown',mode:'lexical',memories};
   }
+  function requireIngestedEvent(c, eventId, source, targetSubjectId) {
+    const key = session(c);
+    requireEvidence(key !== null);
+    const row = db.prepare(`SELECT source,projection,occurredAt FROM cognition_history
+      WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND (session='' OR session=?) AND eventId=?`)
+      .get(worldInstanceId, c.personaId, c.permissionVersion, key, eventId);
+    requireEvidence(!!row && row.source === source);
+    if (relationPeer?.(eventId, c.personaId) !== targetSubjectId) throw Error('FORBIDDEN');
+    return { ...row, projection: JSON.parse(row.projection) };
+  }
+
+  function recordRelation(c, input) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    if (!authorized(c) || (c.worldInstanceId !== undefined && c.worldInstanceId !== worldInstanceId) ||
+        (c.purpose !== undefined && c.purpose !== 'memory')) throw Error('FORBIDDEN');
+    requireEvidence(object(input));
+    const targetSubjectId = input.targetSubjectId ?? input.subjectId;
+    const { eventId, evidenceId, source, polarity, dimension, uncertain, occurredAt, interpretation } = input;
+    requireEvidence(id(targetSubjectId) && targetSubjectId !== c.personaId && id(eventId) && id(evidenceId) &&
+      text(source) && REL_POLARITIES.includes(polarity) && REL_DIMENSIONS.includes(dimension) &&
+      typeof uncertain === 'boolean' && time(occurredAt) && text(interpretation, 512));
+
+    const ingested = requireIngestedEvent(c, eventId, source, targetSubjectId);
+    const desc = ingested.projection.description;
+    if (polarity === 'negative' && (input.automatic === true ||
+        ['declined', 'silence', 'delivery_failed', 'fatigue'].includes(input.reason) ||
+        (source === 'invitation.changed' && (desc.state === 'declined' || desc.decision === 'decline')) ||
+        (source === 'activity.ended' && desc.status === 'declined'))) {
+      throw Error('FORBIDDEN');
+    }
+    requireEvidence(occurredAt === ingested.occurredAt);
+    if (source === 'social.spoken' && desc.status === 'heard' && desc.muffled === true) {
+      requireEvidence(uncertain === true);
+    }
+
+    const old = db.prepare(`SELECT * FROM relationship_evidence
+      WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=? AND eventId=? AND evidenceId=?`)
+      .get(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId, eventId, evidenceId);
+    if (old) {
+      const same = old.source === source && old.polarity === polarity && old.dimension === dimension &&
+        Boolean(old.uncertain) === uncertain && old.occurredAt === occurredAt && old.interpretation === interpretation &&
+        old.clarifiesVersion == null;
+      if (!same) throw Error('CONFLICT');
+      return { version: old.version, targetSubjectId, replayed: true };
+    }
+
+    const recordedAt = now();
+    requireEvidence(time(recordedAt));
+    const { version } = db.prepare(`SELECT coalesce(max(version),0)+1 version FROM relationship_evidence
+      WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=?`)
+      .get(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId);
+    db.prepare(`INSERT INTO relationship_evidence(worldInstanceId,ownerPersonaId,permissionVersion,targetSubjectId,
+      version,eventId,evidenceId,source,polarity,dimension,uncertain,occurredAt,recordedAt,interpretation,
+      clarifiedByVersion,clarifiesVersion) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)`)
+      .run(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId, version, eventId, evidenceId,
+        source, polarity, dimension, +uncertain, occurredAt, recordedAt, interpretation);
+    return { version, targetSubjectId, replayed: false };
+  }
+
+  function clarifyRelation(c, input) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    if (!authorized(c) || (c.worldInstanceId !== undefined && c.worldInstanceId !== worldInstanceId) ||
+        (c.purpose !== undefined && c.purpose !== 'memory')) throw Error('FORBIDDEN');
+    requireEvidence(object(input));
+    const targetSubjectId = input.targetSubjectId ?? input.subjectId;
+    const { targetVersion, eventId, evidenceId, source, polarity, dimension, occurredAt, interpretation } = input;
+    requireEvidence(id(targetSubjectId) && targetSubjectId !== c.personaId && id(eventId) && id(evidenceId) &&
+      text(source) && ['positive', 'neutral', 'negative'].includes(polarity) &&
+      REL_DIMENSIONS.includes(dimension) && time(occurredAt) && text(interpretation, 512));
+
+    const ingested = requireIngestedEvent(c, eventId, source, targetSubjectId);
+    const desc = ingested.projection.description;
+    if (desc.muffled || (polarity === 'negative' && (desc.state === 'declined' || desc.decision === 'decline'))) {
+      throw Error('FORBIDDEN');
+    }
+    let prior;
+    if (time(targetVersion) && targetVersion >= 1) {
+      prior = db.prepare(`SELECT * FROM relationship_evidence
+        WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=? AND version=?`)
+        .get(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId, targetVersion);
+    } else if (id(input.priorEventId)) {
+      prior = db.prepare(`SELECT * FROM relationship_evidence
+        WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=? AND eventId=?
+        ORDER BY version DESC LIMIT 1`)
+        .get(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId, input.priorEventId);
+    }
+    requireEvidence(!!prior && Boolean(prior.uncertain));
+
+    const existing = db.prepare(`SELECT * FROM relationship_evidence
+      WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=? AND eventId=? AND evidenceId=?`)
+      .get(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId, eventId, evidenceId);
+    if (existing) {
+      const same = existing.clarifiesVersion === prior.version && existing.source === source &&
+        existing.polarity === polarity && existing.dimension === dimension && existing.occurredAt === occurredAt &&
+        existing.interpretation === interpretation;
+      if (!same) throw Error('CONFLICT');
+      return { version: existing.version, clarifiedVersion: prior.version, targetSubjectId, replayed: true };
+    }
+    if (prior.clarifiedByVersion != null) throw Error('CONFLICT');
+    requireEvidence(occurredAt === ingested.occurredAt && occurredAt >= prior.occurredAt && eventId !== prior.eventId);
+
+    const recordedAt = now();
+    requireEvidence(time(recordedAt));
+    const { version } = db.prepare(`SELECT coalesce(max(version),0)+1 version FROM relationship_evidence
+      WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=?`)
+      .get(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId);
+    db.prepare(`INSERT INTO relationship_evidence(worldInstanceId,ownerPersonaId,permissionVersion,targetSubjectId,
+      version,eventId,evidenceId,source,polarity,dimension,uncertain,occurredAt,recordedAt,interpretation,
+      clarifiedByVersion,clarifiesVersion) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,NULL,?)`)
+      .run(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId, version, eventId, evidenceId,
+        source, polarity, dimension, occurredAt, recordedAt, interpretation, prior.version);
+    const updated = db.prepare(`UPDATE relationship_evidence SET clarifiedByVersion=?
+      WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=? AND version=? AND clarifiedByVersion IS NULL`)
+      .run(version, worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId, prior.version);
+    if (updated.changes !== 1) throw Error('CONFLICT');
+    return { version, clarifiedVersion: prior.version, targetSubjectId, replayed: false };
+  }
+
+  function emptyRelationView(policyVersion = DEFAULT_DECAY.version, referenceTime = 0) {
+    const dimensions = Object.fromEntries(REL_DIMENSIONS.map(d => [d, {
+      polarity: 'neutral', positiveWeight: 0, negativeWeight: 0, neutralWeight: 0, uncertainWeight: 0, net: 0, count: 0,
+    }]));
+    return { status: 'unknown', policyVersion, referenceTime, clarified: false, uncertainCount: 0, dimensions, evidence: [] };
+  }
+
+  function readRelationView(c, targetSubjectId, decayPolicy = {}) {
+    const pVersion = time(decayPolicy?.version) && decayPolicy.version >= 1 ? decayPolicy.version : DEFAULT_DECAY.version;
+    const halfLifeSec = typeof decayPolicy?.halfLifeSec === 'number' && Number.isFinite(decayPolicy.halfLifeSec) && decayPolicy.halfLifeSec > 0
+      ? decayPolicy.halfLifeSec : DEFAULT_DECAY.halfLifeSec;
+    const minWeight = typeof decayPolicy?.minWeight === 'number' && Number.isFinite(decayPolicy.minWeight) &&
+      decayPolicy.minWeight >= 0 && decayPolicy.minWeight <= 1 ? decayPolicy.minWeight : DEFAULT_DECAY.minWeight;
+
+    if (c?.worldInstanceId !== worldInstanceId || !id(c?.turnId) || !id(targetSubjectId) ||
+        !authorized(c) || session(c) === null || (c.purpose !== undefined && c.purpose !== 'memory')) {
+      return emptyRelationView(pVersion, time(decayPolicy?.referenceTime) ? decayPolicy.referenceTime : 0);
+    }
+
+    const rows = db.prepare(`SELECT * FROM relationship_evidence
+      WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=?
+      ORDER BY version DESC`).all(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId);
+    if (!rows.length) {
+      const refT = time(decayPolicy?.referenceTime) ? decayPolicy.referenceTime : (clock?.() ?? 0);
+      return emptyRelationView(pVersion, time(refT) ? refT : 0);
+    }
+
+    const latestOccurredAt = rows.reduce((m, r) => Math.max(m, r.occurredAt), 0);
+    const referenceTime = time(decayPolicy?.referenceTime)
+      ? decayPolicy.referenceTime
+      : Math.max(latestOccurredAt, time(clock?.()) ? clock() : 0);
+
+    const dims = Object.fromEntries(REL_DIMENSIONS.map(d => [d, {
+      positiveWeight: 0, negativeWeight: 0, neutralWeight: 0, uncertainWeight: 0, count: 0,
+    }]));
+    let hasClarified = false;
+    let uncertainCount = 0;
+
+    const evidence = rows.map(row => {
+      const age = Math.max(0, referenceTime - row.occurredAt);
+      const weight = Number((minWeight + (1 - minWeight) * Math.pow(0.5, age / halfLifeSec)).toFixed(6));
+      const isSuperseded = row.clarifiedByVersion != null;
+      if (isSuperseded || row.clarifiesVersion != null) hasClarified = true;
+      if (!isSuperseded) {
+        if (row.uncertain) uncertainCount++;
+        const bucket = dims[row.dimension];
+        bucket.count++;
+        bucket[`${row.polarity}Weight`] = Number((bucket[`${row.polarity}Weight`] + weight).toFixed(6));
+      }
+      return {
+        version: row.version,
+        eventId: row.eventId,
+        evidenceId: row.evidenceId,
+        source: row.source,
+        subjectId: row.targetSubjectId,
+        polarity: row.polarity,
+        dimension: row.dimension,
+        uncertain: Boolean(row.uncertain),
+        occurredAt: row.occurredAt,
+        recordedAt: row.recordedAt,
+        interpretation: row.interpretation,
+        weight,
+        ...(row.clarifiedByVersion != null && { clarifiedByVersion: row.clarifiedByVersion }),
+        ...(row.clarifiesVersion != null && { clarifiesVersion: row.clarifiesVersion }),
+      };
+    });
+
+    const dimensions = Object.fromEntries(REL_DIMENSIONS.map(d => {
+      const b = dims[d];
+      const net = Number((b.positiveWeight - b.negativeWeight).toFixed(6));
+      let polarity = 'neutral';
+      if (b.positiveWeight > b.negativeWeight) polarity = 'positive';
+      else if (b.negativeWeight > b.positiveWeight) polarity = 'negative';
+      else if ((b.positiveWeight > 0 && b.negativeWeight > 0) || (b.uncertainWeight > 0 && b.positiveWeight === 0 && b.negativeWeight === 0)) polarity = 'uncertain';
+      return [d, { ...b, net, polarity }];
+    }));
+
+    return {
+      status: hasClarified && uncertainCount === 0 ? 'clarified' : 'known',
+      policyVersion: pVersion,
+      referenceTime,
+      clarified: hasClarified,
+      uncertainCount,
+      dimensions,
+      evidence,
+    };
+  }
+
+  function relationView(...args) {
+    if (db.isTransaction) return readRelationView(...args);
+    db.exec('BEGIN DEFERRED');
+    try {
+      const result = readRelationView(...args);
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   const microDream = () => ({status:'disabled'});
-  return Object.freeze({ingest,context,recall,microDream});
+  return Object.freeze({ingest,context,recall,microDream,recordRelation,clarifyRelation,relationView});
 }

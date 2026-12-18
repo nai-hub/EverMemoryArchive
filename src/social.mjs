@@ -1,0 +1,759 @@
+import { createHmac, randomUUID as uid } from 'node:crypto';
+import { digest } from './runtime.mjs';
+
+const ACOUSTICS = new Set(['open', 'muffled', 'silent', 'soundproof']);
+const LIMIT = 64;
+const LISTEN_WINDOW = 300;
+const text = v => typeof v === 'string' && v.length <= 256 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
+
+function profileName(profile) {
+  if (typeof profile !== 'string') return null;
+  const line = profile.split(/\r?\n/u)[0]?.trim();
+  return line && line.length <= 64 ? line : null;
+}
+
+export function createSocial({ db, tx, clock, now, person, publish, worldInstanceId, scopeOf, body }) {
+  if (!text(worldInstanceId) || ![tx, clock, now, publish].every(fn => typeof fn === 'function')) {
+    throw new TypeError('social dependencies');
+  }
+  const get = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+  function writing() {
+    if (!db.isTransaction) throw new Error('social requires a transaction');
+  }
+  const write = fn => tx(() => { writing(); return fn(); });
+
+  write(() => db.exec(`
+    CREATE TABLE IF NOT EXISTS world_place_meta (
+      placeId TEXT PRIMARY KEY REFERENCES world_places,
+      acoustic TEXT NOT NULL DEFAULT 'open' CHECK(acoustic IN ('open','muffled','silent','soundproof')),
+      isPrivate INTEGER NOT NULL DEFAULT 0 CHECK(isPrivate IN (0,1)),
+      isolatedZone TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS social_actors (
+      personaId TEXT PRIMARY KEY REFERENCES world_actors,
+      displayName TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS social_actor_state (
+      personaId TEXT PRIMARY KEY REFERENCES world_actors,
+      occluded INTEGER NOT NULL DEFAULT 0 CHECK(occluded IN (0,1)),
+      soundproofed INTEGER NOT NULL DEFAULT 0 CHECK(soundproofed IN (0,1)),
+      isolatedZone TEXT,
+      asleep INTEGER NOT NULL DEFAULT 0 CHECK(asleep IN (0,1))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS social_streams (
+      streamId TEXT PRIMARY KEY,
+      seq INTEGER NOT NULL CHECK(seq >= 0)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS social_speeches (
+      eventId TEXT PRIMARY KEY,
+      receiptId TEXT UNIQUE NOT NULL,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      speakerId TEXT NOT NULL REFERENCES world_actors,
+      targetId TEXT REFERENCES world_actors,
+      text TEXT NOT NULL,
+      isolatedZone TEXT,
+      soundproofed INTEGER NOT NULL CHECK(soundproofed IN (0,1)),
+      occurredAt INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS social_speech_place ON social_speeches(placeId, occurredAt);
+    CREATE TABLE IF NOT EXISTS social_hearing (
+      eventId TEXT NOT NULL REFERENCES social_speeches,
+      listenerId TEXT NOT NULL REFERENCES world_actors,
+      permissionVersion INTEGER NOT NULL,
+      listenerPlace TEXT NOT NULL REFERENCES world_places,
+      muffled INTEGER NOT NULL CHECK(muffled IN (0,1)),
+      PRIMARY KEY(eventId,listenerId)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS social_event_peers (
+      eventId TEXT NOT NULL,
+      personaId TEXT NOT NULL REFERENCES world_actors,
+      peerId TEXT NOT NULL REFERENCES world_actors,
+      PRIMARY KEY(eventId,personaId), CHECK(peerId<>personaId)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_invitations (
+      invitationId TEXT NOT NULL,
+      revision INTEGER NOT NULL CHECK(revision > 0),
+      proposerId TEXT NOT NULL REFERENCES world_actors,
+      recipientId TEXT NOT NULL REFERENCES world_actors,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      goalKind TEXT NOT NULL,
+      goalLabel TEXT NOT NULL,
+      goalData TEXT NOT NULL,
+      startAt INTEGER NOT NULL,
+      endAt INTEGER NOT NULL,
+      text TEXT,
+      state TEXT NOT NULL CHECK(state IN ('open','accepted','declined','expired','withdrawn','superseded')),
+      acceptedByProposer INTEGER NOT NULL DEFAULT 1 CHECK(acceptedByProposer IN (0,1)),
+      acceptedByRecipient INTEGER NOT NULL DEFAULT 0 CHECK(acceptedByRecipient IN (0,1)),
+      receiptId TEXT NOT NULL,
+      eventId TEXT NOT NULL,
+      createdAt INTEGER NOT NULL,
+      updatedAt INTEGER NOT NULL,
+      CHECK(startAt < endAt),
+      PRIMARY KEY(invitationId, revision)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS inv_party ON world_invitations(proposerId, recipientId, state);
+    CREATE INDEX IF NOT EXISTS inv_recipient ON world_invitations(recipientId, state);
+    CREATE TABLE IF NOT EXISTS joint_activities (
+      activityId TEXT PRIMARY KEY,
+      invitationId TEXT NOT NULL,
+      invitationRevision INTEGER NOT NULL,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      goalLabel TEXT NOT NULL,
+      startAt INTEGER NOT NULL,
+      endAt INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('active','completed','cancelled')),
+      revision INTEGER NOT NULL DEFAULT 1,
+      turnId TEXT NOT NULL,
+      rootEventId TEXT NOT NULL,
+      sessionId TEXT,
+      bindingVersion INTEGER,
+      createdAt INTEGER NOT NULL,
+      endedAt INTEGER,
+      UNIQUE(invitationId, invitationRevision),
+      FOREIGN KEY(invitationId, invitationRevision) REFERENCES world_invitations(invitationId, revision)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS joint_participants (
+      activityId TEXT NOT NULL REFERENCES joint_activities(activityId),
+      personaId TEXT NOT NULL REFERENCES world_actors,
+      joinedAt INTEGER NOT NULL,
+      leftAt INTEGER,
+      state TEXT NOT NULL CHECK(state IN ('active','left','completed')),
+      joinReceiptId TEXT NOT NULL,
+      leaveReceiptId TEXT,
+      endEvidenceId TEXT,
+      PRIMARY KEY(activityId, personaId)
+    ) STRICT;
+  `));
+
+  function hasMat() {
+    return !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_activities'");
+  }
+
+  function isSleeping(personaId) {
+    if (body?.sleeping?.({ personaId })) return true;
+    if (hasMat() && get("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep'", personaId)) {
+      return true;
+    }
+    return !!get('SELECT asleep FROM social_actor_state WHERE personaId=?', personaId)?.asleep;
+  }
+
+  function postureOf(personaId) {
+    if (isSleeping(personaId)) return 'sleeping';
+    if (hasMat()) {
+      const mat = get("SELECT action FROM mat_activities WHERE personaId=? AND status='active' ORDER BY rowid DESC LIMIT 1", personaId);
+      if (mat?.action) return mat.action;
+    }
+    if (get("SELECT 1 FROM joint_participants WHERE personaId=? AND state='active'", personaId)) return 'joint_activity';
+    return 'present';
+  }
+
+  function displayNameOf(personaId) {
+    const row = get('SELECT displayName FROM social_actors WHERE personaId=?', personaId);
+    if (row) return row.displayName;
+    const pName = profileName(person?.(personaId)?.profile);
+    if (pName && pName !== personaId) return pName;
+    return `同伴-${digest([worldInstanceId, 'alias', personaId]).slice(0, 6)}`;
+  }
+
+  function seed({ places = [], actors = [] } = {}) {
+    writing();
+    const isolatedMap = new Map();
+    for (const p of places) {
+      const acoustic = p.acoustic ?? 'open';
+      const isPrivate = p.isPrivate ?? false;
+      const isolatedZone = p.isolatedZone ?? null;
+      if (!ACOUSTICS.has(acoustic) || typeof isPrivate !== 'boolean' || (isolatedZone !== null && !text(isolatedZone))) {
+        throw new TypeError('invalid place meta');
+      }
+      run('INSERT OR REPLACE INTO world_place_meta VALUES(?,?,?,?)', p.id, acoustic, +isPrivate, isolatedZone);
+      if (p.isolatedActors !== undefined) {
+        if (!Array.isArray(p.isolatedActors)) throw new TypeError('invalid isolatedActors');
+        for (const actorId of p.isolatedActors) {
+          if (!text(actorId)) throw new TypeError('invalid isolated actor');
+          isolatedMap.set(actorId, isolatedZone ?? 'isolated');
+        }
+      }
+    }
+    for (const a of actors) {
+      const pName = a.name ?? profileName(person?.(a.personaId)?.profile);
+      const name = text(pName) && pName !== a.personaId ? pName : `同伴-${digest([worldInstanceId, 'alias', a.personaId]).slice(0, 6)}`;
+      run('INSERT OR REPLACE INTO social_actors VALUES(?,?)', a.personaId, name);
+      const zone = a.isolatedZone !== undefined ? a.isolatedZone : (isolatedMap.get(a.personaId) ?? null);
+      if (zone !== null && !text(zone)) throw new TypeError('invalid actor isolatedZone');
+      run('INSERT OR REPLACE INTO social_actor_state VALUES(?,?,?,?,?)',
+        a.personaId, +(a.occluded ?? false), +(a.soundproofed ?? false), zone, +(a.asleep ?? false));
+    }
+  }
+
+  function setPlaceMeta(placeId, { acoustic, isPrivate, isolatedZone } = {}) {
+    return write(() => {
+      const prev = get('SELECT * FROM world_place_meta WHERE placeId=?', placeId);
+      if (!prev) throw new Error('NOT_AVAILABLE');
+      const nextAcoustic = acoustic ?? prev.acoustic;
+      const nextPrivate = isPrivate !== undefined ? +Boolean(isPrivate) : prev.isPrivate;
+      const nextZone = isolatedZone !== undefined ? isolatedZone : prev.isolatedZone;
+      if (!ACOUSTICS.has(nextAcoustic) || (nextZone !== null && !text(nextZone))) throw new TypeError('invalid place meta');
+      run('UPDATE world_place_meta SET acoustic=?,isPrivate=?,isolatedZone=? WHERE placeId=?',
+        nextAcoustic, nextPrivate, nextZone, placeId);
+      return true;
+    });
+  }
+
+  function setActorState(personaId, { occluded, soundproofed, isolatedZone, asleep } = {}) {
+    return write(() => {
+      const prev = get('SELECT * FROM social_actor_state WHERE personaId=?', personaId);
+      if (!prev) throw new Error('NOT_AVAILABLE');
+      const nextOccluded = occluded !== undefined ? +Boolean(occluded) : prev.occluded;
+      const nextSoundproofed = soundproofed !== undefined ? +Boolean(soundproofed) : prev.soundproofed;
+      const nextZone = isolatedZone !== undefined ? isolatedZone : prev.isolatedZone;
+      const nextAsleep = asleep !== undefined ? +Boolean(asleep) : prev.asleep;
+      if (nextZone !== null && !text(nextZone)) throw new TypeError('invalid actor state');
+      run('UPDATE social_actor_state SET occluded=?,soundproofed=?,isolatedZone=?,asleep=? WHERE personaId=?',
+        nextOccluded, nextSoundproofed, nextZone, nextAsleep, personaId);
+      return true;
+    });
+  }
+
+  function turnScope(c) {
+    return digest([c.worldInstanceId, c.personaId, c.turnId, c.runtimeGeneration,
+      c.permissionVersion, c.leaseId, c.rootEventId, c.expiresAt]);
+  }
+
+  function scopedRef(c, ...parts) {
+    const seedRow = get('SELECT ref_key FROM world_seed');
+    if (!seedRow) throw new Error('NOT_AVAILABLE');
+    return createHmac('sha256', seedRow.ref_key).update(JSON.stringify([turnScope(c), ...parts])).digest('base64url');
+  }
+
+  const invRef = (c, inv) => scopedRef(c, 'invitation', inv.invitationId, inv.revision);
+  const actRef = (c, ja) => scopedRef(c, 'joint_activity', ja.activityId, ja.revision);
+
+  function actorState(personaId) {
+    return get('SELECT * FROM social_actor_state WHERE personaId=?', personaId)
+      ?? { personaId, occluded: 0, soundproofed: 0, isolatedZone: null, asleep: 0 };
+  }
+
+  function placeMeta(placeId) {
+    return get('SELECT * FROM world_place_meta WHERE placeId=?', placeId)
+      ?? { placeId, acoustic: 'open', isPrivate: 0, isolatedZone: null };
+  }
+
+  function canSee(viewerState, targetState) {
+    return !targetState.occluded && (viewerState.isolatedZone ?? null) === (targetState.isolatedZone ?? null);
+  }
+
+  function canHear(speakerState, listenerState, meta, listenerId) {
+    if (isSleeping(listenerId)) return false;
+    if (meta.acoustic === 'soundproof' || meta.acoustic === 'silent') return false;
+    if (speakerState.soundproofed || listenerState.soundproofed) return false;
+    return (speakerState.isolatedZone ?? null) === (listenerState.isolatedZone ?? null);
+  }
+
+  function visibleActors(c, s) {
+    const viewerState = actorState(c.personaId);
+    const peers = all(`SELECT a.id personaId, a.revision, coalesce(st.occluded,0) occluded,
+      coalesce(st.soundproofed,0) soundproofed, st.isolatedZone, coalesce(st.asleep,0) asleep
+      FROM world_actors a LEFT JOIN social_actor_state st ON st.personaId=a.id
+      WHERE a.place=? AND a.id<>? ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT + 1);
+    if (peers.length > LIMIT) throw new Error('world scene exceeds rules v1');
+    return peers
+      .filter(p => canSee(viewerState, p))
+      .map(p => ({
+        personaId: p.personaId,
+        name: displayNameOf(p.personaId),
+        actorRef: s.ref('actor', p.personaId, p.revision),
+        posture: postureOf(p.personaId),
+      }));
+  }
+
+  function visibleInvitations(c) {
+    const at = clock();
+    const rows = all(`SELECT * FROM world_invitations
+      WHERE (proposerId=? OR recipientId=?) AND state IN ('open','accepted') AND endAt>?
+      ORDER BY updatedAt DESC, revision DESC LIMIT ?`, c.personaId, c.personaId, at, LIMIT);
+    return rows.map(inv => ({
+      invitationId: inv.invitationId,
+      proposerId: inv.proposerId,
+      recipientId: inv.recipientId,
+      invitationRef: invRef(c, inv),
+      role: inv.proposerId === c.personaId ? 'proposer' : 'recipient',
+      fromName: displayNameOf(inv.proposerId),
+      toName: displayNameOf(inv.recipientId),
+      goal: inv.goalLabel,
+      timeWindow: { startAt: inv.startAt, endAt: inv.endAt, timeZone: 'UTC' },
+      revision: inv.revision,
+      state: inv.state,
+      ...(inv.text ? { text: inv.text } : {}),
+    }));
+  }
+
+  function visibleJointActivities(c) {
+    const rows = all(`SELECT ja.*, p.name placeName FROM joint_activities ja
+      JOIN joint_participants jp ON jp.activityId=ja.activityId
+      JOIN world_places p ON p.id=ja.placeId
+      WHERE jp.personaId=? AND jp.state='active' AND ja.state='active'
+      ORDER BY ja.startAt ASC LIMIT ?`, c.personaId, LIMIT);
+    return rows.map(ja => ({
+      activityId: ja.activityId,
+      activityRef: actRef(c, ja),
+      goal: ja.goalLabel,
+      place: ja.placeName,
+      timeWindow: { startAt: ja.startAt, endAt: ja.endAt, timeZone: 'UTC' },
+      state: ja.state,
+    }));
+  }
+
+  function nextSeq(streamId) {
+    const row = get(`INSERT INTO social_streams(streamId, seq) VALUES(?,1)
+      ON CONFLICT(streamId) DO UPDATE SET seq=seq+1 RETURNING seq`, streamId);
+    return row.seq;
+  }
+
+  function emit(c, receiptId, type, streamKey, visible, views, occurredAt = clock(), evidenceId = uid()) {
+    const eventId = uid();
+    const streamId = digest([worldInstanceId, ...streamKey]);
+    const seq = nextSeq(streamId);
+    const source = scopeOf ? scopeOf(c.turnId) : c;
+    if (!source) throw new Error('MISSING_SCOPE');
+    const event = {
+      schemaVersion: 1,
+      eventId,
+      receiptId,
+      worldInstanceId,
+      personaId: c.personaId,
+      turnId: c.turnId,
+      rootEventId: c.rootEventId,
+      worldShared: true,
+      type,
+      occurredAt,
+      visible,
+      permissionVersion: c.permissionVersion,
+      streamId,
+      seq,
+      revision: seq,
+      visibilityRef: 'self',
+      evidenceId,
+    };
+    const filteredViews = views.filter(v => !person || person(v.recipientRef)?.enabled);
+    if (!filteredViews.length) throw new Error('INVALID_AUDIENCE');
+    // Keep identity links in the kernel, outside the model-visible payload.
+    for (const view of filteredViews) {
+      if (view.peerId) run('INSERT INTO social_event_peers VALUES(?,?,?)', eventId, view.recipientRef, view.peerId);
+    }
+    const result = publish(event, filteredViews.map(({ peerId, ...view }) => view));
+    if (typeof result?.then === 'function') Promise.resolve(result).catch(() => {});
+    if (result === false || typeof result?.then === 'function') throw new Error('world requires synchronous publication');
+    return { eventId, evidenceId };
+  }
+
+  function findInvitationByRef(c, ref) {
+    const rows = all(`SELECT * FROM world_invitations WHERE proposerId=? OR recipientId=?`, c.personaId, c.personaId);
+    return rows.find(inv => invRef(c, inv) === ref) ?? null;
+  }
+
+  function latestInvitationRevision(invitationId) {
+    return get('SELECT * FROM world_invitations WHERE invitationId=? ORDER BY revision DESC LIMIT 1', invitationId);
+  }
+
+  function resolveGoal(c, s, goalRef) {
+    if (goalRef === s.here.destinationRef || goalRef === s.ref('area')) {
+      return { kind: 'place', placeId: s.actor.place, label: s.here.name, data: { placeId: s.actor.place } };
+    }
+    const exit = s.destinations.find(d => d.destinationRef === goalRef);
+    if (exit) return { kind: 'place', placeId: exit.id, label: exit.name, data: { placeId: exit.id } };
+    const item = [...s.items, ...s.inventory].find(i => i.itemRef === goalRef);
+    if (item) return { kind: 'item', placeId: s.actor.place, label: item.name, data: { itemId: item.id } };
+    return null;
+  }
+
+  function resolve(c, call, s) {
+    const { name, args } = call;
+    if (name === 'listen') {
+      if (!args.directionRef || args.directionRef === s.here.destinationRef || args.directionRef === s.ref('area')) {
+        return { kind: 'listen', placeId: s.actor.place, placeName: s.here.name, local: true };
+      }
+      const exit = s.destinations.find(d => d.destinationRef === args.directionRef);
+      return exit ? { kind: 'listen', placeId: exit.id, placeName: exit.name, local: false } : null;
+    }
+    if (name === 'say') {
+      const meta = placeMeta(s.actor.place);
+      if (meta.acoustic === 'silent') return null;
+      let target = null;
+      if (args.targetRef !== undefined) {
+        target = (s.actors ?? visibleActors(c, s)).find(a => a.actorRef === args.targetRef) ?? null;
+        if (!target) return null;
+      }
+      return { kind: 'say', target, meta };
+    }
+    if (name === 'invite') {
+      const peer = (s.actors ?? visibleActors(c, s)).find(a => a.actorRef === args.targetRef);
+      if (!peer) return null;
+      const goal = resolveGoal(c, s, args.goalRef);
+      if (!goal) return null;
+      if (args.invitationRef !== undefined) {
+        const inv = findInvitationByRef(c, args.invitationRef);
+        if (!inv) return null;
+        const latest = latestInvitationRevision(inv.invitationId);
+        if (!latest || inv.revision !== latest.revision || inv.state === 'superseded') return { rejected: 'STALE_VERSION' };
+        if (!['open', 'accepted'].includes(inv.state) || inv.endAt <= clock()) return null;
+        const joint = get('SELECT 1 FROM joint_activities WHERE invitationId=? AND invitationRevision=?', inv.invitationId, inv.revision);
+        if (joint) return { rejected: 'CONFLICT' };
+        const otherId = inv.proposerId === c.personaId ? inv.recipientId : inv.proposerId;
+        if (peer.personaId !== otherId) return null;
+        if (args.timeWindow.startAt < clock()) return { rejected: 'CONFLICT' };
+        return { kind: 'invite_reschedule', peer, goal, inv };
+      }
+      if (args.timeWindow.startAt < clock()) return { rejected: 'CONFLICT' };
+      return { kind: 'invite_new', peer, goal };
+    }
+    if (name === 'respond') {
+      const inv = findInvitationByRef(c, args.invitationRef);
+      if (!inv) return null;
+      const latest = latestInvitationRevision(inv.invitationId);
+      if (!latest || inv.revision !== latest.revision || inv.state === 'superseded') return { rejected: 'STALE_VERSION' };
+      if (inv.state !== 'open' || inv.recipientId !== c.personaId || inv.endAt <= clock()) return null;
+      // An invitation reference identifies a revision, not a remote communication channel.
+      if (!s.actors.some(a => a.personaId === inv.proposerId) || (person && !person(inv.proposerId)?.enabled)) return null;
+      if (args.decision === 'reschedule' && args.timeWindow.startAt < clock()) return { rejected: 'CONFLICT' };
+      return { kind: 'respond', inv };
+    }
+    if (name === 'startJoint') {
+      const inv = findInvitationByRef(c, args.invitationRef);
+      if (!inv) return null;
+      const latest = latestInvitationRevision(inv.invitationId);
+      if (!latest || inv.revision !== latest.revision || inv.state === 'superseded') return { rejected: 'STALE_VERSION' };
+      if (inv.state !== 'accepted' || !inv.acceptedByProposer || !inv.acceptedByRecipient) return null;
+      const at = clock();
+      if (at < inv.startAt || at >= inv.endAt) return null;
+      const existing = get('SELECT * FROM joint_activities WHERE invitationId=? AND invitationRevision=?', inv.invitationId, inv.revision);
+      if (existing) return null;
+      if (s.actor.place !== inv.placeId) return null;
+      const otherId = inv.proposerId === c.personaId ? inv.recipientId : inv.proposerId;
+      const otherActor = (s.actors ?? visibleActors(c, s)).find(a => a.personaId === otherId);
+      if (!otherActor || isSleeping(otherId) || (person && !person(otherId)?.enabled)) return null;
+      if (inv.goalKind === 'item') {
+        let itemId = null;
+        try {
+          itemId = JSON.parse(inv.goalData)?.itemId ?? null;
+        } catch {
+          return null;
+        }
+        if (!itemId || !get('SELECT 1 FROM world_items WHERE id=? AND (place=? OR holder IN (?,?))',
+          itemId, inv.placeId, inv.proposerId, inv.recipientId)) {
+          return null;
+        }
+      }
+      return { kind: 'startJoint', inv, otherId };
+    }
+    if (name === 'leaveJoint') {
+      const rows = all(`SELECT ja.*, jp.joinedAt FROM joint_activities ja
+        JOIN joint_participants jp ON jp.activityId=ja.activityId
+        WHERE jp.personaId=? AND jp.state='active' AND ja.state='active'`, c.personaId);
+      const match = rows.find(ja => actRef(c, ja) === args.activityRef);
+      if (!match || match.endAt <= clock()) return null;
+      return { kind: 'leaveJoint', ja: match };
+    }
+    return null;
+  }
+
+  function applyListen(c, target, s) {
+    const at = clock();
+    const viewer = actorState(c.personaId);
+    const meta = placeMeta(target.placeId);
+    const here = placeMeta(s.actor.place);
+    const audible = !isSleeping(c.personaId) && !viewer.soundproofed &&
+      ![meta.acoustic, here.acoustic].some(a => a === 'soundproof' || a === 'silent') &&
+      (target.local || (!meta.isPrivate && !here.isPrivate && viewer.isolatedZone === null));
+    // Missing historical eligibility (including pre-upgrade speech) grants nothing.
+    const speeches = audible ? all(`SELECT sp.text,sp.speakerId,sp.occurredAt,h.muffled
+      FROM social_speeches sp JOIN social_hearing h USING(eventId)
+      WHERE sp.placeId=? AND sp.occurredAt BETWEEN ? AND ? AND sp.isolatedZone IS ?
+        AND h.listenerId=? AND h.permissionVersion=? AND h.listenerPlace=?
+      ORDER BY sp.occurredAt DESC, sp.rowid DESC LIMIT 8`, target.placeId, Math.max(0, at - LISTEN_WINDOW), at,
+      viewer.isolatedZone, c.personaId, c.permissionVersion, s.actor.place) : [];
+    const sounds = speeches.map(sp => {
+      const muffled = !!sp.muffled || !target.local || meta.acoustic === 'muffled';
+      return { text: sp.text, muffled, occurredAt: sp.occurredAt,
+        ...(muffled ? {} : { speaker: displayNameOf(sp.speakerId) }) };
+    });
+    return { visible: { status: 'listened', source: 'world', scope: 'local', observedAt: at,
+      place: target.placeName, audible, sounds } };
+  }
+
+  function freezeHearing(eventId, speaker, target, s, views) {
+    const remember = (id, place, muffled) => {
+      const listener = person?.(id);
+      if (listener?.enabled) run('INSERT INTO social_hearing VALUES(?,?,?,?,?)',
+        eventId, id, listener.permissionVersion, place, +muffled);
+    };
+    for (const v of views) {
+      if (v.visible.status === 'heard') remember(v.recipientRef, s.actor.place, v.visible.muffled);
+    }
+    // Directional listening is optional. It never creates an automatic delivery or wake.
+    if (target.meta.isPrivate || speaker.isolatedZone !== null || speaker.soundproofed) return;
+    const adjacent = all(`SELECT a.id, a.place FROM world_edges e JOIN world_actors a ON a.place=e.src
+      JOIN world_place_meta m ON m.placeId=a.place
+      WHERE e.dst=? AND m.isPrivate=0 AND m.acoustic IN ('open','muffled') ORDER BY a.id LIMIT ?`, s.actor.place, LIMIT + 1);
+    if (adjacent.length > LIMIT) return;
+    for (const a of adjacent) {
+      if (canHear(speaker, actorState(a.id), target.meta, a.id)) remember(a.id, a.place, true);
+    }
+  }
+
+  function apply(c, call, target, receiptId, s) {
+    writing();
+    if (target?.rejected) {
+      return { visible: { status: 'rejected', reasonCode: target.rejected }, eventIds: [], evidenceIds: [] };
+    }
+    const { name, args } = call;
+    if (name === 'listen') return applyListen(c, target, s);
+
+    const at = clock();
+    if (name === 'say') {
+      const speakerState = actorState(c.personaId);
+      const speakerName = displayNameOf(c.personaId);
+      const speakerVisible = {
+        status: 'committed',
+        action: 'say',
+        place: s.actor.name,
+        text: args.text,
+        ...(target.target && { target: target.target.name }),
+      };
+      const listenerRows = all(`SELECT a.id personaId, coalesce(st.occluded,0) occluded,
+        coalesce(st.soundproofed,0) soundproofed, st.isolatedZone, coalesce(st.asleep,0) asleep
+        FROM world_actors a LEFT JOIN social_actor_state st ON st.personaId=a.id
+        WHERE a.place=? AND a.id<>? ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT);
+      const views = [{ recipientRef: c.personaId, peerId: target.target?.personaId, purpose: 'memory', visible: speakerVisible }];
+      for (const l of listenerRows) {
+        if (!canHear(speakerState, l, target.meta, l.personaId)) continue;
+        views.push({
+          recipientRef: l.personaId, peerId: c.personaId,
+          purpose: 'memory',
+          visible: {
+            status: 'heard',
+            speaker: speakerName,
+            place: s.actor.name,
+            text: args.text,
+            muffled: target.meta.acoustic === 'muffled',
+            directed: target.target ? l.personaId === target.target.personaId : false,
+          },
+        });
+      }
+      const { eventId, evidenceId } = emit(c, receiptId, 'social.spoken', ['social.spoken', c.personaId], speakerVisible, views, at);
+      run('INSERT INTO social_speeches VALUES(?,?,?,?,?,?,?,?,?)',
+        eventId, receiptId, s.actor.place, c.personaId, target.target?.personaId ?? null, args.text,
+        speakerState.isolatedZone ?? null, speakerState.soundproofed, at);
+      freezeHearing(eventId, speakerState, target, s, views);
+      return { visible: speakerVisible, eventIds: [eventId], evidenceIds: [evidenceId] };
+    }
+
+    if (name === 'invite') {
+      const w = args.timeWindow;
+      const isReschedule = target.kind === 'invite_reschedule';
+      const invitationId = isReschedule ? target.inv.invitationId : uid();
+      const revision = isReschedule ? target.inv.revision + 1 : 1;
+      const proposerId = c.personaId;
+      const recipientId = target.peer.personaId;
+      if (isReschedule) {
+        run("UPDATE world_invitations SET state='superseded',updatedAt=? WHERE invitationId=? AND revision=? AND state IN ('open','accepted')",
+          at, invitationId, target.inv.revision);
+      }
+      const eventId = uid();
+      const evidenceId = uid();
+      const newInv = { invitationId, revision };
+      const refOut = invRef(c, newInv);
+      const proposerVisible = {
+        status: 'committed', operation: 'invite', invitationRef: refOut, revision, state: 'open',
+        to: target.peer.name, goal: target.goal.label, timeWindow: w,
+        ...(args.text && { text: args.text }),
+      };
+      const recipientVisible = {
+        status: 'received', operation: 'invite', revision, state: 'open',
+        from: displayNameOf(proposerId), goal: target.goal.label, timeWindow: w,
+        ...(args.text && { text: args.text }),
+      };
+      const emitted = emit(c, receiptId, 'invitation.changed', ['invitation', invitationId], proposerVisible, [
+        { recipientRef: proposerId, peerId: recipientId, purpose: 'memory', visible: proposerVisible },
+        { recipientRef: recipientId, peerId: proposerId, purpose: 'memory', visible: recipientVisible },
+      ], at, evidenceId);
+      run(`INSERT INTO world_invitations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?,?,?)`,
+        invitationId, revision, proposerId, recipientId, target.goal.placeId, target.goal.kind, target.goal.label,
+        JSON.stringify(target.goal.data), w.startAt, w.endAt, args.text ?? null, 'open', receiptId, emitted.eventId, at, at);
+      return { visible: proposerVisible, invitationRef: refOut, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
+    }
+
+    if (name === 'respond') {
+      const { inv } = target;
+      const w = { startAt: inv.startAt, endAt: inv.endAt, timeZone: 'UTC' };
+      if (args.decision === 'accept' || args.decision === 'decline') {
+        const nextState = args.decision === 'accept' ? 'accepted' : 'declined';
+        const changes = run(`UPDATE world_invitations SET state=?,acceptedByRecipient=?,receiptId=?,updatedAt=?
+          WHERE invitationId=? AND revision=? AND state='open'`,
+          nextState, +(args.decision === 'accept'), receiptId, at, inv.invitationId, inv.revision).changes;
+        if (changes !== 1) return { visible: { status: 'rejected', reasonCode: 'STALE_VERSION' }, eventIds: [], evidenceIds: [] };
+        const refOut = invRef(c, inv);
+        const responderVisible = {
+          status: 'committed', operation: 'respond', decision: args.decision,
+          ...(args.decision === 'accept' ? { invitationRef: refOut } : {}),
+          revision: inv.revision, state: nextState, goal: inv.goalLabel, timeWindow: w,
+        };
+        const proposerVisible = {
+          status: 'received', operation: 'respond', decision: args.decision,
+          from: displayNameOf(c.personaId), revision: inv.revision, state: nextState, goal: inv.goalLabel, timeWindow: w,
+        };
+        const emitted = emit(c, receiptId, 'invitation.changed', ['invitation', inv.invitationId], responderVisible, [
+          { recipientRef: c.personaId, peerId: inv.proposerId, purpose: 'memory', visible: responderVisible },
+          { recipientRef: inv.proposerId, peerId: c.personaId, purpose: 'memory', visible: proposerVisible },
+        ], at);
+        return { visible: responderVisible, ...(args.decision === 'accept' && { invitationRef: refOut }), eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
+      }
+      // reschedule -> supersede current revision and create revision + 1 as open
+      const newW = args.timeWindow;
+      const changes = run(`UPDATE world_invitations SET state='superseded',updatedAt=?
+        WHERE invitationId=? AND revision=? AND state='open'`, at, inv.invitationId, inv.revision).changes;
+      if (changes !== 1) return { visible: { status: 'rejected', reasonCode: 'STALE_VERSION' }, eventIds: [], evidenceIds: [] };
+      const newRev = inv.revision + 1;
+      const newProposer = c.personaId;
+      const newRecipient = inv.proposerId;
+      const refOut = invRef(c, { invitationId: inv.invitationId, revision: newRev });
+      const proposerVisible = {
+        status: 'committed', operation: 'respond', decision: 'reschedule',
+        invitationRef: refOut, revision: newRev, state: 'open', goal: inv.goalLabel, timeWindow: newW,
+      };
+      const recipientVisible = {
+        status: 'received', operation: 'respond', decision: 'reschedule',
+        from: displayNameOf(newProposer), revision: newRev, state: 'open', goal: inv.goalLabel, timeWindow: newW,
+      };
+      const emitted = emit(c, receiptId, 'invitation.changed', ['invitation', inv.invitationId], proposerVisible, [
+        { recipientRef: newProposer, peerId: newRecipient, purpose: 'memory', visible: proposerVisible },
+        { recipientRef: newRecipient, peerId: newProposer, purpose: 'memory', visible: recipientVisible },
+      ], at);
+      run(`INSERT INTO world_invitations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?,?,?)`,
+        inv.invitationId, newRev, newProposer, newRecipient, inv.placeId, inv.goalKind, inv.goalLabel,
+        inv.goalData, newW.startAt, newW.endAt, inv.text, 'open', receiptId, emitted.eventId, at, at);
+      return { visible: proposerVisible, invitationRef: refOut, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
+    }
+
+    if (name === 'startJoint') {
+      const { inv, otherId } = target;
+      const activityId = uid();
+      const w = { startAt: inv.startAt, endAt: inv.endAt, timeZone: 'UTC' };
+      const placeName = get('SELECT name FROM world_places WHERE id=?', inv.placeId).name;
+      run(`INSERT INTO joint_activities VALUES(?,?,?,?,?,?,?,'active',1,?,?,NULL,NULL,?,NULL)`,
+        activityId, inv.invitationId, inv.revision, inv.placeId, inv.goalLabel, inv.startAt, inv.endAt,
+        c.turnId, c.rootEventId, at);
+      for (const pid of [inv.proposerId, inv.recipientId]) {
+        run(`INSERT INTO joint_participants VALUES(?,?,?,NULL,'active',?,NULL,NULL)`, activityId, pid, at, receiptId);
+      }
+      const refOut = actRef(c, { activityId, revision: 1 });
+      const startedVisible = {
+        status: 'accepted', action: 'startJoint', activityRef: refOut,
+        goal: inv.goalLabel, place: placeName, timeWindow: w, state: 'active',
+      };
+      const eventVisible = { status: 'active', action: 'joint', goal: inv.goalLabel, place: placeName, startAt: inv.startAt, endAt: inv.endAt };
+      const emitted = emit(c, receiptId, 'activity.started', ['joint', activityId], eventVisible, [
+        { recipientRef: c.personaId, peerId: otherId, purpose: 'memory', visible: eventVisible },
+        { recipientRef: otherId, peerId: c.personaId, purpose: 'memory', visible: eventVisible },
+      ], at);
+      return { visible: startedVisible, activityId, activityRef: refOut, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
+    }
+
+    if (name === 'leaveJoint') return leave(c, target.ja, receiptId, at);
+    return { visible: { status: 'rejected', reasonCode: 'NOT_AVAILABLE' }, eventIds: [], evidenceIds: [] };
+  }
+
+  function jointPeer(activityId, personaId) {
+    return get('SELECT personaId FROM joint_participants WHERE activityId=? AND personaId<>?', activityId, personaId)?.personaId;
+  }
+
+  function leave(c, ja, receiptId, at) {
+    const evidenceId = uid();
+    const changes = run(`UPDATE joint_participants SET state='left',leftAt=?,leaveReceiptId=?,endEvidenceId=?
+      WHERE activityId=? AND personaId=? AND state='active'`, at, receiptId, evidenceId, ja.activityId, c.personaId).changes;
+    if (changes !== 1) return { visible: { status: 'rejected', reasonCode: 'NOT_AVAILABLE' }, eventIds: [], evidenceIds: [] };
+    const remaining = get("SELECT count(*) n FROM joint_participants WHERE activityId=? AND state='active'", ja.activityId).n;
+    if (remaining === 0) {
+      run("UPDATE joint_activities SET state='cancelled',endedAt=? WHERE activityId=? AND state='active'", at, ja.activityId);
+    }
+    const placeName = get('SELECT name FROM world_places WHERE id=?', ja.placeId).name;
+    const leaveVisible = {
+      status: 'committed', action: 'leaveJoint', goal: ja.goalLabel, place: placeName,
+      joinedAt: ja.joinedAt, leftAt: at, state: 'left',
+    };
+    const eventVisible = {
+      status: 'stopped', action: 'joint', goal: ja.goalLabel, place: placeName,
+      joinedAt: ja.joinedAt, leftAt: at,
+    };
+    const emitted = emit(c, receiptId, 'activity.ended', ['joint', ja.activityId, c.personaId], eventVisible, [
+      { recipientRef: c.personaId, peerId: jointPeer(ja.activityId, c.personaId), purpose: 'memory', visible: eventVisible },
+    ], at, evidenceId);
+    return { visible: leaveVisible, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
+  }
+
+  function leaveOnMove(c, from, receiptId, at) {
+    writing();
+    const rows = all(`SELECT ja.*, jp.joinedAt FROM joint_participants jp JOIN joint_activities ja USING(activityId)
+      WHERE jp.personaId=? AND jp.state='active' AND ja.state='active' AND ja.placeId=? AND ja.endAt>?
+      ORDER BY ja.activityId LIMIT ?`, c.personaId, from, at, LIMIT + 1);
+    if (rows.length > LIMIT) throw Error('JOINT_LIMIT');
+    return rows.map(ja => leave(c, ja, receiptId, at));
+  }
+
+  function advance(tick = clock()) {
+    if (!Number.isSafeInteger(tick) || tick < 0) throw new Error('INVALID_WORLD_TIME');
+    return write(() => {
+      run("UPDATE world_invitations SET state='expired',updatedAt=? WHERE state='open' AND endAt<=?", tick, tick);
+      const due = all("SELECT * FROM joint_activities WHERE state='active' AND endAt<=? ORDER BY endAt, activityId LIMIT 32", tick);
+      let completed = 0;
+      for (const ja of due) {
+        const activeParticipants = all("SELECT * FROM joint_participants WHERE activityId=? AND state='active' ORDER BY personaId", ja.activityId);
+        const placeName = get('SELECT name FROM world_places WHERE id=?', ja.placeId).name;
+        run("UPDATE joint_activities SET state='completed',endedAt=?,revision=revision+1 WHERE activityId=? AND state='active'",
+          ja.endAt, ja.activityId);
+        for (const p of activeParticipants) {
+          const evId = uid();
+          run("UPDATE joint_participants SET state='completed',endEvidenceId=? WHERE activityId=? AND personaId=? AND state='active'",
+            evId, ja.activityId, p.personaId);
+          const visible = {
+            status: 'completed', action: 'joint', goal: ja.goalLabel, place: placeName,
+            joinedAt: p.joinedAt, endedAt: ja.endAt,
+          };
+          const fakeCtx = {
+            personaId: p.personaId, turnId: ja.turnId, rootEventId: ja.rootEventId,
+            permissionVersion: person?.(p.personaId)?.permissionVersion ?? 1,
+          };
+          if (!person || person(p.personaId)?.enabled) {
+            emit(fakeCtx, uid(), 'activity.ended', ['joint', ja.activityId, p.personaId], visible, [
+              { recipientRef: p.personaId, peerId: jointPeer(ja.activityId, p.personaId), purpose: 'memory', visible },
+            ], ja.endAt, evId);
+          }
+        }
+        completed++;
+      }
+      return completed;
+    });
+  }
+
+  return {
+    seed,
+    setPlaceMeta,
+    setActorState,
+    leaveOnMove,
+    relationPeer: (eventId, personaId) => get('SELECT peerId FROM social_event_peers WHERE eventId=? AND personaId=?',
+      eventId, personaId)?.peerId,
+    visibleActors,
+    visibleInvitations,
+    visibleJointActivities,
+    resolve,
+    apply,
+    advance,
+    invitationOf: (invitationId, revision) => get('SELECT * FROM world_invitations WHERE invitationId=? AND revision=?', invitationId, revision),
+    jointOf: activityId => ({
+      activity: get('SELECT * FROM joint_activities WHERE activityId=?', activityId),
+      participants: all('SELECT * FROM joint_participants WHERE activityId=? ORDER BY personaId', activityId),
+    }),
+  };
+}

@@ -22,14 +22,24 @@ export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
   `);
   const key = d => [d.eventId,d.consumerId,d.recipientRef,d.purpose];
   const where = 'eventId=? AND consumerId=? AND recipientRef=? AND purpose=?';
+  const isPublicEnv = e => (e.type === 'environment.applied' || e.type === 'environment.expired') &&
+    e.visibilityRef === 'public' && e.personaId == null;
+  const isWorldShared = e => e.worldShared === true &&
+    (['social.spoken', 'invitation.changed'].includes(e.type) ||
+      (['activity.started', 'activity.ended'].includes(e.type) && e.visible?.action === 'joint'));
   function publish(e,views=[{recipientRef:e.personaId,purpose:'memory',visible:e.visible}]) {
-    if (!db.isTransaction || e.worldInstanceId !== worldInstanceId || !views.length) throw Error('INVALID_FACT');
+    if (!db.isTransaction || e.worldInstanceId !== worldInstanceId || !Array.isArray(views) ||
+        (!views.length && !isPublicEnv(e))) throw Error('INVALID_FACT');
     const stream = e.streamId ?? e.eventId;
     const sequence = e.seq ?? 1;
     if (!Number.isSafeInteger(sequence) || sequence<1) throw Error('INVALID_SEQUENCE');
     db.prepare('INSERT INTO facts VALUES(NULL,?,?,?,?,?,?,?,?,?,?)').run(e.eventId,e.receiptId,e.type,e.occurredAt,
       e.turnId,e.rootEventId,e.schemaVersion ?? 0,uid(),stream,sequence);
-    const binding=scopeOf?scopeOf(e.turnId):e;
+    const scoped = scopeOf ? scopeOf(e.turnId) : e;
+    const binding = isWorldShared(e)
+      ? (scoped ? { sessionId: '', bindingVersion: 0 } : null)
+      : (scoped ?? (isPublicEnv(e) && e.sessionId == null && e.bindingVersion == null
+        ? { sessionId: '', bindingVersion: 0 } : null));
     if (!binding) throw Error('MISSING_SCOPE');
     db.prepare('INSERT INTO fact_scope VALUES(?,?,?)').run(e.eventId,binding.sessionId??'',binding.bindingVersion??0);
     for (const v of views) {
@@ -64,7 +74,12 @@ export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
       }
       const binding=db.prepare('SELECT sessionId,bindingVersion FROM fact_scope WHERE eventId=?').get(d.eventId);
       const source=scopeOf?.(row.turnId);
-      if (!binding || (scopeOf && (!source || (source.sessionId??'')!==binding.sessionId ||
+      const envPublic=!source && ['environment.applied','environment.expired'].includes(row.kind) &&
+        binding?.sessionId==='' && binding?.bindingVersion===0;
+      const worldShared = !!source && binding?.sessionId === '' && binding?.bindingVersion === 0 &&
+        (['social.spoken', 'invitation.changed'].includes(row.kind) ||
+          (['activity.started', 'activity.ended'].includes(row.kind) && JSON.parse(row.payload)?.action === 'joint'));
+      if (!binding || (scopeOf && !envPublic && !worldShared && (!source || (source.sessionId??'')!==binding.sessionId ||
           (source.bindingVersion??0)!==binding.bindingVersion))) {
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;

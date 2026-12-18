@@ -167,18 +167,26 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
         return 'NEEDS_ATTENTION';
       }
       const p=person(a.personaId), goal=JSON.parse(a.goal);
-      let status='blocked', execution;
+      let status='blocked', execution, movementEvidence;
       if (clock()>=a.endAt) status='expired';
       else if (p?.enabled && p.permissionVersion===a.permissionVersion && p.runtimeGeneration===a.runtimeGeneration) {
         if (goal.kind==='move' && JSON.parse(p.tools).includes('move')) {
           execution=move({...a,...scopeOf(a.turnId)},goal);
-          if (execution?.outcome==='committed' && execution.evidenceIds?.length===1) status='completed';
+          if (execution?.outcome==='committed') {
+            // A move may also end participation. Only the physical effect proves arrival.
+            const row=get('SELECT evidence_id,fact FROM world_effects WHERE receipt_id=?',execution.receiptId);
+            const fact=row && JSON.parse(row.fact);
+            if (fact?.type!=='presence.moved' || fact.personaId!==a.personaId || fact.to.place!==goal.to ||
+                !execution.evidenceIds.includes(row.evidence_id)) throw Error('INVALID_MOVE_EVIDENCE');
+            movementEvidence=row.evidence_id;
+            status='completed';
+          }
         }
         if (goal.kind==='reminder' && get('SELECT 1 FROM intentions WHERE intentId=? AND active=1 AND revision=?',goal.intentId,goal.revision)) status='due';
       }
       if (now()>=a.untilMs) throw Error('EXPIRED_LEASE');
       run('INSERT INTO plan_outcomes VALUES(?,?,?,?,?,?,?)',itemId,revision,execution?.activityId??null,
-        execution?.receiptId??null,execution?.evidenceIds?.[0]??null,status,a.receiptId);
+        execution?.receiptId??null,movementEvidence??null,status,a.receiptId);
       if (status==='due') run(`INSERT INTO reconsider(itemId,personaId,parentTaskRef,deadline,permissionVersion,runtimeGeneration,untilTick)
         VALUES(?,?,?,?,?,?,?)`,itemId,a.personaId,a.turnId,now()+60000,a.permissionVersion,a.runtimeGeneration,a.endAt);
       run("UPDATE due_dispatch SET state='acknowledged' WHERE itemId=? AND revision=?",itemId,revision);
