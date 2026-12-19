@@ -259,7 +259,7 @@
       "path": "docs/project/rebuild/08-数据保护与切换.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第八阶段数据保护、界面改版、上线和回退证据"
+      "purpose": "第八阶段数据保护、界面改版、0.5.2 热更新与回退限制"
     },
     {
       "path": "docs/project/rebuild/08-A-架构差距清单与完善计划.md",
