@@ -8,7 +8,7 @@ import {execFileSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 const repo=resolve(import.meta.dirname,'..');
-const previous=join(repo,'dist/ema-friends-SZ6RsY/package');
+const previous=join(repo,'dist/ema-friends-CWfRyu/package');
 // Workers inherit --import, including the ones inspecting the synthetic model routes.
 const offline='data:text/javascript,'+encodeURIComponent(`
   import {Socket} from 'node:net';
@@ -24,10 +24,10 @@ if (!process.argv[2]) {
     } finally {rmSync(dir,{recursive:true,force:true});}
   }
   rehearse('isolated');
-  if (existsSync(previous)) rehearse('online-051');
-  else console.log('0.5.1 online rehearsal skipped · SZ6RsY package absent');
+  if (existsSync(previous)) rehearse('online-054');
+  else console.log('0.5.4 online rehearsal skipped · CWfRyu package absent');
 } else {
-  const online=process.argv[2]==='online-051';
+  const online=process.argv[2]==='online-054';
   assert.ok(online || process.argv[2]==='isolated');
   assert.match(process.cwd(),/\/ema-rehearsal-[a-zA-Z0-9]{6}$/);
   assert.equal(process.env.HOME,process.cwd());assert.equal(process.env.PENGUIN_HOME,resolve('host'));
@@ -45,8 +45,8 @@ if (!process.argv[2]) {
   const solo=join(repo,'dist/ema-friends-upXshy/package');
   const legacy=!online && existsSync(solo);
   const host={dataPaths:()=>({dataDir:sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')})};
-  const currentService=()=>import(join(target,'lib-v052/service.mjs'));
-  const oldService=()=>import(join(target,'lib-v051/service.mjs'));
+  const currentService=()=>import(join(target,'lib-v055/service.mjs'));
+  const oldService=()=>import(join(target,'lib-v054/service.mjs'));
   const flash='deepseek/deepseek-v4-flash',pro='deepseek/deepseek-v4-pro';
   const defaults={chatModel:flash,lifeModel:flash};
   if (online) {
@@ -91,9 +91,9 @@ output = 0.28
   async function switchOnline(version) {
     assertWriterHeld();
     const result=await run({apply:true});
-    assert.equal(result.from,'0.5.1');
-    assert.equal(result.to,'0.5.2');
-    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v052']);
+    assert.equal(result.from,'0.5.4');
+    assert.equal(result.to,'0.5.5');
+    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v055']);
     assertWriterHeld();
     verifyNewBackups(1,version);
     // Mimic Penguin starting the new module before disposing the old one.
@@ -113,17 +113,21 @@ output = 0.28
     const res=await api.handle({path:'/town/state',method:'GET'});
     assert.equal(res.status,200);return res.body;
   }
-  // Both builds expose the full budget projection, including pending holds.
+  // Compare the fields retained in observation mode and the entire usage history.
   function checkContinuity(current,previous) {
     assert.equal(current.version,previous.version);
     assert.equal(current.shared.pending,0);
-    assert.deepEqual(current.shared,previous.shared);
+    assert.equal(current.budgetMode,'observe');
+    assert.deepEqual(current.shared,{attempts:0,spent:0,month:0,monthReserved:0,pending:0});
+    assert.equal(previous.shared.pending,0);
     assert.equal(current.people.length,1);
     const person=current.people[0];
     const {pending:amount,unknown,quotes,...usage}=person.usage;
     assert.equal(amount,0);assert.equal(unknown,0);assert.deepEqual(quotes,{});
     assert.equal(usage.attempts,0);
-    assert.deepEqual(current.people,previous.people);
+    const {settings,baseline,...rest}=previous.people[0];
+    const {chatModel,lifeModel,thinking,sharing}=settings;
+    assert.deepEqual(person,{...rest,baseline:baseline??{source:'unknown',lockVersion:null},settings:{chatModel,lifeModel,thinking,sharing}});
     for (const snapshot of [previous,current]) {
       assert.deepEqual(snapshot.models.map(m=>m.id).sort(),[flash,pro]);
       assert.ok(snapshot.models.every(m=>Number.isFinite(m.reservation) && m.reservation>0));
@@ -137,11 +141,11 @@ output = 0.28
   try {
     if (online || legacy) {
       const plugin=sdk.readLibraryPackage(online?previous:solo);
-      assert.equal(plugin.version,online?'0.5.1':'0.2.0');
+      assert.equal(plugin.version,online?'0.5.4':'0.2.0');
       await sdk.installPluginWorkbenches(root,projectId,agentId,plugin);
     }
     const plan=await run();assert.equal(plan.action,online || legacy?'upgrade':'install');
-    assert.equal(plan.to,'0.5.2');
+    assert.equal(plan.to,'0.5.5');
     // Verify the installed tree before loading it. Keep its ESM graph resident across the switch.
     if (online) api=await (await oldService()).service(host);
     else {
@@ -152,34 +156,39 @@ output = 0.28
     assertWriterHeld();
     const initial=await state();assert.deepEqual(initial.people,[]);
     const created=await post('create',initial.version,{id:'sea',name:'小海',address:'朋友',profile:'海边读书',training:'',avatar:''});
-    const settings={thinking:created.people[0].settings.thinking,budget:0.25,leisure:0,limit:0,sharing:false};
+    const settings={thinking:created.people[0].settings.thinking,sharing:false,...defaults};
     await post('settings',created.version,{id:'sea',...settings});
     const before=await state();
     assert.deepEqual(before.people.map(p=>p.id),['sea']);
-    const match=(actual,expected)=>{for(const [k,v] of Object.entries(expected)) assert.deepEqual(actual[k],v,k);};
-    match(before.people[0].settings,{...settings,...defaults,legacyBudget:false,sharedBudget:null,sharedLimit:null});
+    assert.deepEqual(before.people[0].settings,settings);
     let expected=before;
     if (online) {
-      // 0.5.1 already stores independent budgets and both model choices.
+      // 0.5.4 already observes costs and stores both model choices.
       const life={...settings,chatModel:flash,lifeModel:pro};
       const first=await post('settings',before.version,{id:'sea',...life});
       const policy={budget:0.25,limit:0,leisure:0,monthlyLimit:1200,enabled:false,hardBudget:true,
         monthlyBudget:25,monthlyLeisure:0,sharedBudget:null,sharedLimit:null,rate:7.25,taskBudget:1};
-      const original=await post('budget',first.version,{id:'sea',...policy});
-      match(original.people[0].settings,{...life,...policy,legacyBudget:false});
+      const original=first;
+      assert.deepEqual(original.people[0].settings,life);
       await switchOnline(original.version);
       const upgraded=await state();
       checkContinuity(upgraded,original);
+      assert.ok(!original.world.items.some(i=>i.kind==='vessel'));
+      assert.ok(upgraded.world.items.some(i=>i.kind==='vessel' && i.portions===2));
+      assert.equal(upgraded.world.items.filter(i=>i.kind==='storage').length,1);
+      assert.ok(original.world.items.every(i=>upgraded.world.items.some(j=>j.id===i.id)));
       const selected={chatModel:pro,lifeModel:flash};
-      const configured={...settings,thinking:upgraded.models.find(m=>m.id===pro).thinking[0]};
+      const configured={sharing:false,thinking:upgraded.models.find(m=>m.id===pro).thinking[0]};
       const second=await post('settings',upgraded.version,{id:'sea',...configured,...selected});
-      // A still-open old UI can save the original fields without clearing model choices.
-      await post('settings',second.version,{id:'sea',...configured});
-      const advanced={...policy,monthlyLimit:3100,monthlyBudget:30,taskBudget:2};
-      const saved=await post('budget',(await state()).version,{id:'sea',...advanced});
-      match(saved.people[0].settings,{...configured,...selected,...advanced,legacyBudget:false});
+      // A still-open old UI cannot overwrite the stored model choices or reactivate caps.
+      const saved=await post('settings',second.version,{id:'sea',budget:0.25,leisure:0,limit:0,...configured});
+      assert.deepEqual(saved.people[0].settings,{...configured,...selected});
+      const disabled=await api.handle({method:'POST',path:'/town/budget',headers:{'content-type':'application/json'},
+        body:{id:'sea',requestId:randomUUID(),version:saved.version,...policy}});
+      assert.equal(disabled.status,404);
+      assert.equal((await state()).version,saved.version);
       const plan=await run({rollback:true});
-      assert.equal(plan.to,'0.5.1');assert.equal(plan.rollbackBlocked,true);
+      assert.equal(plan.to,'0.5.4');assert.equal(plan.rollbackBlocked,true);
       await assert.rejects(run({apply:true,rollback:true}),/INCOMPATIBLE_TOWN_ROLLBACK/);
       expected=await state();
       await api.close();
@@ -219,7 +228,7 @@ output = 0.28
     assert.ok(loaded.people[0].channels.every(c=>c.configured && !c.connected));
     for(const {channel} of platforms) await change({channel,remove:true});
     assert.equal((await state()).people[0].usage.attempts,0);
-    const scenario=online?'0.5.1 online → 0.5.2 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.5.2 → 0.2.0 → 0.5.2':'0.5.2 install + reopen';
+    const scenario=online?'0.5.4 online → 0.5.5 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.5.5 → 0.2.0 → 0.5.5':'0.5.5 install + reopen';
     await api.close();
     acquireWriter(folder)();
     console.log(scenario,'· single writer · same role and settings · zero attempts · verified backups',verified.size);
@@ -276,13 +285,13 @@ async function rehearseHold(sdk,target) {
   assert.equal(hold.length,1);assert.equal(hold[0].actual,null);
   assert.equal(hold[0].input_units,1000000);assert.equal(hold[0].worst,1588224);
 
-  const {openTown}=await import(join(target,'lib-v052/engine/town.mjs'));
+  const {openTown}=await import(join(target,'lib-v055/engine/town.mjs'));
   town=openTown(args);
   async function checkHold(attempts) {
     const snapshot=await call('state'),person=snapshot.people[0],usage=person.usage;
     assert.equal(snapshot.available,true);assert.equal(snapshot.unknown,1);
     assert.equal(snapshot.shared.pending,amount);assert.equal(snapshot.shared.attempts,attempts);
-    assert.equal(person.session,session);assert.equal(person.settings.budget,1);
+    assert.equal(person.session,session);assert.equal(snapshot.budgetMode,'observe');assert.equal('budget' in person.settings,false);
     assert.equal(usage.unknown,1);assert.equal(usage.pending,amount);
     assert.equal(usage.leisure,amount);assert.equal(usage.monthReserved,amount);
     assert.equal(calls,attempts);assert.deepEqual(disputed(),hold);
@@ -300,5 +309,5 @@ async function rehearseHold(sdk,target) {
     assert.deepEqual(usage.ledger.map(({kind,state,cost})=>[kind,state,cost]),
       [['base','settled',0.001789],['leisure','unknown',amount]]);
   } finally {await town.close();}
-  console.log('0.5.0 → 0.5.2 · hold.sqlite · $1.588224 unchanged · independent chat settled · two simulated attempts, no replay');
+  console.log('0.5.0 → 0.5.5 · hold.sqlite · $1.588224 unchanged · independent chat settled · two simulated attempts, no replay');
 }

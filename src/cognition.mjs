@@ -5,6 +5,8 @@ import { visibleDimensions } from './body-dimensions.mjs';
 // eventId links to the producer's receipt/effect; commitRef to the frozen
 // recipient. Neither a tool argument nor prose supplies an evidence record.
 const policy = Object.freeze({ version: 1, window: 64, context: 3, recall: 5, examples: 2 });
+const habitPolicy = Object.freeze({ version: 1, topics: 8, contexts: 8, examples: 2,
+  decayAfterSec: 7 * 86400, stopAfterSec: 30 * 86400 });
 const time = n => Number.isSafeInteger(n) && n >= 0;
 const text = (s, max = 256) => typeof s === 'string' && s.length <= max && s.trim() &&
   s.isWellFormed() && !s.includes('\0');
@@ -127,12 +129,15 @@ function activity(source, d, at) {
   // pressure, obligation and choice by someone else. Missing means limited.
   description.topic = c.topic.trim();
   description.context = c.context.trim();
+  const constraints=Array.isArray(c.constraints) && c.constraints.length<=8 && c.constraints.every(v=>text(v,40))
+    ? c.constraints.map(v=>v.trim()) : null;
   const free = c.voluntary === true && time(c.alternatives) && c.alternatives > 0 &&
-    Array.isArray(c.constraints) && !c.constraints.length && (reasonCode === undefined || reasonCode === 'REQUESTED');
+    constraints?.length === 0 && (reasonCode === undefined || reasonCode === 'REQUESTED');
   description.conditions = {
     voluntary:typeof c.voluntary === 'boolean' ? c.voluntary : null,
     alternatives:time(c.alternatives) ? c.alternatives : null,
-    constrained:Array.isArray(c.constraints) ? c.constraints.length > 0 : null,
+    constrained:constraints ? constraints.length > 0 : null,
+    ...(constraints && {constraints}),
   };
   description.choice = free ? (status === 'completed' ? 'support' : 'counter') : 'limited';
   return result;
@@ -173,9 +178,9 @@ function project(source, d, at, observation) {
       requireEvidence(text(d.text,1024));
       return {category:'expression',description:{text:d.text, hypothesis:d.hypothesis === true}};
     case 'intent.changed': {
-      requireEvidence(d.status === 'committed' && ['create','revise','withdraw'].includes(d.operation));
+      requireEvidence(d.status === 'committed' && ['create','revise','suspend','resume','withdraw'].includes(d.operation));
       const description = {operation:d.operation};
-      if (d.operation !== 'withdraw') {
+      if (['create','revise'].includes(d.operation)) {
         requireEvidence(text(d.text));
         description.text = d.text;
       }
@@ -183,7 +188,7 @@ function project(source, d, at, observation) {
     }
     case 'plan.changed': {
       const {status,operation,timeWindow:w,goal} = d;
-      if (['due','completed','blocked','expired'].includes(status)) {
+      if (['active','due','completed','blocked','expired'].includes(status)) {
         requireEvidence(text(goal));
         return {category:'plan',description:{status,goal}};
       }
@@ -301,6 +306,14 @@ const REL_DIMENSIONS = ['trust', 'familiarity', 'warmth', 'caution'];
 const REL_POLARITIES = ['positive', 'neutral', 'negative', 'uncertain'];
 const DEFAULT_DECAY = Object.freeze({ version: 1, halfLifeSec: 7 * 86400, minWeight: 0.05 });
 
+// Only the local operator's one-time upgrade grants a read-through. No
+// historical row is relabelled, duplicated, or used to authorize an action.
+export function carryMemories(db,{personaId,permissionVersion,runtimeGeneration,previewDigest},previous,current,previousPublic,currentPublic) {
+  if (!db.isTransaction || db.prepare(`INSERT INTO cognition_continuity VALUES(?,?,?,?,?,?,?,?,?)`)
+    .run(personaId,permissionVersion+1,runtimeGeneration+1,permissionVersion,previous,current,previousPublic,currentPublic,previewDigest).changes!==1)
+    throw Error('CONTINUITY_CONFLICT');
+}
+
 export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer}) {
   if (!text(worldInstanceId) || ![tx,person,now].every(fn => typeof fn === 'function')) throw Error('INVALID_SCOPE');
   const setup = () => {
@@ -312,10 +325,20 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     opposesVersion INTEGER, claimKey TEXT, claimValue TEXT,
     PRIMARY KEY(worldInstanceId,personaId,eventId), UNIQUE(worldInstanceId,commitRef),
     UNIQUE(worldInstanceId,personaId,permissionVersion,session,version));
+    CREATE TABLE IF NOT EXISTS cognition_continuity(personaId TEXT PRIMARY KEY,permissionVersion INTEGER NOT NULL,
+      runtimeGeneration INTEGER NOT NULL,previousPermission INTEGER NOT NULL,previousSession TEXT NOT NULL,
+      currentSession TEXT NOT NULL,previousPublic TEXT NOT NULL,currentPublic TEXT NOT NULL,approvedDigest TEXT NOT NULL) STRICT;
+    CREATE INDEX IF NOT EXISTS cognition_read_pages ON cognition_history(
+      worldInstanceId,personaId,permissionVersion,session,version DESC)
+      WHERE source IN ('activity.progressed','activity.paused','activity.ended')
+        AND json_extract(projection,'$.description.action')='read'
+        AND json_extract(projection,'$.description.text') IS NOT NULL;
     CREATE INDEX IF NOT EXISTS cognition_claims ON cognition_history(
       worldInstanceId,personaId,permissionVersion,session,claimKey,occurredAt,claimValue);
     CREATE INDEX IF NOT EXISTS cognition_choices ON cognition_history(
       worldInstanceId,personaId,permissionVersion,session,topic,choice,version) WHERE topic IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS cognition_support_time ON cognition_history(
+      worldInstanceId,personaId,permissionVersion,session,topic,occurredAt) WHERE choice='support';
     CREATE INDEX IF NOT EXISTS cognition_disputes ON cognition_history(
       worldInstanceId,personaId,permissionVersion,session,topic,version) WHERE opposesVersion IS NOT NULL;
     CREATE INDEX IF NOT EXISTS cognition_settings ON cognition_history(
@@ -342,6 +365,20 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     );
     CREATE INDEX IF NOT EXISTS rel_subject_time ON relationship_evidence(
       worldInstanceId,ownerPersonaId,permissionVersion,targetSubjectId,occurredAt DESC,version DESC
+    );
+    CREATE TABLE IF NOT EXISTS life_habit_controls(
+      worldInstanceId TEXT NOT NULL,
+      personaId TEXT NOT NULL,
+      permissionVersion INTEGER NOT NULL,
+      session TEXT NOT NULL,
+      habitKey TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state='stopped'),
+      receiptId TEXT NOT NULL,
+      stoppedAt INTEGER NOT NULL,
+      recordedAt INTEGER NOT NULL,
+      PRIMARY KEY(worldInstanceId,personaId,permissionVersion,session,habitKey),
+      UNIQUE(worldInstanceId,receiptId)
     );`);
     if (!db.prepare(`SELECT 1 FROM pragma_table_info('cognition_history') WHERE name='observedAt'`).get()) {
       db.exec('ALTER TABLE cognition_history ADD COLUMN observedAt INTEGER');
@@ -420,6 +457,29 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
 
   // A long run of choices in one setting cannot create or erase support
   // from a different setting. Both lookups have a fixed bound.
+  function directConflict(params,topic,before=Number.MAX_SAFE_INTEGER) {
+    return db.prepare(`SELECT setting FROM cognition_history WHERE ${scope} AND topic=? AND version<?
+      AND opposesVersion IS NOT NULL ORDER BY version DESC LIMIT 1`).get(...params,topic,before);
+  }
+  function habitControl(params,topic) {
+    const habitKey=digest(['life-habit',habitPolicy.version,...params,normalize(topic)]);
+    const control=db.prepare(`SELECT revision,stoppedAt FROM life_habit_controls WHERE
+      worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=? AND habitKey=?`)
+      .get(...params,habitKey);
+    return {habitKey,control};
+  }
+  function habitDecision(params,topic,control,conflict,latestAt) {
+    // Only positive evidence can refresh support. Neither display truncation
+    // nor the time of a cancellation may erase an earlier conflict.
+    const lastSupportAt=db.prepare(`SELECT max(occurredAt) at FROM cognition_history
+      WHERE ${scope} AND topic=? AND choice='support' AND version<?`)
+      .get(...params,topic,control?.revision??Number.MAX_SAFE_INTEGER).at;
+    const reference=clock?.();
+    const asOf=Math.max(time(reference)?reference:0,latestAt,lastSupportAt),age=asOf-lastSupportAt;
+    const freshness=age>=habitPolicy.stopAfterSec?'inactive':age>=habitPolicy.decayAfterSec?'decaying':'current';
+    const state=control?'stopped':freshness!=='current'?freshness:conflict?'disputed':'candidate';
+    return {state,decay:{asOf,lastEvidenceAt:latestAt,lastSupportAt,state:freshness}};
+  }
   function preference(params, topic) {
     const query = `SELECT version,source,occurredAt,setting,projection FROM cognition_history
       WHERE ${scope} AND topic=? AND choice=?`;
@@ -427,8 +487,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
       .get(...params,topic,choice,setting);
     const first = db.prepare(`${query} ORDER BY version DESC LIMIT 1`).get(...params,topic,'support');
     if (!first) return null;
-    const disputed = db.prepare(`SELECT setting FROM cognition_history WHERE ${scope} AND topic=?
-      AND opposesVersion IS NOT NULL ORDER BY version DESC LIMIT 1`).get(...params,topic);
+    const disputed = directConflict(params,topic);
     const other = disputed && disputed.setting !== first.setting ? disputed :
       db.prepare(`${query} AND setting>? ORDER BY setting LIMIT 1`).get(...params,topic,'support',first.setting)
       ?? db.prepare(`${query} AND setting<? ORDER BY setting DESC LIMIT 1`).get(...params,topic,'support',first.setting);
@@ -442,8 +501,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
       const {context,status,conditions} = JSON.parse(projection).description;
       return {version,source,occurredAt,context,status,conditions};
     }
+    const {control}=habitControl(params,topic);
+    const {state}=habitDecision(params,topic,control,conflict,Math.max(...[...support,...counter].map(e=>e.occurredAt)));
     return {topic,policyVersion:policy.version,version:Math.max(first.version,counter[0]?.version ?? 0),
-      state:conflict ? 'disputed' : 'candidate',support:support.map(example),counter:counter.map(example)};
+      state,support:support.map(example),counter:counter.map(example)};
   }
 
   // Compare two indexed endpoints. A delayed observation must still be
@@ -460,16 +521,42 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     return {observedAt:last.observedAt,disputed:first.claimValue !== last.claimValue};
   }
 
-  function read(c, query, purpose) {
-    if (c?.worldInstanceId !== worldInstanceId || !id(c.turnId) || !authorized(c) ||
-        (c.purpose !== undefined && c.purpose !== 'memory' && c.purpose !== purpose)) return [];
-    const limit = policy[purpose];
+  function readable(c, purpose) {
+    return c?.worldInstanceId === worldInstanceId && id(c.turnId) && authorized(c) &&
+      (c.purpose === undefined || c.purpose === 'memory' || c.purpose === purpose);
+  }
+
+  // The host may authorize one private owner conversation to consult the
+  // actor's sessionless life. This creates a second, bounded query; it never
+  // turns a session key into a wildcard or searches another private session.
+  function readScopes(c) {
     const key = session(c);
     if (key === null) return [];
-    const params = binding(c,key);
+    return c.privateLifeRecall === true && key !== '' && c.sessionId !== undefined
+      ? [{key,lifeOnly:false},{key:'',lifeOnly:true}] : [{key,lifeOnly:false}];
+  }
+  const readKeys = c => readScopes(c).map(s=>s.key);
+
+  function readScope(c, key, query, purpose, lifeOnly = false) {
+    const limit = policy[purpose], params = binding(c,key);
+    const category = lifeOnly ? "AND json_extract(projection,'$.category') IN ('activity','action','direct')" : '';
     const rows = db.prepare(`SELECT session,version,source,occurredAt,observedAt,learnedAt,claimKey,projection FROM cognition_history
-      WHERE ${scope} ORDER BY version DESC LIMIT ?`).all(...params,query ? policy.window : limit)
+      WHERE ${scope} ${category} ORDER BY version DESC LIMIT ?`).all(...params,query ? policy.window : limit)
       .map(({projection,...row}) => ({...row,...JSON.parse(projection)}));
+    // A stream of local observations must not evict the last earned reading
+    // fragments. Search a second bounded index in exactly the same scope.
+    if (query && !key && rows.length===policy.window) {
+      const pages=db.prepare(`SELECT session,version,source,occurredAt,observedAt,learnedAt,claimKey,projection
+        FROM cognition_history WHERE ${scope} AND version<?
+        AND source IN ('activity.progressed','activity.paused','activity.ended')
+        AND json_extract(projection,'$.description.action')='read'
+        AND json_extract(projection,'$.description.text') IS NOT NULL
+        ORDER BY version DESC LIMIT ?`).all(...params,rows.at(-1).version,policy.window);
+      for (const {projection,...row} of pages) {
+        const page=JSON.parse(projection);
+        if (page.category==='activity') rows.push({...row,...page});
+      }
+    }
     const results = [], topics = new Set();
     for (const row of rows) {
       if (query && !Object.values(row.description).flat().some(s => typeof s === 'string' && normalize(s).includes(query))) continue;
@@ -485,6 +572,24 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
       if (results.length === limit) break;
     }
     return results;
+  }
+
+  function read(c, query, purpose) {
+    if (!readable(c,purpose)) return [];
+    const scopes=readScopes(c);
+    const prior=c.lifeV2 && db.prepare(`SELECT * FROM cognition_continuity WHERE personaId=? AND permissionVersion=?
+      AND runtimeGeneration=?`).get(c.personaId,c.permissionVersion,c.runtimeGeneration);
+    return scopes.flatMap(({key,lifeOnly})=>{
+      const current=readScope(c,key,query,purpose,lifeOnly);
+      if (!prior || current.length>=policy[purpose]) return current;
+      // Resolve only the same local room. Never transfer a public observation
+      // to private chat, a private letter to public chat, or a platform binding.
+      const previousKey=!key ? '' : c.privateLifeRecall && key===prior.currentSession ? prior.previousSession
+        : !c.privateLifeRecall && key===prior.currentPublic ? prior.previousPublic : null;
+      if (previousKey===null) return current;
+      const previous=readScope({...c,permissionVersion:prior.previousPermission},previousKey,query,purpose,lifeOnly);
+      return current.concat(previous.slice(0,policy[purpose]-current.length));
+    });
   }
   // I05 lease, call and tool checks belong to the host. Keep identity checks
   // and reads in one snapshot, including when called within I03's transaction.
@@ -506,6 +611,92 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     const memories = valid ? history(c,normalize(args.query.trim()),'recall') : [];
     return {status:memories.length ? 'recalled' : 'unknown',mode:'lexical',memories};
   }
+  function habitExample(row) {
+    const {context,status,conditions} = JSON.parse(row.projection).description;
+    return {source:row.source,occurredAt:row.occurredAt,context,status,conditions};
+  }
+
+  function habitCandidates(c, includeStopped = true) {
+    if (!readable(c,'context')) return [];
+    const result = [];
+    for (const key of readKeys(c)) {
+      const params = binding(c,key);
+      const topics = db.prepare(`SELECT topic,max(version) evidenceVersion FROM cognition_history
+        WHERE ${scope} AND topic IS NOT NULL AND choice IS NOT NULL GROUP BY topic
+        ORDER BY evidenceVersion DESC LIMIT ?`).all(...params,habitPolicy.topics);
+      for (const {topic,evidenceVersion:latestEvidenceVersion} of topics) {
+        const {habitKey,control}=habitControl(params,topic);
+        if (control && !includeStopped) continue;
+        const byChoice = kind => {
+          const cutoff=control ? 'AND version<?' : '';
+          return db.prepare(`SELECT version,source,occurredAt,topic,choice,setting,projection FROM (
+            SELECT version,source,occurredAt,topic,choice,setting,projection,
+              row_number() OVER (PARTITION BY setting ORDER BY version DESC) rank
+            FROM cognition_history WHERE ${scope} AND topic=? AND choice=? ${cutoff}
+          ) WHERE rank=1 ORDER BY version DESC LIMIT ?`).all(...params,topic,kind,
+            ...(control?[control.revision]:[]),habitPolicy.contexts);
+        };
+        // One latest row per context prevents repetition in a single setting
+        // from erasing independent support or a contextual counterexample.
+        const supportRows=byChoice('support'), counterRows=byChoice('counter'), boundaryRows=byChoice('limited');
+        if (supportRows.length < 2) continue;
+        const supportSettings = new Set(supportRows.map(e=>e.setting));
+        const evidence=[...supportRows,...counterRows,...boundaryRows];
+        const supports=supportRows.slice(0,habitPolicy.examples).map(habitExample);
+        const conflict=directConflict(params,topic,control?.revision);
+        const counter=counterRows.slice(0,habitPolicy.examples);
+        if (conflict && !counter.some(row=>row.setting===conflict.setting)) {
+          const row=db.prepare(`SELECT version,source,occurredAt,setting,projection FROM cognition_history
+            WHERE ${scope} AND topic=? AND choice='counter' AND setting=? AND version<? ORDER BY version DESC LIMIT 1`)
+            .get(...params,topic,conflict.setting,control?.revision??Number.MAX_SAFE_INTEGER);
+          if (row) counter[Math.max(0,counter.length-1)]=row;
+        }
+        const boundaries=boundaryRows.slice(0,habitPolicy.examples).map(habitExample);
+        const evidenceVersion=control ? control.revision-1 : latestEvidenceVersion;
+        const latestAt=Math.max(...evidence.map(e=>e.occurredAt));
+        const {state,decay}=habitDecision(params,topic,control,conflict,latestAt);
+        result.push({habitRef:habitKey,topic,policyVersion:habitPolicy.version,
+          revision:control?.revision ?? evidenceVersion,state,scope:key?'session':'personal',
+          applicability:{contexts:[...supportSettings],boundaries:boundaries.map(e=>e.context)},
+          decay,
+          stopConditions:['explicit-withdrawal','context-mismatch','constraint-present','safety-limit','evidence-decayed'],
+          evidence:{support:supports,counter:counter.map(habitExample),boundary:boundaries},automatic:false,
+          ...(control && {stoppedAt:control.stoppedAt}),
+          _session:key,_evidenceVersion:evidenceVersion});
+      }
+    }
+    return result;
+  }
+
+  function habits(c) {
+    return habitCandidates(c).map(({_session,_evidenceVersion,...habit})=>habit);
+  }
+
+  // Called by the world-owned rememberIntent transaction. The withdrawal is
+  // a control record only: source experiences and preference evidence remain.
+  function stopHabit(c,habitRef,receiptId) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    if (!id(habitRef) || !id(receiptId) || !readable(c,'context')) return false;
+    const candidate=habitCandidates(c).find(h=>h.habitRef===habitRef);
+    if (!candidate) return false;
+    const params=binding(c,candidate._session);
+    const priorReceipt=db.prepare(`SELECT habitKey FROM life_habit_controls WHERE worldInstanceId=? AND receiptId=?`)
+      .get(worldInstanceId,receiptId);
+    if (priorReceipt) return priorReceipt.habitKey===habitRef;
+    const old=db.prepare(`SELECT receiptId FROM life_habit_controls WHERE
+      worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=? AND habitKey=?`)
+      .get(...params,habitRef);
+    if (old) return old.receiptId===receiptId;
+    const clockValue=clock?.();
+    const stoppedAt=time(clockValue) ? clockValue : Math.max(0,...candidate.evidence.support.map(e=>e.occurredAt));
+    const recordedAt=now();
+    if (!time(stoppedAt) || !time(recordedAt)) return false;
+    const inserted=db.prepare(`INSERT INTO life_habit_controls(worldInstanceId,personaId,permissionVersion,session,
+      habitKey,revision,state,receiptId,stoppedAt,recordedAt) VALUES(?,?,?,?,?,?,'stopped',?,?,?)`)
+      .run(...params,habitRef,candidate._evidenceVersion+1,receiptId,stoppedAt,recordedAt);
+    return inserted.changes===1;
+  }
+
   function requireIngestedEvent(c, eventId, source, targetSubjectId) {
     const key = session(c);
     requireEvidence(key !== null);
@@ -726,7 +917,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
   }
 
   const microDream = () => ({status:'disabled'});
-  return Object.freeze({ingest,context,recall,microDream,recordRelation,clarifyRelation,relationView});
+  return Object.freeze({ingest,context,recall,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView});
 }
 
 // I06. The caller supplies the current, already resolved temporary reference.
@@ -744,10 +935,13 @@ export function personalIntentions(db) {
       db.prepare('INSERT INTO intent_scope VALUES(?,?)').run(intentId,c.sessionId??'');
       return;
     }
-    if (operation!==(keep?'revise':'withdraw') || !db.prepare(`UPDATE intentions
-      SET text=coalesce(?,text),active=?,revision=?,receiptId=? WHERE intentId=? AND revision=? AND active=1
+    const current=db.prepare('SELECT active FROM intentions WHERE intentId=?').get(intentId)?.active;
+    const allowed=keep ? ['revise',current===2?'resume':'suspend'] : ['withdraw'];
+    const next=!keep?0:operation==='revise'?current:operation==='suspend'?2:1;
+    if (![1,2].includes(current) || !allowed.includes(operation) || !db.prepare(`UPDATE intentions
+      SET text=coalesce(?,text),active=?,revision=?,receiptId=? WHERE intentId=? AND revision=? AND active=?
       AND personaId=? AND permissionVersion=? AND EXISTS(SELECT 1 FROM intent_scope WHERE intentId=? AND sessionId=?)`)
-      .run(text??null,+keep,revision,receiptId,intentId,revision-1,c.personaId,c.permissionVersion,intentId,c.sessionId??'').changes) {
+      .run(text??null,next,revision,receiptId,intentId,revision-1,current,c.personaId,c.permissionVersion,intentId,c.sessionId??'').changes) {
       throw Error('STALE_VERSION');
     }
   }

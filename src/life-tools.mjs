@@ -105,3 +105,48 @@ export function argumentsOf(raw) {
     return keys.length===count(parsed)?parsed:null;
   } catch {return null;}
 }
+
+// The original catalog and its digest remain available to existing identities.
+const edits = {
+  declineOpportunity:['opportunityRef'], suspend:['intentRef'], resume:['intentRef'], stopHabit:['habitRef'],
+  interpret:['sourceRef','text','polarity','dimension','uncertain'],
+  clarify:['sourceRef','text','polarity','dimension','priorRef'],
+  reviseCommitment:['commitmentRef','text','deadline'], withdrawCommitment:['commitmentRef'],
+};
+const extended = new Map([
+  ['viewPlan',object({timeWindow:window,pageRef:ref},['timeWindow'])],
+  ['rememberIntent',object({operation:action('create','revise','withdraw','commit',...Object.keys(edits)),
+    text,intentRef:ref,opportunityRef:ref,habitRef:ref,priorRef:ref,sourceRef:ref,commitmentRef:ref,
+    polarity:action('positive','neutral','negative'),dimension:action('familiarity','trust','warmth','caution'),
+    uncertain:{type:'boolean',enum:[true,false]},deadline:int(1,Number.MAX_SAFE_INTEGER),
+    action:action('say','read','put'),itemRef:ref,destinationRef:ref},['operation'])],
+  ...['say','put','changePlan','read'].map(name=>{
+    const base=personaSchemas.get(name)??sceneSchemas.get(name);
+    return [name,object({...base.properties,commitmentRef:ref,...(name==='read'?{choice:action('voluntary')}:{})},base.required)];
+  }),
+]);
+const extendedHelp = {
+  viewPlan:'View your own plans in a UTC window. For another page reuse timeWindow with a returned pageRef in this turn. A stale commitment still reserves its slot until you explicitly cancel the plan.',
+  rememberIntent:`${explanations.rememberIntent} suspend/resume: intentRef. stopHabit: habitRef. declineOpportunity: opportunityRef. commit: sourceRef from personal interaction, text, deadline (UTC world seconds), action (say to source peer, read + itemRef, put + itemRef + destinationRef). reviseCommitment: commitmentRef, text, deadline. withdrawCommitment: commitmentRef. interpret: sourceRef, text, dimension, polarity, uncertain. clarify: new sourceRef, priorRef, text, dimension, polarity.`,
+  changePlan:'add: goalRef (adjacent destination, known route, or intention reminder) and timeWindow. A route authorizes both listed moves. Optional commitmentRef links a goal without fulfilling it. reschedule: itemRef and timeWindow. cancel: itemRef.',
+  read:'Begin reading. Only specify choice=voluntary for a free selection. For an obligation use commitmentRef instead.',
+  say:'Speak here. To act on a commitment specify commitmentRef and the visible peer targetRef.',
+  put:'Put a held object at destinationRef. Use commitmentRef only for the specified object and storage.',
+};
+export function lifeV2Definition(name) {
+  return extended.has(name) ? {name,description:extendedHelp[name],parameters:structuredClone(extended.get(name))} : toolDefinition(name);
+}
+export function validV2(name,args) {
+  if (validArgs(name,args)) return true;
+  if (!extended.has(name) || !conforms(args,extended.get(name))) return false;
+  if (name==='rememberIntent') {
+    const fields=args.operation==='commit' ? ['sourceRef','text','deadline','action',
+      ...(args.action==='say'?[]:['itemRef']),...(args.action==='put'?['destinationRef']:[])] :
+      Object.hasOwn(edits,args.operation) && edits[args.operation];
+    return !!fields && Object.keys(args).length===fields.length+1 && fields.every(k=>Object.hasOwn(args,k));
+  }
+  if (name==='viewPlan') return args.timeWindow.startAt<args.timeWindow.endAt;
+  const {choice,commitmentRef,...base}=args;
+  if ((choice && commitmentRef) || (name==='say' && !args.targetRef) || (name==='changePlan' && args.operation==='cancel')) return false;
+  return validArgs(name,base);
+}

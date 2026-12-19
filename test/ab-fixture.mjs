@@ -40,9 +40,10 @@ function setup(t,options={}) {
   const add=id=>send('create',create(id));
   const say=(room,text,mention=null)=>send('message',{room,text,mention});
   const wait=(s=6)=>ms+=s*1000;
-  const pulse=()=>api.pulse();
-  const restart=async()=>{
+  const pulse=(autonomy=true)=>api.pulse(autonomy);
+  const restart=async(downtime=0)=>{
     await api.close();
+    if (downtime) wait(downtime);
     if (options.bili) args.adapters={bilibili:companionBilibili({worldInstanceId:'seaside-town-1',folder:dir,now:args.clock,...options.bili})};
     api=openTown(args);
   };

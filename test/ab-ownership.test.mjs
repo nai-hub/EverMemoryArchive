@@ -8,11 +8,15 @@ import {setup,settings,tool,sdk,data,result} from './ab-fixture.mjs';
 // files implement one consistency domain. An isolated restore never runs live.
 const writers={
   cleanup:'cleanup_failures',
-  cognition:'cognition_history intent_scope intentions relationship_evidence',
+  'town-upgrade':'town_feature_upgrades',
+  cognition:'cognition_continuity life_habit_controls cognition_history intent_scope intentions relationship_evidence',
   core:'native_calls social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
   delivery:'delivery_claim delivery_filter experiences fact_scope facts inbox outbox',
   gate:'gate_attempt gate_control gate_handoff gate_model',
-  material:'mat_body_dimension_registry mat_body_dimensions mat_body_place_history mat_place_temperatures mat_activities mat_blackouts mat_bodies mat_cursors mat_effects mat_environment mat_grants mat_items mat_lights mat_pages world_items',
+  'personal-goals':'commitments commitment_actions commitment_effects personal_interpretations',
+  'life-opportunities':'life_dispatch life_opportunities life_opportunity_sources life_body_observations life_opportunity_outcomes',
+  'plan-routes':'plan_route_observations plan_route_legs',
+  material:'mat_choices mat_body_dimension_registry mat_body_dimensions mat_body_place_history mat_place_temperatures mat_activities mat_blackouts mat_bodies mat_cursors mat_effects mat_environment mat_grants mat_items mat_lights mat_pages world_items',
   'plan-schedule':'schedule_index reminder_cursor due_dispatch reconsider reminder_attempts',
   planning:'appointments calendars plan_authority plan_outcomes plan_receipts',
   runtime:'tool_migrations turn_tool_sets consumption people scope_proof stimuli turns wake_scope',

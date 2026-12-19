@@ -30,7 +30,7 @@ async function town(t,{pairs=[['aa','bb',1500]],onEnd,start=true}={}) {
       WHEN NEW.kind='activity.ended' AND g06_fault(NEW.occurredAt)
       BEGIN SELECT RAISE(ABORT,'G06 injected write failure'); END`);
   }};
-  const f=setup(t,{clock:()=>tick*1000,connections});
+  const f=setup(t,{budgetMode:'enforced',clock:()=>tick*1000,connections});
   f.at=at=>{tick=at;};
   f.all=(q,...params)=>f.db.prepare(q).all(...params);
   for (const [a,b,endAt] of pairs) {

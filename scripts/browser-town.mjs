@@ -112,7 +112,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#budget-form,#usage,#budget-preview,#pending,#chat-budget,#ledger-panel,#ledger-query,#growth-panel,#channels,.role-bar,.models,#card-list,.bubble,.save-row,.setting-menu')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#channels,.role-bar,.models,#card-list,.bubble,.save-row,.setting-menu')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -268,7 +268,17 @@ async function exercise(page,{origin},width) {
 
   await tab('world');
   await page.waitForSelector('.marker');
-  await click('#list-tab'); await click('#entities button'); await click('#map-tab');
+  await click('#list-tab');
+  await click('#entities button:has-text("小厨房")');
+  const kitchen = page.locator('#entities .entity').filter({hasText:'小厨房'});
+  for (const selector of [kitchen,page.locator('#detail')]) {
+    const visible = await selector.textContent();
+    for (const name of ['朝海的窗','木柜','玻璃水壶','白杯','蟹肉饭团']) assert.ok(visible.includes(name),name);
+    assert.doesNotMatch(visible,/蓝杯/);
+    assert.match(visible,/已关闭/); assert.match(visible,/水量 2\/4 份/); assert.match(visible,/水量 0\/1 份/);
+  }
+  await screenshot('entities');
+  await click('#map-tab');
   if (await page.isEnabled('#follow')) await page.check('#follow');
   const buildKeys = ['name','placeId','kind','texture'];
   await click('#build');
@@ -293,6 +303,9 @@ async function exercise(page,{origin},width) {
   await click('.marker:has-text("山海图书馆")');
   assert.match(await page.textContent('#detail'),/春日来信/);
   await screenshot('world');
+  await click('#list-tab');
+  assert.match(await page.textContent('#entities'),/纸风车/);
+  await click('#map-tab');
 
   // Separate projection fixtures exercise older content without asking anyone to publish.
   const reads = writes().length;
@@ -383,7 +396,7 @@ async function exercise(page,{origin},width) {
   await page.unroute(stateRoute);await refresh();
   // Exercise the sensitive flows against in-memory projections only. No platform request leaves the page.
   async function verifyPanels() {
-    assert.equal(await page.locator('#categories button').count(),8);
+    assert.equal(await page.locator('#categories button').count(),7);
     assert.equal(await page.locator('#role-list .avatar').count(),2);
     await category('town'); await screenshot('town-management');
     await category('status'); await screenshot('runtime');
@@ -505,18 +518,13 @@ async function exercise(page,{origin},width) {
     await category('profile'); assert.equal(await page.locator('input[type=password]').count(),0);
     assert.equal(await page.evaluate(() => localStorage.length+sessionStorage.length),0);
     assert.equal(await page.locator('.login-qr').count(),0);
-    await verifyLedger(fixture,projection);
+    await verifyLedger(fixture);
     assert.equal(bodies('channel').length,channelCount+3);
     for (const path of ['connection','channel','qr','state']) await page.unroute(base+path);
     await refresh();
   }
-  async function verifyLedger(fixture,projection) {
+  async function verifyLedger(fixture) {
     const owner = fixture.people[0];
-    Object.assign(owner.settings,{legacyBudget:true,sharedLimit:60,sharedBudget:1,monthlyLimit:200,monthlyBudget:5,monthlyLeisure:1});
-    await page.route(base+'budget',route => {
-      owner.settings.legacyBudget = false;
-      return projection(route);
-    },{times:1});
     const historyModel = 'fixture/archive-model';
     let release;
     const wait = new Promise(resolve => { release = resolve; });
@@ -528,14 +536,12 @@ async function exercise(page,{origin},width) {
       const items = [{at,kind:kind === 'base' ? 'base' : 'leisure',model:model || historyModel,cost:0.001,state:'settled'}];
       await route.fulfill({json:{items,models:[historyModel,flash],more:!before,next:before ? 0 : 73}});
     });
-    await refresh(); await category('usage');
+    await refresh(); await category('models');
+    assert.equal(await page.locator('#categories [aria-controls="usage-panel"],#budget-form,#save-budget').count(),0);
+    assert.equal(bodies('budget').length,0);
+    await click('#ledger-panel summary');
     await page.waitForSelector('#ledger .record');
-    assert.match(await page.textContent('#legacy-budget'),/合并日限.*月限尚未启用/);
-    assert.ok(await page.isVisible('#legacy-budget'));
-    assert.match(await page.textContent('#shared-notice'),/60 次.*高级设置.*清空/);
-    assert.ok(await page.isEnabled('#save-budget'));
-    await command('#save-budget','budget',['id','limit','budget','leisure','monthlyLimit','monthlyBudget','monthlyLeisure','enabled','hardBudget','rate','taskBudget','sharedBudget','sharedLimit']);
-    assert.ok(await page.isHidden('#legacy-budget'));
+    assert.match(await page.textContent('#ledger-owner'),/lin_01/);
     const prior = writes().length;
     await select('ledger-filter','leisure'); await select('ledger-model',historyModel);
     await fill('ledger-from','2025-01-02'); await fill('ledger-to','2025-01-01');
@@ -544,7 +550,7 @@ async function exercise(page,{origin},width) {
     await page.waitForSelector('#ledger .record');
     const filters = {id:owner.id,kind:'leisure',model:historyModel,from:'2025-01-02',to:'2025-01-02',version:fixture.version};
     assert.deepEqual(bodies('ledger').at(-1),{...filters,before:0});
-    assert.match(await page.textContent('#ledger'),/2025-01-02 23:59/);
+    assert.match(await page.textContent('#ledger'),/自主活动.*2025-01-02 23:59/s);
     await click('#ledger-next'); await page.waitForSelector('#ledger .record');
     assert.deepEqual(bodies('ledger').at(-1),{...filters,before:73});
     assert.match(await page.textContent('#ledger'),/2025-01-02 00:59/);
@@ -559,6 +565,7 @@ async function exercise(page,{origin},width) {
     assert.equal(await page.locator('#ledger .record').count(),0);
     assert.doesNotMatch(await page.textContent('#ledger-model'),/archive-model/);
     assert.equal(writes().length,prior);
+    await click('#ledger-panel summary');
     await category('profile'); await select('person','lin_01');
     await page.unroute(base+'ledger');
   }
@@ -594,40 +601,6 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.isVisible('#training'),false);
   await fill('name','林小溪');
   await command('#save-person','profile',['id','name','address','avatar']);
-  await category('usage');
-  await click('#advanced summary');
-  await fill('rate','7.25');
-  await fill('budget','0.895056');
-  await fill('monthlyBudget','29'); await fill('monthlyLeisure','7.25');
-  await fill('leisure','0.29'); await fill('limit','60'); await fill('monthlyLimit','500');
-  await fill('taskBudget',''); await fill('sharedBudget',''); await fill('sharedLimit','');
-  await page.check('#hardBudget'); await page.check('#enabled');
-  await fill('rate','8'); assert.equal(await page.inputValue('#budget'),'0.987648');
-  await fill('rate','7.25');
-  await select('person','yu_02'); await select('person','lin_01');
-  assert.equal(await page.inputValue('#budget'),'0.895056');
-  await page.focus('#budget');
-  const automatic = response('state');
-  assert.equal((await automatic).status(),200);
-  assert.equal(await page.evaluate(() => document.activeElement.id),'budget');
-  const budgetKeys = ['id','limit','budget','leisure','monthlyLimit','monthlyBudget','monthlyLeisure','enabled','hardBudget','rate','taskBudget','sharedBudget','sharedLimit'];
-  const budget = await command('#save-budget','budget',budgetKeys);
-  assert.equal(budget.b.budget,0.123456); assert.equal(budget.b.monthlyBudget,4);
-  assert.equal(budget.b.leisure,0.04); assert.equal(budget.b.monthlyLeisure,1);
-  assert.equal(budget.b.sharedBudget,null); assert.equal(budget.b.sharedLimit,null); assert.equal(budget.b.taskBudget,null);
-  // Blank optional ceilings and explicit zero must remain distinct on the wire.
-  await fill('taskBudget','0'); await fill('sharedLimit','0'); await fill('sharedBudget','0');
-  await fill('monthlyLimit','0'); await page.uncheck('#hardBudget'); await page.uncheck('#enabled');
-  const zero = await command('#save-budget','budget',budgetKeys);
-  for (const key of ['taskBudget','sharedLimit','sharedBudget','monthlyLimit']) assert.equal(zero.b[key],0);
-  assert.equal(zero.b.hardBudget,false); assert.equal(zero.b.enabled,false);
-  assert.equal(zero.b.budget,budget.b.budget);
-  await fill('taskBudget',''); await fill('sharedLimit',''); await fill('sharedBudget','');
-  await fill('monthlyLimit','500'); await page.check('#hardBudget'); await page.check('#enabled');
-  const restoredBudget = await command('#save-budget','budget',budgetKeys);
-  for (const key of budgetKeys) assert.equal(restoredBudget.b[key],budget.b[key]);
-  await click('#advanced summary');
-  await screenshot('budget');
   await category('models');
   assert.equal(await page.inputValue('#chatModel'),flash);
   assert.equal(await page.inputValue('#lifeModel'),flash);
@@ -638,7 +611,7 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.inputValue('#chatModel'),flash);
   await select('person','lin_01');
   assert.equal(await page.inputValue('#thinking'),'high');
-  const keys = ['id','limit','budget','leisure','sharing','thinking','chatModel','lifeModel'];
+  const keys = ['id','sharing','thinking','chatModel','lifeModel'];
   await page.route(base+'settings',route => route.fulfill({status:409,json:{error:'STALE_VERSION'}}),{times:1});
   await click('#save-settings');
   await page.waitForSelector('#limits-conflict button:enabled');
@@ -647,28 +620,22 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.inputValue('#thinking'),'high');
   await click('#limits-conflict button');
   const saved = await command('#save-settings','settings',keys);
-  assert.equal(saved.b.id,'lin_01'); assert.equal(saved.b.budget,0.123456); assert.equal(saved.b.sharing,true);
+  assert.equal(saved.b.id,'lin_01'); assert.equal(saved.b.sharing,true);
   assert.equal(saved.b.chatModel,pro); assert.equal(saved.b.lifeModel,flash);
-  const proModel = saved.result.models.find(m => m.id === pro), flashModel = saved.result.models.find(m => m.id === flash);
-  for (const [id,m] of [['chat-cost',proModel],['life-cost',flashModel]]) {
-    assert.equal(m.dynamic,true);
-    const cost = await page.textContent('#'+id);
-    assert.match(cost,/输出起始预留.*动态核算/);
-    assert.ok(cost.includes(`$${m.reservation.toFixed(6)}`));
-  }
+  assert.match(await page.textContent('#chat-cost'),/聊天.*实际用量计费/);
+  assert.match(await page.textContent('#life-cost'),/自主活动.*实际用量计费/);
+  assert.equal(await page.locator('#categories [aria-controls="usage-panel"],#budget-form,#save-budget').count(),0);
+  assert.equal(bodies('budget').length,0);
   await screenshot('settings');
-  await category('usage');
-  const usage = await page.textContent('#usage');
-  assert.match(usage,/聊天.*动态核算.*日常行动.*动态核算/s);
-  assert.doesNotMatch(usage,/每次预留|个人余额不足/);
-  for (const m of [proModel,flashModel]) assert.ok(usage.includes(`$${m.reservation.toFixed(6)}`));
+  await click('#ledger-panel summary');
+  await page.waitForSelector('#ledger .record,#ledger .empty');
   await select('ledger-filter','leisure');
   await page.waitForSelector('#ledger .record,#ledger .empty');
-  assert.doesNotMatch(await page.textContent('#ledger'),/基础费用/);
+  assert.doesNotMatch(await page.textContent('#ledger'),/聊天/);
   await select('ledger-filter','all');
   await page.waitForSelector('#ledger .record,#ledger .empty');
-  await click('#advanced summary');
   await screenshot('ledger');
+  await click('#ledger-panel summary');
   await category('export');
   await screenshot('export');
   const [download]=await Promise.all([page.waitForEvent('download'),click('#export-data')]);
@@ -737,113 +704,61 @@ async function exercise(page,{origin},width) {
 
   await tab('chat');
   // Simulate the I04 projections independently of provider pricing and the current UTC bucket.
-  async function verifyBudget(fixture) {
-    const [owner,other] = fixture.people, when = 1751396400;
+  async function verifyCosts(fixture) {
+    const [owner] = fixture.people, when = 1751396400;
     fixture.available = true;
-    fixture.unknown = 3;
-    fixture.shared = {remaining:0.04,spent:0.16,attemptsLeft:0,attempts:5,pending:0.07};
-    fixture.models = fixture.models.map(m => ({...m,reservation:0.01,dynamic:true}));
-    for (const p of fixture.people) Object.assign(p.settings,{rate:1,sharedLimit:5,sharedBudget:0.2});
-    Object.assign(owner.settings,{chatModel:pro,lifeModel:flash,legacyBudget:false,enabled:true,hardBudget:true,
-      limit:3,monthlyLimit:7,budget:0.12,monthlyBudget:0.23,leisure:0.04,monthlyLeisure:0.1,taskBudget:0.09});
-    Object.assign(owner.usage,{attempts:3,monthAttempts:7,spent:0.07,month:0.2,reserved:0.05,monthReserved:0.05,
-      base:0.1,monthBase:0.2,leisure:0.02,monthLeisure:0.05,unknown:2,pending:0.05,quotes:{}});
-    Object.assign(other.usage,{unknown:1,pending:0.02,quotes:{}});
-    const quote = {model:pro,amount:0.08,taskUsed:0.03,denied:true,at:when};
+    fixture.unknown = 2;
+    fixture.shared = {attempts:5,spent:0.16,month:0.2,monthReserved:0.05,pending:0.07};
+    for (const role of fixture.people) {
+      role.settings = {
+        thinking:role.settings.thinking,
+        sharing:role.settings.sharing,
+        chatModel:role.settings.chatModel,
+        lifeModel:role.settings.lifeModel,
+      };
+    }
     const project = route => route.fulfill({json:fixture});
     await page.route(stateRoute,project);
     await page.route(base+'ledger',route => route.fulfill({json:{models:[pro],more:false,next:0,items:[
       {at:when,kind:'base',state:'unknown',cost:0.03,model:pro},
-      {at:when,kind:'base',state:'settled',cost:0.01,model:pro},
+      {at:when,kind:'leisure',state:'settled',cost:0.01,model:flash},
     ]}}));
     await refresh();
     assert.ok(await page.isEnabled('#draft'));
-    assert.doesNotMatch(await page.textContent('#chat-hint'),/暂停/);
-    assert.match(await page.textContent('#chat-hint'),/林小溪.*2 笔待核对.*¥0.05/);
-    await fill('draft','这次为什么没有回复？');
-    assert.ok(await page.isEnabled('#send'));
-    await page.route(base+'message',route => {
-      owner.usage.quotes = {base:quote,leisure:{...quote,model:flash,taskUsed:0,amount:0.06}};
-      fixture.messages.push({seq:1+Math.max(0,...fixture.messages.map(m => m.seq)),sender:null,room:owner.session,
-        at:when,status:'BUDGET_DENIED',text:route.request().postDataJSON().text});
-      return project(route);
-    },{times:1});
-    await command('#send','message',['room','text','mention']);
-    await page.waitForSelector('#chat-budget:visible');
-    const reason = await page.textContent('#chat-reason');
-    assert.match(reason,/林小溪 · lin_01.*聊天预算被拒.*需预留 ¥0.08（\$0.080000）.*此前已占 ¥0.03.*未扣款/);
-    for (const [key,gap] of [['单任务上限','02'],['全镇每日预算','04'],['每日基础预算','06'],['每月基础预算','05']]) {
-      assert.ok(reason.includes(`${key}差 ¥0.${gap}（$0.${gap}0000）`),reason);
+    assert.doesNotMatch(await page.textContent('#chat-hint'),/暂停|上限|额度/);
+    await tab('settings'); await category('models');
+    assert.equal(await page.locator('#categories [aria-controls="usage-panel"],#budget-form,#save-budget,#open-budget,#chat-budget').count(),0);
+    assert.doesNotMatch(await page.textContent('.setting-menu'),/预算|额度/);
+    assert.match(await page.textContent('#cost-observer'),/未设置用户费用或次数上限.*聊天与自主活动可能持续产生实际费用/s);
+    const summary = await page.textContent('#cost-summary');
+    for (const [label,value] of [['今日已结算','$0.160000'],['本月已结算','$0.200000'],['本月预留占用','$0.050000'],['待核对占用','$0.070000']]) {
+      assert.ok(summary.includes(label) && summary.includes(value),summary);
     }
-    for (const scope of ['个人每日','个人每月','全镇每日']) assert.ok(reason.includes(`${scope}次数差 1 次`));
-    assert.ok(await page.locator('#open-budget').evaluate(button => {
-      const box = button.getBoundingClientRect(), scroll = button.closest('#scroll').getBoundingClientRect();
-      const title = document.querySelector('#chat-reason strong').getBoundingClientRect();
-      return title.top >= scroll.top && box.top >= scroll.top && box.bottom <= scroll.bottom;
-    }));
-    await screenshot('chat-budget-denied');
-    await click('#open-budget');
+    assert.match(await page.textContent('#cost-note'),/5 次模型尝试.*2 笔待核对.*预留与待核对占用不是已结算费用/);
+    await click('#ledger-panel summary');
     await page.waitForSelector('#ledger .record');
-    assert.match(await page.textContent('#budget-owner'),/林小溪 · lin_01/);
-    assert.match(await page.textContent('#budget-rate'),/1 美元 = 1 元人民币.*1∶1/);
-    assert.match(await page.textContent('#pending'),/3 笔.*¥0.07.*lin_01.*2 笔.*¥0.05.*yu_02.*1 笔.*¥0.02.*尚未确认扣款/);
-    assert.match(await page.textContent('#usage'),/每日零用钱差 ¥0.04.*每月零用钱差 ¥0.01.*剩余金额 ¥0.04/s);
-    assert.match(await page.textContent('#ledger'),/待核对预留 ¥0.03（\$0.030000）.*尚未确认扣款.*已结算实际费用 ¥0.01/);
-    await screenshot('budget-pending');
-    const before = writes().length;
-    await click('#advanced summary');
-    await fill('rate','7.25');
-    assert.match(await page.textContent('#budget-preview'),/保存后试算.*每日基础预算差 ¥0.435（\$0.060000）/s);
-    assert.match(await page.textContent('#usage'),/每日基础预算差 ¥0.06/);
-    assert.match(await page.textContent('#ledger'),/预留 ¥0.03/);
-    await fill('budget','1.305'); await fill('monthlyBudget','2.03'); await fill('taskBudget','0.7975');
-    await fill('limit','4'); await fill('monthlyLimit','8'); await fill('sharedLimit','6'); await fill('sharedBudget','1.74');
-    assert.match(await page.textContent('#budget-preview'),/当前可见额度无差额/);
-    assert.doesNotMatch(await page.textContent('#budget-preview'),/次数差|基础预算差|全镇每日预算差|单任务上限差/);
-    await fill('budget','1.30499275');
-    assert.match(await page.textContent('#budget-preview'),/每日基础预算差 ¥0.00000725（\$0.000001）/);
-    await page.uncheck('#hardBudget');
-    assert.match(await page.textContent('#budget-preview'),/基础预算差.*仅预警/);
-    await screenshot('budget-draft');
-    await fill('monthlyBudget','');
-    assert.match(await page.textContent('#budget-preview'),/补全有效数值/);
-    await click('#reset-budget'); await click('#advanced summary');
-    assert.ok(await page.isHidden('#budget-preview'));
-    await category('models');
-    assert.ok(await page.isEnabled('#chatModel'));
+    const detail = await page.textContent('#ledger');
+    assert.match(detail,/聊天.*待核对.*待核对占用 \$0.030000.*尚未确认结算/s);
+    assert.match(detail,/自主活动.*已结算.*实际费用 \$0.010000/s);
+    assert.doesNotMatch(detail,/待核对占用 \$0.030000[^]*实际费用 \$0.030000/);
+    const previousBudgetPosts = bodies('budget').length;
+    await page.route(base+'settings',route => {
+      const body = route.request().postDataJSON();
+      owner.settings = {thinking:body.thinking,sharing:body.sharing,chatModel:body.chatModel,lifeModel:body.lifeModel};
+      fixture.version += 1;
+      return route.fulfill({json:{...fixture,receiptId:'synthetic-settings-receipt'}});
+    },{times:1});
     await select('chatModel',flash);
-    assert.ok(await page.isEnabled('#save-settings'));
-    assert.doesNotMatch(await page.textContent('#chat-cost'),/最近一轮/);
-    await select('person',other.id); await tab('chat');
-    assert.ok(await page.isHidden('#chat-budget'));
-    assert.ok(await page.isEnabled('#draft'));
-    await select('person',owner.id);
-    owner.usage.quotes.base = {...quote,at:when-1};
-    await refresh();
-    assert.match(await page.textContent('#chat-reason'),/没有对应的预留明细/);
-    assert.doesNotMatch(await page.textContent('#chat-reason'),/¥|\$/);
-    assert.match(await page.textContent('#chat-reason'),/个人每月次数差 1 次/);
-    delete owner.usage.quotes;
-    delete owner.usage.pending;
-    delete fixture.shared.pending;
-    fixture.models.forEach(m => { delete m.dynamic; });
-    await refresh(); await click('#open-budget');
-    assert.match(await page.textContent('#pending'),/持有 金额未提供.*lin_01.*金额未提供/);
-    assert.match(await page.textContent('#usage'),/每次预留 ¥0.01/);
-    fixture.messages.pop();
-    fixture.models.forEach(m => { m.dynamic = true; });
-    owner.usage.quotes = {base:{...quote,denied:false}};
-    Object.assign(owner.settings,{limit:4,monthlyLimit:8,sharedLimit:6});
-    fixture.shared.attemptsLeft = 1;
-    await refresh();
-    assert.match(await page.textContent('#usage'),/历史预留不代表扣款/);
-    assert.equal(await page.locator('#usage .warning').count(),0);
-    assert.equal(writes().length,before);
+    const changed = await command('#save-settings','settings',['id','sharing','thinking','chatModel','lifeModel']);
+    assert.deepEqual(Object.keys(changed.b).sort(),['chatModel','id','lifeModel','requestId','sharing','thinking','version'].sort());
+    assert.deepEqual(Object.keys(changed.result.people[0].settings).sort(),['chatModel','lifeModel','sharing','thinking']);
+    assert.equal(bodies('budget').length,previousBudgetPosts);
+    await screenshot('cost-observer');
     await checkFetches();
-    await page.unroute(stateRoute); await page.unroute(base+'ledger');
+    await page.unroute(stateRoute); await page.unroute(base+'ledger'); await page.unroute(base+'settings');
     await page.reload(); await entered();
   }
-  await verifyBudget(structuredClone(retained.result));
+  await verifyCosts(structuredClone(retained.result));
   await fill('draft','断线草稿');
   await page.route(stateRoute,route => route.abort(),{times:1});
   await click('#refresh');
@@ -878,8 +793,8 @@ async function exercise(page,{origin},width) {
   await page.route(stateRoute,route => route.fulfill({status:401,body:''}),{times:1});
   await click('#refresh');
   await retryAfter(401);
-  await tab('settings'); await category('usage');
-  assert.equal(await page.inputValue('#budget'),'0.895056');
+  await tab('settings'); await category('models');
+  assert.equal(await page.locator('#categories [aria-controls="usage-panel"],#budget-form').count(),0);
   assert.equal(await page.isChecked('#sharing'),true);
   await tab('world');
   await page.waitForSelector('.marker:has-text("木屋")');
@@ -888,8 +803,8 @@ async function exercise(page,{origin},width) {
   await retryAfter(403);
 
   await page.route(base+'ledger',route => route.fulfill({status:403,json:{error:'FORBIDDEN'}}),{times:1});
-  await tab('settings');
-  if (await page.isVisible('#categories [aria-controls="usage-panel"][aria-pressed=false]')) await category('usage');
+  await tab('settings'); await category('models');
+  if (!(await page.locator('#ledger-panel').evaluate(details => details.open))) await click('#ledger-panel summary');
   await retryAfter(403);
 
   // Simulate a bfcache restore. The cached view must be empty before revalidation.
@@ -904,20 +819,12 @@ async function exercise(page,{origin},width) {
   assert.equal(writes().length,beforeLock);
 
   // Losing access mid-submit must also release the inert UI and discard the edit.
-  await tab('settings'); await category('usage');
-  await fill('budget','0.222222');
-  await page.route(base+'budget',route => route.fulfill({status:403,body:''}),{times:1});
-  await click('#save-budget');
-  await retryAfter(403);
-  await tab('settings'); await category('usage');
-  assert.equal(await page.inputValue('#budget'),'0.895056');
-  assert.equal(writes().length,beforeLock+1);
-  await category('models'); await page.uncheck('#sharing');
+  await tab('settings'); await category('models'); await page.uncheck('#sharing');
   await page.route(base+'settings',route => route.fulfill({status:403,body:''}),{times:1});
   await click('#save-settings'); await retryAfter(403);
   await tab('settings'); await category('models');
   assert.equal(await page.isChecked('#sharing'),true);
-  assert.equal(writes().length,beforeLock+2);
+  assert.equal(writes().length,beforeLock+1);
 
   // A template alone is sufficient, including the avatar. Reuse suggests a free identifier.
   await click('#add'); await chooseCard('aoi_rei');

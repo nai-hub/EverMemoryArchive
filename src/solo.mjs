@@ -142,7 +142,7 @@ export function openSolo({file,projectId,card,world,pair,sdk,generate,clock=Date
     const scene={place:name,items:names('SELECT name FROM world_items WHERE place=? ORDER BY id',place),
       inventory:names('SELECT name FROM world_items WHERE holder=? ORDER BY id',personaId),
       neighbors:names('SELECT name FROM world_edges JOIN world_places ON id=dst WHERE src=? ORDER BY id',place)};
-    const life=core.life({worldInstanceId,personaId,permissionVersion:1,runtimeGeneration:1,turnId:'view',leaseId:'none',rootEventId:'none',expiresAt:0});
+    const life=core.life({worldInstanceId,personaId,sessionId:privateSession,bindingVersion:1,privateLifeRecall:true,permissionVersion:1,runtimeGeneration:1,turnId:'view',leaseId:'none',rootEventId:'none',expiresAt:0});
     const activity=life.activity && (({action,status,progress,total,text})=>({action,status,progress,total,...(text&&{text})}))(life.activity);
     const plans=scoped(rows(`SELECT t.turnId,itemId,planId,a.revision,startAt,endAt,a.state,goal FROM appointments a JOIN calendars USING(planId)
       JOIN turns t ON t.turnId=a.turnId JOIN wake_scope w USING(wakeId) JOIN scope_proof s USING(wakeId)

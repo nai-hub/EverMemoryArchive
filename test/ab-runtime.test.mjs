@@ -398,7 +398,7 @@ for (const [tick,h,expected] of [[7000,199,'completed'],[7000,201,'stale'],[7600
 }
 
 test('G01 W11 one I04 attempt keeps the observation after continuation denial',async t=>{
-  const f=setup(t);
+  const f=setup(t,{budgetMode:'enforced'});
   await f.say(await resident(f,{limit:1}),'test');
   f.reply.push(()=>tool('observe'));
   assert.equal(await f.pulse(),'BUDGET_DENIED');
@@ -427,11 +427,11 @@ async function interrupt(f,point) {
   assert.equal(f.requests.length,1);
   assert.equal(count(f,'gate_handoff'),1);
 }
-function recoveryFixture(t,adapters={}) {
+function recoveryFixture(t,adapters={},budgetMode='observe') {
   let sent=0;
   const qq={worldId:'fixture-qq',exclusiveSender:true,authorize:()=>true,verify:event=>event,
     control:()=>({status:'DISCONNECTED'}),send:()=>{sent++;}};
-  const f=setup(t,{adapters:{...adapters,qq}});
+  const f=setup(t,{budgetMode,adapters:{...adapters,qq}});
   const snapshot=()=>({calls:f.requests.length,handoffs:count(f,'gate_handoff'),attempts:count(f,'gate_attempt'),
     sent,outbox:count(f,'town_channel_outbox'),messages:count(f,'town_messages'),turns:count(f,'turns'),
     receipts:count(f,'world_calls'),effects:count(f,'world_effects'),facts:count(f,'facts'),position:position(f),
@@ -506,7 +506,7 @@ for (const mode of ['valid','revoked','expired','missing','digest mismatch','rec
 
 const note={operation:'create',kind:'diary',title:'test',text:'synthetic',audience:'self'};
 for (const committed of [false,true]) test(`G05 I05 conversation transaction, commit=${committed}`,async t=>{
-  const f=recoveryFixture(t);
+  const f=recoveryFixture(t,{},'enforced');
   // The committed case stops at finish, after the tool succeeded. Keep its
   // separate, ordinary continuation out of this interruption fixture.
   await f.say(await resident(f,committed?{limit:1}:{}),'test');

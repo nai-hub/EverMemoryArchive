@@ -1,8 +1,9 @@
-import {statSync} from 'node:fs';
+import {join} from 'node:path';
+import {statSync,readFileSync} from 'node:fs';
 import {characterCards} from './cards.mjs';
 import {avatar} from './engine/town-identity.mjs';
 import {generatePenguin,listPenguinModels} from './engine/penguin.mjs';
-import {acquireWriter} from './engine/town-maintenance.mjs';
+import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
 import {hostConnections} from './engine/town-connections.mjs';
@@ -58,7 +59,15 @@ async function start(sdk,qqAccess,signal) {
   let api;
   try {
     signal?.throwIfAborted();
-    api=openTown({...archive,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
+    const request=join(folder,'seaside-life-054.json');
+    let upgradeApproval;
+    if (exists(request)) {
+      if (privateFile(request).size>512) throw Error('INVALID_UPGRADE');
+      const {approval,expires}=JSON.parse(readFileSync(request,'utf8'));
+      if (Number.isSafeInteger(expires) && expires>Date.now() && expires<=Date.now()+300000 && /^[a-f0-9]{64}$/.test(approval))
+        upgradeApproval=approval;
+    }
+    api=openTown({...archive,upgradeApproval,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
       cards:characterCards(sdk,avatar,root),models,refreshModels,connections,companion:{plugin,access},
       adapters:{bilibili:companionBilibili({folder,worldInstanceId,connections})},
       generate:request=>generatePenguin({...options,...request})});

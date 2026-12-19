@@ -1,8 +1,9 @@
 import {createHash} from 'node:crypto';
 
-import {toolDefinition} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition} from './life-tools.mjs';
 import {tools as conversation,idleNotebook} from './conversation-tools.mjs';
 
+export const lifeCatalogVersion = 'ema-tools/2';
 export const toolCatalogVersion = 'ema-tools/1';
 
 const legacyTownTools = ['observe','inspect','move','take','put','read','eat','drink','rest','sleep','controlActivity',
@@ -47,6 +48,18 @@ const allEntries=[...entries.values()].sort((a,b)=>a.name<b.name?-1:a.name>b.nam
 const catalogDigests=Object.freeze(Object.fromEntries(['persona','world_agent'].map(subjectKind=>[subjectKind,
   hash([toolCatalogVersion,...allEntries.filter(e=>e.subjectKind===subjectKind)])])));
 
+const lifeEntries=new Map(allEntries.filter(e=>e.subjectKind==='persona').map(e=>{
+  const d=lifeV2Definition(e.name);
+  if (!d || stable(d)===stable(e.definitions[0])) return [e.name,e];
+  if (!boundedSchema(d.parameters)) throw Error('INVALID_TOOL_CATALOG');
+  return [e.name,freeze({...e,version:'2',definitions:[d]})];
+}));
+const lifeDigest=hash([lifeCatalogVersion,...lifeEntries.values()]);
+// Preserve the exact 0.5.3 contract for identities already pinned to it.
+const originalLife=new Map(lifeEntries);
+originalLife.set('viewPlan',entries.get('viewPlan'));
+const originalLifeDigest=hash([lifeCatalogVersion,...originalLife.values()]);
+
 export function toolHandler(name,subjectKind='persona') {
   const entry=entries.get(name);
   return entry?.subjectKind===subjectKind?entry.handler:undefined;
@@ -55,7 +68,10 @@ export function toolPolicy(name,subjectKind='persona') {
   const entry=entries.get(name);
   return entry?.subjectKind===subjectKind?entry:undefined;
 }
-export function toolCatalogDigest(subjectKind='persona') { return catalogDigests[subjectKind]; }
+export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersion) {
+  if (version===toolCatalogVersion) return catalogDigests[subjectKind];
+  if (subjectKind==='persona' && version===lifeCatalogVersion) return lifeDigest;
+}
 
 function boundedSchema(schema,depth=0) {
   if (!schema || typeof schema!=='object' || Array.isArray(schema) || depth>8) return false;
@@ -74,7 +90,11 @@ function boundedSchema(schema,depth=0) {
   return Array.isArray(schema.enum) && schema.enum.length>0 && schema.enum.length<=32;
 }
 
-export function catalogSnapshot(definitions,subjectKind='persona') {
+export function catalogSnapshot(definitions,subjectKind='persona',catalogVersion=toolCatalogVersion,original=false) {
+  if (original && (subjectKind!=='persona' || catalogVersion!==lifeCatalogVersion)) throw Error('INVALID_TOOL_CATALOG');
+  const catalogDigest=original?originalLifeDigest:toolCatalogDigest(subjectKind,catalogVersion);
+  if (!catalogDigest) throw Error('INVALID_TOOL_CATALOG');
+  const policy=name=>catalogVersion===lifeCatalogVersion?(original?originalLife:lifeEntries).get(name):toolPolicy(name,subjectKind);
   if (!['persona','world_agent'].includes(subjectKind) || !Array.isArray(definitions) || definitions.length>40 ||
       Object.keys(definitions).length!==definitions.length) throw Error('INVALID_TOOL_CATALOG');
   const seen=new Set();
@@ -84,16 +104,16 @@ export function catalogSnapshot(definitions,subjectKind='persona') {
         typeof definition.name!=='string' || seen.has(definition.name) ||
         typeof definition.description!=='string' || !definition.description.trim() || definition.description.length>4096 ||
         !boundedSchema(definition.parameters) ||
-        !toolPolicy(definition.name,subjectKind)?.definitions.some(d=>stable(d)===stable(definition))) throw Error('INVALID_TOOL_CATALOG');
+        !policy(definition.name)?.definitions.some(d=>stable(d)===stable(definition))) throw Error('INVALID_TOOL_CATALOG');
     seen.add(definition.name);
     return structuredClone(definition);
   });
   const summary=Object.freeze(normalized.map(({name})=>{
-    const {version,handler,permission,costCategory,maxCostUnits,timeoutMs,maxResultBytes,revocation}=toolPolicy(name,subjectKind);
+    const {version,handler,permission,costCategory,maxCostUnits,timeoutMs,maxResultBytes,revocation}=policy(name);
     return Object.freeze({name,version,handler,permission,costCategory,maxCostUnits,timeoutMs,maxResultBytes,revocation});
   }));
-  const snapshot=freeze({subjectKind,catalogVersion:toolCatalogVersion,catalogDigest:toolCatalogDigest(subjectKind),
-    setDigest:hash([toolCatalogVersion,subjectKind,summary,normalized]),names:Object.freeze([...seen]),summary,
+  const snapshot=freeze({subjectKind,catalogVersion,catalogDigest,
+    setDigest:hash([catalogVersion,subjectKind,summary,normalized]),names:Object.freeze([...seen]),summary,
     definitions:normalized});
   issued.add(snapshot);
   return snapshot;
@@ -103,19 +123,22 @@ export function currentPolicy(person) {
   if(!person?.enabled) return null;
   try {
     const policy=configuredToolPolicy(JSON.parse(person.tools),{catalogVersion:person.toolCatalogVersion});
+    if (policy.catalogVersion===lifeCatalogVersion && person.toolCatalogDigest===originalLifeDigest)
+      return Object.freeze({...policy,catalogDigest:originalLifeDigest,original:true});
     return policy.catalogDigest===person.toolCatalogDigest ? policy : null;
   } catch {return null;}
 }
 export function validToolSet(person,snapshot) {
   if(!issued.has(snapshot) || snapshot.subjectKind!=='persona') return false;
   const policy=currentPolicy(person);
-  return !!policy && snapshot.names.every(n=>toolHandler(n)==='conversation' || policy.tools.includes(n));
+  return !!policy && (!policy.catalogDigest || snapshot.catalogDigest===policy.catalogDigest) && snapshot.catalogVersion===(policy.catalogVersion??toolCatalogVersion) && snapshot.names.every(n=>toolHandler(n)==='conversation' || policy.tools.includes(n));
 }
 
 export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=false}={}) {
   if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>townTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length ||
       tools.some(name=>!townTools.includes(name))) throw Error('INVALID_POLICY');
   const expanded=tools.some(name=>objectTools.includes(name));
+  if (catalogVersion===lifeCatalogVersion) return Object.freeze({tools:Object.freeze([...tools]),catalogVersion,catalogDigest:lifeDigest,objectGrant:expanded});
   const exactTown=tools.length===townTools.length && townTools.every(name=>tools.includes(name));
   if (expanded && catalogVersion!==toolCatalogVersion && !(newIdentity && exactTown)) throw Error('CATALOG_VERSION_REQUIRED');
   if (catalogVersion!==null && catalogVersion!==toolCatalogVersion) throw Error('INVALID_CATALOG_VERSION');
@@ -145,7 +168,7 @@ export function trimToolResult(name,value,subjectKind='persona') {
     if (++nodes>1024 || depth>8) return undefined;
     if (typeof v==='string') return v.slice(0,2048);
     if (typeof v==='number' || typeof v==='boolean' || v===null) return v;
-    if (Array.isArray(v)) return v.slice(0,16).map(item=>copy(item,depth+1)).filter(item=>item!==undefined);
+    if (Array.isArray(v)) return v.slice(0,name==='viewPlan' && depth===1?32:16).map(item=>copy(item,depth+1)).filter(item=>item!==undefined);
     if (!v || typeof v!=='object') return undefined;
     const out={};
     for (const [key,item] of Object.entries(v).slice(0,64)) if (!forbiddenKeys.has(key)) {

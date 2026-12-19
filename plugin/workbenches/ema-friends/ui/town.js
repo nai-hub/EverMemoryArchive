@@ -38,10 +38,11 @@ function empty(s) { return node('p', 'empty', s); }
 function stamp(seconds) {
   return new Date(seconds * 1000).toLocaleString('zh-CN', {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false});
 }
-const dollars = n => Number.isFinite(n) ? `$${n.toFixed(6)}` : '待核对';
+const dollars = n => Number.isFinite(n) ? `$${n.toFixed(6)}` : '金额暂未提供';
 const labels = {
-  cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'额度不足',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
+  cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
   place:'地点', facility:'公共设施', house:'住宅', book:'书籍', food:'食物', water:'饮水', item:'物品',
+  panel:'开合装置', storage:'收纳容器', vessel:'盛水容器', solid:'物品',
   reserved:'已预留', settled:'已结算', unknown:'待核对', accepted:'已受理', confirmed:'已确认', sleep:'睡眠', rest:'休息', metered:'已计量', expired:'已过期', checking:'检测中', needs_attention:'需人工核对', delivery_unknown:'投递结果未知', sending:'发送中', coalesced:'已合并',
   delivered:'已送达', refused:'已拒绝', rejected:'已拒绝', failed:'失败', pending:'待处理', queued:'已排队',
   sent:'已发送', received:'已接收', silent:'本次未回复', replied:'已回复', posted:'已发布', published:'已发布',
@@ -83,8 +84,8 @@ function failure(error) {
   if (/ADMIN|PASSWORD/.test(error.code)) return '渠道管理密码未通过验证，请检查密码和首次设置状态。';
   if (/CHANNEL|CONNECTION|OPENID|SECRET/.test(error.code)) return '渠道操作未完成，请核对平台配置、授权范围和绑定状态。';
   if (error.conflict) return '内容已变化，请核对最新状态和草稿后重新确认。';
-  if (error.status === 429) return '请求频繁或已达上限，请检查额度并稍后再试。';
-  if (/BUDGET|LIMIT|QUOTA/.test(error.code)) return '额度不足，请检查次数、预留费用与每日预算。';
+  if (error.status === 429) return '请求频繁，请稍后再试。';
+  if (/BUDGET|LIMIT|QUOTA/.test(error.code)) return '请求未完成，请稍后再试。';
   if (/UNAVAILABLE|CAPABILITY/.test(error.code)) return '宿主暂未提供这项能力。';
   if (/EXISTS|DUPLICATE/.test(error.code)) return '标识或名称已使用，请核对后更换。';
   if (/TRAIN/.test(error.code)) return '训练草稿无效或已变化，请重新训练或取消训练。';
@@ -168,7 +169,6 @@ function mount(state, signal) {
   let writing = false, offline = false, getting = false, epoch = 0, toastTimer;
   let modal, pendingFile = 0, crop, archiveRoom, viewing = '', oldFeed = [], feedMore, feedLoading = false;
   const settingKeys = ['chatModel','lifeModel','thinking','sharing'];
-  const budgets = new Map();
   const models = () => state.models || [];
   const model = id => models().find(m => m.id === id);
   const strengths = m => ['low','high','max'].filter(level => m?.thinking.includes(level));
@@ -274,12 +274,8 @@ function mount(state, signal) {
     const chat = roomDrafts.get(room()), limits = preferences.get(selected);
     guard('composer', chat);
     const s = current()?.settings;
-    guard('limits', limits, s ? `当前聊天模型 ${s.chatModel}（${strengthLabel(s.thinking)}）、日常行动模型 ${s.lifeModel}、${s.limit} 次、预算 ${dollars(s.budget)}、零用钱 ${dollars(s.leisure)}、分享${s.sharing ? '开启' : '关闭'}。` : '');
+    guard('limits', limits, s ? `当前聊天模型 ${s.chatModel}（${strengthLabel(s.thinking)}）、日常行动模型 ${s.lifeModel}、分享${s.sharing ? '开启' : '关闭'}。` : '');
     $('save-settings').disabled = locked || !limits || stale(limits);
-    const budget = budgets.get(selected);
-    guard('budget-form',budget,s && budget ? budgetSummary(s) : '');
-    $('save-budget').disabled = locked || (!budget && !s?.legacyBudget) || stale(budget);
-    $('reset-budget').disabled = !budget;
     $('status-refresh').disabled = writing || getting;
     const unavailable = !publicChat && Boolean(modelWarning(s));
     $('draft').disabled = unavailable;
@@ -387,7 +383,7 @@ function mount(state, signal) {
     }
     for (const key of history.keys()) if (!authorized.has(key)) history.delete(key);
     for (const key of roomDrafts.keys()) if (key !== 'public' && !state.people.some(p => p.session === key)) roomDrafts.delete(key);
-    for (const store of [preferences,budgets]) for (const key of store.keys()) if (!person(key)) store.delete(key);
+    for (const key of preferences.keys()) if (!person(key)) preferences.delete(key);
     if (modal && ((modal.owner && !person(modal.owner)) || (archiveRoom && !authorized.has(archiveRoom)))) closeSheet();
     if (!current()) selected = state.people[0]?.id;
     render();
@@ -397,13 +393,12 @@ function mount(state, signal) {
     $('person').disabled = !selected;
     text('sync', `工坊视图 · ${offline ? '连接中断' : '版本 ' + state.version} · ${stamp(state.world.tick)}`);
     const p = current(), s = p?.settings;
-    const held = p?.usage.unknown > 0 ? ` · ${p.name} 有 ${p.usage.unknown} 笔待核对，预留 ${both(p.usage.pending,s.rate ?? 7.25)}` : '';
-    text('chat-hint', publicChat || !s ? '' : modelWarning(s) || `私聊上下文将发送给 Penguin · ${s.chatModel}${held}`);
+    text('chat-hint', publicChat || !s ? '' : modelWarning(s) || `私聊上下文将发送给 Penguin · ${s.chatModel}`);
     if (view === 'chat') renderChat();
     if (view === 'world') renderWorld();
     if (view === 'feed') renderFeed();
     if (!activePanel('growth')) clearGrowth();
-    if (ledger && !activePanel('usage')) clearLedger();
+    if (ledger && !activePanel('models')) clearLedger();
     if (!activePanel('channels')) clearChannels();
     if (view === 'settings') renderSettings();
     if (modal?.id === 'construction') updateBuild();
@@ -448,7 +443,7 @@ function mount(state, signal) {
     state = modal = crop = selected = spot = archiveRoom = viewing = undefined;
     pendingFile = 0;
     oldFeed = [];
-    clearChannels(); clearGrowth(); clearLedger(); budgets.clear();
+    clearChannels(); clearGrowth(); clearLedger();
     history.clear(); preferences.clear(); roomDrafts.clear();
   });
 
@@ -482,7 +477,7 @@ function mount(state, signal) {
       node('p','inline',icon('pin'),place(a?.placeId)?.name || '暂无可见位置'),
       node('p','inline',icon('clock'),stamp(state.world.tick)),
       node('div','paper', a?.activity ? `当前活动 · ${label(a.activity)}` : '暂无可见活动'),
-      node('p','', `${state.world.places.length} 处地点　${state.world.items.length} 件物品`));
+      node('p','', `${state.world.places.length} 处地点　${state.world.items.length} 件可见物品`));
     if (!key) return;
     const draft = roomDrafts.get(key);
     if (viewing !== key) {
@@ -518,39 +513,12 @@ function mount(state, signal) {
     const old = scroll.scrollHeight, top = scroll.scrollTop;
     show(earlier, cache?.more ?? (items.length >= 80));
     $(earlier).disabled = Boolean(cache?.loading);
-    const budgetChanged = !archive && renderChatBudget(items);
-    if (changed(id,[key,items,members()]) || reset || budgetChanged) {
+    if (changed(id,[key,items,members()]) || reset) {
       rows(id, items.map(bubble), cache?.loading ? '正在读取…' : archive ? '这段会话还没有记录。' : '还没有消息，写下第一句问候吧。');
       if (prepend) scroll.scrollTop = top + scroll.scrollHeight - old;
       else if (!archive && (reset || bottom)) scroll.scrollTop = scroll.scrollHeight;
       else if (archive && reset) scroll.scrollTop = 0;
     }
-  }
-  click('open-budget', () => switchPanel('usage'));
-  function renderChatBudget(items) {
-    const p = current(), last = items.findLast(m => m.sender === null);
-    const denied = !publicChat && p && String(last?.status).toLowerCase() === 'budget_denied';
-    const chat = denied && model(p.settings.chatModel);
-    const quote = chat && recentQuote(p,chat,'base');
-    // Quotes are scoped to a role and model, not a message. Never attach an older quote to a later denial.
-    const detail = quote?.denied && quote.at >= last.at;
-    if (!changed('chat-budget',denied ? [personLabel(p),last.seq,p.settings,detail && quote,p.usage.attempts,
-      p.usage.monthAttempts,p.usage.base,p.usage.monthBase,p.usage.spent,p.usage.reserved,state.shared] : null)) return false;
-    show('chat-budget',denied);
-    const reason = $('chat-reason');
-    reason.replaceChildren();
-    if (denied) {
-      reason.append(node('strong','',`${personLabel(p)} · 聊天预算被拒`));
-      if (detail) {
-        const check = budgetCheck(p,chat,'base',p.settings);
-        reason.append(node('p','',check.history),node('p',check.short ? 'warning' : '',check.result));
-      } else {
-        reason.append(node('p','','没有对应的预留明细，无法确定该次金额差额。'));
-        const limits = submissionLimits(p.usage,p.settings);
-        if (limits.length) reason.append(node('p','warning',['当前提交限制',...limits].join('\n')));
-      }
-    }
-    return true;
   }
   function editMessage() {
     const key = room(), draft = roomDrafts.get(key) || {version:state.version};
@@ -898,6 +866,12 @@ function mount(state, signal) {
     }
     $('map').replaceChildren(graph);
   }
+  function itemState(item) {
+    if (typeof item.opened === 'boolean') return item.opened ? '已打开' : '已关闭';
+    if (item.portions != null) return item.capacity != null
+      ? `水量 ${item.portions}/${item.capacity} 份` : `${item.portions} 份`;
+    return '';
+  }
   function renderWorld() {
     const {tick,places,actors,items,events,plans} = state.world;
     const before = spot;
@@ -920,7 +894,10 @@ function mount(state, signal) {
         title.append(site.name);
         group.append(title);
         const content = [site.region, ...actors.filter(a => a.placeId === site.id).map(a => name(a.id)),
-          ...items.filter(i => i.placeId === site.id).map(i => i.name)].filter(Boolean);
+          ...items.filter(i => i.placeId === site.id).map(i => {
+            const stateText = itemState(i);
+            return stateText ? `${i.name}（${stateText}）` : i.name;
+          })].filter(Boolean);
         group.append(node('p','',content.join(' · ') || '暂无可见人物和物品'));
         entities.push(group);
       }
@@ -943,7 +920,7 @@ function mount(state, signal) {
       const visitors = actors.filter(a => a.placeId === spot).map(a => node('div','inline record',avatar(person(a.id)),
         node('div','',name(a.id),node('small','',a.activity ? label(a.activity) : '暂无可见活动'))));
       const objects = items.filter(i => i.placeId === spot).map(i => node('div','inline record',tile(i),i.name,
-        node('small','',`${label(i.kind)}${i.portions != null ? ` · ${i.portions} 份` : ''}`)));
+        node('small','',[Object.hasOwn(labels,i.kind) ? label(i.kind) : '物品',itemState(i)].filter(Boolean).join(' · '))));
       detail.append(node('h3','','在这里的朋友'), ...visitors.length ? visitors : [empty('暂无可见角色')],
         node('h3','','物品'), ...objects.length ? objects : [empty('暂无可见物品')]);
     }
@@ -1034,7 +1011,7 @@ function mount(state, signal) {
       const focus = buttons.find(b => b.getAttribute('aria-pressed') === 'true');
       if (focus) $('role-list').scrollLeft = focus.offsetLeft - ($('role-list').clientWidth - focus.offsetWidth)/2;
     }
-    text('town-stats',`${w.places.length} 处地点 · ${w.items.length} 件物品 · ${state.people.length} 位朋友`);
+    text('town-stats',`${w.places.length} 处地点 · ${w.items.length} 件可见物品 · ${state.people.length} 位朋友`);
     $('runtime').replaceChildren(stat('视图版本',String(state.version)),stat('小镇时间',stamp(w.tick)),
       stat('宿主',offline ? '连接中断' : state.fault ? '运行受阻' : '已连接'),stat('模型调用',offline ? '暂不可知' : state.available ? '可用' : '不可用'),
       stat('兼容模型',`${models().length} 个`),stat('用量待核对',`${state.unknown} 笔`));
@@ -1048,7 +1025,7 @@ function mount(state, signal) {
       $('sharing').checked = (draft || p.settings).sharing;
     }
     $('identity').replaceChildren(avatar(p),node('div','',node('h2','',p.name),node('small','',`${selected} · 称你为${p.address}${p.styleRef ? ' · 创建语料版本 '+p.styleRef : ''}`)));
-    renderBudget(p);
+    renderCosts(p);
     if (panel === 'growth') renderGrowth();
     if (panel === 'channels') renderChannels(p);
   }
@@ -1066,18 +1043,12 @@ function mount(state, signal) {
     if (!chat?.thinking.includes(values.thinking)) levels.unshift([values.thinking,`不可用 · ${strengthLabel(values.thinking)}`]);
     options('thinking',levels,values.thinking);
     $('thinking').disabled = !chat || levels.length === 1;
-    const p = current();
-    const checks = [];
-    for (const [kind,id,m,field] of [['base',values.chatModel,chat,'chat-cost'],['leisure',values.lifeModel,life,'life-cost']]) {
-      const check = budgetCheck(p,m,kind,p.settings);
-      text(field,m ? [check.start,check.history].filter(Boolean).join(' ') : `不可用 · ${id || '未选择'}`);
-      if (m && check.short) checks.push(`${check.title} · ${check.result}`);
-    }
+    text('chat-cost',chat ? '聊天会按所选模型的实际用量计费。' : `不可用 · ${values.chatModel || '未选择'}`);
+    text('life-cost',life ? '自主活动会按所选模型的实际用量计费。' : `不可用 · ${values.lifeModel || '未选择'}`);
     text('life-thinking',life ? `后台自动使用最低思考强度（${strengthLabel(strengths(life)[0])}）。` : '日常行动的后台推理已暂停。');
     const warning = modelWarning(values) || (!life ? '日常行动模型不可用，请重选。' : '');
     text('model-status',warning + (!choices.length ? '仍可保存分享设置。' : '') +
-      (chat?.shortContext || life?.shortContext ? '所选模型的上下文较短，可能容不下角色资料和工具。超长请求会在发送前停止，不扣费。' : '') +
-      (checks.length ? `${personLabel(p)}（按已保存预算）\n${checks.join('\n')}\n仍可保存模型。` : ''));
+      (chat?.shortContext || life?.shortContext ? '所选模型的上下文较短，可能容不下角色资料和工具。超长请求会在发送前停止，不扣费。' : ''));
   }
   on('limits','input', event => {
     const draft = preferences.get(selected) || {version:state.version};
@@ -1094,176 +1065,28 @@ function mount(state, signal) {
     const d = preferences.get(selected);
     if (!d) return;
     write('settings', {
-      id:selected, chatModel:d.chatModel, lifeModel:d.lifeModel, thinking:d.thinking,
-      limit:current().settings.limit, budget:current().settings.budget, leisure:current().settings.leisure, sharing:d.sharing,
+      id:selected, chatModel:d.chatModel, lifeModel:d.lifeModel, thinking:d.thinking, sharing:d.sharing,
     },d, () => {
       preferences.delete(selected);
       toast('设置已保存');
     });
   });
 
-  // Keep the canonical amounts in USD. Only editing a yuan input quantizes its own value.
-  const moneyKeys = ['budget','monthlyBudget','leisure','monthlyLeisure','taskBudget','sharedBudget'];
-  const countKeys = ['limit','monthlyLimit','sharedLimit'];
-  const roundUSD = value => Math.round(value*1e6)/1e6;
-  const yuanInput = (amount,rate) => amount == null ? '' : String(Number((amount*rate).toFixed(12)));
-  const yuan = (amount,rate) => !Number.isFinite(amount) ? '金额未提供' : `¥${(amount*rate).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:12})}`;
-  const both = (amount,rate) => Number.isFinite(amount) ? `${yuan(amount,rate)}（${dollars(amount)}）` : '金额未提供';
-  const rateText = rate => `账本用美元结算，1 美元 = ${rate} 元人民币${rate === 1 ? '（按设置 1∶1 换算，两个币种数字相同）' : ''}。`;
-
-  for (const [title,day,month] of [['基础费用','budget','monthlyBudget'],['零用钱','leisure','monthlyLeisure']]) {
-    const group = node('div','track',node('strong','',title));
-    for (const [period,key] of [['每日',day],['每月',month]]) {
-      const progress = node('progress');
-      progress.id = `${key}-progress`;
-      progress.setAttribute('aria-label',`${title}${period}使用进度`);
-      const used = node('small'); used.id = `${key}-used`;
-      const input = node('input');
-      Object.assign(input,{id:key,type:'number',inputMode:'decimal',required:true,min:'0',step:'any'});
-      input.setAttribute('aria-label',`${title}${period}上限（元）`);
-      group.append(node('div','meter',node('div','',node('div','row',period,used),progress),node('label','inline','¥',input)));
-    }
-    $('tracks').append(group);
-  }
-  function budgetSummary(s) {
-    const cap = n => n == null ? '不限' : both(n,s.rate ?? 7.25);
-    return `当前每日 / 每月上限为 ${s.limit} / ${s.monthlyLimit} 次，基础 ${cap(s.budget)} / ${cap(s.monthlyBudget)}，零用钱 ${cap(s.leisure)} / ${cap(s.monthlyLeisure)}。单任务 ${cap(s.taskBudget)}，全镇每日 ${s.sharedLimit ?? '不限'} 次，金额 ${cap(s.sharedBudget)}，汇率 ${s.rate ?? 7.25}。`;
-  }
-  function recentQuote(p,m,kind) {
-    const q = p.usage.quotes?.[kind];
-    if (m && q?.model === m.id && Number.isFinite(q.amount) && Number.isFinite(q.at)) return q;
-  }
-  function submissionLimits(u,s) {
-    const gaps = [];
-    function count(label,cap,used) {
-      if (Number.isSafeInteger(cap) && Number.isSafeInteger(used) && used >= cap) gaps.push(`${label}差 ${used+1-cap} 次`);
-    }
-    if (s.enabled === false) gaps.push('已关闭「允许提交」');
-    count('个人每日次数',s.limit,u.attempts);
-    if (!s.legacyBudget) count('个人每月次数',s.monthlyLimit,u.monthAttempts);
-    count('全镇每日次数',s.sharedLimit,state.shared?.attempts);
-    return gaps;
-  }
-  // I04 owns admission. Compare in microdollars, using each aggregate once. An admitted
-  // quote is already reflected in usage and must never be added again as a forecast.
-  function budgetCheck(p,m,kind,s) {
-    const u = p.usage, shared = state.shared, base = kind === 'base';
-    const money = n => both(n,s.rate ?? 7.25);
-    const title = base ? '聊天 · 基础费用' : '日常行动 · 零用钱';
-    if (!m) return {title,start:`模型不可用 · ${base ? p.settings.chatModel : p.settings.lifeModel}`};
-    const start = m.dynamic ? `输出起始预留 ${money(m.reservation)}，总额按本次输入规模动态核算。` : `每次预留 ${money(m.reservation)}。`;
-    const q = recentQuote(p,m,kind);
-    let history = '';
-    if (q) {
-      const prior = q.taskUsed > 0 ? `，该任务此前已占 ${money(q.taskUsed)}` : '';
-      history = `${stamp(q.at)} 最近一轮需预留 ${money(q.amount)}${prior}。${q.denied ? '该轮被拒，未扣款。' : '历史预留不代表扣款。'}`;
-    }
-    const need = q?.denied ? q.amount : m.reservation;
-    const gaps = submissionLimits(u,s);
-    function amount(label,cap,used,soft = false) {
-      if (![cap,used,need].every(Number.isFinite)) return;
-      const diff = Math.round(need*1e6) + Math.round(used*1e6) - Math.round(cap*1e6);
-      if (diff > 0) gaps.push(`${label}差 ${money(diff/1e6)}${soft ? '（仅预警）' : ''}`);
-    }
-    amount('单任务上限',s.taskBudget,q?.denied ? q.taskUsed : 0);
-    amount('全镇每日预算',s.sharedBudget,shared?.spent);
-    if (s.legacyBudget) amount('旧版合并日限',s.budget,u.spent+u.reserved);
-    if (!base) {
-      amount('每日零用钱',s.leisure,u.leisure);
-      if (!s.legacyBudget) amount('每月零用钱',s.monthlyLeisure,u.monthLeisure);
-    } else if (!s.legacyBudget) {
-      amount('每日基础预算',s.budget,u.base,s.hardBudget === false);
-      amount('每月基础预算',s.monthlyBudget,u.monthBase,s.hardBudget === false);
-    }
-    const basis = q?.denied ? '按上次被拒金额复算 · 新请求金额可能变化' : m.dynamic ? '仅按输出起始额估算' : '按每次预留估算';
-    const result = gaps.length ? [basis,...gaps].join('\n') : q?.denied ? '按上次金额复算，当前可见额度无差额。新请求会重新核算。' : '';
-    return {title,start,history,result,short:gaps.length > 0};
-  }
-  function budgetCards(p,s) {
-    const cards = ['base','leisure'].map(kind => {
-      const m = model(kind === 'base' ? p.settings.chatModel : p.settings.lifeModel);
-      const check = budgetCheck(p,m,kind,s);
-      return node('div','',node('strong','',check.title),node('p','',check.start),
-        node('p','',check.history || ''),node('p',check.short ? 'warning' : '',check.result || ''));
-    });
-    const cap = n => n == null ? '不限' : both(n,s.rate ?? 7.25);
-    cards.push(node('p','',`单任务上限 ${cap(s.taskBudget)} · 全镇每日上限 ${cap(s.sharedBudget)} · ${s.sharedLimit == null ? '次数不限' : s.sharedLimit+' 次'}`));
-    return cards;
-  }
-  function budgetValues(s) {
-    const values = {rate:s.rate ?? 7.25,enabled:s.enabled ?? true,hardBudget:s.hardBudget ?? true};
-    for (const key of countKeys) values[key] = s[key] ?? null;
-    for (const key of moneyKeys) values[key] = s[key] == null ? null : roundUSD(s[key]);
-    return values;
-  }
-  function renderBudget(p) {
-    const {settings:s,usage:u} = p;
-    const draft = budgets.get(selected), values = draft?.values ?? budgetValues(s);
-    const {rate} = values;
-    if (changed('budget-inputs',[selected,draft ? 'editing' : values])) {
-      $('budget-form-conflict')?.remove();
-      for (const key of moneyKeys) $(key).value = draft?.inputs[key] ?? yuanInput(values[key],rate);
-      for (const key of [...countKeys,'rate']) $(key).value = draft?.inputs[key] ?? values[key] ?? '';
-      for (const key of ['enabled','hardBudget']) $(key).checked = values[key];
-    }
-    const savedRate = s.rate ?? 7.25, money = amount => both(amount,savedRate);
-    text('budget-owner',`${personLabel(p)} · 当前生效`);
-    text('budget-rate',rateText(savedRate));
-    show('legacy-budget',s.legacyBudget === true);
-    const townLimits = [];
-    if (s.sharedBudget != null) townLimits.push(money(s.sharedBudget));
-    if (s.sharedLimit != null) townLimits.push(`${s.sharedLimit} 次`);
-    text('shared-notice',townLimits.length ? `当前全镇每日共享上限（${townLimits.join('、')}）。可在高级设置中更改或清空，保存后对所有角色生效。` : '');
-    $('spending').replaceChildren(...[['今日',u.spent,u.reserved],['本月',u.month,u.monthReserved]].map(([period,spent,reserved]) => {
-      const box = stat(`${period}已扣款`,yuan(spent,savedRate));
-      if (Number.isFinite(spent)) box.append(node('small','',dollars(spent)));
-      box.append(node('small','',`已预留 ${money(reserved)}`));
-      return box;
-    }));
-    const shared = state.shared;
-    show('pending',state.unknown > 0);
-    $('pending').replaceChildren();
-    if (state.unknown > 0) {
-      $('pending').append(node('strong','',`全镇待核对 ${state.unknown} 笔 · 持有 ${money(shared?.pending)}`));
-      let visible = 0;
-      for (const role of state.people) if (role.usage.unknown > 0) {
-        visible += role.usage.unknown;
-        $('pending').append(node('p','',`${personLabel(role)} · ${role.usage.unknown} 笔 · 预留 ${money(role.usage.pending)}`));
-      }
-      if (visible < state.unknown) $('pending').append(node('p','',`另有 ${state.unknown-visible} 笔未提供角色明细。`));
-      $('pending').append(node('small','','以上为所有日期的预留，尚未确认扣款。占用保留，其他请求按可用额度独立核算。'));
-    }
-    $('usage').replaceChildren(...budgetCards(p,s));
-    if (shared) {
-      const left = shared.attemptsLeft === null ? '次数不限' : `剩余 ${shared.attemptsLeft ?? '—'} 次`;
-      const balance = shared.remaining === null ? '不限' : money(shared.remaining);
-      $('usage').append(node('p','',`全镇今日已占 ${money(shared.spent)} · ${shared.attempts ?? '—'} 次，剩余金额 ${balance}，${left}。`));
-    }
-    const valid = !$('budget-form').querySelector('input:invalid');
-    text('budget-mode',draft ? `未保存 · ${valid ? '按草稿试算' : '请补全有效数值'}` : '当前生效');
-    show('budget-preview',draft);
-    $('budget-preview').replaceChildren();
-    if (draft) {
-      $('budget-preview').append(node('strong','',`${personLabel(p)} · 保存后试算（尚未生效）`));
-      if (valid) $('budget-preview').append(node('p','',rateText(rate)),...budgetCards(p,values));
-      else $('budget-preview').append(node('p','','请补全有效数值后再试算。'));
-    }
-    const old = !draft && s.legacyBudget;
-    for (const [id,used] of [['budget',old ? u.spent+u.reserved : u.base],['monthlyBudget',u.monthBase],['leisure',u.leisure],['monthlyLeisure',u.monthLeisure]]) {
-      const cap = values[id], progress = $(`${id}-progress`);
-      const ratio = cap ? (used || 0)/cap : used ? 1 : 0;
-      const inactive = old && id.startsWith('monthly');
-      progress.value = inactive ? 0 : Math.min(1,ratio);
-      progress.classList.toggle('full',!inactive && ratio >= 1);
-      const left = roundUSD(cap-used);
-      text(`${id}-used`,inactive ? '未启用' : `${old && id === 'budget' ? '合并' : ''}已占 ${yuan(used,rate)}${valid && Number.isFinite(left) ? ` · ${left < 0 ? '超出' : '余'} ${yuan(Math.abs(left),rate)}` : ''}`);
-    }
-    text('day-count',`今日已用 ${u.attempts} 次`);
-    text('month-count',old ? '月限未启用' : `本月已用 ${u.monthAttempts ?? '—'} 次`);
-    if (panel === 'usage') {
+  function renderCosts(p) {
+    const shared = state.shared || {};
+    $('cost-summary').replaceChildren(
+      stat('今日已结算 · USD',dollars(shared.spent)),
+      stat('本月已结算 · USD',dollars(shared.month)),
+      stat('本月预留占用 · USD',dollars(shared.monthReserved)),
+      stat('待核对占用 · USD',dollars(shared.pending)),
+    );
+    const attempts = Number.isSafeInteger(shared.attempts) ? `${shared.attempts} 次模型尝试` : '模型尝试次数暂未提供';
+    const unknown = Number.isSafeInteger(state.unknown) ? `${state.unknown} 笔待核对` : '待核对笔数暂未提供';
+    text('cost-note',`今日共 ${attempts}，当前 ${unknown}。预留与待核对占用不是已结算费用，最终以供应方核对结果为准。`);
+    text('ledger-owner',personLabel(p));
+    if (panel === 'models' && $('ledger-panel').open) {
       if (ledger?.id !== selected) clearLedger();
       if (ledger?.version !== state.version) searchLedger();
-      else if (ledger.rate !== savedRate && ledger.items) renderLedger(ledger);
     }
   }
 
@@ -1279,15 +1102,14 @@ function mount(state, signal) {
     }
   }
   function renderLedger(page) {
-    page.rate = current().settings.rate ?? 7.25;
     const entries = page.items.map(r => {
       const time = new Date(r.at*1000).toISOString().slice(0,16).replace('T',' ');
       const status = String(r.state).toLowerCase();
-      const amount = both(r.cost,page.rate);
-      const detail = status === 'unknown' ? `预留 ${amount} · 尚未确认扣款` :
+      const amount = dollars(r.cost);
+      const detail = status === 'unknown' ? `待核对占用 ${amount} · 尚未确认结算` :
         ['settled','metered'].includes(status) ? `实际费用 ${amount}` :
-        ['possible','reserved'].includes(status) ? `预留 ${amount}` : amount;
-      return node('div','row record',node('div','',r.kind === 'leisure' ? '零用钱' : '基础费用',node('small','',[time,r.model].filter(Boolean).join(' · '))),
+        ['possible','reserved'].includes(status) ? `预留占用 ${amount} · 不是已结算费用` : amount;
+      return node('div','row record',node('div','',r.kind === 'leisure' ? '自主活动' : '聊天',node('small','',[time,r.model].filter(Boolean).join(' · '))),
         node('div','',status === 'possible' ? '已预留' : label(r.state),node('small','',detail)));
     });
     rows('ledger',entries,'没有符合条件的消费记录。');
@@ -1298,7 +1120,7 @@ function mount(state, signal) {
     show('ledger-pages',index > 1 || page.next > 0);
   }
   function searchLedger() {
-    if (!activePanel('usage')) return;
+    if (!activePanel('models') || !$('ledger-panel').open) return;
     const filters = {kind:$('ledger-filter').value,model:$('ledger-model').value,from:$('ledger-from').value,to:$('ledger-to').value};
     loadLedger(filters,[0]);
   }
@@ -1335,33 +1157,7 @@ function mount(state, signal) {
   click('ledger-reset', () => { $('ledger-query').reset(); searchLedger(); });
   click('ledger-next', () => { if (ledger?.next) loadLedger(ledger.filters,[...ledger.cursors,ledger.next]); });
   click('ledger-prev', () => { if (ledger?.cursors.length > 1) loadLedger(ledger.filters,ledger.cursors.slice(0,-1)); });
-  on('budget-form','input',({target}) => {
-    const draft = budgets.get(selected) || {version:state.version,values:budgetValues(current().settings),inputs:{}};
-    const {values,inputs} = draft, key = target.id;
-    if (target.type === 'checkbox') values[key] = target.checked;
-    else {
-      inputs[key] = target.value;
-      if (key === 'rate') {
-        if (target.validity.valid) {
-          values.rate = roundUSD(target.valueAsNumber);
-          for (const id of moneyKeys) inputs[id] = $(id).value = yuanInput(values[id],values.rate);
-        }
-      } else values[key] = !target.value ? null : moneyKeys.includes(key) ? roundUSD(target.valueAsNumber/values.rate) : target.valueAsNumber;
-    }
-    budgets.set(selected,draft);
-    // The field already has the user's text, including a partially typed decimal.
-    changed('budget-inputs',[selected,'editing']);
-    renderBudget(current()); controls();
-  });
-  $('budget-form').addEventListener('invalid',e => { if (e.target.closest('details')) $('advanced').open = true; },true);
-  click('reset-budget', () => { budgets.delete(selected); renderBudget(current()); controls(); });
-  submit('budget-form', () => {
-    const s = current().settings;
-    const draft = budgets.get(selected) ?? (s.legacyBudget && {version:state.version,values:budgetValues(s),inputs:{}});
-    if (!draft) return;
-    budgets.set(selected,draft);
-    write('budget',{id:selected,...draft.values},draft, () => { budgets.delete(selected); toast('预算已保存'); });
-  });
+  on('ledger-panel','toggle', () => { if ($('ledger-panel').open) searchLedger(); });
 
   // A page belongs to one viewer lifetime, role, tab and state revision.
   let growth, growthTab = 'profile';

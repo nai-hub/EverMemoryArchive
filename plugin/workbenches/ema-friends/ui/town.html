@@ -79,10 +79,6 @@
             <div id="scroll" tabindex="0" aria-label="对话记录">
               <button id="earlier">加载更早消息</button>
               <div id="messages"></div>
-              <div id="chat-budget" class="paper" hidden>
-                <div id="chat-reason" role="status"></div>
-                <button type="button" class="outline" id="open-budget">查看预算</button>
-              </div>
             </div>
             <form id="composer" autocomplete="off">
               <div id="public-tools" class="row"><select id="mention" aria-label="公开点名"></select><small>点名仍然公开，谁都可以回应</small></div>
@@ -99,6 +95,7 @@
           <article class="panel atlas">
             <div class="row"><div class="switch"><button id="map-tab">地图</button><button id="list-tab">实体</button></div><label class="check"><input type="checkbox" id="follow">跟随关注角色</label></div>
             <div id="map" tabindex="0" aria-label="地点连接示意图"></div><div id="entities" hidden></div>
+            <p class="map-note">仅显示公开地点有光照时可见的物品，不列出随身物品和容器内的物品。</p>
           </article>
           <article class="panel inset" id="detail"></article>
           <article class="panel inset"><h2><i class="glyph sun" aria-hidden="true"></i>世界事件</h2><div id="events"></div></article>
@@ -120,7 +117,6 @@
           <div id="categories" role="group" aria-label="设置分类">
             <button aria-controls="profile-panel" aria-pressed="true"><i class="glyph heart" aria-hidden="true"></i>角色管理</button>
             <button aria-controls="models-panel" aria-pressed="false"><i class="glyph gear" aria-hidden="true"></i>模型设置</button>
-            <button aria-controls="usage-panel" aria-pressed="false"><i class="glyph coin" aria-hidden="true"></i>预算</button>
             <button aria-controls="channels-panel" aria-pressed="false"><i class="glyph letter" aria-hidden="true"></i>外部世界</button>
             <button aria-controls="growth-panel" aria-pressed="false"><i class="glyph sun" aria-hidden="true"></i>成长与记忆</button>
             <button aria-controls="town-panel" aria-pressed="false"><i class="glyph crystal" aria-hidden="true"></i>小镇管理</button>
@@ -138,7 +134,7 @@
                 <p>可以更改头像、显示名和对你的称呼。初始人格已锁定，会话与经历会保留。</p>
                 <div class="inline"><button id="role-chat" class="primary">去私聊</button><button id="role-history" class="outline">历史会话</button><button id="role-growth" class="outline">成长与记忆</button></div>
               </section>
-              <section id="models-panel" aria-label="模型设置" hidden>
+              <section id="models-panel" class="stack" aria-label="模型设置" hidden>
                 <form id="limits" class="panel stack" autocomplete="off">
                   <div class="inset stack">
                     <h2><i class="glyph gear" aria-hidden="true"></i>模型选择</h2>
@@ -162,59 +158,33 @@
                     <button id="save-settings" class="primary">保存设置</button>
                   </div>
                 </form>
-              </section>
-              <article id="usage-panel" class="stack" hidden>
-                <form id="budget-form" class="panel inset stack" autocomplete="off">
-                  <div class="row"><h2><i class="glyph coin" aria-hidden="true"></i>预算</h2><small>按 UTC 结算</small></div>
-                  <strong id="budget-owner"></strong>
-                  <p id="budget-rate"></p>
-                  <div id="spending" class="fields"></div>
-                  <div id="pending" class="paper" hidden></div>
-                  <div id="usage" class="budget-checks"></div>
-                  <small>每轮先预留，结算后按实际用量扣费。余额和进度已计入预留。零用钱始终受上限约束。</small>
-                  <p id="legacy-budget" class="warning" hidden>仍沿用旧版合并日限，基础费用与零用钱共用每日总额，月限尚未启用。核对下方额度后，可直接点「保存预算」启用分项日限和月限。</p>
-                  <div class="row"><h2>金额上限（元）</h2><small id="budget-mode"></small></div>
-                  <div id="tracks" class="stack"></div>
-                  <div class="row"><h2>提交上限</h2><label class="check"><input type="checkbox" id="enabled">允许提交</label></div>
-                  <div class="fields">
-                    <label>每日次数<input type="number" inputmode="numeric" min="0" id="limit" required><small id="day-count"></small></label>
-                    <label>每月次数<input type="number" inputmode="numeric" min="0" id="monthlyLimit" required><small id="month-count"></small></label>
-                  </div>
-                  <small>每次模型尝试都占用次数。任一次数上限为 0 时暂停提交。</small>
-                  <p id="shared-notice"></p>
-                  <details id="advanced"><summary>高级设置</summary>
-                    <div class="stack">
-                      <label class="check"><input type="checkbox" id="hardBudget">基础预算用尽时停止提交（关闭后仅预警）</label>
-                      <div class="fields">
-                        <label>单任务上限（元）<input id="taskBudget" type="number" inputmode="decimal" min="0" step="any" placeholder="不限"></label>
-                        <label>全镇汇率（1 美元兑人民币）<input id="rate" type="number" inputmode="decimal" min="0.000001" step="any" required></label>
-                        <label>全镇每日上限（元）<input id="sharedBudget" type="number" inputmode="decimal" min="0" step="any" placeholder="不限"></label>
-                        <label>全镇每日次数<input id="sharedLimit" type="number" inputmode="numeric" min="0" placeholder="不限"></label>
+                <section class="panel inset stack" id="cost-observer" aria-label="费用观察">
+                  <div class="row"><h2><i class="glyph coin" aria-hidden="true"></i>全镇费用观察</h2><small>UTC · USD</small></div>
+                  <p class="warning">目前未设置用户费用或次数上限。角色聊天与自主活动可能持续产生实际费用，请留意下方统计。</p>
+                  <div id="cost-summary" class="fields" aria-label="全镇费用统计"></div>
+                  <p id="cost-note"></p>
+                  <details id="ledger-panel">
+                    <summary>所选角色的费用明细</summary>
+                    <div class="stack ledger-body">
+                      <div class="row"><strong id="ledger-owner"></strong><small>UTC · 含起止日 · 每页 50 条</small></div>
+                      <form id="ledger-query" class="stack" autocomplete="off">
+                        <div class="fields">
+                          <label>费用分类<select id="ledger-filter"><option value="all">全部分类</option><option value="base">聊天</option><option value="leisure">自主活动</option></select></label>
+                          <label>消费模型<select id="ledger-model"><option value="">全部模型</option></select></label>
+                          <label>开始日期<input type="date" id="ledger-from" min="0001-01-01" max="9999-12-31"></label>
+                          <label>结束日期<input type="date" id="ledger-to" min="0001-01-01" max="9999-12-31"></label>
+                        </div>
+                        <div class="inline actions"><button type="button" id="ledger-reset">重置条件</button><button class="outline" id="ledger-search">查询记录</button></div>
+                      </form>
+                      <p id="ledger-status" role="status"></p>
+                      <div id="ledger" tabindex="0" aria-label="费用明细"></div>
+                      <div id="ledger-pages" class="row" hidden>
+                        <button class="outline" id="ledger-prev">上一页</button><small id="ledger-page"></small><button class="outline" id="ledger-next">下一页</button>
                       </div>
-                      <small>单任务与全镇上限留空表示不限，0 表示禁止。全镇上限与汇率对所有角色生效。调整汇率仅换算显示金额，账本以美元结算。</small>
                     </div>
                   </details>
-                  <div id="budget-preview" class="budget-checks" role="status" hidden></div>
-                  <div class="inline actions"><button type="button" id="reset-budget">撤销更改</button><button id="save-budget" class="primary">保存预算</button></div>
-                </form>
-                <section class="panel inset stack" id="ledger-panel" aria-label="消费记录">
-                  <div class="row"><h2>消费记录</h2><small>UTC · 含起止日 · 每页 50 条</small></div>
-                  <form id="ledger-query" class="stack" autocomplete="off">
-                    <div class="fields">
-                      <label>消费分类<select id="ledger-filter"><option value="all">全部分类</option><option value="base">基础费用</option><option value="leisure">零用钱</option></select></label>
-                      <label>消费模型<select id="ledger-model"><option value="">全部模型</option></select></label>
-                      <label>开始日期<input type="date" id="ledger-from" min="0001-01-01" max="9999-12-31"></label>
-                      <label>结束日期<input type="date" id="ledger-to" min="0001-01-01" max="9999-12-31"></label>
-                    </div>
-                    <div class="inline actions"><button type="button" id="ledger-reset">重置条件</button><button class="outline" id="ledger-search">查询记录</button></div>
-                  </form>
-                  <p id="ledger-status" role="status"></p>
-                  <div id="ledger" tabindex="0" aria-label="消费明细"></div>
-                  <div id="ledger-pages" class="row" hidden>
-                    <button class="outline" id="ledger-prev">上一页</button><small id="ledger-page"></small><button class="outline" id="ledger-next">下一页</button>
-                  </div>
                 </section>
-              </article>
+              </section>
               <article id="channels-panel" class="panel inset stack" hidden>
                 <h2><i class="glyph letter" aria-hidden="true"></i>外部世界</h2>
                 <p>为当前角色添加平台，保存配置后再连接。共享宿主的其他获授权用户也可能访问小镇，请只在可信设备上操作。</p>

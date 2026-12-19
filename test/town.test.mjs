@@ -24,7 +24,8 @@ function setup(t,options={}) {
   const dir=mkdtempSync(join(tmpdir(),'ema7-test-')),headers={'content-type':'application/json'};
   let ms=Date.UTC(2026,10,7),allowed=true;
   const reply=[],requests=[],routes=[];
-  const args={sdk,file:join(dir,'town.sqlite'),projectId:'demo',world,card,clock:()=>ms,automatic:false,
+  // Retain the historical capped cases as explicit rollback coverage.
+  const args={budgetMode:'enforced',sdk,file:join(dir,'town.sqlite'),projectId:'demo',world,card,clock:()=>ms,automatic:false,
     authorized:()=>allowed,async generate({wire,permit,model}) {
       routes.push(model?.id);
       assert.equal(permit(Buffer.byteLength(wire)),true);

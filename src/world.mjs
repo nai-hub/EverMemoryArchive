@@ -1,6 +1,6 @@
 import {objectRules} from './object-rules.mjs';
-import {toolHandler,toolPolicy} from './tool-catalog.mjs';
-import {toolDefinition,validArgs} from './life-tools.mjs';
+import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion} from './tool-catalog.mjs';
+import {toolDefinition,validArgs,validV2} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
@@ -22,10 +22,10 @@ function exact(obj, keys) {
   });
 }
 
-function parseCall(call, subjectKind = 'persona') {
+function parseCall(call, subjectKind = 'persona',v2=false) {
   if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
   const { callId, name, args } = call;
-  return validArgs(name,args,subjectKind) ? structuredClone({callId,name,args}) : null;
+  return (v2?validV2(name,args):validArgs(name,args,subjectKind)) ? structuredClone({callId,name,args}) : null;
 }
 
 // References survive a continuation attempt, not a different turn, lease or
@@ -41,7 +41,7 @@ const businessKey = (c, callId) => c.subjectKind === 'world_agent'
   ? digest([c.worldInstanceId, 'world_agent', c.turnId, callId])
   : digest([c.worldInstanceId, c.personaId, c.turnId, callId]);
 
-export function createWorld({ db, tx, now, authorize, publish, clock=now, plans, body, memory, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
+export function createWorld({ db, tx, now, authorize, publish, clock=now, person, privateLetter, plans, body, memory, goals, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
   if (![tx, now, authorize, publish].every(fn => typeof fn === 'function')) throw new TypeError('world dependencies');
   function write(fn) {
     return tx(() => {
@@ -236,10 +236,20 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
     const saved=db.prepare('INSERT INTO world_observations VALUES(?,?,?,?,?,?)')
       .run(receiptId,c.personaId,scopeKey,+ambiguous,+!!view.partial,view.observedAt);
     if(saved.changes!==1) throw Error('MISSING_OBSERVATION');
+    if (c.lifeV2 && view.status==='observed' && view.visibility!=='limited') {
+      const shown=new Set(view.destinations.map(d=>d.destinationRef));
+      plans?.observeRoute?.(c,{...s,destinations:s.destinations.filter(d=>shown.has(d.destinationRef))},receiptId);
+    }
   }
 
+  function trustedContext(ctx) {
+    const policy=ctx.lifeV2===true && currentPolicy(person?.(ctx.personaId));
+    const lifeV2=policy?.catalogVersion===lifeCatalogVersion;
+    const privateLifeRecall=lifeV2 && ctx.privateLifeRecall===true && privateLetter?.(ctx)===true;
+    return Object.freeze({...ctx,lifeV2,originalPlan:!!policy?.original,privateLifeRecall});
+  }
   function context(ctx) {
-    const c=Object.freeze({...ctx});
+    const c=trustedContext(ctx);
     return read(()=>{
       const unavailable=reason=>({scene:rejected(reason).visible,visibleUses:new Set()});
       if (!allowed(c,true) || c.subjectKind==='world_agent') return unavailable('FORBIDDEN');
@@ -249,7 +259,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
       // The trusted adapter can register uses from the full authorized list.
       // Only the selected page, never the private list, enters the prompt.
       const visibleUses=new Set([...s.items,...s.inventory].flatMap(o=>o.info?.uses??[]));
-      return {scene:observe(s,clock()),visibleUses};
+      return {scene:observe(s,clock()),visibleUses,plan:plans && {...plans.view(c,undefined,s,goals?.permits),...goals?.view(c)}};
     });
   }
   const snapshot=ctx=>context(ctx).scene;
@@ -263,7 +273,15 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
     const handler=toolHandler(name);
     if(handler==='object' || (['take','put','drink'].includes(name) &&
       [...s.items,...s.inventory].some(v=>v.object && v.itemRef===args.itemRef))) return objects.resolve(s,call);
-    if (handler==='plan') return plans?.resolve(c,call,s);
+    if (name==='rememberIntent' && !['create','revise','withdraw','suspend','resume'].includes(args.operation)) {
+      return goals?.resolve(c,args,s);
+    }
+    if (handler==='plan') {
+      const target=plans?.resolve(c,call,s);
+      if (name==='changePlan' && args.operation==='reschedule' && target && goals &&
+          !goals.permits({...target,...c},args.timeWindow.startAt)) return null;
+      return target;
+    }
     if (handler==='social') return social?.resolve(c,call,s);
     if (name==='recall') return memory && {};
     if (handler==='body') {
@@ -275,6 +293,16 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
         const item=[...s.items,...s.inventory].find(i=>i.itemRef===args.itemRef);
         if (!item) return null;
         internal={...call,args:{itemId:item.id}};
+        if (name==='read' && args.choice==='voluntary') {
+          const shown=c.shownItems??new Set();
+          const alternatives=[...s.items,...s.inventory].filter(i=>shown.has(item.itemRef) && shown.has(i.itemRef) &&
+            i.id!==item.id && !i.object &&
+            body.check(c,{name:'read',args:{itemId:i.id}}));
+          const signals=body.snapshot(c).body;
+          const constraints=['hunger','thirst','fatigue'].filter(k=>signals[k]==='high');
+          if (c.contentRef==='plan-due') constraints.push('scheduled');
+          internal.choice={topic:item.name,context:s.actor.name,voluntary:true,alternatives:alternatives.length,constraints};
+        }
       }
       return body.check(c,internal) ? internal : null;
     }
@@ -374,7 +402,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
         runtimeGeneration: c.runtimeGeneration, permissionVersion: c.permissionVersion, attemptId: c.attemptId };
     const receiptId = randomUUID();
     let visible, effect, domain;
-    const slots=stages(call);
+    const slots=name==='changePlan' && call.args.operation!=='cancel' && (target?.goal?.kind==='route' || (target?.itemId && JSON.parse(target.goal).kind==='route'))?2:stages(call);
     if (!target) visible = rejected(name==='changePlan' && call.args.planRef!==plans?.view(c).planRef ? 'STALE_VERSION' : 'NOT_AVAILABLE').visible;
     else if (slots && !fits(rootEventId,turnId,slots)) visible=rejected('STAGE_LIMIT').visible;
     else if (c.subjectKind === 'world_agent') {
@@ -390,7 +418,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
     }
     else if (name === 'recall') visible=memory.recall(c,call.args);
     else if (toolHandler(name)!=='scene') {
-      domain = toolHandler(name)==='plan'
+      domain = target.personal ? goals.apply(c,call.args,target,receiptId)
+        : name==='viewPlan' && c.lifeV2 ? {visible:plans.page(c,call.args,s,goals)}
+        : toolHandler(name)==='plan'
         ? plans.apply(c,call,target,receiptId)
         : toolHandler(name)==='social'
           ? social.apply(c,call,target,receiptId,s)
@@ -452,11 +482,12 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
       if (typeof result?.then === 'function') Promise.resolve(result).catch(() => {});
       if (result === false || typeof result?.then === 'function') throw new Error('world requires synchronous publication');
     }
+    if (target?.commitment) goals.record(c,target.commitment,response,effect);
     return { ...response, replayed: false };
   }
 
   function dispatch(ctx, raw, beforeCommit) {
-    const c = Object.freeze({ ...ctx });
+    const c = trustedContext(ctx);
     const subjectKind = c.subjectKind ?? 'persona';
     if (raw && typeof raw === 'object' && text(raw.name)) {
       if (subjectKind === 'world_agent') {
@@ -473,8 +504,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
         }
       }
     }
-    const call = parseCall(raw, subjectKind);
-    if (!call) {
+    const v2=subjectKind==='persona' && c.lifeV2;
+    const call = parseCall(raw, subjectKind,v2);
+    if (!call || (c.originalPlan && call.name==='viewPlan' && call.args.pageRef)) {
       return rejected(text(raw?.name) && !toolDefinition(raw.name, subjectKind)
         ? 'CAPABILITY_UNAVAILABLE' : 'INVALID_ARGUMENT');
     }
@@ -489,13 +521,15 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
         return { key, s: null, target: worldAgent.resolve(c, call) };
       }
       const s = scene(c);
-      return { key, s, target: s && resolve(s, call) };
+      const target=s && resolve(s,call);
+      const linked=call.args.commitmentRef && call.name!=='rememberIntent';
+      return {key,s,target:linked?goals?.associate(c,call,target):target};
     }
     const first = read(check);
     if (first.result) return first.result;
     if (first.target) beforeCommit?.(); // test seam, never hold a writer across it
     return write(() => {
-      if (!parseCall(call, subjectKind)) return rejected('INVALID_ARGUMENT');
+      if (!parseCall(call, subjectKind,v2)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();
@@ -505,16 +539,17 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
   }
 
   function executePlan(grant) {
-    return plans.settle(grant,(entry,goal)=>{
+    return plans.settle(grant,(entry,goal,step=1)=>{
       if (worldAgent?.backlogged()) throw Error('ENVIRONMENT_PENDING');
       const c={...entry,worldInstanceId,leaseId:grant.lease,activityId:randomUUID(),
         attemptId:`due:${entry.revision}`,expiresAt:entry.untilMs};
+      if (goals && !goals.permits(entry)) return false;
       const s=scene(c);
       if (!s || s.actor.place!==goal.from || s.actor.revision!==goal.positionRevision) return false;
       if (body?.snapshot(c).activity?.status==='active') return false;
       const target=s.destinations.find(p=>p.id===goal.to);
       if (!target) return false;
-      const key=digest(['plan',entry.itemId,entry.revision]);
+      const key=digest(['plan',entry.itemId,entry.revision,...(step===1?[]:[step])]);
       const out=record(c,{name:'move',callId:key},key,canonicalDigest(goal),s,target,now());
       return out;
     });

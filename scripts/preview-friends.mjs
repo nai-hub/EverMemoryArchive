@@ -7,14 +7,14 @@ import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 const folder=join(readFileSync(new URL('../dist/friends-build.txt',import.meta.url),'utf8').trim(),'package/workbenches/ema-friends');
 import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
-const {openTown}=await import(join(folder,'lib-v052/engine/town.mjs'));
-const {characterCards}=await import(join(folder,'lib-v052/cards.mjs'));
-const {avatar}=await import(join(folder,'lib-v052/engine/town-identity.mjs'));
-const {originalModel}=await import(join(folder,'lib-v052/engine/town-models.mjs'));
+const {openTown}=await import(join(folder,'lib-v055/engine/town.mjs'));
+const {characterCards}=await import(join(folder,'lib-v055/cards.mjs'));
+const {avatar}=await import(join(folder,'lib-v055/engine/town-identity.mjs'));
+const {originalModel}=await import(join(folder,'lib-v055/engine/town-models.mjs'));
 const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',modelId:'deepseek-v4-pro',inputPrice:250000,outputPrice:500000}];
-const plugin=await import(join(folder,'lib-v052/vendor/companion/qqbot.mjs'));
-const {companionBilibili}=await import(join(folder,'lib-v052/engine/town-bilibili.mjs'));
-const {hostConnections}=await import(join(folder,'lib-v052/engine/town-connections.mjs'));
+const plugin=await import(join(folder,'lib-v055/vendor/companion/qqbot.mjs'));
+const {companionBilibili}=await import(join(folder,'lib-v055/engine/town-bilibili.mjs'));
+const {hostConnections}=await import(join(folder,'lib-v055/engine/town-connections.mjs'));
 export async function preview({town=false}={}) {
   const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
   // The packaged host persists and validates fixture settings in the temp
@@ -25,7 +25,7 @@ export async function preview({town=false}={}) {
   const access=town?{connections:host.connections,companion:{plugin,access:host.access},
     adapters:{bilibili:companionBilibili({folder:dir,worldInstanceId,connections:host.connections,loginSessionFactory:offline,feedBrowser:offline})},authorized:()=>true,models,cards:characterCards(null,avatar)}:{pair:randomUUID()};
   const ui=town?folder:join(import.meta.dirname,'../plugin/workbenches/ema-friends');
-  const read=name=>JSON.parse(readFileSync(join(folder,`lib-v052/${name}.json`)));
+  const read=name=>JSON.parse(readFileSync(join(folder,`lib-v055/${name}.json`)));
   let count=0;
   const api=(town?openTown:openSolo)({projectId:'preview',file:join(dir,town?'town.sqlite':'solo.sqlite'),card:read('atori'),world:read('seaside'),sdk,...access,
     generate:async ({wire,permit})=>{

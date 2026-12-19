@@ -47,6 +47,36 @@ export function validMaterialItem({ kind, portions, pages, contentRevision = 1 }
   return true;
 }
 
+// Explicit adoption of a pre-temperature world. No historical intervals are
+// reconstructed and no legacy hunger/thirst/fatigue values are overwritten.
+export function enableTemperature(db,at,places) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  const write=(sql,...args)=>{
+    if (db.prepare(sql).run(...args).changes!==1) throw Error('TEMPERATURE_FENCE');
+  };
+  for (const {id,temperature} of places) {
+    if (!validTemperature(temperature)) throw Error('INVALID_ENVIRONMENT');
+    write('INSERT INTO mat_place_temperatures VALUES(?,?,?,?)',id,temperatureRule,temperature,at);
+  }
+  for (const actor of db.prepare('SELECT id,place,revision FROM world_actors').all()) {
+    write(`INSERT INTO mat_body_dimension_registry VALUES(?,'temperature',?,?,0,'ready')`,actor.id,temperatureRule,at);
+    write(`INSERT INTO mat_body_dimensions VALUES(?,'temperature',?,1,?,?,?,?,0,'ready')`,
+      actor.id,temperatureRule,at,temperatureRange.initial,actor.place,actor.revision);
+  }
+}
+
+// Carry only the paused bookmark to the approved generation. There is no
+// active lease or due work. Resume requires a new native call and grant.
+export function carryBookmark(db,row) {
+  if (!db.isTransaction || db.prepare(`UPDATE mat_activities SET permissionVersion=permissionVersion+1,
+    runtimeGeneration=runtimeGeneration+1,revision=revision+1 WHERE activityId=? AND personaId=?
+    AND permissionVersion=? AND runtimeGeneration=? AND revision=? AND action='read' AND status='paused'
+    AND lease IS NULL AND due IS NULL AND EXISTS(SELECT 1 FROM mat_cursors c WHERE c.personaId=mat_activities.personaId
+      AND c.itemId=mat_activities.itemId AND c.contentRevision=mat_activities.contentRevision AND c.progress=mat_activities.progress)`)
+    .run(row.activityId,row.personaId,row.permissionVersion,row.runtimeGeneration,row.revision).changes!==1)
+    throw Error('BOOKMARK_CONFLICT');
+}
+
 export function appendMaterial(db, at, { places = [], actors = [], items = [] }) {
   if (!db.isTransaction) throw Error('material requires a transaction');
   const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -57,7 +87,8 @@ export function appendMaterial(db, at, { places = [], actors = [], items = [] })
     }
     run('INSERT INTO mat_lights VALUES(?,?,1)', id, +lit);
     if (Object.hasOwn(place, 'temperature')) {
-      run('INSERT INTO mat_place_temperatures VALUES(?,?,?,?)', id, temperatureRule, place.temperature, at);
+      if (run('INSERT INTO mat_place_temperatures VALUES(?,?,?,?)', id, temperatureRule, place.temperature, at).changes!==1)
+        throw Error('TEMPERATURE_FENCE');
     }
   }
   for (const { personaId } of actors) {
@@ -86,7 +117,7 @@ export function appendMaterial(db, at, { places = [], actors = [], items = [] })
   }
 }
 
-export function material({ db, tx, now, worldInstanceId, person, publish, clock, scopeOf }) {
+export function material({ db, tx, now, worldInstanceId, person, publish, clock, scopeOf, endReading }) {
   if (!worldInstanceId || ![tx, now, person, publish, clock].every(f => typeof f === 'function')) {
     throw TypeError('material dependencies');
   }
@@ -161,6 +192,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     CREATE INDEX IF NOT EXISTS mat_person ON mat_activities(personaId);
     CREATE UNIQUE INDEX IF NOT EXISTS mat_reading ON mat_activities(personaId)
       WHERE action='read' AND status IN ('active','paused');
+    CREATE TABLE IF NOT EXISTS mat_choices(activityId TEXT PRIMARY KEY REFERENCES mat_activities,
+      sourceReceipt TEXT UNIQUE NOT NULL, choiceJSON TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS mat_grants(activityId TEXT REFERENCES mat_activities, generation INTEGER,
       sourceReceipt TEXT UNIQUE NOT NULL REFERENCES mat_effects(receiptId) DEFERRABLE INITIALLY DEFERRED,
       turnId TEXT UNIQUE NOT NULL, rootEventId TEXT NOT NULL,
@@ -354,7 +387,9 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         const book = local(p, a.itemId);
         if (book?.contentRevision === a.contentRevision && book.progress === a.progress) {
           const last = page(a, a.progress);
-          if (last) result.activity.text = last;
+          const origin=scopeOf?.(grant(a).turnId);
+          const same=origin && (origin.sessionId??null)===(c.sessionId??null) && (origin.bindingVersion??null)===(c.bindingVersion??null);
+          if (last && (!scopeOf || same || (origin && !origin.sessionId && c.privateLifeRecall))) result.activity.text = last;
         }
       }
     }
@@ -417,10 +452,13 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       sessionId: source.sessionId, bindingVersion: source.bindingVersion,
       type, occurredAt: at, visible, streamId: activityId ?? digest([worldInstanceId, 'item.transferred', effect.itemId]),
       seq: activityId ? afterRevision : beforeRevision };
-    run('INSERT INTO mat_effects VALUES(?,?,?,?,?,?)', eventId, receiptId, evidenceId, activityId ?? null,
+    if (!run('INSERT INTO mat_effects VALUES(?,?,?,?,?,?)', eventId, receiptId, evidenceId, activityId ?? null,
       afterRevision, JSON.stringify({ ...event, ...meta, rule: RULE, evidenceId, effect,
-        sourceReceipt: c.sourceReceipt, environmentEventId: c.environmentEventId }));
+        sourceReceipt: c.sourceReceipt, environmentEventId: c.environmentEventId })).changes) throw Error('MISSING_EFFECT');
     const result = publish(event);
+    if (type==='activity.ended' && visible.action==='read' && visible.status==='completed' && effect && endReading) {
+      endReading(get('SELECT * FROM mat_activities WHERE activityId=?',activityId),{...event,evidenceId,effect});
+    }
     if (typeof result?.then === 'function') Promise.resolve(result).catch(() => {});
     if (result === false || typeof result?.then === 'function') throw Error('PUBLICATION_FAILED');
     return { visible, ...meta, eventIds: [eventId], evidenceIds: evidenceId ? [evidenceId] : [] };
@@ -485,6 +523,19 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       throw Error('ACTIVITY_FENCE');
     }
     const visible = { ...view(a), ...extra };
+    if (type==='activity.ended' && a.action==='read') {
+      const choice=get(`SELECT m.choiceJSON,g.turnId FROM mat_choices m JOIN mat_grants g USING(activityId,sourceReceipt)
+        WHERE m.activityId=? AND g.generation=1`,a.activityId);
+      const origin=choice && scopeOf?.(choice.turnId), here=choice && scopeOf?.(c.turnId);
+      const sameScope=origin && here && origin.sessionId===here.sessionId && origin.bindingVersion===here.bindingVersion;
+      const ownerLife=origin && !origin.sessionId && here?.sessionId && c.privateLifeRecall===true;
+      if (choice && (!scopeOf || sameScope || ownerLife)) {
+        visible.choice=JSON.parse(choice.choiceJSON);
+        const forced=get(`SELECT 1 FROM mat_effects WHERE activityId=? AND json_extract(fact,'$.visible.reasonCode')
+          IN ('NOISE','TOO_DARK','NOT_AVAILABLE') LIMIT 1`,a.activityId);
+        if (forced) visible.choice.constraints.push('interrupted');
+      }
+    }
     if (effect?.afterBodyRevision) visible.body = bodySignals(a.personaId, body(a.personaId));
     return emit(c, receiptId, type, at, visible, { beforeRevision, afterRevision: a.revision,
       activityId: a.activityId, generation: a.generation, stage: a.stage }, effect);
@@ -508,6 +559,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       item?.contentRevision ?? null, RULE, c.permissionVersion, c.runtimeGeneration, item?.progress ?? 0,
       item?.total ?? call.args.duration, p.place, p.revision, p.lightRevision, at);
       a = latest(p.id);
+      if (call.choice && !run('INSERT INTO mat_choices VALUES(?,?,?)',id,receiptId,JSON.stringify(call.choice)).changes) throw Error('CHOICE_FENCE');
     }
     Object.assign(a, { generation: a.generation + 1, status: 'active', reasonCode: null, place: p.place,
       actorRevision: p.revision, lightRevision: p.lightRevision, itemRevision: item?.revision ?? null, since: at,

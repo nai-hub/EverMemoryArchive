@@ -85,7 +85,16 @@ export function planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarge
       AND state='leased' AND untilMs>?`,itemId,revision,lease,now()).changes);
   }
   function finish({itemId,revision,lease},status,parent,a) {
-    if (!db.isTransaction || !run(`UPDATE due_dispatch SET state=? WHERE itemId=? AND revision=?
+    if (!db.isTransaction) throw Error('EXPIRED_LEASE');
+    if (status==='progressed') {
+      // A route leg is one independently committed physical transaction. Remove
+      // only this dispatch so the unchanged authoritative item becomes due on a
+      // later pulse; the caller's bounded due snapshot prevents a second leg now.
+      if (!run(`DELETE FROM due_dispatch WHERE itemId=? AND revision=? AND state='executing'
+        AND lease=? AND untilMs>?`,itemId,revision,lease,now()).changes) throw Error('EXPIRED_LEASE');
+      return;
+    }
+    if (!run(`UPDATE due_dispatch SET state=? WHERE itemId=? AND revision=?
       AND state='executing' AND lease=? AND untilMs>?`,status==='NEEDS_ATTENTION'?status:'acknowledged',
       itemId,revision,lease,now()).changes) throw Error('EXPIRED_LEASE');
     if (status==='due') run(`INSERT INTO reconsider(itemId,personaId,parentTaskRef,deadline,permissionVersion,runtimeGeneration,untilTick)

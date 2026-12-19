@@ -3,7 +3,7 @@ import {modelReservation,penguinPolicy} from './gate.mjs';
 export const originalModel=Object.freeze({id:'deepseek/deepseek-v4-flash',provider:'deepseek',modelId:'deepseek-v4-flash',
   contextWindow:1000000,inputPrice:penguinPolicy.inputPrice,outputPrice:penguinPolicy.outputPrice,
   thinking:Object.freeze(['low','high','max'])});
-export const isChat=c=>!!c.sessionId && c.contentRef!=='plan-due';
+export const isChat=c=>!!c.sessionId && c.contentRef!=='plan-due' && !c.contentRef?.startsWith('life-change:');
 
 // Preferences contain only opaque project model IDs. An older installation has
 // no row and keeps its original route even when other models become available.

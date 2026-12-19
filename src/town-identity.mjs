@@ -1,4 +1,4 @@
-import {townTools as tools,toolCatalogVersion} from './tool-catalog.mjs';
+import {townTools as tools,lifeCatalogVersion} from './tool-catalog.mjs';
 import {digest} from './runtime.mjs';
 import {cleanupLedger} from './cleanup.mjs';
 import {turnControl} from './turn-control.mjs';
@@ -48,7 +48,7 @@ export function avatar(url) {
   return false;
 }
 
-export function townIdentity({db,now,core,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel]}) {
+export function townIdentity({db,now,core,observeOnly=false,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel]}) {
   db.exec(`CREATE TABLE IF NOT EXISTS town_people(
     id TEXT PRIMARY KEY REFERENCES people, name TEXT NOT NULL, address TEXT NOT NULL,avatar TEXT NOT NULL,
     trainingSource TEXT, session TEXT UNIQUE NOT NULL,thinking TEXT NOT NULL DEFAULT 'low',
@@ -72,7 +72,7 @@ export function townIdentity({db,now,core,geography,cards=[],cleanup=cleanupLedg
     write('UPDATE town_people SET attempts=?,budget=?,leisure=?,version=version+1 WHERE id=?',
       b.limit,Math.round(b.budget*1e6),Math.round(b.leisure*1e6),b.id);
     turns.invalidate(all?'':b.id);
-  });
+  },observeOnly);
   const models=townModels(db,entries,requireThat);
   const one=(sql,...args)=>db.prepare(sql).get(...args);
   const write=(sql,...args)=>db.prepare(sql).run(...args);
@@ -120,7 +120,7 @@ export function townIdentity({db,now,core,geography,cards=[],cleanup=cleanupLedg
       // Check the approved projection before registration. No corpus is required.
       if (draft) requireThat(draft.source===trainingSource(draft.style),'STALE_VERSION');
       const profile=[name,b.profile,draft?.style].filter(Boolean).join('\n');
-      core.register({personaId:id,profile,tools,catalogVersion:toolCatalogVersion});
+      core.register({personaId:id,profile,tools,catalogVersion:lifeCatalogVersion});
       geography.join(id);
       write(`INSERT INTO town_people(id,name,address,avatar,trainingSource,session,nextAt) VALUES(?,?,?,?,?,?,?)`,
         id,name,address,b.avatar,draft?.source??null,randomUUID(),now()+1800000);
@@ -145,10 +145,11 @@ export function townIdentity({db,now,core,geography,cards=[],cleanup=cleanupLedg
   }
   function configure(b) {
     must(b.id);
-    requireThat(dailyValid(b) &&
+    requireThat((dailyValid(b) || (observeOnly && !Object.hasOwn(b,'limit'))) &&
       ['low','high','max'].includes(b.thinking) && typeof b.sharing==='boolean');
     models.validate(b);
-    write(`UPDATE town_people SET attempts=?,thinking=?,budget=?,leisure=?,sharing=?,version=version+1 WHERE id=?`,
+    if (observeOnly) write('UPDATE town_people SET thinking=?,sharing=?,version=version+1 WHERE id=?',b.thinking,+b.sharing,b.id);
+    else write(`UPDATE town_people SET attempts=?,thinking=?,budget=?,leisure=?,sharing=?,version=version+1 WHERE id=?`,
       b.limit,b.thinking,Math.round(b.budget*1e6),Math.round(b.leisure*1e6),+b.sharing,b.id);
     turns.invalidate(b.id);
   }
@@ -158,7 +159,9 @@ export function townIdentity({db,now,core,geography,cards=[],cleanup=cleanupLedg
     const sessions=db.prepare('SELECT id,at FROM town_sessions WHERE persona=? ORDER BY rowid DESC LIMIT 100').all(id);
     // No creation evidence in a legacy archive. Never infer it from current settings.
     const baseline=one('SELECT source,lockVersion FROM town_baselines WHERE personaId=?',id)??{source:'unknown',lockVersion:null};
-    return {id,name,address,avatar,session,sessions,baseline,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings:{...prefs,...budgets.fields(p),thinking,budget:budget/1e6,leisure:leisure/1e6,limit,sharing:!!sharing},usage};
+    const settings={...prefs,thinking,sharing:!!sharing};
+    if (!observeOnly) Object.assign(settings,budgets.fields(p),{budget:budget/1e6,leisure:leisure/1e6,limit});
+    return {id,name,address,avatar,session,sessions,baseline,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings,usage};
   }
   return {expireTraining,deferIdle,models,person,must,train,training,session,save,configure,budgets,admit:budgets.admit,view};
 }

@@ -10,6 +10,60 @@ const LEASE_MS = 5000;
 const retryMs = attempts => 1000 * 2 ** (attempts - 1);
 const text = v => typeof v === 'string' && v.length <= 256 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
 
+const hasColumns = (db, table, required) => {
+  if (!db?.prepare) return false;
+  const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+  return required.every(column => columns.has(column));
+};
+
+const jointCalendarReady = db =>
+  hasColumns(db, 'world_invitations', ['invitationId', 'revision', 'proposerId', 'recipientId', 'startAt', 'endAt',
+    'state', 'acceptedByProposer', 'acceptedByRecipient']) &&
+  hasColumns(db, 'joint_consents', ['invitationId', 'revision', 'personaId', 'permissionVersion', 'runtimeGeneration']) &&
+  hasColumns(db, 'joint_activities', ['activityId','invitationId','invitationRevision']) &&
+  hasColumns(db, 'joint_participants', ['activityId','personaId','state']) &&
+  hasColumns(db, 'joint_revocations', ['personaId', 'permissionVersion', 'runtimeGeneration']) &&
+  hasColumns(db, 'people', ['personaId', 'enabled', 'permissionVersion', 'runtimeGeneration']);
+
+function acceptedJointWindows(db, personaId, from, until, excludeInvitationId = null, limit = 32, departure = false) {
+  if (!jointCalendarReady(db) || !text(personaId) || !Number.isSafeInteger(from) || !Number.isSafeInteger(until) ||
+      from >= until || !Number.isSafeInteger(limit) || limit < 1 || limit > 32) return [];
+  return db.prepare(`SELECT i.startAt,i.endAt FROM world_invitations i
+    JOIN joint_consents pc ON pc.invitationId=i.invitationId AND pc.revision=i.revision AND pc.personaId=i.proposerId
+    JOIN joint_consents rc ON rc.invitationId=i.invitationId AND rc.revision=i.revision AND rc.personaId=i.recipientId
+    JOIN people proposer ON proposer.personaId=i.proposerId
+    JOIN people recipient ON recipient.personaId=i.recipientId
+    WHERE i.state='accepted' AND i.acceptedByProposer=1 AND i.acceptedByRecipient=1
+      AND (i.proposerId=? OR i.recipientId=?) AND i.startAt<? AND i.endAt>?
+      AND (? IS NULL OR i.invitationId<>?)
+      AND NOT EXISTS (SELECT 1 FROM joint_activities a JOIN joint_participants j USING(activityId)
+        WHERE a.invitationId=i.invitationId AND a.invitationRevision=i.revision AND j.personaId=?
+        AND (j.state<>'active' OR ?))
+      AND proposer.enabled=1 AND proposer.permissionVersion=pc.permissionVersion
+      AND proposer.runtimeGeneration=pc.runtimeGeneration
+      AND recipient.enabled=1 AND recipient.permissionVersion=rc.permissionVersion
+      AND recipient.runtimeGeneration=rc.runtimeGeneration
+      AND NOT EXISTS (SELECT 1 FROM joint_revocations r WHERE r.personaId=pc.personaId
+        AND r.permissionVersion=pc.permissionVersion AND r.runtimeGeneration=pc.runtimeGeneration)
+      AND NOT EXISTS (SELECT 1 FROM joint_revocations r WHERE r.personaId=rc.personaId
+        AND r.permissionVersion=rc.permissionVersion AND r.runtimeGeneration=rc.runtimeGeneration)
+    ORDER BY i.startAt,i.endAt,i.invitationId LIMIT ?`)
+    .all(personaId, personaId, until, from, excludeInvitationId, excludeInvitationId, personaId, +departure, limit);
+}
+
+// Planning may call these read-only helpers when social is assembled. Missing or
+// pre-consent social schemas grant no joint authority and therefore report no window.
+// Movement can end this actor's actual participation. Future agreements
+// and every other participant keep their own calendar and consent.
+export function jointBusy(db, personaId, startAt, endAt, departure=false) {
+  return acceptedJointWindows(db, personaId, startAt, endAt, null, 1, departure).length > 0;
+}
+
+export function jointWindows(db, personaId, from, until) {
+  return acceptedJointWindows(db, personaId, from, until).map(({ startAt, endAt }) =>
+    ({ startAt, endAt, timeZone: 'UTC' }));
+}
+
 function profileName(profile) {
   if (typeof profile !== 'string') return null;
   const line = profile.split(/\r?\n/u)[0]?.trim();
@@ -99,6 +153,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       CHECK(startAt < endAt),
       PRIMARY KEY(invitationId, revision)
     ) STRICT;
+    CREATE INDEX IF NOT EXISTS inv_receipt ON world_invitations(receiptId);
     CREATE INDEX IF NOT EXISTS inv_party ON world_invitations(proposerId, recipientId, state);
     CREATE INDEX IF NOT EXISTS inv_recipient ON world_invitations(recipientId, state);
     CREATE TABLE IF NOT EXISTS joint_activities (
@@ -186,6 +241,25 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
 
   function hasMat() {
     return !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_activities'");
+  }
+
+  function personalBusy(personaId, startAt, endAt) {
+    const p = person?.(personaId);
+    if (!p || !hasColumns(db, 'calendars', ['personaId', 'planId']) ||
+        !hasColumns(db, 'appointments', ['planId', 'startAt', 'endAt', 'state', 'permissionVersion', 'runtimeGeneration'])) {
+      return false;
+    }
+    return !!get(`SELECT 1 FROM appointments JOIN calendars USING(planId)
+      WHERE personaId=? AND state IN ('scheduled','active') AND permissionVersion=? AND runtimeGeneration=?
+        AND startAt<? AND endAt>? LIMIT 1`, personaId, p.permissionVersion, p.runtimeGeneration, endAt, startAt);
+  }
+
+  function jointConflict(personaId, startAt, endAt, excludeInvitationId = null) {
+    return acceptedJointWindows(db, personaId, startAt, endAt, excludeInvitationId, 1).length > 0;
+  }
+
+  function timeConflict(personaId, startAt, endAt, excludeInvitationId = null) {
+    return personalBusy(personaId, startAt, endAt) || jointConflict(personaId, startAt, endAt, excludeInvitationId);
   }
 
   function isSleeping(personaId) {
@@ -487,10 +561,12 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
         if (joint) return { rejected: 'CONFLICT' };
         const otherId = inv.proposerId === c.personaId ? inv.recipientId : inv.proposerId;
         if (peer.personaId !== otherId) return null;
-        if (args.timeWindow.startAt < clock()) return { rejected: 'CONFLICT' };
+        if (args.timeWindow.startAt < clock() || timeConflict(c.personaId, args.timeWindow.startAt,
+          args.timeWindow.endAt, inv.invitationId)) return { rejected: 'CONFLICT' };
         return { kind: 'invite_reschedule', peer, goal, inv };
       }
-      if (args.timeWindow.startAt < clock()) return { rejected: 'CONFLICT' };
+      if (args.timeWindow.startAt < clock() || timeConflict(c.personaId, args.timeWindow.startAt,
+        args.timeWindow.endAt)) return { rejected: 'CONFLICT' };
       return { kind: 'invite_new', peer, goal };
     }
     if (name === 'respond') {
@@ -501,7 +577,16 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       if (inv.state !== 'open' || inv.recipientId !== c.personaId || inv.endAt <= clock()) return null;
       // An invitation reference identifies a revision, not a remote communication channel.
       if (!s.actors.some(a => a.personaId === inv.proposerId) || !validConsent(inv, inv.proposerId)) return null;
-      if (args.decision === 'reschedule' && args.timeWindow.startAt < clock()) return { rejected: 'CONFLICT' };
+      const window = args.decision === 'reschedule'
+        ? args.timeWindow
+        : { startAt: inv.startAt, endAt: inv.endAt };
+      if ((args.decision === 'accept' || args.decision === 'reschedule') &&
+          (window.startAt < clock() || timeConflict(c.personaId, window.startAt, window.endAt, inv.invitationId))) {
+        return { rejected: 'CONFLICT' };
+      }
+      if (args.decision==='accept' && timeConflict(inv.proposerId,window.startAt,window.endAt,inv.invitationId)) {
+        return {rejected:'CONFLICT'};
+      }
       return { kind: 'respond', inv };
     }
     if (name === 'startJoint') {
@@ -518,9 +603,11 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       if (s.actor.place !== inv.placeId) return null;
       const otherId = inv.proposerId === c.personaId ? inv.recipientId : inv.proposerId;
       const otherActor = (s.actors ?? visibleActors(c, s)).find(a => a.personaId === otherId);
+      if (timeConflict(c.personaId, inv.startAt, inv.endAt, inv.invitationId) ||
+          timeConflict(otherId, inv.startAt, inv.endAt, inv.invitationId)) return { rejected: 'CONFLICT' };
       if (participating(c.personaId) || participating(otherId) || (hasMat() && get(`SELECT 1 FROM mat_activities
         WHERE personaId IN (?,?) AND status='active' LIMIT 1`,c.personaId,otherId))) return null;
-      if (!otherActor || isSleeping(otherId) || (person && !person(otherId)?.enabled)) return null;
+      if (!otherActor || isSleeping(c.personaId) || isSleeping(otherId) || (person && !person(otherId)?.enabled)) return null;
       if (inv.goalKind === 'item') {
         let itemId = null;
         try {
@@ -937,6 +1024,11 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     resolve,
     apply,
     advance,
+    // Only the current receipt can offer a reconsideration. A replaced or
+    // already answered invitation remains an experience in the original stream.
+    currentInvitation: eventId => !!get(`SELECT 1 FROM facts f JOIN world_invitations i USING(receiptId)
+      WHERE f.eventId=? AND f.kind='invitation.changed' AND i.state IN ('open','accepted','declined') AND i.endAt>?
+      AND NOT EXISTS(SELECT 1 FROM world_invitations n WHERE n.invitationId=i.invitationId AND n.revision>i.revision)`,eventId,clock()),
     invitationOf: (invitationId, revision) => get('SELECT * FROM world_invitations WHERE invitationId=? AND revision=?', invitationId, revision),
     jointOf: activityId => ({
       activity: get('SELECT * FROM joint_activities WHERE activityId=?', activityId),

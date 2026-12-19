@@ -255,3 +255,63 @@ test('G07 explicit open alone does not authorize close, transfer, take or drinki
   rejected(call('drink',{itemRef:v['壶'].itemRef}));rejected(call('take',{itemRef:v['壶'].itemRef}));
   assert.deepEqual(supply(f),before);
 });
+
+test('W01/G10 public map reads live placements, including new definitions and duplicate names, without granting actor access',async t=>{
+  const custom=structuredClone(world);
+  custom.objects.push({id:'new-model',rule:1,shape:'solid',placeId:'kitchen',name:'海螺标本'},
+    {id:'another-model',rule:1,shape:'solid',placeId:'study',name:'海螺标本'});
+  const f=setup(t,{world:custom}),p=(await f.add('reader')).people[0];
+  const items=async()=> (await f.state()).world.items;
+  const kitchen=async()=> (await items()).filter(i=>i.placeId==='kitchen');
+  const find=async name=>(await kitchen()).find(i=>i.name===name);
+  const initial=await items();
+  assert.deepEqual(initial.filter(i=>i.name==='海螺标本').map(i=>i.placeId).sort(),['kitchen','study']);
+  assert.equal((await find('蟹肉饭团')).kind,'food');
+  assert.equal((await find('木柜')).opened,false);
+  assert.equal((await find('白杯')).portions,0);
+  assert.equal((await find('玻璃水壶')).portions,2);
+  assert.equal(await find('蓝杯'),undefined);
+  assert.doesNotMatch(JSON.stringify(initial),/itemRef|destinationRef|affordance|sourceEvent|definitionDigest|holder|owner|users|receipt|batch/);
+  assert.deepEqual(await items(),initial);assert.equal(f.requests.length,0);
+  async function ask(fn) {
+    f.wait();await f.say(p.session,'test');
+    f.reply.push(i=>fn(data(i).scene));assert.equal(await f.pulse(false),'completed');
+    assert.equal(result(f.requests.at(-1)).status,'committed');
+  }
+  await ask(s=>{
+    assert.ok(!s.items.some(i=>i.name==='木柜'));
+    return tool('move',{destinationRef:s.destinations.find(d=>d.name==='小厨房').destinationRef});
+  });
+  await ask(s=>tool('open',{targetRef:s.items.find(i=>i.name==='木柜').itemRef}));
+  assert.equal((await find('木柜')).opened,true);
+  assert.equal(await find('蓝杯'),undefined);
+  await ask(s=>tool('take',{itemRef:s.items.find(i=>i.name==='蓝杯').itemRef}));
+  assert.equal(await find('蓝杯'),undefined);
+  await ask(s=>tool('put',{itemRef:s.inventory.find(i=>i.name==='蓝杯').itemRef,destinationRef:s.place.destinationRef}));
+  assert.equal((await find('蓝杯')).portions,0);
+  await ask(s=>{
+    const cup=s.items.find(i=>i.name==='蓝杯');
+    return tool('use',{targetRef:cup.itemRef,affordanceRef:cup.affordanceRef,inputRefs:[s.items.find(i=>i.name==='玻璃水壶').itemRef]});
+  });
+  await f.restart();
+  assert.equal((await find('蓝杯')).portions,1);assert.equal((await find('玻璃水壶')).portions,1);
+  assert.equal((await items()).length,initial.length+1);
+});
+
+test('W01/G10 public map excludes restricted, dark, invalid and unsupported placements',async t=>{
+  const f=setup(t);await f.add('reader');
+  const kitchen=async()=> (await f.state()).world.items.filter(i=>i.placeId==='kitchen').map(i=>i.name);
+  assert.ok((await kitchen()).includes('木柜'));
+  f.db.exec(`UPDATE mat_lights SET lit=0 WHERE place='kitchen'`);
+  assert.deepEqual(await kitchen(),[]);
+  f.db.exec(`UPDATE mat_lights SET lit=1 WHERE place='kitchen';
+    UPDATE world_place_meta SET isPrivate=1 WHERE placeId='kitchen'`);
+  assert.deepEqual(await kitchen(),[]);
+  f.db.exec(`UPDATE world_place_meta SET isPrivate=0 WHERE placeId='kitchen';
+    UPDATE world_objects SET owner='reader' WHERE id='cup-white';
+    UPDATE world_objects SET rule=99 WHERE id='cupboard';
+    UPDATE object_origins SET sourceEvent='invalid' WHERE id='casement';
+    UPDATE object_origins SET initialWater=0 WHERE id='jug'`);
+  assert.deepEqual(await kitchen(),world.items.filter(i=>i.placeId==='kitchen').map(i=>i.name).sort());
+  assert.equal(f.requests.length,0);
+});

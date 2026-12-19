@@ -10,7 +10,7 @@ const repo=resolve(import.meta.dirname,'..');
 const lib=resolve(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'));
 const workbench='workbenches/ema-friends';
 const engine=[
-  'object-rules','conversation-tools','tool-catalog','body-dimensions','cognition','cleanup','core','delivery','gate','life-tools','material','penguin','penguin-worker','planning',
+  'town-upgrade','object-rules','conversation-tools','tool-catalog','body-dimensions','cognition','cleanup','core','delivery','gate','life-tools','life-opportunities','personal-goals','plan-routes','material','penguin','penguin-worker','planning',
   'runtime','turn-control','social-directory','world-management','plan-schedule','social','stages','store','town','town-models','town-budget','town-admin','town-connections','town-growth','town-maintenance','town-archive','town-bilibili','town-channels','town-identity',
   'town-qq','town-room','town-training','town-world','world','world-agent',
 ];
@@ -105,13 +105,13 @@ try {
     hashes[name]=sha256(data);
   }
   include('package.json',read(repo,'plugin/package.json'));
-  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v052/')}`,read(repo,`plugin/${workbench}/${name}`));
+  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v055/')}`,read(repo,`plugin/${workbench}/${name}`));
   include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
-  for (const name of engine) include(`${workbench}/lib-v052/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
+  for (const name of engine) include(`${workbench}/lib-v055/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
   for (const [name,digest] of Object.entries(companion)) {
     const data=read(repo,`vendor/companion/${name}`);
     assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);
-    include(`${workbench}/lib-v052/vendor/companion/${name}`,data);
+    include(`${workbench}/lib-v055/vendor/companion/${name}`,data);
   }
 
   // Only the compiler sees node_modules. Only its interface manifest ships.
@@ -123,7 +123,7 @@ try {
   include('ifaces.json',read(compiler,'ifaces.json'));
   const wk=join(bundle,workbench);
   run(['--check',join(wk,'ui/town.js')]);
-  run(['--input-type=module','-e',"await import('./lib-v052/engine/town-bilibili.mjs')"],wk);
+  run(['--input-type=module','-e',"await import('./lib-v055/engine/town-bilibili.mjs')"],wk);
   write(tmp,'check-friends.mjs',read(repo,'scripts/check-friends.mjs'));
   run(['--allow-worker',join(tmp,'check-friends.mjs'),lib,bundle]);
 

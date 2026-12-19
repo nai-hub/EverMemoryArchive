@@ -114,7 +114,10 @@ export function worldManagement({ db, worldInstanceId }) {
       run('INSERT INTO world_places VALUES(?,?)', id, name);
       run('INSERT INTO world_edges VALUES(?,?),(?,?)', placeId, id, id, placeId);
       directory.addPlace(id);
-      appendMaterial(db, at, { places: [{ id }] });
+      // In temperature-enabled towns a new facility starts with its site's
+      // environment, effective only from the construction boundary.
+      const environment=get('SELECT temperature FROM mat_place_temperatures WHERE place=?',placeId);
+      appendMaterial(db, at, { places: [{ id,...environment }] });
     } else {
       if (floorCount(db,placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
       run('INSERT INTO world_items(id,name,place) VALUES(?,?,?)', id, name, placeId);

@@ -13,6 +13,35 @@ const fields=new Set(['id','name','shape','placeId','inside','holder','capacity'
 export function floorCount(db,place) {
   return db.prepare(`SELECT (SELECT count(*) FROM world_items WHERE place=?)+(SELECT count(*) FROM world_objects WHERE place=?) n`).get(place,place).n;
 }
+// Reuse the same rule, origin and water checks for the actor and the public map.
+function objectEvidence(db) {
+  const stock=db.prepare('SELECT count(*) n FROM object_portions WHERE vessel=?');
+  const originById=db.prepare('SELECT rule,sourceEvent,initialWater FROM object_origins WHERE id=?');
+  const batchById=db.prepare('SELECT count(*) n,coalesce(max(ordinal),0) last FROM object_portions WHERE batch=?');
+  const units=key=>stock.get(key).n;
+  function supported(o) {
+    const origin=originById.get(o.id);
+    if(!origin || o.rule!==RULE || origin.rule!==RULE || origin.sourceEvent!==digest(['seed',o.id,RULE])) return false;
+    if(o.shape!=='vessel') return origin.initialWater===0;
+    const batch=batchById.get(o.id);
+    return batch.n===origin.initialWater && batch.last===origin.initialWater && units(o.id)<=o.capacity;
+  }
+  return {units,supported};
+}
+
+// The map has no actor privileges. Only direct, unowned placements are public.
+// In particular, opening a cabinet does not publish its contents to the town.
+export function publicFloorObjects(db) {
+  const {units,supported}=objectEvidence(db);
+  return db.prepare(`SELECT o.id,o.name,o.place AS placeId,o.rule,o.shape,o.capacity,o.opened
+    FROM world_objects o JOIN town_public_places p ON p.id=o.place AND p.lit=1
+    WHERE o.owner IS NULL AND o.users='[]' AND o.holder IS NULL AND o.inside IS NULL
+    ORDER BY o.place,o.id LIMIT ?`).all(MAX).filter(supported)
+    .map(({id,name,placeId,shape,opened,capacity})=>({id,name,placeId,kind:shape,texture:false,
+      ...((shape==='panel'||shape==='storage') && {opened:!!opened}),
+      ...(shape==='vessel' && {portions:units(id),capacity})}));
+}
+
 export function objectRules(db,clock,body,limit) {
   const get=(sql,...args)=>db.prepare(sql).get(...args);
   const run=(sql,...args)=>db.prepare(sql).run(...args);
@@ -31,16 +60,9 @@ export function objectRules(db,clock,body,limit) {
     CREATE INDEX IF NOT EXISTS portions_in ON object_portions(vessel,batch,ordinal);
     CREATE TABLE IF NOT EXISTS object_occupancy(id TEXT PRIMARY KEY REFERENCES world_objects,personaId TEXT NOT NULL,
       receiptId TEXT NOT NULL,untilMs INTEGER NOT NULL) STRICT;`);
-  const units=key=>get('SELECT count(*) n FROM object_portions WHERE vessel=?',key).n;
+  const {units,supported}=objectEvidence(db);
   const slots=key=>get('SELECT count(*) n FROM world_objects WHERE inside=?',key).n;
   const rows=()=>new Map(db.prepare('SELECT * FROM world_objects ORDER BY id LIMIT ?').all(MAX+1).map(r=>[r.id,r]));
-  function supported(o) {
-    const origin=get('SELECT * FROM object_origins WHERE id=?',o.id);
-    if(!origin || o.rule!==RULE || origin.rule!==RULE || origin.sourceEvent!==digest(['seed',o.id,RULE])) return false;
-    if(o.shape!=='vessel') return origin.initialWater===0;
-    const batch=get('SELECT count(*) n,coalesce(max(ordinal),0) last FROM object_portions WHERE batch=?',o.id);
-    return batch.n===origin.initialWater && batch.last===origin.initialWater && units(o.id)<=o.capacity;
-  }
   function path(map,row) {
     const chain=[];
     while (row) {

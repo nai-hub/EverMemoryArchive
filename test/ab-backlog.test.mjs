@@ -76,7 +76,7 @@ test('G09 real town material grant survives two failed page commits at each stag
     f.db.exec('DROP TRIGGER failpage');await f.pulse();
     assert.equal(f.one('SELECT progress FROM mat_activities').progress,page);
   }
-  f.wait(86400);await f.pulse();
+  f.wait(86400);await f.pulse(false);
   assert.equal(f.one('SELECT status FROM mat_activities').status,'paused');
   assert.equal(count(f,'mat_grants'),1);assert.equal(count(f,'turns'),1);
   assert.equal(count(f,"mat_effects WHERE json_extract(fact,'$.effect.page') IS NOT NULL"),3);

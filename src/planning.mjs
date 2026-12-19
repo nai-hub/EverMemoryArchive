@@ -1,4 +1,6 @@
 import {planSchedule} from './plan-schedule.mjs';
+import {planRoutes} from './plan-routes.mjs';
+import {jointBusy,jointWindows} from './social.mjs';
 import {personalIntentions} from './cognition.mjs';
 import {canDeriveTurn,digest} from './runtime.mjs';
 import {createHmac,randomUUID as uid} from 'node:crypto';
@@ -20,7 +22,10 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       activityId TEXT UNIQUE,actionReceipt TEXT UNIQUE,evidenceId TEXT UNIQUE,state TEXT NOT NULL,
       sourceReceipt TEXT NOT NULL,PRIMARY KEY(itemId,revision));`);
   const get=(sql,...a)=>db.prepare(sql).get(...a);
-  const run=(sql,...a)=>db.prepare(sql).run(...a);
+  function run(sql,...args) {
+    // Every authoritative plan mutation below must affect exactly one row.
+    if (db.prepare(sql).run(...args).changes!==1) throw Error('PLAN_WRITE_CONFLICT');
+  }
   const rows=(sql,...a)=>db.prepare(sql).all(...a);
   const calendar=c=>get('SELECT * FROM calendars WHERE personaId=?',c.personaId);
   function ref(c,kind,key,revision) {
@@ -33,41 +38,105 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     const source=scopeOf(turnId);
     return !!source && source.sessionId===(c.sessionId??null) && source.bindingVersion===(c.bindingVersion??null);
   }
-  function active(c) {
+  function scopedIntentions(c,states=[1]) {
+    const marks=states.map(()=>'?').join(',');
     return rows(`SELECT i.*,w.origin FROM intentions i JOIN intent_scope s USING(intentId)
       JOIN world_calls w ON w.receipt_id=i.receiptId WHERE i.personaId=? AND i.permissionVersion=?
-      AND s.sessionId=? AND active=1 ORDER BY i.rowid DESC LIMIT 32`,c.personaId,c.permissionVersion,c.sessionId??'')
-      .filter(i=>sameSession(c,JSON.parse(i.origin).turnId));
+      AND s.sessionId=? AND active IN (${marks}) ORDER BY i.rowid DESC LIMIT 32`,c.personaId,c.permissionVersion,
+      c.sessionId??'',...states).filter(i=>sameSession(c,JSON.parse(i.origin).turnId));
   }
+  const active=c=>scopedIntentions(c,[1]);
+  const retained=c=>scopedIntentions(c,[1,2]);
   const planRef=c=>ref(c,'plan',c.personaId,calendar(c)?.revision??0);
   const intentRef=(c,i)=>ref(c,'intent',i.intentId,i.revision);
   const itemRef=(c,i)=>ref(c,'appointment',i.itemId,i.revision);
+  const routes=planRoutes({db,scopeOf,routeRef:(c,key)=>ref(c,'route',key,1)});
   function entries(c) {
     return rows(`SELECT a.* FROM appointments a JOIN calendars p USING(planId) JOIN turns t ON t.turnId=a.turnId JOIN wake_scope w USING(wakeId)
       WHERE p.personaId=? AND a.permissionVersion=? AND w.sessionId IS ? AND w.bindingVersion IS ?
       AND a.runtimeGeneration=? AND a.state='scheduled' AND endAt>? ORDER BY startAt LIMIT 32`,c.personaId,c.permissionVersion,
       c.sessionId??null,c.bindingVersion??null,c.runtimeGeneration,clock()).filter(a=>sameSession(c,a.turnId) && authorized({...a,personaId:c.personaId}));
   }
-  function view(c,w) {
-    return {status:'plan',observedAt:clock(),planRef:planRef(c),
-      intentions:active(c).map(i=>({intentRef:intentRef(c,i),goalRef:intentRef(c,i),text:i.text})),
-      items:entries(c).filter(i=>!w || (i.startAt<w.endAt && i.endAt>w.startAt)).map(i=>({
-        itemRef:itemRef(c,i),goal:JSON.parse(i.goal).label,timeWindow:{startAt:i.startAt,endAt:i.endAt,timeZone:'UTC'},state:i.state}))};
+  function anonymousBusy(c,w) {
+    if (c.lifeV2!==true) return [];
+    const from=w?.startAt??clock(), until=w?.endAt??Number.MAX_SAFE_INTEGER;
+    const privateWindows=rows(`SELECT a.*,s.sessionId,s.bindingVersion FROM appointments a JOIN calendars p USING(planId)
+      JOIN turns t ON t.turnId=a.turnId JOIN wake_scope s USING(wakeId)
+      WHERE p.personaId=? AND a.permissionVersion=? AND a.runtimeGeneration=?
+        AND a.state IN ('scheduled','active') AND a.startAt<? AND a.endAt>? ORDER BY a.startAt LIMIT 64`,
+      c.personaId,c.permissionVersion,c.runtimeGeneration,until,from)
+      .filter(a=>(a.sessionId!==(c.sessionId??null) || a.bindingVersion!==(c.bindingVersion??null)) &&
+        authorized({...a,personaId:c.personaId})).map(a=>({startAt:a.startAt,endAt:a.endAt,timeZone:'UTC'}));
+    const all=[...privateWindows,...jointWindows(db,c.personaId,from,until)]
+      .sort((a,b)=>a.startAt-b.startAt || a.endAt-b.endAt);
+    const merged=[];
+    for (const slot of all) {
+      const last=merged.at(-1);
+      if (last && slot.startAt<=last.endAt) last.endAt=Math.max(last.endAt,slot.endAt);
+      else if (merged.length<32) merged.push({...slot});
+    }
+    return merged;
+  }
+  function view(c,w,s,permits) {
+    const intents=(c.lifeV2===true?retained(c):active(c)).map(i=>({intentRef:intentRef(c,i),goalRef:intentRef(c,i),text:i.text,
+      ...(c.lifeV2===true && {state:i.active===2?'suspended':'active'})}));
+    const result={status:'plan',observedAt:clock(),planRef:planRef(c),intentions:intents,
+      items:entries(c).filter(i=>!w || (i.startAt<w.endAt && i.endAt>w.startAt)).map(i=>{
+        const goal=JSON.parse(i.goal),completed=c.lifeV2===true && goal.kind==='route'?routes.completed(i.itemId):0;
+        return {itemRef:itemRef(c,i),goal:goal.label,timeWindow:{startAt:i.startAt,endAt:i.endAt,timeZone:'UTC'},state:i.state,
+          ...(goal.commitmentId && permits && !permits({...i,...c},i.startAt) && {commitmentInvalid:true}),
+          ...(goal.kind==='route' && c.lifeV2===true && {progress:{completedLegs:completed,totalLegs:2}})};
+      })};
+    if (c.lifeV2===true) Object.assign(result,{routes:routes.view(c,s),busy:anonymousBusy(c,w)});
+    return result;
+  }
+  // Bind each page to the same authorized visible projection, time window,
+  // turn and lease. With two calls per turn any page must be selectable directly.
+  function page(c,{timeWindow,pageRef},s,goals) {
+    const full={...view(c,timeWindow,s,goals?.permits),...goals?.view(c)};
+    if (c.originalPlan) return full;
+    const groups=Object.keys(full).filter(key=>Array.isArray(full[key]));
+    const empty=()=>({...full,...Object.fromEntries(groups.map(k=>[k,[]]))});
+    const pages=[empty()];
+    let bytes=0,nodes=0;
+    for (const key of groups) for (const item of full[key]) {
+      let count=0;
+      const size=Buffer.byteLength(JSON.stringify(item,(_,v)=>{count++;return v;}))+1;
+      if (size>12288 || count>900) return {status:'rejected',reasonCode:'NEEDS_ATTENTION'};
+      if (pages.at(-1)[key].length>=16 || bytes+size>12288 || nodes+count>900) {
+        pages.push(empty()); bytes=nodes=0;
+      }
+      pages.at(-1)[key].push(item);
+      bytes+=size; nodes+=count;
+    }
+    const binding=digest([timeWindow,full]);
+    const refs=pages.map((_,index)=>ref(c,'plan-page',binding,index));
+    const index=pageRef===undefined?0:refs.indexOf(pageRef);
+    if (index<0) return {status:'rejected',reasonCode:'STALE_VERSION'};
+    if (pages.length===1) return full;
+    return {...pages[index],partial:true,pageRef:refs[index],pages:refs.map(pageRef=>({pageRef})),
+      ...(refs[index+1] && {nextPageRef:refs[index+1]})};
   }
   function resolve(c,call,s) {
     const a=call.args;
-    if (call.name==='viewPlan') return {};
+    if (call.name==='viewPlan') return {scene:s};
     if (call.name==='rememberIntent') {
-      if (a.operation==='create') return active(c).length<32 ? {} : null;
-      return active(c).find(i=>intentRef(c,i)===a.intentRef);
+      if (a.operation==='create') return retained(c).length<32 ? {} : null;
+      const intention=retained(c).find(i=>intentRef(c,i)===a.intentRef);
+      if (!intention) return null;
+      if (a.operation==='suspend' && intention.active!==1 || a.operation==='resume' && intention.active!==2) return null;
+      return intention;
     }
     if (a.planRef!==planRef(c)) return null;
     if (a.operation!=='add') return entries(c).find(i=>itemRef(c,i)===a.itemRef);
     if (entries(c).length>=32) return null;
     const intention=active(c).find(i=>intentRef(c,i)===a.goalRef);
     if (intention) return {goal:{kind:'reminder',intentId:intention.intentId,revision:intention.revision,label:intention.text}};
+    const canMove=JSON.parse(person(c.personaId).tools).includes('move');
+    const route=c.lifeV2===true && canMove && routes.resolve(c,s,a.goalRef);
+    if (route) return {goal:route};
     const exit=s.destinations.find(x=>x.destinationRef===a.goalRef);
-    if (exit && JSON.parse(person(c.personaId).tools).includes('move')) return {goal:{kind:'move',from:s.actor.place,
+    if (exit && canMove) return {goal:{kind:'move',from:s.actor.place,
       to:exit.id,label:exit.name,positionRevision:s.actor.revision}};
   }
   function emit(c,receiptId,type,visible,streamId,seq) {
@@ -97,23 +166,25 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
   }
   function apply(c,call,target,receiptId) {
     const a=call.args;
-    if (call.name==='viewPlan') return {visible:view(c,a.timeWindow)};
+    if (call.name==='viewPlan') return {visible:view(c,a.timeWindow,target.scene)};
     if (call.name==='rememberIntent') {
       const intentId=target.intentId??uid();
       const revision=(target.revision??0)+1;
       const keep=a.operation!=='withdraw';
       intentions.save(c,{intentId,revision,keep,text:a.text,receiptId,operation:a.operation});
       return emit(c,receiptId,'intent.changed',{status:'committed',operation:a.operation,
-        ...(keep?{text:a.text,intentRef:intentRef(c,{intentId,revision})}:{})},intentId,revision);
+        ...(keep?{...(a.text!==undefined && {text:a.text}),intentRef:intentRef(c,{intentId,revision}),
+          ...(c.lifeV2===true && {state:a.operation==='suspend'||a.operation==='revise' && target.active===2?'suspended':'active'})}:{})},intentId,revision);
     }
     const old=calendar(c);
     const planId=old?.planId??uid(), itemId=target.itemId??uid();
     const w=a.timeWindow??target;
+    const goal=target.itemId?JSON.parse(target.goal):target.goal;
     if (a.operation!=='cancel' && (w.startAt<clock() || get(`SELECT 1 FROM appointments WHERE planId=? AND itemId<>?
-      AND state='scheduled' AND startAt<? AND endAt>? AND permissionVersion=? AND runtimeGeneration=?`,
-      planId,itemId,w.endAt,w.startAt,c.permissionVersion,c.runtimeGeneration))) return {visible:{status:'rejected',reasonCode:'CONFLICT'}};
+      AND state IN (${c.lifeV2===true?"'scheduled','active'":"'scheduled'"}) AND startAt<? AND endAt>? AND permissionVersion=? AND runtimeGeneration=?`,
+      planId,itemId,w.endAt,w.startAt,c.permissionVersion,c.runtimeGeneration) ||
+      jointBusy(db,c.personaId,w.startAt,w.endAt,['move','route'].includes(goal.kind)))) return {visible:{status:'rejected',reasonCode:'CONFLICT'}};
     if (a.operation!=='cancel') {
-      const goal=target.itemId?JSON.parse(target.goal):target.goal;
       if (goal.kind==='reminder') {
         const reasonCode=reminderLimit(c,goal,w.startAt,target.itemId);
         if (reasonCode) return {visible:{status:'rejected',reasonCode}};
@@ -145,6 +216,16 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       source.rootEventId===a.rootEventId && result.receiptId===a.receiptId && result.outcome==='committed' &&
       result.visible.status==='scheduled';
   }
+  function blockedMovement(eventId,personaId) {
+    const a=get(`SELECT a.*,c.personaId FROM plan_receipts r JOIN facts f USING(eventId,receiptId)
+      JOIN appointments a ON a.itemId=r.itemId AND a.revision=r.revision+1 AND a.receiptId=r.sourceReceipt
+      JOIN calendars c USING(planId) JOIN plan_outcomes o ON o.itemId=a.itemId AND o.revision=r.revision
+      WHERE r.eventId=? AND c.personaId=? AND r.status='blocked' AND a.state='blocked' AND o.state='blocked'
+        AND o.sourceReceipt=r.sourceReceipt AND f.streamId=a.itemId AND f.streamSeq=a.revision
+        AND f.turnId=a.turnId AND f.rootEventId=a.rootEventId AND f.kind='plan.changed'`,eventId,personaId);
+    if (!a || !['move','route'].includes(JSON.parse(a.goal).kind) || !authorized({...a,revision:a.revision-1})) return null;
+    return {...a,...scopeOf(a.turnId)};
+  }
   function settle(grant,move) {
     const {itemId,revision,lease}=grant;
     if (!schedule.start(grant)) return 'stale';
@@ -160,16 +241,23 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       let status='blocked', execution, movementEvidence, parent;
       if (clock()>=a.endAt) status='expired';
       else if (p?.enabled && p.permissionVersion===a.permissionVersion && p.runtimeGeneration===a.runtimeGeneration) {
-        if (goal.kind==='move' && JSON.parse(p.tools).includes('move')) {
-          execution=move({...a,...scopeOf(a.turnId)},goal);
+        if ((goal.kind==='move' || goal.kind==='route') && JSON.parse(p.tools).includes('move') &&
+            !jointBusy(db,a.personaId,a.startAt,a.endAt,true)) {
+          const routeStep=goal.kind==='route' && routes.next(a,goal);
+          const step=routeStep?.step??1, leg=routeStep?.goal??goal;
+          if (goal.kind!=='route' || routeStep) execution=move({...a,...scopeOf(a.turnId)},leg,step);
           if (execution?.outcome==='committed') {
             // A move may also end participation. Only the physical effect proves arrival.
             const row=get('SELECT evidence_id,fact FROM world_effects WHERE receipt_id=?',execution.receiptId);
             const fact=row && JSON.parse(row.fact);
-            if (fact?.type!=='presence.moved' || fact.personaId!==a.personaId || fact.to.place!==goal.to ||
+            if (fact?.type!=='presence.moved' || fact.personaId!==a.personaId || fact.from.place!==leg.from ||
+                fact.to.place!==leg.to || fact.afterRevision!==execution.afterRevision ||
                 !execution.evidenceIds.includes(row.evidence_id)) throw Error('INVALID_MOVE_EVIDENCE');
             movementEvidence=row.evidence_id;
-            status='completed';
+            if (goal.kind==='route') {
+              routes.progress(a,step,leg,execution,{...row,afterRevision:fact.afterRevision});
+              status=step===1?'progressed':'completed';
+            } else status='completed';
           }
         }
         if (goal.kind==='reminder' && get('SELECT 1 FROM intentions WHERE intentId=? AND active=1 AND revision=?',goal.intentId,goal.revision)) {
@@ -180,10 +268,14 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
         }
       }
       if (now()>=a.untilMs) throw Error('EXPIRED_LEASE');
+      if (status==='progressed') {
+        schedule.finish(grant,status);
+        return status;
+      }
       run('INSERT INTO plan_outcomes VALUES(?,?,?,?,?,?,?)',itemId,revision,execution?.activityId??null,
         execution?.receiptId??null,movementEvidence??null,status,a.receiptId);
       schedule.finish(grant,status,parent,a);
-      run('UPDATE appointments SET state=?,revision=revision+1 WHERE itemId=?',status,itemId);
+      run('UPDATE appointments SET state=?,revision=revision+1 WHERE itemId=? AND revision=?',status,itemId,revision);
       run('UPDATE calendars SET revision=revision+1 WHERE planId=?',a.planId);
       const receipt=uid();
       let eventId=null;
@@ -229,5 +321,6 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     return !!target && reminderDelivery(target,personaId)==='confirmed';
   }
   const schedule=planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarget,reminderDelivery,validReminder});
-  return {view,resolve,apply,repairSchedule:schedule.repairSchedule,due:schedule.due,acquire:schedule.acquire,settle,remind:schedule.remind,validReminder};
+  return {view,page,resolve,apply,observeRoute:routes.observe,repairSchedule:schedule.repairSchedule,
+    due:schedule.due,acquire:schedule.acquire,settle,blockedMovement,remind:schedule.remind,validReminder};
 }

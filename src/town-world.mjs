@@ -1,4 +1,5 @@
 import { digest } from './runtime.mjs';
+import { publicFloorObjects } from './object-rules.mjs';
 import { worldManagement } from './world-management.mjs';
 const places = new Set(['place','house','facility']);
 
@@ -89,11 +90,12 @@ export function townWorld({ db, worldInstanceId }) {
       map.get(src).neighbors.push(dst);
     }
     const floor = all(`SELECT i.id,i.name,i.place AS placeId,m.kind,m.portions,b.texture FROM world_items i
-      JOIN town_public_places p ON p.id=i.place LEFT JOIN mat_items m ON m.itemId=i.id
+      JOIN town_public_places p ON p.id=i.place AND p.lit=1 LEFT JOIN mat_items m ON m.itemId=i.id
       LEFT JOIN town_builds b ON b.objectId=i.id WHERE i.holder IS NULL
       AND (m.itemId IS NULL OR m.liveItemId=i.id) ORDER BY i.place,i.id`)
       .map(({ id, name, placeId, kind, portions, texture }) => ({ id, name, placeId, kind: kind ?? 'item',
         ...(portions > 0 && { portions }), texture: !!texture }));
+    floor.push(...publicFloorObjects(db));
     const actors = all(`SELECT a.id,a.place AS placeId,m.action FROM world_actors a
       JOIN town_public_places p ON p.id=a.place JOIN people u ON u.personaId=a.id AND u.enabled=1
       JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.isolatedZone IS NULL

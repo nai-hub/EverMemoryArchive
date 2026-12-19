@@ -1,7 +1,7 @@
 import {turnJobs} from './cleanup.mjs';
-import {turnControl} from './turn-control.mjs';
+import {turnControl,currentQueuedTurn} from './turn-control.mjs';
 import { createHash, randomUUID as uid } from 'node:crypto';
-import {configuredToolPolicy,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
+import {configuredToolPolicy,lifeCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
 
 export const id = s => typeof s === 'string' && /^[\w.:-]{1,128}$/u.test(s);
 export function digest(value) {
@@ -19,6 +19,18 @@ export function canDeriveTurn(db,parent) {
   return !!parent && parent.depth<3 &&
     db.prepare('SELECT count(*) n FROM turns WHERE rootEventId=?').get(parent.rootEventId).n<5 &&
     db.prepare('SELECT count(*) n FROM turns WHERE parentTaskRef=?').get(parent.turnId).n<2;
+}
+
+export function previewPolicy({projectId,worldInstanceId},current,expected,{enabled=true,tools,catalogVersion}) {
+  const personaId=current?.personaId;
+  if (!current || current.permissionVersion!==expected || typeof enabled!=='boolean') return null;
+  const proposed=configuredToolPolicy(tools,{catalogVersion});
+  const before=JSON.parse(current.tools),added=proposed.tools.filter(name=>!before.includes(name));
+  const removed=before.filter(name=>!proposed.tools.includes(name));
+  const previewDigest=digest([projectId,worldInstanceId,personaId,expected,current.runtimeGeneration,current.toolCatalogVersion,current.toolCatalogDigest,before,enabled,proposed.catalogVersion,proposed.catalogDigest,proposed.tools]);
+  return Object.freeze({personaId,permissionVersion:expected,catalogVersion:proposed.catalogVersion,
+    currentTools:Object.freeze([...before]),proposedTools:Object.freeze([...proposed.tools]),
+    added:Object.freeze(added),removed:Object.freeze(removed),objectGrant:proposed.objectGrant,previewDigest});
 }
 
 // Trusted ingress only. A source is not an authorization to act.
@@ -81,9 +93,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
         runtimeGeneration=runtimeGeneration+1,enabled=?,tools=?,toolCatalogVersion=?,toolCatalogDigest=?
         WHERE personaId=? AND permissionVersion=?`,+enabled,JSON.stringify(policy.tools),policy.catalogVersion,policy.catalogDigest,personaId,expected);
       if (!changed.changes) return false;
-      const stale=db.prepare(`SELECT turnId FROM turns WHERE personaId=? AND state IN ('queued','running')
-        ORDER BY state='running' DESC,rowid LIMIT 32`).all(personaId);
-      control.reject(stale.map(row=>row.turnId),now());
+      control.invalidate(personaId);
       return true;
     });
   }
@@ -93,22 +103,15 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       if(!Array.isArray(policy?.tools)) throw Error('INVALID_POLICY');
       if (current && (policy?.catalogVersion || policy?.tools?.some(name=>['open','close','use'].includes(name))) &&
           (!current.toolCatalogVersion || !currentPolicy({...current,enabled:1}))) throw Error('CATALOG_VERSION_REQUIRED');
+      if (policy.catalogVersion===lifeCatalogVersion && current?.toolCatalogVersion!==lifeCatalogVersion) throw Error('INVALID_POLICY');
       return applyPolicy(personaId,expected,policy);
     } catch (error) { if (error.message.startsWith('INVALID_') || error.message==='CATALOG_VERSION_REQUIRED') throw Error('INVALID_POLICY'); throw error; }
   }
-  function previewToolMigration(personaId,expected,{enabled=true,tools,catalogVersion}) {
-    const current=person(personaId);
-    if (!current || current.permissionVersion!==expected || typeof enabled!=='boolean') return null;
-    const proposed=configuredToolPolicy(tools,{catalogVersion});
-    const before=JSON.parse(current.tools),added=proposed.tools.filter(name=>!before.includes(name));
-    const removed=before.filter(name=>!proposed.tools.includes(name));
-    const previewDigest=digest([projectId,worldInstanceId,personaId,expected,current.runtimeGeneration,current.toolCatalogVersion,current.toolCatalogDigest,before,enabled,proposed.catalogVersion,proposed.catalogDigest,proposed.tools]);
-    return Object.freeze({personaId,permissionVersion:expected,catalogVersion:proposed.catalogVersion,
-      currentTools:Object.freeze([...before]),proposedTools:Object.freeze([...proposed.tools]),
-      added:Object.freeze(added),removed:Object.freeze(removed),objectGrant:proposed.objectGrant,previewDigest});
+  function previewToolMigration(personaId,expected,policy) {
+    return previewPolicy({projectId,worldInstanceId},person(personaId),expected,policy);
   }
   function authorizeToolMigration(personaId,expected,{enabled=true,tools,catalogVersion,previewDigest}) {
-    if (catalogVersion!==toolCatalogVersion || typeof previewDigest!=='string') throw Error('INVALID_POLICY');
+    if (![toolCatalogVersion,lifeCatalogVersion].includes(catalogVersion) || typeof previewDigest!=='string') throw Error('INVALID_POLICY');
     // This is a trusted host operation. No model or HTTP request can approve a migration.
     return write(()=>{
       const preview=previewToolMigration(personaId,expected,{enabled,tools,catalogVersion});
@@ -216,7 +219,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
         if (turn(current.turnId).state==='running') return null;
       }
       const queue=db.prepare(`SELECT t.*,s.contentRef,s.confirmed FROM turns t JOIN stimuli s USING(wakeId)
-        WHERE t.personaId=? AND state='queued' AND expiresAt>? AND (? IS NULL OR t.turnId=?)
+        WHERE ${currentQueuedTurn} AND t.personaId=? AND state='queued' AND expiresAt>? AND (? IS NULL OR t.turnId=?)
         AND NOT EXISTS(SELECT 1 FROM cleanup_failures f WHERE f.job IN ${turnJobs} AND f.source=t.turnId
           AND (f.state='NEEDS_ATTENTION' OR f.retryAt>?))
         ORDER BY t.rowid LIMIT 32`).all(personaId,time,expectedTurn,expectedTurn,time);
@@ -249,7 +252,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     c.permissionVersion,c.runtimeGeneration,c.expiresAt,now());
   }
   function bindToolSet(c,snapshot) {
-    if (!snapshot || snapshot.catalogVersion!==toolCatalogVersion || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
+    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
     return write(()=>{
       if (!authorize(c) || !validToolSet(person(c.personaId),snapshot)) return false;
       const summary=JSON.stringify(snapshot.summary);

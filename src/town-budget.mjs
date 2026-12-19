@@ -20,7 +20,7 @@ function monthStart(bucket) {
 const charge="CASE WHEN g.state IN ('settled','metered') THEN g.actual ELSE g.worst END";
 const spending=` FROM town_spending s JOIN gate_attempt g ON g.id=s.attemptId WHERE s.persona=? AND g.state!='released'`;
 
-export function townBudget(db,requireThat,applyIdentity) {
+export function townBudget(db,requireThat,applyIdentity,observeOnly=false) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS town_spending(attemptId TEXT PRIMARY KEY REFERENCES gate_attempt(id) DEFERRABLE INITIALLY DEFERRED,
       persona TEXT NOT NULL REFERENCES town_people,kind TEXT NOT NULL,source TEXT NOT NULL) STRICT;
@@ -43,6 +43,7 @@ export function townBudget(db,requireThat,applyIdentity) {
   const global=()=>one('SELECT * FROM town_budget_shared WHERE singleton=1');
   const local=id=>one('SELECT * FROM town_budget WHERE persona=?',id);
   function limits(c) {
+    if (observeOnly) return {taskBudget:null,sharedBudget:null,sharedAttempts:null};
     const {dayCap,dayCalls}=global();
     return {taskBudget:local(c.personaId)?.taskCap??null,sharedBudget:dayCap,sharedAttempts:dayCalls};
   }
@@ -59,6 +60,7 @@ export function townBudget(db,requireThat,applyIdentity) {
       taskBudget:usd(b?.taskCap??null),sharedBudget:usd(s.dayCap),sharedLimit:s.dayCalls,rate:s.rate};
   }
   function configure(b) {
+    requireThat(!observeOnly);
     requireThat(dailyValid(b) && count(b.monthlyLimit) && money(b.monthlyBudget) && money(b.monthlyLeisure) &&
       typeof b.enabled==='boolean' && typeof b.hardBudget==='boolean' && money(b.rate) && b.rate>0 &&
       optional(b.taskBudget,money) && optional(b.sharedBudget,money) && optional(b.sharedLimit,count));
@@ -80,7 +82,7 @@ export function townBudget(db,requireThat,applyIdentity) {
       .run(c.personaId,isChat(c)?'base':'leisure',model,amount,Math.floor(at/1000),taskUsed,+denied);
   }
   function totals(id,start,end,except='') {
-    return one(`SELECT count(*) n,coalesce(sum(g.actual),0) spent,
+    return one(`SELECT count(*) n,coalesce(sum(g.actual) FILTER(WHERE g.state IN ('settled','metered')),0) spent,
       coalesce(sum(g.worst) FILTER(WHERE g.state NOT IN ('settled','metered')),0) reserved,
       coalesce(sum(${charge}) FILTER(WHERE s.kind='base'),0) base,
       coalesce(sum(${charge}) FILTER(WHERE s.kind='leisure'),0) leisure ${spending} AND g.bucket BETWEEN ? AND ? AND g.id!=?`,id,start,end,except);
@@ -89,19 +91,21 @@ export function townBudget(db,requireThat,applyIdentity) {
     const p=one('SELECT * FROM town_people WHERE id=?',c.personaId);
     if (!p) return false;
     const b=local(p.id), kind=isChat(c)?'base':'leisure';
-    if (b && !b.enabled) return false;
+    if (!observeOnly && b && !b.enabled) return false;
     const except=resize?attemptId:'';
     if (resize && !one('SELECT 1 FROM town_spending WHERE attemptId=? AND persona=? AND kind=? AND source=?',
       attemptId,p.id,kind,c.rootEventId)) return false;
-    const d=totals(p.id,bucket,bucket,except),m=totals(p.id,monthStart(bucket),bucket,except);
-    if (d.n>=p.attempts || (b && m.n>=(b.monthCalls??p.attempts*31)) || !Number.isSafeInteger(m.spent+m.reserved+worst)) return false;
-    // A legacy role retains the old combined allowance until an explicit save
-    // in the separate budget editor opts in to independent tracks.
-    if (!b && d.base+d.leisure+worst>p.budget) return false;
-    if (kind==='leisure' && (d.leisure+worst>p.leisure || (b && m.leisure+worst>(b.monthLeisure??p.leisure*31)))) return false;
-    if (kind==='base' && b?.hard && (d.base+worst>p.budget || m.base+worst>(b.monthBase??p.budget*31))) return false;
+    if (!observeOnly) {
+      const d=totals(p.id,bucket,bucket,except),m=totals(p.id,monthStart(bucket),bucket,except);
+      if (d.n>=p.attempts || (b && m.n>=(b.monthCalls??p.attempts*31)) || !Number.isSafeInteger(m.spent+m.reserved+worst)) return false;
+      // A legacy role retains the old combined allowance until an explicit save
+      // in the separate budget editor opts in to independent tracks.
+      if (!b && d.base+d.leisure+worst>p.budget) return false;
+      if (kind==='leisure' && (d.leisure+worst>p.leisure || (b && m.leisure+worst>(b.monthLeisure??p.leisure*31)))) return false;
+      if (kind==='base' && b?.hard && (d.base+worst>p.budget || m.base+worst>(b.monthBase??p.budget*31))) return false;
+    }
     if (one(`SELECT count(*) n FROM town_spending s JOIN gate_attempt g ON g.id=s.attemptId WHERE source=? AND state!='released' AND g.id!=?`,c.rootEventId,except).n>=6) return false;
-    if (!resize) db.prepare('INSERT INTO town_spending VALUES(?,?,?,?)').run(attemptId,p.id,kind,c.rootEventId);
+    if (!resize && !db.prepare('INSERT INTO town_spending VALUES(?,?,?,?)').run(attemptId,p.id,kind,c.rootEventId).changes) return false;
     return true;
   }
   function ledger({id,kind,model,from,to,before}) {
@@ -140,6 +144,13 @@ export function townBudget(db,requireThat,applyIdentity) {
   function shared(ms) {
     const s=global(),t=one(`SELECT count(*) n,coalesce(sum(${charge}),0) spent FROM gate_attempt g WHERE bucket=? AND state!='released'`,Math.floor(ms/dayMs));
     const pending=one("SELECT coalesce(sum(worst),0) amount FROM gate_attempt WHERE state='unknown'");
+    if (observeOnly) {
+      const day=Math.floor(ms/dayMs);
+      const totals=one(`SELECT coalesce(sum(actual) FILTER(WHERE bucket=? AND state IN ('settled','metered')),0) spent,
+        coalesce(sum(actual) FILTER(WHERE state IN ('settled','metered')),0) month,coalesce(sum(worst) FILTER(WHERE state NOT IN ('metered','settled')),0) monthReserved
+        FROM gate_attempt WHERE state!='released' AND bucket BETWEEN ? AND ?`,day,monthStart(day),day);
+      return {attempts:t.n,spent:usd(totals.spent),month:usd(totals.month),monthReserved:usd(totals.monthReserved),pending:usd(pending.amount)};
+    }
     return {pending:usd(pending.amount),remaining:s.dayCap===null?null:usd(Math.max(0,s.dayCap-t.spent)),attemptsLeft:s.dayCalls===null?null:Math.max(0,s.dayCalls-t.n),
       spent:usd(t.spent),attempts:t.n};
   }

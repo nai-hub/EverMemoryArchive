@@ -157,7 +157,7 @@
       "path": "docs/project/rebuild/开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "九阶段顺序、移交条件与阶段记录索引"
+      "purpose": "十阶段顺序、移交条件与阶段记录索引"
     },
     {
       "path": "docs/project/rebuild/旧版正式版EMA交互功能对照与新版验收清单.md",
@@ -259,7 +259,7 @@
       "path": "docs/project/rebuild/08-数据保护与切换.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第八阶段数据保护、界面改版、0.5.2 热更新与回退限制"
+      "purpose": "第八阶段数据保护、界面改版、0.5.3 热更新与回退限制"
     },
     {
       "path": "docs/project/rebuild/08-A-架构差距清单与完善计划.md",
@@ -278,6 +278,24 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "架构完善批次 C 的内置扩展试点、权限与写权、合成验收、旧档升级及回退限制"
+    },
+    {
+      "path": "docs/project/rebuild/08-D-架构完善批次D.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "批次 D 的自主生活因果链、费用观察裁决、隔离验收、权限迁移与恢复证据"
+    },
+    {
+      "path": "docs/project/rebuild/10-用户体验建设开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十阶段体验目标、实施顺序、范围决策、验收与交接记录"
+    },
+    {
+      "path": "docs/project/rebuild/10-用户体验建设开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十阶段源码入口、领域实现、生活对照实验、体验用例与验证方法"
     }
   ]
 }

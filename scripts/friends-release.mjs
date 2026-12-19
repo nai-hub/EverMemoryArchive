@@ -5,9 +5,12 @@ import {closeSync,constants,fstatSync,linkSync,lstatSync,mkdirSync,mkdtempSync,o
 import {basename,dirname,join,resolve} from 'node:path';
 
 const name='ema-friends', receipt='.plugin.json';
-const current='0.5.2', direct='0.5.1', budgets='0.5.0', cardsRelease='0.4.2', prior='0.4.1', paired='0.4.0', previous='0.3.1', solo='0.2.0';
-// SZ6RsY with its SDK receipt. Only forward exchange from this build can be live.
-const directDigest='4f65b79ce1eed416c5f5d539cc579f5e88016fd52e1a58865153c261e603d6ca';
+const current='0.5.5', direct='0.5.4', priorD='0.5.3', priorAB='0.5.2', models='0.5.1', budgets='0.5.0', cardsRelease='0.4.2', prior='0.4.1', paired='0.4.0', previous='0.3.1', solo='0.2.0';
+// CWfRyu with its SDK receipt. Only forward exchange from this build can be live.
+const directDigest='f066a3bf83427f8cbd816313f29d358e22d68b5354aba3615cc08b44bcd2475a';
+const priorDDigest='b4efa280985c59df425d660de55b82cf34673f64b50e26fe646633d8de804590';
+const priorABDigest='092c1284a6e4da934d6d9ac260e3f3222f10055e043b119fb446ea6fcfa9502a';
+const modelsDigest='4f65b79ce1eed416c5f5d539cc579f5e88016fd52e1a58865153c261e603d6ca';
 const budgetsDigest='480f22c214351e5443d2d1acd7b802fdbce92a0cd46f6ba8fb14c8f03494fb4b';
 // jvf2Dh and earlier releases require exclusive writer maintenance.
 const cardsDigest='11b5970e4a0b97a3de5148b291702a95ae8292d250ff279787e2005e4ab8a16d';
@@ -53,7 +56,7 @@ export function readBundle(dist) {
 
 // Never derive read paths from a receipt. Reject extra entries before opening files.
 const caches=['.build','.harness'];
-const cards=['lib-v052/cards.mjs','lib-v052/cards.json'];
+const cards=['lib-v055/cards.mjs','lib-v055/cards.json'];
 const assets=new Set(['index.ts','package.json','lib/local.mjs','lib/service.mjs','lib/atori.json','lib/seaside.json',
   'lib/vendor/companion/qqbot.mjs','lib/vendor/companion/bilibili.mjs','lib/vendor/companion/LICENSE',
   'lib/vendor/companion/NOTICE.md','ui/avatar.png','ui/app.js','ui/index.html','ui/style.css','ui/window.svg',
@@ -74,9 +77,9 @@ function inventory(dir,installed=false,live=false) {
       if (live && caches.includes(rel) && entry.isDirectory()) continue;
       if (live && rel==='state.json' && entry.isFile()) continue;
       // Match the shared asset list without rewriting the actual digest paths.
-      const key=rel.replace(/^lib-v(?:04[012]|05[012])(?=\/|$)/,'lib');
+      const key=rel.replace(/^lib-v(?:04[012]|05[012345])(?=\/|$)/,'lib');
       if (key==='lib') {
-        check(installed || rel==='lib-v052','Incompatible legacy lib in 0.5.2');
+        check(installed || rel==='lib-v055','Incompatible legacy lib in 0.5.5');
         check(!library,'Mixed library directories');
         library=rel;
       }
@@ -84,7 +87,7 @@ function inventory(dir,installed=false,live=false) {
         check(['lib','lib/engine','lib/vendor','lib/vendor/companion','ui'].includes(key),'Unmanaged directory');
         visit(rel+'/');
       } else {
-        check(entry.isFile() && (cards.includes(rel) || (installed && /^lib-v(?:042|05[01])\/cards\.(mjs|json)$/.test(rel)) || assets.has(key) || /^lib\/engine\/[a-z][a-z0-9-]*\.mjs$/.test(key) ||
+        check(entry.isFile() && (cards.includes(rel) || (installed && /^lib-v(?:042|05[01234])\/cards\.(mjs|json)$/.test(rel)) || assets.has(key) || /^lib\/engine\/[a-z][a-z0-9-]*\.mjs$/.test(key) ||
           (installed && rel===receipt)),'Unmanaged or unsafe file');
         paths.push(rel);
       }
@@ -104,10 +107,10 @@ function candidate(sdk,bundle) {
   for (const file of ['package.json','ifaces.json','icon.svg']) read(join(bundle,file));
   const files=inventory(join(bundle,'workbenches',name));
   const pkg=JSON.parse(files['package.json']);
-  check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.19.4' &&
-    [...cards,...['cleanup','turn-control','plan-schedule','social-directory','world-management'].map(k=>`lib-v052/engine/${k}.mjs`),
-      ...['budget','growth','admin','connections'].map(k=>`lib-v052/engine/town-${k}.mjs`),'index.ts','lib-v052/service.mjs','lib-v052/local.mjs','lib-v052/engine/town-maintenance.mjs','lib-v052/engine/town-archive.mjs',
-      'lib-v052/engine/town.mjs','lib-v052/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
+  check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.19.7' &&
+    [...cards,...['life-opportunities','personal-goals','plan-routes','body-dimensions','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management'].map(k=>`lib-v055/engine/${k}.mjs`),
+      ...['budget','growth','admin','connections','upgrade'].map(k=>`lib-v055/engine/town-${k}.mjs`),'index.ts','lib-v055/service.mjs','lib-v055/local.mjs','lib-v055/engine/town-maintenance.mjs','lib-v055/engine/town-archive.mjs',
+      'lib-v055/engine/town.mjs','lib-v055/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
     'Incompatible workbench package');
   const plugin=sdk.readLibraryPackage(bundle);
   const [wb]=plugin.workbenches;
@@ -145,8 +148,8 @@ if rename(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), int(sy
 `,source,target,exchange?'2':'1'],{env:{},stdio:'pipe'});
 }
 
-// The 0.5.1 reader can export an upgraded archive, but its writer cannot
-// interpret joint grants or quarantine keys. Check again under writer.lock.
+// The archived writers cannot interpret newer grants, objects or life dispatch.
+// Recheck the migration guard under writer.lock before any rollback.
 async function migratedTown(folder) {
   const file=join(folder,'town.sqlite');
   if (!stat(file)) return false;
@@ -158,7 +161,7 @@ async function migratedTown(folder) {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
     return !!db.prepare(`SELECT 1 FROM sqlite_schema WHERE name IN
       ('cleanup_failures','world_stage_grants','joint_consents','mat_reading','schedule_index','turn_cutoff',
-       'world_objects','town_baselines','turn_tool_sets','mat_body_dimension_registry') LIMIT 1`).get();
+       'life_opportunities','life_dispatch','commitments','world_objects','town_baselines','turn_tool_sets','mat_body_dimension_registry') LIMIT 1`).get();
   } finally {db.close();}
 }
 
@@ -167,7 +170,7 @@ export async function release({sdk,root,projectId,agentId,folder,bundle,withMain
   const {plugin,id}=candidate(sdk,bundle);
   const base=sdk.workbenchesDir(root,projectId,agentId), parent=dirname(base), target=join(base,name);
   const history=join(parent,'.ema-friends-releases'), archive=join(history,id);
-  const versions=new Map([[id,current],[directDigest,direct],[budgetsDigest,budgets],[cardsDigest,cardsRelease],[priorDigest,prior],
+  const versions=new Map([[id,current],[directDigest,direct],[priorDDigest,priorD],[priorABDigest,priorAB],[modelsDigest,models],[budgetsDigest,budgets],[cardsDigest,cardsRelease],[priorDigest,prior],
     [pairedDigest,paired],[legacyDigest,previous],[soloDigest,solo]]);
   const digests=new Map([...versions].map(([hash,version])=>[version,hash]));
   const pointer=join(archive,'rollback.json');

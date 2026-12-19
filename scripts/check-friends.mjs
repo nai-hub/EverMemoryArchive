@@ -6,15 +6,15 @@ const [, ,lib,bundle]=process.argv;
 const sdk=join(lib,'node_modules/@prismshadow/penguin-core/dist');
 const {readLibraryPackage,assertPluginWorkbenchesInstallable,installPluginWorkbenches,workbenchDataDir,workbenchesDir}=await import(join(sdk,'index.js'));
 const plugin=readLibraryPackage(bundle);
-assert.equal(plugin.version,'0.5.2');
+assert.equal(plugin.version,'0.5.5');
 assert.deepEqual(plugin.workbenches.map(w=>w.name),['ema-friends']);
-assert.equal(plugin.workbenches[0].version,'2026.12.19.4');
+assert.equal(plugin.workbenches[0].version,'2026.12.19.7');
 await assertPluginWorkbenchesInstallable(process.cwd(),'demo','demo',[plugin]);
 const project='default_project',agent='ema_leader',home=process.env.PENGUIN_HOME;
 await assertPluginWorkbenchesInstallable(home,project,agent,[plugin]);
 await installPluginWorkbenches(home,project,agent,plugin);
 const wk=join(workbenchesDir(home,project,agent),'ema-friends');
-assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v052']);
+assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v055']);
 const {parseManifest,bootModules}=await import(join(sdk,'kernel/index.js'));
 const server=join(lib,'node_modules/@prismshadow/penguin-server/dist');
 const chunk=readdirSync(server).find(n=>/^chunk-.*\.js$/.test(n) && readFileSync(join(server,n),'utf8').startsWith('// src/ifaces.json'));
@@ -30,7 +30,7 @@ const tree=await bootModules(root,{ifaces,resources:{},published:{
   values:{Host:{host},WebModule:{web:{}}}}});
 try {
   const main=tree.api('Workbench','main');
-  const {folder}=await import(join(wk,'lib-v052/local.mjs'));
+  const {folder}=await import(join(wk,'lib-v055/local.mjs'));
   const headers={'content-type':'application/json','sec-fetch-site':'same-origin'};
   const get=()=>main.handle({method:'GET',path:'/town/state'});
   const send=(path,body)=>main.handle({method:'POST',path:'/town/'+path,body,headers});
@@ -46,7 +46,9 @@ try {
   assert.deepEqual(began.body.world.plans,[]);
   assert.equal(began.body.shared.pending,0);
   const {usage,settings}=began.body.people[0];
-  assert.equal(settings.legacyBudget,false);assert.equal(settings.sharedBudget,null);assert.equal(settings.sharedLimit,null);
+  assert.equal(began.body.budgetMode,'observe');
+  assert.deepEqual(Object.keys(settings).sort(),['chatModel','lifeModel','sharing','thinking']);
+  assert.deepEqual(began.body.shared,{attempts:0,spent:0,month:0,monthReserved:0,pending:0});
   assert.equal(usage.pending,0);assert.equal(usage.unknown,0);assert.deepEqual(usage.quotes,{});
   assert.equal((await send('create',start)).body.receiptId,began.body.receiptId);
   assert.equal((await send('message',{requestId:randomUUID(),version:1,room:began.body.people[0].session,text:'Hello',mention:null})).status,503);
@@ -59,9 +61,9 @@ try {
     const response=await send(path,{id:'sea',requestId:randomUUID(),version:(await get()).body.version,...values});
     assert.equal(response.status,200,path+' '+(response.body?.error??''));return response.body;
   };
-  const policy=await command('budget',{enabled:true,hardBudget:true,rate:7.25,budget:4,leisure:0,limit:101,
-    monthlyBudget:25,monthlyLeisure:0,monthlyLimit:1200,taskBudget:null,sharedBudget:null,sharedLimit:null});
-  assert.equal(policy.people[0].settings.limit,101);
+  assert.equal((await send('budget',{id:'sea',requestId:randomUUID(),version:began.body.version})).status,404);
+  const policy=await command('settings',settings);
+  assert.deepEqual(policy.people[0].settings,settings);
   const read={id:'sea',version:policy.version,before:0};
   assert.ok((await send('growth',{...read,tab:'profile'})).body.items.length);
   assert.deepEqual((await send('ledger',{...read,model:'',kind:'all',from:'',to:''})).body.items,[]);

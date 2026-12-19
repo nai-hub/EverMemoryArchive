@@ -17,6 +17,11 @@ const unavailable=()=>({status:'rejected',reasonCode:'NOT_AVAILABLE'});
 const route=(room,bindingVersion)=>({channelPluginId:'ema-town',accountRef:'local',ownerId:'owner',scope:room==='public'?'public':'private',
   senderRef:'owner',externalConversationRef:room,audienceRef:room==='public'?'members':'owner',bindingVersion});
 
+export function roomMemoryKey(room,version) {
+  if (!room) throw Error('INVALID_ROOM');
+  return digest([sessionKey(route(room,version)),version]);
+}
+
 export function townRoom({db,now,core,turns,cleanup,identity,channels,active,available,changed}) {
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   db.exec(`CREATE TABLE IF NOT EXISTS town_messages(seq INTEGER PRIMARY KEY, room TEXT NOT NULL,at INTEGER NOT NULL,
@@ -181,7 +186,7 @@ export function townRoom({db,now,core,turns,cleanup,identity,channels,active,ava
     return sourceOk(c,r) && r.room!=='public' && r.room===identity.person(c.personaId).session;
   }
   function definitions(c) {
-    if (!permitted(c)) return [];
+    if (!permitted(c) || c.contentRef?.startsWith('life-change:')) return [];
     if (channels.owns(c.turnId)) return [tools.declineReply];
     const browse=!c.sessionId && c.contentRef!=='plan-due' && channels.view(c.personaId).some(v=>v.channel==='bilibili' && v.connected && v.browse!==false);
     return [tools.readRoom,tools.readMoments,...(browse?[tools.browseFeed]:[]),...(c.sessionId?[tools.declineReply]:[]),
@@ -279,5 +284,5 @@ export function townRoom({db,now,core,turns,cleanup,identity,channels,active,ava
     return r?JSON.parse(r.result):null;
   }
   return {expireInputs,message,history,feed,personalExport,source,sourceOk,offer,resolve,finish,seen,grant,growth:archive.growth,
-    port:{definitions,execute,valid,lookup,browse,supports:name=>toolHandler(name,'persona')==='conversation' && Object.hasOwn(tools,name)}};
+    port:{privateLetter,definitions,execute,valid,lookup,browse,supports:name=>toolHandler(name,'persona')==='conversation' && Object.hasOwn(tools,name)}};
 }

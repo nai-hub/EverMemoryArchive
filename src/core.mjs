@@ -1,6 +1,8 @@
+import {personalGoals} from './personal-goals.mjs';
+import {lifeOpportunities} from './life-opportunities.mjs';
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
 import {randomUUID} from 'node:crypto';
-import {toolDefinition,validArgs,argumentsOf} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition,validV2,validArgs,argumentsOf} from './life-tools.mjs';
 import {planning} from './planning.mjs';
 import {material} from './material.mjs';
 import {cognition} from './cognition.mjs';
@@ -11,7 +13,7 @@ import {createGate,penguinPolicy} from './gate.mjs';
 import {delivery} from './delivery.mjs';
 import {createSocial} from './social.mjs';
 import {createWorldAgent} from './world-agent.mjs';
-import {currentPolicy,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
+import {currentPolicy,lifeCatalogVersion,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
 
 // One trusted project/world per consistency domain. No public SQL or tool dispatch API.
 export function openCore(options) {
@@ -74,7 +76,12 @@ export function openCore(options) {
     const rootAvailable=rootEventId=>db.prepare(`SELECT count(*) n FROM gate_attempt
       WHERE root=? AND state!='released'`).get(digest([rootEventId])).n<policy?.rootAttempts;
     const plans=planning({...shared,publish:events.publish,rootAvailable});
-    const body=material({...shared,publish:events.publish});
+    const opportunities=lifeOpportunities({...shared,eligiblePlan:(eventId,personaId)=>{
+      const entry=plans.blockedMovement(eventId,personaId);
+      return !!entry && goals.permits(entry);
+    }});
+    const goals=personalGoals({...shared,memory,opportunities});
+    const body=material({...shared,publish:events.publish,endReading:goals.endReading});
     const social=createSocial({...shared,body,publish:events.publish});
     const worldAgent=createWorldAgent({...shared,body,publish:events.publish,enabled:!!options.worldAgentEnabled});
     const gateCtx = c => c?.subjectKind === 'world_agent' ? { ...c, personaId: c.subjectId ?? 'world_agent' } : c;
@@ -93,7 +100,7 @@ export function openCore(options) {
     const authorizeSubject = c => c?.subjectKind === 'world_agent' ? authorizeWorldAgent(c) : actors.authorize(c);
     const gate = createGate({db,tx,now,policy,authorize:authorizeSubject,admit:options.admit,accepted:options.accepted,selectModel:options.selectModel,spendingLimits:options.spendingLimits,recordQuote:options.recordQuote});
     const write=fn=>db.isTransaction?fn():tx(fn);
-    const world = createWorld({db,pageSize:16,tx:write,now,clock,plans,body,memory,social,worldAgent,worldInstanceId,publish:events.publish,
+    const world = createWorld({db,pageSize:16,person:actors.person,privateLetter:options.conversation?.privateLetter,tx:write,now,clock,plans,body,memory,goals,social,worldAgent,worldInstanceId,publish:events.publish,
       authorize:c => authorizeSubject(c) && (c.attemptId == null || gate.valid(gateCtx(c)))});
     db.exec(`CREATE TABLE IF NOT EXISTS native_calls(
       turnId TEXT REFERENCES turns,callId TEXT,digest TEXT NOT NULL,attemptId TEXT NOT NULL,
@@ -185,7 +192,7 @@ export function openCore(options) {
         const internal=handler && handler!=='conversation';
         const listed=toolSet.names.includes(name);
         const state = listed && !actors.toolSetAllows(c,toolSet,name) ? 'FORBIDDEN' : listed && (communication || internal) &&
-          (communication ? port.valid(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
+          (communication ? port.valid(name,args) : c.lifeV2 && !(name==='viewPlan' && c.originalPlan) ? validV2(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
         if(db.prepare('INSERT INTO native_calls VALUES(?,?,?,?,?,NULL)').run(c.turnId,callId,fingerprint,c.attemptId,state).changes!==1)
           throw Error('INCOMPLETE_NATIVE_CALL');
         // Channel receipts are local to the channel. Never look them up in
@@ -293,7 +300,7 @@ export function openCore(options) {
       return tx(() => {
         if (!actors.authorize(c)) throw Error('FORBIDDEN');
         const p = actors.person(c.personaId);
-        const {scene,visibleUses} = world.context(c);
+        const {scene,visibleUses,plan} = world.context(c);
         if (scene.status !== 'observed') throw Error('CAPABILITY_UNAVAILABLE');
         // The owner's private conversation can draw on the actor's own physical
         // experiences. Never merge other letters, intentions or inner accounts.
@@ -309,9 +316,15 @@ export function openCore(options) {
         if(extra.some(({name})=>toolHandler(name)!=='conversation' || !port.supports(name) ||
             typeof port.valid!=='function' || typeof port.execute!=='function' || (name==='browseFeed' && typeof port.browse!=='function')))
           throw Error('CAPABILITY_UNAVAILABLE');
-        const toolSet=catalogSnapshot([...configured.map(name=>toolDefinition(name)),...extra],'persona');
+        const definition=name=>c.lifeV2 && !(policy.original && name==='viewPlan')?lifeV2Definition(name):toolDefinition(name);
+        const toolSet=catalogSnapshot([...configured.map(definition),...extra],'persona',policy.catalogVersion??undefined,policy.original);
         if (!actors.bindToolSet(c,toolSet)) throw Error('FORBIDDEN');
-        return {profile:p.profile,scene,memories,life:body.snapshot(c),plan:plans.view(c),
+        const life=body.snapshot(c);
+        if (c.lifeV2) {
+          const available=opportunities.attach(c);
+          if (available.length) life.opportunities=available;
+        }
+        return {profile:p.profile,scene,memories,life,plan,
           tools:toolSet.definitions,toolSet,inputRef:c.contentRef};
       });
     }
@@ -323,22 +336,35 @@ export function openCore(options) {
     // Only the trusted assembly can supply a model or resolve a private channel reference.
     async function run(personaId,host) {
       if (worldAgent.backlogged()) return {outcome:'idle',pending:true};
-      const c = actors.claim(personaId,host?.expectedTurn);
-      if (!c) {
+      const claimed = actors.claim(personaId,host?.expectedTurn);
+      if (!claimed) {
         const failed=host?.expectedTurn && db.prepare("SELECT 1 FROM cleanup_failures WHERE job='turn' AND source=?").get(host.expectedTurn);
         return {outcome:failed?'NEEDS_ATTENTION':'idle'};
       }
-      let result;
+      let c=claimed, result, offered=[];
       try {
+        const policyAtClaim=currentPolicy(actors.person(personaId));
+        if (policyAtClaim?.catalogVersion===lifeCatalogVersion) {
+          c=Object.freeze({...claimed,lifeV2:true,originalPlan:!!policyAtClaim.original,privateLifeRecall:options.conversation?.privateLetter?.(claimed)===true});
+        }
         if (!validHost(host)) result = {outcome:'CAPABILITY_UNAVAILABLE'};
         else {
           const view=context(c);
+          offered=view.life.opportunities??[];
           const channel=host.resolve?.(c);
           if (policy===penguinPolicy && !channel) throw Error('MISSING_INPUT');
           result=await session(host,c,view,gate,handle,now,policy===penguinPolicy,channel,gateCtx);
         }
       } catch (e) { result = {outcome:e.message==='CAPABILITY_UNAVAILABLE'?'CAPABILITY_UNAVAILABLE':'NEEDS_ATTENTION'}; }
-      if (!actors.finish(c,result.outcome,()=>options.onFinish?.(c,result))) return {outcome:'STALE_VERSION'};
+      if (!actors.finish(c,result.outcome,()=>{
+        options.onFinish?.(c,result);
+        const declined=offered.length && db.prepare(`SELECT 1 FROM native_calls n JOIN world_calls w ON w.receipt_id=n.receiptId
+          WHERE n.turnId=? AND n.state='returned' AND json_extract(w.response,'$.visible.operation')='declineOpportunity'
+          AND json_extract(w.response,'$.outcome')='committed'`).get(c.turnId);
+        const decision=declined?'refused':result.outcome==='BUDGET_DENIED'?'resource_denied':result.outcome==='silent'?'silent':
+          result.outcome!=='completed'?'call_failed':'considered';
+        for (const o of offered) opportunities.settle(c,o.opportunityRef,decision);
+      })) return {outcome:'STALE_VERSION'};
       return {turnId:c.turnId,...result};
     }
     async function runWorldAgent(opportunityId, host) {
@@ -501,6 +527,10 @@ export function openCore(options) {
               return { signaled: 0, skipped: 1, wake: { recipientId: row.recipientId, eventId: row.eventId, purpose: row.purpose, outcome: 'ROOT_LIMIT', wakeId: null, turnId: null } };
             }
           }
+          if (row.kind==='invitation.changed' && !social.currentInvitation(row.eventId)) {
+            recordWake(null,'STALE_VERSION');
+            return {signaled:0,skipped:1};
+          }
           if (cooldownMs > 0) {
             const cd = db.prepare('SELECT lastWakeAtMs FROM social_cooldown WHERE pairKey=?')
               .get(`${row.recipientId}:${senderId}`);
@@ -590,8 +620,16 @@ export function openCore(options) {
       run,
       runWorldAgent,
       reconcile,
-      drain: events.drain,
+      drain: ()=>{
+        const n=events.drain();
+        opportunities.scan();
+        opportunities.expire();
+        return n;
+      },
       dispatchSocialWakes,
+      validLifeWake:opportunities.authorized,
+      dispatchLifeWake:eligible=>opportunities.dispatch(actors,(p,o)=>
+        currentPolicy(p)?.catalogVersion===lifeCatalogVersion && eligible(o),rootAvailable,p=>body.sleeping(p)),
       social: socialPort,
       worldAgent: worldAgentPort,
       relations,
@@ -611,6 +649,14 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
   const isWorldAgent = c.subjectKind === 'world_agent';
   let attempt,round = 0,stop,reply = '',waiting = new Map();
   const history=[];
+  // Internal references only. No option from a later page or a different
+  // lease may justify an earlier voluntary choice.
+  const shownItems=new Set();
+  function rememberPage(page) {
+    if (page?.status!=='observed') return;
+    for (const item of [...page.items,...page.inventory]) shownItems.add(item.itemRef);
+  }
+  rememberPage(input.scene);
   const systemPrompt=live ? (isWorldAgent ? [
     '你是受限的世界环境演化代理。只能基于以下公开背景判断，绝不猜测私聊、记忆或隐藏计划。',
     '如需提出环境变化，只能调用已开放的 proposeEvent 原生工具；也可以保持沉默或不提任何提案。正文不产生任何世界变化。',
@@ -640,13 +686,14 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
       try {
         const policy=toolPolicy(p.name,c.subjectKind);
         const timeoutMs=policy?.timeoutMs??5000;
-        const execution={...attempt,toolDeadline:performance.now()+timeoutMs};
+        const execution={...attempt,shownItems:new Set(shownItems),toolDeadline:performance.now()+timeoutMs};
         let timer;
         try {
           const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(denied('NEEDS_ATTENTION')),timeoutMs);});
           visible=await Promise.race([handle(execution,{name:p.name,callId:p.tool_call_id,args},toolSet),timeout]);
         } finally {clearTimeout(timer);}
         if (policy) visible=trimToolResult(p.name,visible,c.subjectKind);
+        if (p.name==='observe') rememberPage(visible);
       }
       catch (error) {stop='NEEDS_ATTENTION';throw error;}
       if (visible.status==='silent' && p.name==='declineReply') stop='silent';

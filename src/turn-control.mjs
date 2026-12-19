@@ -1,4 +1,9 @@
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
+// Scheduler and runtime both skip obsolete generations before paging the queue.
+export const currentQueuedTurn=`s.personaId=t.personaId AND EXISTS(SELECT 1 FROM people p
+  WHERE p.personaId=t.personaId AND p.enabled=1 AND p.permissionVersion=s.permissionVersion
+  AND p.runtimeGeneration=s.runtimeGeneration) AND NOT EXISTS(SELECT 1 FROM turn_cutoff k
+  WHERE k.personaId IN ('',t.personaId) AND k.lastTurn>=t.rowid)`;
 // Runtime-owned I01/I02 control commands. The caller supplies a trusted source
 // or a list of candidates, never an arbitrary SQL condition or a new lease.
 export function turnControl(db,cleanup=cleanupLedger(db)) {
