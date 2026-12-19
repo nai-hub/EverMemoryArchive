@@ -1,4 +1,5 @@
 import { digest, id } from './runtime.mjs';
+import { visibleDimensions } from './body-dimensions.mjs';
 
 // P03/P08, I08 -> I03/I06. Only the trusted memory consumer may ingest.
 // eventId links to the producer's receipt/effect; commitRef to the frozen
@@ -33,18 +34,23 @@ function names(list) {
 
 // Assertions concern the local view (including an empty view), never a
 // global object identity, destination or cause inferred from a missing item.
-function perception(d, at) {
-  requireEvidence(d.source === 'world' && d.scope === 'local' && d.observedAt === at && text(d.version));
-  const base = {status:d.status, observedAt:at, scope:'local'};
+function perception(d, at, evidence) {
+  requireEvidence(d.source === 'world' && d.scope === 'local' && time(d.observedAt) && text(d.version) &&
+    object(evidence) && evidence.observedAt === d.observedAt && text(evidence.scopeKey, 512) &&
+    typeof evidence.ambiguous === 'boolean' && typeof evidence.partial === 'boolean');
+  const base = {status:d.status, observedAt:d.observedAt, scope:'local',
+    ...(evidence.ambiguous && {ambiguous:true}), ...(evidence.partial && {partial:true})};
   if (d.status === 'observed') {
     requireEvidence(text(d.place?.name));
     // Darkness does not establish a new empty-room claim.
     if (d.visibility === 'limited') return {category:'direct',
       description:{...base,place:d.place.name,visibility:'limited'}};
     const items = names(d.items);
-    return {category:'direct', description:{...base, place:d.place.name, items,
-      inventory:names(d.inventory), destinations:names(d.destinations)},
-      claim:{subject:d.place.name, attribute:'visibleItems', value:items.toSorted()}};
+    const result = {category:'direct', description:{...base, place:d.place.name, items,
+      inventory:names(d.inventory), destinations:names(d.destinations)}};
+    if (!evidence.ambiguous && !evidence.partial) result.claim = {subject:d.place.name,
+      attribute:'visibleItems', value:items.toSorted(), scopeKey:evidence.scopeKey};
+    return result;
   }
   requireEvidence(d.status === 'inspected' && ['item','place','actor'].includes(d.kind) && text(d.name));
   const description = {...base, kind:d.kind, name:d.name};
@@ -54,14 +60,16 @@ function perception(d, at) {
     return {category:'direct', description:{...description, posture:d.posture}};
   }
   requireEvidence(typeof d.held === 'boolean');
-  return {category:'direct', description:{...description, held:d.held},
-    claim:{subject:d.name, attribute:'observedHeld', value:d.held}};
+  const result = {category:'direct', description:{...description, held:d.held}};
+  if (!evidence.ambiguous && !evidence.partial) result.claim = {subject:d.name,
+    attribute:'observedHeld', value:d.held, scopeKey:evidence.scopeKey};
+  return result;
 }
 
 function bodyView(b) {
   const {observedAt,hunger,thirst,fatigue} = b;
   requireEvidence(time(observedAt) && [hunger,thirst,fatigue].every(v => ['low','moderate','high'].includes(v)));
-  return {observedAt,hunger,thirst,fatigue};
+  return {observedAt,hunger,thirst,fatigue,...visibleDimensions(b)};
 }
 
 const stages = new Map([
@@ -132,10 +140,10 @@ function activity(source, d, at) {
 
 // Explicit allowlist, including nested fields: no temporary handles, raw
 // scene hashes, private explanations, identities or audit metadata in recall.
-function project(source, d, at) {
+function project(source, d, at, observation) {
   if (stages.has(source)) return activity(source,d,at);
   switch (source) {
-    case 'perception.local': return perception(d,at);
+    case 'perception.local': return perception(d,at,observation);
     case 'presence.moved': {
       requireEvidence(text(d.to));
       if (d.status === 'committed' && d.action === 'move' && text(d.from)) {
@@ -150,6 +158,13 @@ function project(source, d, at) {
       requireEvidence(d.status === 'committed' && ['eat','drink'].includes(d.action) && text(d.item) && time(d.portions));
       return {category:'action',description:{status:d.status,action:d.action,item:d.item,portions:d.portions,
         ...(d.body && {body:bodyView(d.body)})}};
+    case 'object.changed': {
+      requireEvidence(d.status === 'committed' && ['open','close','use','take','put','drink'].includes(d.action) &&
+        text(d.item) && text(d.place) && (d.body === undefined || object(d.body)) &&
+        (d.portion === undefined || d.portion === 1));
+      return {category:'action',description:{status:d.status,action:d.action,item:d.item,place:d.place,
+        ...(d.body !== undefined && {body:bodyView(d.body)}), ...(d.portion !== undefined && {portion:1})}};
+    }
     case 'message.received':
     case 'speech.heard':
       requireEvidence(text(d.speaker) && text(d.text,1024));
@@ -257,18 +272,18 @@ function project(source, d, at) {
 function assertion(row, latest) {
   if (row.category === 'reported') return {state:'reportedOnly'};
   if (row.category === 'expression') return {state:row.description.hypothesis ? 'hypothesis' : 'expressed'};
-  if (!row.claim) return {state:'historical'};
+  if (!row.claim || row.observedAt === null) return {state:'historical'};
   const {subject,attribute} = row.claim;
   const result = {subject,attribute,state:'asObserved'};
-  if (latest.occurredAt > row.occurredAt) {
-    return {...result,state:'outdated',reason:'laterObservation',revisedAt:latest.occurredAt};
+  if (latest?.observedAt > row.observedAt) {
+    return {...result,state:'outdated',reason:'laterObservation',revisedAt:latest.observedAt};
   }
-  return latest.disputed ? {...result,state:'disputed'} : result;
+  return latest?.disputed ? {...result,state:'disputed'} : result;
 }
 
 // Restrict a returned view without implying the omitted part was empty.
 function fragment(row,query) {
-  const {source,category,occurredAt,learnedAt,version} = row;
+  const {source,category,occurredAt,observedAt,learnedAt,version} = row;
   const description = {...row.description};
   for (const k of ['items','inventory','destinations']) {
     if (description[k]?.length > 4) {
@@ -278,7 +293,7 @@ function fragment(row,query) {
       description.partial = true;
     }
   }
-  return {source,category,occurredAt,learnedAt,version,scope:row.session ? 'session' : 'personal',
+  return {source,category,occurredAt,...(observedAt !== null && {observedAt}),learnedAt,version,scope:row.session ? 'session' : 'personal',
     description,assertion:row.assertion};
 }
 
@@ -288,10 +303,11 @@ const DEFAULT_DECAY = Object.freeze({ version: 1, halfLifeSec: 7 * 86400, minWei
 
 export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer}) {
   if (!text(worldInstanceId) || ![tx,person,now].every(fn => typeof fn === 'function')) throw Error('INVALID_SCOPE');
-  const setup = () => db.exec(`CREATE TABLE IF NOT EXISTS cognition_history(
+  const setup = () => {
+    db.exec(`CREATE TABLE IF NOT EXISTS cognition_history(
     worldInstanceId TEXT NOT NULL, personaId TEXT NOT NULL, permissionVersion INTEGER NOT NULL,
     session TEXT NOT NULL, version INTEGER NOT NULL, eventId TEXT NOT NULL, commitRef TEXT NOT NULL,
-    fingerprint TEXT NOT NULL, source TEXT NOT NULL, occurredAt INTEGER NOT NULL, learnedAt INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL, source TEXT NOT NULL, occurredAt INTEGER NOT NULL, observedAt INTEGER, learnedAt INTEGER NOT NULL,
     observationVersion TEXT, projection TEXT NOT NULL, topic TEXT, choice TEXT, setting TEXT,
     opposesVersion INTEGER, claimKey TEXT, claimValue TEXT,
     PRIMARY KEY(worldInstanceId,personaId,eventId), UNIQUE(worldInstanceId,commitRef),
@@ -327,6 +343,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     CREATE INDEX IF NOT EXISTS rel_subject_time ON relationship_evidence(
       worldInstanceId,ownerPersonaId,permissionVersion,targetSubjectId,occurredAt DESC,version DESC
     );`);
+    if (!db.prepare(`SELECT 1 FROM pragma_table_info('cognition_history') WHERE name='observedAt'`).get()) {
+      db.exec('ALTER TABLE cognition_history ADD COLUMN observedAt INTEGER');
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS cognition_observed ON cognition_history(
+      worldInstanceId,personaId,permissionVersion,session,claimKey,observedAt,claimValue) WHERE observedAt IS NOT NULL`);
+  };
   if (db.isTransaction) setup();
   else tx(setup);
   const scope = 'worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=?';
@@ -338,6 +360,17 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     const p = person(c.personaId);
     return !!p?.enabled && (p.personaId === undefined || p.personaId === c.personaId) && p.permissionVersion === c.permissionVersion &&
       (c.runtimeGeneration === undefined || p.runtimeGeneration === c.runtimeGeneration);
+  }
+
+  function observationEvidence(e, d) {
+    if (e.source !== 'perception.local') return null;
+    const table = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_observations'`).get();
+    requireEvidence(!!table);
+    const row = db.prepare(`SELECT scopeKey,ambiguous,partial,observedAt FROM world_observations
+      WHERE receiptId=? AND personaId=?`).get(e.eventId, e.personaId);
+    requireEvidence(!!row && text(row.scopeKey, 512) && [0,1].includes(row.ambiguous) &&
+      [0,1].includes(row.partial) && time(row.observedAt) && row.observedAt === d.observedAt);
+    return {scopeKey:row.scopeKey, ambiguous:Boolean(row.ambiguous), partial:Boolean(row.partial), observedAt:row.observedAt};
   }
 
   function ingest(e) {
@@ -357,7 +390,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
       if (old.fingerprint !== fingerprint) throw Error('CONFLICT');
       return;
     }
-    const projection = project(source,d,occurredAt);
+    const observation = observationEvidence(e,d);
+    const projection = project(source,d,occurredAt,observation);
     const {topic,choice,context} = projection.description;
     const learnedAt = now();
     requireEvidence(time(learnedAt));
@@ -371,13 +405,17 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
       .get(...params,topic,opposite,setting);
     const {claim} = projection;
     const claimValue = claim ? digest(claim.value) : null;
-    if (claim) delete claim.value; // already present in the visible description
+    const claimKey = claim ? digest([claim.scopeKey,claim.attribute]) : null;
+    if (claim) {
+      delete claim.value; // already present in the visible description
+      delete claim.scopeKey; // private comparison scope never enters a projection/model input
+    }
     db.prepare(`INSERT INTO cognition_history(worldInstanceId,personaId,permissionVersion,session,version,eventId,
-      commitRef,fingerprint,source,occurredAt,learnedAt,observationVersion,projection,topic,choice,setting,
-      opposesVersion,claimKey,claimValue) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params,version,eventId,
-      commitRef,fingerprint,source,occurredAt,learnedAt,projection.category === 'direct' ? d.version : null,
+      commitRef,fingerprint,source,occurredAt,observedAt,learnedAt,observationVersion,projection,topic,choice,setting,
+      opposesVersion,claimKey,claimValue) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params,version,eventId,
+      commitRef,fingerprint,source,occurredAt,observation?.observedAt ?? null,learnedAt,projection.category === 'direct' ? d.version : null,
       JSON.stringify(projection),topic ?? null,choice ?? null,setting,opposed?.version ?? null,
-      claim ? digest([claim.subject,claim.attribute]) : null,claimValue);
+      claimKey,claimValue);
   }
 
   // A long run of choices in one setting cannot create or erase support
@@ -414,11 +452,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
   // by ingestion time or by the opaque observation version.
   function latestView(params, key) {
     if (!key) return null;
-    const last = db.prepare(`SELECT occurredAt,claimValue FROM cognition_history
-      WHERE ${scope} AND claimKey=? ORDER BY occurredAt DESC,claimValue DESC LIMIT 1`).get(...params,key);
+    const last = db.prepare(`SELECT observedAt,claimValue FROM cognition_history
+      WHERE ${scope} AND claimKey=? AND observedAt IS NOT NULL ORDER BY observedAt DESC,claimValue DESC LIMIT 1`).get(...params,key);
+    if (!last) return null;
     const first = db.prepare(`SELECT claimValue FROM cognition_history
-      WHERE ${scope} AND claimKey=? AND occurredAt=? ORDER BY claimValue LIMIT 1`).get(...params,key,last.occurredAt);
-    return {occurredAt:last.occurredAt,disputed:first.claimValue !== last.claimValue};
+      WHERE ${scope} AND claimKey=? AND observedAt=? ORDER BY claimValue LIMIT 1`).get(...params,key,last.observedAt);
+    return {observedAt:last.observedAt,disputed:first.claimValue !== last.claimValue};
   }
 
   function read(c, query, purpose) {
@@ -428,7 +467,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     const key = session(c);
     if (key === null) return [];
     const params = binding(c,key);
-    const rows = db.prepare(`SELECT session,version,source,occurredAt,learnedAt,claimKey,projection FROM cognition_history
+    const rows = db.prepare(`SELECT session,version,source,occurredAt,observedAt,learnedAt,claimKey,projection FROM cognition_history
       WHERE ${scope} ORDER BY version DESC LIMIT ?`).all(...params,query ? policy.window : limit)
       .map(({projection,...row}) => ({...row,...JSON.parse(projection)}));
     const results = [], topics = new Set();

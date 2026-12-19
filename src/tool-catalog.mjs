@@ -1,0 +1,159 @@
+import {createHash} from 'node:crypto';
+
+import {toolDefinition} from './life-tools.mjs';
+import {tools as conversation,idleNotebook} from './conversation-tools.mjs';
+
+export const toolCatalogVersion = 'ema-tools/1';
+
+const legacyTownTools = ['observe','inspect','move','take','put','read','eat','drink','rest','sleep','controlActivity',
+  'recall','rememberIntent','viewPlan','changePlan','listen','say','invite','respond','startJoint','leaveJoint'];
+const objectTools = ['open','close','use'];
+export const townTools = Object.freeze([...legacyTownTools,...objectTools]);
+
+const groups = Object.freeze({
+  scene: ['observe','inspect','move','take','put'],
+  object: objectTools,
+  body: ['read','eat','drink','rest','sleep','controlActivity'],
+  social: ['listen','say','invite','respond','startJoint','leaveJoint'],
+  plan: ['rememberIntent','viewPlan','changePlan'],
+  memory: ['recall'],
+  environment: ['proposeEvent'],
+  conversation: ['notebook','browseFeed','readRoom','readMoments','declineReply','compose','share'],
+});
+const readOnly = new Set(['observe','inspect','listen','recall','viewPlan','readRoom','readMoments','browseFeed']);
+function freeze(value) {
+  if (value && typeof value==='object' && !Object.isFrozen(value)) {
+    for(const field of Object.values(value)) freeze(field);
+    Object.freeze(value);
+  }
+  return value;
+}
+const issued=new WeakSet();
+const entries = new Map();
+for (const [handler,names] of Object.entries(groups)) for (const name of names) {
+  const subjectKind=handler==='environment'?'world_agent':'persona';
+  const definitions=handler==='conversation'?[conversation[name],...(name==='notebook'?[idleNotebook]:[])]:[toolDefinition(name,subjectKind)];
+  if(entries.has(name) || definitions.some(d=>d?.name!==name || !boundedSchema(d.parameters))) throw Error('INVALID_TOOL_CATALOG');
+  entries.set(name,freeze({name,version:'1',subjectKind,handler,definitions,
+    permission:readOnly.has(name)?'r':'rw',costCategory:name==='browseFeed'?'authorized-external-read':handler==='conversation'?'conversation-local':'world-local',
+    maxCostUnits:0,timeoutMs:name==='browseFeed'?10000:5000,maxResultBytes:name==='observe'?32768:16384,
+    revocation:'permission-version-and-turn',affordance:['open','close','use','drink','take','put','read','eat'].includes(name)?name:null}));
+}
+
+const stable = value => JSON.stringify(value,(_,v)=>v && typeof v==='object' && !Array.isArray(v)
+  ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+const hash = value => createHash('sha256').update(stable(value)).digest('hex');
+const allEntries=[...entries.values()].sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+const catalogDigests=Object.freeze(Object.fromEntries(['persona','world_agent'].map(subjectKind=>[subjectKind,
+  hash([toolCatalogVersion,...allEntries.filter(e=>e.subjectKind===subjectKind)])])));
+
+export function toolHandler(name,subjectKind='persona') {
+  const entry=entries.get(name);
+  return entry?.subjectKind===subjectKind?entry.handler:undefined;
+}
+export function toolPolicy(name,subjectKind='persona') {
+  const entry=entries.get(name);
+  return entry?.subjectKind===subjectKind?entry:undefined;
+}
+export function toolCatalogDigest(subjectKind='persona') { return catalogDigests[subjectKind]; }
+
+function boundedSchema(schema,depth=0) {
+  if (!schema || typeof schema!=='object' || Array.isArray(schema) || depth>8) return false;
+  if (schema.type==='object') {
+    if (schema.additionalProperties!==false || !schema.properties || typeof schema.properties!=='object' || Array.isArray(schema.properties) ||
+        !Array.isArray(schema.required) || Object.keys(schema.properties).length>24 ||
+        !schema.required.every(k=>Object.hasOwn(schema.properties,k))) return false;
+    return Object.values(schema.properties).every(s=>boundedSchema(s,depth+1));
+  }
+  if (schema.type==='array') return Number.isSafeInteger(schema.minItems) && Number.isSafeInteger(schema.maxItems) &&
+    schema.minItems>=0 && schema.maxItems>=schema.minItems && schema.maxItems<=16 && boundedSchema(schema.items,depth+1);
+  if (schema.type==='string') return Array.isArray(schema.enum)
+    ? schema.enum.length>0 && schema.enum.length<=32 && schema.enum.every(v=>typeof v==='string' && v.length<=256)
+    : Number.isSafeInteger(schema.minLength) && Number.isSafeInteger(schema.maxLength) && schema.minLength>=0 && schema.maxLength>=schema.minLength && schema.maxLength<=8192;
+  if (schema.type==='integer') return Number.isSafeInteger(schema.minimum) && Number.isSafeInteger(schema.maximum) && schema.minimum<=schema.maximum;
+  return Array.isArray(schema.enum) && schema.enum.length>0 && schema.enum.length<=32;
+}
+
+export function catalogSnapshot(definitions,subjectKind='persona') {
+  if (!['persona','world_agent'].includes(subjectKind) || !Array.isArray(definitions) || definitions.length>40 ||
+      Object.keys(definitions).length!==definitions.length) throw Error('INVALID_TOOL_CATALOG');
+  const seen=new Set();
+  const normalized=definitions.map(definition=>{
+    if (!definition || Object.getPrototypeOf(definition)!==Object.prototype ||
+        Object.keys(definition).some(k=>!['name','description','parameters'].includes(k)) ||
+        typeof definition.name!=='string' || seen.has(definition.name) ||
+        typeof definition.description!=='string' || !definition.description.trim() || definition.description.length>4096 ||
+        !boundedSchema(definition.parameters) ||
+        !toolPolicy(definition.name,subjectKind)?.definitions.some(d=>stable(d)===stable(definition))) throw Error('INVALID_TOOL_CATALOG');
+    seen.add(definition.name);
+    return structuredClone(definition);
+  });
+  const summary=Object.freeze(normalized.map(({name})=>{
+    const {version,handler,permission,costCategory,maxCostUnits,timeoutMs,maxResultBytes,revocation}=toolPolicy(name,subjectKind);
+    return Object.freeze({name,version,handler,permission,costCategory,maxCostUnits,timeoutMs,maxResultBytes,revocation});
+  }));
+  const snapshot=freeze({subjectKind,catalogVersion:toolCatalogVersion,catalogDigest:toolCatalogDigest(subjectKind),
+    setDigest:hash([toolCatalogVersion,subjectKind,summary,normalized]),names:Object.freeze([...seen]),summary,
+    definitions:normalized});
+  issued.add(snapshot);
+  return snapshot;
+}
+
+export function currentPolicy(person) {
+  if(!person?.enabled) return null;
+  try {
+    const policy=configuredToolPolicy(JSON.parse(person.tools),{catalogVersion:person.toolCatalogVersion});
+    return policy.catalogDigest===person.toolCatalogDigest ? policy : null;
+  } catch {return null;}
+}
+export function validToolSet(person,snapshot) {
+  if(!issued.has(snapshot) || snapshot.subjectKind!=='persona') return false;
+  const policy=currentPolicy(person);
+  return !!policy && snapshot.names.every(n=>toolHandler(n)==='conversation' || policy.tools.includes(n));
+}
+
+export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=false}={}) {
+  if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>townTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length ||
+      tools.some(name=>!townTools.includes(name))) throw Error('INVALID_POLICY');
+  const expanded=tools.some(name=>objectTools.includes(name));
+  const exactTown=tools.length===townTools.length && townTools.every(name=>tools.includes(name));
+  if (expanded && catalogVersion!==toolCatalogVersion && !(newIdentity && exactTown)) throw Error('CATALOG_VERSION_REQUIRED');
+  if (catalogVersion!==null && catalogVersion!==toolCatalogVersion) throw Error('INVALID_CATALOG_VERSION');
+  return Object.freeze({tools:Object.freeze([...tools]),catalogVersion:expanded||catalogVersion===toolCatalogVersion?toolCatalogVersion:null,
+    catalogDigest:expanded||catalogVersion===toolCatalogVersion?toolCatalogDigest('persona'):null,objectGrant:expanded});
+}
+
+export function objectGrants(db,personaId) {
+  if (!db?.prepare || typeof personaId!=='string') return false;
+  try {
+    const columns=new Set(db.prepare('PRAGMA table_info(people)').all().map(row=>row.name));
+    if (!columns.has('toolCatalogVersion') || !columns.has('toolCatalogDigest')) return false;
+    const row=db.prepare('SELECT enabled,tools,toolCatalogVersion,toolCatalogDigest FROM people WHERE personaId=?').get(personaId);
+    const policy=currentPolicy(row);
+    return policy?.objectGrant ? new Set(policy.tools) : null;
+  } catch { return false; }
+}
+
+export function hasObjectGrant(db,personaId) {return !!objectGrants(db,personaId);}
+
+const forbiddenKeys=new Set(['personaId','turnId','rootEventId','leaseId','attemptId','receiptId','commandId','businessKey','payloadDigest','eventIds','evidenceIds']);
+export function trimToolResult(name,value,subjectKind='persona') {
+  const policy=toolPolicy(name,subjectKind);
+  if (!policy) return {status:'rejected',reasonCode:'CAPABILITY_UNAVAILABLE'};
+  let nodes=0;
+  const copy=(v,depth=0)=>{
+    if (++nodes>1024 || depth>8) return undefined;
+    if (typeof v==='string') return v.slice(0,2048);
+    if (typeof v==='number' || typeof v==='boolean' || v===null) return v;
+    if (Array.isArray(v)) return v.slice(0,16).map(item=>copy(item,depth+1)).filter(item=>item!==undefined);
+    if (!v || typeof v!=='object') return undefined;
+    const out={};
+    for (const [key,item] of Object.entries(v).slice(0,64)) if (!forbiddenKeys.has(key)) {
+      const safe=copy(item,depth+1); if (safe!==undefined) out[key]=safe;
+    }
+    return out;
+  };
+  const result=copy(value)??{status:'rejected',reasonCode:'NEEDS_ATTENTION'};
+  if (Buffer.byteLength(JSON.stringify(result))<=policy.maxResultBytes) return result;
+  return {status:'rejected',reasonCode:'NEEDS_ATTENTION'};
+}

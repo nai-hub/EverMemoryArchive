@@ -1,6 +1,6 @@
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
 import {randomUUID} from 'node:crypto';
-import {lifeDefinition,validLife,argumentsOf} from './life-tools.mjs';
+import {toolDefinition,validArgs,argumentsOf} from './life-tools.mjs';
 import {planning} from './planning.mjs';
 import {material} from './material.mjs';
 import {cognition} from './cognition.mjs';
@@ -11,6 +11,7 @@ import {createGate,penguinPolicy} from './gate.mjs';
 import {delivery} from './delivery.mjs';
 import {createSocial} from './social.mjs';
 import {createWorldAgent} from './world-agent.mjs';
+import {currentPolicy,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
 
 // One trusted project/world per consistency domain. No public SQL or tool dispatch API.
 export function openCore(options) {
@@ -92,7 +93,7 @@ export function openCore(options) {
     const authorizeSubject = c => c?.subjectKind === 'world_agent' ? authorizeWorldAgent(c) : actors.authorize(c);
     const gate = createGate({db,tx,now,policy,authorize:authorizeSubject,admit:options.admit,accepted:options.accepted,selectModel:options.selectModel,spendingLimits:options.spendingLimits,recordQuote:options.recordQuote});
     const write=fn=>db.isTransaction?fn():tx(fn);
-    const world = createWorld({db,tx:write,now,clock,plans,body,memory,social,worldAgent,worldInstanceId,publish:events.publish,
+    const world = createWorld({db,pageSize:16,tx:write,now,clock,plans,body,memory,social,worldAgent,worldInstanceId,publish:events.publish,
       authorize:c => authorizeSubject(c) && (c.attemptId == null || gate.valid(gateCtx(c)))});
     db.exec(`CREATE TABLE IF NOT EXISTS native_calls(
       turnId TEXT REFERENCES turns,callId TEXT,digest TEXT NOT NULL,attemptId TEXT NOT NULL,
@@ -102,10 +103,14 @@ export function openCore(options) {
     // Keep the pending key and synchronous I07 dispatch in one transaction.
     // Another worker can only see a committed receipt or a failed dispatch,
     // never the gap before the writer starts. I05 completion remains separate.
+    function withinToolDeadline(c) {
+      return c.toolDeadline===undefined || performance.now()<c.toolDeadline;
+    }
     function dispatch(c,call) {
       db.exec('SAVEPOINT native_dispatch');
       try {
         const response=world.dispatch(c,call);
+        if(!withinToolDeadline(c)) throw Error('TOOL_TIMEOUT');
         db.exec('RELEASE native_dispatch');
         return {response};
       } catch {
@@ -163,25 +168,32 @@ export function openCore(options) {
         return result.visible;
       });
     }
-    function handle(c,call,tools) {
+    function handle(c,call,toolSet) {
       if (c?.subjectKind === 'world_agent') return denied('FORBIDDEN');
       const {callId,name,args} = call;
       if (!id(callId)) return denied('INVALID_ARGUMENT');
       const fingerprint = digest([name,args]);
       const pre = tx(() => {
-        if (!actors.authorize(c) || !gate.valid(c)) return 'FORBIDDEN';
+        if (!withinToolDeadline(c) || !actors.authorize(c) || !gate.valid(c)) return 'FORBIDDEN';
         const old = getCall(c,callId);
+        if (old && old.state==='returned' && !actors.toolSetAllows(c,toolSet,name)) return 'FORBIDDEN';
         if (old) return old.digest === fingerprint ? old.state : 'CONFLICT';
         if (db.prepare('SELECT count(*) n FROM native_calls WHERE turnId=?').get(c.turnId).n >= 2) return 'TOOL_LIMIT';
         const port=options.conversation;
-        const communication=port?.supports(name);
-        const state = tools.some(t => t.name===name) && (communication ? port.valid(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
-        db.prepare('INSERT INTO native_calls VALUES(?,?,?,?,?,NULL)').run(c.turnId,callId,fingerprint,c.attemptId,state);
+        const handler=toolHandler(name,'persona');
+        const communication=handler==='conversation' && port?.supports(name);
+        const internal=handler && handler!=='conversation';
+        const listed=toolSet.names.includes(name);
+        const state = listed && !actors.toolSetAllows(c,toolSet,name) ? 'FORBIDDEN' : listed && (communication || internal) &&
+          (communication ? port.valid(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
+        if(db.prepare('INSERT INTO native_calls VALUES(?,?,?,?,?,NULL)').run(c.turnId,callId,fingerprint,c.attemptId,state).changes!==1)
+          throw Error('INCOMPLETE_NATIVE_CALL');
         // Channel receipts are local to the channel. Never look them up in
         // world_calls or let them assert an I07 action. No network inside tx.
         if (communication && state==='pending' && name==='browseFeed') return 'browse';
         if (communication && state==='pending') {
           const result=port.execute(c,call);
+          if(!withinToolDeadline(c)) throw Error('TOOL_TIMEOUT');
           return {visible:complete(c,callId,result,fingerprint)};
         }
         return state === 'pending' ? dispatch(c,call) : state;
@@ -193,7 +205,8 @@ export function openCore(options) {
         const guard=()=>{
           const row=getCall(c,callId);
           return row?.state==='pending' && row.digest===fingerprint && row.attemptId===c.attemptId &&
-            actors.authorize(c) && gate.valid(c);
+            actors.authorize(c) && gate.valid(c) && actors.toolSetAllows(c,toolSet,name) &&
+            withinToolDeadline(c);
         };
         return port.browse(c,call,guard).then(visible=>tx(()=>{
           if (!guard()) return denied('FORBIDDEN');
@@ -209,7 +222,7 @@ export function openCore(options) {
       });
       return complete(c,callId,priorReceipt(c,callId,getCall(c,callId)),fingerprint);
     }
-    function handleWorldAgent(c,call,tools) {
+    function handleWorldAgent(c,call,toolSet) {
       if (c?.subjectKind !== 'world_agent') return denied('FORBIDDEN');
       const {callId,name,args} = call;
       if (!id(callId)) return denied('INVALID_ARGUMENT');
@@ -219,7 +232,7 @@ export function openCore(options) {
         const old = getWorldAgentCall(c,callId);
         if (old) return old.digest === fingerprint ? old.state : 'CONFLICT';
         if (db.prepare('SELECT count(*) n FROM world_agent_calls WHERE turnId=?').get(c.turnId).n >= 2) return 'TOOL_LIMIT';
-        const state = name === 'proposeEvent' && tools.some(t => t.name===name) && validArgs(name,args,'world_agent')
+        const state = name === 'proposeEvent' && toolHandler(name,'world_agent')==='environment' && toolSet.names.includes(name) && validArgs(name,args,'world_agent')
           ? 'pending' : (name === 'proposeEvent' ? 'INVALID_ARGUMENT' : 'FORBIDDEN');
         db.prepare('INSERT INTO world_agent_calls VALUES(?,?,?,?,?,NULL)').run(c.turnId,callId,fingerprint,c.attemptId,state);
         return state === 'pending' ? dispatch(c,call) : state;
@@ -280,7 +293,7 @@ export function openCore(options) {
       return tx(() => {
         if (!actors.authorize(c)) throw Error('FORBIDDEN');
         const p = actors.person(c.personaId);
-        const scene = world.snapshot(c);
+        const {scene,visibleUses} = world.context(c);
         if (scene.status !== 'observed') throw Error('CAPABILITY_UNAVAILABLE');
         // The owner's private conversation can draw on the actor's own physical
         // experiences. Never merge other letters, intentions or inner accounts.
@@ -289,8 +302,17 @@ export function openCore(options) {
           const {sessionId,bindingVersion,...personal}=c;
           memories.push(...memory.context(personal).filter(m=>['activity','action','direct'].includes(m.category)));
         }
+        const policy=currentPolicy(p);
+        if(!policy) throw Error('CAPABILITY_UNAVAILABLE');
+        const configured=policy.tools.filter(name=>toolHandler(name)!=='object' || visibleUses.has(name));
+        const port=options.conversation,extra=port?.definitions(c)??[];
+        if(extra.some(({name})=>toolHandler(name)!=='conversation' || !port.supports(name) ||
+            typeof port.valid!=='function' || typeof port.execute!=='function' || (name==='browseFeed' && typeof port.browse!=='function')))
+          throw Error('CAPABILITY_UNAVAILABLE');
+        const toolSet=catalogSnapshot([...configured.map(name=>toolDefinition(name)),...extra],'persona');
+        if (!actors.bindToolSet(c,toolSet)) throw Error('FORBIDDEN');
         return {profile:p.profile,scene,memories,life:body.snapshot(c),plan:plans.view(c),
-          tools:[...definitions(JSON.parse(p.tools)),...(options.conversation?.definitions(c)??[])],inputRef:c.contentRef};
+          tools:toolSet.definitions,toolSet,inputRef:c.contentRef};
       });
     }
     function validHost(host) {
@@ -351,7 +373,8 @@ export function openCore(options) {
         if (!pub) {
           result = { outcome: 'CAPABILITY_UNAVAILABLE', reply: '' };
         } else {
-          const view = { publicContext: pub, tools: definitions(['proposeEvent'], 'world_agent'), inputRef: opp.opportunityId };
+          const agentToolSet=catalogSnapshot([toolDefinition('proposeEvent','world_agent')],'world_agent');
+          const view = { publicContext: pub, tools: agentToolSet.definitions, toolSet: agentToolSet, inputRef: opp.opportunityId };
           const channel = host.resolve?.(c) ?? (policy === penguinPolicy ? { background: true, thinking: 'low', text: opp.opportunityId } : undefined);
           result = await session(host, c, view, gate, handleWorldAgent, now, policy === penguinPolicy, channel, gateCtx);
         }
@@ -558,6 +581,8 @@ export function openCore(options) {
       advance,
       register: actors.register,
       rotate: actors.rotate,
+      previewToolMigration: actors.previewToolMigration,
+      authorizeToolMigration: actors.authorizeToolMigration,
       signal: actors.signal,
       consume: actors.consume,
       confirm: actors.confirm,
@@ -579,34 +604,10 @@ export function openCore(options) {
   } catch (error) {if (!store.db.isTransaction) store.close(); throw error;}
 }
 
-const spec = new Map([
-  ['observe',[]],['inspect',['targetRef']],['move',['destinationRef']],
-  ['take',['itemRef']],['put',['itemRef','destinationRef']],
-]);
-function definitions(names, subjectKind = 'persona') {
-  if (subjectKind === 'world_agent') {
-    return names.filter(name => lifeDefinition(name, 'world_agent')).map(name => lifeDefinition(name, 'world_agent'));
-  }
-  if (subjectKind !== 'persona') return [];
-  return names.filter(name => spec.has(name) || lifeDefinition(name, 'persona')).map(name => {
-    if (!spec.has(name)) return lifeDefinition(name, 'persona');
-    const fields = spec.get(name);
-    return {name,description:`Local ${name}; only current visible references`,parameters:{type:'object',
-      properties:Object.fromEntries(fields.map(k => [k,{type:'string',minLength:1,maxLength:128}])),
-      required:[...fields],additionalProperties:false}};
-  });
-}
-function validArgs(name,args,subjectKind = 'persona') {
-  if (subjectKind === 'world_agent') return validLife(name,args,'world_agent');
-  if (subjectKind !== 'persona') return false;
-  if (!spec.has(name)) return validLife(name,args,'persona');
-  return args && Object.getPrototypeOf(args) === Object.prototype && Object.keys(args).length === spec.get(name).length &&
-    spec.get(name).every(k => Object.hasOwn(args,k) && id(args[k]));
-}
 const denied = reasonCode => ({status:'rejected',reasonCode});
 
 async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,channel,gateCtx=x=>x) {
-  const {tools,...input} = view;
+  const {tools,toolSet,...input} = view;
   const isWorldAgent = c.subjectKind === 'world_agent';
   let attempt,round = 0,stop,reply = '',waiting = new Map();
   const history=[];
@@ -627,7 +628,7 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
   ].join('\n')) : '';
   const environment = {
     async listTools() {return structuredClone(tools);},
-    toolPermission(name) {return tools.some(t => t.name===name) ? (['observe','inspect','listen','recall','viewPlan'].includes(name)?'r':'rw') : undefined;},
+    toolPermission(name) {return tools.some(t => t.name===name) ? toolPolicy(name,c.subjectKind)?.permission : undefined;},
     async *executeTool({toolCall,signal}) {
       const p = toolCall.payload;
       if (stop==='silent') return;
@@ -636,7 +637,17 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
       waiting.delete(p.tool_call_id);
       const args = argumentsOf(p.arguments);
       let visible;
-      try {visible = await handle(attempt,{name:p.name,callId:p.tool_call_id,args},tools);}
+      try {
+        const policy=toolPolicy(p.name,c.subjectKind);
+        const timeoutMs=policy?.timeoutMs??5000;
+        const execution={...attempt,toolDeadline:performance.now()+timeoutMs};
+        let timer;
+        try {
+          const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(denied('NEEDS_ATTENTION')),timeoutMs);});
+          visible=await Promise.race([handle(execution,{name:p.name,callId:p.tool_call_id,args},toolSet),timeout]);
+        } finally {clearTimeout(timer);}
+        if (policy) visible=trimToolResult(p.name,visible,c.subjectKind);
+      }
       catch (error) {stop='NEEDS_ATTENTION';throw error;}
       if (visible.status==='silent' && p.name==='declineReply') stop='silent';
       if (['NEEDS_ATTENTION','FORBIDDEN'].includes(visible.reasonCode)) stop = 'NEEDS_ATTENTION';

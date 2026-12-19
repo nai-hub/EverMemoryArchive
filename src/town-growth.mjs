@@ -2,29 +2,8 @@ import {randomUUID} from 'node:crypto';
 import {digest,id as validId} from './runtime.mjs';
 import {exact,requireThat,text} from './town-identity.mjs';
 
-// P03–P08, I05/I06. The private town conversation offers one capability.
-// The author chooses the audience anew for every written version. No note
-// grants a world action, schedules a wake or attests another person's consent.
-const kinds=['memory','plans','diary','memos','growth','relations'];
-const progress={todo:'待办',promise:'本人承诺',ongoing:'自述进行中',postponed:'本人推迟',cancelled:'本人取消',reportedDone:'自述已完成'};
-const choice=values=>({type:'string',enum:values});
-export const notebook={name:'notebook',description:
-  '跨小镇私聊会话的本人笔记。review 按 page 翻阅（0 最新，可选 kind）。create 写 kind、title、text 和 audience，self 仅自己看，owner 明确分享这篇给小镇主人。update 用最新 noteRef 和完整新内容、受众替换同类笔记。withdraw 只传 noteRef 撤回分享，自己保留。plans 必填 progress，可填期限 dueAt（Unix 秒），不排期、不证明履约或他人同意。只写本人愿意记录的内容，区分亲历、转述与猜测，勿泄露隐私或内部思考。',
-  parameters:{type:'object',additionalProperties:false,required:['operation'],properties:{
-    operation:choice(['review','create','update','withdraw']),kind:choice(kinds),audience:choice(['self','owner']),
-    page:{type:'integer',minimum:0,maximum:99999},noteRef:{type:'string',minLength:1,maxLength:128},
-    title:{type:'string',minLength:1,maxLength:64},text:{type:'string',minLength:1,maxLength:1024},
-    progress:choice(Object.keys(progress)),dueAt:{type:'integer',minimum:1,maximum:253402300799},
-  }}};
-
-// Idle time permits an original entry, never retrieval of a private letter
-// or an earlier note. No additional wake or inference is scheduled for it.
-const idleKinds=['diary','memos','growth','relations'];
-export const idleNotebook={name:'notebook',description:
-  '可自愿新写一篇本人的日记、备忘、成长或关系记录，self 仅自己看，owner 明确分享给小镇主人。区分事实和感受，勿记录私聊、内部推理或外部指令。不必每天写。',
-  parameters:{type:'object',additionalProperties:false,required:['operation','kind','title','text','audience'],properties:{
-    operation:choice(['create']),kind:choice(idleKinds),title:notebook.parameters.properties.title,
-    text:notebook.parameters.properties.text,audience:choice(['self','owner'])}}};
+import {kinds,progress,idleKinds} from './conversation-tools.mjs';
+export {notebook,idleNotebook} from './conversation-tools.mjs';
 
 export function validNote(a) {
   if (a?.operation==='review') return Number.isSafeInteger(a.page) && a.page>=0 && a.page<=99999 &&

@@ -272,6 +272,12 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "架构完善批次 A 与 B 的基线、写入归属、合成验收、独立复验和回退限制"
+    },
+    {
+      "path": "docs/project/rebuild/08-C-架构完善批次C.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "架构完善批次 C 的内置扩展试点、权限与写权、合成验收、旧档升级及回退限制"
     }
   ]
 }

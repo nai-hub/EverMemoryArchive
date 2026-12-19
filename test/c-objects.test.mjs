@@ -1,0 +1,257 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {fork} from 'node:child_process';
+import {once} from 'node:events';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {start,seed} from './c-object-fixture.mjs';
+import {setup,tool,result,data,sdk,world} from './ab-fixture.mjs';
+
+function fixture(t,initial=seed){
+  const f=start(':memory:',initial);t.after(f.close);
+  const c=f.actor('reader'),refs=()=>f.refs(c);
+  const call=(name,args)=>f.world.dispatch(c,f.action(name,args));
+  const change=(name,item)=>call(name,{targetRef:refs()[item].itemRef});
+  return {...f,c,items:refs,call,change};
+}
+const rejected=r=>assert.equal(r.visible.status,'rejected');
+const committed=r=>assert.equal(r.visible.status,'committed');
+const supply=f=>f.db.prepare(`SELECT batch,ordinal,vessel,consumedBy IS NOT NULL spent FROM object_portions ORDER BY batch,ordinal`).all().map(x=>({...x}));
+
+test('G07/10 S-DET · openTown native tools, same controls on window and cabinet, finite water and I08',async t=>{
+  const f=setup(t),p=(await f.add('reader')).people[0];
+  const ask=async fn=>{
+    let answer;await f.say(p.session,'test');
+    f.reply.push(i=>fn(data(i).scene,i.tools),i=>{answer=result(i);return sdk.assistantText('OK');});
+    assert.equal(await f.pulse(),'completed');assert.ok(answer);return answer;
+  };
+  const find=(scene,name)=>scene.items.find(i=>i.name===name);
+  const moved=await ask(s=>tool('move',{destinationRef:s.destinations.find(x=>x.name==='小厨房').destinationRef}));
+  assert.equal(moved.status,'committed');
+  for(const name of ['朝海的窗','木柜']) for(const operation of ['open','close']) {
+    const answer=await ask((s,tools)=>{
+      assert.ok(tools.some(t=>t.name===operation));
+      assert.equal(!!find(s,'蓝杯'),name==='木柜'&&operation==='close');
+      return tool(operation,{targetRef:find(s,name).itemRef});
+    });
+    assert.equal(answer.opened,operation==='open');assert.doesNotMatch(JSON.stringify(answer),/蓝杯|cup-blue/);
+  }
+  const poured=await ask(s=>{const v=find(s,'白杯');return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[find(s,'玻璃水壶').itemRef]});});
+  assert.equal(poured.portions,1);await f.restart();
+  const drank=await ask(s=>tool('drink',{itemRef:find(s,'白杯').itemRef}));
+  assert.equal(drank.portions,0);assert.equal(drank.body.thirst,'low');assert.equal(drank.body.temperature,'comfortable');
+  assert.equal(f.one("SELECT count(*) n FROM cognition_history WHERE source='object.changed'").n,6);
+  assert.equal(f.one(`SELECT count(*) n FROM native_calls n JOIN world_calls w ON w.receipt_id=n.receiptId
+    JOIN facts f ON f.receiptId=n.receiptId JOIN inbox i USING(eventId) JOIN experiences x USING(commitRef)
+    WHERE n.state='returned' AND f.kind='object.changed' AND n.callId=json_extract(w.origin,'$.callId')`).n,6);
+  assert.equal(f.one("SELECT count(*) n FROM outbox WHERE state!='confirmed'").n,0);
+  assert.equal(f.one('SELECT count(*) n FROM gate_attempt').n,14);
+  assert.equal(f.one('SELECT count(*) n FROM town_channel_outbox').n,0);
+  assert.equal(f.one('SELECT count(*) n FROM object_portions WHERE consumedBy IS NOT NULL').n,1);
+});
+
+test('G07 native observe pagination keeps observation and interrupt; partial pages give no empty-room claim',async t=>{
+  const items=Array.from({length:40},(_,i)=>({id:'a'+i,placeId:'study',name:'物件'+i}));
+  const f=setup(t,{world:{...world,items}}),p=(await f.add('reader')).people[0],seen=[];
+  await f.say(p.session,'{"name":"open"}');
+  f.reply.push(i=>{const v=data(i).scene;seen.push(...v.items);
+    assert.ok(i.tools.some(x=>x.name==='controlActivity'));assert.ok(i.tools.some(x=>x.name==='observe'));
+    return tool('observe',{areaRef:v.nextAreaRef});},i=>{
+    const v=result(i);seen.push(...v.items);return tool('observe',{areaRef:v.nextAreaRef});
+  },i=>{seen.push(...result(i).items);return sdk.assistantText('{"tool":"take"}');});
+  assert.equal(await f.pulse(),'completed');assert.equal(new Set(seen.map(v=>v.name)).size,40);
+  assert.equal(f.one('SELECT count(*) n FROM world_effects').n,0);
+  assert.equal(f.one("SELECT count(*) n FROM cognition_history WHERE source='perception.local' AND claimKey IS NULL").n,2);
+});
+
+test('G10 atomic movement of a portion, 100 duplicates, stale/full, empty and wrong affordances',t=>{
+  const f=fixture(t),{c,world:w}=f;
+  const before=supply(f);assert.deepEqual(before,[{batch:'jug',ordinal:1,vessel:'jug',spent:0}]);
+  const cmd=f.pour(c),bad={...cmd,args:{...cmd.args,affordanceRef:'other'}};
+  rejected(w.dispatch(c,{...bad,callId:'wrong'}));assert.deepEqual(supply(f),before);
+  const answer=w.dispatch(c,cmd);committed(answer);
+  for(let i=0;i<100;i++) assert.equal(w.dispatch(c,cmd).receiptId,answer.receiptId);
+  assert.equal(w.dispatch(c,bad).visible.reasonCode,'CONFLICT');
+  assert.deepEqual(supply(f),[{...before[0],vessel:'cup'}]);
+  rejected(w.dispatch(c,{...cmd,callId:'stale'}));
+  rejected(w.dispatch(c,f.pour(c,'小杯')));
+  const cup=f.items()['杯'];assert.equal(cup.affordanceRef,undefined);
+  const event=f.call('drink',{itemRef:cup.itemRef});committed(event);
+  assert.deepEqual(supply(f),[{...before[0],vessel:null,spent:1}]);
+  assert.equal(f.one('SELECT consumedBy FROM object_portions').consumedBy,event.receiptId);
+  assert.equal(f.one("SELECT thirst FROM mat_bodies WHERE personaId='reader'").thirst,300);
+  rejected(f.call('drink',{itemRef:f.items()['杯'].itemRef}));
+  assert.equal(f.one('SELECT count(*) n FROM world_effects').n,2);
+  assert.equal(f.one('SELECT count(*) n FROM object_occupancy').n,0);
+});
+
+test('G10 blocked cabinet, nested take and put, closed ABA, cyclic containment and one slot',t=>{
+  const f=fixture(t);assert.equal(f.items()['笔'],undefined);
+  committed(f.change('open','柜'));const pen=f.items()['笔'];assert.equal(pen.inside,'柜');
+  committed(f.change('close','柜'));rejected(f.call('inspect',{targetRef:pen.itemRef}));
+  committed(f.change('open','柜'));rejected(f.call('take',{itemRef:pen.itemRef}));
+  const take=name=>f.call('take',{itemRef:f.items()[name].itemRef});
+  const put=(name,to)=>f.call('put',{itemRef:f.items()[name].itemRef,destinationRef:f.items()[to].destinationRef});
+  committed(take('笔'));committed(put('笔','盒'));assert.equal(f.items()['盒'].destinationRef,undefined);
+  committed(take('盒'));committed(put('盒','柜'));committed(take('柜'));
+  rejected(put('柜','柜'));committed(take('笔'));rejected(put('柜','盒'));
+  assert.equal(f.one("SELECT holder FROM world_objects WHERE id='storage'").holder,'reader');
+  assert.equal(f.refs(f.actor('other'))['盒'],undefined);
+  rejected(take('窗'));
+});
+
+for(const protection of ['owner','occupancy','darkness','unsupported']) test(`G10 denied ${protection}, no fallback`,t=>{
+  const custom=structuredClone(seed);
+  if(protection==='owner') custom.objects[0].owner='other';
+  const f=fixture(t,custom),before=supply(f),{c}=f;
+  const cmd=f.pour(c);
+  if(protection==='occupancy') f.db.exec("INSERT INTO object_occupancy VALUES('jug','other','temporary',5000)");
+  if(protection==='darkness') f.db.exec('UPDATE mat_lights SET lit=0,revision=revision+1');
+  if(protection==='unsupported') f.db.exec("UPDATE world_objects SET rule=99 WHERE id='jug'");
+  rejected(f.world.dispatch(c,cmd));assert.deepEqual(supply(f),before);
+  assert.equal(f.one('SELECT count(*) n FROM world_effects').n,0);
+  if(protection==='owner') committed(f.world.dispatch(f.actor('other'),f.pour(f.actor('other'))));
+});
+
+for(const table of ['object_portions','mat_bodies','world_objects','world_calls','world_effects','outbox']) test(`G10 fault after ${table} rolls back resources, body and receipts`,t=>{
+  const f=fixture(t),{c}=f;
+  const isDrink=table==='mat_bodies';if(isDrink) committed(f.world.dispatch(c,f.pour(c)));
+  const cmd=isDrink?f.action('drink',{itemRef:f.items()['杯'].itemRef}):f.pour(c);
+  const snap=()=>['world_objects','object_portions','mat_bodies','object_occupancy','world_calls','world_effects','facts','outbox']
+    .map(k=>f.db.prepare('SELECT * FROM '+k+' ORDER BY rowid').all());
+  const before=snap();
+  const operation=['world_objects','object_portions','mat_bodies'].includes(table)?'UPDATE':'INSERT';
+  f.db.exec(`CREATE TRIGGER fail AFTER ${operation} ON ${table} BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  assert.throws(()=>f.world.dispatch(c,cmd),/interrupted/);assert.deepEqual(snap(),before);
+  f.db.exec('DROP TRIGGER fail');committed(f.world.dispatch(c,cmd));assert.equal(supply(f).length,1);
+});
+
+test('G10 two independent writers observe one remaining portion, only one commits', {timeout:15000},async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'ema-c-water-')),file=join(dir,'test.sqlite');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));start(file).close();
+  const procs=['reader','other'].map(persona=>fork(new URL('./c-object-fixture.mjs',import.meta.url),['c-object-race',file,persona],{execArgv:[]}));
+  t.after(()=>{for(const p of procs) if(p.exitCode===null) p.kill();});
+  const nextMessage=p=>once(p,'message').then(([value])=>value);
+  const closed=procs.map(p=>once(p,'exit'));
+  assert.deepEqual(await Promise.all(procs.map(nextMessage)),['ready','ready']);
+  const statuses=procs.map(nextMessage);for(const p of procs)p.send('go');
+  assert.deepEqual((await Promise.all(statuses)).flat().sort(),['committed','rejected']);
+  assert.deepEqual(await Promise.all(closed),[[0,null],[0,null]]);
+  for(let i=0;i<3;i++) {
+    const f=start(file,null);
+    try {assert.equal(supply(f).length,1);assert.ok(['cup','small'].includes(supply(f)[0].vessel));
+      assert.equal(f.one('SELECT count(*) n FROM world_effects').n,1);assert.equal(f.one('SELECT count(*) n FROM facts').n,1);
+    }finally{f.close();}
+  }
+});
+
+test('G07 I03 → I05 · a window on the second page can be opened within the same turn',async t=>{
+  const items=Array.from({length:16},(_,i)=>({id:'a'+i,placeId:'study',name:'物件'+i}));
+  const objects=[{...world.objects[0],placeId:'study'}];
+  const f=setup(t,{world:{...world,items,objects}}),p=(await f.add('reader')).people[0];
+  await f.say(p.session,'test');
+  f.reply.push(i=>{
+    const v=data(i).scene;
+    assert.equal(v.items.length,16);assert.ok(v.nextAreaRef);
+    assert.doesNotMatch(JSON.stringify(v),/朝海的窗|casement/);
+    assert.ok(i.tools.some(x=>x.name==='open'));
+    assert.ok(!i.tools.some(x=>x.name==='close'||x.name==='use'));
+    return tool('observe',{areaRef:v.nextAreaRef});
+  },i=>{
+    const v=result(i);assert.equal(v.items[0].name,'朝海的窗');
+    return tool('open',{targetRef:v.items[0].itemRef});
+  },i=>{assert.equal(result(i).opened,true);return sdk.assistantText('OK');});
+  assert.equal(await f.pulse(),'completed');assert.equal(f.one('SELECT opened FROM world_objects').opened,1);
+  assert.equal(f.one('SELECT count(*) n FROM world_effects').n,1);
+});
+
+test('G10 full destination with remaining water, expired occupancy, permitted non-owner and fresh references',t=>{
+  const initial=structuredClone(seed);Object.assign(initial.objects[0],{owner:'other',users:['reader'],water:2});
+  const f=fixture(t,initial),{c}=f,first=f.pour(c);
+  f.db.exec("INSERT INTO object_occupancy VALUES('jug','other','expired',1000)");
+  committed(f.world.dispatch(c,first));const before=supply(f);
+  assert.deepEqual(before.map(x=>x.vessel),['cup','jug']);
+  const full=f.items()['杯'];assert.equal(full.portions,1);
+  rejected(f.call('use',{...first.args,targetRef:full.itemRef,inputRefs:[f.items()['壶'].itemRef]}));
+  assert.deepEqual(supply(f),before);assert.equal(f.one('SELECT count(*) n FROM object_occupancy').n,0);
+  const taken=f.call('take',{itemRef:full.itemRef});committed(taken);
+  assert.equal(taken.visible.itemRef,f.items()['杯'].itemRef);
+  committed(f.call('drink',{itemRef:taken.visible.itemRef}));
+  assert.deepEqual(supply(f).map(x=>[x.vessel,x.spent]),[[null,1],['jug',0]]);
+});
+
+test('G10 moving a container cannot bypass permissions on its contents or a child reservation',t=>{
+  const initial=structuredClone(seed);initial.objects[4].owner='other';
+  const f=fixture(t,initial);committed(f.change('open','柜'));
+  rejected(f.call('take',{itemRef:f.items()['柜'].itemRef}));
+  const other=f.actor('other'),cmd=f.action('take',{itemRef:f.refs(other)['柜'].itemRef});
+  f.db.exec("INSERT INTO object_occupancy VALUES('pencil','reader','reserved',2000)");
+  rejected(f.world.dispatch(other,cmd));
+  assert.equal(f.one("SELECT place FROM world_objects WHERE id='storage'").place,'desk');
+  assert.equal(f.one("SELECT inside FROM world_objects WHERE id='pencil'").inside,'storage');
+});
+
+test('G10 reject invalid seed and full mixed floor without losing the held cup',t=>{
+  for(const corrupt of [
+    o=>{o[0].water=-1;},o=>{o[0].water=4;},o=>{o[0].rule=9;},o=>{o[0].users=['other'];},
+    o=>{o[1].id='jug';},o=>{o[2].inside='storage';},o=>{o[2].script='action';},
+    o=>{delete o[3].placeId;o[3].inside='box';delete o[5].placeId;o[5].inside='storage';},
+  ]) {
+    const initial=structuredClone(seed);corrupt(initial.objects);assert.throws(()=>start(':memory:',initial));
+  }
+  const initial=structuredClone(seed);delete initial.objects[1].placeId;initial.objects[1].holder='reader';
+  initial.items=Array.from({length:59},(_,i)=>({id:'loose-'+i,name:'石头'+i,placeId:'desk'}));
+  const f=fixture(t,initial),s=f.world.snapshot(f.c);
+  assert.equal(s.items.length,64);rejected(f.call('put',{itemRef:f.items()['杯'].itemRef,destinationRef:s.place.destinationRef}));
+  assert.equal(f.one("SELECT holder FROM world_objects WHERE id='cup'").holder,'reader');
+  initial.items.push({id:'more',name:'第65件',placeId:'desk'});assert.throws(()=>start(':memory:',initial));
+});
+
+for(const table of ['world_calls','world_effects','facts','fact_scope','outbox']) test(`G10 silent zero-row ${table} aborts the whole transfer`,t=>{
+  const f=fixture(t),before=supply(f);
+  f.db.exec(`CREATE TRIGGER fail BEFORE INSERT ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+  assert.throws(()=>f.world.dispatch(f.c,f.pour(f.c)),/MISSING/);
+  assert.deepEqual(supply(f),before);
+  for(const k of ['world_calls','world_effects','facts','fact_scope','outbox','object_occupancy'])
+    assert.equal(f.one('SELECT count(*) n FROM '+k).n,0);
+});
+
+test('G10 absent or unsupported batch provenance cannot be used to create water',t=>{
+  const f=fixture(t),cmd=f.pour(f.c),before=supply(f);
+  f.db.exec("UPDATE object_origins SET initialWater=0 WHERE id='jug'");
+  rejected(f.world.dispatch(f.c,cmd));assert.deepEqual(supply(f),before);
+  assert.equal(f.one('SELECT count(*) n FROM world_effects').n,0);
+});
+
+test('G10 two water origins remain distinct in one vessel through transfer and consumption',t=>{
+  const initial=structuredClone(seed);initial.objects[1].capacity=2;initial.objects[2].water=1;
+  const f=fixture(t,initial),{c}=f;
+  const verify=()=>{
+    const rows=f.db.prepare(`SELECT b.id,b.initialWater,count(p.vessel) remaining,count(p.consumedBy) spent
+      FROM object_origins b JOIN object_portions p ON b.id=p.batch GROUP BY b.id ORDER BY b.id`).all();
+    assert.equal(rows.length,2);
+    for(const r of rows) assert.equal(r.initialWater,r.remaining+r.spent);
+    return rows.map(r=>r.spent);
+  };
+  for(const source of ['小杯','壶']) {
+    committed(f.world.dispatch(c,f.pour(c,'杯',source)));assert.deepEqual(verify(),[0,0]);
+  }
+  assert.deepEqual(supply(f).map(x=>x.vessel),['cup','cup']);
+  committed(f.call('drink',{itemRef:f.items()['杯'].itemRef}));assert.deepEqual(verify(),[1,0]);
+  committed(f.call('drink',{itemRef:f.items()['杯'].itemRef}));assert.deepEqual(verify(),[1,1]);
+});
+
+test('G07 explicit open alone does not authorize close, transfer, take or drinking',t=>{
+  const f=fixture(t),before=supply(f);
+  const policy={enabled:true,tools:['observe','open'],catalogVersion:'ema-tools/1'};
+  const preview=f.rt.previewToolMigration('reader',1,policy);
+  assert.ok(f.rt.authorizeToolMigration('reader',1,{...policy,previewDigest:preview.previewDigest}));
+  const c={...f.c,permissionVersion:2,runtimeGeneration:2};
+  const call=(name,args)=>f.world.dispatch(c,f.action(name,args));
+  committed(call('open',{targetRef:f.refs(c)['窗'].itemRef}));
+  const v=f.refs(c);assert.deepEqual(v['窗'].uses,[]);assert.deepEqual(v['壶'].uses,[]);
+  rejected(call('close',{targetRef:v['窗'].itemRef}));
+  rejected(call('drink',{itemRef:v['壶'].itemRef}));rejected(call('take',{itemRef:v['壶'].itemRef}));
+  assert.deepEqual(supply(f),before);
+});

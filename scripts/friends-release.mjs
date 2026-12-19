@@ -157,7 +157,8 @@ async function migratedTown(folder) {
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
     return !!db.prepare(`SELECT 1 FROM sqlite_schema WHERE name IN
-      ('cleanup_failures','world_stage_grants','joint_consents','mat_reading','schedule_index','turn_cutoff') LIMIT 1`).get();
+      ('cleanup_failures','world_stage_grants','joint_consents','mat_reading','schedule_index','turn_cutoff',
+       'world_objects','town_baselines','turn_tool_sets','mat_body_dimension_registry') LIMIT 1`).get();
   } finally {db.close();}
 }
 

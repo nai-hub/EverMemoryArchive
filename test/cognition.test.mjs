@@ -25,13 +25,22 @@ function fixture(t) {
   const memory=open();
   let n=0;
   // Simulate the trusted I08 boundary with synthetic receipt/effect links.
-  db.exec(`CREATE TABLE synthetic_effect(eventId TEXT PRIMARY KEY,receiptId TEXT UNIQUE,evidenceId TEXT UNIQUE)`);
+  db.exec(`CREATE TABLE synthetic_effect(eventId TEXT PRIMARY KEY,receiptId TEXT UNIQUE,evidenceId TEXT UNIQUE);
+    CREATE TABLE world_observations(
+      receiptId TEXT PRIMARY KEY,personaId TEXT,scopeKey TEXT,ambiguous INTEGER,partial INTEGER,observedAt INTEGER)`);
   function deliver(source,description,options={}) {
     n++;
+    const {observation={},...eventOptions}=options;
     const event={personaId:actor.personaId,permissionVersion:1,eventId:`event-private-${n}`,commitRef:`commit-private-${n}`,
-      source,description,occurredAt:description.observedAt ?? n,...options};
+      source,description,occurredAt:description.observedAt ?? n,...eventOptions};
     tx(()=>{
       db.prepare('INSERT OR IGNORE INTO synthetic_effect VALUES(?,?,?)').run(event.eventId,`receipt-private-${n}`,`effect-private-${n}`);
+      if (source==='perception.local') {
+        const local=description.place?.name ?? `${description.kind ?? ''}:${description.name ?? ''}`;
+        db.prepare('INSERT INTO world_observations VALUES(?,?,?,?,?,?)').run(event.eventId,event.personaId,
+          observation.scopeKey ?? `fixture-local:${local}`,+(observation.ambiguous===true),
+          +(observation.partial===true),description.observedAt);
+      }
       memory.ingest(event);
     });
     if (['social.spoken','invitation.changed'].includes(source) || description.action==='joint') {
@@ -233,8 +242,12 @@ test('I08 delivery: no ack before evidence; only the frozen, still-authorized me
   visible.items[0].itemRef='temporary-private';
   const event={...actor,schemaVersion:1,eventId:'e',receiptId:'r',rootEventId:'root',
     type:'perception.local',occurredAt:7,visible};
-  s.tx(()=>bus.publish(event,[{recipientRef:actor.personaId,purpose:'memory',visible},
-    {recipientRef:other.personaId,purpose:'view',visible}]));
+  s.tx(()=>{
+    s.db.prepare('INSERT INTO world_observations VALUES(?,?,?,?,?,?)')
+      .run(event.eventId,actor.personaId,'fixture-local:书架',0,0,visible.observedAt);
+    bus.publish(event,[{recipientRef:actor.personaId,purpose:'memory',visible},
+      {recipientRef:other.personaId,purpose:'view',visible}]);
+  });
   const offer=bus.batch().find(d=>d.purpose==='memory');
   assert.throws(()=>bus.consume(offer),/synthetic interruption/);
   assert.deepEqual(s.context(actor),[]);

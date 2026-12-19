@@ -69,7 +69,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         INSERT OR IGNORE INTO town_revision VALUES(1,0)`);
       turns=turnControl(db,cleanup);
       geography=townWorld(shared);
-      identity=townIdentity({...shared,core,geography,turns,entries});
+      identity=townIdentity({...shared,core,geography,turns,entries,cards});
       models=identity.models;
       if (connections) admin=channelAdmin(db,requireThat);
       if (companion?.access && viewer==='owner') {
@@ -122,6 +122,8 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         (SELECT count(*) FROM social_expiry_failures WHERE state='NEEDS_ATTENTION')+
         (SELECT count(*) FROM world_expiry_failures WHERE state='NEEDS_ATTENTION')+
         (SELECT count(*) FROM mat_activities WHERE status='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM mat_body_dimension_registry WHERE status='needs_attention')+
+        (SELECT count(*) FROM world_objects o LEFT JOIN object_origins b USING(id) WHERE o.rule<>1 OR b.rule IS NOT 1)+
         (SELECT count(*) FROM due_dispatch WHERE state='NEEDS_ATTENTION')+
         (SELECT count(*) FROM reconsider WHERE outcome='NEEDS_ATTENTION')+
         (SELECT count(*) FROM outbox WHERE state='NEEDS_ATTENTION') n`).n;
@@ -141,7 +143,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     const histories=[pub,...people.map(p=>room.history(p.session))];
     const shared=identity.budgets.shared(ms);
     if (admin) base.channelAdmin=admin.status();
-    return {...base,growthVersion:growthVersion(),people,shared,cards,models:models.view(),card:{name:card.name,profile:card.summary},world:map,
+    return {...base,growthVersion:growthVersion(),people,shared,cards:cards.map(t=>({...t,templateRef:digest(t)})),models:models.view(),card:{name:card.name,profile:card.summary},world:map,
       messages:histories.flatMap(h=>h.messages).sort((a,b)=>a.seq-b.seq),
       ...room.feed(),moreMessages:histories.some(h=>h.more)};
   }
@@ -156,6 +158,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     requireThat(viewer==='owner','FORBIDDEN');
     requireThat(b && Object.getPrototypeOf(b)===Object.prototype && typeof b.requestId==='string' && /^[\w-]{8,64}$/.test(b.requestId) &&
       Number.isSafeInteger(b.version) && b.version>=0 && (path==='build'||path==='connection' && b.remove===false ||exact(b,['version','requestId',...commands[path]]) ||
+        path==='create' && exact(b,['version','requestId',...commands.create,'templateRef']) ||
         path==='settings' && exact(b,['version','requestId',...commands.settings,'chatModel','lifeModel'])));
     const payload=[worldInstanceId,viewer,path,b];
     const hash=proof?proof.fingerprint(payload):digest(payload),prev=one('SELECT * FROM town_commands WHERE requestId=?',b.requestId);
@@ -172,7 +175,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     let receiptId=randomUUID(),result={};
     switch(path) {
       case 'train': result=identity.train(b);break;
-      case 'create': case 'profile': identity.save(path,b);break;
+      case 'create': case 'profile': identity.save(path,b,receiptId);break;
       case 'session': identity.session(b.id);break;
       case 'message': room.message(b);break;
       case 'build':

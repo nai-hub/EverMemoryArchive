@@ -1,5 +1,6 @@
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
+import { applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions } from './body-dimensions.mjs';
 
 // Phase 5, P02–06/P08–10, I03/I05/I07/I02/I08. Internal world domain, one
 // project/world per SQLite store. world owns call authorization, itemRef
@@ -23,7 +24,6 @@ const text = s => typeof s === 'string' && s.length <= 1024 && !!s.trim() && !s.
 const clamp = n => Math.min(3600, Math.max(0, n));
 const level = n => n < 1200 ? 'low' : n < 2400 ? 'moderate' : 'high';
 const open = a => a?.status === 'active' || a?.status === 'paused';
-const signals = b => ({ observedAt: b.at, hunger: level(b.hunger), thirst: level(b.thirst), fatigue: level(b.fatigue) });
 
 // Synthetic rule v1: integer need units, closed-form baseline, no tick jobs.
 // Only an earned interval can replace baseline fatigue with recovery.
@@ -50,12 +50,27 @@ export function validMaterialItem({ kind, portions, pages, contentRevision = 1 }
 export function appendMaterial(db, at, { places = [], actors = [], items = [] }) {
   if (!db.isTransaction) throw Error('material requires a transaction');
   const run = (sql, ...args) => db.prepare(sql).run(...args);
-  for (const { id, lit = true } of places) {
-    if (typeof lit !== 'boolean') throw TypeError('invalid light');
+  for (const place of places) {
+    const { id, lit = true } = place;
+    if (typeof lit !== 'boolean' || (Object.hasOwn(place, 'temperature') && !validTemperature(place.temperature))) {
+      throw TypeError('invalid environment');
+    }
     run('INSERT INTO mat_lights VALUES(?,?,1)', id, +lit);
+    if (Object.hasOwn(place, 'temperature')) {
+      run('INSERT INTO mat_place_temperatures VALUES(?,?,?,?)', id, temperatureRule, place.temperature, at);
+    }
   }
   for (const { personaId } of actors) {
     run('INSERT INTO mat_bodies VALUES(?,?,1,?,1800,1800,1800)', personaId, RULE, at);
+    const position = db.prepare(`SELECT a.place,a.revision,t.temperature FROM world_actors a
+      LEFT JOIN mat_place_temperatures t ON t.place=a.place WHERE a.id=?`).get(personaId);
+    if (position?.temperature) {
+      run(`INSERT INTO mat_body_dimension_registry(personaId,kind,rule,enrolledAt,expectedHistory,status)
+        VALUES(?,'temperature',?,?,0,'ready')`, personaId, temperatureRule, at);
+      run(`INSERT INTO mat_body_dimensions(personaId,kind,rule,revision,at,value,place,actorRevision,pending,status)
+        VALUES(?,'temperature',?,1,?,?,?,?,0,'ready')`, personaId, temperatureRule, at, temperatureRange.initial,
+      position.place, position.revision);
+    }
   }
   for (const item of items) {
     const { id, kind, pages, portions, contentRevision = 1 } = item;
@@ -99,6 +114,32 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       rule INTEGER NOT NULL, revision INTEGER NOT NULL, at INTEGER NOT NULL,
       hunger INTEGER NOT NULL CHECK(hunger BETWEEN 0 AND 3600), thirst INTEGER NOT NULL CHECK(thirst BETWEEN 0 AND 3600),
       fatigue INTEGER NOT NULL CHECK(fatigue BETWEEN 0 AND 3600)) STRICT;
+    CREATE TABLE IF NOT EXISTS mat_place_temperatures(place TEXT PRIMARY KEY REFERENCES world_places,
+      rule INTEGER NOT NULL CHECK(rule=1), temperature TEXT NOT NULL CHECK(temperature IN ('cold','mild','hot')),
+      definedAt INTEGER NOT NULL CHECK(definedAt>=0)) STRICT;
+    CREATE TABLE IF NOT EXISTS mat_body_dimension_registry(personaId TEXT PRIMARY KEY REFERENCES world_actors,
+      kind TEXT NOT NULL CHECK(kind='temperature'), rule INTEGER NOT NULL CHECK(rule=1),
+      enrolledAt INTEGER NOT NULL CHECK(enrolledAt>=0), expectedHistory INTEGER NOT NULL CHECK(expectedHistory>=0),
+      status TEXT NOT NULL CHECK(status IN ('inactive','ready','needs_attention'))) STRICT;
+    CREATE TABLE IF NOT EXISTS mat_body_dimensions(personaId TEXT PRIMARY KEY REFERENCES world_actors,
+      kind TEXT NOT NULL CHECK(kind='temperature'), rule INTEGER NOT NULL CHECK(rule=1), revision INTEGER NOT NULL CHECK(revision>0),
+      at INTEGER NOT NULL CHECK(at>=0), value INTEGER NOT NULL CHECK(value BETWEEN -3600 AND 3600),
+      place TEXT NOT NULL REFERENCES world_places, actorRevision INTEGER NOT NULL CHECK(actorRevision>0),
+      pending INTEGER NOT NULL CHECK(pending IN (0,1)),
+      status TEXT NOT NULL CHECK(status IN ('inactive','ready','needs_attention'))) STRICT;
+    CREATE TABLE IF NOT EXISTS mat_body_place_history(personaId TEXT NOT NULL REFERENCES world_actors,
+      actorRevision INTEGER NOT NULL CHECK(actorRevision>0), place TEXT NOT NULL REFERENCES world_places,
+      fromAt INTEGER NOT NULL CHECK(fromAt>=0), untilAt INTEGER NOT NULL CHECK(untilAt>=fromAt),
+      temperature TEXT CHECK(temperature IN ('cold','mild','hot')), rule INTEGER CHECK(rule=1),
+      ordinal INTEGER NOT NULL CHECK(ordinal>0),UNIQUE(personaId,ordinal),
+      PRIMARY KEY(personaId,actorRevision,fromAt)) STRICT;
+    CREATE TRIGGER IF NOT EXISTS mat_history_lost AFTER DELETE ON mat_body_place_history BEGIN
+      UPDATE mat_body_dimension_registry SET status='needs_attention' WHERE personaId=OLD.personaId;
+    END;
+    CREATE TRIGGER IF NOT EXISTS mat_history_changed AFTER UPDATE OF personaId,actorRevision,place,fromAt,untilAt,temperature,rule,ordinal
+      ON mat_body_place_history BEGIN
+      UPDATE mat_body_dimension_registry SET status='needs_attention' WHERE personaId IN (OLD.personaId,NEW.personaId);
+    END;
     CREATE TABLE IF NOT EXISTS mat_items(itemId TEXT PRIMARY KEY, kind TEXT NOT NULL,
       rule INTEGER NOT NULL, total INTEGER NOT NULL, portions INTEGER NOT NULL CHECK(portions BETWEEN 0 AND total),
       contentRevision INTEGER,
@@ -148,6 +189,109 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   const actor = id => get(`SELECT a.*,l.lit,l.revision lightRevision FROM world_actors a
     JOIN mat_lights l ON a.place=l.place WHERE a.id=?`, id);
   const body = id => get('SELECT * FROM mat_bodies WHERE personaId=?', id);
+  const registry = id => get(`SELECT * FROM mat_body_dimension_registry WHERE personaId=? AND kind='temperature'`, id);
+  const dimension = id => get(`SELECT * FROM mat_body_dimensions WHERE personaId=? AND kind='temperature'`, id);
+  const placeTemperature = place => get('SELECT rule,temperature,definedAt FROM mat_place_temperatures WHERE place=?', place);
+  // Use the indexed high-water mark, never count the entire movement history.
+  // A lost or changed interior interval independently invalidates the registry.
+  const lastInterval = id => get('SELECT ordinal FROM mat_body_place_history WHERE personaId=? ORDER BY ordinal DESC LIMIT 1', id)?.ordinal ?? 0;
+
+  // A dimension row is synchronized either with the exact actor revision, or
+  // with the one move whose pre-boundary was recorded by beforeMove(). A
+  // durable registry prevents a lost row from being mistaken for a legacy
+  // persona, while expectedHistory prevents continuation across a lost interval.
+  function temperatureState(personaId, at) {
+    const p = get('SELECT id,place,revision FROM world_actors WHERE id=?', personaId);
+    const r = registry(personaId), d = dimension(personaId);
+    if (!p || !r || !d || r.rule !== temperatureRule || d.rule !== temperatureRule ||
+        r.status === 'needs_attention' || d.status === 'needs_attention' || r.status !== d.status ||
+        lastInterval(personaId) !== r.expectedHistory || at < d.at) return null;
+    const same = p.place === d.place && p.revision === d.actorRevision;
+    const moved = !!d.pending && p.place !== d.place && p.revision === d.actorRevision + 1 &&
+      !!get('SELECT 1 FROM world_edges WHERE src=? AND dst=?', d.place, p.place);
+    if (!same && !moved) return null;
+    const environment = placeTemperature(p.place);
+    if (!environment || environment.rule !== temperatureRule || environment.definedAt>d.at || !validTemperature(environment.temperature))
+      return { p, r, d, environment: null, moved };
+    if (d.status === 'inactive' && !moved) return { p, r, d, environment: null, moved };
+    const initial = d.status === 'inactive' ? temperatureRange.initial : d.value;
+    return { p, r, d, environment, moved, value: applyTemperature(initial, d.at, at, environment.temperature) };
+  }
+
+  function temperatureView(personaId, at) {
+    const state = temperatureState(personaId, at);
+    if (!state?.environment || state.value === undefined) return {};
+    return visibleDimensions({ temperature: temperatureSignal(state.value) });
+  }
+
+  function bodySignals(personaId, b) {
+    return { observedAt: b.at, hunger: level(b.hunger), thirst: level(b.thirst), fatigue: level(b.fatigue),
+      ...temperatureView(personaId, b.at) };
+  }
+
+  function stopTemperature(personaId, revision) {
+    run(`UPDATE mat_body_dimension_registry SET status='needs_attention' WHERE personaId=?`, personaId);
+    if (revision !== undefined) run(`UPDATE mat_body_dimensions SET status='needs_attention',revision=revision+1
+      WHERE personaId=? AND revision=?`, personaId, revision);
+  }
+
+  // Called by the world command in the same transaction immediately before
+  // its location update. It closes only a certified interval; the following
+  // actor revision is the proof that the new interval began at this boundary.
+  function beforeMove(personaId, at) {
+    writing();
+    if (!text(personaId) || !Number.isSafeInteger(at) || at < 0 || at !== time() || !body(personaId)) {
+      throw Error('NOT_AVAILABLE');
+    }
+    const p = get('SELECT id,place,revision FROM world_actors WHERE id=?', personaId);
+    if (!p) throw Error('NOT_AVAILABLE');
+    let r = registry(personaId), d = dimension(personaId);
+    if (!d) {
+      // A prior enrollment is durable evidence that this is loss, not an old
+      // persona. Never recreate the authoritative value from its location.
+      if (r) {
+        stopTemperature(personaId);
+        return false;
+      }
+      if (!get('SELECT 1 FROM mat_place_temperatures LIMIT 1')) return true;
+      const environment = placeTemperature(p.place);
+      const status = environment?.rule === temperatureRule ? 'ready' : 'inactive';
+      run(`INSERT INTO mat_body_dimension_registry(personaId,kind,rule,enrolledAt,expectedHistory,status)
+        VALUES(?,'temperature',?,?,0,?)`, personaId, temperatureRule, at, status);
+      run(`INSERT INTO mat_body_dimensions(personaId,kind,rule,revision,at,value,place,actorRevision,pending,status)
+        VALUES(?,'temperature',?,1,?,?,?,?,1,?)`, personaId, temperatureRule, at, temperatureRange.initial,
+      p.place, p.revision, status);
+      return true;
+    }
+    const state = temperatureState(personaId, at);
+    if (!state) {
+      stopTemperature(personaId, d.revision);
+      return false;
+    }
+    const { environment } = state;
+    // Inactive legacy movement is not temperature history. Enrollment starts
+    // only at a certified transition into a defined pilot place.
+    if (at > d.at && (d.status === 'ready' || environment)) {
+      if (run(`INSERT INTO mat_body_place_history(personaId,actorRevision,place,fromAt,untilAt,temperature,rule,ordinal)
+        VALUES(?,?,?,?,?,?,?,?)`, personaId, p.revision, p.place, d.at, at,
+        environment?.temperature ?? null, environment?.rule ?? null, state.r.expectedHistory+1).changes!==1) throw Error('BODY_HISTORY_FENCE');
+      if (run(`UPDATE mat_body_dimension_registry SET expectedHistory=expectedHistory+1 WHERE personaId=?
+        AND expectedHistory=?`, personaId, state.r.expectedHistory).changes !== 1) throw Error('BODY_HISTORY_FENCE');
+      r = registry(personaId);
+    }
+    if (d.status === 'ready' && !environment) {
+      stopTemperature(personaId, d.revision);
+      return false;
+    }
+    const status = environment ? 'ready' : 'inactive';
+    const value = environment ? state.value : temperatureRange.initial;
+    if (run(`UPDATE mat_body_dimensions SET revision=revision+1,at=?,value=?,place=?,actorRevision=?,pending=1,status=?
+      WHERE personaId=? AND revision=? AND rule=?`, at, value, p.place, p.revision, status, personaId, d.revision,
+    temperatureRule).changes !== 1) throw Error('BODY_DIMENSION_FENCE');
+    if (r.status !== status && run(`UPDATE mat_body_dimension_registry SET status=? WHERE personaId=? AND status=?`,
+      status, personaId, r.status).changes !== 1) throw Error('BODY_REGISTRY_FENCE');
+    return true;
+  }
   const reading = id => get(`SELECT * FROM mat_activities WHERE personaId=? AND action='read'
     AND status IN ('active','paused')`,id);
   const latest = id => get(`SELECT * FROM mat_activities WHERE personaId=? AND (${foreground})`,id)
@@ -202,7 +346,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const a = latestRow && valid(latestRow) ? latestRow : null;
     // Don't extrapolate a recovery across an uncommitted interval.
     const asOf = a?.status === 'active' && a.action !== 'read' ? Math.min(at, a.since) : at;
-    const result = { lit: !!p.lit, body: signals(elapsed(b, asOf)), activity: null };
+    const result = { lit: !!p.lit, body: bodySignals(c.personaId, elapsed(b, asOf)), activity: null };
     if (a) {
       result.activity = view(a);
       if (open(a)) result.activity.activityRef = reference(c, a);
@@ -289,6 +433,25 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     }
     return { beforeBodyRevision: b.revision, afterBodyRevision: b.revision + 1, from: start, until: end };
   }
+  function canDrinkAt(c, at) {
+    if (!c || typeof c !== 'object' || (c.subjectKind !== undefined && c.subjectKind !== 'persona') ||
+        (c.subjectId !== undefined && c.subjectId !== c.personaId) || !authorized(c)) return false;
+    const p = actor(c.personaId), b = body(c.personaId);
+    if (!p || b?.rule !== RULE || !Number.isSafeInteger(at) || at < b.at) return false;
+    const last = latest(c.personaId);
+    const a = last && valid(last) ? last : null;
+    return a?.status !== 'active';
+  }
+  function canDrink(c) {
+    return canDrinkAt(c, time());
+  }
+  function drinkPortion(c, at) {
+    writing();
+    if (!Number.isSafeInteger(at) || at < 0 || at !== time() || !canDrinkAt(c, at)) throw Error('NOT_AVAILABLE');
+    const effect = changeBody(c.personaId, at, at, 'drink');
+    return { body: bodySignals(c.personaId, body(c.personaId)), effect };
+  }
+
   function consume(c, call, receiptId, at) {
     const item = local(actor(c.personaId), call.args.itemId);
     const { itemId, revision, portions } = item;
@@ -304,7 +467,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         EXISTS(SELECT 1 FROM mat_items WHERE itemId=? AND portions=0 AND liveItemId IS NULL)`,
       itemId, revision + 1, itemId).changes) throw Error('DEPLETION_FENCE');
     const effect = changeBody(c.personaId, at, at, call.name);
-    const visible = { status: 'committed', action: call.name, item: item.name, portions: portions - 1, body: signals(body(c.personaId)) };
+    const visible = { status: 'committed', action: call.name, item: item.name, portions: portions - 1, body: bodySignals(c.personaId, body(c.personaId)) };
     return emit(c, receiptId, 'item.consumed', at, visible,
       { beforeRevision: revision, afterRevision: revision + 1 }, { ...effect, itemId, amount: 1, unit: 'portion',
         place: item.place, holder: item.holder });
@@ -322,7 +485,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       throw Error('ACTIVITY_FENCE');
     }
     const visible = { ...view(a), ...extra };
-    if (effect?.afterBodyRevision) visible.body = signals(body(a.personaId));
+    if (effect?.afterBodyRevision) visible.body = bodySignals(a.personaId, body(a.personaId));
     return emit(c, receiptId, type, at, visible, { beforeRevision, afterRevision: a.revision,
       activityId: a.activityId, generation: a.generation, stage: a.stage }, effect);
   }
@@ -577,5 +740,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return a?.status==='active' && a.action==='sleep';
   }
   return { backlogged, contentVersion, vision, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout,
+    beforeMove, canDrink, drinkPortion,
     noise: (place, sourceId, atTick) => environment(place, 'noise', sourceId, atTick) };
 }

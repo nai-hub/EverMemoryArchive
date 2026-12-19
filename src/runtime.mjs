@@ -1,6 +1,7 @@
 import {turnJobs} from './cleanup.mjs';
 import {turnControl} from './turn-control.mjs';
 import { createHash, randomUUID as uid } from 'node:crypto';
+import {configuredToolPolicy,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
 
 export const id = s => typeof s === 'string' && /^[\w.:-]{1,128}$/u.test(s);
 export function digest(value) {
@@ -25,7 +26,8 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
   db.exec(`
     CREATE TABLE IF NOT EXISTS people(
       personaId TEXT PRIMARY KEY, profile TEXT NOT NULL, permissionVersion INTEGER NOT NULL,
-      runtimeGeneration INTEGER NOT NULL, enabled INTEGER NOT NULL, tools TEXT NOT NULL);
+      runtimeGeneration INTEGER NOT NULL, enabled INTEGER NOT NULL, tools TEXT NOT NULL,
+      toolCatalogVersion TEXT, toolCatalogDigest TEXT);
     CREATE TABLE IF NOT EXISTS stimuli(
       sourceKey TEXT PRIMARY KEY, payloadDigest TEXT NOT NULL, wakeId TEXT UNIQUE NOT NULL,
       personaId TEXT NOT NULL REFERENCES people, permissionVersion INTEGER, runtimeGeneration INTEGER,
@@ -43,28 +45,79 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     CREATE UNIQUE INDEX IF NOT EXISTS one_writer ON turns(personaId) WHERE state='running';
     CREATE TABLE IF NOT EXISTS consumption(wakeId TEXT PRIMARY KEY REFERENCES stimuli(wakeId),
       outcome TEXT NOT NULL, turnId TEXT REFERENCES turns, commitRef TEXT UNIQUE NOT NULL);
+    CREATE TABLE IF NOT EXISTS tool_migrations(
+      personaId TEXT REFERENCES people NOT NULL,permissionVersion INTEGER NOT NULL,runtimeGeneration INTEGER NOT NULL,
+      source TEXT NOT NULL,authorizedAtMs INTEGER NOT NULL,previewDigest TEXT UNIQUE NOT NULL,
+      previousTools TEXT NOT NULL,approvedTools TEXT NOT NULL,catalogVersion TEXT NOT NULL,catalogDigest TEXT NOT NULL,
+      PRIMARY KEY(personaId,permissionVersion)) STRICT;
+    CREATE TABLE IF NOT EXISTS turn_tool_sets(turnId TEXT PRIMARY KEY REFERENCES turns,
+      catalogVersion TEXT NOT NULL, setDigest TEXT NOT NULL, summary TEXT NOT NULL);
   `);
+  // Additive metadata only. Legacy identities remain unversioned and therefore
+  // never receive object capabilities merely because this catalog is installed.
+  const extend=(table,fields)=>{
+    const present=new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row=>row.name));
+    for (const [name,type] of Object.entries(fields)) if (!present.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  };
+  extend('people',{toolCatalogVersion:'TEXT',toolCatalogDigest:'TEXT'});
   const control=turnControl(db);
   const get = (sql,...args) => db.prepare(sql).get(...args);
   const run = (sql,...args) => db.prepare(sql).run(...args);
   const write = fn => db.isTransaction ? fn() : tx(fn);
   const person = key => get('SELECT * FROM people WHERE personaId=?',key);
-  function register({personaId,profile,tools}) {
+  function register({personaId,profile,tools,catalogVersion=null}) {
+    let policy;
+    try { policy=configuredToolPolicy(tools,{catalogVersion,newIdentity:true}); } catch { throw Error('INVALID_IDENTITY'); }
     if (!id(personaId) || personaId === 'world_agent' || personaId === 'world-agent' ||
-        typeof profile !== 'string' || !profile || profile.length > 2048 ||
-        !Array.isArray(tools) || !tools.every(id)) throw Error('INVALID_IDENTITY');
-    tx(() => run('INSERT INTO people VALUES(?,?,1,1,1,?)',personaId,profile,JSON.stringify([...new Set(tools)])));
+        typeof profile !== 'string' || !profile || profile.length > 2048) throw Error('INVALID_IDENTITY');
+    tx(() => run(`INSERT INTO people(personaId,profile,permissionVersion,runtimeGeneration,enabled,tools,toolCatalogVersion,toolCatalogDigest)
+      VALUES(?,?,1,1,1,?,?,?)`,personaId,profile,JSON.stringify(policy.tools),policy.catalogVersion,policy.catalogDigest));
   }
-  function rotate(personaId,expected,{enabled,tools}) {
-    if (typeof enabled !== 'boolean' || !Array.isArray(tools) || !tools.every(id)) throw Error('INVALID_POLICY');
+  function applyPolicy(personaId,expected,{enabled,tools,catalogVersion=null}) {
+    if (typeof enabled !== 'boolean') throw Error('INVALID_POLICY');
+    const policy=configuredToolPolicy(tools,{catalogVersion});
     return write(() => {
       const changed = run(`UPDATE people SET permissionVersion=permissionVersion+1,
-        runtimeGeneration=runtimeGeneration+1,enabled=?,tools=? WHERE personaId=? AND permissionVersion=?`,
-      +enabled,JSON.stringify([...new Set(tools)]),personaId,expected);
+        runtimeGeneration=runtimeGeneration+1,enabled=?,tools=?,toolCatalogVersion=?,toolCatalogDigest=?
+        WHERE personaId=? AND permissionVersion=?`,+enabled,JSON.stringify(policy.tools),policy.catalogVersion,policy.catalogDigest,personaId,expected);
       if (!changed.changes) return false;
       const stale=db.prepare(`SELECT turnId FROM turns WHERE personaId=? AND state IN ('queued','running')
         ORDER BY state='running' DESC,rowid LIMIT 32`).all(personaId);
       control.reject(stale.map(row=>row.turnId),now());
+      return true;
+    });
+  }
+  function rotate(personaId,expected,policy) {
+    try {
+      const current=person(personaId);
+      if(!Array.isArray(policy?.tools)) throw Error('INVALID_POLICY');
+      if (current && (policy?.catalogVersion || policy?.tools?.some(name=>['open','close','use'].includes(name))) &&
+          (!current.toolCatalogVersion || !currentPolicy({...current,enabled:1}))) throw Error('CATALOG_VERSION_REQUIRED');
+      return applyPolicy(personaId,expected,policy);
+    } catch (error) { if (error.message.startsWith('INVALID_') || error.message==='CATALOG_VERSION_REQUIRED') throw Error('INVALID_POLICY'); throw error; }
+  }
+  function previewToolMigration(personaId,expected,{enabled=true,tools,catalogVersion}) {
+    const current=person(personaId);
+    if (!current || current.permissionVersion!==expected || typeof enabled!=='boolean') return null;
+    const proposed=configuredToolPolicy(tools,{catalogVersion});
+    const before=JSON.parse(current.tools),added=proposed.tools.filter(name=>!before.includes(name));
+    const removed=before.filter(name=>!proposed.tools.includes(name));
+    const previewDigest=digest([projectId,worldInstanceId,personaId,expected,current.runtimeGeneration,current.toolCatalogVersion,current.toolCatalogDigest,before,enabled,proposed.catalogVersion,proposed.catalogDigest,proposed.tools]);
+    return Object.freeze({personaId,permissionVersion:expected,catalogVersion:proposed.catalogVersion,
+      currentTools:Object.freeze([...before]),proposedTools:Object.freeze([...proposed.tools]),
+      added:Object.freeze(added),removed:Object.freeze(removed),objectGrant:proposed.objectGrant,previewDigest});
+  }
+  function authorizeToolMigration(personaId,expected,{enabled=true,tools,catalogVersion,previewDigest}) {
+    if (catalogVersion!==toolCatalogVersion || typeof previewDigest!=='string') throw Error('INVALID_POLICY');
+    // This is a trusted host operation. No model or HTTP request can approve a migration.
+    return write(()=>{
+      const preview=previewToolMigration(personaId,expected,{enabled,tools,catalogVersion});
+      if (!preview || preview.previewDigest!==previewDigest) return false;
+      if (!applyPolicy(personaId,expected,{enabled,tools:preview.proposedTools,catalogVersion})) return false;
+      const next=person(personaId);
+      if(run(`INSERT INTO tool_migrations VALUES(?,?,?,'host',?,?,?,?,?,?)`,personaId,next.permissionVersion,
+        next.runtimeGeneration,now(),previewDigest,JSON.stringify(preview.currentTools),next.tools,catalogVersion,
+        next.toolCatalogDigest).changes!==1) throw Error('MISSING_AUTHORIZATION');
       return true;
     });
   }
@@ -138,9 +191,9 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       else if (!permitted(s) || Math.min(rootDeadline,s.deadline) <= time) outcome = 'EXPIRED';
       else if (s.parentTaskRef && !canDeriveTurn(db,parent)) outcome = 'ROOT_LIMIT';
       const turnId = outcome === 'queued' ? uid() : null;
-      if (turnId) run(`INSERT INTO turns VALUES(?,?,?,?,?,?,?,'queued',?,?,NULL,1)`,turnId,wakeId,
-        parent?.rootEventId ?? wakeId,s.parentTaskRef,parent ? parent.depth+1 : 0,rootDeadline,
-        parent?.traceId ?? uid(),s.personaId,Math.min(s.deadline,rootDeadline));
+      if (turnId) run(`INSERT INTO turns(turnId,wakeId,rootEventId,parentTaskRef,depth,rootDeadline,traceId,state,personaId,expiresAt,leaseId,revision)
+        VALUES(?,?,?,?,?,?,?,'queued',?,?,NULL,1)`,turnId,wakeId,parent?.rootEventId ?? wakeId,s.parentTaskRef,
+        parent ? parent.depth+1 : 0,rootDeadline,parent?.traceId ?? uid(),s.personaId,Math.min(s.deadline,rootDeadline));
       const commitRef = uid();
       run('INSERT INTO consumption VALUES(?,?,?,?)',wakeId,outcome,turnId,commitRef);
       return {wakeId,outcome,turnId,commitRef};
@@ -195,6 +248,21 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       AND runtimeGeneration=? AND expiresAt=? AND expiresAt>? AND expiresAt<=rootDeadline`,c.personaId,c.turnId,c.leaseId,c.rootEventId,
     c.permissionVersion,c.runtimeGeneration,c.expiresAt,now());
   }
+  function bindToolSet(c,snapshot) {
+    if (!snapshot || snapshot.catalogVersion!==toolCatalogVersion || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
+    return write(()=>{
+      if (!authorize(c) || !validToolSet(person(c.personaId),snapshot)) return false;
+      const summary=JSON.stringify(snapshot.summary);
+      const row=get('SELECT * FROM turn_tool_sets WHERE turnId=?',c.turnId);
+      if (row) return row.catalogVersion===snapshot.catalogVersion && row.setDigest===snapshot.setDigest && row.summary===summary;
+      return !!run(`INSERT INTO turn_tool_sets VALUES(?,?,?,?)`,c.turnId,snapshot.catalogVersion,snapshot.setDigest,summary).changes;
+    });
+  }
+  function toolSetAllows(c,snapshot,name) {
+    if (!snapshot?.names?.includes(name) || !authorize(c) || !validToolSet(person(c.personaId),snapshot)) return false;
+    const row=get('SELECT * FROM turn_tool_sets WHERE turnId=?',c.turnId);
+    return row?.catalogVersion===snapshot.catalogVersion && row.setDigest===snapshot.setDigest && row.summary===JSON.stringify(snapshot.summary);
+  }
   function finish(c,outcome,onCommit) {
     if (!['completed','silent','BUDGET_DENIED','CAPABILITY_UNAVAILABLE','NEEDS_ATTENTION','failed'].includes(outcome)) throw Error('INVALID_OUTCOME');
     return tx(() => {
@@ -210,5 +278,5 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
         outcome,c.turnId,c.leaseId).changes;
     });
   }
-  return {register,rotate,signal,consume,confirm,claim,authorize,finish,person,turn,scopeOf};
+  return {register,rotate,previewToolMigration,authorizeToolMigration,bindToolSet,toolSetAllows,signal,consume,confirm,claim,authorize,finish,person,turn,scopeOf};
 }

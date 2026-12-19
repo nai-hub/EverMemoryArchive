@@ -61,21 +61,21 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     const stream = e.streamId ?? e.eventId;
     const sequence = e.seq ?? 1;
     if (!Number.isSafeInteger(sequence) || sequence<1) throw Error('INVALID_SEQUENCE');
-    db.prepare('INSERT INTO facts VALUES(NULL,?,?,?,?,?,?,?,?,?,?)').run(e.eventId,e.receiptId,e.type,e.occurredAt,
-      e.turnId,e.rootEventId,e.schemaVersion ?? 0,uid(),stream,sequence);
+    if(db.prepare('INSERT INTO facts VALUES(NULL,?,?,?,?,?,?,?,?,?,?)').run(e.eventId,e.receiptId,e.type,e.occurredAt,
+      e.turnId,e.rootEventId,e.schemaVersion ?? 0,uid(),stream,sequence).changes!==1) throw Error('MISSING_FACT');
     const scoped = scopeOf ? scopeOf(e.turnId) : e;
     const binding = isWorldShared(e)
       ? (scoped ? { sessionId: '', bindingVersion: 0 } : null)
       : (scoped ?? (isPublicEnv(e) && e.sessionId == null && e.bindingVersion == null
         ? { sessionId: '', bindingVersion: 0 } : null));
     if (!binding) throw Error('MISSING_SCOPE');
-    db.prepare('INSERT INTO fact_scope VALUES(?,?,?)').run(e.eventId,binding.sessionId??'',binding.bindingVersion??0);
+    if(db.prepare('INSERT INTO fact_scope VALUES(?,?,?)').run(e.eventId,binding.sessionId??'',binding.bindingVersion??0).changes!==1) throw Error('MISSING_SCOPE');
     for (const v of views) {
       const p = person(v.recipientRef);
       if (!p?.enabled || !['memory','view'].includes(v.purpose)) throw Error('INVALID_AUDIENCE');
       const visible = JSON.stringify(v.visible,(k,value) => /Ref$/.test(k) ? undefined : value);
-      db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
-        VALUES(?,'personal',?,?,?,?)`).run(e.eventId,v.recipientRef,v.purpose,p.permissionVersion,visible);
+      if(db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
+        VALUES(?,'personal',?,?,?,?)`).run(e.eventId,v.recipientRef,v.purpose,p.permissionVersion,visible).changes!==1) throw Error('MISSING_DELIVERY');
     }
     if (e.type==='plan.changed' && e.streamId && e.seq) {
       db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)

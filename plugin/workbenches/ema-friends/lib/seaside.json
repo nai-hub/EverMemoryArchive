@@ -1,11 +1,18 @@
 {
   "places": [
-    {"id":"study","name":"海边小屋 · 书房","neighbors":["terrace","kitchen","bedroom"]},
-    {"id":"bedroom","name":"阁楼卧室","neighbors":["study"]},
-    {"id":"kitchen","name":"小厨房","neighbors":["study","terrace"]},
-    {"id":"terrace","name":"海景露台","neighbors":["study","kitchen","beach"]},
-    {"id":"beach","name":"潮池海岸","neighbors":["terrace","square"]},
-    {"id":"square","name":"灯塔广场","neighbors":["beach"]}
+    {"id":"study","temperature":"mild","name":"海边小屋 · 书房","neighbors":["terrace","kitchen","bedroom"]},
+    {"id":"bedroom","temperature":"mild","name":"阁楼卧室","neighbors":["study"]},
+    {"id":"kitchen","temperature":"hot","name":"小厨房","neighbors":["study","terrace"]},
+    {"id":"terrace","temperature":"cold","name":"海景露台","neighbors":["study","kitchen","beach"]},
+    {"id":"beach","temperature":"cold","name":"潮池海岸","neighbors":["terrace","square"]},
+    {"id":"square","temperature":"mild","name":"灯塔广场","neighbors":["beach"]}
+  ],
+  "objects": [
+    {"id":"casement","rule":1,"name":"朝海的窗","shape":"panel","placeId":"kitchen","fixed":true},
+    {"id":"cupboard","rule":1,"name":"木柜","shape":"storage","placeId":"kitchen","fixed":true,"capacity":4},
+    {"id":"jug","rule":1,"name":"玻璃水壶","shape":"vessel","placeId":"kitchen","capacity":4,"water":2},
+    {"id":"cup-blue","rule":1,"name":"蓝杯","shape":"vessel","inside":"cupboard","capacity":1},
+    {"id":"cup-white","rule":1,"name":"白杯","shape":"vessel","placeId":"kitchen","capacity":1}
   ],
   "items": [
     {"id":"pool","placeId":"study","name":"《潮池手记》","kind":"book","pages":[

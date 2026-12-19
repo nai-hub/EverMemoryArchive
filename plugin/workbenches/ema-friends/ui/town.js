@@ -694,6 +694,7 @@ function mount(state, signal) {
   function card(data, template = false) {
     if (typeof data?.name !== 'string' || typeof data.profile !== 'string' || !data.name.trim() || !data.profile.trim() ||
       data.name.length > 24 || data.profile.length > 800) return problem('角色卡需包含 name 和 profile 两个有效文本字段。');
+    modal.templateRef = template ? data.templateRef : undefined;
     if (template) {
       if (!modal.manualId) $('identifier').value = freeId(data.id);
       $('address').value = '朋友';
@@ -771,6 +772,7 @@ function mount(state, signal) {
     if (modal.training && (modal.trainedId !== fields.id || modal.corpus !== $('corpus').value.trim())) return problem('请重新训练或取消训练。');
     if (!modal.training && $('corpus').value.trim()) return problem('语料还没有训练。请先训练或清空语料。');
     fields.training = modal.training || '';
+    if (modal.templateRef) fields.templateRef = modal.templateRef;
     write('create', fields, modal, () => {
       closeSheet();
       selected = fields.id;

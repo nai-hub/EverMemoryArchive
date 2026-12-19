@@ -208,7 +208,7 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.textContent('#preview'),trained.result.preview);
   await screenshot('training');
   const creation = ['id','name','address','profile','avatar','training'];
-  const first = await command('#save-person','create',creation);
+  const first = await command('#save-person','create',[...creation,'templateRef']);
   assert.equal(first.b.training,trained.result.training);
   assert.match(first.b.avatar,/^data:image\/png;base64,/);
   assert.equal(Buffer.from(first.b.avatar.split(',')[1],'base64').readUInt32BE(16),128);
@@ -921,7 +921,8 @@ async function exercise(page,{origin},width) {
 
   // A template alone is sufficient, including the avatar. Reuse suggests a free identifier.
   await click('#add'); await chooseCard('aoi_rei');
-  const preset = await command('#save-person','create',creation);
+  const preset = await command('#save-person','create',[...creation,'templateRef']);
+  assert.match(preset.b.templateRef,/^[a-f0-9]{64}$/);
   assert.equal(preset.b.id,'aoi_rei');
   assert.match(preset.b.avatar,/^data:image\/png;base64,/);
   assert.ok(preset.b.name && preset.b.address && preset.b.profile);

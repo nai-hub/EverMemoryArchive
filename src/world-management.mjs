@@ -2,6 +2,7 @@ import { publishConstruction } from './delivery.mjs';
 import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, id as validId } from './runtime.mjs';
+import {floorCount} from './object-rules.mjs';
 import { worldLimit, worldText } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
 
@@ -115,7 +116,7 @@ export function worldManagement({ db, worldInstanceId }) {
       directory.addPlace(id);
       appendMaterial(db, at, { places: [{ id }] });
     } else {
-      if (get('SELECT count(*) n FROM world_items WHERE place=?', placeId).n >= worldLimit) throw Error('NOT_AVAILABLE');
+      if (floorCount(db,placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
       run('INSERT INTO world_items(id,name,place) VALUES(?,?,?)', id, name, placeId);
       appendMaterial(db, at, { items: [{ id, ...material }] });
     }

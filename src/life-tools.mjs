@@ -1,12 +1,20 @@
-import {id} from './runtime.mjs';
+// Opaque references include HMAC base64url values as well as legacy scoped refs.
 const ref = {type:'string',minLength:1,maxLength:128,pattern:'^[A-Za-z0-9_.:-]+$'};
+const reference = new RegExp(ref.pattern,'u');
 const text = {type:'string',minLength:1,maxLength:256};
 const object = (properties,required=Object.keys(properties)) => ({type:'object',properties,required,additionalProperties:false});
 const int = (minimum,maximum) => ({type:'integer',minimum,maximum});
 const window = object({startAt:int(0,Number.MAX_SAFE_INTEGER),endAt:int(1,Number.MAX_SAFE_INTEGER),timeZone:{enum:['UTC']}});
 const action = (...values) => ({type:'string',enum:values});
 const duration = int(1,86400);
+const sceneSchemas = new Map([
+  ['inspect',object({targetRef:ref})],['move',object({destinationRef:ref})],
+  ['take',object({itemRef:ref})],['put',object({itemRef:ref,destinationRef:ref})],
+]);
 const personaSchemas = new Map([
+  ['observe',object({areaRef:ref},[])],
+  ...['open','close'].map(name=>[name,object({targetRef:ref})]),
+  ['use',object({targetRef:ref,affordanceRef:ref,inputRefs:{type:'array',items:ref,minItems:1,maxItems:1}})],
   ['recall',object({query:{...text,maxLength:128}})],
   ['rememberIntent',object({operation:action('create','revise','withdraw'),text,intentRef:ref},['operation'])],
   ['viewPlan',object({timeWindow:window})],
@@ -35,6 +43,10 @@ const explanations={
   respond:'Respond to a visible proposer for the current invitation revision. Supply timeWindow only for rescheduling.',
   startJoint:'Start an agreed joint activity for a mutually accepted invitation within its timeWindow.',
   leaveJoint:'Leave an active joint activity without cancelling the other participant.',
+  observe:'Observe this area. Choose any pages[].areaRef from the current local observation to view that page.',
+  open:'Open one reachable object using its current reference. Opening does not reveal hidden contents by itself.',
+  close:'Close one reachable object using its current reference.',
+  use:'Use one visible declared affordance with exactly one authorized input reference; text cannot create affordances.',
   proposeEvent:'World agent only: propose a sourced environment change for an active opportunity.',
 };
 function kindOf(subject) {
@@ -50,13 +62,26 @@ export function lifeDefinition(name,subject='persona') {
   const map = mapFor(subject);
   if (map?.has(name)) return {name,description:explanations[name]??`Local ${name}`,parameters:structuredClone(map.get(name))};
 }
+export function toolDefinition(name,subject='persona') {
+  if(kindOf(subject)==='persona' && sceneSchemas.has(name)) return {name,
+    description:`Local ${name}; only current visible references`,parameters:structuredClone(sceneSchemas.get(name))};
+  return lifeDefinition(name,subject);
+}
+export function validArgs(name,args,subject='persona') {
+  if(kindOf(subject)==='persona' && sceneSchemas.has(name)) return conforms(args,sceneSchemas.get(name));
+  return validLife(name,args,subject);
+}
 function conforms(v,s) {
+  if (s.type==='array') return Array.isArray(v) && v.length>=s.minItems && v.length<=s.maxItems && Object.keys(v).length===v.length && Array.from(v).every(item=>conforms(item,s.items));
   if (s.enum) return s.enum.includes(v);
-  if (s===ref) return id(v);
+  if (s===ref) return typeof v==='string' && v.length<=ref.maxLength && reference.test(v);
   if (s.type==='string') return typeof v==='string' && !!v.trim() && v.length<=s.maxLength && v.isWellFormed() && !v.includes('\0');
   if (s.type==='integer') return Number.isSafeInteger(v) && v>=s.minimum && v<=s.maximum;
   return v!==null && typeof v==='object' && Object.getPrototypeOf(v)===Object.prototype &&
-    s.required.every(k=>Object.hasOwn(v,k)) && Object.keys(v).every(k=>Object.hasOwn(s.properties,k) && conforms(v[k],s.properties[k]));
+    s.required.every(k=>Object.hasOwn(v,k)) && Reflect.ownKeys(v).every(k=>{
+      const d=Object.getOwnPropertyDescriptor(v,k);
+      return d.enumerable && Object.hasOwn(d,'value') && Object.hasOwn(s.properties,k) && conforms(d.value,s.properties[k]);
+    });
 }
 export function validLife(name,args,subject='persona') {
   const map = mapFor(subject);
@@ -76,7 +101,7 @@ export function argumentsOf(raw) {
     const parsed=JSON.parse(raw);
     if (!parsed || typeof parsed!=='object' || Array.isArray(parsed)) return null;
     const keys=raw.match(/"(?:[^"\\]|\\.)*"\s*:/gu)??[];
-    const count=obj=>Object.keys(obj).length+Object.values(obj).reduce((n,v)=>n+(v && typeof v==='object'?count(v):0),0);
+    const count=obj=>(Array.isArray(obj)?0:Object.keys(obj).length)+Object.values(obj).reduce((n,v)=>n+(v && typeof v==='object'?count(v):0),0);
     return keys.length===count(parsed)?parsed:null;
   } catch {return null;}
 }

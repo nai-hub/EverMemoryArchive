@@ -1,3 +1,5 @@
+import {townTools as tools,toolCatalogVersion} from './tool-catalog.mjs';
+import {digest} from './runtime.mjs';
 import {cleanupLedger} from './cleanup.mjs';
 import {turnControl} from './turn-control.mjs';
 import {townModels,originalModel} from './town-models.mjs';
@@ -46,16 +48,26 @@ export function avatar(url) {
   return false;
 }
 
-const tools=['observe','inspect','move','take','put','read','eat','drink','rest','sleep','controlActivity','recall',
-  'rememberIntent','viewPlan','changePlan','listen','say','invite','respond','startJoint','leaveJoint'];
-export function townIdentity({db,now,core,geography,cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel]}) {
+export function townIdentity({db,now,core,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel]}) {
   db.exec(`CREATE TABLE IF NOT EXISTS town_people(
     id TEXT PRIMARY KEY REFERENCES people, name TEXT NOT NULL, address TEXT NOT NULL,avatar TEXT NOT NULL,
     trainingSource TEXT, session TEXT UNIQUE NOT NULL,thinking TEXT NOT NULL DEFAULT 'low',
     attempts INTEGER NOT NULL DEFAULT 60,budget INTEGER NOT NULL DEFAULT 1000000,leisure INTEGER NOT NULL DEFAULT 0,
     sharing INTEGER NOT NULL DEFAULT 0,nextAt INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1) STRICT;
     CREATE TABLE IF NOT EXISTS town_sessions(id TEXT PRIMARY KEY,persona TEXT NOT NULL REFERENCES town_people,at INTEGER NOT NULL) STRICT;
-    CREATE TABLE IF NOT EXISTS town_training(id TEXT PRIMARY KEY,token TEXT NOT NULL,style TEXT NOT NULL,source TEXT NOT NULL,expires INTEGER NOT NULL) STRICT;`);
+    CREATE TABLE IF NOT EXISTS town_training(id TEXT PRIMARY KEY,token TEXT NOT NULL,style TEXT NOT NULL,source TEXT NOT NULL,expires INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS town_baselines(
+      personaId TEXT PRIMARY KEY REFERENCES town_people(id), schemaVersion INTEGER NOT NULL CHECK(schemaVersion=1),
+      lockVersion INTEGER NOT NULL CHECK(lockVersion=1), revisionId TEXT UNIQUE NOT NULL, parentRevision TEXT CHECK(parentRevision IS NULL),
+      reason TEXT NOT NULL CHECK(reason='creation'),subject TEXT NOT NULL, authorization TEXT NOT NULL, createdAtMs INTEGER NOT NULL, source TEXT NOT NULL,
+      templateDigest TEXT NOT NULL, fields TEXT NOT NULL, trainingDigest TEXT, baselineDigest TEXT NOT NULL) STRICT;
+    CREATE TRIGGER IF NOT EXISTS town_lock_profile BEFORE UPDATE OF profile,personaId ON people
+      WHEN EXISTS(SELECT 1 FROM town_people WHERE id=OLD.personaId)
+      BEGIN SELECT RAISE(ABORT,'LOCKED_PROFILE'); END;
+    CREATE TRIGGER IF NOT EXISTS town_lock_baseline BEFORE UPDATE ON town_baselines
+      BEGIN SELECT RAISE(ABORT,'LOCKED_BASELINE'); END;
+    CREATE TRIGGER IF NOT EXISTS town_keep_baseline BEFORE DELETE ON town_baselines
+      BEGIN SELECT RAISE(ABORT,'LOCKED_BASELINE'); END;`);
   const budgets=townBudget(db,requireThat,(b,all)=>{
     write('UPDATE town_people SET attempts=?,budget=?,leisure=?,version=version+1 WHERE id=?',
       b.limit,Math.round(b.budget*1e6),Math.round(b.leisure*1e6),b.id);
@@ -95,21 +107,31 @@ export function townIdentity({db,now,core,geography,cleanup=cleanupLedger(db),tu
     write('UPDATE town_people SET session=? WHERE id=?',room,id);
     return room;
   }
-  function save(path,b) {
+  function save(path,b,authorization=randomUUID()) {
     const {id,name,address}=b;
     requireThat(validId(id) && [name,address].every(v=>text(v,24) && v.trim()===v && !/[\r\n]/.test(v)) && avatar(b.avatar));
     if (path==='create') {
       requireThat(!person(id) && one('SELECT count(*) n FROM town_people').n<16,'CONFLICT');
       requireThat(text(b.profile,800));
+      const template=cards.find(t=>digest(t)===b.templateRef);
+      requireThat(!Object.hasOwn(b,'templateRef') || !!template,'STALE_VERSION');
       const draft=draftFor(id);
       requireThat(draft ? draft.expires>now() && draft.token===b.training : b.training==='','STALE_VERSION');
       // Check the approved projection before registration. No corpus is required.
       if (draft) requireThat(draft.source===trainingSource(draft.style),'STALE_VERSION');
       const profile=[name,b.profile,draft?.style].filter(Boolean).join('\n');
-      core.register({personaId:id,profile,tools});
+      core.register({personaId:id,profile,tools,catalogVersion:toolCatalogVersion});
       geography.join(id);
       write(`INSERT INTO town_people(id,name,address,avatar,trainingSource,session,nextAt) VALUES(?,?,?,?,?,?,?)`,
         id,name,address,b.avatar,draft?.source??null,randomUUID(),now()+1800000);
+      // Lock the approved input, not a reference to a mutable installed card.
+      const initial={name,profile:b.profile};
+      const source=template ? (template.source==='内置'?'bundled':'plugin') : 'owner';
+      const fields=Object.fromEntries(Object.entries(initial).map(([key,value])=>[key,{
+        source:template?.[key]?.trim()===value ? source : 'owner', digest:digest(value)}]));
+      requireThat(write(`INSERT INTO town_baselines VALUES(?,1,1,?,NULL,'creation','owner',?,?,?,?,?,?,?)`,
+        id,randomUUID(),authorization,now(),source,digest(template??initial),JSON.stringify(fields),
+        draft?.source??null,digest([id,profile])).changes===1,'NEEDS_ATTENTION');
       const thinking=models.initial(id);
       if (thinking) write('UPDATE town_people SET thinking=? WHERE id=?',thinking,id);
       budgets.initial(id);
@@ -134,7 +156,9 @@ export function townIdentity({db,now,core,geography,cleanup=cleanupLedger(db),tu
     const prefs=models.preferences(p.id),usage=budgets.usage(p,ms,prefs);
     const {id,name,address,avatar,session,thinking,budget,leisure,attempts:limit,sharing}=p;
     const sessions=db.prepare('SELECT id,at FROM town_sessions WHERE persona=? ORDER BY rowid DESC LIMIT 100').all(id);
-    return {id,name,address,avatar,session,sessions,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings:{...prefs,...budgets.fields(p),thinking,budget:budget/1e6,leisure:leisure/1e6,limit,sharing:!!sharing},usage};
+    // No creation evidence in a legacy archive. Never infer it from current settings.
+    const baseline=one('SELECT source,lockVersion FROM town_baselines WHERE personaId=?',id)??{source:'unknown',lockVersion:null};
+    return {id,name,address,avatar,session,sessions,baseline,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings:{...prefs,...budgets.fields(p),thinking,budget:budget/1e6,leisure:leisure/1e6,limit,sharing:!!sharing},usage};
   }
   return {expireTraining,deferIdle,models,person,must,train,training,session,save,configure,budgets,admit:budgets.admit,view};
 }
