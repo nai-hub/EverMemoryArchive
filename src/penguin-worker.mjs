@@ -1,70 +1,78 @@
+import { isUtf8 } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { parentPort, workerData } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
-const PROVIDER = 'deepseek';
-const MODEL_ID = 'deepseek-v4-flash';
-const CLIENT_TYPE = 'deepseek-official';
-const OFFICIAL_BASE_URL = 'https://api.deepseek.com';
-const CONTEXT_WINDOW = 1_000_000;
-const MAX_TOKENS = 2_048;
-const MAX_REQUEST_BYTES = 131_072;
-const PRICE_LIMITS = Object.freeze({
-  cache_read: 0.142857,
-  cache_write: 0.142857,
-  output: 0.285714,
-});
+import { fitsPenguinInput, penguinPolicy, modelReservation } from './gate.mjs';
+
+const MAX_TOKENS = penguinPolicy.outputUnits;
 const THINKING = new Set(['low', 'high', 'max']);
-const OFFICIAL_PATHS = new Set(['/responses', '/v1/responses']);
-
-// SDK diagnostics can contain request details. This Worker has no logging channel.
-for (const method of ['debug', 'info', 'log', 'warn', 'error']) {
+const NON_CHAT = /(?:^|[-_/:])(image|video|tts|asr|search|fetch|embedding|embed|rerank|whisper|moderation|nano-banana)(?:$|[-_/:])/i;
+// Only Penguin project connections can supply credentials and overrides.
+for (const name of Object.keys(process.env)) {
+  if (/_(?:CUSTOM_HEADERS|BASE_URL|API_KEY|LOG_LEVEL)$/i.test(name)) delete process.env[name];
+}
+const send = globalThis.fetch;
+globalThis.fetch = async () => unavailable();
+for (const method of ['debug','info','log','warn','error']) {
   Object.defineProperty(console, method, { value() {}, configurable: false, writable: false });
 }
+function fail(code) { throw Object.assign(new Error(code), {code}); }
+function unavailable() { fail('unavailable'); }
+function protocol() { fail('protocol'); }
 
-function unavailable() {
-  const error = new Error('unavailable');
-  error.code = 'unavailable';
-  throw error;
+async function load() {
+  const sdk = await import(pathToFileURL(workerData.sdkPath).href);
+  if (sdk.buildInfo().commit !== '548102bc9f69bc0e6e525324a0e2e3f0f932c905') unavailable();
+  // Use the SDK's read-only parser. loadProjectConfig may migrate the project.
+  const file = sdk.projectConfigPath(workerData.root, workerData.projectId);
+  const config = sdk.projectConfigFromTable(file, sdk.parseProjectConfigToml(await readFile(file, 'utf8')));
+  return {sdk, config};
 }
 
-function protocol() {
-  const error = new Error('protocol');
-  error.code = 'protocol';
-  throw error;
-}
-
-function transport() {
-  const error = new Error('transport');
-  error.code = 'transport';
-  throw error;
-}
-
-function projectModel(config) {
-  if (!config || !Array.isArray(config.models)) unavailable();
-  const matches = config.models.filter(entry => entry?.provider === PROVIDER &&
-    entry?.model_id === MODEL_ID);
-  if (matches.length !== 1) unavailable();
-  return matches[0];
-}
-
-function boundedPrice(pricing) {
-  if (!pricing || pricing.unit !== 'usd_per_mtok') return false;
-  return Object.entries(PRICE_LIMITS).every(([bucket, limit]) =>
-    Number.isFinite(pricing[bucket]) && pricing[bucket] >= 0 && pricing[bucket] <= limit);
-}
-
-function inspectConfig(sdk, config) {
-  const entry = projectModel(config);
-  const connection = sdk.effectiveConnection(sdk.providerConnectionShape(entry),
-    sdk.providerConnectionShape(config.providers?.[PROVIDER]));
-  if (entry.context_window !== CONTEXT_WINDOW || !boundedPrice(entry.pricing) ||
-      entry.fast_mode === true ||
+function projectRoute(sdk, config, entry) {
+  const {provider, model_id: modelId, context_window: contextWindow, pricing} = entry;
+  if (NON_CHAT.test(modelId) || entry.fast_mode || pricing?.unit !== 'usd_per_mtok' ||
+      pricing.tool?.output !== undefined || ![pricing.cache_read, pricing.cache_write, pricing.output]
+        .every(n => Number.isFinite(n) && n >= 0) ||
       (entry.max_output_tokens !== undefined && entry.max_output_tokens < MAX_TOKENS) ||
-      (connection.clientType !== undefined && connection.clientType !== CLIENT_TYPE) || connection.baseUrl !== undefined ||
-      (entry.max_tokens > 0 && entry.max_tokens < MAX_TOKENS) ||
-      typeof connection.apiKey !== 'string' || connection.apiKey.length === 0) unavailable();
-  return { entry, connection };
+      (entry.max_tokens !== undefined && entry.max_tokens !== -1 && entry.max_tokens < MAX_TOKENS)) return;
+  const ref = {provider, model_id:modelId};
+  const connection = sdk.resolveEntryCredential(entry, sdk.providerConnectionShape(config.providers?.[provider]));
+  if (!connection.apiKey) return;
+  sdk.projectModelClient({config, model:ref}); // local construction only
+  const info = sdk.modelThinkingInfo(modelId, connection.clientType, connection.baseUrl);
+  const levels = entry.thinking_levels ?? info?.levels;
+  const thinking = [...THINKING].filter(level => levels?.includes(level));
+  // If the project's only setting is outside the three EMA presets, let
+  // Penguin use its own default. Do not invent an effort for that model.
+  const model = {id:`${provider}/${modelId}`, provider, modelId, contextWindow,
+    inputPrice:Math.ceil(Math.max(pricing.cache_write, pricing.cache_read)*1e6),
+    outputPrice:Math.ceil(pricing.output*1e6), thinking:thinking.length ? thinking : ['low']};
+  if (modelReservation(model) === undefined) return;
+  return {model, ref, effort:thinking.length>0};
+}
+
+function catalog(sdk, config) {
+  const routes = new Map();
+  for (const entry of config.models) {
+    const id = `${entry.provider}/${entry.model_id}`;
+    try { routes.set(id, routes.has(id) ? undefined : projectRoute(sdk, config, entry)); }
+    catch { routes.set(id, undefined); }
+  }
+  return [...routes.values()].filter(Boolean);
+}
+
+// Only the legacy single-person demo has a fixed route and a fixed tariff.
+function legacy(sdk, config, routes) {
+  const route = routes.find(r => r.model.id === 'deepseek/deepseek-v4-flash');
+  if (!route || route.model.contextWindow !== 1000000 || route.model.inputPrice > penguinPolicy.inputPrice ||
+      route.model.outputPrice > penguinPolicy.outputPrice) unavailable();
+  const entry = sdk.getModel(config, route.ref);
+  const {baseUrl,clientType} = sdk.resolveEntryCredential(entry, sdk.providerConnectionShape(config.providers?.deepseek));
+  if (baseUrl !== undefined || (clientType !== undefined && clientType !== 'deepseek-official')) unavailable();
+  return route;
 }
 
 function parseWire(wire) {
@@ -83,171 +91,82 @@ function parseWire(wire) {
   return value;
 }
 
-function splitMessages(messages) {
-  if (messages.length === 0) protocol();
-  const roleOf = record => record?.type === 'model_msg' ? record.payload?.role : undefined;
-  const role = roleOf(messages.at(-1));
-  if (role !== 'user') protocol();
-  let start = messages.length - 1;
-  while (start > 0 && roleOf(messages[start - 1]) === role) start -= 1;
-  const current = messages.slice(start);
-  if (current.some(record => roleOf(record) !== role)) protocol();
-  return { history: messages.slice(0, start), current };
-}
-
-function bodyText(input, init) {
-  const body = init?.body;
-  if (typeof body === 'string') return Promise.resolve(body);
-  if (body instanceof Uint8Array) return Promise.resolve(Buffer.from(body).toString('utf8'));
-  if (typeof Request !== 'undefined' && input instanceof Request) return input.clone().text();
-  return Promise.resolve(null);
-}
-
-function installFetchGuard({ submitBefore, thinking }) {
-  const nativeFetch = globalThis.fetch;
-  if (typeof nativeFetch !== 'function') transport();
-  let actualSends = 0;
-  let attempts = 0;
+// I04 only. Do not parse or rewrite the SDK request or its response. Block
+// retries and redirects, and obtain the persistent permit at actual handoff.
+function requirePermit(window) {
+  let attempted = false;
   globalThis.fetch = async (input, init = {}) => {
-    attempts += 1;
-    if (attempts !== 1 || actualSends !== 0) transport();
-    if (!Number.isSafeInteger(submitBefore) || Date.now() >= submitBefore) {
-      const error = new Error('expired');
-      error.code = 'expired';
-      throw error;
-    }
-    const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
-    if (url.protocol !== 'https:' || url.hostname !== 'api.deepseek.com' ||
-        url.port !== '' || url.username !== '' || url.password !== '' ||
-        url.search !== '' || url.hash !== '' || !OFFICIAL_PATHS.has(url.pathname)) transport();
-    if (String(init.method ?? input?.method ?? 'GET').toUpperCase() !== 'POST') transport();
-    const text = await bodyText(input, init);
-    if (text === null || Buffer.byteLength(text, 'utf8') > MAX_REQUEST_BYTES) protocol();
-    let request;
-    try {
-      request = JSON.parse(text);
-    } catch {
-      protocol();
-    }
-    if (request.model !== MODEL_ID || request.store !== false || request.stream !== true ||
-        !Number.isSafeInteger(request.max_output_tokens) || request.max_output_tokens <= 0 ||
-        request.max_output_tokens > MAX_TOKENS || request.reasoning?.effort !== thinking ||
-        !Array.isArray(request.input) || request.input.length === 0 ||
-        request.service_tier !== undefined || request.previous_response_id !== undefined) protocol();
-    if (request.tools?.some(tool=>tool.type!=='function')) protocol();
-    const approved = new Promise(resolve=>parentPort.once('message',resolve));
-    parentPort.postMessage({type:'submit',bytes:Buffer.byteLength(text)});
-    if (await approved !== true) unavailable();
-    // Validation can take time for a near-limit body; expiry is checked again at the send edge.
-    if (Date.now() >= submitBefore) {
-      const error = new Error('expired');
-      error.code = 'expired';
-      throw error;
-    }
-    actualSends += 1;
-    return nativeFetch(input, { ...init, redirect: 'error' });
+    if (attempted) fail('transport');
+    attempted = true;
+    const body = init.body ?? (input instanceof Request && await input.clone().arrayBuffer());
+    // Only the SDK's plain UTF-8 text transport has the byte bound used by
+    // the town. Encoded/compressed payload sizes cannot prove input size.
+    const headers=new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
+    if (headers.has('content-encoding') && headers.get('content-encoding')!=='identity') unavailable();
+    if (typeof body!=='string' && (!(body instanceof ArrayBuffer || ArrayBuffer.isView(body)) || !isUtf8(body))) unavailable();
+    const bytes = typeof body === 'string' ? Buffer.byteLength(body) : body?.byteLength;
+    if (!fitsPenguinInput(bytes, window)) unavailable();
+    if (Date.now() >= workerData.submitBefore) fail('expired');
+    const approval = new Promise(resolve => parentPort.once('message', resolve));
+    parentPort.postMessage({type:'submit', bytes});
+    if (await approval !== true) unavailable();
+    if (Date.now() >= workerData.submitBefore) fail('expired');
+    return send(input, {...init, redirect:'error'});
   };
-  return () => ({ actualSends, attempts });
 }
 
-function acceptedRecord(record) {
-  return record?.type === 'model_msg' && record.payload?.role === 'assistant' &&
-    (record.payload.type === 'text' || record.payload.type === 'tool_call');
-}
-
-function exactUsage(record) {
-  if (record?.type !== 'event_msg' || record.payload?.type !== 'token_usage') return null;
-  const usage = record.payload.request;
-  if (!usage || !Number.isSafeInteger(usage.cache_read) || usage.cache_read < 0 ||
-      !Number.isSafeInteger(usage.cache_write) || usage.cache_write < 0 ||
-      !Number.isSafeInteger(usage.output) || usage.output < 0 ||
-      usage.total !== usage.cache_read + usage.cache_write + usage.output) protocol();
-  return usage;
-}
-
-async function load() {
-  if (typeof workerData.sdkPath !== 'string') unavailable();
-  const sdk = await import(pathToFileURL(workerData.sdkPath).href);
-  if (typeof sdk.loadProjectConfig !== 'function' || typeof sdk.effectiveConnection !== 'function' ||
-      typeof sdk.GenerativeModel !== 'function') unavailable();
-  if (sdk.buildInfo().commit!=='548102bc9f69bc0e6e525324a0e2e3f0f932c905') unavailable();
-  // loadProjectConfig may auto-migrate a project. Use the SDK's read-only
-  // parser instead. Only the worker ever sees the host-owned connection.
-  const file=sdk.projectConfigPath(workerData.root,workerData.projectId);
-  const config=sdk.projectConfigFromTable(file,sdk.parseProjectConfigToml(await readFile(file,'utf8')));
-  return { sdk, config, checked: inspectConfig(sdk, config) };
-}
-
-async function generate() {
-  const { sdk, checked } = await load();
+async function generate(sdk, config, route) {
   const input = parseWire(workerData.wire);
-  if (checked.entry.thinking_levels && !checked.entry.thinking_levels.includes(input.thinking)) unavailable();
-  const { history, current } = splitMessages(input.messages);
-  const fetchCounts = installFetchGuard({
-    submitBefore: workerData.submitBefore,
-    thinking: input.thinking,
-  });
-  const model = new sdk.GenerativeModel({
-    modelId: MODEL_ID,
-    apiKey: checked.connection.apiKey,
-    clientType: CLIENT_TYPE,
-    baseUrl: OFFICIAL_BASE_URL,
-    tools: input.tools,
-    systemPrompt: input.systemPrompt,
-    contextWindow: CONTEXT_WINDOW,
-    maxTokens: MAX_TOKENS,
-    maxOutputTokens: checked.entry.max_output_tokens,
-    fastMode: false,
-    thinkingLevel: input.thinking,
-    sessionId: input.sessionId,
-  });
-  if (history.length > 0) model.setHistory(history);
-
+  if (!route?.model.thinking.includes(input.thinking)) unavailable();
+  if (input.messages.at(-1)?.payload?.role !== 'user' || input.messages.some(({type,payload}) =>
+    type !== 'model_msg' || !['text','tool_call','tool_call_output'].includes(payload?.type) || payload.images?.length)) protocol();
+  const messages = sdk.groupHistoryToUniMessages(input.messages);
+  const uniConfig = sdk.buildUniConfig({...input, maxTokens:MAX_TOKENS});
+  if (route.effort) uniConfig.thinking_level = sdk.mapThinkingLevel(input.thinking);
+  const window = route.model.contextWindow;
+  if (!fitsPenguinInput(Buffer.byteLength(workerData.wire), window) ||
+      !fitsPenguinInput(Buffer.byteLength(JSON.stringify({messages, uniConfig})), window)) unavailable();
+  const translator = new sdk.EventTranslator();
   const records = [];
-  const usages = [];
-  const stream = model.streamGenerate({
-    newMessages: current,
-    thinkingLevel: input.thinking,
-  });
-  let outcome;
-  while (true) {
-    const next = await stream.next();
-    if (next.done) {
-      outcome = next.value;
-      break;
+  let end;
+  requirePermit(window);
+  const stream = sdk.streamProjectModel({config, model:route.ref, messages, uniConfig, sessionId:input.sessionId,
+    signal:AbortSignal.timeout(Math.max(1, workerData.submitBefore-Date.now()))}, result => { end = result; });
+  for await (const event of stream) {
+    for (const record of translator.pushEvent(event)) {
+      if (record.type === 'model_msg' && record.payload.role === 'assistant' &&
+          ['text', 'tool_call'].includes(record.payload.type)) records.push(record);
     }
-    const usage = exactUsage(next.value);
-    if (usage) usages.push(usage);
-    else if (acceptedRecord(next.value)) records.push(next.value);
   }
-  const counts = fetchCounts();
-  if (outcome?.status !== 'completed' || counts.actualSends !== 1 || counts.attempts !== 1) transport();
-  if (usages.length !== 1 || records.length === 0) protocol();
-  const usage = usages[0];
-  return {
-    value: records,
-    inputUnits: usage.cache_read + usage.cache_write,
-    outputUnits: usage.output,
-  };
+  // The SDK and the parent worker deadline may expire in either order.
+  if (end?.status === 'aborted') fail('expired');
+  if (end?.status !== 'completed' || !translator.stopped || !end.usageByModality ||
+      end.usage.response_tokens === null || end.usage.prompt_tokens === null) protocol();
+  const usage = translator.getRequestTokens();
+  const inputUnits = usage.cache_read + usage.cache_write;
+  const outputUnits = usage.output;
+  if (inputUnits > window || outputUnits > MAX_TOKENS) fail('meter');
+  if (!Number.isSafeInteger(inputUnits) || inputUnits <= 0 ||
+      !Number.isSafeInteger(outputUnits) || outputUnits <= 0) protocol();
+  // A stop with a complete meter is billable even when output ran out of
+  // space. Never expose partial text or dispatch a truncated native call.
+  const value = translator.truncatedBy === null && records.length ? records : null;
+  return {value, inputUnits, outputUnits};
 }
 
 try {
-  if (!parentPort) throw new Error('worker only');
-  if (workerData.mode === 'inspect') {
-    await load();
-    parentPort.postMessage({ ok: true, value: true });
-  } else if (workerData.mode === 'generate') {
-    parentPort.postMessage({ ok: true, value: await generate() });
+  const {sdk,config} = await load();
+  const routes = catalog(sdk,config);
+  if (workerData.mode === 'list') {
+    parentPort.postMessage({ok:true, value:routes.map(r => r.model)});
   } else {
-    protocol();
+    const route = workerData.model === undefined ? legacy(sdk,config,routes) :
+      routes.find(r => isDeepStrictEqual(r.model, workerData.model));
+    if (!route) unavailable();
+    const value = workerData.mode === 'inspect' || await generate(sdk,config,route);
+    parentPort.postMessage({ok:true, value});
   }
 } catch (error) {
-  if (workerData?.mode === 'inspect') {
-    parentPort?.postMessage({ ok: true, value: false });
-  } else {
-    const code = ['unavailable', 'expired', 'protocol', 'transport'].includes(error?.code)
-      ? error.code
-      : 'transport';
-    parentPort?.postMessage({ ok: false, code });
-  }
+  const code = ['unavailable','expired','protocol','meter'].includes(error?.code) ? error.code : 'transport';
+  parentPort?.postMessage({ok:false,code});
 }

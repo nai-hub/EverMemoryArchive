@@ -1,0 +1,356 @@
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {closeSync,constants,fstatSync,linkSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,
+  readdirSync,realpathSync,renameSync,rmSync,unlinkSync,writeFileSync} from 'node:fs';
+import {basename,dirname,join,resolve} from 'node:path';
+
+const name='ema-friends', receipt='.plugin.json';
+const current='0.5.2', direct='0.5.1', budgets='0.5.0', cardsRelease='0.4.2', prior='0.4.1', paired='0.4.0', previous='0.3.1', solo='0.2.0';
+// SZ6RsY with its SDK receipt. Only forward exchange from this build can be live.
+const directDigest='4f65b79ce1eed416c5f5d539cc579f5e88016fd52e1a58865153c261e603d6ca';
+const budgetsDigest='480f22c214351e5443d2d1acd7b802fdbce92a0cd46f6ba8fb14c8f03494fb4b';
+// jvf2Dh and earlier releases require exclusive writer maintenance.
+const cardsDigest='11b5970e4a0b97a3de5148b291702a95ae8292d250ff279787e2005e4ab8a16d';
+const priorDigest='1d1da79b533730adeca1ef966f188556ab54b531333884f778ec29fa3cf6399d';
+// cnrU6u, including the SDK install receipt. Require exclusive writer maintenance.
+const pairedDigest='19746d7f7f5ace29a9dcc7381c40249797b5c78677fbcb356dcd4cd0aec6e350';
+// upXshy, 26 workbench files plus the receipt from a clean SDK 0.2.23 install.
+const pinnedSolo='74f2121a147c9439a0d081c2d7126b1214032df9234ebcfba489ff0ced9ab229';
+// Phase 07, TGOrk1 (ZIP SHA256 7be86329…bae2e9), including SDK 0.2.23 receipt.
+const previousDigest='8149c7e34a5fcf7f56dab35fa89f0001e1fe6e03f3b329ce6bcb903b2f1ac3ad';
+const sha=data=>createHash('sha256').update(data).digest('hex');
+const digest=files=>sha(JSON.stringify(Object.keys(files).sort().map(k=>[k,sha(files[k])])));
+const stat=path=>lstatSync(path,{throwIfNoEntry:false});
+function check(ok,reason) {if (!ok) throw Error(reason);}
+
+export function parseOptions(args) {
+  if (args[0]==='--') args=args.slice(1);
+  check(new Set(args).size===args.length && args.every(arg=>['--apply','--rollback','--host-stopped'].includes(arg)),
+    'Usage: pnpm friends:install [--rollback] [--apply] [--host-stopped]');
+  return {apply:args.includes('--apply'),rollback:args.includes('--rollback'),stopped:args.includes('--host-stopped')};
+}
+
+function directory(path) {
+  check(resolve(path)===path && stat(path)?.isDirectory() && realpathSync(path)===path,'Unsafe code directory');
+}
+function read(path) {
+  directory(dirname(path));
+  const before=stat(path);
+  check(before?.isFile() && before.nlink===1,'Missing or unsafe code file');
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  try {
+    const s=fstatSync(fd);
+    check(s.isFile() && s.nlink===1 && s.ino===before.ino && s.dev===before.dev,'Changed code file');
+    return readFileSync(fd);
+  } finally {closeSync(fd);}
+}
+export function readBundle(dist) {
+  const build=read(join(dist,'friends-build.txt')).toString().trim();
+  check(dirname(build)===dist && /^ema-friends-[\w-]+$/.test(basename(build)),'Invalid build pointer');
+  directory(build);
+  return join(build,'package');
+}
+
+// Never derive read paths from a receipt. Reject extra entries before opening files.
+const caches=['.build','.harness'];
+const cards=['lib-v052/cards.mjs','lib-v052/cards.json'];
+const assets=new Set(['index.ts','package.json','lib/local.mjs','lib/service.mjs','lib/atori.json','lib/seaside.json',
+  'lib/vendor/companion/qqbot.mjs','lib/vendor/companion/bilibili.mjs','lib/vendor/companion/LICENSE',
+  'lib/vendor/companion/NOTICE.md','ui/avatar.png','ui/app.js','ui/index.html','ui/style.css','ui/window.svg',
+  'ui/town.html','ui/town.js','ui/town.css','ui/town-sea.svg','ui/town-garden.svg','ui/icon.svg',
+  'ui/town-scene.png','ui/town-overworld.webp','ui/town-glyphs.png','ui/town-sources.txt']);
+function inventory(dir,installed=false,live=false) {
+  const paths=[];
+  let library;
+  function visit(prefix) {
+    const here=resolve(dir,prefix);
+    directory(here);
+    const entries=readdirSync(here,{withFileTypes:true});
+    check(entries.length,'Empty code directory');
+    for (const entry of entries) {
+      const rel=prefix+entry.name;
+      // Host-owned sidecars are opaque. Never traverse a generated cache or
+      // read or include host state in a code backup. Only the live tree can have them.
+      if (live && caches.includes(rel) && entry.isDirectory()) continue;
+      if (live && rel==='state.json' && entry.isFile()) continue;
+      // Match the shared asset list without rewriting the actual digest paths.
+      const key=rel.replace(/^lib-v(?:04[012]|05[012])(?=\/|$)/,'lib');
+      if (key==='lib') {
+        check(installed || rel==='lib-v052','Incompatible legacy lib in 0.5.2');
+        check(!library,'Mixed library directories');
+        library=rel;
+      }
+      if (entry.isDirectory()) {
+        check(['lib','lib/engine','lib/vendor','lib/vendor/companion','ui'].includes(key),'Unmanaged directory');
+        visit(rel+'/');
+      } else {
+        check(entry.isFile() && (cards.includes(rel) || (installed && /^lib-v(?:042|05[01])\/cards\.(mjs|json)$/.test(rel)) || assets.has(key) || /^lib\/engine\/[a-z][a-z0-9-]*\.mjs$/.test(key) ||
+          (installed && rel===receipt)),'Unmanaged or unsafe file');
+        paths.push(rel);
+      }
+    }
+  }
+  visit('');
+  if (installed) check(paths.includes(receipt),'Unmanaged workbench');
+  return Object.fromEntries(paths.map(k=>[k,read(join(dir,k))]));
+}
+function exact(dir,keys) {
+  directory(dir);
+  check(JSON.stringify(readdirSync(dir).sort())===JSON.stringify(keys.sort()),'Unexpected package contents');
+}
+function candidate(sdk,bundle) {
+  exact(bundle,['package.json','ifaces.json','icon.svg','workbenches']);
+  exact(join(bundle,'workbenches'),[name]);
+  for (const file of ['package.json','ifaces.json','icon.svg']) read(join(bundle,file));
+  const files=inventory(join(bundle,'workbenches',name));
+  const pkg=JSON.parse(files['package.json']);
+  check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.19.4' &&
+    [...cards,...['cleanup','turn-control','plan-schedule','social-directory','world-management'].map(k=>`lib-v052/engine/${k}.mjs`),
+      ...['budget','growth','admin','connections'].map(k=>`lib-v052/engine/town-${k}.mjs`),'index.ts','lib-v052/service.mjs','lib-v052/local.mjs','lib-v052/engine/town-maintenance.mjs','lib-v052/engine/town-archive.mjs',
+      'lib-v052/engine/town.mjs','lib-v052/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
+    'Incompatible workbench package');
+  const plugin=sdk.readLibraryPackage(bundle);
+  const [wb]=plugin.workbenches;
+  check(plugin.name===name && plugin.packageName==='@local/ema-friends' && plugin.version===current &&
+    plugin.workbenches.length===1 && wb.name===name && wb.version===pkg.penguin.version &&
+    !plugin.skills.length && !plugin.hooks && !plugin.mcpServers.length,'Incompatible plugin package');
+  const payload={...wb.files,...wb.assets};
+  check(digest(payload)===digest(files),'SDK package mismatch');
+  files[receipt]=Buffer.from(JSON.stringify({name,plugin:name,version:wb.version,pluginVersion:current,files:Object.keys(payload)}));
+  return {plugin,id:digest(files)};
+}
+function inspect(dir,expected,live=false) {
+  const files=inventory(dir,true,live);
+  check(digest(files)===expected,'Unknown release, receipt or local edits');
+  return files;
+}
+function copy(dir,files) {
+  mkdirSync(dir,{mode:0o700});
+  for (const [rel,data] of Object.entries(files)) {
+    const file=join(dir,rel);
+    mkdirSync(dirname(file),{recursive:true,mode:0o700});
+    writeFileSync(file,data,{mode:0o600,flag:'wx'});
+  }
+}
+
+// Node rename cannot exchange nonempty directories. Linux renameat2 either
+// publishes the whole tree or leaves both names intact. No two-rename fallback.
+function publish(source,target,exchange) {
+  execFileSync('/usr/bin/python3',['-I','-B','-S','-c',`
+import ctypes, os, sys
+rename = ctypes.CDLL(None, use_errno=True).renameat2
+if rename(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), int(sys.argv[3])):
+    e = ctypes.get_errno()
+    raise OSError(e, os.strerror(e))
+`,source,target,exchange?'2':'1'],{env:{},stdio:'pipe'});
+}
+
+// The 0.5.1 reader can export an upgraded archive, but its writer cannot
+// interpret joint grants or quarantine keys. Check again under writer.lock.
+async function migratedTown(folder) {
+  const file=join(folder,'town.sqlite');
+  if (!stat(file)) return false;
+  directory(folder);
+  check(stat(file).isFile() && stat(file).nlink===1,'Unsafe town database');
+  const {DatabaseSync}=await import('node:sqlite');
+  const db=new DatabaseSync(file,{readOnly:true});
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
+    return !!db.prepare(`SELECT 1 FROM sqlite_schema WHERE name IN
+      ('cleanup_failures','world_stage_grants','joint_consents','mat_reading','schedule_index','turn_cutoff') LIMIT 1`).get();
+  } finally {db.close();}
+}
+
+export async function release({sdk,root,projectId,agentId,folder,bundle,withMaintenance,
+  apply=false,rollback=false,stopped=false,legacyDigest=previousDigest,soloDigest=pinnedSolo}) {
+  const {plugin,id}=candidate(sdk,bundle);
+  const base=sdk.workbenchesDir(root,projectId,agentId), parent=dirname(base), target=join(base,name);
+  const history=join(parent,'.ema-friends-releases'), archive=join(history,id);
+  const versions=new Map([[id,current],[directDigest,direct],[budgetsDigest,budgets],[cardsDigest,cardsRelease],[priorDigest,prior],
+    [pairedDigest,paired],[legacyDigest,previous],[soloDigest,solo]]);
+  const digests=new Map([...versions].map(([hash,version])=>[version,hash]));
+  const pointer=join(archive,'rollback.json');
+  // A new build can have multiple predecessors in its archive. Only the recorded
+  // source of this upgrade is eligible, never a directory picked by sort order.
+  function record(version) {
+    return JSON.stringify({release:id,version,sha256:digests.get(version)});
+  }
+  function rollbackVersion() {
+    if (!stat(pointer)) return null;
+    const data=read(pointer).toString();
+    const version=[...digests.keys()].find(v=>v!==current && record(v)===data);
+    check(version,'Invalid rollback pointer');
+    return version;
+  }
+  const state=join(target,'state.json');
+  // The two directory inodes survive RENAME_EXCHANGE in either order. Record
+  // them before linking so a crash on either side of the syscall is recoverable.
+  function linkRecord(stage,file) {
+    const pair=[target,stage].map(path=>{
+      const s=stat(path);
+      return `${s.dev}:${s.ino}`;
+    }).sort();
+    return JSON.stringify({release:id,pair,dev:file.dev,ino:file.ino});
+  }
+  function pendingLink() {
+    const live=stat(state);
+    if (!live) return null;
+    check(live.isFile() && [1,2].includes(live.nlink),'Unsafe host state');
+    if (live.nlink===1) return null;
+    check(stat(archive),'Unsafe host state');
+    directory(archive);
+    for (const entry of readdirSync(archive,{withFileTypes:true})) {
+      if (!entry.isDirectory() || !/^\.stage-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
+      const tmp=join(archive,entry.name), owner=stat(tmp);
+      if (owner.uid!==process.getuid() || owner.mode&0o077) continue;
+      const marker=join(tmp,'state-link.json');
+      const proofStat=stat(marker);
+      if (!proofStat || proofStat.uid!==owner.uid || proofStat.mode&0o077) continue;
+      const proof=read(marker).toString();
+      // Never take a path from disk. Only our fixed staging locations qualify.
+      for (const stage of [join(tmp,name),join(sdk.workbenchesDir(tmp,projectId,agentId),name)]) {
+        if (!stat(stage)) continue;
+        directory(stage);
+        const other=join(stage,'state.json'), saved=stat(other);
+        if (saved?.isFile() && saved.nlink===2 && saved.dev===live.dev && saved.ino===live.ino &&
+            proof===linkRecord(stage,live)) {
+          const stagedHash=digest(inventory(stage,true,true));
+          check(versions.has(stagedHash) && (stagedHash===id)!==(before===id),'Unsafe recovery tree');
+          return {other,marker,restoring:stage===join(tmp,name)};
+        }
+      }
+    }
+    throw Error('Unsafe host state');
+  }
+  function active() {
+    directory(parent);
+    if (!stat(base)) return null;
+    directory(base);
+    if (!stat(target)) return null;
+    const files=inventory(target,true,true);
+    const hash=digest(files);
+    check(versions.has(hash),'Unknown release, receipt or local edits');
+    return hash;
+  }
+  const before=active();
+  if (stat(history)) {
+    directory(history);
+    if (stat(archive)) directory(archive);
+  }
+  const pending=before && pendingLink();
+  const from=versions.get(before)??null;
+  const recorded=rollbackVersion();
+  const fallback=before===id?recorded:from;
+  const oldCopy=fallback && join(archive,fallback);
+  const resumeRollback=pending?.restoring && from===recorded;
+  if (rollback) check(recorded && (before===id || resumeRollback),'Rollback requires a recorded predecessor of this release');
+  const next=rollback?digests.get(recorded):id;
+  const online=before===directDigest && next===id;
+  const townRollback=rollback && recorded!==solo;
+  const rollbackBlocked=!!(townRollback && await migratedTown(folder));
+  if (rollback) inspect(oldCopy,next);
+  const action=rollback?'rollback':before===null?'install':before===id?'verify':'upgrade';
+  const report={action,dryRun:!apply,from,to:versions.get(next),rollbackVersion:fallback,
+    recoverStateLink:!!pending,...(rollback && {rollbackBlocked}),sha256:next,requiresHostStopped:before===legacyDigest || next===legacyDigest};
+  const backup=before && join(archive,report.from);
+  if (before && before!==next && stat(backup)) inspect(backup,before);
+  if (!apply || (before===next && !pending)) return report;
+  check(!rollbackBlocked,'INCOMPATIBLE_TOWN_ROLLBACK');
+  check(!report.requiresHostStopped || stopped,'Stop the host and declare --host-stopped before changing legacy code');
+  await withMaintenance(folder,async()=>{
+    check(active()===before && rollbackVersion()===recorded,'Release changed before maintenance');
+    if (townRollback) check(!await migratedTown(folder),'INCOMPATIBLE_TOWN_ROLLBACK');
+    if (before) check(pendingLink()?.other===pending?.other,'Host state changed before maintenance');
+    if (pending) {
+      unlinkSync(pending.other);
+      unlinkSync(pending.marker);
+      check(stat(state)?.nlink===1,'Failed to recover host state');
+      if (before===next) return;
+    }
+    for (const dir of [base,history,archive]) {
+      if (!stat(dir)) mkdirSync(dir,{mode:0o700});
+      directory(dir);
+    }
+    const tmp=mkdtempSync(join(archive,'.stage-'));
+    let preserve=false;
+    try {
+      let stage;
+      if (rollback) {
+        stage=join(tmp,name);
+        copy(stage,inspect(oldCopy,next));
+      } else {
+        await sdk.assertPluginWorkbenchesInstallable(tmp,projectId,agentId,[plugin]);
+        await sdk.installPluginWorkbenches(tmp,projectId,agentId,plugin);
+        stage=join(sdk.workbenchesDir(tmp,projectId,agentId),name);
+      }
+      inspect(stage,next);
+      if (before) {
+        if (!stat(backup)) {
+          const snapshot=join(tmp,'backup');
+          copy(snapshot,inspect(target,before,true));
+          inspect(snapshot,before);
+          publish(snapshot,backup,false);
+        }
+        inspect(backup,before);
+      }
+      check(active()===before && rollbackVersion()===recorded,'Release changed during staging');
+      if (!rollback && from) {
+        const metadata=join(tmp,'rollback.json');
+        writeFileSync(metadata,record(from),{mode:0o600,flag:'wx'});
+        renameSync(metadata,pointer);
+        check(rollbackVersion()===from,'Failed to record rollback target');
+      } else if (!before && recorded) {
+        // A fresh install has no predecessor, even after a manual uninstall.
+        publish(pointer,join(tmp,'stale-pointer'),false);
+      }
+      // Share the existing state inode across the exchange, then release the
+      // retired name. Even an open writer keeps the same file. No state bytes
+      // are copied into the package or its backup.
+      const retired=join(stage,'state.json'), marker=join(tmp,'state-link.json');
+      const original=before && stat(state);
+      if (original) {
+        check(original.isFile() && original.nlink===1,'Unsafe host state');
+        writeFileSync(marker,linkRecord(stage,original),{mode:0o600,flag:'wx',flush:true});
+        linkSync(state,retired);
+      }
+      const staged=stat(stage);
+      try {
+        publish(stage,target,!!before);
+      } catch (error) {
+        // A helper could exit after the syscall. Resolve ambiguous completion
+        // from the directory identity before cleaning up either tree.
+        const live=stat(target);
+        if (live?.ino!==staged.ino || live.dev!==staged.dev) throw error;
+      }
+      try {
+        if (before) inspect(stage,before,true);
+        inspect(target,next,true);
+        const saved=stat(retired);
+        check(saved?.ino===original?.ino && saved?.dev===original?.dev,'Host state changed during switch');
+        if (original) {
+          const live=stat(state);
+          check(live?.ino===original.ino && live.dev===original.dev,'Host state changed during switch');
+        }
+      } catch (error) {
+        preserve=true;
+        // Once an online exchange is visible, the replacement may already
+        // own the writer. Never auto-start the old writer against its schema.
+        if (online) throw Error('ONLINE_EXCHANGE_NEEDS_ATTENTION',{cause:error});
+        publish(target,stage,!!before);
+        if (original && stat(retired)?.ino===original.ino) unlinkSync(retired);
+        check(active()===before,'Failed to verify restored release');
+        throw error;
+      }
+      if (before) {
+        preserve=true;
+        if (original) {unlinkSync(retired);unlinkSync(marker);}
+        // Keep opaque build outputs out of the new executable tree. Preserve
+        // the whole retired tree if the host populated its cache while live.
+        preserve=caches.some(key=>stat(join(stage,key)));
+      }
+    } finally {
+      if (!preserve) rmSync(tmp,{recursive:true,force:true});
+    }
+  },{online});
+  return report;
+}

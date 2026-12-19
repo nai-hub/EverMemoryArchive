@@ -1,17 +1,15 @@
-import {digest} from './runtime.mjs';
+import {planSchedule} from './plan-schedule.mjs';
+import {personalIntentions} from './cognition.mjs';
+import {canDeriveTurn,digest} from './runtime.mjs';
 import {createHmac,randomUUID as uid} from 'node:crypto';
 
 // Plan entries are authority, not a projection of intent text. Only a current
 // adjacent destination grants deterministic movement. Other goals are reminders.
-export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf}) {
-  db.exec(`CREATE TABLE IF NOT EXISTS intentions(
-    intentId TEXT PRIMARY KEY, personaId TEXT NOT NULL, permissionVersion INTEGER NOT NULL,
-    text TEXT NOT NULL, revision INTEGER NOT NULL, active INTEGER NOT NULL, receiptId TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS intent_scope(intentId TEXT PRIMARY KEY REFERENCES intentions,sessionId TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS plan_authority(receiptId TEXT PRIMARY KEY,binding TEXT NOT NULL);
+export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf,rootAvailable}) {
+  const intentions=personalIntentions(db);
+  db.exec(`CREATE TABLE IF NOT EXISTS plan_authority(receiptId TEXT PRIMARY KEY,binding TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS plan_receipts(receiptId TEXT PRIMARY KEY,itemId TEXT NOT NULL,revision INTEGER NOT NULL,
       sourceReceipt TEXT NOT NULL,status TEXT NOT NULL,eventId TEXT UNIQUE,UNIQUE(itemId,revision));
-    CREATE INDEX IF NOT EXISTS intent_owner ON intentions(personaId,active);
     CREATE TABLE IF NOT EXISTS calendars(personaId TEXT PRIMARY KEY,planId TEXT UNIQUE NOT NULL,revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS appointments(itemId TEXT PRIMARY KEY, planId TEXT NOT NULL REFERENCES calendars(planId),
       revision INTEGER NOT NULL, startAt INTEGER NOT NULL,endAt INTEGER NOT NULL, state TEXT NOT NULL,
@@ -20,14 +18,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     CREATE INDEX IF NOT EXISTS plan_due ON appointments(state,startAt);
     CREATE TABLE IF NOT EXISTS plan_outcomes(itemId TEXT REFERENCES appointments,revision INTEGER,
       activityId TEXT UNIQUE,actionReceipt TEXT UNIQUE,evidenceId TEXT UNIQUE,state TEXT NOT NULL,
-      sourceReceipt TEXT NOT NULL,PRIMARY KEY(itemId,revision));
-    CREATE TABLE IF NOT EXISTS reconsider(itemId TEXT PRIMARY KEY REFERENCES appointments,personaId TEXT NOT NULL,
-      parentTaskRef TEXT NOT NULL,deadline INTEGER NOT NULL,permissionVersion INTEGER NOT NULL,
-      runtimeGeneration INTEGER NOT NULL,untilTick INTEGER NOT NULL,outcome TEXT NOT NULL DEFAULT 'pending');
-    CREATE TABLE IF NOT EXISTS reminder_attempts(itemId TEXT PRIMARY KEY REFERENCES reconsider,attempts INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS due_dispatch(itemId TEXT REFERENCES appointments,revision INTEGER,
-      lease TEXT NOT NULL,untilMs INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,
-      PRIMARY KEY(itemId,revision));`);
+      sourceReceipt TEXT NOT NULL,PRIMARY KEY(itemId,revision));`);
   const get=(sql,...a)=>db.prepare(sql).get(...a);
   const run=(sql,...a)=>db.prepare(sql).run(...a);
   const rows=(sql,...a)=>db.prepare(sql).all(...a);
@@ -89,6 +80,21 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     if (result===false || typeof result?.then==='function') throw Error('PUBLICATION_FAILED');
     return {visible,eventIds:[eventId]};
   }
+  // Each edit has its own I06 command and receipt. Only the initial committed
+  // item can fund its I02 child, including for plans saved by older versions.
+  function reminderParent(itemId) {
+    return get(`SELECT t.* FROM facts f JOIN turns t USING(turnId,rootEventId)
+      WHERE f.streamId=? AND f.streamSeq=1 AND f.kind='plan.changed' AND f.schemaVersion=1`,itemId);
+  }
+  function reminderLimit(c,goal,startAt,itemId) {
+    const parent=itemId?reminderParent(itemId):get('SELECT * FROM turns WHERE turnId=? AND rootEventId=?',c.turnId,c.rootEventId);
+    if (!parent || parent.personaId!==c.personaId || !sameSession(c,parent.turnId) ||
+        !active(c).some(i=>i.intentId===goal.intentId && i.revision===goal.revision)) return 'STALE_VERSION';
+    // Only compare durations. Host and world epochs need not coincide and a
+    // frozen world never extends a host deadline. I02/I04 recheck at use.
+    if ((startAt-clock())*1000>=parent.rootDeadline-now()) return 'ROOT_DEADLINE';
+    if (!canDeriveTurn(db,parent) || (rootAvailable && !rootAvailable(parent.rootEventId))) return 'ROOT_LIMIT';
+  }
   function apply(c,call,target,receiptId) {
     const a=call.args;
     if (call.name==='viewPlan') return {visible:view(c,a.timeWindow)};
@@ -96,9 +102,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       const intentId=target.intentId??uid();
       const revision=(target.revision??0)+1;
       const keep=a.operation!=='withdraw';
-      if (a.operation==='create') run('INSERT INTO intentions VALUES(?,?,?,?,1,1,?)',intentId,c.personaId,c.permissionVersion,a.text,receiptId);
-      else run('UPDATE intentions SET text=?,active=?,revision=?,receiptId=? WHERE intentId=?',a.text??target.text,+keep,revision,receiptId,intentId);
-      if (a.operation==='create') run('INSERT INTO intent_scope VALUES(?,?)',intentId,c.sessionId??'');
+      intentions.save(c,{intentId,revision,keep,text:a.text,receiptId,operation:a.operation});
       return emit(c,receiptId,'intent.changed',{status:'committed',operation:a.operation,
         ...(keep?{text:a.text,intentRef:intentRef(c,{intentId,revision})}:{})},intentId,revision);
     }
@@ -108,6 +112,13 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     if (a.operation!=='cancel' && (w.startAt<clock() || get(`SELECT 1 FROM appointments WHERE planId=? AND itemId<>?
       AND state='scheduled' AND startAt<? AND endAt>? AND permissionVersion=? AND runtimeGeneration=?`,
       planId,itemId,w.endAt,w.startAt,c.permissionVersion,c.runtimeGeneration))) return {visible:{status:'rejected',reasonCode:'CONFLICT'}};
+    if (a.operation!=='cancel') {
+      const goal=target.itemId?JSON.parse(target.goal):target.goal;
+      if (goal.kind==='reminder') {
+        const reasonCode=reminderLimit(c,goal,w.startAt,target.itemId);
+        if (reasonCode) return {visible:{status:'rejected',reasonCode}};
+      }
+    }
     if (old) run('UPDATE calendars SET revision=revision+1 WHERE planId=?',planId);
     else run('INSERT INTO calendars VALUES(?,?,1)',c.personaId,planId);
     const revision=(target.revision??0)+1;
@@ -134,40 +145,19 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       source.rootEventId===a.rootEventId && result.receiptId===a.receiptId && result.outcome==='committed' &&
       result.visible.status==='scheduled';
   }
-  function due() {
-    return rows(`SELECT a.itemId,a.revision FROM appointments a LEFT JOIN due_dispatch d USING(itemId,revision)
-      WHERE a.state='scheduled' AND a.startAt<=? AND (d.state IS NULL OR (d.state IN ('leased','executing') AND d.untilMs<=?))
-      ORDER BY a.startAt,a.itemId LIMIT 32`,clock(),now());
-  }
-  function acquire({itemId,revision}) {
-    return tx(()=>{
-      const item=get("SELECT * FROM appointments WHERE itemId=? AND revision=? AND state='scheduled'",itemId,revision);
-      if (!item || item.startAt>clock()) return null;
-      const prev=get('SELECT * FROM due_dispatch WHERE itemId=? AND revision=?',itemId,revision);
-      const t=now();
-      if (prev && (!['leased','executing'].includes(prev.state)||prev.untilMs>t)) return null;
-      if (prev?.attempts>=3) {run("UPDATE due_dispatch SET state='NEEDS_ATTENTION' WHERE itemId=? AND revision=?",itemId,revision);return null;}
-      const lease=uid();
-      run(`INSERT INTO due_dispatch VALUES(?,?,?,?,1,'leased') ON CONFLICT(itemId,revision) DO UPDATE SET
-        state='leased',lease=excluded.lease,untilMs=excluded.untilMs,attempts=attempts+1`,itemId,revision,lease,t+3000);
-      return {itemId,revision,lease};
-    });
-  }
   function settle(grant,move) {
     const {itemId,revision,lease}=grant;
-    // Consume the grant even if publication later rolls back.
-    if (!tx(()=>run(`UPDATE due_dispatch SET state='executing' WHERE itemId=? AND revision=? AND lease=?
-      AND state='leased' AND untilMs>?`,itemId,revision,lease,now()).changes)) return 'stale';
+    if (!schedule.start(grant)) return 'stale';
     return tx(()=>{
       const a=get(`SELECT a.*,p.personaId,d.untilMs FROM appointments a JOIN calendars p USING(planId)
         JOIN due_dispatch d USING(itemId,revision) WHERE a.itemId=? AND a.revision=? AND d.lease=? AND d.state='executing' AND a.state='scheduled'`,itemId,revision,lease);
       if (!a || a.untilMs<=now() || clock()<a.startAt) return 'stale';
       if (!authorized(a)) {
-        run("UPDATE due_dispatch SET state='NEEDS_ATTENTION' WHERE itemId=? AND revision=?",itemId,revision);
+        schedule.finish(grant,'NEEDS_ATTENTION');
         return 'NEEDS_ATTENTION';
       }
       const p=person(a.personaId), goal=JSON.parse(a.goal);
-      let status='blocked', execution, movementEvidence;
+      let status='blocked', execution, movementEvidence, parent;
       if (clock()>=a.endAt) status='expired';
       else if (p?.enabled && p.permissionVersion===a.permissionVersion && p.runtimeGeneration===a.runtimeGeneration) {
         if (goal.kind==='move' && JSON.parse(p.tools).includes('move')) {
@@ -182,14 +172,17 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
             status='completed';
           }
         }
-        if (goal.kind==='reminder' && get('SELECT 1 FROM intentions WHERE intentId=? AND active=1 AND revision=?',goal.intentId,goal.revision)) status='due';
+        if (goal.kind==='reminder' && get('SELECT 1 FROM intentions WHERE intentId=? AND active=1 AND revision=?',goal.intentId,goal.revision)) {
+          parent=reminderParent(itemId);
+          if (parent?.personaId===a.personaId && sameSession(scopeOf(a.turnId),parent.turnId)) {
+            status=parent.rootDeadline>now()?'due':'expired';
+          }
+        }
       }
       if (now()>=a.untilMs) throw Error('EXPIRED_LEASE');
       run('INSERT INTO plan_outcomes VALUES(?,?,?,?,?,?,?)',itemId,revision,execution?.activityId??null,
         execution?.receiptId??null,movementEvidence??null,status,a.receiptId);
-      if (status==='due') run(`INSERT INTO reconsider(itemId,personaId,parentTaskRef,deadline,permissionVersion,runtimeGeneration,untilTick)
-        VALUES(?,?,?,?,?,?,?)`,itemId,a.personaId,a.turnId,now()+60000,a.permissionVersion,a.runtimeGeneration,a.endAt);
-      run("UPDATE due_dispatch SET state='acknowledged' WHERE itemId=? AND revision=?",itemId,revision);
+      schedule.finish(grant,status,parent,a);
       run('UPDATE appointments SET state=?,revision=revision+1 WHERE itemId=?',status,itemId);
       run('UPDATE calendars SET revision=revision+1 WHERE planId=?',a.planId);
       const receipt=uid();
@@ -207,9 +200,12 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     const source=scopeOf?.(parentTaskRef);
     if (!source) return null;
     const r=get(`SELECT a.goal,pr.receiptId dueReceipt FROM reconsider r JOIN appointments a USING(itemId)
+      JOIN facts f ON f.streamId=a.itemId AND f.streamSeq=1 AND f.kind='plan.changed' AND f.schemaVersion=1
+      JOIN turns t ON t.turnId=r.parentTaskRef AND t.turnId=f.turnId AND t.rootEventId=f.rootEventId AND t.personaId=r.personaId
       JOIN plan_receipts pr ON pr.itemId=r.itemId AND pr.status='due'
       WHERE r.itemId=? AND r.personaId=? AND r.parentTaskRef=? AND r.untilTick>?
-      AND a.state='due' AND r.outcome IN ('pending','queued')`,itemId,personaId,parentTaskRef,clock());
+      AND a.state='due' AND r.outcome IN ('pending','queued') AND min(t.rootDeadline,r.deadline)>?`,
+      itemId,personaId,parentTaskRef,clock(),now());
     if (!r) return null;
     const goal=JSON.parse(r.goal);
     const intent=active({...source,personaId,permissionVersion:person(personaId)?.permissionVersion})
@@ -217,8 +213,13 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     return intent && {intentReceipt:intent.receiptId,dueReceipt:r.dueReceipt};
   }
   function reminderDelivery(target,personaId) {
-    const state=receiptId=>get(`SELECT o.state FROM facts f JOIN outbox o USING(eventId)
-      WHERE f.receiptId=? AND o.consumerId='personal' AND o.recipientRef=? AND o.purpose='memory'`,receiptId,personaId)?.state;
+    const permission=person(personaId)?.permissionVersion;
+    const state=receiptId=>get(`SELECT CASE WHEN o.state='confirmed' AND
+        (i.commitRef IS NULL OR i.filtered<>0 OR i.cursor<>f.seq OR o.permissionVersion IS NOT ?)
+        THEN 'NEEDS_ATTENTION' ELSE o.state END AS state
+      FROM facts f JOIN outbox o USING(eventId) LEFT JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
+      WHERE f.receiptId=? AND o.consumerId='personal' AND o.recipientRef=? AND o.purpose='memory'`,
+      permission??null,receiptId,personaId)?.state;
     const states=[state(target.intentReceipt),state(target.dueReceipt)];
     if (states.includes(undefined) || states.includes('NEEDS_ATTENTION')) return 'NEEDS_ATTENTION';
     return states.every(s=>s==='confirmed') ? 'confirmed' : 'pending';
@@ -227,50 +228,6 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     const target=reminderTarget(itemId,personaId,parentTaskRef);
     return !!target && reminderDelivery(target,personaId)==='confirmed';
   }
-  function remind(runtime) {
-    const pending=rows("SELECT * FROM reconsider WHERE outcome='pending' ORDER BY rowid LIMIT 32");
-    let attempted=0;
-    for (const r of pending) {
-      const target=reminderTarget(r.itemId,r.personaId,r.parentTaskRef);
-      if (target) {
-        const delivery=reminderDelivery(target,r.personaId);
-        if (delivery==='pending') continue;
-        if (delivery==='NEEDS_ATTENTION') {
-          tx(()=>run("UPDATE reconsider SET outcome='NEEDS_ATTENTION' WHERE itemId=? AND outcome='pending'",r.itemId));
-          continue;
-        }
-      }
-      // Persist the attempt before offering a wake. A lost ACK reuses the same source.
-      const attempt=tx(()=>{
-        if (!get("SELECT 1 FROM reconsider WHERE itemId=? AND outcome='pending'",r.itemId)) return;
-        const n=get('SELECT attempts FROM reminder_attempts WHERE itemId=?',r.itemId)?.attempts??0;
-        if (n>=3) {
-          run("UPDATE reconsider SET outcome='NEEDS_ATTENTION' WHERE itemId=?",r.itemId);
-          return;
-        }
-        run(`INSERT INTO reminder_attempts VALUES(?,1) ON CONFLICT(itemId) DO UPDATE SET attempts=attempts+1`,r.itemId);
-        return n+1;
-      });
-      if (!attempt) continue;
-      attempted++;
-      let outcome='expired';
-      try {
-        const p=person(r.personaId);
-        if (p?.enabled && p.permissionVersion===r.permissionVersion && p.runtimeGeneration===r.runtimeGeneration &&
-            now()<r.deadline && validReminder(r.itemId,r.personaId,r.parentTaskRef)) {
-          const wakeId=runtime.signal({personaId:r.personaId,sourceId:`reminder:${r.itemId}`,contentRef:'plan-due',
-            deadline:r.deadline,parentTaskRef:r.parentTaskRef,reminder:{itemId:r.itemId,permissionVersion:r.permissionVersion,
-              runtimeGeneration:r.runtimeGeneration}});
-          if (wakeId) {
-            const ack=runtime.consume(wakeId);
-            if (!runtime.confirm(ack)) throw Error('UNCONFIRMED_WAKE');
-            outcome=ack.outcome;
-          }
-        }
-      } catch { outcome=attempt===3?'NEEDS_ATTENTION':'pending'; }
-      tx(()=>run("UPDATE reconsider SET outcome=? WHERE itemId=? AND outcome='pending'",outcome,r.itemId));
-    }
-    return attempted;
-  }
-  return {view,resolve,apply,due,acquire,settle,remind,validReminder};
+  const schedule=planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarget,reminderDelivery,validReminder});
+  return {view,resolve,apply,repairSchedule:schedule.repairSchedule,due:schedule.due,acquire:schedule.acquire,settle,remind:schedule.remind,validReminder};
 }

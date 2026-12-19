@@ -1,0 +1,359 @@
+import {cleanupLedger,turnJobs} from './cleanup.mjs';
+import {turnControl} from './turn-control.mjs';
+import {randomUUID} from 'node:crypto';
+import {openCore} from './core.mjs';
+import {openStore} from './store.mjs';
+import {penguinPolicy} from './gate.mjs';
+import {digest,id} from './runtime.mjs';
+import {companionQQ} from './town-qq.mjs';
+import {budgetFields} from './town-budget.mjs';
+import {channelAdmin} from './town-admin.mjs';
+import {isChat} from './town-models.mjs';
+import {townWorld} from './town-world.mjs';
+import {townChannels} from './town-channels.mjs';
+import {townRoom} from './town-room.mjs';
+import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
+
+const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
+  profile:['id','name','address','avatar'],session:['id'],message:['room','text','mention'],
+  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[]};
+const allowQQGroups=false;
+const seconds=t=>Math.floor(t/1000);
+const reply=(status,body)=>({status,headers:{'cache-control':'no-store, private'},body});
+const statuses={CHANNEL_PASSWORD:422,FORBIDDEN:403,NOT_FOUND:404,INVALID_ARGUMENT:400,STALE_VERSION:409,CONFLICT:409,
+  NOT_AVAILABLE:404,CAPABILITY_UNAVAILABLE:503,LIMIT:429,NEEDS_ATTENTION:503};
+const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
+
+// Only the host supplies scope, model and channel ports. One installation
+// owns one shared world. HTTP fields are never authority, clocks or leases.
+export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
+  clock=Date.now,worldClock,automatic=true,adapters,companion,connections,authorized,viewer='owner'}) {
+  requireThat(typeof authorized==='function' && ['owner','member','guest','ops'].includes(viewer));
+  requireThat(worldClock===undefined || (!automatic && typeof worldClock==='function'));
+  const store=openStore({file,projectId,worldInstanceId,clock});
+  const {db,now}=store;
+  const tx=fn=>db.isTransaction?fn(db):store.tx(fn);
+  const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
+  const tick=()=>one('SELECT tick FROM world_clock').tick;
+  let closing=false,working,stopping,timer,fault=false,identity,room,channels,geography,core,admin;
+  let models,turns,cleanup;
+  const active=()=>!closing && authorized({projectId,worldInstanceId,viewer})===true;
+  const usable=({blocking,quarantined})=>blocking===0 && quarantined===0;
+  const available=persona=>!!sdk && typeof generate==='function' && !fault && usable(core.stats()) &&
+    (persona?!!models.choice(persona,true)?.thinking.includes(identity.person(persona).thinking):models.available());
+  function authority(c) {
+    if (!active() || !identity.person(c.personaId) || !turns.current(c.turnId)) return false;
+    if (channels.owns(c.turnId)) return channels.authorize(c);
+    if (c.contentRef==='plan-due') return !!core.scopeOf(c.turnId)?.reminderId;
+    if (c.sessionId) return room.sourceOk(c,room.source(c.turnId));
+    return c.contentRef==='initiative' || c.contentRef?.startsWith('social:');
+  }
+  function finish(c,result) {
+    if (channels.owns(c.turnId)) {
+      if (result.outcome==='completed' && result.reply) channels.reply(c,result.reply);
+    } else room.finish(c,result);
+  }
+  const boot=clock();
+  try {
+    // Upgrade all kernel and workshop schemas in one writer transaction.
+    // Channel binding owns its own lock and runs only after a successful commit.
+    store.tx(()=>{
+      cleanup=cleanupLedger(db);
+      const shared={db,tx,now,worldInstanceId,cleanup};
+      const conversation=Object.fromEntries(['supports','definitions','execute','valid','lookup','browse'].map(key=>[key,(...args)=>room.port[key](...args)]));
+      core=openCore({store:{...store,tx},projectId,worldInstanceId,policy:penguinPolicy,authority,onFinish:finish,selectModel:c=>models.select(c),
+        conversation,spendingLimits:c=>identity.budgets.limits(c),recordQuote:(...args)=>identity.budgets.quote(...args),admit:(...args)=>identity.admit(...args),accepted:c=>channels.owns(c.turnId)?core.received(c,channels.resolve(c).text):room.seen(c)});
+      db.exec(`CREATE TABLE IF NOT EXISTS town_commands(requestId TEXT PRIMARY KEY,digest TEXT NOT NULL,version INTEGER NOT NULL,
+        kind TEXT NOT NULL,receipt TEXT UNIQUE NOT NULL,result TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS town_revision(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL) STRICT;
+        INSERT OR IGNORE INTO town_revision VALUES(1,0)`);
+      turns=turnControl(db,cleanup);
+      geography=townWorld(shared);
+      identity=townIdentity({...shared,core,geography,turns,entries});
+      models=identity.models;
+      if (connections) admin=channelAdmin(db,requireThat);
+      if (companion?.access && viewer==='owner') {
+        const qq=companionQQ({...companion,now:clock,receive:event=>{
+          requireThat(active(),'FORBIDDEN');return channels.receive('qq',event);
+        },content:e=>{
+          requireThat(room.grant({...e,phase:'send'}) && one(`SELECT 1 FROM town_channel_outbox WHERE deliveryKey=? AND
+            status='SENDING' AND claimed=1 AND operation='share' AND json_extract(envelope,'$.contentRef')=?`,e.deliveryKey,e.contentRef),'FORBIDDEN');
+          return one('SELECT body FROM town_drafts WHERE content=? AND turnId=? AND author=?',e.contentRef,e.turnId,e.personaId)?.body;
+        }});
+        adapters={...adapters,qq};
+      }
+      channels=townChannels({...shared,active,adapters,allowQQGroups,grant:e=>room.grant(e),incoming:({text:body,...signal})=>{
+        requireThat(text(body,1024) && active() && identity.person(signal.personaId),'FORBIDDEN');
+        return core.incoming(core.signal(signal));
+      }});
+      db.exec(`CREATE TRIGGER IF NOT EXISTS town_authorization_version AFTER UPDATE OF permissionVersion,runtimeGeneration,enabled ON people
+        BEGIN UPDATE town_revision SET version=version+1; END;
+        CREATE TRIGGER IF NOT EXISTS town_connection_version AFTER UPDATE OF status ON town_channel_links
+        WHEN OLD.action IS NOT NULL AND NEW.action IS NULL
+        BEGIN UPDATE town_revision SET version=version+1; END;`);
+      room=townRoom({...shared,core,turns,identity,channels,active,available,changed:()=>bumpVersion()});
+      if (!one('SELECT 1 FROM world_seed')) {
+        requireThat(!one('SELECT 1 FROM people') && !one('SELECT 1 FROM town_commands'),'NEEDS_ATTENTION');
+        core.advance(worldClock ? worldClock() : seconds(now()));
+        core.seed({...world,actors:[]});
+      }
+      requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
+        LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
+    });
+    connections?.bind?.(db);
+  } catch (e) {store.close();throw e;}
+  const bumpVersion=()=>run('UPDATE town_revision SET version=version+1');
+  const version=()=>one('SELECT version FROM town_revision').version;
+  // Replies and moments can arrive without an owner command. Invalidate
+  // paginated growth reads without disrupting unrelated editing drafts.
+  const growthVersion=()=>version()+one(`SELECT coalesce((SELECT max(seq) FROM town_messages),0)
+    +coalesce((SELECT max(seq) FROM town_moments),0) n`).n;
+  const member=()=>viewer==='owner'||viewer==='member';
+  function state() {
+    const ms=clock(),time=tick();
+    const base={version:version(),fault,available:available(),unknown:core.stats().unknown,
+      world:emptyWorld(time),messages:[],people:[],moments:[],more:false};
+    if (viewer==='owner' || viewer==='ops') {
+      base.attention=one(`SELECT (SELECT count(*) FROM native_calls WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM world_agent_calls WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM cleanup_failures WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM joint_activities WHERE stage='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM environment_advance WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM social_expiry_failures WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM world_expiry_failures WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM mat_activities WHERE status='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM due_dispatch WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM reconsider WHERE outcome='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM outbox WHERE state='NEEDS_ATTENTION') n`).n;
+    }
+    if (viewer==='ops') return {tick:time,fault,attention:base.attention,unknown:base.unknown,available:base.available};
+    if (!member()) return {tick:time};
+    const actors=all('SELECT t.* FROM town_people t JOIN people p ON p.personaId=t.id WHERE p.enabled=1 ORDER BY t.rowid');
+    const pub=room.history('public',0,viewer==='member');
+    if (viewer==='member') return {messages:pub.messages,more:pub.more,people:actors.map(({id,name,avatar})=>({id,name,avatar}))};
+    const people=actors.map(p=>({...identity.view(p,ms),external:channels.sessions(p.id).map(s=>({...s,at:seconds(s.at)})),
+      channels:channels.view(p.id).map(v=>{
+        const {qr,...safe}=v;
+        return {...(admin?safe:v),...connections?.view(p.id,v.channel),
+          deliveries:v.deliveries.map(d=>({...d,at:seconds(d.at)}))};
+      })}));
+    const map=people.length?geography.view(people[0].id,true):emptyWorld(time);
+    const histories=[pub,...people.map(p=>room.history(p.session))];
+    const shared=identity.budgets.shared(ms);
+    if (admin) base.channelAdmin=admin.status();
+    return {...base,growthVersion:growthVersion(),people,shared,cards,models:models.view(),card:{name:card.name,profile:card.summary},world:map,
+      messages:histories.flatMap(h=>h.messages).sort((a,b)=>a.seq-b.seq),
+      ...room.feed(),moreMessages:histories.some(h=>h.more)};
+  }
+  function clearOldPreviews() {
+    const t=now();
+    cleanup('preview',t,`SELECT requestId source,rowid priority FROM town_commands WHERE kind='train'
+      AND json_extract(result,'$.training')!='' AND NOT EXISTS(SELECT 1 FROM town_training
+        WHERE token=json_extract(town_commands.result,'$.training') AND expires>?)`,[t],
+      key=>run("UPDATE town_commands SET result='{}' WHERE requestId=?",key));
+  }
+  function mutate(path,b,proof) {
+    requireThat(viewer==='owner','FORBIDDEN');
+    requireThat(b && Object.getPrototypeOf(b)===Object.prototype && typeof b.requestId==='string' && /^[\w-]{8,64}$/.test(b.requestId) &&
+      Number.isSafeInteger(b.version) && b.version>=0 && (path==='build'||path==='connection' && b.remove===false ||exact(b,['version','requestId',...commands[path]]) ||
+        path==='settings' && exact(b,['version','requestId',...commands.settings,'chatModel','lifeModel'])));
+    const payload=[worldInstanceId,viewer,path,b];
+    const hash=proof?proof.fingerprint(payload):digest(payload),prev=one('SELECT * FROM town_commands WHERE requestId=?',b.requestId);
+    if (prev) {
+      requireThat(prev.digest===hash,'CONFLICT');
+      if (path==='train') requireThat(!identity.person(b.id) && (identity.training(b.id)?.token??'')===JSON.parse(prev.result).training,'STALE_VERSION');
+      return {receiptId:prev.receipt,...JSON.parse(prev.result)};
+    }
+    requireThat(b.version===version(),'STALE_VERSION');
+    if (['profile','session','settings','budget','connection','channel'].includes(path)) {
+      const subject=path==='channel'?b.personaId:b.id;
+      requireThat(id(subject) && one('SELECT 1 FROM people WHERE enabled=1 AND personaId=?',subject),'NOT_AVAILABLE');
+    }
+    let receiptId=randomUUID(),result={};
+    switch(path) {
+      case 'train': result=identity.train(b);break;
+      case 'create': case 'profile': identity.save(path,b);break;
+      case 'session': identity.session(b.id);break;
+      case 'message': room.message(b);break;
+      case 'build':
+        requireThat(text(b.name,32) && (b.pages===undefined || Array.isArray(b.pages) && b.pages.length<=20 && b.pages.every(x=>text(x,500))) &&
+          (b.portions===undefined || b.portions<=100) && !!one('SELECT 1 FROM town_people'));
+        receiptId=geography.build(b).receiptId;break;
+      case 'settings': identity.configure(b);break;
+      case 'budget': identity.must(b.id);identity.budgets.configure(b);break;
+      case 'connection': {
+        requireThat(proof && connections,'FORBIDDEN');
+        const {version,requestId,...config}=b;
+        requireThat(['qq','bilibili'].includes(b.channel));
+        const link=one('SELECT status,action FROM town_channel_links WHERE personaId=? AND channel=? AND world=?',b.id,b.channel,worldInstanceId);
+        requireThat(!link || link.status==='DISCONNECTED' && !link.action,'CONFLICT');
+        connections.configure(config);
+        break;
+      }
+      case 'channel':
+        identity.must(b.personaId);
+        channels.configure(b);
+        if (b.action!=='check') turns.invalidate(b.personaId);
+        break;
+    }
+    if (path!=='train') bumpVersion();
+    if (path==='create'||path==='train') clearOldPreviews();
+    run('INSERT INTO town_commands VALUES(?,?,?,?,?,?)',b.requestId,hash,version(),path,receiptId,JSON.stringify(result));
+    return {receiptId,...result,fresh:true};
+  }
+  async function handle({method,path,headers={},body:b,query={}}) {
+    try {
+      // Penguin authenticates the user and checks project access before dispatch.
+      const site=headers['sec-fetch-site'];
+      requireThat(!Object.keys(query).length && [undefined,'none','same-origin'].includes(site) && active(),'FORBIDDEN');
+      if (method==='POST') requireThat(/^application\/json(?:\s*;|$)/i.test(headers['content-type']),'FORBIDDEN');
+      requireThat(typeof path==='string' && path.startsWith('/town/'),'NOT_FOUND');
+      const op=path.slice(6);
+      if (op==='state' && method==='GET') {
+        if (viewer==='owner' && refreshModels) {
+          const records=await refreshModels();
+          requireThat(active(),'FORBIDDEN');
+          if (records) models.update(records);
+        }
+        return reply(200,tx(state));
+      }
+      requireThat(method==='POST','NOT_FOUND');
+      if (op==='growth' || op==='ledger') {
+        requireThat(viewer==='owner','FORBIDDEN');
+        requireThat(exact(b,op==='growth'?['id','tab','before','version']:['id','version','kind','model','from','to','before']) && Number.isSafeInteger(b.version) &&
+          Number.isSafeInteger(b.before) && b.before>=0 && (op==='ledger' || ['profile','memory','plans','diary','memos','growth','relations'].includes(b.tab)));
+        return reply(200,tx(()=>{
+          requireThat(active(),'FORBIDDEN');
+          identity.must(b.id);requireThat(one('SELECT 1 FROM people WHERE personaId=? AND enabled=1',b.id),'NOT_AVAILABLE');
+          requireThat(b.version===(op==='growth'?growthVersion():version()),'STALE_VERSION');
+          return op==='growth'?room.growth(b):identity.budgets.ledger(b);
+        }));
+      }
+      if (admin && ['qr','connection','channel'].includes(op)) {
+        requireThat(viewer==='owner','FORBIDDEN');
+        requireThat(b && Object.getPrototypeOf(b)===Object.prototype && Number.isSafeInteger(b.version));
+        const {adminCode,...command}=b;
+        const proof=await admin.authenticate(adminCode,op!=='qr');
+        try {
+          requireThat(active(),'FORBIDDEN');
+          if (op==='qr') return reply(200,tx(()=>{
+            requireThat(exact(command,['id','version']));requireThat(command.version===version(),'STALE_VERSION');
+            proof.verify();identity.must(command.id);
+            requireThat(one('SELECT 1 FROM people WHERE personaId=? AND enabled=1',command.id),'NOT_AVAILABLE');
+            const {qr,issue}=channels.view(command.id).find(v=>v.channel==='bilibili');
+            return {...(qr && {qr}),...(issue && {issue})};
+          }));
+          let outcome;
+          try {outcome=tx(()=>{proof.verify();return mutate(op,command,proof);});}
+          finally {if (op==='connection') connections.settle?.();}
+          const {fresh,...result}=outcome;
+          requireThat(active(),'FORBIDDEN');
+          if (automatic && fresh && op==='channel') setImmediate(()=>pulse(false));
+          return reply(200,{...tx(state),...result});
+        } finally {proof.dispose();}
+      }
+      if (op==='export') {
+        requireThat(viewer==='owner','FORBIDDEN');
+        requireThat(exact(b,['version']) && Number.isSafeInteger(b.version));
+        const data=tx(()=>{
+          requireThat(b.version===version(),'STALE_VERSION');
+          return {format:'ema-personal-v1',version:b.version,...room.personalExport()};
+        });
+        requireThat(active(),'FORBIDDEN');
+        return reply(200,data);
+      }
+      if (op==='external') {
+        requireThat(viewer==='owner' && exact(b,['id','sessionId']) && id(b.id) && id(b.sessionId),'FORBIDDEN');
+        return reply(200,tx(()=>({messages:channels.history(b.id,b.sessionId).map(m=>({...m,at:seconds(m.at)}))})));
+      }
+      if (op==='history'||op==='feed') {
+        requireThat(exact(b,op==='history'?['room','before']:['before']) && Number.isSafeInteger(b.before) && b.before>=0);
+        requireThat(viewer==='owner'||member() && b.room==='public','FORBIDDEN');
+        return reply(200,tx(()=>op==='history'?room.history(b.room,b.before,viewer==='member'):room.feed(b.before)));
+      }
+      requireThat(Object.hasOwn(commands,op),'NOT_FOUND');
+      const {fresh,...result}=tx(()=>{requireThat(active(),'FORBIDDEN');return mutate(op,b);});
+      if (automatic && fresh && ['message','channel'].includes(op)) setImmediate(()=>pulse(false));
+      requireThat(active(),'FORBIDDEN');
+      return reply(200,op==='train'?result:{...tx(state),...result});
+    } catch(e) {
+      const error=Object.hasOwn(statuses,e.message)?e.message:'NEEDS_ATTENTION';
+      return reply(statuses[error],{error});
+    }
+  }
+  function resolve(c) {
+    requireThat(authority(c),'FORBIDDEN');
+    const model=models.select(c);
+    requireThat(model,'CAPABILITY_UNAVAILABLE');
+    if (isChat(c)) {
+      const thinking=identity.person(c.personaId).thinking;
+      requireThat(model.thinking.includes(thinking),'CAPABILITY_UNAVAILABLE');
+      return {...(channels.owns(c.turnId)?channels.resolve(c):room.resolve(c)),thinking,model};
+    }
+    const text=c.contentRef==='plan-due'?'你曾安排的提醒到期了，可查看自己的计划。':c.contentRef.startsWith('social:')?
+      '刚有你实际感知到的现场变化。是否回应由你决定。':'一段空闲时间。你可以继续生活或什么都不做。';
+    return {text,background:true,thinking:model.thinking[0],model};
+  }
+  function next(t,autonomy) {
+    identity.expireTraining(t);
+    clearOldPreviews();
+    room.expireInputs(t);
+    turns.expire(t);
+    if (turns.retire(t)===32) return;
+    if (!allowQQGroups) {
+      const stale=all(`SELECT t.turnId FROM turns t JOIN town_channel_inbox i ON i.turnId=t.turnId
+        WHERE t.state IN ('queued','running') AND i.world=? AND i.channel='qq'
+        AND json_extract(i.envelope,'$.scope')='group'
+        AND NOT EXISTS(SELECT 1 FROM cleanup_failures f WHERE f.job IN ${turnJobs} AND f.source=t.turnId
+          AND (f.state='NEEDS_ATTENTION' OR f.retryAt>?)) ORDER BY t.rowid LIMIT 32`,worldInstanceId,t);
+      turns.reject(stale.map(r=>r.turnId),t);
+      if (stale.length===32) return;
+    }
+    if (!active() || !available() || one("SELECT 1 FROM turns WHERE state='running' AND expiresAt>?",t)) return;
+    const queued=one(`SELECT t.turnId,t.personaId FROM turns t JOIN stimuli s USING(wakeId) WHERE t.state='queued' AND t.expiresAt>?
+      AND NOT EXISTS(SELECT 1 FROM turns other WHERE other.personaId=t.personaId AND other.state='running')
+      AND NOT EXISTS(SELECT 1 FROM cleanup_failures f WHERE f.job IN ${turnJobs} AND f.source=t.turnId
+        AND (f.state='NEEDS_ATTENTION' OR f.retryAt>?))
+      AND s.confirmed=1 AND (? OR s.contentRef NOT IN ('initiative','plan-due') AND s.contentRef NOT LIKE 'social:%')
+      ORDER BY t.rowid LIMIT 1`,t,t,+autonomy);
+    if (queued) return queued;
+    const offered=room.offer(t);
+    if (offered) return one('SELECT personaId,turnId FROM turns WHERE turnId=?',offered);
+    if (!autonomy || t<boot+30000) return;
+    const who=one(`SELECT id,nextAt FROM town_people t JOIN people p ON t.id=p.personaId WHERE leisure>0 AND attempts>0
+      AND p.enabled=1 AND NOT EXISTS(SELECT 1 FROM turns WHERE personaId=t.id AND state='running') AND nextAt<=? AND NOT EXISTS(SELECT 1 FROM town_budget b WHERE b.persona=t.id AND (b.enabled=0 OR b.monthCalls=0 OR b.monthLeisure=0)) AND NOT EXISTS(SELECT 1 FROM mat_activities WHERE personaId=t.id AND status='active' AND action='sleep')
+      ORDER BY nextAt,id LIMIT 1`,t);
+    if (!who) return;
+    const wake=core.signal({personaId:who.id,sourceId:`life:${who.nextAt}`,contentRef:'initiative',deadline:t+90000});
+    identity.deferIdle(who.id,who.nextAt,t+1800000);
+    return {personaId:who.id,turnId:core.incoming(wake)};
+  }
+  async function work(autonomy) {
+    if (!active() || viewer!=='owner') return;
+    core.recover();
+    core.reconcile();
+    if (adapters) await channels.tick();
+    if (!active()) return;
+    if (core.advance(worldClock ? worldClock() : Math.max(tick(),seconds(now()))).pending) return;
+    core.drain();
+    if (autonomy && now()>=boot+30000) core.dispatchSocialWakes();
+    const turn=tx(()=>next(now(),autonomy));
+    if (!turn) return;
+    const result=await core.run(turn.personaId,{sdk,generate,resolve,expectedTurn:turn.turnId});
+    core.drain();
+    return result.outcome;
+  }
+  function pulse(autonomy=true) {
+    if (closing || working) return working;
+    working=work(autonomy).then(outcome=>{fault=false;return outcome;},()=>{fault=true;return 'NEEDS_ATTENTION';}).finally(()=>{working=null;});
+    return working;
+  }
+  if (automatic && viewer==='owner') timer=setInterval(()=>pulse(),5000).unref();
+  function close() {
+    closing=true;clearInterval(timer);
+    return stopping??=Promise.resolve(working).finally(async()=>{
+      try {await adapters?.bilibili?.close?.();} finally {core.close();}
+    });
+  }
+  return {handle,close,pulse,...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};
+}

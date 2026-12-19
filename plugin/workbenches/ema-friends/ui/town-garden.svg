@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" role="img" aria-label="花园里的春日小径">
+  <defs>
+    <g id="daisy"><path fill="currentColor" d="M0-10C-27-48 27-48 0-10C28-49 53-2 10-4C56 4 23 42 6 9C30 50-30 50-6 9C-23 42-56 4-10-4C-53-2-28-49 0-10"/><circle r="9" fill="#f7b04b"/></g>
+    <g id="sprig"><path stroke="#396457" stroke-width="4" fill="none" d="M0 0Q-7-70 16-132"/><path fill="#72a068" d="M1-23q48-5 58-54Q11-73 1-23M4-57q-52-6-59-49Q-8-103 4-57"/><use href="#daisy" x="16" y="-132"/></g>
+  </defs>
+  <path fill="#badecb" d="M0 0h720v360H0z"/>
+  <circle cx="418" cy="85" r="54" fill="#fff5bd"/>
+  <path fill="#7fb090" d="M0 80q133-52 240 21 49-21 133 33 145-108 347-62v288H0z"/>
+  <path fill="#acc774" d="M0 170Q373 96 720 165v195H0Z"/>
+  <path fill="#ffe3a6" d="M414 133q-159 32-42 68t-190 159h302q80-95-76-153t23-74z"/>
+  <path fill="#508066" d="M0 115q179 0 257 245H0zm720 43q-177 15-242 202h242z"/>
+  <use href="#sprig" transform="translate(60 271) rotate(-8)" color="#fff6dc"/>
+  <use href="#sprig" transform="translate(143 306) rotate(5)" color="#f9ada7"/>
+  <use href="#sprig" transform="translate(175 362) rotate(20) scale(.84)" color="#fff3d2"/>
+  <use href="#sprig" transform="translate(67 413) scale(1.2)" color="#ffd56e"/>
+  <use href="#sprig" transform="translate(529 370) rotate(-7) scale(.78)" color="#ffc2be"/>
+  <use href="#sprig" transform="translate(628 338) rotate(-11)" color="#fff8dd"/>
+  <use href="#sprig" transform="translate(652 365) rotate(9) scale(1.43)" color="#ffac83"/>
+  <use href="#daisy" transform="translate(254 180) scale(.33)" color="#fff8dd"/>
+  <use href="#daisy" transform="translate(514 170) scale(.37)" color="#fff8dd"/>
+</svg>

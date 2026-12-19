@@ -38,6 +38,9 @@ function perception(d, at) {
   const base = {status:d.status, observedAt:at, scope:'local'};
   if (d.status === 'observed') {
     requireEvidence(text(d.place?.name));
+    // Darkness does not establish a new empty-room claim.
+    if (d.visibility === 'limited') return {category:'direct',
+      description:{...base,place:d.place.name,visibility:'limited'}};
     const items = names(d.items);
     return {category:'direct', description:{...base, place:d.place.name, items,
       inventory:names(d.inventory), destinations:names(d.destinations)},
@@ -685,4 +688,29 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
 
   const microDream = () => ({status:'disabled'});
   return Object.freeze({ingest,context,recall,microDream,recordRelation,clarifyRelation,relationView});
+}
+
+// I06. The caller supplies the current, already resolved temporary reference.
+// Save in the command transaction so a failed publication also rolls this back.
+export function personalIntentions(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS intentions(
+    intentId TEXT PRIMARY KEY, personaId TEXT NOT NULL, permissionVersion INTEGER NOT NULL,
+    text TEXT NOT NULL, revision INTEGER NOT NULL, active INTEGER NOT NULL, receiptId TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS intent_scope(intentId TEXT PRIMARY KEY REFERENCES intentions,sessionId TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS intent_owner ON intentions(personaId,active)`);
+  function save(c,{intentId,revision,keep,text,receiptId,operation}) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    if (operation==='create' && revision===1 && keep) {
+      db.prepare('INSERT INTO intentions VALUES(?,?,?,?,1,1,?)').run(intentId,c.personaId,c.permissionVersion,text,receiptId);
+      db.prepare('INSERT INTO intent_scope VALUES(?,?)').run(intentId,c.sessionId??'');
+      return;
+    }
+    if (operation!==(keep?'revise':'withdraw') || !db.prepare(`UPDATE intentions
+      SET text=coalesce(?,text),active=?,revision=?,receiptId=? WHERE intentId=? AND revision=? AND active=1
+      AND personaId=? AND permissionVersion=? AND EXISTS(SELECT 1 FROM intent_scope WHERE intentId=? AND sessionId=?)`)
+      .run(text??null,+keep,revision,receiptId,intentId,revision-1,c.personaId,c.permissionVersion,intentId,c.sessionId??'').changes) {
+      throw Error('STALE_VERSION');
+    }
+  }
+  return Object.freeze({save});
 }

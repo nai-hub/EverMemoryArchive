@@ -5,43 +5,59 @@ import {tmpdir,homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 const folder=join(readFileSync(new URL('../dist/friends-build.txt',import.meta.url),'utf8').trim(),'package/workbenches/ema-friends');
-const {openSolo}=await import(join(folder,'lib/engine/solo.mjs'));
+import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
-export async function preview() {
-  const dir=mkdtempSync(join(tmpdir(),'friends-ui-')),pair=randomUUID();
-  const read=name=>JSON.parse(readFileSync(join(folder,`lib/${name}.json`)));
+const {openTown}=await import(join(folder,'lib-v052/engine/town.mjs'));
+const {characterCards}=await import(join(folder,'lib-v052/cards.mjs'));
+const {avatar}=await import(join(folder,'lib-v052/engine/town-identity.mjs'));
+const {originalModel}=await import(join(folder,'lib-v052/engine/town-models.mjs'));
+const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',modelId:'deepseek-v4-pro',inputPrice:250000,outputPrice:500000}];
+const plugin=await import(join(folder,'lib-v052/vendor/companion/qqbot.mjs'));
+const {companionBilibili}=await import(join(folder,'lib-v052/engine/town-bilibili.mjs'));
+const {hostConnections}=await import(join(folder,'lib-v052/engine/town-connections.mjs'));
+export async function preview({town=false}={}) {
+  const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
+  // The packaged host persists and validates fixture settings in the temp
+  // directory. No platform transport or browser adapter is attached.
+  const offline=()=>{throw Error('offline preview');};
+  const worldInstanceId='seaside-town-1';
+  const host=town && hostConnections({folder:dir,worldInstanceId,plugin,fetchImpl:offline,webSocketFactory:offline});
+  const access=town?{connections:host.connections,companion:{plugin,access:host.access},
+    adapters:{bilibili:companionBilibili({folder:dir,worldInstanceId,connections:host.connections,loginSessionFactory:offline,feedBrowser:offline})},authorized:()=>true,models,cards:characterCards(null,avatar)}:{pair:randomUUID()};
+  const ui=town?folder:join(import.meta.dirname,'../plugin/workbenches/ema-friends');
+  const read=name=>JSON.parse(readFileSync(join(folder,`lib-v052/${name}.json`)));
   let count=0;
-  const api=openSolo({projectId:'preview',file:join(dir,'solo.sqlite'),card:read('atori'),world:read('seaside'),sdk,pair,
+  const api=(town?openTown:openSolo)({projectId:'preview',file:join(dir,town?'town.sqlite':'solo.sqlite'),card:read('atori'),world:read('seaside'),sdk,...access,
     generate:async ({wire,permit})=>{
       if (!permit(Buffer.byteLength(wire))) throw Error('DENIED');
       const scene=JSON.parse(JSON.parse(wire).systemPrompt.split('\n').at(-1)).scene;
       const itemRef=scene.items.find(i=>i.uses?.includes('read'))?.itemRef;
-      const record=count++===0?sdk.toolCall({name:'read',arguments:JSON.stringify({itemRef}),toolCallId:'reading'}):sdk.assistantText('收到啦。');
+      const record=!town && count++===0?sdk.toolCall({name:'read',arguments:JSON.stringify({itemRef}),toolCallId:'reading'}):sdk.assistantText('收到啦。');
       return {inputUnits:1000,outputUnits:100,value:[record]};
     }});
-  const mime={'index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml'};
+  const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml'};
   let origin;
   const server=createServer(async(req,res)=>{
     const finish=(status,data='',type='application/json')=>{
       res.writeHead(status,{'content-type':type,'cache-control':'no-store','x-content-type-options':'nosniff',
-        'content-security-policy':"default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"});
+        'content-security-policy':"default-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"});
       res.end(data);
     };
     try {
       if (`http://${req.headers.host}`!==origin || req.headers.origin && req.headers.origin!==origin ||
           req.method==='POST' && (req.headers.origin!==origin || req.headers['content-type']!=='application/json')) return finish(403);
-      if (req.url==='/' && req.method==='GET') {res.writeHead(302,{location:'/ui/index.html'});return res.end();}
+      if (req.url==='/' && req.method==='GET') {res.writeHead(302,{location:town?'/ui/town.html':'/ui/index.html'});return res.end();}
       if (req.url.startsWith('/ui/') && req.method==='GET') {
         const file=req.url.slice(4);
-        if (Object.hasOwn(mime,file)) {
-          const bytes=readFileSync(join(folder,'ui',file));
+        if (Object.hasOwn(mime,file) && (file==='icon.svg' || file.startsWith('town')===town)) {
+          const bytes=readFileSync(join(ui,'ui',file));
           return finish(200,file==='index.html'?bytes.toString().replace('真实单人生活','离线界面测试').replace('对话上下文会发送给 Penguin DeepSeek V4 Flash。','当前仅有离线测试响应，正式工坊使用 Penguin DeepSeek V4 Flash。'):bytes,mime[file]);
         }
       }
       if (!req.url.startsWith('/api/')) return finish(404);
       let text='';
       for await (const chunk of req) {
-        if (text.length+chunk.length>2048) return finish(413);
+        if (text.length+chunk.length>262144) return finish(413);
         text+=chunk;
       }
       const {status,body}=await api.handle({path:req.url.slice(4),method:req.method,headers:req.headers,body:text?JSON.parse(text):null});
@@ -50,11 +66,10 @@ export async function preview() {
   });
   await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
   origin=`http://127.0.0.1:${server.address().port}`;
-  return {origin,pair,close:async()=>{server.close();await api.close();rmSync(dir,{recursive:true,force:true});}};
+  return {origin,...(!town && access),close:async()=>{server.close();await api.close();if(host) host.close();rmSync(dir,{recursive:true,force:true});}};
 }
 if (import.meta.main) {
-  const app=await preview();
+  const app=await preview({town:true});
   console.log('浏览器回归专用 · 合成响应 · 临时存档',app.origin);
-  if (process.stdout.isTTY) console.log('临时配对码',app.pair);
   process.once('SIGINT',()=>app.close());
 }

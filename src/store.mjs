@@ -106,6 +106,23 @@ async function snapshot(db, destination, expected) {
   }
 }
 
+// Maintenance snapshots share no business writer or journal configuration.
+export async function backupExistingStore({file,projectId,worldInstanceId},destination) {
+  if (!inspectPath(file, false)) throw Error('Missing database');
+  const before = lstatSync(file);
+  const reader = new DatabaseSync(file, { readOnly: true, timeout: BUSY_MS });
+  try {
+    const after = lstatSync(file);
+    if (before.ino !== after.ino || before.dev !== after.dev || !after.isFile() || after.nlink !== 1) {
+      throw Error('Database path changed during open');
+    }
+    reader.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
+    return await snapshot(reader, destination, identity(reader, { projectId, worldInstanceId }));
+  } finally {
+    reader.close();
+  }
+}
+
 export function openStore({ file, projectId, worldInstanceId, clock = Date.now }) {
   if (![projectId, worldInstanceId].every(id => typeof id === 'string' && id.trim() && !id.includes('\0')) ||
       typeof clock !== 'function') throw new TypeError('Invalid store scope or clock');
@@ -128,15 +145,17 @@ export function openStore({ file, projectId, worldInstanceId, clock = Date.now }
     if (!existing) initialize(db, scope);
     const metadata = identity(db, expected);
     const advance = db.prepare(`UPDATE main.ema_store SET host_ms=max(host_ms, ?)
-      WHERE singleton=1 AND database_id=? RETURNING host_ms`);
+      WHERE singleton=1 AND database_id=? AND host_ms<? RETURNING host_ms`);
+    const watermark=db.prepare('SELECT host_ms FROM main.ema_store WHERE singleton=1 AND database_id=?');
     let highWater = metadata.hostMs;
     let backingUp = false;
 
     function now() {
       const ms = clock();
       if (!Number.isSafeInteger(ms) || ms < 0) throw new RangeError('Invalid host milliseconds');
-      // One atomic statement, also when called outside tx. Equal samples do not age a lease.
-      highWater = advance.get(Math.max(highWater, ms), metadata.databaseId).host_ms;
+      // Never rewrite an equal sample. A concurrent writer may already have advanced it.
+      const sample=Math.max(highWater,ms);
+      highWater=(advance.get(sample,metadata.databaseId,sample) ?? watermark.get(metadata.databaseId)).host_ms;
       return highWater;
     }
 
@@ -159,7 +178,7 @@ export function openStore({ file, projectId, worldInstanceId, clock = Date.now }
       } catch (error) {
         if (db.isTransaction) db.exec('ROLLBACK');
         // Roll back business effects, not elapsed host time already observed by the caller.
-        if (highWater > before) advance.get(highWater, metadata.databaseId);
+        if (highWater > before) advance.get(highWater, metadata.databaseId, highWater);
         throw error;
       }
     }

@@ -65,7 +65,8 @@ test('V-B06/07 V-W04: one concurrent reschedule wins; no action from superseded 
   assert.equal(f.act('changePlan',{operation:'cancel',planRef:current.planRef,itemRef:current.items[0].itemRef}).status,'cancelled');
   assert.equal(f.world.executePlan(grant),'stale');
   assert.equal(f.query('SELECT place FROM world_actors').place,'r');
-  assert.equal(f.events.drain(),3);
+  assert.equal(f.events.drain(),6);
+  assert.equal(f.query("SELECT count(*) n FROM inbox WHERE consumerId='personal'").n,3);
   assert.equal(f.events.batch().length,0);
 });
 test('V-W05/11: independent lease survives turn end, expired grant fenced, restart no duplicate move',t=>{
@@ -87,7 +88,8 @@ test('V-W05/11: independent lease survives turn end, expired grant fenced, resta
   assert.equal(f.query('SELECT count(*) n FROM world_effects').n,1);
   assert.equal(f.query('SELECT place FROM world_actors').place,'g');
   assert.ok(f.query('SELECT activityId,evidenceId FROM plan_outcomes').evidenceId);
-  assert.equal(f.events.drain(),3);
+  assert.equal(f.events.drain(),5);
+  assert.equal(f.query("SELECT count(*) n FROM inbox WHERE consumerId='personal'").n,3);
   assert.equal(f.events.drain(),0);
 });
 for (const mode of ['withdraw','reminder','expired','revoked']) test(`V-B06 V-W09/10: ${mode} cannot create an action`,t=>{
@@ -133,7 +135,9 @@ test('V-W11: expiry during final publication rolls back both effects, consumes g
 test('V-W05: missing plan command receipt denies execution',t=>{
   const f=fixture(t);
   f.add(10,20); f.tick(10);
-  f.db.exec('DELETE FROM world_calls WHERE receipt_id IN (SELECT receiptId FROM appointments)');
+  // Simulate loss of the command while retaining its stage reservation.
+  assert.throws(()=>f.db.exec('DELETE FROM world_calls WHERE receipt_id IN (SELECT receiptId FROM appointments)'),/FOREIGN KEY/);
+  f.db.exec('PRAGMA foreign_keys=OFF; DELETE FROM world_calls WHERE receipt_id IN (SELECT receiptId FROM appointments); PRAGMA foreign_keys=ON');
   assert.equal(f.world.executePlan(f.plans.acquire(f.plans.due()[0])),'NEEDS_ATTENTION');
   assert.equal(f.query('SELECT place FROM world_actors').place,'r');
   assert.equal(f.plans.due().length,0);
@@ -142,7 +146,7 @@ test('I08: a cancellation cannot be consumed before its matching plan',t=>{
   const f=fixture(t);
   const r=f.add(10,20);
   f.act('changePlan',{operation:'cancel',planRef:r.planRef,itemRef:r.itemRef});
-  const [first,last]=f.events.batch();
+  const [first,last]=f.events.batch().filter(d=>d.consumerId==='personal');
   assert.equal(f.events.consume(last),null);
   assert.equal(f.events.confirm(f.events.consume(first)),true);
   assert.equal(f.events.confirm(f.events.consume(last)),true);
@@ -316,4 +320,25 @@ for(const operation of ['cancel','reschedule']) test(`I06: ${operation} rechecks
   assert.equal(response.status,'rejected');
   assert.equal(f.query('SELECT revision FROM appointments').revision,1);
   assert.deepEqual(f.view().items,[]);
+});
+
+test('G04 I08 schedule consumer rebuilds from authority without personal text or action replay',async t=>{
+  const {scheduleIndex}=await import('../src/plan-schedule.mjs');
+  const f=fixture(t);const added=f.add(10,20);
+  const [notice]=f.events.batch().filter(d=>d.consumerId==='schedule');
+  const payload=f.query("SELECT payload FROM outbox WHERE consumerId='schedule'");
+  assert.deepEqual(Object.keys(JSON.parse(payload.payload)).sort(),['itemId','revision']);
+  f.act('changePlan',{operation:'reschedule',planRef:added.planRef,itemRef:added.itemRef,timeWindow:window(30,40)});
+  const ack=f.events.consume(notice);assert.equal(f.events.confirm(ack),true);
+  const projection=()=>f.query('SELECT * FROM schedule_index');
+  assert.equal(projection().startAt,30);assert.equal(projection().revision,2);
+  assert.equal(f.query('SELECT count(*) n FROM experiences').n,0);
+  f.events.drain();const before=projection();f.db.exec('DELETE FROM schedule_index');f.open();
+  const schedule=scheduleIndex(f.db);
+  f.tick(10);assert.equal(f.plans.due().length,0);
+  f.tick(30);assert.equal(f.plans.due().length,1);
+  assert.equal(f.tx(schedule.repair),1);assert.equal(f.tx(schedule.repair),0);
+  assert.deepEqual(projection(),before);
+  assert.equal(f.query('SELECT count(*) n FROM world_effects').n,0);
+  assert.equal(f.query('SELECT count(*) n FROM experiences').n,2);
 });

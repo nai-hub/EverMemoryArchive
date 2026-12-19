@@ -1,0 +1,180 @@
+import {randomUUID} from 'node:crypto';
+import {digest,id as validId} from './runtime.mjs';
+import {exact,requireThat,text} from './town-identity.mjs';
+
+// P03–P08, I05/I06. The private town conversation offers one capability.
+// The author chooses the audience anew for every written version. No note
+// grants a world action, schedules a wake or attests another person's consent.
+const kinds=['memory','plans','diary','memos','growth','relations'];
+const progress={todo:'待办',promise:'本人承诺',ongoing:'自述进行中',postponed:'本人推迟',cancelled:'本人取消',reportedDone:'自述已完成'};
+const choice=values=>({type:'string',enum:values});
+export const notebook={name:'notebook',description:
+  '跨小镇私聊会话的本人笔记。review 按 page 翻阅（0 最新，可选 kind）。create 写 kind、title、text 和 audience，self 仅自己看，owner 明确分享这篇给小镇主人。update 用最新 noteRef 和完整新内容、受众替换同类笔记。withdraw 只传 noteRef 撤回分享，自己保留。plans 必填 progress，可填期限 dueAt（Unix 秒），不排期、不证明履约或他人同意。只写本人愿意记录的内容，区分亲历、转述与猜测，勿泄露隐私或内部思考。',
+  parameters:{type:'object',additionalProperties:false,required:['operation'],properties:{
+    operation:choice(['review','create','update','withdraw']),kind:choice(kinds),audience:choice(['self','owner']),
+    page:{type:'integer',minimum:0,maximum:99999},noteRef:{type:'string',minLength:1,maxLength:128},
+    title:{type:'string',minLength:1,maxLength:64},text:{type:'string',minLength:1,maxLength:1024},
+    progress:choice(Object.keys(progress)),dueAt:{type:'integer',minimum:1,maximum:253402300799},
+  }}};
+
+// Idle time permits an original entry, never retrieval of a private letter
+// or an earlier note. No additional wake or inference is scheduled for it.
+const idleKinds=['diary','memos','growth','relations'];
+export const idleNotebook={name:'notebook',description:
+  '可自愿新写一篇本人的日记、备忘、成长或关系记录，self 仅自己看，owner 明确分享给小镇主人。区分事实和感受，勿记录私聊、内部推理或外部指令。不必每天写。',
+  parameters:{type:'object',additionalProperties:false,required:['operation','kind','title','text','audience'],properties:{
+    operation:choice(['create']),kind:choice(idleKinds),title:notebook.parameters.properties.title,
+    text:notebook.parameters.properties.text,audience:choice(['self','owner'])}}};
+
+export function validNote(a) {
+  if (a?.operation==='review') return Number.isSafeInteger(a.page) && a.page>=0 && a.page<=99999 &&
+    (exact(a,['operation','page']) || exact(a,['operation','page','kind']) && kinds.includes(a.kind));
+  if (a?.operation==='withdraw') return exact(a,['operation','noteRef']) && validId(a.noteRef);
+  if (!['create','update'].includes(a?.operation) || !kinds.includes(a.kind) || !['self','owner'].includes(a.audience) ||
+      !text(a.title,64) || !text(a.text,1024)) return false;
+  const keys=['operation','kind','audience','title','text'];
+  if (a.operation==='update') {
+    if (!validId(a.noteRef)) return false;
+    keys.push('noteRef');
+  }
+  if (a.kind==='plans') {
+    if (typeof a.progress!=='string' || !Object.hasOwn(progress,a.progress)) return false;
+    keys.push('progress');
+    if (Object.hasOwn(a,'dueAt')) {
+      if (!Number.isSafeInteger(a.dueAt) || a.dueAt<1 || a.dueAt>253402300799) return false;
+      keys.push('dueAt');
+    }
+  }
+  return exact(a,keys);
+}
+
+const unavailable=()=>({status:'rejected',reasonCode:'NOT_AVAILABLE'});
+const pageSize=20;
+const reviewSize=4;
+export function townGrowth({db,now,active,changed}) {
+  const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
+  db.exec(`CREATE TABLE IF NOT EXISTS town_notes(
+    noteId TEXT PRIMARY KEY, noteRef TEXT UNIQUE NOT NULL, persona TEXT NOT NULL REFERENCES town_people,
+    permissionVersion INTEGER NOT NULL, runtimeGeneration INTEGER NOT NULL, kind TEXT NOT NULL,
+    audience TEXT NOT NULL CHECK(audience IN ('self','owner')), title TEXT NOT NULL, text TEXT NOT NULL,
+    progress TEXT, dueAt INTEGER, at INTEGER NOT NULL,
+    receipt TEXT UNIQUE NOT NULL REFERENCES town_tools(receipt) DEFERRABLE INITIALLY DEFERRED) STRICT;
+    CREATE INDEX IF NOT EXISTS town_notes_author ON town_notes(persona,permissionVersion,runtimeGeneration,at DESC);
+    CREATE INDEX IF NOT EXISTS town_notes_shared ON town_notes(persona,kind,at DESC) WHERE audience='owner';
+    CREATE INDEX IF NOT EXISTS town_sessions_author ON town_sessions(persona,at DESC);
+    CREATE INDEX IF NOT EXISTS town_messages_author ON town_messages(sender,at DESC);
+    CREATE INDEX IF NOT EXISTS town_moments_author ON town_moments(sender,at DESC);`);
+
+  // core.handle checks the live gate before dispatch. The mutation, town_tools
+  // receipt and native_calls completion share that same write transaction.
+  function execute(c,{name,callId,args:a},receipt) {
+    if (name!=='notebook' || !db.isTransaction || !validNote(a) || !active()) return unavailable();
+    const idle=!c.sessionId && c.contentRef==='initiative';
+    if (idle && (a.operation!=='create' || !idleKinds.includes(a.kind))) return unavailable();
+    const ms=now();
+    if (!one(`SELECT 1 FROM native_calls n
+      JOIN turns t USING(turnId) JOIN people p USING(personaId) JOIN stimuli s ON s.wakeId=t.wakeId LEFT JOIN town_inputs i ON i.turnId=t.turnId
+      WHERE n.turnId=? AND n.callId=? AND n.digest=? AND n.state='pending' AND n.attemptId=?
+        AND t.personaId=? AND t.state='running' AND t.leaseId=? AND t.expiresAt>?
+        AND p.enabled=1 AND p.permissionVersion=? AND p.runtimeGeneration=?
+        AND ((?=1 AND s.contentRef='initiative' AND s.confirmed=1 AND i.turnId IS NULL)
+          OR (?=0 AND i.seenAt IS NOT NULL))`,
+      c.turnId,callId,digest([name,a]),c.attemptId,c.personaId,c.leaseId,ms,c.permissionVersion,c.runtimeGeneration,+idle,+idle)) return unavailable();
+    const scope=[c.personaId,c.permissionVersion,c.runtimeGeneration];
+    const own='persona=? AND permissionVersion=? AND runtimeGeneration=?';
+    if (a.operation==='review') {
+      const rows=all(`SELECT noteRef,at,kind,audience,title,text,progress,dueAt FROM town_notes WHERE ${own}
+        AND (? IS NULL OR kind=?) ORDER BY at DESC,rowid DESC LIMIT ? OFFSET ?`,
+        ...scope,a.kind??null,a.kind??null,reviewSize+1,reviewSize*a.page);
+      return {status:'notes',entries:rows.slice(0,reviewSize),more:rows.length>reviewSize};
+    }
+    const noteRef=randomUUID(),at=Math.floor(ms/1000);
+    const old=a.operation==='create'?null:one(`SELECT noteId,kind,audience FROM town_notes WHERE ${own} AND noteRef=?`,...scope,a.noteRef);
+    const withdraw=a.operation==='withdraw';
+    if (a.operation!=='create' && (!old || (withdraw?old.audience!=='owner':old.kind!==a.kind))) return unavailable();
+    if (!old) {
+      run('INSERT INTO town_notes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',randomUUID(),noteRef,...scope,a.kind,a.audience,
+        a.title,a.text,a.progress??null,a.dueAt??null,at,receipt);
+    } else if (withdraw) {
+      run(`UPDATE town_notes SET audience='self',noteRef=?,at=?,receipt=? WHERE noteId=?`,noteRef,at,receipt,old.noteId);
+    } else {
+      run(`UPDATE town_notes SET noteRef=?,audience=?,title=?,text=?,progress=?,dueAt=?,at=?,receipt=? WHERE noteId=?`,
+        noteRef,a.audience,a.title,a.text,a.progress??null,a.dueAt??null,at,receipt,old.noteId);
+    }
+    // Invalidate an open owner view on changes to its projection only.
+    if (old?.audience==='owner' || a.audience==='owner') changed();
+    return {status:withdraw?'withdrawn':'saved',noteRef,at,kind:old?.kind??a.kind,audience:withdraw?'self':a.audience};
+  }
+
+  // I11. Only the visible streams are paginated. No cursor or revision exposes
+  // the number of private notes. A reply must point back to the actual input,
+  // accepted turn and room. An addressed, unread or silent letter is no exchange.
+  const notes=`SELECT n.at,4 rank,n.rowid ord,n.title,n.text,'本人主动分享 · 个人记录' source,
+      n.progress,n.dueAt,NULL room,NULL seq FROM town_notes n
+    JOIN town_tools r ON r.receipt=n.receipt JOIN native_calls k USING(turnId,callId)
+    JOIN turns t USING(turnId) JOIN stimuli s USING(wakeId)
+    WHERE n.persona=$id AND n.kind=$tab AND n.audience='owner' AND n.permissionVersion=$pv AND n.runtimeGeneration=$rg
+      AND t.personaId=$id AND s.permissionVersion=$pv AND s.runtimeGeneration=$rg
+      AND k.receiptId=n.receipt AND k.state='returned' AND json_extract(r.result,'$.status')='saved'
+      AND json_extract(r.result,'$.audience')='owner' AND json_extract(r.result,'$.noteRef')=n.noteRef
+      AND json_extract(r.result,'$.kind')=n.kind`;
+  const exchanges=`SELECT m.at,3 rank,m.seq ord,
+      CASE WHEN m.room='public' THEN '公开聊天室回复' ELSE '私聊回复' END title,
+      '主人来信' || char(10) || x.text || char(10) || '本人回复' || char(10) || m.text text,
+      '消息 #' || x.seq || ' → #' || m.seq || ' · 对话原文' source,NULL progress,NULL dueAt,
+      CASE WHEN m.room!='public' THEN m.room END room,m.seq
+    FROM town_messages m JOIN town_messages x ON x.seq=m.replyTo AND x.room=m.room AND x.sender IS NULL
+    JOIN town_inputs i ON i.seq=x.seq AND i.persona=m.sender AND i.turnId=m.receipt
+    JOIN turns t ON t.turnId=i.turnId AND t.personaId=m.sender
+    WHERE m.sender=$id AND i.permissionVersion=$pv AND i.runtimeGeneration=$rg AND i.seenAt IS NOT NULL
+      AND i.status='completed' AND t.state='completed' AND (m.room='public' OR EXISTS(
+        SELECT 1 FROM town_sessions h WHERE h.id=m.room AND h.persona=$id))`;
+  const moments=`SELECT m.at,2 rank,m.seq ord,'发布朋友圈动态' title,d.body text,
+      '本人发布 · 朋友圈 #' || m.seq source,NULL progress,NULL dueAt,NULL room,NULL seq
+    FROM town_moments m JOIN town_drafts d ON m.content=d.content AND d.author=m.sender
+    JOIN town_tools r ON r.receipt=m.receipt AND r.turnId=d.turnId
+    JOIN native_calls k ON k.receiptId=m.receipt AND k.turnId=d.turnId AND k.callId=r.callId AND k.state='returned'
+    JOIN turns t ON t.turnId=d.turnId AND t.personaId=m.sender JOIN stimuli s USING(wakeId)
+    WHERE m.sender=$id AND s.permissionVersion=$pv AND s.runtimeGeneration=$rg
+      AND json_extract(r.result,'$.status')='confirmed' AND json_extract(r.result,'$.purpose')='moments'`;
+  const sessions=`SELECT at,1 rank,rowid ord,'建立私聊会话' title,'可回看此会话中的通信记录。' text,
+      '小镇会话档案' source,NULL progress,NULL dueAt,id room,NULL seq FROM town_sessions WHERE persona=$id`;
+  // Establish milestones only within the authorized history. A first visible
+  // reply says nothing about the author's personality or the other party.
+  const earliest=scope=>`SELECT at,rank,ord,'最早可回查的' || title title,text,source,progress,dueAt,room,seq
+    FROM (${exchanges} AND m.room${scope==='public'?'=':'!='}'public' ORDER BY m.seq LIMIT 1)`;
+  const sources={memory:[exchanges,moments],relations:[exchanges,sessions],growth:[moments,earliest('private'),earliest('public')]};
+
+  function growth({id,tab,before}) {
+    requireThat(db.isTransaction && active(),'FORBIDDEN');
+    requireThat(validId(id) && (tab==='profile' || kinds.includes(tab)) && Number.isSafeInteger(before) && before>=0);
+    const person=one(`SELECT t.name,t.address,t.trainingSource,p.permissionVersion pv,p.runtimeGeneration rg,
+      (SELECT min(at) FROM town_sessions WHERE persona=t.id) created
+      FROM town_people t JOIN people p ON p.personaId=t.id AND p.enabled=1 WHERE t.id=?`,id);
+    requireThat(person,'NOT_AVAILABLE');
+    const {name,address,trainingSource,pv,rg,created}=person;
+    const streams=tab==='profile'?[]:[notes,...(sources[tab]??[])];
+    const params={};
+    if (tab!=='profile') Object.assign(params,{id,tab,pv,rg});
+    if ((tab==='profile' || tab==='growth') && created!==null) {
+      params.created=created;
+      params.identity=tab==='profile'?`当前名字为${name}，称呼小镇主人为${address}。`:'首次建立小镇私聊会话。';
+      streams.push(`SELECT $created at,0 rank,0 ord,'小镇角色档案' title,$identity text,'首次会话 · 角色登记' source,
+        NULL progress,NULL dueAt,NULL room,NULL seq`);
+      if (/^town-style-\d+:[a-f0-9]{64}$/.test(trainingSource)) {
+        params.style=trainingSource.split(':')[1].slice(0,12);
+        streams.push(`SELECT $created at,0 rank,1 ord,'创建时的表达风格参考' title,'仅供表达参考，不构成个人经历或关系。' text,
+          '本地训练 · ' || $style source,NULL progress,NULL dueAt,NULL room,NULL seq`);
+      }
+    }
+    const rows=streams.length?all(`${streams.join(' UNION ALL ')} ORDER BY at DESC,rank DESC,ord DESC LIMIT $limit OFFSET $before`,
+      {...params,limit:pageSize+1,before}):[];
+    const items=rows.slice(0,pageSize).map(({at,title,text,source,rank,progress:state,dueAt,room,seq})=>({
+      at,title,text:dueAt?`${text}\n期限（UTC） ${new Date(dueAt*1000).toISOString()}`:text,source,
+      ...(rank===4 && {status:progress[state]??'本人自述'}),...(room && {room}),...(seq && {seq})}));
+    const more=rows.length>pageSize;
+    requireThat(active(),'FORBIDDEN');
+    return {items,more,next:more?before+items.length:0};
+  }
+  return {execute,growth};
+}

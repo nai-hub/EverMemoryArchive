@@ -168,6 +168,7 @@ test('publication failure rolls back consumption, body revision, activity, call,
 
 test('V-W07 exact SYN-W1 cut, restart, private evidence and explicit new-generation resume', t => {
   const f = fixture(t, { file: true, tick: 10020 });
+  const prior = f.item(b,'纸书').itemRef;
   const r = f.use(a, 'read', '纸书');
   assert.equal(r.outcome, 'accepted');
   assert.equal(r.visible.activity.progress, 0);
@@ -185,7 +186,9 @@ test('V-W07 exact SYN-W1 cut, restart, private evidence and explicit new-generat
   assert.equal(f.snap().activity.text, undefined);
   assert.equal(f.snap().lit, false);
   assert.equal(f.body.advance(), 0);
-  assert.equal(f.item(b,'纸书').progress, 0);
+  assert.equal(f.item(b,'纸书'),undefined);
+  assert.deepEqual(f.body.describe(b,'book-1'),{});
+  assert.equal(f.one("SELECT count(*) n FROM mat_cursors WHERE personaId='pb'").n,0);
   assert.equal(f.one("SELECT revision FROM world_items WHERE id='book-1'").revision, 1);
   const evidence = f.effects().filter(e => e.evidenceId);
   assert.deepEqual(evidence.map(e => e.occurredAt), [10080,10140,10200]);
@@ -196,7 +199,8 @@ test('V-W07 exact SYN-W1 cut, restart, private evidence and explicit new-generat
   f.reopen();
   const next = turn('pa',2);
   unavailable(f.control(next,'resume'));
-  unavailable(f.use(b,'read','纸书'));
+  unavailable(f.act(b,'read',{itemRef:prior}));
+  unavailable(f.act(b,'inspect',{targetRef:prior}));
   f.tick = 10500;
   assert.equal(f.body.light('study', true, 'back'), true);
   assert.equal(f.body.light('study', false, 'cut'), false);
@@ -542,6 +546,7 @@ test('using up a portion releases the last floor slot without reviving a stale o
   f.world.seed({ ...f.seed, items:[...full, items[2], { ...items[3], placeId:'hall' }] });
   const move = () => f.act(a,'move',{ destinationRef:f.world.snapshot(a).destinations[0].destinationRef });
   move();
+  f.body.light('hall',true);
   f.use(a,'take','摆件');
   move();
   const stale = f.item(a,'泉水').itemRef;
@@ -561,4 +566,43 @@ test('V-W07: replacing content without changing the object still invalidates a v
   f.db.exec("UPDATE mat_items SET contentRevision=8 WHERE itemId='book-1'; UPDATE mat_pages SET contentRevision=8 WHERE itemId='book-1'");
   assert.notEqual(f.item(a,'纸书').itemRef,itemRef);
   unavailable(f.act(a,'read',{itemRef}));
+});
+
+test('G02 a noisy sleep can be cancelled without losing an independent paused reading',t=>{
+  const f=fixture(t,{file:true});
+  assert.equal(f.use(a,'read','纸书').outcome,'accepted');
+  f.tick=180;f.body.advance();
+  const sleeper=turn('pa',2);
+  assert.equal(f.act(sleeper,'sleep',{duration:600}).outcome,'accepted');
+  f.tick=211;f.body.advance();
+  unavailable(f.act(sleeper,'read',{itemRef:'hidden'}));
+  f.tick=250;f.body.noise('study','noise-1');
+  assert.equal(f.snap().activity.progress,40);
+  f.reopen();f.tick=500;assert.equal(f.body.advance(),0);
+  const next=turn('pa',3);
+  assert.equal(f.snap(next).activity.action,'sleep');
+  assert.equal(f.control(next,'cancel').visible.activity.status,'cancelled');
+  assert.deepEqual([f.snap(next).activity.action,f.snap(next).activity.progress],['read',3]);
+  assert.equal(f.control(next,'resume').visible.status,'committed');
+  f.tick=560;f.body.advance();assert.equal(f.snap(next).activity.progress,4);
+  assert.equal(f.one("SELECT progress FROM mat_activities WHERE action='sleep'").progress,40);
+});
+
+test('G03 loss of light at commit and light ABA fence an inspected object even if the book is moved',t=>{
+  const f=fixture(t);
+  const targetRef=f.item(a,'纸书').itemRef;
+  unavailable(f.act(a,'inspect',{targetRef},()=>f.body.light('study',false)));
+  const before=f.act(a,'inspect',{targetRef}).visible;
+  f.db.exec("UPDATE world_items SET place='hall',revision=revision+1 WHERE id='book-1'");
+  assert.deepEqual(f.act(a,'inspect',{targetRef}).visible,before);
+  assert.deepEqual(f.body.describe(a,'book-1'),{});
+  assert.equal(f.one('SELECT count(*) n FROM mat_cursors').n,0);
+  const f2=fixture(t);
+  const prior=f2.item(a,'纸书').itemRef;
+  f2.body.light('study',false);f2.body.light('study',true);
+  unavailable(f2.act(a,'inspect',{targetRef:prior}));
+  assert.equal(f2.act(a,'inspect',{targetRef:f2.item(a,'纸书').itemRef}).visible.pages,120);
+  for (const name of ['openContainer','closeContainer']) {
+    assert.equal(f2.act(a,name,{}).visible.reasonCode,'CAPABILITY_UNAVAILABLE');
+  }
 });

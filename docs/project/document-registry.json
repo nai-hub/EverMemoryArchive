@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-18",
+  "updatedAt": "2026-12-19",
   "canonicalPlan": "EMA正式版/设计哲学与架构原则.md",
   "entries": [
     {
@@ -160,6 +160,12 @@
       "purpose": "九阶段顺序、移交条件与阶段记录索引"
     },
     {
+      "path": "docs/project/rebuild/旧版正式版EMA交互功能对照与新版验收清单.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第七至第九阶段交互范围交审、旧版入口取舍与逐项验收依据"
+    },
+    {
       "path": "docs/project/rebuild/01-设计评审记录.md",
       "status": "active",
       "owner": "ema_leader",
@@ -238,10 +244,34 @@
       "purpose": "第六阶段多角色社交、关系与世界演化验收记录"
     },
     {
+      "path": "docs/project/rebuild/07-工坊与渠道.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第七阶段工坊、聊天、世界管理、渠道与交互验收记录"
+    },
+    {
       "path": "docs/project/rebuild/07-A-单人体验工坊.md",
       "status": "active",
       "owner": "ema_leader",
       "purpose": "提前交付的 Penguin 单人体验范围与验证"
+    },
+    {
+      "path": "docs/project/rebuild/08-数据保护与切换.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第八阶段数据保护、界面改版、上线和回退证据"
+    },
+    {
+      "path": "docs/project/rebuild/08-A-架构差距清单与完善计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "0.5.1 总体与十四专题的架构差距、优先级、实施顺序与验收门槛"
+    },
+    {
+      "path": "docs/project/rebuild/08-B-架构完善批次A与B.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "架构完善批次 A 与 B 的基线、写入归属、合成验收、独立复验和回退限制"
     }
   ]
 }

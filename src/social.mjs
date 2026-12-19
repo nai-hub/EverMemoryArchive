@@ -4,6 +4,10 @@ import { digest } from './runtime.mjs';
 const ACOUSTICS = new Set(['open', 'muffled', 'silent', 'soundproof']);
 const LIMIT = 64;
 const LISTEN_WINDOW = 300;
+const BATCH = 32;
+const MAX_ATTEMPTS = 3;
+const LEASE_MS = 5000;
+const retryMs = attempts => 1000 * 2 ** (attempts - 1);
 const text = v => typeof v === 'string' && v.length <= 256 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
 
 function profileName(profile) {
@@ -24,7 +28,8 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
   }
   const write = fn => tx(() => { writing(); return fn(); });
 
-  write(() => db.exec(`
+  write(() => {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS world_place_meta (
       placeId TEXT PRIMARY KEY REFERENCES world_places,
       acoustic TEXT NOT NULL DEFAULT 'open' CHECK(acoustic IN ('open','muffled','silent','soundproof')),
@@ -126,7 +131,58 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       endEvidenceId TEXT,
       PRIMARY KEY(activityId, personaId)
     ) STRICT;
-  `));
+    CREATE INDEX IF NOT EXISTS social_expiry_due ON world_invitations(endAt,invitationId,revision) WHERE state='open';
+    CREATE TABLE IF NOT EXISTS social_expiry_cursor (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), endAt INTEGER NOT NULL, invitationId TEXT NOT NULL, revision INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS social_expiry_failures (
+      invitationId TEXT NOT NULL, revision INTEGER NOT NULL, attempts INTEGER NOT NULL,
+      retryAtMs INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(invitationId,revision),
+      FOREIGN KEY(invitationId,revision) REFERENCES world_invitations(invitationId,revision)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS joint_consents (
+      invitationId TEXT NOT NULL, revision INTEGER NOT NULL, personaId TEXT NOT NULL REFERENCES world_actors,
+      permissionVersion INTEGER NOT NULL, runtimeGeneration INTEGER NOT NULL, receiptId TEXT NOT NULL,
+      PRIMARY KEY(invitationId,revision,personaId),
+      FOREIGN KEY(invitationId,revision) REFERENCES world_invitations(invitationId,revision)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS joint_revocations (
+      personaId TEXT NOT NULL, permissionVersion INTEGER NOT NULL, runtimeGeneration INTEGER NOT NULL,
+      revokedAt INTEGER NOT NULL, PRIMARY KEY(personaId,permissionVersion,runtimeGeneration)
+    ) STRICT;
+    `);
+    // Additive upgrade. Never infer a missing start grant from today's identity.
+    function extend(table, fields) {
+      const existing = new Set(all(`PRAGMA table_info(${table})`).map(r => r.name));
+      for (const [name, type] of Object.entries(fields)) {
+        if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+      }
+    }
+    extend('joint_activities', {
+      stage: "TEXT NOT NULL DEFAULT 'legacy'", attempts: 'INTEGER NOT NULL DEFAULT 0',
+      lease: 'TEXT', untilMs: 'INTEGER NOT NULL DEFAULT 0',
+    });
+    extend('joint_participants', {
+      invitationRevision: 'INTEGER', permissionVersion: 'INTEGER', runtimeGeneration: 'INTEGER',
+      endReceiptId: 'TEXT', endEventId: 'TEXT', endReason: 'TEXT',
+    });
+    db.exec(`CREATE INDEX IF NOT EXISTS joint_due ON joint_activities(endAt,activityId)
+        WHERE state='active' AND stage IN ('finish','legacy');
+      CREATE INDEX IF NOT EXISTS joint_grants ON joint_participants(personaId,permissionVersion,runtimeGeneration)
+        WHERE state='active'`);
+    // Record a single world-time cutoff in the identity transaction, even for
+    // multiple outstanding grants. Stores without a world clock cannot date it.
+    if (get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_clock'")) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS social_cut_grant AFTER UPDATE OF enabled,permissionVersion,runtimeGeneration ON people
+        WHEN (NEW.enabled=0 OR NEW.permissionVersion<>OLD.permissionVersion OR NEW.runtimeGeneration<>OLD.runtimeGeneration)
+          AND EXISTS (SELECT 1 FROM joint_participants WHERE personaId=OLD.personaId AND state='active'
+            AND permissionVersion=OLD.permissionVersion AND runtimeGeneration=OLD.runtimeGeneration)
+        BEGIN
+          INSERT OR IGNORE INTO joint_revocations SELECT OLD.personaId,OLD.permissionVersion,OLD.runtimeGeneration,tick
+            FROM world_clock WHERE singleton=1;
+        END`);
+    }
+  });
 
   function hasMat() {
     return !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_activities'");
@@ -140,13 +196,26 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     return !!get('SELECT asleep FROM social_actor_state WHERE personaId=?', personaId)?.asleep;
   }
 
+  // Only live grants count as occupancy or authorize an early departure. A
+  // quarantined or legacy row can still be inspected by the kernel for audit.
+  const liveJoint = `FROM joint_participants jp JOIN joint_activities ja USING(activityId)
+    JOIN people p ON p.personaId=jp.personaId AND p.enabled=1 AND p.permissionVersion=jp.permissionVersion
+      AND p.runtimeGeneration=jp.runtimeGeneration
+    WHERE jp.personaId=? AND jp.state='active' AND ja.state='active' AND ja.stage='finish' AND ja.endAt>?
+      AND jp.invitationRevision=ja.invitationRevision AND NOT EXISTS (SELECT 1 FROM joint_revocations r
+        WHERE r.personaId=jp.personaId AND r.permissionVersion=jp.permissionVersion AND r.runtimeGeneration=jp.runtimeGeneration)`;
+
+  function participating(personaId) {
+    return !!get(`SELECT 1 ${liveJoint} LIMIT 1`,personaId,clock());
+  }
+
   function postureOf(personaId) {
     if (isSleeping(personaId)) return 'sleeping';
     if (hasMat()) {
       const mat = get("SELECT action FROM mat_activities WHERE personaId=? AND status='active' ORDER BY rowid DESC LIMIT 1", personaId);
       if (mat?.action) return mat.action;
     }
-    if (get("SELECT 1 FROM joint_participants WHERE personaId=? AND state='active'", personaId)) return 'joint_activity';
+    if (participating(personaId)) return 'joint_activity';
     return 'present';
   }
 
@@ -291,11 +360,8 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
   }
 
   function visibleJointActivities(c) {
-    const rows = all(`SELECT ja.*, p.name placeName FROM joint_activities ja
-      JOIN joint_participants jp ON jp.activityId=ja.activityId
-      JOIN world_places p ON p.id=ja.placeId
-      WHERE jp.personaId=? AND jp.state='active' AND ja.state='active'
-      ORDER BY ja.startAt ASC LIMIT ?`, c.personaId, LIMIT);
+    const rows = all(`SELECT ja.*, (SELECT name FROM world_places WHERE id=ja.placeId) placeName
+      ${liveJoint} ORDER BY ja.startAt ASC LIMIT ?`, c.personaId, clock(), LIMIT);
     return rows.map(ja => ({
       activityId: ja.activityId,
       activityRef: actRef(c, ja),
@@ -349,9 +415,15 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     return { eventId, evidenceId };
   }
 
-  function findInvitationByRef(c, ref) {
-    const rows = all(`SELECT * FROM world_invitations WHERE proposerId=? OR recipientId=?`, c.personaId, c.personaId);
-    return rows.find(inv => invRef(c, inv) === ref) ?? null;
+  function findInvitationByRef(c, s, ref) {
+    // Resolve the bounded, current scene. Only a superseded version needs a
+    // second lookup to distinguish STALE_VERSION from an unavailable target.
+    const match = s.invitations.find(inv => inv.invitationRef === ref);
+    if (match) return get('SELECT * FROM world_invitations WHERE invitationId=? AND revision=?', match.invitationId, match.revision);
+    const stale = all(`SELECT invitationId,revision,state FROM world_invitations
+      WHERE state='superseded' AND (proposerId=? OR recipientId=?) ORDER BY updatedAt DESC,revision DESC LIMIT ?`,
+      c.personaId, c.personaId, LIMIT);
+    return stale.find(inv => invRef(c, inv) === ref) ?? null;
   }
 
   function latestInvitationRevision(invitationId) {
@@ -367,6 +439,18 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     const item = [...s.items, ...s.inventory].find(i => i.itemRef === goalRef);
     if (item) return { kind: 'item', placeId: s.actor.place, label: item.name, data: { itemId: item.id } };
     return null;
+  }
+
+  function consent(c, invitationId, revision, receiptId) {
+    run('INSERT INTO joint_consents VALUES(?,?,?,?,?,?)', invitationId, revision, c.personaId,
+      c.permissionVersion, c.runtimeGeneration, receiptId);
+  }
+
+  function validConsent(inv, pid) {
+    const grant = get('SELECT * FROM joint_consents WHERE invitationId=? AND revision=? AND personaId=?',
+      inv.invitationId, inv.revision, pid);
+    const p = person?.(pid);
+    return !!grant && !!p?.enabled && grant.permissionVersion === p.permissionVersion && grant.runtimeGeneration === p.runtimeGeneration;
   }
 
   function resolve(c, call, s) {
@@ -394,7 +478,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       const goal = resolveGoal(c, s, args.goalRef);
       if (!goal) return null;
       if (args.invitationRef !== undefined) {
-        const inv = findInvitationByRef(c, args.invitationRef);
+        const inv = findInvitationByRef(c, s, args.invitationRef);
         if (!inv) return null;
         const latest = latestInvitationRevision(inv.invitationId);
         if (!latest || inv.revision !== latest.revision || inv.state === 'superseded') return { rejected: 'STALE_VERSION' };
@@ -410,22 +494,23 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       return { kind: 'invite_new', peer, goal };
     }
     if (name === 'respond') {
-      const inv = findInvitationByRef(c, args.invitationRef);
+      const inv = findInvitationByRef(c, s, args.invitationRef);
       if (!inv) return null;
       const latest = latestInvitationRevision(inv.invitationId);
       if (!latest || inv.revision !== latest.revision || inv.state === 'superseded') return { rejected: 'STALE_VERSION' };
       if (inv.state !== 'open' || inv.recipientId !== c.personaId || inv.endAt <= clock()) return null;
       // An invitation reference identifies a revision, not a remote communication channel.
-      if (!s.actors.some(a => a.personaId === inv.proposerId) || (person && !person(inv.proposerId)?.enabled)) return null;
+      if (!s.actors.some(a => a.personaId === inv.proposerId) || !validConsent(inv, inv.proposerId)) return null;
       if (args.decision === 'reschedule' && args.timeWindow.startAt < clock()) return { rejected: 'CONFLICT' };
       return { kind: 'respond', inv };
     }
     if (name === 'startJoint') {
-      const inv = findInvitationByRef(c, args.invitationRef);
+      const inv = findInvitationByRef(c, s, args.invitationRef);
       if (!inv) return null;
       const latest = latestInvitationRevision(inv.invitationId);
       if (!latest || inv.revision !== latest.revision || inv.state === 'superseded') return { rejected: 'STALE_VERSION' };
       if (inv.state !== 'accepted' || !inv.acceptedByProposer || !inv.acceptedByRecipient) return null;
+      if (!validConsent(inv, inv.proposerId) || !validConsent(inv, inv.recipientId)) return null;
       const at = clock();
       if (at < inv.startAt || at >= inv.endAt) return null;
       const existing = get('SELECT * FROM joint_activities WHERE invitationId=? AND invitationRevision=?', inv.invitationId, inv.revision);
@@ -433,6 +518,8 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       if (s.actor.place !== inv.placeId) return null;
       const otherId = inv.proposerId === c.personaId ? inv.recipientId : inv.proposerId;
       const otherActor = (s.actors ?? visibleActors(c, s)).find(a => a.personaId === otherId);
+      if (participating(c.personaId) || participating(otherId) || (hasMat() && get(`SELECT 1 FROM mat_activities
+        WHERE personaId IN (?,?) AND status='active' LIMIT 1`,c.personaId,otherId))) return null;
       if (!otherActor || isSleeping(otherId) || (person && !person(otherId)?.enabled)) return null;
       if (inv.goalKind === 'item') {
         let itemId = null;
@@ -449,9 +536,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       return { kind: 'startJoint', inv, otherId };
     }
     if (name === 'leaveJoint') {
-      const rows = all(`SELECT ja.*, jp.joinedAt FROM joint_activities ja
-        JOIN joint_participants jp ON jp.activityId=ja.activityId
-        WHERE jp.personaId=? AND jp.state='active' AND ja.state='active'`, c.personaId);
+      const rows = all(`SELECT ja.*, jp.joinedAt ${liveJoint} ORDER BY ja.startAt LIMIT ?`, c.personaId, clock(), LIMIT);
       const match = rows.find(ja => actRef(c, ja) === args.activityRef);
       if (!match || match.endAt <= clock()) return null;
       return { kind: 'leaveJoint', ja: match };
@@ -582,6 +667,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       run(`INSERT INTO world_invitations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?,?,?)`,
         invitationId, revision, proposerId, recipientId, target.goal.placeId, target.goal.kind, target.goal.label,
         JSON.stringify(target.goal.data), w.startAt, w.endAt, args.text ?? null, 'open', receiptId, emitted.eventId, at, at);
+      consent(c, invitationId, revision, receiptId);
       return { visible: proposerVisible, invitationRef: refOut, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
     }
 
@@ -594,6 +680,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
           WHERE invitationId=? AND revision=? AND state='open'`,
           nextState, +(args.decision === 'accept'), receiptId, at, inv.invitationId, inv.revision).changes;
         if (changes !== 1) return { visible: { status: 'rejected', reasonCode: 'STALE_VERSION' }, eventIds: [], evidenceIds: [] };
+        if (args.decision === 'accept') consent(c, inv.invitationId, inv.revision, receiptId);
         const refOut = invRef(c, inv);
         const responderVisible = {
           status: 'committed', operation: 'respond', decision: args.decision,
@@ -634,6 +721,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       run(`INSERT INTO world_invitations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?,?,?)`,
         inv.invitationId, newRev, newProposer, newRecipient, inv.placeId, inv.goalKind, inv.goalLabel,
         inv.goalData, newW.startAt, newW.endAt, inv.text, 'open', receiptId, emitted.eventId, at, at);
+      consent(c, inv.invitationId, newRev, receiptId);
       return { visible: proposerVisible, invitationRef: refOut, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
     }
 
@@ -642,11 +730,16 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       const activityId = uid();
       const w = { startAt: inv.startAt, endAt: inv.endAt, timeZone: 'UTC' };
       const placeName = get('SELECT name FROM world_places WHERE id=?', inv.placeId).name;
-      run(`INSERT INTO joint_activities VALUES(?,?,?,?,?,?,?,'active',1,?,?,NULL,NULL,?,NULL)`,
+      run(`INSERT INTO joint_activities(activityId,invitationId,invitationRevision,placeId,goalLabel,startAt,endAt,
+        state,revision,turnId,rootEventId,createdAt,stage) VALUES(?,?,?,?,?,?,?,'active',1,?,?,?,'finish')`,
         activityId, inv.invitationId, inv.revision, inv.placeId, inv.goalLabel, inv.startAt, inv.endAt,
         c.turnId, c.rootEventId, at);
       for (const pid of [inv.proposerId, inv.recipientId]) {
-        run(`INSERT INTO joint_participants VALUES(?,?,?,NULL,'active',?,NULL,NULL)`, activityId, pid, at, receiptId);
+        const granted = run(`INSERT INTO joint_participants(activityId,personaId,joinedAt,state,joinReceiptId,
+          invitationRevision,permissionVersion,runtimeGeneration)
+          SELECT ?,personaId,?,'active',?,revision,permissionVersion,runtimeGeneration FROM joint_consents
+          WHERE invitationId=? AND revision=? AND personaId=?`, activityId, at, receiptId, inv.invitationId, inv.revision, pid);
+        if (granted.changes !== 1) throw Error('MISSING_JOINT_CONSENT');
       }
       const refOut = actRef(c, { activityId, revision: 1 });
       const startedVisible = {
@@ -676,7 +769,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     if (changes !== 1) return { visible: { status: 'rejected', reasonCode: 'NOT_AVAILABLE' }, eventIds: [], evidenceIds: [] };
     const remaining = get("SELECT count(*) n FROM joint_participants WHERE activityId=? AND state='active'", ja.activityId).n;
     if (remaining === 0) {
-      run("UPDATE joint_activities SET state='cancelled',endedAt=? WHERE activityId=? AND state='active'", at, ja.activityId);
+      run("UPDATE joint_activities SET state='cancelled',stage='closed',endedAt=?,revision=revision+1 WHERE activityId=? AND state='active'", at, ja.activityId);
     }
     const placeName = get('SELECT name FROM world_places WHERE id=?', ja.placeId).name;
     const leaveVisible = {
@@ -690,51 +783,144 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     const emitted = emit(c, receiptId, 'activity.ended', ['joint', ja.activityId, c.personaId], eventVisible, [
       { recipientRef: c.personaId, peerId: jointPeer(ja.activityId, c.personaId), purpose: 'memory', visible: eventVisible },
     ], at, evidenceId);
+    run(`UPDATE joint_participants SET endReason='left',endReceiptId=?,endEventId=? WHERE activityId=? AND personaId=?`,
+      receiptId, emitted.eventId, ja.activityId, c.personaId);
     return { visible: leaveVisible, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
   }
 
   function leaveOnMove(c, from, receiptId, at) {
     writing();
-    const rows = all(`SELECT ja.*, jp.joinedAt FROM joint_participants jp JOIN joint_activities ja USING(activityId)
-      WHERE jp.personaId=? AND jp.state='active' AND ja.state='active' AND ja.placeId=? AND ja.endAt>?
-      ORDER BY ja.activityId LIMIT ?`, c.personaId, from, at, LIMIT + 1);
+    const rows = all(`SELECT ja.*, jp.joinedAt ${liveJoint} AND ja.placeId=?
+      ORDER BY ja.activityId LIMIT ?`, c.personaId, at, from, LIMIT + 1);
     if (rows.length > LIMIT) throw Error('JOINT_LIMIT');
     return rows.map(ja => leave(c, ja, receiptId, at));
   }
 
+  // G09. Seek by a stable natural key. A broken first page must neither
+  // monopolize later pages nor consume the separate joint closeout budget.
+  function expireInvitations(tick) {
+    const cursor = get('SELECT * FROM social_expiry_cursor WHERE singleton=1');
+    const page = after => all(`SELECT endAt,invitationId,revision FROM world_invitations
+      WHERE state='open' AND endAt<=? AND (endAt,invitationId,revision)>(?,?,?)
+      ORDER BY endAt,invitationId,revision LIMIT ?`, tick, after?.endAt ?? -1,
+      after?.invitationId ?? '', after?.revision ?? 0, BATCH);
+    let rows = page(cursor);
+    if (!rows.length && cursor) rows = page();
+    if (!rows.length) return;
+    const host = now();
+    for (const { invitationId, revision } of rows) {
+      const failure = get('SELECT * FROM social_expiry_failures WHERE invitationId=? AND revision=?', invitationId, revision);
+      if (failure && (failure.state === 'NEEDS_ATTENTION' || failure.retryAtMs > host)) continue;
+      db.exec('SAVEPOINT expire_invitation');
+      try {
+        run(`UPDATE world_invitations SET state='expired',updatedAt=? WHERE invitationId=? AND revision=?
+          AND state='open' AND endAt<=?`, tick, invitationId, revision, tick);
+        if (failure) run("UPDATE social_expiry_failures SET state='resolved' WHERE invitationId=? AND revision=?", invitationId, revision);
+      } catch {
+        db.exec('ROLLBACK TO expire_invitation');
+        const attempts = (failure?.attempts ?? 0) + 1;
+        run(`INSERT INTO social_expiry_failures VALUES(?,?,?,?,?) ON CONFLICT(invitationId,revision) DO UPDATE SET
+          attempts=excluded.attempts,retryAtMs=excluded.retryAtMs,state=excluded.state`,
+          invitationId, revision, attempts, host + retryMs(attempts), attempts >= MAX_ATTEMPTS ? 'NEEDS_ATTENTION' : 'retry');
+      }
+      db.exec('RELEASE expire_invitation');
+    }
+    const last = rows.at(-1);
+    if (!cursor || cursor.endAt !== last.endAt || cursor.invitationId !== last.invitationId || cursor.revision !== last.revision) {
+      run('INSERT OR REPLACE INTO social_expiry_cursor VALUES(1,?,?,?)', last.endAt, last.invitationId, last.revision);
+    }
+  }
+
+  function settleParticipant(ja, inv, p) {
+    const { activityId, invitationRevision, placeId, endAt } = ja;
+    const { personaId, permissionVersion, runtimeGeneration, joinedAt } = p;
+    const cutoff = get(`SELECT revokedAt FROM joint_revocations WHERE personaId=? AND permissionVersion=? AND runtimeGeneration=?`,
+      personaId, permissionVersion, runtimeGeneration);
+    const granted = ja.stage === 'finish' && inv?.state === 'accepted' && inv.acceptedByProposer && inv.acceptedByRecipient &&
+      inv.placeId === placeId && inv.endAt === endAt && [inv.proposerId,inv.recipientId].includes(personaId) &&
+      p.invitationRevision === invitationRevision && joinedAt === ja.createdAt && joinedAt >= inv.startAt && joinedAt < endAt &&
+      permissionVersion !== null && runtimeGeneration !== null;
+    const current = person?.(personaId);
+    const receiptId = uid();
+    if (!granted || cutoff || !current?.enabled || current.permissionVersion !== permissionVersion ||
+        current.runtimeGeneration !== runtimeGeneration || !validConsent(inv, personaId)) {
+      // Release only. A missing historic cutoff is unknown, never the deadline.
+      const leftAt = cutoff && cutoff.revokedAt >= joinedAt && cutoff.revokedAt <= endAt ? cutoff.revokedAt : null;
+      run(`UPDATE joint_participants SET state='left',leftAt=?,endReceiptId=?,endReason=?
+        WHERE activityId=? AND personaId=? AND state='active'`, leftAt, receiptId,
+        granted ? 'authorization_changed' : 'missing_grant', activityId, personaId);
+      return false;
+    }
+    const visible = { status: 'completed', action: 'joint', goal: ja.goalLabel,
+      place: get('SELECT name FROM world_places WHERE id=?', placeId).name, joinedAt, endedAt: endAt };
+    const origin = { personaId, permissionVersion, runtimeGeneration, turnId: ja.turnId, rootEventId: ja.rootEventId };
+    const { eventId, evidenceId } = emit(origin, receiptId, 'activity.ended', ['joint', activityId, personaId], visible, [
+      { recipientRef: personaId, peerId: jointPeer(activityId, personaId), purpose: 'memory', visible },
+    ], endAt);
+    const done = run(`UPDATE joint_participants SET state='completed',endReason='completed',endReceiptId=?,endEventId=?,endEvidenceId=?
+      WHERE activityId=? AND personaId=? AND state='active'`, receiptId, eventId, evidenceId, activityId, personaId);
+    if (!done.changes) throw Error('STALE_JOINT');
+    return true;
+  }
+
+  // G06. One pre-reserved closeout per activity. Charge before publication so
+  // rollback and process exit cannot restore an attempt. Never reuse a turn lease.
+  function closeJoint(key, tick) {
+    const { activityId, revision, stage } = key;
+    const current = () => get(`SELECT * FROM joint_activities WHERE activityId=? AND revision=? AND stage=?
+      AND state='active' AND endAt<=?`, activityId, revision, stage, tick);
+    const lease = write(() => {
+      const ja = current(), host = now();
+      if (!ja || clock() !== tick || ja.untilMs > host) return;
+      if (ja.attempts >= MAX_ATTEMPTS) {
+        run("UPDATE joint_activities SET stage='NEEDS_ATTENTION',lease=NULL,untilMs=0 WHERE activityId=?", activityId);
+        return;
+      }
+      const token = uid();
+      run('UPDATE joint_activities SET attempts=attempts+1,lease=?,untilMs=? WHERE activityId=?', token, host + LEASE_MS, activityId);
+      return token;
+    });
+    if (!lease) return 0;
+    try {
+      return write(() => {
+        const ja = current();
+        if (!ja || ja.lease !== lease) return 0;
+        if (now() >= ja.untilMs || clock() !== tick) throw Error('STALE_JOINT');
+        const inv = get('SELECT * FROM world_invitations WHERE invitationId=? AND revision=?', ja.invitationId, ja.invitationRevision);
+        const participants = all(`SELECT * FROM joint_participants WHERE activityId=? AND state='active' ORDER BY personaId LIMIT 3`, activityId);
+        if (participants.length > 2) throw Error('JOINT_LIMIT');
+        let completed = 0;
+        for (const p of participants) completed += +settleParticipant(ja, inv, p);
+        const changed = run(`UPDATE joint_activities SET state=?,endedAt=endAt,revision=revision+1,stage='closed',lease=NULL,untilMs=0
+          WHERE activityId=? AND revision=? AND stage=? AND lease=? AND state='active'`,
+          completed ? 'completed' : 'cancelled', activityId, revision, stage, lease);
+        if (!changed.changes || now() >= ja.untilMs || clock() !== tick) throw Error('STALE_JOINT');
+        return +(completed > 0);
+      });
+    } catch {
+      // Only the holder can retire the attempt. The original participants and
+      // facts roll back together, while independent due activities continue.
+      write(() => {
+        const ja = current();
+        if (ja?.lease !== lease) return;
+        const terminal = ja.attempts >= MAX_ATTEMPTS;
+        run(`UPDATE joint_activities SET stage=?,lease=NULL,untilMs=? WHERE activityId=? AND lease=?`,
+          terminal ? 'NEEDS_ATTENTION' : stage, terminal ? 0 : now() + retryMs(ja.attempts), activityId, lease);
+      });
+      return 0;
+    }
+  }
+
   function advance(tick = clock()) {
     if (!Number.isSafeInteger(tick) || tick < 0) throw new Error('INVALID_WORLD_TIME');
-    return write(() => {
-      run("UPDATE world_invitations SET state='expired',updatedAt=? WHERE state='open' AND endAt<=?", tick, tick);
-      const due = all("SELECT * FROM joint_activities WHERE state='active' AND endAt<=? ORDER BY endAt, activityId LIMIT 32", tick);
-      let completed = 0;
-      for (const ja of due) {
-        const activeParticipants = all("SELECT * FROM joint_participants WHERE activityId=? AND state='active' ORDER BY personaId", ja.activityId);
-        const placeName = get('SELECT name FROM world_places WHERE id=?', ja.placeId).name;
-        run("UPDATE joint_activities SET state='completed',endedAt=?,revision=revision+1 WHERE activityId=? AND state='active'",
-          ja.endAt, ja.activityId);
-        for (const p of activeParticipants) {
-          const evId = uid();
-          run("UPDATE joint_participants SET state='completed',endEvidenceId=? WHERE activityId=? AND personaId=? AND state='active'",
-            evId, ja.activityId, p.personaId);
-          const visible = {
-            status: 'completed', action: 'joint', goal: ja.goalLabel, place: placeName,
-            joinedAt: p.joinedAt, endedAt: ja.endAt,
-          };
-          const fakeCtx = {
-            personaId: p.personaId, turnId: ja.turnId, rootEventId: ja.rootEventId,
-            permissionVersion: person?.(p.personaId)?.permissionVersion ?? 1,
-          };
-          if (!person || person(p.personaId)?.enabled) {
-            emit(fakeCtx, uid(), 'activity.ended', ['joint', ja.activityId, p.personaId], visible, [
-              { recipientRef: p.personaId, peerId: jointPeer(ja.activityId, p.personaId), purpose: 'memory', visible },
-            ], ja.endAt, evId);
-          }
-        }
-        completed++;
-      }
-      return completed;
-    });
+    if (clock() !== tick) return 0;
+    const due = all(`SELECT activityId,revision,stage FROM joint_activities WHERE state='active' AND stage IN ('finish','legacy')
+      AND endAt<=? AND untilMs<=? ORDER BY endAt,activityId LIMIT ?`, tick, now(), BATCH);
+    if (due.length && db.isTransaction) throw Error('OUTSIDE_TRANSACTION_REQUIRED');
+    let completed = 0;
+    for (const key of due) completed += closeJoint(key, tick);
+    write(() => { if (clock() === tick) expireInvitations(tick); });
+    return completed;
   }
 
   return {
@@ -742,6 +928,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     setPlaceMeta,
     setActorState,
     leaveOnMove,
+    participating,
     relationPeer: (eventId, personaId) => get('SELECT peerId FROM social_event_peers WHERE eventId=? AND personaId=?',
       eventId, personaId)?.peerId,
     visibleActors,

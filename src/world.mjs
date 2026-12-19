@@ -16,6 +16,7 @@ const READ_TOOLS = new Set(['observe', 'inspect', 'listen', 'viewPlan', 'recall'
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const text = value => typeof value === 'string' && value.length <= 256 &&
   value.trim().length > 0 && !value.includes('\0') && value.isWellFormed();
+export { LIMIT as worldLimit, text as worldText };
 const version = n => Number.isSafeInteger(n) && n >= 0;
 const rejected = reasonCode => ({ receiptId: null, visible: { status: 'rejected', reasonCode } });
 
@@ -95,6 +96,11 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
       business_key TEXT PRIMARY KEY, scope TEXT NOT NULL, payload_digest TEXT NOT NULL,
       receipt_id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, response TEXT NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_stage_grants(
+      receiptId TEXT PRIMARY KEY REFERENCES world_calls(receipt_id),rootEventId TEXT NOT NULL,turnId TEXT NOT NULL,
+      policy INTEGER NOT NULL CHECK(policy=1),stages INTEGER NOT NULL CHECK(stages BETWEEN 1 AND 3),
+      maxAttempts INTEGER NOT NULL CHECK(maxAttempts=3)) STRICT;
+    CREATE INDEX IF NOT EXISTS world_grant_root ON world_stage_grants(rootEventId,turnId);
     CREATE TABLE IF NOT EXISTS world_effects (
       event_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL UNIQUE REFERENCES world_calls(receipt_id),
       evidence_id TEXT NOT NULL UNIQUE, stream_id TEXT NOT NULL, seq INTEGER NOT NULL,
@@ -155,17 +161,19 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
       now() < c.expiresAt && authorize(c) === true;
   }
 
-  // Topology is immutable after seed. Position revision fences leave/return;
+  // I11 only appends exits. Existing references remain bound to the same
+  // destination and position. Position revision fences leave/return;
   // object revision fences take/put ABA without invalidating unrelated objects.
   function scene(c) {
     const actor = db.prepare(`SELECT a.place,a.revision,p.name,s.ref_key FROM world_actors a
       JOIN world_places p ON p.id=a.place CROSS JOIN world_seed s WHERE a.id=?`).get(c.personaId);
     if (!actor) return null;
-    const binding = [scope(c), actor.place, actor.revision];
+    const vision = body ? body.vision(c.personaId) : {lit:true};
+    const binding = [scope(c), actor.place, actor.revision, vision.revision];
     const ref = (...parts) => createHmac('sha256', actor.ref_key).update(JSON.stringify([binding, ...parts])).digest('base64url');
-    const local = db.prepare('SELECT id,name,revision FROM world_items WHERE place=? ORDER BY id LIMIT ?')
+    const local = !vision.lit ? [] : db.prepare('SELECT id,name,revision FROM world_items WHERE place=? ORDER BY id LIMIT ?')
       .all(actor.place, LIMIT + 1);
-    const held = db.prepare('SELECT id,name,revision FROM world_items WHERE holder=? ORDER BY id LIMIT ?')
+    const held = !vision.lit ? [] : db.prepare('SELECT id,name,revision FROM world_items WHERE holder=? ORDER BY id LIMIT ?')
       .all(c.personaId, LIMIT + 1);
     const exits = db.prepare(`SELECT p.id,p.name FROM world_edges e JOIN world_places p ON p.id=e.dst
       WHERE e.src=? ORDER BY e.dst LIMIT ?`).all(actor.place, LIMIT + 1);
@@ -174,13 +182,13 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
     const itemRef = (kind,id,revision) => ref(kind,id,revision,body?.contentVersion(id));
     const item = (row, kind) => ({ ...row, itemRef: itemRef(kind, row.id, row.revision) });
     const s = {
-      actor, ref, itemRef, viewer:c, here: { name: actor.name, destinationRef: ref('floor') },
+      actor, ref, itemRef, viewer:c, lit:vision.lit, here: { name: actor.name, destinationRef: ref('floor') },
       items: local.filter(available).map(row => item(row, 'floor-item')),
       inventory: held.filter(available).map(row => item(row, 'held-item')),
       destinations: exits.map(row => ({ ...row, destinationRef: ref('exit', row.id) })),
     };
     if (social) {
-      s.actors = social.visibleActors(c, s);
+      s.actors = vision.lit ? social.visibleActors(c, s) : [];
       s.invitations = social.visibleInvitations(c, s);
       s.jointActivities = social.visibleJointActivities(c, s);
     }
@@ -190,6 +198,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
   function observe(s, observedAt) {
     const visibleItem = ({ name, itemRef, id }) => ({ name, itemRef, ...body?.describe(s.viewer,id) });
     const view = {
+      ...(!s.lit && {visibility:'limited'}),
       place: s.here, areaRef: s.ref('area'), items: s.items.map(visibleItem),
       inventory: s.inventory.map(visibleItem),
       destinations: s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef })),
@@ -227,6 +236,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
     if (name==='recall') return memory && {};
     if (BODY_TOOLS.has(name)) {
       if (!body) return null;
+      if ((['sleep','rest','read'].includes(name) || (name==='controlActivity' && args.operation==='resume')) &&
+          social?.participating(c.personaId)) return null;
       let internal=call;
       if (args.itemRef) {
         const item=[...s.items,...s.inventory].find(i=>i.itemRef===args.itemRef);
@@ -303,6 +314,19 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
     };
   }
 
+  // Policy 1. Reserve the entire deterministic prefix including release.
+  // A cancellation cannot recycle slots. I02 and I08 are counted separately.
+  function stages({name,args}) {
+    if (name==='read' || (name==='controlActivity' && args.operation==='resume')) return 3;
+    if (name==='sleep' || name==='proposeEvent') return 2;
+    if (name==='rest' || name==='startJoint' || (name==='changePlan' && args.operation!=='cancel')) return 1;
+    return 0;
+  }
+  function fits(root,turn,n) {
+    const used=db.prepare(`SELECT coalesce(sum(stages),0) total,
+      coalesce(sum(stages) FILTER (WHERE turnId=?),0) task FROM world_stage_grants WHERE rootEventId=?`).get(turn,root);
+    return used.total+n<=15 && used.task+n<=3;
+  }
   function record(c, call, key, payload, s, target, at) {
     const { worldInstanceId, personaId, turnId, rootEventId } = c;
     const { name, callId } = call;
@@ -313,7 +337,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
         runtimeGeneration: c.runtimeGeneration, permissionVersion: c.permissionVersion, attemptId: c.attemptId };
     const receiptId = randomUUID();
     let visible, effect, domain;
+    const slots=stages(call);
     if (!target) visible = rejected(name==='changePlan' && call.args.planRef!==plans?.view(c).planRef ? 'STALE_VERSION' : 'NOT_AVAILABLE').visible;
+    else if (slots && !fits(rootEventId,turnId,slots)) visible=rejected('STAGE_LIMIT').visible;
     else if (c.subjectKind === 'world_agent') {
       domain = worldAgent.apply(c, call, target, receiptId, key, payload);
       visible = domain.visible;
@@ -367,6 +393,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, plans,
     }
     db.prepare('INSERT INTO world_calls VALUES(?,?,?,?,?,?)')
       .run(key, scope(c), payload, receiptId, JSON.stringify(origin), JSON.stringify(response));
+    if (slots && ['accepted','committed','scheduled'].includes(visible.status)) {
+      db.prepare('INSERT INTO world_stage_grants VALUES(?,?,?,1,?,3)').run(receiptId,rootEventId,turnId,slots);
+    }
     if (event) {
       const fact = { ...event, ...effect, effectKind: name, subjectRef: personaId, targetRef: effect.objectRef };
       db.prepare('INSERT INTO world_effects VALUES(?,?,?,?,?,?)').run(event.eventId, receiptId,

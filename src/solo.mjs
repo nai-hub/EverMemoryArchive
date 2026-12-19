@@ -1,3 +1,4 @@
+import {turnControl} from './turn-control.mjs';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {openCore} from './core.mjs';
 import {openStore} from './store.mjs';
@@ -61,7 +62,7 @@ export function openSolo({file,projectId,card,world,pair,sdk,generate,clock=Date
   // participate in the same synchronous transaction. No inference inside it.
   const joined={...store,tx:fn=>db.isTransaction?fn(db):tx(fn)};
   function authority(c) {
-    if (closed || !config()?.enabled || (c.sessionId && c.sessionId!==privateSession)) return false;
+    if (closed || !turns.current(c.turnId) || !config()?.enabled || (c.sessionId && c.sessionId!==privateSession)) return false;
     return c.contentRef==='initiative' || c.contentRef==='plan-due' ? !!config().autonomy :
       c.sessionId===privateSession && !!one('SELECT 1 FROM letters WHERE turnId=? AND id=?',c.turnId,c.contentRef);
   }
@@ -72,7 +73,9 @@ export function openSolo({file,projectId,card,world,pair,sdk,generate,clock=Date
     }
   }
   const core=openCore({store:joined,projectId,worldInstanceId,authority,onFinish,personalInChat:true,policy:penguinPolicy});
+  let turns;
   try {
+    turns=turnControl(db);
     db.exec(`CREATE TABLE IF NOT EXISTS solo_config(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL,
       enabled INTEGER NOT NULL,autonomy INTEGER NOT NULL,thinking TEXT NOT NULL,nextAt INTEGER NOT NULL,profile TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS solo_requests(id TEXT PRIMARY KEY,hash TEXT NOT NULL,version INTEGER UNIQUE NOT NULL);
@@ -107,7 +110,7 @@ export function openSolo({file,projectId,card,world,pair,sdk,generate,clock=Date
     else if (path==='/settings') {
       // Revoke all uncommitted decisions. Keep prior action grants and the
       // same identity and binding. Settings cannot rewrite a physical effect.
-      write("UPDATE turns SET state='STALE_VERSION',revision=revision+1 WHERE state IN ('queued','running')");
+      turns.invalidate();
       write(`UPDATE solo_config SET version=version+1,enabled=?,autonomy=?,thinking=?,nextAt=max(nextAt,?)`,
         +b.enabled,+b.autonomy,b.thinking,t+halfHour);
     } else {
@@ -185,8 +188,8 @@ export function openSolo({file,projectId,card,world,pair,sdk,generate,clock=Date
   const boot=clock();
   function schedule(t,allowAutonomy) {
     const r=config();
-    write(`UPDATE turns SET state=CASE WHEN state='running' THEN 'NEEDS_ATTENTION' ELSE 'EXPIRED' END,
-      revision=revision+1 WHERE rowid IN (SELECT rowid FROM turns WHERE state IN ('queued','running') AND expiresAt<=? LIMIT 32)`,t);
+    turns.expire(t);
+    if (turns.retire(t)===32) return null;
     if (!r.enabled || !available || closed || core.stats().unknown) return false;
     if (one("SELECT 1 FROM turns WHERE state='running'")) return null;
     const letter=one(`SELECT t.turnId FROM turns t JOIN letters USING(turnId)

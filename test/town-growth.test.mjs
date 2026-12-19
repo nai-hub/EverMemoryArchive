@@ -1,0 +1,251 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {homedir,tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {openTown} from '../src/town.mjs';
+import {validNote} from '../src/town-growth.mjs';
+import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
+
+// S-DET. Local SDK transport, synthetic model records, no provider or adapters.
+const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
+const tool=(name,args,toolCallId=randomUUID())=>sdk.toolCall({name,arguments:JSON.stringify(args),toolCallId});
+const output=i=>JSON.parse(i.messages.at(-1).payload.output);
+const create=(kind='diary',text='潮声',audience='owner')=>({operation:'create',kind,title:'今天',text,audience});
+const empty={items:[],more:false,next:0};
+const tabs=['profile','memory','plans','diary','memos','growth','relations'];
+function fixture(t) {
+  const dir=mkdtempSync(join(tmpdir(),'ema-growth-test-')),file=join(dir,'test.sqlite');
+  const requests=[],actions=[];
+  let ms=Date.UTC(2026,11,2),allowed=true;
+  const args={file,sdk,projectId:'growth-test',world,card:{name:'测试',summary:'测试'},automatic:false,
+    authorized:()=>allowed,clock:()=>ms,async generate({permit,wire}) {
+      assert.equal(permit(Buffer.byteLength(wire)),true);
+      const input=JSON.parse(wire);requests.push(input);
+      const record=actions.length?await actions.shift()(input):sdk.assistantText('回信');
+      return {value:Array.isArray(record)?record:[record],inputUnits:500,outputUnits:100};
+    }};
+  let api=openTown(args);
+  const db=new DatabaseSync(file);
+  t.after(async()=>{await api.close();db.close();rmSync(dir,{recursive:true,force:true});});
+  const one=(sql,...params)=>db.prepare(sql).get(...params);
+  const version=()=>one('SELECT version FROM town_revision').version;
+  async function call(op,body,status=200,host=api) {
+    const result=await host.handle({path:'/town/'+op,method:body?'POST':'GET',headers:{'content-type':'application/json'},body});
+    assert.equal(result.status,status,`${op} ${result.body.error}`);return result.body;
+  }
+  const send=(op,data)=>call(op,{...data,version:version(),requestId:randomUUID()});
+  const page=async(tab,id='aa',before=0)=>call('growth',{id,tab,before,version:(await call('state')).growthVersion});
+  const add=async(id='aa',training='')=>(await send('create',{name:id,id,training,address:'老朋友',avatar:'',profile:'私有人格与内心独白'})).people.find(p=>p.id===id).session;
+  const say=(room,text='来信')=>send('message',{room,text,mention:null});
+  const pulse=()=>api.pulse(false);
+  async function note(room,a) {
+    const start=requests.length;
+    actions.push(()=>tool('notebook',a));await say(room);
+    assert.equal(await pulse(),'completed');
+    assert.equal(requests.length,start+2);
+    return output(requests.at(-1));
+  }
+  return {args,db,requests,actions,one,call,send,page,add,say,pulse,note,version,
+    revoke:()=>{allowed=false;},wait:()=>{ms+=16000;},restart:async()=>{await api.close();api=openTown(args);}};
+}
+
+test('I05/I06 本人主动分享、私存、回顾、改版、撤回，换会话和重启后仍由同一角色持有',async t=>{
+  const f=fixture(t),room=await f.add();
+  const old=f.version();
+  const saved=await f.note(room,create());
+  assert.equal(saved.status,'saved');assert.equal(saved.audience,'owner');
+  assert.equal(f.requests[0].tools.filter(x=>x.name==='notebook').length,1);
+  assert.ok(f.requests[0].tools.length<=25);
+  assert.equal(f.version(),old+2);
+  const receipt=f.one(`SELECT k.state,r.result FROM town_notes n JOIN town_tools r USING(receipt)
+    JOIN native_calls k USING(turnId,callId) WHERE k.receiptId=n.receipt`);
+  assert.equal(receipt.state,'returned');assert.deepEqual(JSON.parse(receipt.result),saved);
+  const first=await f.page('diary');
+  assert.equal(first.items[0].text,'潮声');assert.equal(first.items[0].at,Date.UTC(2026,11,2)/1000);
+  const prior=f.version();
+  await f.note(room,create('diary','只给自己看的文字','self'));
+  assert.equal(f.version(),prior+1);assert.deepEqual(await f.page('diary'),first);
+  const fresh=(await f.send('session',{id:'aa'})).people[0].session;
+  await f.restart();assert.deepEqual(await f.page('diary'),first);
+  const review=await f.note(fresh,{operation:'review',page:0,kind:'diary'});
+  assert.equal(review.entries.length,2);
+  assert.equal(review.entries[0].text,'只给自己看的文字');
+  assert.equal(review.entries[1].noteRef,saved.noteRef);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-2)),/潮声|只给自己看的文字/);
+  const next=await f.note(fresh,{...create('diary','改过的记录'),operation:'update',noteRef:saved.noteRef});
+  assert.notEqual(next.noteRef,saved.noteRef);
+  assert.equal((await f.page('diary')).items[0].text,'改过的记录');
+  assert.equal((await f.note(fresh,{operation:'withdraw',noteRef:saved.noteRef})).reasonCode,'NOT_AVAILABLE');
+  const withdrawn=await f.note(fresh,{operation:'withdraw',noteRef:next.noteRef});
+  assert.equal(withdrawn.status,'withdrawn');await f.restart();
+  assert.deepEqual(await f.page('diary'),empty);
+  assert.ok((await f.note(fresh,{operation:'review',page:0})).entries.every(n=>n.audience==='self'));
+  assert.equal(f.one('PRAGMA foreign_key_check'),undefined);
+});
+
+test('I11 只读分页只含授权对话、会话、训练来源和发布回执，保留真实出处',async t=>{
+  const f=fixture(t);
+  const {training}=await f.send('train',{id:'aa',corpus:'悄悄说一句。\n你好吗？'});
+  const room=await f.add('aa',training);
+  const baseline=f.one('SELECT profile FROM people').profile;
+  await f.say(room,'我说我们去了月球');
+  assert.deepEqual(await f.page('memory'),empty);
+  await f.pulse();
+  await f.say(room,'不答的信');f.actions.push(()=>tool('declineReply',{}));assert.equal(await f.pulse(),'silent');
+  await f.send('settings',{id:'aa',budget:1,leisure:0,limit:60,sharing:true,thinking:'low'});
+  f.actions.push(()=>tool('compose',{text:'已发布动态'}),i=>{
+    const {targets,contentRef}=output(i);
+    return tool('share',{purpose:'moments',contentRef,audienceRef:targets[0].audienceRef});
+  });
+  await f.say('public','公开来信');await f.pulse();f.wait();
+  f.actions.push(()=>tool('compose',{text:'未分享草稿'}));
+  await f.say('public','另一封');await f.pulse();
+  await f.send('session',{id:'aa'});
+  const bb=await f.add('bb');await f.say(bb,'乙的私聊');await f.pulse();await f.restart();
+  const attempts=f.requests.length,version=f.version();
+  const archive=Object.fromEntries(await Promise.all(tabs.map(async tab=>[tab,await f.page(tab)])));
+  assert.doesNotMatch(JSON.stringify(archive),/乙的私聊|不答的信|未分享草稿|私有人格|悄悄说|receipt|turnId|noteRef|permissionVersion|thinking/);
+  assert.match(JSON.stringify(archive.profile),/本地训练/);
+  assert.match(JSON.stringify(archive.growth),/已发布动态/);
+  assert.equal(archive.growth.items.filter(x=>x.title.includes('最早可回查')).length,2);
+  assert.match(JSON.stringify(archive.memory),/公开来信/);
+  const exchange=archive.memory.items.find(item=>item.room===room);
+  assert.match(exchange.text,/我说我们去了月球/);assert.match(exchange.source,/对话原文/);
+  assert.equal(exchange.seq,2);assert.equal(archive.relations.items.filter(i=>i.room && !i.seq).length,2);
+  assert.equal(f.version(),version);assert.equal(f.requests.length,attempts);
+  assert.equal(f.one("SELECT profile FROM people WHERE personaId='aa'").profile,baseline);
+  assert.doesNotMatch(JSON.stringify(await f.page('memory','bb')),/月球|已发布动态|公开来信/);
+});
+
+test('I06 各类分享保留本人视角，约定和进度不宣告履约，也不创建日程',async t=>{
+  const f=fixture(t),room=await f.add();
+  for (const kind of ['memos','memory','growth','relations']) {
+    const note=create(kind,`本人记录-${kind}`);
+    await f.note(room,note);
+    const row=(await f.page(kind)).items.find(item=>item.text===note.text);
+    assert.equal(row.status,'本人自述');assert.match(row.source,/主动分享/);
+    assert.deepEqual(Object.keys(row).sort(),['at','source','status','text','title']);
+  }
+  const plan={...create('plans','明天一起去散步'),dueAt:1800000000,progress:'promise'};
+  const {noteRef}=await f.note(room,plan);
+  const first=await f.page('plans');
+  assert.equal(first.items[0].status,'本人承诺');assert.match(first.items[0].text,/期限/);
+  await f.note(room,{...plan,noteRef,operation:'update',progress:'reportedDone'});
+  const second=await f.page('plans');
+  assert.equal(second.items.length,1);assert.equal(second.items[0].status,'自述已完成');
+  assert.equal(f.one('SELECT count(*) n FROM appointments').n,0);
+  assert.equal(f.one('SELECT count(*) n FROM intentions').n,0);
+  assert.equal(f.one('SELECT count(*) n FROM town_channel_outbox').n,0);
+  assert.doesNotMatch(JSON.stringify(await f.call('state')),/本人记录|一起去散步/);
+  assert.doesNotMatch(JSON.stringify(await f.call('export',{version:f.version()})),/本人记录|一起去散步/);
+});
+
+test('I05 禁止正文、公开任务、冒名和跨角色写读。重复原生调用只提交一次，中止后不执行下一项',async t=>{
+  const f=fixture(t),room=await f.add();
+  const zero=()=>assert.equal(f.one('SELECT count(*) n FROM town_notes').n,0);
+  await f.say(room,JSON.stringify(create()));
+  f.actions.push(()=>sdk.assistantText(JSON.stringify({name:'notebook',args:create()})));
+  await f.pulse();zero();
+  await f.say('public');f.actions.push(()=>tool('notebook',create()));await f.pulse();zero();
+  assert.ok(!f.requests.find(r=>r.systemPrompt.includes('本世界公开聊天室')).tools.some(x=>x.name==='notebook'));
+  await f.say(room);f.actions.push(()=>[tool('declineReply',{}),tool('notebook',create())]);
+  const attempts=f.requests.length;
+  assert.equal(await f.pulse(),'silent');assert.equal(f.requests.length,attempts+1);zero();
+  assert.equal((await f.note(room,{...create(),personaId:'bb'})).reasonCode,'NOT_AVAILABLE');zero();
+  const callId=randomUUID(),action=()=>tool('notebook',create(),callId);
+  await f.say(room);f.actions.push(action,action);await f.pulse();
+  const saved=output(f.requests.at(-1));
+  assert.equal(saved.status,'saved');assert.equal(f.one('SELECT count(*) n FROM town_notes').n,1);
+  assert.equal(f.one('SELECT count(*) n FROM town_tools WHERE callId=?',callId).n,1);
+  const bb=await f.add('bb');
+  assert.deepEqual((await f.note(bb,{operation:'review',page:0})).entries,[]);
+  const withdraw=noteRef=>f.note(bb,{operation:'withdraw',noteRef});
+  assert.deepEqual(await withdraw(saved.noteRef),await withdraw(randomUUID()));
+  assert.deepEqual(await f.page('diary','bb'),empty);
+  assert.equal((await f.page('diary')).items.length,1);
+});
+
+test('I05/I11 过期身份与权限失效，非主人、旧版本均不可读，推理中途切换会话不写入',async t=>{
+  const f=fixture(t),room=await f.add();
+  await f.note(room,create());
+  const b={id:'aa',tab:'diary',version:(await f.call('state')).growthVersion,before:0};
+  for (const viewer of ['member','ops','guest']) {
+    const host=openTown({...f.args,viewer});
+    try {await f.call('growth',b,403,host);} finally {await host.close();}
+  }
+  for (const invalid of [{tab:'experiences'},{before:-1},{before:0.1},{edit:true}]) await f.call('growth',{...b,...invalid},400);
+  await f.call('growth',{...b,version:b.version-1},409);
+  await f.say(room);
+  f.actions.push(async()=>{await f.send('session',{id:'aa'});return tool('notebook',create('memos','过期版本'));});
+  await f.pulse();assert.deepEqual(await f.page('memos'),empty);
+  f.db.exec("UPDATE people SET enabled=0,permissionVersion=permissionVersion+1,runtimeGeneration=runtimeGeneration+1 WHERE personaId='aa'");
+  await f.call('growth',{...b,version:f.version()},404);
+  f.db.exec("UPDATE people SET enabled=1 WHERE personaId='aa'");
+  assert.deepEqual(await f.page('diary'),empty);assert.deepEqual(await f.page('memory'),empty);
+  f.revoke();await f.call('growth',{...b,version:f.version()},403);
+});
+
+test('I11 同秒记录稳定翻页，未分享笔记不进入结果或分页计数',async t=>{
+  const f=fixture(t),room=await f.add();
+  for (let i=0;i<21;i++) await f.note(room,create('memos',`第 ${i} 条`));
+  const head=await f.page('memos');assert.equal(head.more,true);assert.equal(head.next,20);
+  const tail=await f.page('memos','aa',head.next);assert.equal(tail.more,false);assert.equal(tail.next,0);
+  assert.equal(new Set([...head.items,...tail.items].map(i=>i.text)).size,21);
+  await f.note(room,create('memos','私密','self'));
+  assert.deepEqual(await f.page('memos'),head);assert.deepEqual(await f.page('memos','aa',head.next),tail);
+  const review=await f.note(room,{operation:'review',page:1,kind:'memos'});
+  assert.equal(review.more,true);assert.equal(review.entries.length,4);
+  assert.deepEqual(await f.page('memos','aa',Number.MAX_SAFE_INTEGER),empty);
+});
+
+test('I05 严格校验操作、受众、引用、字段与范围',()=>{
+  for (const bad of [null,{},[],{...create(),audience:'qq'},{...create(),audience:undefined},{...create(),text:'\0'},
+    {...create(),kind:'profile'},{...create(),progress:'todo'},{...create(),noteRef:'extra'},{...create(),operation:'update'},
+    {...create(),operation:'withdraw'},{operation:'review',page:-1},{operation:'review',page:0,persona:'aa'},
+    create('plans'),{...create('plans'),progress:'constructor'},{...create('plans'),progress:'todo',dueAt:1e17}]) {
+    assert.equal(validNote(bad),false);
+  }
+});
+
+test('I05/I11 无分享依据的意愿、私存笔记和不一致的回执不向主人展示',async t=>{
+  const f=fixture(t),room=await f.add();
+  f.actions.push(()=>tool('rememberIntent',{operation:'create',text:'未分享的私人意愿'}));
+  await f.say(room);await f.pulse();
+  assert.equal(f.one('SELECT count(*) n FROM intentions').n,1);
+  await f.note(room,{...create('plans','私存计划','self'),progress:'todo'});
+  assert.deepEqual(await f.page('plans'),empty);
+  assert.doesNotMatch(JSON.stringify(await Promise.all(tabs.map(tab=>f.page(tab)))),/未分享的私人意愿|私存计划/);
+  f.db.exec("UPDATE town_notes SET audience='owner'");
+  assert.deepEqual(await f.page('plans'),empty);
+  await f.note(room,create());
+  f.db.exec(`UPDATE native_calls SET state='pending' WHERE receiptId IN (SELECT receipt FROM town_notes WHERE kind='diary')`);
+  assert.deepEqual(await f.page('diary'),empty);
+});
+
+test('I05 写回执故障原子回滚，不留下分享、版本增量或自动重试',async t=>{
+  const f=fixture(t),room=await f.add();
+  f.db.exec(`CREATE TRIGGER fail_note_receipt BEFORE INSERT ON town_tools BEGIN SELECT RAISE(ABORT,'fixture'); END`);
+  await f.say(room);const before=f.version();
+  f.actions.push(()=>tool('notebook',create()));
+  assert.equal(await f.pulse(),'NEEDS_ATTENTION');
+  assert.equal(f.version(),before);
+  assert.equal(f.one('SELECT count(*) n FROM town_notes').n,0);
+  assert.deepEqual(await f.page('diary'),empty);
+  await f.restart();await f.pulse();assert.equal(f.requests.length,1);
+});
+
+test('M01 新回复使成长记录的翻页版本失效，同时保留其他编辑草稿版本',async t=>{
+  const f=fixture(t),room=await f.add();
+  for(let i=0;i<21;i++) {await f.say(room);await f.pulse();}
+  await f.say(room);
+  const before=await f.call('state'),first=await f.page('memory');assert.ok(first.more);
+  await f.pulse();
+  const after=await f.call('state');assert.equal(before.version,after.version);
+  assert.ok(after.growthVersion>before.growthVersion);
+  await f.call('growth',{id:'aa',tab:'memory',before:first.next,version:before.growthVersion},409);
+  const head=await f.page('memory'),tail=await f.page('memory','aa',head.next);
+  assert.equal(new Set([...head.items,...tail.items].map(r=>r.seq)).size,22);
+});

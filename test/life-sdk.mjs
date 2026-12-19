@@ -129,7 +129,10 @@ export async function lifeScenarios(sdk) {
       assert.equal(s.db.prepare('SELECT active FROM intentions').get().active,0);
     }
     assert.equal(n('experiences'),n('cognition_history'));
-    assert.equal(n('facts'),n('inbox'));
+    assert.equal(n('facts'),n("inbox WHERE consumerId='personal' AND purpose='memory'"));
+    assert.equal(n("facts WHERE kind='plan.changed'"),n("inbox WHERE consumerId='schedule' AND purpose='due'"));
+    assert.equal(n('outbox'),n('inbox'));
+    assert.equal(n("outbox WHERE state!='confirmed'"),0);
     if (['sleep','rest','read','recall'].includes(mode)) assert.equal(s.db.prepare('SELECT status FROM mat_activities').get().status,'completed');
     console.log('life',mode,{count,events:n('facts'),memories:n('cognition_history')});
     s.close();

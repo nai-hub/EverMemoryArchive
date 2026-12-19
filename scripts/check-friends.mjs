@@ -1,17 +1,20 @@
 import {join} from 'node:path';
-import {readFileSync,readdirSync} from 'node:fs';
+import {readFileSync,readdirSync,chmodSync,existsSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 const [, ,lib,bundle]=process.argv;
 const sdk=join(lib,'node_modules/@prismshadow/penguin-core/dist');
 const {readLibraryPackage,assertPluginWorkbenchesInstallable,installPluginWorkbenches,workbenchDataDir,workbenchesDir}=await import(join(sdk,'index.js'));
 const plugin=readLibraryPackage(bundle);
+assert.equal(plugin.version,'0.5.2');
 assert.deepEqual(plugin.workbenches.map(w=>w.name),['ema-friends']);
+assert.equal(plugin.workbenches[0].version,'2026.12.19.4');
 await assertPluginWorkbenchesInstallable(process.cwd(),'demo','demo',[plugin]);
 const project='default_project',agent='ema_leader',home=process.env.PENGUIN_HOME;
 await assertPluginWorkbenchesInstallable(home,project,agent,[plugin]);
 await installPluginWorkbenches(home,project,agent,plugin);
 const wk=join(workbenchesDir(home,project,agent),'ema-friends');
+assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v052']);
 const {parseManifest,bootModules}=await import(join(sdk,'kernel/index.js'));
 const server=join(lib,'node_modules/@prismshadow/penguin-server/dist');
 const chunk=readdirSync(server).find(n=>/^chunk-.*\.js$/.test(n) && readFileSync(join(server,n),'utf8').startsWith('// src/ifaces.json'));
@@ -27,20 +30,52 @@ const tree=await bootModules(root,{ifaces,resources:{},published:{
   values:{Host:{host},WebModule:{web:{}}}}});
 try {
   const main=tree.api('Workbench','main');
-  assert.equal((await main.handle({method:'GET',path:'/state'})).status,401);
-  const {localArchive}=await import(join(wk,'lib/local.mjs'));
-  const headers={'x-ema-pair':localArchive().pair};
-  const get=()=>main.handle({method:'GET',path:'/state',headers});
-  const send=(path,body)=>main.handle({method:'POST',path,body,headers});
+  const {folder}=await import(join(wk,'lib-v052/local.mjs'));
+  const headers={'content-type':'application/json','sec-fetch-site':'same-origin'};
+  const get=()=>main.handle({method:'GET',path:'/town/state'});
+  const send=(path,body)=>main.handle({method:'POST',path:'/town/'+path,body,headers});
   const first=await get();
-  assert.equal(first.body.started,false);assert.equal(first.body.available,false);
-  const start={requestId:randomUUID(),version:0,enabled:true,autonomy:false,thinking:'low'};
-  const began=await send('/start',start);
-  assert.equal(began.status,200);assert.equal(began.body.persona.name,'亚托莉');
-  assert.equal(began.body.activity,null);assert.deepEqual(began.body.plans,[]);
-  assert.deepEqual(await send('/start',start),began);
-  assert.equal((await send('/message',{requestId:randomUUID(),version:1,text:'Hello'})).status,503);
-  assert.equal((await send('/advance',{version:1})).status,404);
-  assert.equal((await get()).body.usage.attempts,0);
-  console.log('Penguin install and isolated boot verified · paired archive · no model configured, zero attempts');
+  assert.equal(first.status,200);
+  assert.equal(existsSync(join(folder,'owner.pair')),false);
+  assert.deepEqual(first.body.people,[]);assert.equal(first.body.available,false);
+  assert.deepEqual(first.body.cards.map(c=>c.name),['亚托莉','大肥鱼','苍星怜']);
+  assert.deepEqual(first.body.models,[]);
+  const start={requestId:randomUUID(),version:0,id:'sea',name:'小海',address:'朋友',profile:'爱读书',avatar:'',training:''};
+  const began=await send('create',start);
+  assert.equal(began.status,200);assert.equal(began.body.people[0].name,'小海');
+  assert.deepEqual(began.body.world.plans,[]);
+  assert.equal(began.body.shared.pending,0);
+  const {usage,settings}=began.body.people[0];
+  assert.equal(settings.legacyBudget,false);assert.equal(settings.sharedBudget,null);assert.equal(settings.sharedLimit,null);
+  assert.equal(usage.pending,0);assert.equal(usage.unknown,0);assert.deepEqual(usage.quotes,{});
+  assert.equal((await send('create',start)).body.receiptId,began.body.receiptId);
+  assert.equal((await send('message',{requestId:randomUUID(),version:1,room:began.body.people[0].session,text:'Hello',mention:null})).status,503);
+  assert.equal((await send('advance',{version:1})).status,404);
+  assert.equal((await get()).body.people[0].usage.attempts,0);
+  assert.equal(began.body.people[0].channels.find(c=>c.channel==='bilibili').status,'DISCONNECTED');
+  assert.equal(began.body.people[0].channels.find(c=>c.channel==='qq').status,'UNAVAILABLE');
+  assert.equal(began.body.channelAdmin,'setup');
+  const command=async(path,values)=>{
+    const response=await send(path,{id:'sea',requestId:randomUUID(),version:(await get()).body.version,...values});
+    assert.equal(response.status,200,path+' '+(response.body?.error??''));return response.body;
+  };
+  const policy=await command('budget',{enabled:true,hardBudget:true,rate:7.25,budget:4,leisure:0,limit:101,
+    monthlyBudget:25,monthlyLeisure:0,monthlyLimit:1200,taskBudget:null,sharedBudget:null,sharedLimit:null});
+  assert.equal(policy.people[0].settings.limit,101);
+  const read={id:'sea',version:policy.version,before:0};
+  assert.ok((await send('growth',{...read,tab:'profile'})).body.items.length);
+  assert.deepEqual((await send('ledger',{...read,model:'',kind:'all',from:'',to:''})).body.items,[]);
+  // The Node permission model forbids fsync even in a permitted folder.
+  // This fixture checks rollback. The offline SDK rehearsal verifies commits.
+  const rejected=await send('connection',{id:'sea',version:policy.version,requestId:randomUUID(),adminCode:randomUUID(),
+    channel:'bilibili',remember:false,browse:false,remove:false});
+  assert.equal(rejected.status,404);assert.equal(rejected.body.error,'NOT_AVAILABLE');
+  assert.equal((await get()).body.channelAdmin,'setup');
+  assert.equal((await get()).body.people[0].usage.attempts,0);
+  assert.equal(readdirSync(folder).some(n=>n.startsWith('bili-')),false);
+  assert.ok(folder.startsWith(process.cwd()+'/'));
+  chmodSync(folder,0o755);
+  try {assert.equal((await get()).status,403);} finally {chmodSync(folder,0o700);}
+  assert.equal((await get()).status,200);
+  console.log('Penguin install and isolated boot verified · town · no model configured, zero attempts');
 } finally {tree.dispose();}

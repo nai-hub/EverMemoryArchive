@@ -1,7 +1,7 @@
 {
   "name": "ema-next",
   "version": "1.0.0-next.1",
-  "description": "EMA~异世界朋友收集 · Penguin 单人生活验证版",
+  "description": "EMA~异世界朋友收集 · Penguin 多角色社交工坊",
   "author": "Ema Fan Club",
   "license": "Apache-2.0",
   "private": true,
@@ -16,8 +16,9 @@
     "build": "node scripts/check-core.mjs",
     "build:friends": "node scripts/build-friends.mjs",
     "preview:friends": "node scripts/preview-friends.mjs",
+    "test:town:browser": "node scripts/browser-town.mjs",
     "test:friends:browser": "node scripts/browser-friends.mjs",
-    "friends:pair": "node scripts/pair-friends.mjs",
+    "friends:archive": "node scripts/archive-friends.mjs",
     "friends:install": "node scripts/install-friends.mjs"
   },
   "engines": {

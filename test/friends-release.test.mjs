@@ -1,0 +1,405 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {syncBuiltinESMExports} from 'node:module';
+import childProcess,{execFileSync,spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {copyFileSync,existsSync,linkSync,lstatSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {Socket} from 'node:net';
+import {homedir,tmpdir} from 'node:os';
+import {join,resolve,dirname} from 'node:path';
+import {parseOptions,release} from '../scripts/friends-release.mjs';
+
+const repo=resolve(import.meta.dirname,'..');
+const soloPackage=join(repo,'dist/ema-friends-upXshy/package');
+const townPackages={
+  '0.5.1':join(repo,'dist/ema-friends-SZ6RsY/package'),
+  '0.3.1':join(repo,'dist/ema-friends-TGOrk1/package'),
+  '0.4.0':join(repo,'dist/ema-friends-cnrU6u/package'),
+  '0.4.1':join(repo,'dist/ema-friends-Em1bhe/package'),
+  '0.4.2':join(repo,'dist/ema-friends-jvf2Dh/package'),
+  '0.5.0':join(repo,'dist/ema-friends-rqflfz/package'),
+};
+const sha=d=>createHash('sha256').update(d).digest('hex');
+const json=value=>JSON.stringify(value);
+function tree(dir) {
+  return readdirSync(dir,{recursive:true,withFileTypes:true}).filter(f=>f.isFile()).map(f=>{
+    const path=join(f.parentPath,f.name);
+    return [path.slice(dir.length+1),sha(readFileSync(path))];
+  }).sort(([a],[b])=>a<b?-1:1);
+}
+function put(file,body) {
+  mkdirSync(dirname(file),{recursive:true});
+  writeFileSync(file,body);
+}
+function fixture(bundle,version='0.5.2') {
+  const legacy=version!=='0.5.2', name='ema-friends';
+  const build={'0.2.0':'2026.12.18.2','0.3.1':'2026.12.18.4','0.5.2':'2026.12.19.4'}[version];
+  put(join(bundle,'package.json'),json({name:'@local/ema-friends',version}));
+  put(join(bundle,'icon.svg'),'<svg/>');
+  put(join(bundle,'ifaces.json'),json({hash:'a'.repeat(64),ifaces:{},types:{},modules:{Test:{name:'Test',kind:'component',requires:{},provides:{},children:[],contributes:{
+    'PluginLibraryModule.workbenches':[{id:'ema-friends.workbench',name,path:'workbenches/ema-friends'}]
+  }}},plugin:{modules:['Test'],replaces:[]}}));
+  const code=join(bundle,'workbenches',name);
+  put(join(code,'package.json'),json({name,version,penguin:{version:build,modules:[{name:'Workbench'}]}}));
+  const lib=legacy?'lib':'lib-v052';
+  const engines=version==='0.2.0'?['cognition','core','delivery','gate','life-tools','material','penguin',
+    'penguin-worker','planning','runtime','solo','stages','store','world']:['town','store'];
+  if (!legacy) engines.push('cleanup','turn-control','plan-schedule','social-directory','world-management','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
+  const ui=version==='0.2.0'?['app.js','icon.svg','index.html','style.css','window.svg']:['town.html','town.js','town.css'];
+  put(join(code,'index.ts'),`import './${lib}/service.mjs';`);
+  for (const file of ['service.mjs','local.mjs','atori.json','seaside.json']) put(join(code,lib,file),version);
+  if (!legacy) {
+    put(join(code,lib,'cards.mjs'),'export default [];');
+    put(join(code,lib,'cards.json'),'[]');
+  }
+  for (const file of engines) put(join(code,lib,'engine',file+'.mjs'),version);
+  for (const file of ui) put(join(code,'ui',file),version);
+  put(join(code,'ui/avatar.png'),Buffer.from([0,255,1]));
+}
+
+// Run SDK imports in a fresh process with no inherited Penguin settings or home.
+if (process.argv[2]!=='isolated') {
+  const scenarios=['install','upgrade','refuse','failure','lock','exchange','solo','interrupt'];
+  if (existsSync(soloPackage)) scenarios.push('solo-offline');
+  for (const [version,path] of Object.entries(townPackages)) if (existsSync(path)) scenarios.push(version);
+  for (const scenario of scenarios) test(`D03 managed workbench ${scenario}`,t=>{
+    const dir=mkdtempSync(join(tmpdir(),'ema-release-'));
+    t.after(()=>rmSync(dir,{recursive:true,force:true}));
+    const lib=resolve(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'));
+    execFileSync(process.execPath,[import.meta.filename,'isolated',scenario],{cwd:dir,timeout:30000,env:{
+      HOME:dir,TMPDIR:dir,PENGUIN_LIB:lib,PENGUIN_HOME:join(dir,'host'),PENGUIN_MACHINE_HOME:join(dir,'machine')}});
+  });
+} else {
+  assert.equal(process.cwd(),process.env.HOME);
+  assert.equal(process.env.PENGUIN_HOME,resolve('host'));
+  assert.equal(process.env.PENGUIN_MACHINE_HOME,resolve('machine'));
+  assert.match(process.cwd(),/\/ema-release-[a-zA-Z0-9]{6}$/);
+  Socket.prototype.connect=globalThis.fetch=()=>{throw Error('Network disabled');};
+  const sdk=await import(join(process.env.PENGUIN_LIB,'node_modules/@prismshadow/penguin-core/dist/index.js'));
+  const root=process.env.PENGUIN_HOME, projectId='default_project',agentId='ema_leader',folder=resolve('private');
+  const base=sdk.workbenchesDir(root,projectId,agentId), target=join(base,'ema-friends');
+  mkdirSync(dirname(base),{recursive:true});
+  const build=resolve('dist/ema-friends-fixture'),bundle=join(build,'package');
+  fixture(bundle);
+  put(resolve('dist/friends-build.txt'),build+'\n');
+  let locks=0;
+  const args={sdk,root,projectId,agentId,bundle,folder,async withMaintenance(path,fn){
+    assert.equal(path,folder);locks++;return fn();
+  }};
+  const run=options=>release({...args,...options});
+  const apply={apply:true,stopped:true};
+  const scenario=process.argv[3];
+  if (Object.hasOwn(townPackages,scenario)) {
+    // Only copy the offline release files into this test's temporary project.
+    const {acquireWriter,withMaintenance}=await import('../src/town-maintenance.mjs');
+    const pkg=sdk.readLibraryPackage(townPackages[scenario]);
+    assert.equal(pkg.version,scenario);
+    await sdk.installPluginWorkbenches(root,projectId,agentId,pkg);
+    const original=tree(target),online=scenario==='0.5.1',stopped=scenario==='0.3.1';
+    if (online) {
+      assert.equal(pkg.workbenches[0].version,'2026.12.19.3');
+      assert.equal(sha(json(original)),'4f65b79ce1eed416c5f5d539cc579f5e88016fd52e1a58865153c261e603d6ca');
+    }
+    const plan=await run();
+    assert.equal(plan.from,scenario);assert.equal(plan.to,'0.5.2');
+    assert.equal(plan.rollbackVersion,scenario);
+    const archive=join(dirname(base),'.ema-friends-releases',plan.sha256);
+    assert.equal(plan.requiresHostStopped,stopped);
+    const lib=join(target,stopped?'lib':'lib-v'+scenario.replaceAll('.',''));
+    if (['0.4.2','0.5.0','0.5.1'].includes(scenario)) {
+      for (const file of ['cards.mjs','cards.json']) assert.ok(existsSync(join(lib,file)));
+    } else {
+      put(join(lib,'cards.json'),'[]');
+      await assert.rejects(run({apply:true}),/Unmanaged/);
+      rmSync(join(lib,'cards.json'));
+    }
+    const old=readFileSync(join(lib,'service.mjs'));
+    put(join(lib,'service.mjs'),'unmanaged changes');
+    await assert.rejects(run({apply:true}),/Unknown/);
+    put(join(lib,'service.mjs'),old);
+    assert.equal(locks,0);
+    for (const rollback of [false,true,false]) {
+      const before=tree(target),unlock=acquireWriter(folder);
+      try {
+        // Without a database the online path must stop at the backup guard.
+        // Earlier versions must contend for the writer in both directions.
+        if (stopped) await assert.rejects(run({apply:true,rollback}),/--host-stopped/);
+        await assert.rejects(run({apply:true,rollback,stopped,withMaintenance}),online&&!rollback?/MISSING_DATABASE/:/WRITER_BUSY/);
+        assert.deepEqual(tree(target),before);
+      } finally {unlock();}
+      const result=await run({apply:true,rollback,stopped,withMaintenance:async(path,fn,mode)=>{
+        assert.deepEqual(mode,{online:online&&!rollback});return args.withMaintenance(path,fn);
+      }});
+      assert.equal(result.from,rollback?'0.5.2':scenario);
+      assert.equal(result.to,rollback?scenario:'0.5.2');
+      if (rollback) assert.deepEqual(tree(target),original);
+      else {
+        assert.equal(existsSync(lib),false);
+        assert.ok(existsSync(join(target,'lib-v052','service.mjs')));
+        assert.equal(sha(json(tree(target))),plan.sha256);
+        assert.deepEqual(tree(join(archive,scenario)),original);
+        assert.deepEqual(JSON.parse(readFileSync(join(archive,'rollback.json'))),
+          {release:plan.sha256,version:scenario,sha256:sha(json(original))});
+      }
+    }
+    assert.equal(locks,3);
+    if (online) {
+      const {DatabaseSync}=await import('node:sqlite');
+      const db=new DatabaseSync(join(folder,'town.sqlite'));
+      const migrated=tree(target);
+      try {
+        assert.equal((await run({rollback:true})).rollbackBlocked,false);
+        await assert.rejects(run({...apply,rollback:true,withMaintenance:async(_,fn)=>{
+          db.exec('CREATE TABLE world_stage_grants(id TEXT)');return fn();
+        }}),/INCOMPATIBLE_TOWN_ROLLBACK/);
+        assert.equal((await run({rollback:true})).rollbackBlocked,true);
+        await assert.rejects(run({...apply,rollback:true}),/INCOMPATIBLE_TOWN_ROLLBACK/);
+        assert.deepEqual(tree(target),migrated);
+      } finally {db.close();}
+    }
+  } else if (scenario==='interrupt' || scenario==='crash') {
+    const {withMaintenance}=await import('../src/town-maintenance.mjs');
+    const state=join(target,'state.json');
+    if (scenario==='crash') {
+      const exec=childProcess.execFileSync;
+      childProcess.execFileSync=(file,argv,options)=>{
+        if (argv.at(-2)!==target || argv.at(-1)!=='2') return exec(file,argv,options);
+        if (process.argv[4]==='after') exec(file,argv,options);
+        process.exit(77); // Hard exit bypasses finally, preserving the second link.
+      };
+      syncBuiltinESMExports();
+      await run({apply:true,withMaintenance,soloDigest:process.argv[5],rollback:process.argv[6]==='back'});
+      assert.fail('did not interrupt exchange');
+    }
+    fixture(resolve('solo'),'0.2.0');
+    await sdk.installPluginWorkbenches(root,projectId,agentId,sdk.readLibraryPackage(resolve('solo')));
+    args.soloDigest=sha(json(tree(target)));
+    put(state,'host state');
+    const inode=lstatSync(state).ino;
+    for (const direction of ['forward','back']) {
+      const rollback=direction==='back';
+      for (const point of ['before','after']) {
+        const child=spawnSync(process.execPath,[import.meta.filename,'isolated','crash',point,args.soloDigest,direction],{timeout:8000});
+        assert.equal(child.status,77,child.stderr.toString());
+        assert.equal(lstatSync(state).nlink,2);
+        const plan=await run();
+        assert.equal(plan.recoverStateLink,true);
+        assert.equal(lstatSync(state).nlink,2);
+        const change={apply:true,withMaintenance,rollback};
+        const archive=join(dirname(base),'.ema-friends-releases',plan.sha256);
+        const markers=readdirSync(archive).map(d=>join(archive,d,'state-link.json')).filter(file=>existsSync(file));
+        assert.equal(markers.length,1);
+        const proof=readFileSync(markers[0]);
+        put(markers[0],'{}');
+        await assert.rejects(run(change),/Unsafe host state/);
+        assert.equal(lstatSync(state).nlink,2);
+        put(markers[0],proof);
+        await assert.rejects(run({...change,withMaintenance:async()=>{throw Error('busy');}}),/busy/);
+        assert.equal(lstatSync(state).nlink,2);
+        await run(change);
+        assert.equal(lstatSync(state).nlink,1);
+        assert.equal(lstatSync(state).ino,inode);
+        assert.equal(readFileSync(state,'utf8'),'host state');
+        assert.equal((await run()).recoverStateLink,false);
+        assert.equal((await run()).from,rollback?'0.2.0':'0.5.2');
+        // Return to the starting version for the second crash in each direction.
+        if (point==='before') await run({apply:true,withMaintenance,rollback:!rollback});
+      }
+    }
+  } else if (scenario==='solo' || scenario==='solo-offline') {
+    const {withMaintenance}=await import('../src/town-maintenance.mjs');
+    if (scenario==='solo') fixture(resolve('solo'),'0.2.0');
+    const pkg=sdk.readLibraryPackage(scenario==='solo'?resolve('solo'):soloPackage);
+    await sdk.installPluginWorkbenches(root,projectId,agentId,pkg);
+    const original=tree(target);
+    assert.equal(original.length,27);
+    if (scenario==='solo') args.soloDigest=sha(json(original));
+    const state=join(target,'state.json'),cache=join(target,'.build','nested','output');
+    put(state,'host-owned');put(cache,'opaque');
+    put(join(target,'.harness','types.d.ts'),'generated');
+    const inode=lstatSync(state).ino;
+    mkdirSync(folder,{mode:0o700});
+    // Even a dangling path is not adopted, recreated or removed by town maintenance.
+    const solo=join(folder,'solo.sqlite');
+    symlinkSync(resolve('missing'),solo);
+    const saved=lstatSync(solo);
+    const plan=await run();
+    assert.equal(plan.from,'0.2.0');assert.equal(plan.requiresHostStopped,false);
+    assert.equal(plan.rollbackVersion,'0.2.0');
+    const archive=join(dirname(base),'.ema-friends-releases',plan.sha256);
+    assert.equal(existsSync(archive),false);
+    const change={apply:true,withMaintenance};
+    put(join(target,'other.json'),'unmanaged');
+    await assert.rejects(run(change),/Unmanaged/);
+    assert.equal(readFileSync(join(target,'other.json'),'utf8'),'unmanaged');
+    rmSync(join(target,'other.json'));
+    await run(change);
+    assert.deepEqual(tree(join(archive,'0.2.0')),original);
+    assert.equal(existsSync(join(target,'.build')),false);
+    assert.equal(existsSync(join(target,'.harness')),false);
+    assert.ok(tree(archive).some(([k,h])=>k.endsWith('/.harness/types.d.ts') && h===sha('generated')));
+    assert.equal(existsSync(join(target,'lib')),false);
+    assert.equal(existsSync(join(target,'lib-v052','service.mjs')),true);
+    assert.ok(tree(archive).some(([k,h])=>k.endsWith('/.build/nested/output') && h===sha('opaque')));
+    assert.equal(lstatSync(state).ino,inode);
+    assert.equal(lstatSync(state).nlink,1);
+    assert.equal((await run()).rollbackVersion,'0.2.0');
+    const pointer=join(archive,'rollback.json');
+    const reference=readFileSync(pointer);
+    assert.equal(JSON.parse(reference).version,'0.2.0');
+    put(pointer,'{}');
+    await assert.rejects(run({...change,rollback:true}),/Invalid rollback pointer/);
+    put(pointer,reference);
+    // A second, valid 0.3.1 backup must not redirect a 0.2.0 rollback.
+    fixture(resolve('alternate'),'0.3.1');
+    await sdk.installPluginWorkbenches(resolve('second'),projectId,agentId,sdk.readLibraryPackage(resolve('alternate')));
+    const other=join(sdk.workbenchesDir(resolve('second'),projectId,agentId),'ema-friends');
+    const alternate=tree(other);
+    args.legacyDigest=sha(json(alternate));
+    for (const [k] of alternate) put(join(archive,'0.3.1',k),readFileSync(join(other,k)));
+    const updated=tree(target);
+    const back=await run({rollback:true});
+    assert.equal(back.to,'0.2.0');assert.equal(back.requiresHostStopped,false);
+    put(join(target,'.harness','other.d.ts'),'cache only');
+    await run({...change,rollback:true});
+    assert.ok(tree(archive).some(([k,h])=>k.endsWith('/.harness/other.d.ts') && h===sha('cache only')));
+    assert.deepEqual(tree(target).filter(([k])=>k!=='state.json'),original);
+    assert.equal(lstatSync(state).ino,inode);
+    linkSync(state,resolve('alias'));
+    await assert.rejects(run(),/Unsafe host state/);
+    rmSync(resolve('alias'));
+    await run(change);
+    assert.deepEqual(tree(target),updated);
+    assert.equal(lstatSync(solo).ino,saved.ino);
+    assert.equal(lstatSync(solo).ctimeMs,saved.ctimeMs);
+    assert.equal(existsSync(resolve('missing')),false);
+  } else if (scenario==='install') {
+    for (const path of ['scripts/install-friends.mjs','scripts/friends-release.mjs','plugin/workbenches/ema-friends/lib/local.mjs']) {
+      mkdirSync(dirname(path),{recursive:true});copyFileSync(join(repo,path),path);
+    }
+    const initial=tree(process.cwd());
+    const out=execFileSync(process.execPath,['--permission',`--allow-fs-read=${process.cwd()}`,
+      `--allow-fs-read=${process.env.PENGUIN_LIB}`,'scripts/install-friends.mjs']);
+    assert.equal(JSON.parse(out).action,'install');
+    assert.deepEqual(tree(process.cwd()),initial);
+    assert.equal(existsSync(base),false);
+    assert.equal(existsSync(resolve('.local')),false);
+    assert.throws(()=>parseOptions(['--apply','--force']));
+    assert.equal((await run({apply:true})).action,'install');
+    assert.equal((await run(apply)).action,'verify');
+    assert.equal(locks,1);
+    await assert.rejects(run({rollback:true}));
+    const receipt=JSON.parse(readFileSync(join(target,'.plugin.json')));
+    assert.equal(receipt.pluginVersion,'0.5.2');assert.equal(receipt.version,'2026.12.19.4');
+    for (const file of ['cards.mjs','cards.json']) assert.ok(receipt.files.includes('lib-v052/'+file));
+    put(join(target,'lib-v050','service.mjs'),'stale');
+    await assert.rejects(run(apply),/Mixed library directories/);
+    assert.equal(locks,1);
+  } else if (scenario==='lock') {
+    const {acquireWriter,withMaintenance}=await import('../src/town-maintenance.mjs');
+    const unlock=acquireWriter(folder);
+    try {
+      await assert.rejects(run({...apply,withMaintenance}),/WRITER_BUSY/);
+      assert.equal(existsSync(base),false);
+    } finally {unlock();}
+    assert.equal((await run({...apply,withMaintenance})).action,'install');
+    assert.deepEqual(readdirSync(folder).sort(),['release.lock','writer.lock']);
+  } else if (scenario==='refuse') {
+    const code=join(bundle,'workbenches','ema-friends');
+    const manifest=join(code,'package.json'),savedManifest=readFileSync(manifest);
+    const stale=JSON.parse(savedManifest);
+    stale.penguin.version='2026.12.19.2';
+    put(manifest,json(stale));
+    await assert.rejects(run(apply),/Incompatible workbench/);
+    put(manifest,savedManifest);
+    for (const file of ['cards.mjs','cards.json']) {
+      const path=join(code,'lib-v052',file),saved=readFileSync(path);
+      rmSync(path);
+      await assert.rejects(run(apply),/Incompatible workbench/);
+      put(path,'');
+      await assert.rejects(run(apply),/Incompatible workbench/);
+      put(path,saved);
+    }
+    for (const old of ['lib-v040','lib-v041','lib-v042','lib-v050','lib-v051']) {
+      put(join(code,old,'cards.json'),'[]');
+      await assert.rejects(run(apply),/legacy lib/);
+      rmSync(join(code,old),{recursive:true});
+    }
+    put(join(code,'lib','extra.mjs'),'mixed');
+    await assert.rejects(run(apply),/legacy lib/);
+    rmSync(join(code,'lib'),{recursive:true});
+    renameSync(join(code,'lib-v052'),join(code,'lib'));
+    await assert.rejects(run(apply),/legacy lib/);
+    renameSync(join(code,'lib'),join(code,'lib-v052'));
+    mkdirSync(target,{recursive:true});
+    await assert.rejects(run(apply),/Empty/);
+    put(join(target,'index.ts'),'local edits');
+    await assert.rejects(run(apply),/Unmanaged/);
+    put(join(target,'.plugin.json'),json({plugin:'other',files:['../../state.json']}));
+    await assert.rejects(run(apply),/Unknown/);
+    symlinkSync(resolve('absent'),join(target,'ui'));
+    await assert.rejects(run(apply),/unsafe/);
+    rmSync(join(target,'ui'));
+    linkSync(join(target,'index.ts'),resolve('alias'));
+    await assert.rejects(run(apply),/unsafe/);
+    fixture(bundle,'0.3.1');
+    await assert.rejects(run(apply),/Incompatible/);
+    assert.equal(locks,0);
+  } else {
+    fixture(resolve('legacy'),'0.3.1');
+    await sdk.installPluginWorkbenches(root,projectId,agentId,sdk.readLibraryPackage(resolve('legacy')));
+    const original=tree(target);
+    await assert.rejects(run(apply),/Unknown/); // Same version, different bytes than shipped 0.3.1.
+    args.legacyDigest=sha(json(original));
+    const plan=await run();
+    assert.equal(plan.action,'upgrade');
+    assert.equal(plan.rollbackVersion,'0.3.1');
+    await assert.rejects(run({apply:true}),/--host-stopped/);
+    assert.equal(locks,0);
+    if (scenario==='exchange') {
+      const exec=childProcess.execFileSync;
+      let injected=false;
+      childProcess.execFileSync=(file,argv,options)=>{
+        const out=exec(file,argv,options);
+        if (argv.at(-2)===target && argv.at(-1)==='2') {
+          injected=true;
+          put(join(target,'index.ts'),'post-switch failure');
+        }
+        return out;
+      };
+      syncBuiltinESMExports();
+      try {await assert.rejects(run(apply),/Unknown/);}
+      finally {childProcess.execFileSync=exec;syncBuiltinESMExports();}
+      assert.ok(injected);
+      assert.deepEqual(tree(target),original);
+    } else if (scenario==='upgrade') {
+      await run(apply);
+      const updated=tree(target);
+      const history=join(dirname(base),'.ema-friends-releases',plan.sha256);
+      assert.deepEqual(tree(join(history,'0.3.1')),original);
+      assert.equal((await run({rollback:true})).action,'rollback');
+      await assert.rejects(run({rollback:true,apply:true}),/--host-stopped/);
+      assert.deepEqual(tree(target),updated);
+      await run({...apply,rollback:true});
+      assert.deepEqual(tree(target),original);
+      assert.deepEqual(tree(join(history,'0.5.2')),updated);
+      await run(apply);
+      assert.deepEqual(tree(target),updated);
+      put(join(history,'0.3.1','.plugin.json'),'{}');
+      await assert.rejects(run({...apply,rollback:true}),/Unknown/);
+      assert.deepEqual(tree(target),updated);
+      assert.equal(locks,3);
+    } else {
+      await assert.rejects(run({...apply,withMaintenance:async()=>{throw Error('busy');}}),/busy/);
+      await assert.rejects(run({...apply,sdk:{...sdk,async installPluginWorkbenches(...args){
+        await sdk.installPluginWorkbenches(...args);
+        put(join(sdk.workbenchesDir(...args),'ema-friends/index.ts'),'bad stage');
+      }}}),/Unknown/);
+      assert.deepEqual(tree(target),original);
+      await assert.rejects(run({...apply,withMaintenance:async(_,fn)=>{
+        put(join(target,'index.ts'),'concurrent edit');return fn();
+      }}),/Unknown/);
+      assert.equal(readFileSync(join(target,'index.ts'),'utf8'),'concurrent edit');
+    }
+  }
+}

@@ -14,9 +14,9 @@ export const fixturePolicy = Object.freeze({
   windowMs: 86_400_000, rootMs: 600_000, timeoutMs: 30_000,
 });
 
-// I04. Fixed Penguin DeepSeek V4 Flash route, micro-USD. Rates in
-// millionths of a dollar per million tokens. Reserve the full context window
-// even for a short request. Never rely on a character/token approximation.
+// I04. Shared limits and legacy DeepSeek V4 Flash rate, micro-USD. Rates in
+// millionths of a dollar per million tokens. The legacy solo example retains
+// full-window pricing. Only the metered town has two-stage admission.
 export const penguinPolicy = Object.freeze({
   ...fixturePolicy, route:'penguin', version:'v4-flash-1', inputPrice:142857, outputPrice:285714, fixedFee:0,
   textBytes:98304, outputUnits:2048, embeddingAttempts:0, fragments:0, rounds:3, perRound:1,
@@ -26,6 +26,26 @@ export const penguinPolicy = Object.freeze({
   concurrency:1, personaConcurrency:1, worldConcurrency:1, rootConcurrency:1,
 });
 const micro = (tokens,price) => Math.ceil(tokens * price / 1000000);
+const contextWindow=1_000_000;
+// Text-only SDK requests. Charge one input unit per UTF-8 byte, including
+// tool definitions and history, plus the same framing allowance used for
+// context admission. Never use an average characters/token estimate.
+const framing=1024;
+export function fitsPenguinInput(bytes,window=contextWindow) {
+  return Number.isSafeInteger(bytes) && bytes>0 && bytes<=131072 && bytes+framing+penguinPolicy.outputUnits<=window;
+}
+export const penguinReservation=micro(contextWindow,penguinPolicy.inputPrice)+micro(penguinPolicy.outputUnits,penguinPolicy.outputPrice);
+// Model prices come exclusively from the trusted project catalog. Retain the
+// persisted policy fingerprint and all shared limits across route changes.
+export function modelReservation(model,input=model?.contextWindow) {
+  if (!model || typeof model.provider!=='string' || typeof model.modelId!=='string' ||
+      !/^[a-zA-Z0-9_.-]{1,100}$/.test(model.provider) || !/^[a-zA-Z0-9_./:-]{1,200}$/.test(model.modelId) ||
+      model.id!==`${model.provider}/${model.modelId}` || !Number.isSafeInteger(model.contextWindow) ||
+      model.contextWindow<=penguinPolicy.outputUnits || ![model.inputPrice,model.outputPrice].every(n=>
+        Number.isSafeInteger(n) && n>=0 && Number.isSafeInteger(n*model.contextWindow))) return;
+  if (!count(input) || input>model.contextWindow) return;
+  return micro(input,model.inputPrice)+micro(penguinPolicy.outputUnits,model.outputPrice);
+}
 const hash = (...xs) => createHash('sha256').update(JSON.stringify(xs)).digest('hex');
 const fail = reason => ({ ok: false, reason });
 const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -62,7 +82,7 @@ function checkedPolicy(policy) {
 // No attachments, alternate routes, split output limits or caller-supplied prices.
 // A vector wire is a single fragment or one serialized array of strings. In
 // either case the adapter receives exactly that wire in a single submission.
-function measure(p, request) {
+function measure(p, request, model, dynamic) {
   if (!request || Object.keys(request).some(k => !['kind', 'wire', 'round', 'key'].includes(k))) return;
   const { kind, wire, round, key } = request;
   if (!['text', 'embedding'].includes(kind) || !id(key) || !id(wire) ||
@@ -80,9 +100,11 @@ function measure(p, request) {
   }
   if (p === penguinPolicy) {
     if (!text) return;
-    const limit = 1000000;
-    return {kind,wire,round,key:hash(key),digest:hash(kind,round,wire),input:limit,maxOutputUnits:p.outputUnits,
-      worst:micro(limit,p.inputPrice)+micro(p.outputUnits,p.outputPrice)};
+    const units=dynamic ? input+framing : model?.contextWindow??contextWindow;
+    const worst=model ? modelReservation(model,units) : penguinReservation;
+    if (worst===undefined || !fitsPenguinInput(input,model?.contextWindow)) return;
+    return {kind,wire,round,key:hash(key),digest:hash(kind,round,wire,model),model,
+      input:units,maxOutputUnits:p.outputUnits,worst};
   }
   const base = text ? input * p.inputPrice + p.fixedFee : input * p.embeddingPrice;
   const maxOutputUnits = text ? p.outputUnits : 0;
@@ -109,6 +131,8 @@ const schema = `
     output_units INTEGER, actual INTEGER, eligible INTEGER NOT NULL DEFAULT 0, reason TEXT,
     UNIQUE(task,request_key)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS gate_model(id TEXT PRIMARY KEY REFERENCES gate_attempt(id),
+    model TEXT NOT NULL,contextWindow INTEGER NOT NULL,inputPrice INTEGER NOT NULL,outputPrice INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS gate_handoff(id TEXT PRIMARY KEY REFERENCES gate_attempt(id),
     bytes INTEGER NOT NULL, submittedAt INTEGER NOT NULL) STRICT;
   CREATE INDEX IF NOT EXISTS gate_root ON gate_attempt(root);
@@ -118,8 +142,10 @@ const schema = `
   CREATE INDEX IF NOT EXISTS gate_pending ON gate_attempt(state,deadline);
 `;
 
-export function createGate({ db, tx, now, authorize, policy }) {
+export function createGate({ db, tx, now, authorize, policy, admit, accepted, selectModel, spendingLimits, recordQuote }) {
   const p = checkedPolicy(policy);
+  const custom = p===penguinPolicy && typeof spendingLimits==='function' && typeof admit==='function';
+  const dynamic=custom && typeof selectModel==='function';
   const fingerprint = p && hash(...Object.keys(fixturePolicy).map(k => p[k]));
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const write = (sql, ...args) => db.prepare(sql).run(...args).changes;
@@ -157,35 +183,71 @@ export function createGate({ db, tx, now, authorize, policy }) {
   // below cannot succeed once recovery releases an expired reservation. No
   // receipt lookup exists for this route: unknown goes straight to attention.
   function recoverAt(t) {
+    // Only this Penguin adapter has a durable, mandatory handoff. Legacy
+    // rows and any attempt that obtained a permit remain conservative.
+    const unsent=`(state='reserved' OR (? AND state='possible' AND reason='awaiting-permit'
+      AND NOT EXISTS (SELECT 1 FROM gate_handoff WHERE id=gate_attempt.id)))`;
     return write(`UPDATE gate_attempt SET
-      state=CASE state WHEN 'reserved' THEN 'released' WHEN 'metered' THEN 'settled' ELSE 'unknown' END,
-      reason=CASE state WHEN 'reserved' THEN 'unsent' WHEN 'metered' THEN 'recovered' ELSE 'NEEDS_ATTENTION' END
+      state=CASE WHEN ${unsent} THEN 'released' WHEN state='metered' THEN 'settled' ELSE 'unknown' END,
+      reason=CASE WHEN ${unsent} THEN 'unsent' WHEN state='metered' THEN 'recovered'
+        WHEN state='possible' AND EXISTS(SELECT 1 FROM gate_model m WHERE m.id=gate_attempt.id
+          AND gate_attempt.input_units<m.contextWindow) THEN 'unverified-handoff' ELSE 'NEEDS_ATTENTION' END
       WHERE seq IN (SELECT seq FROM gate_attempt WHERE state='metered'
-        OR (state IN ('reserved','possible') AND deadline<=?) ORDER BY seq LIMIT 32)`, t);
+        OR (state IN ('reserved','possible') AND deadline<=?) ORDER BY seq LIMIT 32)`,
+      +(p===penguinPolicy),+(p===penguinPolicy),t);
   }
   const recover = () => atomic(() => recoverAt(clock()));
-  atomic(() => { db.exec(schema); recoverAt(clock()); });
+  // Schema installation can join the host's synchronous boot transaction.
+  // Reservations, submissions and settlement still require their own commit.
+  const install = () => { db.exec(schema); recoverAt(clock()); };
+  if (db.isTransaction) install(); else atomic(install);
 
-  // Task/root limits span all windows. Concurrency always includes older
-  // in-flight and unresolved requests, even after a window changes.
-  function budget(scopes, bucket, worst) {
+  // A terminal, metering-unknown handoff keeps its entire charge and attempt
+  // count. Only independent roots may use the free execution slot. Legacy
+  // ambiguity and meter violations still fail closed, as does any live lease.
+  const isolated=`(state='unknown' AND reason IS 'NEEDS_ATTENTION' AND eligible=0 AND actual IS NULL
+    AND EXISTS(SELECT 1 FROM gate_handoff h JOIN gate_model m USING(id) WHERE h.id=gate_attempt.id))`;
+  function budget(scopes, bucket, worst, c, except='') {
+    // The town replaces the legacy fixed dollar ceilings under this same
+    // transaction. Keep task/root attempt limits, concurrency and the original
+    // policy fingerprint so old receipts stay valid after an upgrade.
+    const limits = custom ? spendingLimits(c) : null;
+    if (custom && (!limits || !['sharedAttempts','sharedBudget','taskBudget'].every(k=>limits[k]===null || count(limits[k])))) return 'disabled';
     for (const [name, value] of Object.entries(scopes)) {
-      const where = name === 'shared' ? '1' : `${name}=?`;
-      const args = name === 'shared' ? [] : [value];
+      const where = name === 'shared' ? 'id!=?' : `id!=? AND ${name}=?`;
+      const args = name === 'shared' ? [except] : [except,value];
       const windowed = name !== 'task' && name !== 'root';
       const used = get(`SELECT count(*) AS n,
         coalesce(sum(CASE WHEN state='settled' THEN actual ELSE worst END),0) AS cost
         FROM gate_attempt WHERE ${where} AND state!='released' ${windowed ? 'AND bucket=?' : ''}`,
       ...args, ...(windowed ? [bucket] : []));
-      if (used.n >= p[`${name}Attempts`] || used.cost + worst > p[`${name}Budget`]) return `${name}-budget`;
+      const attempts = !custom || name==='task' || name==='root' ? p[`${name}Attempts`] :
+        name==='shared' ? limits.sharedAttempts : null;
+      const amount = custom ? limits[`${name}Budget`]??null : p[`${name}Budget`];
+      if ((attempts!==null && used.n>=attempts) || !count(used.cost+worst) ||
+          (amount!==null && used.cost+worst>amount)) return `${name}-budget`;
       const cap = name === 'task' ? 1 : name === 'shared' ? p.concurrency : p[`${name}Concurrency`];
       const { n } = get(`SELECT count(*) AS n FROM gate_attempt WHERE ${where}
-        AND state IN ('reserved','possible','unknown')`, ...args);
+        AND state IN ('reserved','possible','unknown') ${custom && windowed?`AND NOT ${isolated}`:''}`, ...args);
       if (n >= cap) return `${name}-concurrency`;
     }
   }
 
   const rootStart = root => get('SELECT opened,world FROM gate_attempt WHERE root=? ORDER BY seq LIMIT 1', root);
+
+  function checkSpend(c,r,t,bucket,attemptId,worst,resize=false) {
+    const task=hash(c.turnId),root=hash(c.rootEventId);
+    const scopes={task,root,persona:hash(c.personaId),world:hash(c.worldInstanceId),shared:true};
+    const except=resize?attemptId:'';
+    let reason=budget(scopes,bucket,worst,c,except);
+    if (!reason && admit && admit(c,{attemptId,bucket,worst,resize})!==true) reason='local-budget';
+    if (dynamic && recordQuote && (!reason || reason.endsWith('-budget'))) {
+      const prior=get(`SELECT coalesce(sum(CASE WHEN state='settled' THEN actual ELSE worst END),0) amount
+        FROM gate_attempt WHERE task=? AND id!=? AND state!='released'`,task,except);
+      recordQuote(c,{at:t,model:r.model.id,amount:worst,taskUsed:prior.amount,denied:!!reason});
+    }
+    return reason;
+  }
 
   function reserve(c, r) {
     const t = clock();
@@ -208,9 +270,9 @@ export function createGate({ db, tx, now, authorize, policy }) {
     if (r.kind === 'text' && (r.round < usage.latest || r.round > usage.latest + 1 ||
         usage.inRound >= p.perRound)) return fail('round-limit');
     const bucket = Math.floor(t / p.windowMs);
-    const reason = budget({ task, root, persona, world, shared: true }, bucket, r.worst);
-    if (reason) return fail(reason);
     const attemptId = randomUUID();
+    const reason=checkSpend(c,r,t,bucket,attemptId,r.worst);
+    if (reason) return fail(reason);
     const deadline = Math.min(c.expiresAt, rootEnd, t + p.timeoutMs);
     write('UPDATE gate_control SET policy=? WHERE policy IS NULL', fingerprint);
     write(`INSERT INTO gate_attempt(id,task,root,persona,world,binding,request_key,digest,kind,round,
@@ -218,6 +280,7 @@ export function createGate({ db, tx, now, authorize, policy }) {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved')`,
     attemptId, task, root, persona, world, binding(c), r.key, r.digest, r.kind, r.round,
     (last?.ordinal ?? 0) + 1, t, bucket, deadline, r.input, r.maxOutputUnits, r.worst);
+    if (r.model) write('INSERT INTO gate_model VALUES(?,?,?,?,?)',attemptId,r.model.id,r.model.contextWindow,r.model.inputPrice,r.model.outputPrice);
     return { attemptId, deadline, bucket };
   }
 
@@ -227,16 +290,30 @@ export function createGate({ db, tx, now, authorize, policy }) {
       write(`UPDATE gate_attempt SET state='released', reason='unsent' WHERE id=? AND state='reserved'`, attemptId);
       return false;
     }
-    return write(`UPDATE gate_attempt SET state='possible' WHERE id=? AND state='reserved'`, attemptId) === 1;
+    return write(`UPDATE gate_attempt SET state='possible',reason=? WHERE id=? AND state='reserved'`,
+      p===penguinPolicy?'awaiting-permit':null,attemptId) === 1;
+  }
+
+  function liveMeterBreach(error,attemptId) {
+    return p===penguinPolicy && error?.code==='PENGUIN_METER' && get('SELECT 1 FROM gate_handoff WHERE id=?',attemptId);
   }
 
   function freeze(attemptId, breach = false) {
-    return atomic(() => {
-      if (breach) write('UPDATE gate_control SET quarantined=1');
-      write(`UPDATE gate_attempt SET state='unknown',reason=? WHERE id=? AND state IN ('possible','unknown')`,
-        breach ? 'meter-violation' : 'NEEDS_ATTENTION', attemptId);
-      return fail(breach ? 'meter-violation' : 'unknown');
-    });
+    // Persist the violation and the circuit breaker independently. Either
+    // surviving write must stop new work, even after process death. Recovery
+    // cannot classify a crashed dynamic handoff as an ordinary transport loss.
+    try {
+      atomic(() => {
+        const route=breach && dynamic && get('SELECT contextWindow,inputPrice,outputPrice FROM gate_model WHERE id=?',attemptId);
+        const exposure=route ? micro(route.contextWindow,route.inputPrice)+micro(p.outputUnits,route.outputPrice) : 0;
+        write(`UPDATE gate_attempt SET state='unknown',reason=?,worst=max(worst,?)
+          WHERE id=? AND state IN ('possible','unknown') AND reason IS NOT 'meter-violation'`,
+          breach ? 'meter-violation' : 'NEEDS_ATTENTION', exposure, attemptId);
+      });
+    } finally {
+      if (breach) atomic(()=>write('UPDATE gate_control SET quarantined=1'));
+    }
+    return fail(breach ? 'meter-violation' : 'unknown');
   }
 
   function latest(task, kind) {
@@ -270,7 +347,8 @@ export function createGate({ db, tx, now, authorize, policy }) {
     if (!count(units) || units > r.maxOutputUnits || !Object.hasOwn(response, 'value') ||
         Object.keys(response).some(k => !allowed.includes(k))) return freeze(attemptId, true);
     // Charge the undiscounted input rate even on cache hits.
-    const actual = live ? micro(input,p.inputPrice)+micro(units,p.outputPrice) : r.base + units * p.outputPrice;
+    const rate=r.model??p;
+    const actual = live ? micro(input,rate.inputPrice)+micro(units,rate.outputPrice) : r.base + units * p.outputPrice;
     // Commit the meter first. A crash from here on can never turn a known
     // bill into a retry, and recovery does not confer dispatch authority.
     const metered = atomic(() => write(`UPDATE gate_attempt SET state='metered',input_units=?,output_units=?,actual=?
@@ -280,17 +358,23 @@ export function createGate({ db, tx, now, authorize, policy }) {
       const t = clock();
       const current = !timedOut && authorized(c, t) && t < deadline && enabled() &&
         latest(hash(c.turnId), r.kind)?.id === attemptId;
+      const incomplete = live && response.value === null;
+      const reason = !current ? 'stale' : incomplete ? 'incomplete' : null;
       // Another worker may already have settled this exact meter in recovery.
       write(`UPDATE gate_attempt SET state='settled',eligible=?,reason=?
-        WHERE id=? AND state IN ('metered','settled')`, current ? 1 : 0, current ? null : 'stale', attemptId);
-      return current ? { ok: true, attemptId, value: response.value } : fail('stale');
+        WHERE id=? AND state IN ('metered','settled')`, reason ? 0 : 1, reason, attemptId);
+      if (current && r.round===1) accepted?.(c);
+      return reason ? fail(reason) : { ok: true, attemptId, value: response.value };
     });
   }
 
   async function run(ctx, request, send) {
     if (!p) return fail('disabled');
     try {
-      const c = context(ctx), r = measure(p, request);
+      const c = context(ctx);
+      const model = c && p===penguinPolicy && selectModel ? selectModel(c) : undefined;
+      if (selectModel && !model) return fail('disabled');
+      const r = measure(p, request, model,dynamic);
       if (!c || !r || typeof send !== 'function') return fail('invalid');
       const a = atomic(() => reserve(c, r));
       if (!a.attemptId) return a;
@@ -307,11 +391,20 @@ export function createGate({ db, tx, now, authorize, policy }) {
         return fail('stale');
       }
       const remaining = deadline - t;
+      // The database is authoritative across startup failures, deadline
+      // races, cancellation and transport errors. A late permit can only
+      // claim a still-possible row. No exception flag can undo a handoff.
+      const interrupted=()=>{
+        const unsent=p===penguinPolicy && atomic(()=>write(`UPDATE gate_attempt SET state='released',reason='unsent'
+          WHERE id=? AND state='possible' AND reason='awaiting-permit'
+          AND NOT EXISTS(SELECT 1 FROM gate_handoff WHERE id=?)`,attemptId,attemptId));
+        return unsent?fail('disabled'):freeze(attemptId);
+      };
       let timer, timedOut = false;
       const timeout = new Promise(resolve => {
         timer = setTimeout(() => {
           timedOut = true;
-          try { resolve(freeze(attemptId)); } catch { resolve(fail('storage')); }
+          try { resolve(interrupted()); } catch { resolve(fail('storage')); }
           controller.abort();
         }, remaining);
       });
@@ -319,13 +412,35 @@ export function createGate({ db, tx, now, authorize, policy }) {
       // if the substitute ignores cancellation and the caller already returned.
       // SDK initialization can outlive a lease. The live worker asks the
       // same gate again with the size of the final serialized API body.
-      const permit = bytes => atomic(()=>{
+      let refusal;
+      const authorizeBody = bytes => atomic(()=>{
         const edge=clock();
-        if (p!==penguinPolicy || !count(bytes) || !bytes || bytes>131072 || !enabled() ||
+        if (p!==penguinPolicy || refusal || (model && selectModel(c)!==model) || !fitsPenguinInput(bytes,model?.contextWindow) || !enabled() ||
             !authorized(c,edge) || edge>=deadline || Math.floor(edge/p.windowMs)!==a.bucket) return false;
-        return write(`INSERT OR IGNORE INTO gate_handoff SELECT id,?,? FROM gate_attempt
-          WHERE id=? AND binding=? AND state='possible'`,bytes,edge,attemptId,binding(c))===1;
+        if (!get(`SELECT 1 FROM gate_attempt WHERE id=? AND binding=? AND state='possible'
+          AND NOT EXISTS(SELECT 1 FROM gate_handoff WHERE id=?)`,attemptId,binding(c),attemptId)) return false;
+        if (dynamic) {
+          // SDK serialization can add bytes. Include the larger representation
+          // and recheck every bucket excluding ONLY this provisional hold.
+          const units=Math.max(r.input,bytes+framing),worst=modelReservation(model,units);
+          const reason=checkSpend(c,r,edge,a.bucket,attemptId,worst,true);
+          if (reason) {
+            write(`UPDATE gate_attempt SET state='released',reason='unsent' WHERE id=? AND state='possible'`,attemptId);
+            return {reason};
+          }
+          if (write(`UPDATE gate_attempt SET input_units=?,worst=? WHERE id=? AND state='possible'`,units,worst,attemptId)!==1)
+            throw Error('STALE_RESERVATION');
+        }
+        if (write('INSERT INTO gate_handoff VALUES(?,?,?)',attemptId,bytes,edge)!==1) throw Error('STALE_HANDOFF');
+        return {units:dynamic ? Math.max(r.input,bytes+framing) : r.input};
       });
+      const permit = bytes => {
+        const approval=authorizeBody(bytes);
+        if (!approval) return false;
+        if (approval.reason) {refusal=approval.reason;return false;}
+        r.input=approval.units;
+        return true;
+      };
       const submit = async () => {
         let response;
         try {
@@ -340,13 +455,12 @@ export function createGate({ db, tx, now, authorize, policy }) {
           response = await send(Object.freeze({ attemptId, wire: r.wire, kind: r.kind,
             submitBefore: Math.min(deadline, (a.bucket+1)*p.windowMs),
             signal: controller.signal, deadline, route: p.route, maxRetries: 0, fallback: false,
-            maxOutputUnits: r.maxOutputUnits, includesReasoning: true, ...(p===penguinPolicy && {permit}) }));
+            maxOutputUnits: r.maxOutputUnits, includesReasoning: true, ...(p===penguinPolicy && {permit}), ...(model && {model}) }));
         } catch (error) {
-          if (p===penguinPolicy && error?.unsent===true && atomic(()=>write(`UPDATE gate_attempt
-            SET state='released',reason='unsent' WHERE id=? AND state='possible'
-            AND NOT EXISTS(SELECT 1 FROM gate_handoff WHERE id=?)`,attemptId,attemptId))) return fail('disabled');
-          return freeze(attemptId);
+          if (liveMeterBreach(error,attemptId)) return freeze(attemptId,true);
+          return refusal?fail(refusal):interrupted();
         }
+        if (refusal) return fail(refusal);
         return receipt(c, r, a, response, timedOut);
       };
       try { return await Promise.race([submit(), timeout]); }
@@ -359,7 +473,8 @@ export function createGate({ db, tx, now, authorize, policy }) {
       count(*) FILTER(WHERE state='released') AS released,
       count(*) FILTER(WHERE state='possible') AS possible,
       count(*) FILTER(WHERE state='unknown') AS unknown,
-      count(*) FILTER(WHERE state IN ('possible','reserved','unknown')) AS active,
+      count(*) FILTER(WHERE state IN ('possible','reserved','unknown') ${custom?`AND NOT ${isolated}`:''}) AS active,
+      ${custom?`count(*) FILTER(WHERE state='unknown' AND NOT ${isolated}) AS blocking,`:''}
       count(*) FILTER(WHERE state IN ('metered','settled')) AS confirmed,
       count(*) FILTER(WHERE state='settled') AS settled,
       coalesce(sum(worst) FILTER(WHERE state NOT IN ('released','settled')),0) AS reserved,

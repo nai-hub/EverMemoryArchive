@@ -1,3 +1,5 @@
+import {turnJobs} from './cleanup.mjs';
+import {turnControl} from './turn-control.mjs';
 import { createHash, randomUUID as uid } from 'node:crypto';
 
 export const id = s => typeof s === 'string' && /^[\w.:-]{1,128}$/u.test(s);
@@ -9,6 +11,14 @@ export function digest(value) {
 
 export const sessionKey = route => digest([route.channelPluginId,route.accountRef,route.ownerId,route.scope,
   route.externalConversationRef,route.audienceRef,route.bindingVersion]);
+
+// The I06 preflight and the authoritative I02 consumption use the same
+// descendant limits. A preflight never reserves a new turn or resets a root.
+export function canDeriveTurn(db,parent) {
+  return !!parent && parent.depth<3 &&
+    db.prepare('SELECT count(*) n FROM turns WHERE rootEventId=?').get(parent.rootEventId).n<5 &&
+    db.prepare('SELECT count(*) n FROM turns WHERE parentTaskRef=?').get(parent.turnId).n<2;
+}
 
 // Trusted ingress only. A source is not an authorization to act.
 export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority}) {
@@ -34,6 +44,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     CREATE TABLE IF NOT EXISTS consumption(wakeId TEXT PRIMARY KEY REFERENCES stimuli(wakeId),
       outcome TEXT NOT NULL, turnId TEXT REFERENCES turns, commitRef TEXT UNIQUE NOT NULL);
   `);
+  const control=turnControl(db);
   const get = (sql,...args) => db.prepare(sql).get(...args);
   const run = (sql,...args) => db.prepare(sql).run(...args);
   const write = fn => db.isTransaction ? fn() : tx(fn);
@@ -51,7 +62,9 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
         runtimeGeneration=runtimeGeneration+1,enabled=?,tools=? WHERE personaId=? AND permissionVersion=?`,
       +enabled,JSON.stringify([...new Set(tools)]),personaId,expected);
       if (!changed.changes) return false;
-      run(`UPDATE turns SET state='STALE_VERSION',revision=revision+1 WHERE personaId=? AND state IN ('queued','running')`,personaId);
+      const stale=db.prepare(`SELECT turnId FROM turns WHERE personaId=? AND state IN ('queued','running')
+        ORDER BY state='running' DESC,rowid LIMIT 32`).all(personaId);
+      control.reject(stale.map(row=>row.turnId),now());
       return true;
     });
   }
@@ -106,7 +119,9 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
   }
   function permitted(s) {
     const row=scopeFor(s.wakeId);
-    return !!row && (!row.reminderId || !!validReminder?.(row.reminderId,s.personaId,s.parentTaskRef));
+    const original=get(`SELECT 1 FROM stimuli s JOIN people p USING(personaId) WHERE s.wakeId=? AND p.enabled=1
+      AND p.permissionVersion=s.permissionVersion AND p.runtimeGeneration=s.runtimeGeneration`,s.wakeId);
+    return !!original && !!row && (!row.reminderId || !!validReminder?.(row.reminderId,s.personaId,s.parentTaskRef));
   }
   function consume(wakeId) {
     return write(() => {
@@ -121,9 +136,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       let outcome = 'queued';
       if (!p.enabled || p.permissionVersion !== s.permissionVersion || p.runtimeGeneration !== s.runtimeGeneration) outcome = 'FORBIDDEN';
       else if (!permitted(s) || Math.min(rootDeadline,s.deadline) <= time) outcome = 'EXPIRED';
-      else if (s.parentTaskRef && (!parent || parent.depth >= 3 ||
-        get('SELECT count(*) n FROM turns WHERE rootEventId=?',parent.rootEventId).n >= 5 ||
-        get('SELECT count(*) n FROM turns WHERE parentTaskRef=?',parent.turnId).n >= 2)) outcome = 'ROOT_LIMIT';
+      else if (s.parentTaskRef && !canDeriveTurn(db,parent)) outcome = 'ROOT_LIMIT';
       const turnId = outcome === 'queued' ? uid() : null;
       if (turnId) run(`INSERT INTO turns VALUES(?,?,?,?,?,?,?,'queued',?,?,NULL,1)`,turnId,wakeId,
         parent?.rootEventId ?? wakeId,s.parentTaskRef,parent ? parent.depth+1 : 0,rootDeadline,
@@ -138,29 +151,32 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
   function claim(personaId,expectedTurn=null) {
     return tx(() => {
       const time = now();
-      run(`UPDATE turns SET state=CASE state WHEN 'running' THEN 'NEEDS_ATTENTION' ELSE 'EXPIRED' END,
-        revision=revision+1 WHERE rowid IN (SELECT rowid FROM turns WHERE personaId=? AND state IN ('running','queued')
-        AND expiresAt<=? LIMIT 32)`,personaId,time);
+      // The town and solo schedulers already expired a bounded page before
+      // selecting an exact turn. A direct runtime claimant has no scheduler.
+      if (!expectedTurn) control.expire(time,personaId);
       const p = person(personaId);
       if (!p?.enabled) return null;
       const current=get("SELECT * FROM turns WHERE personaId=? AND state='running'",personaId);
       if (current) {
-        if (permitted(current)) return null;
-        run("UPDATE turns SET state='STALE_VERSION',revision=revision+1 WHERE turnId=?",current.turnId);
+        if (current.expiresAt<=time || permitted(current)) return null;
+        control.reject([current.turnId],time);
+        if (turn(current.turnId).state==='running') return null;
       }
       const queue=db.prepare(`SELECT t.*,s.contentRef,s.confirmed FROM turns t JOIN stimuli s USING(wakeId)
         WHERE t.personaId=? AND state='queued' AND expiresAt>? AND (? IS NULL OR t.turnId=?)
-        ORDER BY t.rowid LIMIT 32`).all(personaId,time,expectedTurn,expectedTurn);
+        AND NOT EXISTS(SELECT 1 FROM cleanup_failures f WHERE f.job IN ${turnJobs} AND f.source=t.turnId
+          AND (f.state='NEEDS_ATTENTION' OR f.retryAt>?))
+        ORDER BY t.rowid LIMIT 32`).all(personaId,time,expectedTurn,expectedTurn,time);
       const t=queue.find(next=>{
-        if (permitted(next)) return next.confirmed || !scopeFor(next.wakeId).reminderId;
-        run("UPDATE turns SET state='EXPIRED',revision=revision+1 WHERE turnId=?",next.turnId);
+        if (next.rootDeadline>time && control.current(next.turnId) && permitted(next)) return next.confirmed || !scopeFor(next.wakeId).reminderId;
+        control.transition(next.turnId,time,()=>run("UPDATE turns SET state='EXPIRED',revision=revision+1 WHERE turnId=?",next.turnId));
         return false;
       });
       if (!t) return null;
       const scope=scopeOf(t.turnId);
-      const leaseId = uid(), expiresAt = Math.min(t.expiresAt,time+60000);
-      run(`UPDATE turns SET state='running',leaseId=?,expiresAt=?,revision=revision+1 WHERE turnId=? AND revision=?`,
-        leaseId,expiresAt,t.turnId,t.revision);
+      const leaseId = uid(), expiresAt = Math.min(t.rootDeadline,t.expiresAt,time+60000);
+      if (!control.transition(t.turnId,time,()=>run(`UPDATE turns SET state='running',leaseId=?,expiresAt=?,revision=revision+1
+        WHERE turnId=? AND revision=? AND state='queued'`,leaseId,expiresAt,t.turnId,t.revision))) return null;
       return Object.freeze({schemaVersion:1,projectId,worldInstanceId,subjectKind:'persona',subjectId:personaId,personaId,
         permissionVersion:p.permissionVersion,runtimeGeneration:p.runtimeGeneration,leaseId,expiresAt,
         ...(scope.sessionId && {sessionId:scope.sessionId,bindingVersion:scope.bindingVersion}),
@@ -176,7 +192,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     if (!scope || (scope.sessionId??undefined)!==c.sessionId || (scope.bindingVersion??undefined)!==c.bindingVersion || !permitted(t)) return false;
     return !!get(`SELECT 1 FROM turns t JOIN people p USING(personaId) WHERE personaId=? AND turnId=?
       AND leaseId=? AND rootEventId=? AND state='running' AND enabled=1 AND permissionVersion=?
-      AND runtimeGeneration=? AND expiresAt=? AND expiresAt>?`,c.personaId,c.turnId,c.leaseId,c.rootEventId,
+      AND runtimeGeneration=? AND expiresAt=? AND expiresAt>? AND expiresAt<=rootDeadline`,c.personaId,c.turnId,c.leaseId,c.rootEventId,
     c.permissionVersion,c.runtimeGeneration,c.expiresAt,now());
   }
   function finish(c,outcome,onCommit) {

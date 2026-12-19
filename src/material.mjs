@@ -35,6 +35,42 @@ function elapsed(b, at, effect) {
     thirst: clamp(b.thirst + dt - (effect === 'drink' ? 1500 : 0)), fatigue: clamp(b.fatigue + dt * rate) };
 }
 
+// Same rule and initial state for seed and later I11 additions. This only
+// inserts new rows in the caller's world transaction, never replaces a body.
+export function validMaterialItem({ kind, portions, pages, contentRevision = 1 }) {
+  if (!actions.has(kind)) return true;
+  if (kind !== 'book') return bounded(portions, 1000);
+  if (!Array.isArray(pages) || !bounded(pages.length, 256) || !bounded(contentRevision, Number.MAX_SAFE_INTEGER)) return false;
+  for (let i = 0; i < pages.length; i++) {
+    if (!text(Object.getOwnPropertyDescriptor(pages, i)?.value)) return false;
+  }
+  return true;
+}
+
+export function appendMaterial(db, at, { places = [], actors = [], items = [] }) {
+  if (!db.isTransaction) throw Error('material requires a transaction');
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+  for (const { id, lit = true } of places) {
+    if (typeof lit !== 'boolean') throw TypeError('invalid light');
+    run('INSERT INTO mat_lights VALUES(?,?,1)', id, +lit);
+  }
+  for (const { personaId } of actors) {
+    run('INSERT INTO mat_bodies VALUES(?,?,1,?,1800,1800,1800)', personaId, RULE, at);
+  }
+  for (const item of items) {
+    const { id, kind, pages, portions, contentRevision = 1 } = item;
+    if (!actions.has(kind)) continue; // Ordinary objects have no inferred use.
+    if (!validMaterialItem(item)) throw TypeError('invalid material item');
+    if (kind !== 'book') {
+      run('INSERT INTO mat_items VALUES(?,?,?,?,?,NULL)', id, kind, RULE, portions, portions);
+      continue;
+    }
+    run('INSERT INTO mat_items VALUES(?,?,?,?,0,?)', id, kind, RULE, pages.length, contentRevision);
+    const insert = db.prepare('INSERT INTO mat_pages VALUES(?,?,?,?,?)');
+    for (let i = 0; i < pages.length; i++) insert.run(id, contentRevision, i + 1, pages[i], digest(pages[i]));
+  }
+}
+
 export function material({ db, tx, now, worldInstanceId, person, publish, clock, scopeOf }) {
   if (!worldInstanceId || ![tx, now, person, publish, clock].every(f => typeof f === 'function')) {
     throw TypeError('material dependencies');
@@ -50,7 +86,9 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (!Number.isSafeInteger(n) || n < 0) throw Error('INVALID_WORLD_TIME');
     return n;
   }
-  write(() => db.exec(`
+  const foreground = "status='active' OR (status='paused' AND action!='read')";
+  write(() => {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS mat_lights(place TEXT PRIMARY KEY REFERENCES world_places,
       lit INTEGER NOT NULL CHECK(lit IN (0,1)), revision INTEGER NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS mat_blackouts(place TEXT PRIMARY KEY REFERENCES mat_lights,
@@ -80,7 +118,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     CREATE INDEX IF NOT EXISTS mat_due ON mat_activities(due,activityId) WHERE status='active';
     CREATE INDEX IF NOT EXISTS mat_here ON mat_activities(place,action,status);
     CREATE INDEX IF NOT EXISTS mat_person ON mat_activities(personaId);
-    CREATE UNIQUE INDEX IF NOT EXISTS mat_open ON mat_activities(personaId) WHERE status IN ('active','paused');
+    CREATE UNIQUE INDEX IF NOT EXISTS mat_reading ON mat_activities(personaId)
+      WHERE action='read' AND status IN ('active','paused');
     CREATE TABLE IF NOT EXISTS mat_grants(activityId TEXT REFERENCES mat_activities, generation INTEGER,
       sourceReceipt TEXT UNIQUE NOT NULL REFERENCES mat_effects(receiptId) DEFERRABLE INITIALLY DEFERRED,
       turnId TEXT UNIQUE NOT NULL, rootEventId TEXT NOT NULL,
@@ -88,40 +127,35 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     CREATE TABLE IF NOT EXISTS mat_effects(eventId TEXT PRIMARY KEY, receiptId TEXT UNIQUE NOT NULL,
       evidenceId TEXT UNIQUE, activityId TEXT, revision INTEGER NOT NULL, fact TEXT NOT NULL,
       UNIQUE(activityId,revision)) STRICT;
-  `));
+    `);
 
-  function seed({ places, actors, items }) {
+    // Only the foreground activity occupies the body. Keep one resumable
+    // reading per person. Replace exactly the legacy index, never any data.
+    const legacy = "CREATE UNIQUE INDEX mat_open ON mat_activities(personaId) WHERE status IN ('active','paused')";
+    const currentIndex = `CREATE UNIQUE INDEX mat_open ON mat_activities(personaId) WHERE ${foreground}`;
+    const old = get("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mat_open'")?.sql;
+    if (old === currentIndex) return;
+    if (old && old !== legacy) throw Error('UNKNOWN_ACTIVITY_INDEX');
+    if (old) db.exec('DROP INDEX mat_open');
+    db.exec(currentIndex);
+  });
+
+  function seed(data) {
     writing();
-    const at = time();
-    for (const { id, lit = true } of places) {
-      if (typeof lit !== 'boolean') throw TypeError('invalid light');
-      run('INSERT INTO mat_lights VALUES(?,?,1)', id, +lit);
-    }
-    for (const { personaId } of actors) {
-      run('INSERT INTO mat_bodies VALUES(?,?,1,?,1800,1800,1800)', personaId, RULE, at);
-    }
-    for (const { id, kind, pages, portions, contentRevision = 1 } of items) {
-      if (!actions.has(kind)) continue; // Ordinary objects have no inferred use.
-      if (kind !== 'book') {
-        if (!bounded(portions, 1000)) throw TypeError('invalid portions');
-        run('INSERT INTO mat_items VALUES(?,?,?,?,?,NULL)', id, kind, RULE, portions, portions);
-        continue;
-      }
-      if (!Array.isArray(pages) || !bounded(pages.length, 256) || !bounded(contentRevision, Number.MAX_SAFE_INTEGER)) {
-        throw TypeError('invalid book');
-      }
-      run('INSERT INTO mat_items VALUES(?,?,?,?,0,?)', id, kind, RULE, pages.length, contentRevision);
-      for (const [i, body] of pages.entries()) {
-        if (!text(body)) throw TypeError('invalid page');
-        run('INSERT INTO mat_pages VALUES(?,?,?,?,?)', id, contentRevision, i + 1, body, digest(body));
-      }
-    }
+    appendMaterial(db, time(), data);
   }
 
   const actor = id => get(`SELECT a.*,l.lit,l.revision lightRevision FROM world_actors a
     JOIN mat_lights l ON a.place=l.place WHERE a.id=?`, id);
   const body = id => get('SELECT * FROM mat_bodies WHERE personaId=?', id);
-  const latest = id => get('SELECT * FROM mat_activities WHERE personaId=? ORDER BY rowid DESC LIMIT 1', id);
+  const reading = id => get(`SELECT * FROM mat_activities WHERE personaId=? AND action='read'
+    AND status IN ('active','paused')`,id);
+  const latest = id => get(`SELECT * FROM mat_activities WHERE personaId=? AND (${foreground})`,id)
+    ?? reading(id) ?? get('SELECT * FROM mat_activities WHERE personaId=? ORDER BY since DESC,rowid DESC LIMIT 1',id);
+  function vision(personaId) {
+    const p=actor(personaId);
+    return {lit:!!p?.lit,revision:p?.lightRevision};
+  }
   const grant = a => get('SELECT * FROM mat_grants WHERE activityId=? AND generation=?', a.activityId, a.generation);
   function valid(c) {
     const p = person(c.personaId);
@@ -142,7 +176,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   }
   function describe(c, itemId) {
     const item = authorized(c) && local(actor(c.personaId), itemId);
-    if (!item || !actions.has(item.kind)) return {};
+    if (!item || !vision(c.personaId).lit || !actions.has(item.kind)) return {};
     return { uses: [actions.get(item.kind)], ...(item.kind === 'book'
       ? { pages: item.total, progress: item.progress } : { portions: item.portions }) };
   }
@@ -221,7 +255,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (name === 'eat' || name === 'drink') {
       return keys('itemId') && actions.get(local(p, args.itemId)?.kind) === name;
     }
-    if (open(a) || !newGrant()) return false;
+    if (!newGrant() || (open(a) && (a.action !== 'read' || name === 'read'))) return false;
     if (name === 'read') return keys('itemId') && room(PAGE * STAGES) && canRead(p, local(p, args.itemId));
     return (name === 'rest' || name === 'sleep') && keys('duration') && bounded(args.duration, 86400) &&
       room(args.duration + (name === 'sleep' ? PREPARE : 0));
@@ -302,6 +336,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       // authorized start rather than permanently occupying the body.
       const old = latest(p.id);
       if (open(old) && !valid(old)) attention(old);
+      const book = reading(p.id);
+      if (book && !valid(book)) attention(book);
       const id = uid();
       run(`INSERT INTO mat_activities(activityId,personaId,action,itemId,contentRevision,rule,permissionVersion,
         runtimeGeneration,status,stage,revision,generation,progress,total,place,actorRevision,lightRevision,since)
@@ -415,7 +451,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       result = settle(latest(c.personaId), at, { c, receiptId, reason: 'REQUESTED', cancel: operation === 'cancel' });
       if (!result) return { visible: { status: 'rejected', reasonCode: 'NOT_AVAILABLE' }, eventIds: [], evidenceIds: [] };
     } else result = begin(c, call, receiptId, at);
-    const a = latest(c.personaId);
+    const a = get('SELECT * FROM mat_activities WHERE activityId=?',result.activityId);
     const activity = { ...result.visible };
     if (open(a)) activity.activityRef = reference(c, a);
     result.visible = { status: control ? 'committed' : 'accepted', action: call.name, activity,
@@ -540,6 +576,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const a=latest(c.personaId);
     return a?.status==='active' && a.action==='sleep';
   }
-  return { backlogged, contentVersion, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout,
+  return { backlogged, contentVersion, vision, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout,
     noise: (place, sourceId, atTick) => environment(place, 'noise', sourceId, atTick) };
 }

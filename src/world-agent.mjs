@@ -3,6 +3,8 @@ import { digest } from './runtime.mjs';
 
 const LIMIT = 64;
 const BATCH = 32;
+const MAX_ATTEMPTS = 3;
+const LEASE_MS = 30_000;
 const FORBIDDEN_KINDS = new Set(['plan', 'intent', 'relationship', 'force_meet', 'appointment', 'persona_action']);
 const RECOVERY_KINDS = new Set(['restore_light', 'revert_effect', 'natural_decay']);
 const text = v => typeof v === 'string' && v.length <= 256 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
@@ -67,6 +69,20 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
       CHECK(submitStart < submitEnd),
       CHECK(effectiveStart < effectiveEnd)
     ) STRICT;
+    CREATE INDEX IF NOT EXISTS world_opportunity_expiry ON world_opportunities(submitEnd,opportunityId)
+      WHERE state IN ('pending','leased');
+    CREATE TABLE IF NOT EXISTS world_expiry_cursor (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), submitEnd INTEGER NOT NULL, opportunityId TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_expiry_failures (
+      opportunityId TEXT PRIMARY KEY REFERENCES world_opportunities,
+      attempts INTEGER NOT NULL, retryAtMs INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('retry','NEEDS_ATTENTION'))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS environment_advance (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER NOT NULL,
+      lease TEXT NOT NULL, untilMs INTEGER NOT NULL, attempts INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('running','retry','expiry_failed','NEEDS_ATTENTION'))
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS world_proposals (
       proposalId TEXT PRIMARY KEY,
       businessKey TEXT UNIQUE NOT NULL,
@@ -106,6 +122,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
       CHECK(startAt < endAt)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS env_due ON environment_effects(state, startAt, endAt);
+    CREATE INDEX IF NOT EXISTS env_start ON environment_effects(state, startAt, effectId);
     CREATE INDEX IF NOT EXISTS env_end ON environment_effects(state, endAt, effectId);
     CREATE TABLE IF NOT EXISTS world_agent_streams (
       streamId TEXT PRIMARY KEY,
@@ -177,18 +194,16 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
       if (!opp || opp.state === 'resolved') return null;
       const at = clock();
       if (at < opp.submitStart) return null;
-      if (at >= opp.submitEnd) {
-        run("UPDATE world_opportunities SET state='resolved',resolution='expired',resolvedAt=? WHERE opportunityId=?", at, opportunityId);
-        return null;
-      }
+      // Only the bounded expiry pass writes expired rows, including retries.
+      if (at >= opp.submitEnd) return null;
       const host = now();
       if (opp.state === 'leased' && opp.leaseUntilMs > host) return null;
-      if (opp.attempts >= 3) {
+      if (opp.attempts >= MAX_ATTEMPTS) {
         run("UPDATE world_opportunities SET state='resolved',resolution='failed',resolvedAt=? WHERE opportunityId=?", at, opportunityId);
         return null;
       }
       const nextLease = leaseId ?? uid();
-      const until = leaseUntilMs ?? (host + 30000);
+      const until = leaseUntilMs ?? (host + LEASE_MS);
       run("UPDATE world_opportunities SET state='leased',leaseId=?,leaseUntilMs=?,attempts=attempts+1 WHERE opportunityId=?",
         nextLease, until, opportunityId);
       return get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
@@ -198,7 +213,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
   function resolveNoProposal(opportunityId, leaseId) {
     return write(() => {
       const opp = get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
-      if (!opp || opp.state === 'resolved') return false;
+      if (!opp || opp.state === 'resolved' || clock() >= opp.submitEnd) return false;
       if (opp.state === 'leased' && leaseId && opp.leaseId !== leaseId) return false;
       run("UPDATE world_opportunities SET state='resolved',resolution='no_proposal',resolvedAt=? WHERE opportunityId=?",
         clock(), opportunityId);
@@ -463,59 +478,171 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
     }
   }
 
-  // Recompute from durable state so a restart cannot expose a partially
-  // settled world as a fresh observation or grant an action in that gap.
-  function backlogged() {
-    const at = clock();
+  function effectsDue(at) {
     return !!get(`SELECT 1 FROM environment_effects WHERE state='scheduled' AND startAt<=?
       UNION ALL SELECT 1 FROM environment_effects WHERE state='active' AND endAt<=? LIMIT 1`, at, at);
   }
 
-  function advance(tick = clock()) {
-    if (!Number.isSafeInteger(tick) || tick < 0) throw new Error('INVALID_WORLD_TIME');
-    function settle() {
-      writing();
-      run("UPDATE world_opportunities SET state='resolved',resolution='expired',resolvedAt=? WHERE state IN ('pending','leased') AND submitEnd<=?",
-        tick, tick);
-      // Include both edges when recovering across a whole window. At equal
-      // times [start,end) requires removing the previous effect first.
-      const edges = all(`SELECT effectId, startAt AS at, 1 AS activating FROM environment_effects
-          WHERE state='scheduled' AND startAt<=?
-        UNION ALL SELECT effectId, endAt AS at, 0 AS activating FROM environment_effects
-          WHERE state IN ('scheduled','active') AND endAt<=?
-        ORDER BY at, activating, effectId LIMIT ?`, tick, tick, BATCH + 1);
-      let activated = 0, expired = 0;
-      for (const edge of edges.slice(0, BATCH)) {
-        const active = !!edge.activating;
-        const eff = get(`SELECT e.*, p.turnId, p.rootEventId, pl.name placeName
-          FROM environment_effects e JOIN world_proposals p USING(proposalId) JOIN world_places pl ON pl.id=e.scopePlaceId
-          WHERE e.effectId=? AND e.state=?`, edge.effectId, active ? 'scheduled' : 'active');
-        if (!eff) throw Error('NEEDS_ATTENTION');
-        applyPhysical(eff, active, edge.at);
-        const visible = {
-          status: active ? 'active' : 'ended',
-          kind: eff.kind,
-          place: eff.placeName,
-          effectiveWindow: { startAt: eff.startAt, endAt: eff.endAt, timeZone: 'UTC' },
-          recovery: eff.recoveryKind,
-          ruleVersion: eff.ruleVersion,
-        };
-        const ctx = { turnId: eff.turnId, rootEventId: eff.rootEventId, permissionVersion: 1 };
-        const emitted = emitEnv(ctx, uid(), active ? 'environment.applied' : 'environment.expired',
-          eff.effectId, eff.scopePlaceId, visible, edge.at);
-        if (active) {
-          run("UPDATE environment_effects SET state='active',appliedEventId=?,appliedEvidenceId=? WHERE effectId=?",
-            emitted.eventId, emitted.evidenceId, eff.effectId);
-          activated++;
-        } else {
-          run("UPDATE environment_effects SET state='ended',expiredEventId=?,expiredEvidenceId=? WHERE effectId=?",
-            emitted.eventId, emitted.evidenceId, eff.effectId);
-          expired++;
-        }
-      }
-      return { activated, expired, ...(edges.length > BATCH && { pending: true }) };
+  // A failed clock transaction still has its OLD tick. Keep the barrier even
+  // when that tick alone would make a failed blackout look like future work.
+  const guard = () => get('SELECT * FROM environment_advance WHERE singleton=1');
+  const backlogged = () => !!guard() || effectsDue(clock());
+  const due = tick => effectsDue(tick) || !!get(`SELECT 1 FROM world_opportunities
+    WHERE state IN ('pending','leased') AND submitEnd<=? LIMIT 1`, tick);
+  const pending = state => ({ activated: 0, expired: 0, pending: true,
+    ...(state === 'NEEDS_ATTENTION' && { reasonCode: state }) });
+
+  function cursor(row) {
+    run('INSERT OR REPLACE INTO world_expiry_cursor VALUES(1,?,?)', row.submitEnd, row.opportunityId);
+  }
+
+  // Expiry is housekeeping, never a reason to postpone a physical edge.
+  // Seek past quarantined keys even if a full page consists of broken rows.
+  function expireOpportunities(tick, claim) {
+    const page = after => all(`SELECT submitEnd,opportunityId FROM world_opportunities
+      WHERE state IN ('pending','leased') AND submitEnd<=? AND (submitEnd,opportunityId)>(?,?)
+      ORDER BY submitEnd,opportunityId LIMIT ?`, tick, after?.submitEnd ?? Number.MIN_SAFE_INTEGER,
+      after?.opportunityId ?? '', BATCH);
+    const after = get('SELECT * FROM world_expiry_cursor WHERE singleton=1');
+    let rows = page(after);
+    if (!rows.length && after) rows = page();
+    for (const row of rows) {
+      const failure = get('SELECT * FROM world_expiry_failures WHERE opportunityId=?', row.opportunityId);
+      if (failure && (failure.state === 'NEEDS_ATTENTION' || failure.retryAtMs > now())) continue;
+      claim.expiring = row;
+      const result = run(`UPDATE world_opportunities SET state='resolved',resolution='expired',resolvedAt=?
+        WHERE opportunityId=? AND state IN ('pending','leased') AND submitEnd<=?`, tick, row.opportunityId, tick);
+      if (result.changes !== 1) throw Error('NEEDS_ATTENTION');
+      if (failure) run('DELETE FROM world_expiry_failures WHERE opportunityId=?', row.opportunityId);
+      claim.expiring = null;
     }
-    return db.isTransaction ? settle() : write(settle);
+    if (rows.length) cursor(rows.at(-1));
+  }
+
+  function reserve(tick) {
+    const prior = guard();
+    if (!prior && !due(tick)) return {};
+    if (tick < clock()) throw Error('WORLD_TIME_ROLLBACK');
+    const host = now();
+    if (prior) {
+      if (prior.state === 'NEEDS_ATTENTION' || host < prior.untilMs || tick < prior.tick) return pending(prior.state);
+      if (prior.attempts >= MAX_ATTEMPTS) {
+        run("UPDATE environment_advance SET state='NEEDS_ATTENTION' WHERE singleton=1");
+        return pending('NEEDS_ATTENTION');
+      }
+    }
+    const lease = uid(), attempts = (prior?.attempts ?? 0) + 1;
+    run("INSERT OR REPLACE INTO environment_advance VALUES(1,?,?,?,?,'running')", tick, lease, host + LEASE_MS, attempts);
+    return { lease, attempts, skipExpiry: prior?.state === 'expiry_failed' && effectsDue(tick) };
+  }
+
+  function failed(claim) {
+    if (guard()?.lease !== claim.lease) return;
+    const host = now();
+    if (claim.expiring) {
+      const { opportunityId } = claim.expiring;
+      const attempts = (get('SELECT attempts FROM world_expiry_failures WHERE opportunityId=?', opportunityId)?.attempts ?? 0) + 1;
+      run('INSERT OR REPLACE INTO world_expiry_failures VALUES(?,?,?,?)', opportunityId, attempts,
+        host + 1000 * 2 ** (attempts - 1), attempts >= MAX_ATTEMPTS ? 'NEEDS_ATTENTION' : 'retry');
+      cursor(claim.expiring);
+      // The physical pass did not run. Keep its barrier and give it priority.
+      run("UPDATE environment_advance SET state='expiry_failed',attempts=attempts-1,untilMs=0 WHERE lease=?", claim.lease);
+      return;
+    }
+    // Allow one immediate recovery, then back off on the monotonic host clock.
+    run('UPDATE environment_advance SET state=?,untilMs=? WHERE lease=?',
+      claim.attempts >= MAX_ATTEMPTS ? 'NEEDS_ATTENTION' : 'retry',
+      claim.attempts === 2 ? host + 2000 : 0, claim.lease);
+  }
+
+  // Wrap the caller's synchronous clock transaction. The reservation survives
+  // rollback or process loss. Only the same lease can release it, atomically
+  // with the clock, physical changes, facts and projections.
+  let activeClaim;
+  function withAdvance(tick, fn) {
+    if (!Number.isSafeInteger(tick) || tick < 0) throw Error('INVALID_WORLD_TIME');
+    if (activeClaim) throw Error('Nested advance');
+    // Fresh town seeding already owns a transaction and has no due work.
+    let claim = {};
+    if (guard() || due(tick)) {
+      if (db.isTransaction) throw Error('OUTSIDE_TRANSACTION_REQUIRED');
+      claim = write(() => reserve(tick));
+    }
+    if (claim.pending) return claim;
+    activeClaim = claim;
+    try {
+      return fn();
+    } catch (error) {
+      if (claim.lease) write(() => failed(claim));
+      throw error;
+    } finally {
+      activeClaim = undefined;
+    }
+  }
+
+  function advance(tick = clock()) {
+    if (!Number.isSafeInteger(tick) || tick < 0) throw Error('INVALID_WORLD_TIME');
+    if (!db.isTransaction) return withAdvance(tick, () => write(() => advance(tick)));
+    const claim = activeClaim ?? {};
+    const current = guard();
+    if (current?.lease !== claim.lease || (current && (current.tick !== tick || current.untilMs <= now()))) {
+      throw Error('EXPIRED_STAGE_LEASE');
+    }
+    if (activeClaim && !current) {
+      // A concurrent proposal between discovery and the clock write requires
+      // a fresh reservation. Roll the tick back without touching the new edge.
+      if (due(tick)) throw Error('ENVIRONMENT_PENDING');
+      return { activated: 0, expired: 0 };
+    }
+    if (!claim.skipExpiry) expireOpportunities(tick, claim);
+    const result = settleEffects(tick);
+    if (current && (now() >= current.untilMs ||
+        run('DELETE FROM environment_advance WHERE lease=?', claim.lease).changes !== 1)) {
+      throw Error('EXPIRED_STAGE_LEASE');
+    }
+    return result;
+  }
+
+  function settleEffects(tick) {
+    // Include both edges when recovering across a whole window. At equal
+    // times [start,end) requires removing the previous effect first.
+    // Limit each ordered index scan before the merge, including large sets
+    // of simultaneous edges. SQLite otherwise sorts the entire due range.
+    const edges = all(`SELECT * FROM (SELECT effectId, startAt AS at, 1 AS activating FROM environment_effects
+        WHERE state='scheduled' AND startAt<=? ORDER BY startAt,effectId LIMIT ?)
+      UNION ALL SELECT * FROM (SELECT effectId, endAt AS at, 0 AS activating FROM environment_effects
+        WHERE state='scheduled' AND endAt<=? ORDER BY endAt,effectId LIMIT ?)
+      UNION ALL SELECT * FROM (SELECT effectId, endAt AS at, 0 AS activating FROM environment_effects
+        WHERE state='active' AND endAt<=? ORDER BY endAt,effectId LIMIT ?)
+      ORDER BY at, activating, effectId LIMIT ?`, tick, BATCH + 1, tick, BATCH + 1, tick, BATCH + 1, BATCH + 1);
+    let activated = 0, expired = 0;
+    for (const edge of edges.slice(0, BATCH)) {
+      const active = !!edge.activating;
+      const eff = get(`SELECT e.*, p.turnId, p.rootEventId, pl.name placeName
+        FROM environment_effects e JOIN world_proposals p USING(proposalId) JOIN world_places pl ON pl.id=e.scopePlaceId
+        WHERE e.effectId=? AND e.state=?`, edge.effectId, active ? 'scheduled' : 'active');
+      if (!eff) throw Error('NEEDS_ATTENTION');
+      applyPhysical(eff, active, edge.at);
+      const visible = {
+        status: active ? 'active' : 'ended',
+        kind: eff.kind,
+        place: eff.placeName,
+        effectiveWindow: { startAt: eff.startAt, endAt: eff.endAt, timeZone: 'UTC' },
+        recovery: eff.recoveryKind,
+        ruleVersion: eff.ruleVersion,
+      };
+      const ctx = { turnId: eff.turnId, rootEventId: eff.rootEventId, permissionVersion: 1 };
+      const emitted = emitEnv(ctx, uid(), active ? 'environment.applied' : 'environment.expired',
+        eff.effectId, eff.scopePlaceId, visible, edge.at);
+      const result = run(active
+        ? "UPDATE environment_effects SET state='active',appliedEventId=?,appliedEvidenceId=? WHERE effectId=? AND state='scheduled'"
+        : "UPDATE environment_effects SET state='ended',expiredEventId=?,expiredEvidenceId=? WHERE effectId=? AND state='active'",
+        emitted.eventId, emitted.evidenceId, eff.effectId);
+      if (result.changes !== 1) throw Error('NEEDS_ATTENTION');
+      if (active) activated++;
+      else expired++;
+    }
+    return { activated, expired, ...(edges.length > BATCH && { pending: true }) };
   }
 
   return {
@@ -529,6 +656,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
     resolve,
     apply,
     advance,
+    withAdvance,
     backlogged,
     opportunityOf: opportunityId => get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId),
     effectOf: effectId => get('SELECT * FROM environment_effects WHERE effectId=?', effectId),

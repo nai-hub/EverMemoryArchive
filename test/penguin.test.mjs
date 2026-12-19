@@ -174,7 +174,7 @@ test('inspectPenguin accepts only the fixed native bounded route', async () => {
   }
 });
 
-test('generatePenguin uses Penguin GenerativeModel, preserves native records, and exact usage', async () => {
+test('generatePenguin uses Penguin streamProjectModel, preserves native records, and exact usage', async () => {
   const f = await fixture();
   try {
     const run = await offlineGeneration(f.root, f.projectId);

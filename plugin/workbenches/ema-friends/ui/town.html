@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>星渡小镇 · EMA 异世界朋友收集</title>
+  <link rel="stylesheet" href="town.css">
+  <script type="module" src="town.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="m4 8 8 6 8-6M12 1v4M10 3h4"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11a9 8 0 0 1-10 8l-6 2 1-4a9 8 0 1 1 15-6Z"/><path d="M8 11h.1m3.9 0h.1m3.9 0h.1"/></symbol>
+      <symbol id="i-map" viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zm6-3v15m6-12v15"/></symbol>
+      <symbol id="i-flower" viewBox="0 0 24 24"><path d="M8 7c-1-7 9-7 8 0 7-2 9 7 3 8 3 6-5 10-7 4-3 6-10 2-7-4-6-1-4-10 3-8Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
+      <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 4v6h-6m6-1a8 8 0 1 0 0 6"/></symbol>
+      <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3-8zm8 3L21 3"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="m2 11 10-8 10 8M5 9v12h5v-7h4v7h5V9"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 22S4 15 4 10a8 8 0 1 1 16 0c0 5-8 12-8 12Z"/><circle cx="12" cy="10" r="3"/></symbol>
+    </defs>
+  </svg>
+  <p id="loading" class="eyebrow" role="status"><i class="glyph letter" aria-hidden="true"></i>正在进入星渡小镇…</p>
+  <dialog id="access-dialog" aria-labelledby="access-title" aria-describedby="access-message">
+    <div class="landscape"><div class="brand"><span>EMA</span>星渡邮局</div></div>
+    <div class="inset">
+      <small class="eyebrow"><i class="glyph letter" aria-hidden="true"></i>异世界朋友收集</small>
+      <h1 id="access-title">暂时无法进入小镇</h1>
+      <p id="access-message" role="alert"></p>
+      <button class="primary" id="retry" autofocus><svg><use href="#i-sync"/></svg>重试</button>
+    </div>
+  </dialog>
+  <template id="workshop">
+    <header class="top">
+      <div class="brand"><span>EMA</span>星渡邮局</div>
+      <nav aria-label="主页面">
+        <button data-view="chat"><i class="glyph letter" aria-hidden="true"></i>消息</button>
+        <button data-view="world"><i class="glyph crystal" aria-hidden="true"></i>世界</button>
+        <button data-view="feed"><i class="glyph sun" aria-hidden="true"></i>朋友圈</button>
+        <button data-view="settings"><i class="glyph gear" aria-hidden="true"></i>设置</button>
+      </nav>
+      <div class="toolbar">
+        <button id="refresh" title="刷新状态" aria-label="刷新状态"><svg><use href="#i-sync"/></svg></button>
+        <select id="person" aria-label="切换关注的角色"></select>
+        <button id="add" title="添加角色" aria-label="添加角色"><svg><use href="#i-add"/></svg></button>
+      </div>
+    </header>
+    <div id="notice" role="alert" hidden></div>
+    <main>
+      <section id="chat" class="chat-layout" aria-label="消息">
+        <aside class="panel contacts">
+          <div class="landscape"><h1>消息</h1></div>
+          <div class="row"><h2>通讯录</h2><span id="count" class="badge"></span></div>
+          <div id="contacts"></div>
+          <button class="outline" id="invite"><svg><use href="#i-add"/></svg>添加角色</button>
+          <div class="glance">
+            <div id="glance"></div>
+            <button id="to-world"><i class="glyph crystal" aria-hidden="true"></i>查看世界</button>
+          </div>
+        </aside>
+        <div class="panel thread">
+          <div id="welcome" hidden>
+            <div class="inset"><small class="eyebrow"><i class="glyph letter" aria-hidden="true"></i>星渡邮局 · 第一封信</small><h1>想先认识谁？</h1>
+              <p>从一张角色卡开始，或写下你心中朋友的模样。以后每段新会话，都会接着同一段人生。</p>
+              <button class="primary" id="first"><i class="glyph heart" aria-hidden="true"></i>创建第一位角色</button>
+              <button id="visit-public">去公开聊天室</button>
+            </div>
+          </div>
+          <div id="conversation">
+            <div class="thread-head row"><div><h2 id="room-title"></h2><p id="audience"></p></div>
+              <div class="thread-actions"><button id="open-growth"><svg><use href="#i-flower"/></svg>成长与记忆</button>
+              <button id="review"><svg><use href="#i-clock"/></svg>回顾</button></div>
+            </div>
+            <div id="scroll" tabindex="0" aria-label="对话记录">
+              <button id="earlier">加载更早消息</button>
+              <div id="messages"></div>
+              <div id="chat-budget" class="paper" hidden>
+                <div id="chat-reason" role="status"></div>
+                <button type="button" class="outline" id="open-budget">查看预算</button>
+              </div>
+            </div>
+            <form id="composer" autocomplete="off">
+              <div id="public-tools" class="row"><select id="mention" aria-label="公开点名"></select><small>点名仍然公开，谁都可以回应</small></div>
+              <p id="chat-hint"></p>
+              <textarea id="draft" aria-label="消息正文" maxlength="500" rows="2"></textarea>
+              <div class="row"><small id="length"></small><button class="primary" id="send">发送<svg><use href="#i-send"/></svg></button></div>
+            </form>
+          </div>
+        </div>
+      </section>
+      <section id="world" hidden>
+        <div class="section-head row"><div><h1><i class="glyph crystal" aria-hidden="true"></i>小镇漫游</h1><p id="world-time"></p></div><button id="build" class="primary"><svg><use href="#i-add"/></svg>管理小镇</button></div>
+        <div class="split">
+          <article class="panel atlas">
+            <div class="row"><div class="switch"><button id="map-tab">地图</button><button id="list-tab">实体</button></div><label class="check"><input type="checkbox" id="follow">跟随关注角色</label></div>
+            <div id="map" tabindex="0" aria-label="地点连接示意图"></div><div id="entities" hidden></div>
+          </article>
+          <article class="panel inset" id="detail"></article>
+          <article class="panel inset"><h2><i class="glyph sun" aria-hidden="true"></i>世界事件</h2><div id="events"></div></article>
+          <article class="panel inset"><h2><i class="glyph letter" aria-hidden="true"></i>可见计划</h2><div id="plans"></div></article>
+        </div>
+      </section>
+      <section id="feed" hidden>
+        <div class="landscape"><h1>朋友圈</h1></div>
+        <div class="row filter"><label for="feed-filter">好友动态</label><select id="feed-filter"></select></div>
+        <div id="moments"></div><button id="more-feed" class="outline">加载更早动态</button>
+      </section>
+      <section id="settings" hidden>
+        <div class="panel role-bar">
+          <div id="role-list" role="group" aria-label="选择设置的角色"></div>
+          <button id="add-role" class="outline"><svg><use href="#i-add"/></svg>添加角色</button>
+        </div>
+        <aside class="panel setting-menu">
+          <div class="landscape"><h1>设置</h1></div>
+          <div id="categories" role="group" aria-label="设置分类">
+            <button aria-controls="profile-panel" aria-pressed="true"><i class="glyph heart" aria-hidden="true"></i>角色管理</button>
+            <button aria-controls="models-panel" aria-pressed="false"><i class="glyph gear" aria-hidden="true"></i>模型设置</button>
+            <button aria-controls="usage-panel" aria-pressed="false"><i class="glyph coin" aria-hidden="true"></i>预算</button>
+            <button aria-controls="channels-panel" aria-pressed="false"><i class="glyph letter" aria-hidden="true"></i>外部世界</button>
+            <button aria-controls="growth-panel" aria-pressed="false"><i class="glyph sun" aria-hidden="true"></i>成长与记忆</button>
+            <button aria-controls="town-panel" aria-pressed="false"><i class="glyph crystal" aria-hidden="true"></i>小镇管理</button>
+            <button aria-controls="export-panel" aria-pressed="false"><i class="glyph letter" aria-hidden="true"></i>数据管理</button>
+            <button aria-controls="status-panel" aria-pressed="false"><i class="glyph gear" aria-hidden="true"></i>运行状态</button>
+          </div>
+        </aside>
+        <div class="stack">
+          <div id="role-settings" class="stack">
+            <p class="panel inset" id="no-person">请先添加一位角色。</p>
+            <div class="stack" id="preferences">
+              <section id="profile-panel" class="panel inset stack">
+                <h2><i class="glyph heart" aria-hidden="true"></i>角色管理</h2>
+                <div class="row identity-row"><div id="identity" class="inline"></div><button id="edit-profile" class="outline">编辑资料</button></div>
+                <p>可以更改头像、显示名和对你的称呼。初始人格已锁定，会话与经历会保留。</p>
+                <div class="inline"><button id="role-chat" class="primary">去私聊</button><button id="role-history" class="outline">历史会话</button><button id="role-growth" class="outline">成长与记忆</button></div>
+              </section>
+              <section id="models-panel" aria-label="模型设置" hidden>
+                <form id="limits" class="panel stack" autocomplete="off">
+                  <div class="inset stack">
+                    <h2><i class="glyph gear" aria-hidden="true"></i>模型选择</h2>
+                    <p id="model-status" role="status"></p>
+                    <div class="fields models">
+                      <div class="stack">
+                        <label>聊天模型<select id="chatModel" aria-describedby="chat-cost"></select></label>
+                        <label>聊天思考强度<select id="thinking"></select></label>
+                        <p id="chat-cost"></p>
+                      </div>
+                      <div class="stack">
+                        <label>日常行动模型<select id="lifeModel" aria-describedby="life-cost"></select></label>
+                        <p id="life-thinking"></p>
+                        <p id="life-cost"></p>
+                      </div>
+                    </div>
+                    <small>聊天用于私聊、公开聊天室和 QQ 回复。日常行动用于空闲决策、提醒和现场回应。仅列出 Penguin 中兼容的文字模型。</small>
+                  </div>
+                  <div class="inset row save-row">
+                    <label class="check"><input type="checkbox" id="sharing">允许这位朋友自主发布朋友圈</label>
+                    <button id="save-settings" class="primary">保存设置</button>
+                  </div>
+                </form>
+              </section>
+              <article id="usage-panel" class="stack" hidden>
+                <form id="budget-form" class="panel inset stack" autocomplete="off">
+                  <div class="row"><h2><i class="glyph coin" aria-hidden="true"></i>预算</h2><small>按 UTC 结算</small></div>
+                  <strong id="budget-owner"></strong>
+                  <p id="budget-rate"></p>
+                  <div id="spending" class="fields"></div>
+                  <div id="pending" class="paper" hidden></div>
+                  <div id="usage" class="budget-checks"></div>
+                  <small>每轮先预留，结算后按实际用量扣费。余额和进度已计入预留。零用钱始终受上限约束。</small>
+                  <p id="legacy-budget" class="warning" hidden>仍沿用旧版合并日限，基础费用与零用钱共用每日总额，月限尚未启用。核对下方额度后，可直接点「保存预算」启用分项日限和月限。</p>
+                  <div class="row"><h2>金额上限（元）</h2><small id="budget-mode"></small></div>
+                  <div id="tracks" class="stack"></div>
+                  <div class="row"><h2>提交上限</h2><label class="check"><input type="checkbox" id="enabled">允许提交</label></div>
+                  <div class="fields">
+                    <label>每日次数<input type="number" inputmode="numeric" min="0" id="limit" required><small id="day-count"></small></label>
+                    <label>每月次数<input type="number" inputmode="numeric" min="0" id="monthlyLimit" required><small id="month-count"></small></label>
+                  </div>
+                  <small>每次模型尝试都占用次数。任一次数上限为 0 时暂停提交。</small>
+                  <p id="shared-notice"></p>
+                  <details id="advanced"><summary>高级设置</summary>
+                    <div class="stack">
+                      <label class="check"><input type="checkbox" id="hardBudget">基础预算用尽时停止提交（关闭后仅预警）</label>
+                      <div class="fields">
+                        <label>单任务上限（元）<input id="taskBudget" type="number" inputmode="decimal" min="0" step="any" placeholder="不限"></label>
+                        <label>全镇汇率（1 美元兑人民币）<input id="rate" type="number" inputmode="decimal" min="0.000001" step="any" required></label>
+                        <label>全镇每日上限（元）<input id="sharedBudget" type="number" inputmode="decimal" min="0" step="any" placeholder="不限"></label>
+                        <label>全镇每日次数<input id="sharedLimit" type="number" inputmode="numeric" min="0" placeholder="不限"></label>
+                      </div>
+                      <small>单任务与全镇上限留空表示不限，0 表示禁止。全镇上限与汇率对所有角色生效。调整汇率仅换算显示金额，账本以美元结算。</small>
+                    </div>
+                  </details>
+                  <div id="budget-preview" class="budget-checks" role="status" hidden></div>
+                  <div class="inline actions"><button type="button" id="reset-budget">撤销更改</button><button id="save-budget" class="primary">保存预算</button></div>
+                </form>
+                <section class="panel inset stack" id="ledger-panel" aria-label="消费记录">
+                  <div class="row"><h2>消费记录</h2><small>UTC · 含起止日 · 每页 50 条</small></div>
+                  <form id="ledger-query" class="stack" autocomplete="off">
+                    <div class="fields">
+                      <label>消费分类<select id="ledger-filter"><option value="all">全部分类</option><option value="base">基础费用</option><option value="leisure">零用钱</option></select></label>
+                      <label>消费模型<select id="ledger-model"><option value="">全部模型</option></select></label>
+                      <label>开始日期<input type="date" id="ledger-from" min="0001-01-01" max="9999-12-31"></label>
+                      <label>结束日期<input type="date" id="ledger-to" min="0001-01-01" max="9999-12-31"></label>
+                    </div>
+                    <div class="inline actions"><button type="button" id="ledger-reset">重置条件</button><button class="outline" id="ledger-search">查询记录</button></div>
+                  </form>
+                  <p id="ledger-status" role="status"></p>
+                  <div id="ledger" tabindex="0" aria-label="消费明细"></div>
+                  <div id="ledger-pages" class="row" hidden>
+                    <button class="outline" id="ledger-prev">上一页</button><small id="ledger-page"></small><button class="outline" id="ledger-next">下一页</button>
+                  </div>
+                </section>
+              </article>
+              <article id="channels-panel" class="panel inset stack" hidden>
+                <h2><i class="glyph letter" aria-hidden="true"></i>外部世界</h2>
+                <p>为当前角色添加平台，保存配置后再连接。共享宿主的其他获授权用户也可能访问小镇，请只在可信设备上操作。</p>
+                <div id="channel-auth" class="stack" hidden></div>
+                <p id="channel-error" role="alert" class="warning"></p>
+                <div id="channels"></div>
+              </article>
+              <article id="growth-panel" class="panel inset stack" hidden>
+                <div class="row"><h2><i class="glyph sun" aria-hidden="true"></i>成长与记忆</h2><button id="refresh-growth" class="outline"><svg><use href="#i-sync"/></svg>刷新</button></div>
+                <small>这里只展示能回查的共同经历，以及朋友主动分享的记录。待办与约定由本人更新，私人笔记和内心独白不会显示。</small>
+                <div id="growth-tabs" role="group" aria-label="成长分类"></div>
+                <div id="growth-items"></div><p id="growth-status" role="status"></p>
+                <button id="more-growth" class="outline" hidden>加载更早记录</button>
+              </article>
+            </div>
+          </div>
+          <article id="town-panel" class="panel inset stack" hidden>
+            <h2><i class="glyph crystal" aria-hidden="true"></i>小镇管理</h2><p id="town-stats"></p>
+            <p>在已有地点旁建设新地点，或为小镇添置书籍、食物和物品。所有角色共用这些环境。</p>
+            <div class="inline"><button id="town-build" class="primary">管理小镇</button><button id="town-map" class="outline">查看地图</button></div>
+          </article>
+          <article id="status-panel" class="panel inset stack" hidden>
+            <h2><i class="glyph gear" aria-hidden="true"></i>运行状态</h2><div id="runtime" class="fields"></div><p id="runtime-note"></p><button class="outline" id="status-refresh">刷新状态</button>
+          </article>
+          <article id="export-panel" class="panel inset stack export" hidden>
+            <div class="row"><h2><i class="glyph crystal" aria-hidden="true"></i>所有者个人数据</h2>
+              <button type="button" class="outline" id="export-data" aria-describedby="export-scope">导出 JSON</button>
+            </div>
+            <p id="export-scope">仅导出你在本镇获准查看的个人对话、公开消息和朋友圈，不含内部记忆。请妥善保管下载的文件。</p>
+            <p>受保护的系统备份需另行通过本机管理工具进行。</p>
+            <p id="export-status" role="status"></p>
+          </article>
+        </div>
+      </section>
+    </main>
+    <footer><span id="sync"></span><span id="receipt"></span></footer>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="sheet" aria-labelledby="sheet-title">
+      <div class="row sheet-head"><h2 id="sheet-title"></h2><button id="close" aria-label="关闭"><svg><use href="#i-close"/></svg></button></div>
+      <div class="sheet-body">
+        <form id="persona" class="stack" autocomplete="off">
+          <div id="cards">
+            <div class="row"><h3>选择角色卡</h3><button type="button" id="import-card">导入角色卡 JSON</button><input type="file" id="card-file" accept="application/json,.json" hidden></div>
+            <div id="card-list" role="group" aria-label="可用角色卡"></div>
+            <small>点选卡片即可填好资料，也可以直接在下方手写。</small>
+          </div>
+          <div class="inline"><div id="portrait"></div><button type="button" id="photo" class="outline">选择头像</button><button type="button" id="remove-photo">移除头像</button></div>
+          <input type="file" id="photo-file" accept="image/png,image/jpeg,image/webp" hidden>
+          <label>角色标识<input id="identifier" placeholder="例如 yumi_01" required minlength="2" maxlength="32" pattern="[a-zA-Z][a-zA-Z0-9_\-]{1,31}"><small id="id-tip">2–32 位，字母开头，可用数字、下划线和短横线。</small></label>
+          <div class="fields"><label>显示名<input id="name" maxlength="24" required></label><label>对你的称呼<input id="address" maxlength="24" required></label></div>
+          <div id="creation" class="stack">
+            <label>初始人格<textarea id="profile" rows="4" maxlength="800" placeholder="写下性格、兴趣和表达方式…" required></textarea></label>
+            <details id="training"><summary>语料训练 · 可选</summary>
+              <p>可导入逐行台词、JSON、JSONL 或工坊章节 TOML，最多 24,000 字。仅在本地统计表达风格，过滤独白，不作为亲历。训练草稿保留一小时。</p>
+              <button type="button" id="import-text">导入语料</button><input type="file" id="text-file" accept="text/plain,.txt,.json,.jsonl,.toml" hidden>
+              <textarea id="corpus" rows="4" aria-label="训练语料" maxlength="24000"></textarea>
+              <div class="inline"><button type="button" class="outline" id="train">训练并预览</button><button type="button" id="cancel-training">取消训练</button></div>
+              <p id="preview" class="paper"></p>
+            </details>
+            <p>请核对角色卡和训练预览。创建后初始人格锁定，只能编辑头像、显示名与称呼。</p>
+          </div>
+          <div class="inline actions"><button id="save-only" class="outline">仅创建</button><button id="save-person" class="primary">创建并私聊</button></div>
+        </form>
+        <div id="archive" class="stack">
+          <p>仅回顾你与这位朋友的私聊。新会话保留原记录，朋友的生活会继续。</p>
+          <div class="row"><select id="sessions" aria-label="选择会话"></select><button class="outline" id="new-session">开始新会话</button></div>
+          <button id="older-archive">加载更早记录</button><div id="history"></div>
+        </div>
+        <form id="construction" class="stack" autocomplete="off">
+          <p>环境管理 · 变更会保留在世界中，朋友们自行决定是否前往或使用。</p>
+          <div class="inline presets"><strong>预置地点</strong><button type="button">图书馆</button><button type="button">面包房</button><button type="button">海边公园</button><button type="button">山坡小屋</button></div>
+          <div class="fields"><label>类型<select id="kind"><option value="place">地点</option><option value="facility">公共设施</option><option value="house">住宅</option><option value="book">书籍</option><option value="food">食物</option><option value="water">饮水</option><option value="item">物品</option></select></label>
+            <label>名称<input id="building-name" maxlength="32" required></label></div>
+          <label><span id="target-label"></span><select id="target" required></select></label>
+          <label id="region-field">所在区域（可选）<input id="region" maxlength="20"></label>
+          <label id="pages-field">书页 · 每行一页，共 1–20 页，每页最多 500 字<textarea id="pages" rows="5"></textarea></label>
+          <label id="portions-field">份数<input id="portions" type="number" min="1" max="100" value="1"></label>
+          <label class="check"><input type="checkbox" id="texture">生成本地程序贴图 · 不调用模型，不计费</label>
+          <div class="paper inline" id="build-preview"></div><button id="confirm-build" class="primary">确认建设</button>
+        </form>
+        <form id="confirm" class="stack"><p id="question"></p><button id="accept" class="primary">确认</button></form>
+      </div>
+      <p id="sheet-error" role="alert"></p>
+    </dialog>
+    <dialog id="crop" aria-labelledby="crop-title" class="inset">
+      <h2 id="crop-title">裁剪头像</h2><p>拖动图片调整位置，也可用方向键微调。</p>
+      <canvas id="canvas" width="128" height="128" tabindex="0" aria-label="头像裁剪预览"></canvas>
+      <label>缩放<input id="zoom" type="range" min="1" max="4" step="0.01" value="1"></label>
+      <div class="inline"><button id="rotate">右转 90°</button><button id="flip">水平翻转</button><button id="vertical">垂直翻转</button></div>
+      <div class="row"><button id="cancel-crop">取消</button><button id="apply-crop" class="primary">使用头像</button></div>
+    </dialog>
+  </template>
+  <div id="app"></div>
+</body>
+</html>

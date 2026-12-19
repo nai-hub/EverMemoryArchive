@@ -1,0 +1,140 @@
+import {cleanupLedger} from './cleanup.mjs';
+import {turnControl} from './turn-control.mjs';
+import {townModels,originalModel} from './town-models.mjs';
+import {townBudget,dailyValid} from './town-budget.mjs';
+import {randomUUID} from 'node:crypto';
+import {crc32,inflateSync} from 'node:zlib';
+import {trainStyle,trainingSource} from './town-training.mjs';
+
+export function requireThat(ok,reason='INVALID_ARGUMENT') {
+  if (!ok) throw Error(reason);
+}
+export const text=(v,max)=>typeof v==='string' && !!v.trim() && v.length<=max && v.isWellFormed() && !v.includes('\0');
+export const exact=(obj,keys)=>!!obj && Object.getPrototypeOf(obj)===Object.prototype &&
+  Object.keys(obj).length===keys.length && keys.every(k=>Object.hasOwn(obj,k));
+const validId=id=>typeof id==='string' && /^[a-zA-Z][a-zA-Z0-9_-]{1,31}$/.test(id) &&
+  !['owner','public','world-agent','world_agent','constructor','prototype'].includes(id.toLowerCase());
+
+// Only browser raster exports. Decode the bounded scanlines, reject metadata,
+// extra frames, corrupt chunks and disguised files. No arbitrary file storage.
+export function avatar(url) {
+  if (url==='') return true;
+  if (!text(url,100000) || !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/u.test(url)) return false;
+  const b=Buffer.from(url.slice(22),'base64');
+  if (b.toString('base64')!==url.slice(22) || b.toString('hex',0,8)!=='89504e470d0a1a0a') return false;
+  let size=0,stride;
+  const parts=[];
+  for (let i=8;i+12<=b.length;) {
+    const len=b.readUInt32BE(i),end=i+8+len,kind=b.toString('latin1',i+4,i+8);
+    if (end+4>b.length || crc32(b.subarray(i+4,end))!==b.readUInt32BE(end)) return false;
+    if (i===8) {
+      if (kind!=='IHDR' || len!==13) return false;
+      const w=b.readUInt32BE(16),h=b.readUInt32BE(20);
+      if (!w || w>128 || !h || h>128 || b[24]!==8 || ![2,6].includes(b[25]) || b[26] || b[27] || b[28]) return false;
+      stride=1+w*(b[25]===6?4:3);size=stride*h;
+    } else if (kind==='IDAT') parts.push(b.subarray(i+8,end));
+    else if (kind==='IEND' && !len && end+4===b.length) {
+      try {
+        const decoded=inflateSync(Buffer.concat(parts),{maxOutputLength:size});
+        if (decoded.length!==size) return false;
+        for (let j=0;j<size;j+=stride) if (decoded[j]>4) return false;
+        return true;
+      } catch {return false;}
+    } else if (!(kind==='sRGB' && len===1 || kind==='pHYs' && len===9)) return false;
+    i=end+4;
+  }
+  return false;
+}
+
+const tools=['observe','inspect','move','take','put','read','eat','drink','rest','sleep','controlActivity','recall',
+  'rememberIntent','viewPlan','changePlan','listen','say','invite','respond','startJoint','leaveJoint'];
+export function townIdentity({db,now,core,geography,cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel]}) {
+  db.exec(`CREATE TABLE IF NOT EXISTS town_people(
+    id TEXT PRIMARY KEY REFERENCES people, name TEXT NOT NULL, address TEXT NOT NULL,avatar TEXT NOT NULL,
+    trainingSource TEXT, session TEXT UNIQUE NOT NULL,thinking TEXT NOT NULL DEFAULT 'low',
+    attempts INTEGER NOT NULL DEFAULT 60,budget INTEGER NOT NULL DEFAULT 1000000,leisure INTEGER NOT NULL DEFAULT 0,
+    sharing INTEGER NOT NULL DEFAULT 0,nextAt INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1) STRICT;
+    CREATE TABLE IF NOT EXISTS town_sessions(id TEXT PRIMARY KEY,persona TEXT NOT NULL REFERENCES town_people,at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS town_training(id TEXT PRIMARY KEY,token TEXT NOT NULL,style TEXT NOT NULL,source TEXT NOT NULL,expires INTEGER NOT NULL) STRICT;`);
+  const budgets=townBudget(db,requireThat,(b,all)=>{
+    write('UPDATE town_people SET attempts=?,budget=?,leisure=?,version=version+1 WHERE id=?',
+      b.limit,Math.round(b.budget*1e6),Math.round(b.leisure*1e6),b.id);
+    turns.invalidate(all?'':b.id);
+  });
+  const models=townModels(db,entries,requireThat);
+  const one=(sql,...args)=>db.prepare(sql).get(...args);
+  const write=(sql,...args)=>db.prepare(sql).run(...args);
+  const person=id=>one('SELECT * FROM town_people WHERE id=?',id);
+  const must=id=>{requireThat(validId(id) && person(id),'NOT_AVAILABLE');return person(id);};
+  const draftFor=id=>one('SELECT * FROM town_training WHERE id=?',id);
+  // town_commands may replay only an active training receipt.
+  const training=id=>one('SELECT * FROM town_training WHERE id=? AND expires>?',id,now());
+  function expireTraining(t) {
+    cleanup('training',t,'SELECT token source,expires priority FROM town_training WHERE expires<=?',[t],
+      key=>write('DELETE FROM town_training WHERE token=?',key));
+  }
+  function deferIdle(id,previous,next) {
+    requireThat(write('UPDATE town_people SET nextAt=? WHERE id=? AND nextAt=?',next,id,previous).changes===1,'STALE_VERSION');
+  }
+  function train({id,corpus}) {
+    requireThat(validId(id));
+    requireThat(!person(id),'CONFLICT');
+    const artifact=corpus===''?null:trainStyle(corpus,id);
+    write('DELETE FROM town_training WHERE id=?',id);
+    expireTraining(now());
+    if (corpus==='') return {training:'',preview:''};
+    requireThat(one('SELECT count(*) n FROM town_training').n<32,'LIMIT');
+    const {style,preview,source}=artifact,token=randomUUID();
+    write('INSERT INTO town_training VALUES(?,?,?,?,?)',id,token,style,source,now()+3600000);
+    return {training:token,preview};
+  }
+  function session(id) {
+    must(id);
+    const room=randomUUID();
+    write('INSERT INTO town_sessions VALUES(?,?,?)',room,id,Math.floor(now()/1000));
+    write('UPDATE town_people SET session=? WHERE id=?',room,id);
+    return room;
+  }
+  function save(path,b) {
+    const {id,name,address}=b;
+    requireThat(validId(id) && [name,address].every(v=>text(v,24) && v.trim()===v && !/[\r\n]/.test(v)) && avatar(b.avatar));
+    if (path==='create') {
+      requireThat(!person(id) && one('SELECT count(*) n FROM town_people').n<16,'CONFLICT');
+      requireThat(text(b.profile,800));
+      const draft=draftFor(id);
+      requireThat(draft ? draft.expires>now() && draft.token===b.training : b.training==='','STALE_VERSION');
+      // Check the approved projection before registration. No corpus is required.
+      if (draft) requireThat(draft.source===trainingSource(draft.style),'STALE_VERSION');
+      const profile=[name,b.profile,draft?.style].filter(Boolean).join('\n');
+      core.register({personaId:id,profile,tools});
+      geography.join(id);
+      write(`INSERT INTO town_people(id,name,address,avatar,trainingSource,session,nextAt) VALUES(?,?,?,?,?,?,?)`,
+        id,name,address,b.avatar,draft?.source??null,randomUUID(),now()+1800000);
+      const thinking=models.initial(id);
+      if (thinking) write('UPDATE town_people SET thinking=? WHERE id=?',thinking,id);
+      budgets.initial(id);
+      session(id);
+      write('DELETE FROM town_training WHERE id=?',id);
+    } else {
+      must(id);
+      write('UPDATE town_people SET name=?,address=?,avatar=? WHERE id=?',name,address,b.avatar,id);
+    }
+    geography.displayName(id,name);
+  }
+  function configure(b) {
+    must(b.id);
+    requireThat(dailyValid(b) &&
+      ['low','high','max'].includes(b.thinking) && typeof b.sharing==='boolean');
+    models.validate(b);
+    write(`UPDATE town_people SET attempts=?,thinking=?,budget=?,leisure=?,sharing=?,version=version+1 WHERE id=?`,
+      b.limit,b.thinking,Math.round(b.budget*1e6),Math.round(b.leisure*1e6),+b.sharing,b.id);
+    turns.invalidate(b.id);
+  }
+  function view(p,ms) {
+    const prefs=models.preferences(p.id),usage=budgets.usage(p,ms,prefs);
+    const {id,name,address,avatar,session,thinking,budget,leisure,attempts:limit,sharing}=p;
+    const sessions=db.prepare('SELECT id,at FROM town_sessions WHERE persona=? ORDER BY rowid DESC LIMIT 100').all(id);
+    return {id,name,address,avatar,session,sessions,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings:{...prefs,...budgets.fields(p),thinking,budget:budget/1e6,leisure:leisure/1e6,limit,sharing:!!sharing},usage};
+  }
+  return {expireTraining,deferIdle,models,person,must,train,training,session,save,configure,budgets,admit:budgets.admit,view};
+}

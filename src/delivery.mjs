@@ -1,7 +1,28 @@
+import {cleanupLedger,guardedLocal} from './cleanup.mjs';
+import {digest} from './runtime.mjs';
+import {scheduleIndex} from './plan-schedule.mjs';
 import { randomUUID as uid } from 'node:crypto';
 
+function construction(db,world,eventId) {
+  const b=db.prepare(`SELECT requestId,payloadDigest,version,receiptId,at FROM town_builds JOIN ema_store
+    WHERE singleton=1 AND world_instance_id=? AND source='I11' AND eventId=?`).get(world,eventId);
+  if (!b) throw Error('INVALID_MANAGEMENT_SOURCE');
+  return {...b,root:digest(['I11',world,b.requestId,b.version,b.payloadDigest])};
+}
+
+// Only the management ledger supplies the source. There is no persona turn.
+export function publishConstruction(db,world,eventId) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  const b=construction(db,world,eventId);
+  db.prepare(`INSERT INTO facts VALUES(NULL,?,?,'construction.created',?,'',?,1,?,?,1)`)
+    .run(eventId,b.receiptId,b.at,b.root,uid(),eventId);
+  db.prepare("INSERT INTO fact_scope VALUES(?,'',0)").run(eventId);
+  db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
+    VALUES(?,'world-map',?,'view',0,'{}')`).run(eventId,world);
+}
+
 // World and personal storage share a consistency domain, not an authority.
-export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
+export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS facts(seq INTEGER PRIMARY KEY AUTOINCREMENT,eventId TEXT UNIQUE NOT NULL,
       receiptId TEXT NOT NULL,kind TEXT NOT NULL,occurredAt INTEGER NOT NULL,turnId TEXT NOT NULL,
@@ -20,6 +41,13 @@ export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
     CREATE TABLE IF NOT EXISTS experiences(commitRef TEXT PRIMARY KEY REFERENCES inbox(commitRef),
       personaId TEXT NOT NULL,permissionVersion INTEGER NOT NULL,source TEXT NOT NULL,description TEXT NOT NULL);
   `);
+  cleanupLedger(db);
+  const schedule=scheduleIndex(db);
+  db.exec(`CREATE TABLE IF NOT EXISTS delivery_claim(eventId TEXT,consumerId TEXT,recipientRef TEXT,purpose TEXT,
+      version INTEGER NOT NULL,token TEXT NOT NULL,untilMs INTEGER NOT NULL,
+      PRIMARY KEY(eventId,consumerId,recipientRef,purpose),
+      FOREIGN KEY(eventId,consumerId,recipientRef,purpose) REFERENCES outbox) STRICT;
+    CREATE TABLE IF NOT EXISTS delivery_filter(commitRef TEXT PRIMARY KEY REFERENCES inbox(commitRef),reason TEXT NOT NULL) STRICT`);
   const key = d => [d.eventId,d.consumerId,d.recipientRef,d.purpose];
   const where = 'eventId=? AND consumerId=? AND recipientRef=? AND purpose=?';
   const isPublicEnv = e => (e.type === 'environment.applied' || e.type === 'environment.expired') &&
@@ -49,17 +77,63 @@ export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
       db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
         VALUES(?,'personal',?,?,?,?)`).run(e.eventId,v.recipientRef,v.purpose,p.permissionVersion,visible);
     }
+    if (e.type==='plan.changed' && e.streamId && e.seq) {
+      db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
+        VALUES(?,'schedule',?,'due',0,?)`).run(e.eventId,worldInstanceId,JSON.stringify({itemId:stream,revision:sequence}));
+    }
   }
+  const failureKey=alias=>`json_array(${alias}.eventId,${alias}.consumerId,${alias}.recipientRef,${alias}.purpose)`;
   function batch() {
-    return db.prepare(`SELECT eventId,consumerId,recipientRef,purpose,deliveryVersion FROM outbox
-      WHERE state='pending' ORDER BY rowid LIMIT 32`).all();
+    // A gap is a durable wait for evidence. It consumes no attempt and
+    // cannot fill a page with descendants of the same missing predecessor.
+    const t=now();
+    return db.prepare(`SELECT o.eventId,o.consumerId,o.recipientRef,o.purpose,o.deliveryVersion
+      FROM outbox o JOIN facts f USING(eventId) LEFT JOIN delivery_claim c USING(eventId,consumerId,recipientRef,purpose)
+      LEFT JOIN cleanup_failures b ON b.job='delivery' AND b.source=${failureKey('o')}
+      WHERE o.state='pending' AND (c.untilMs IS NULL OR c.untilMs<=?) AND
+        (b.source IS NULL OR (b.state='retry' AND b.retryAt<=?)) AND
+        NOT EXISTS(SELECT 1 FROM facts p JOIN outbox prev USING(eventId)
+          LEFT JOIN delivery_claim l USING(eventId,consumerId,recipientRef,purpose)
+          LEFT JOIN cleanup_failures x ON x.job='delivery' AND x.source=${failureKey('prev')}
+          WHERE p.streamId=f.streamId AND p.streamSeq<f.streamSeq AND prev.state='pending'
+            AND prev.consumerId=o.consumerId AND prev.recipientRef=o.recipientRef AND prev.purpose=o.purpose
+            AND (l.untilMs>? OR x.state='NEEDS_ATTENTION' OR x.retryAt>?)) AND
+        (f.streamSeq=1 OR f.streamSeq-1=(SELECT count(*) FROM facts p WHERE p.streamId=f.streamId AND p.streamSeq<f.streamSeq))
+      ORDER BY (SELECT min(k.seq) FROM facts k WHERE k.streamId=f.streamId),f.streamSeq,o.rowid LIMIT 32`).all(t,t,t,t);
+  }
+  const lease=d=>db.prepare(`SELECT * FROM delivery_claim WHERE ${where}`).get(...key(d));
+  const validLease=(c,d)=>c ? c.token===d.token && c.version===d.deliveryVersion && c.untilMs>now() : !d.token;
+  function claim(d) {
+    return tx(()=>guardedLocal(db,'delivery',JSON.stringify(key(d)),now(),()=>{
+      const t=now(),prior=lease(d);
+      if (prior && prior.untilMs>t) return null;
+      const token=uid(),v=d.deliveryVersion;
+      const row=db.prepare(`UPDATE outbox SET deliveryVersion=deliveryVersion+1,attempts=attempts+?,
+        state=CASE WHEN attempts+?>=3 THEN 'NEEDS_ATTENTION' ELSE state END
+        WHERE ${where} AND deliveryVersion=? AND state='pending' RETURNING state`)
+        .get(+!!prior,+!!prior,...key(d),v);
+      if (!row && db.prepare(`SELECT 1 FROM outbox WHERE ${where} AND deliveryVersion=? AND state='pending'`)
+          .get(...key(d),v)) throw Error('CLAIM_NOT_COMMITTED');
+      if (row?.state!=='pending') {
+        if (row && prior) release({...d,token:prior.token});
+        return null;
+      }
+      if (!db.prepare(`INSERT INTO delivery_claim VALUES(?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+        version=excluded.version,token=excluded.token,untilMs=excluded.untilMs`).run(...key(d),v+1,token,t+3000).changes)
+        throw Error('CLAIM_NOT_COMMITTED');
+      return {...d,deliveryVersion:v+1,token};
+    }));
+  }
+  function release(d) {
+    return db.prepare(`DELETE FROM delivery_claim WHERE ${where} AND token=? AND version=?`)
+      .run(...key(d),d.token,d.deliveryVersion).changes;
   }
   function consume(d) {
     return tx(() => {
       const row = db.prepare(`SELECT * FROM outbox JOIN facts USING(eventId) WHERE ${where}`).get(...key(d));
-      if (!row || row.deliveryVersion !== d.deliveryVersion || row.state === 'NEEDS_ATTENTION') return null;
+      if (!row || !validLease(lease(d),d) || row.deliveryVersion !== d.deliveryVersion || row.state === 'NEEDS_ATTENTION') return null;
       const ack = {eventId:d.eventId,consumerId:d.consumerId,recipientRef:d.recipientRef,purpose:d.purpose,
-        deliveryVersion:d.deliveryVersion,cursor:row.seq};
+        deliveryVersion:d.deliveryVersion,cursor:row.seq,...(d.token && {token:d.token})};
       const known = db.prepare(`SELECT commitRef FROM inbox WHERE ${where}`).get(...key(d));
       if (known) return {...ack,commitRef:known.commitRef};
       const prior = db.prepare(`SELECT count(*) n FROM facts WHERE streamId=? AND streamSeq<? AND schemaVersion=1`)
@@ -68,11 +142,22 @@ export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
         AND consumerId=? AND recipientRef=? AND purpose=? AND state!='confirmed' ORDER BY f.streamSeq LIMIT 1`)
         .get(row.streamId,row.streamSeq,d.consumerId,d.recipientRef,d.purpose);
       if (gap?.state === 'pending' && row.schemaVersion === 1 && prior.n === row.streamSeq-1) return null;
+      if (prior.n !== row.streamSeq-1 && !db.prepare(`SELECT 1 FROM facts WHERE streamId=? AND streamSeq<? AND schemaVersion<>1`)
+          .get(row.streamId,row.streamSeq)) return null;
       if (row.schemaVersion !== 1 || prior.n !== row.streamSeq-1 || gap) {
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;
       }
       const binding=db.prepare('SELECT sessionId,bindingVersion FROM fact_scope WHERE eventId=?').get(d.eventId);
+      if (row.consumerId==='world-map') {
+        const b=construction(db,worldInstanceId,row.eventId);
+        if (row.kind!=='construction.created' || row.purpose!=='view' || row.recipientRef!==worldInstanceId ||
+            row.turnId!=='' || row.permissionVersion!==0 || row.rootEventId!==b.root || row.receiptId!==b.receiptId ||
+            row.occurredAt!==b.at || binding?.sessionId!=='' || binding.bindingVersion!==0) throw Error('INVALID_MANAGEMENT_SOURCE');
+        const commitRef=uid();
+        db.prepare('INSERT INTO inbox VALUES(?,?,?,?,?,?,0)').run(...key(d),commitRef,row.seq);
+        return {...ack,commitRef};
+      }
       const source=scopeOf?.(row.turnId);
       const envPublic=!source && ['environment.applied','environment.expired'].includes(row.kind) &&
         binding?.sessionId==='' && binding?.bindingVersion===0;
@@ -84,10 +169,21 @@ export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;
       }
+      if (row.consumerId==='schedule') {
+        const {itemId,revision}=JSON.parse(row.payload);
+        if (row.kind!=='plan.changed' || row.recipientRef!==worldInstanceId || row.permissionVersion!==0 ||
+            row.purpose!=='due' || row.streamId!==itemId || row.streamSeq!==revision) throw Error('INVALID_SCHEDULE');
+        schedule.project(itemId,revision);
+        const commitRef=uid();
+        db.prepare('INSERT INTO inbox VALUES(?,?,?,?,?,?,0)').run(...key(d),commitRef,row.seq);
+        return {...ack,commitRef};
+      }
+      if (row.consumerId!=='personal' || !['view','memory'].includes(row.purpose)) throw Error('INVALID_AUDIENCE');
       const p = person(d.recipientRef);
       const filtered = !p?.enabled || p.permissionVersion !== row.permissionVersion;
       const commitRef = uid();
       db.prepare('INSERT INTO inbox VALUES(?,?,?,?,?,?,?)').run(...key(d),commitRef,row.seq,+filtered);
+      if (filtered) db.prepare('INSERT INTO delivery_filter VALUES(?,?)').run(commitRef,!p?.enabled?'DISABLED':'STALE_PERMISSION');
       if (!filtered && d.purpose === 'memory') db.prepare('INSERT INTO experiences VALUES(?,?,?,?,?)')
         .run(commitRef,d.recipientRef,p.permissionVersion,row.kind,row.payload);
       if (!filtered && d.purpose==='memory' && ingest) {
@@ -98,34 +194,68 @@ export function delivery({db,tx,person,worldInstanceId,ingest,scopeOf}) {
     });
   }
   function confirm(d) {
-    return tx(() => !!db.prepare(`UPDATE outbox SET state='confirmed' WHERE ${where} AND deliveryVersion=?
+    return tx(() => {
+      if (!validLease(lease(d),d)) return false;
+      const ok=!!db.prepare(`UPDATE outbox SET state='confirmed' WHERE ${where} AND state<>'NEEDS_ATTENTION' AND deliveryVersion=?
       AND EXISTS (SELECT 1 FROM inbox WHERE ${where} AND commitRef=? AND cursor=?)`)
-      .run(...key(d),d.deliveryVersion,...key(d),d.commitRef,d.cursor).changes);
+      .run(...key(d),d.deliveryVersion,...key(d),d.commitRef,d.cursor).changes;
+      if (ok && d.token) release(d);
+      return ok;
+    });
   }
   function renew(d) {
-    return tx(() => !!db.prepare(`UPDATE outbox SET deliveryVersion=deliveryVersion+1 WHERE ${where}
+    return tx(() => !lease(d) && !!db.prepare(`UPDATE outbox SET deliveryVersion=deliveryVersion+1 WHERE ${where}
       AND state='pending' AND deliveryVersion=?`).run(...key(d),d.deliveryVersion).changes);
   }
   function drain() {
     const pending = batch();
-    for (const d of pending) {
+    for (const item of pending) {
+      const d=claim(item);
+      if (!d) continue;
       try {
         const ack = consume(d);
+        if (!ack) tx(()=>release(d));
         if (ack && !confirm(ack)) throw Error('ACK_NOT_COMMITTED');
       } catch {
-        tx(() => db.prepare(`UPDATE outbox SET attempts=attempts+1,
+        tx(()=>guardedLocal(db,'delivery',JSON.stringify(key(d)),now(),()=>{
+          if (!release(d)) return;
+          if (!db.prepare(`UPDATE outbox SET attempts=attempts+1,
           state=CASE WHEN attempts>=2 THEN 'NEEDS_ATTENTION' ELSE state END
-          WHERE ${where} AND state='pending' AND deliveryVersion=?`).run(...key(d),d.deliveryVersion));
+          WHERE ${where} AND state='pending' AND deliveryVersion=?`).run(...key(d),d.deliveryVersion).changes)
+            throw Error('UNRECORDED_ATTEMPT');
+        },1));
       }
     }
     return pending.length;
   }
+  // D11/W17. Only already committed personal effects are recoverable here.
+  // Keep their original keys and permissions. Never re-run ingest or a wake.
+  function repairExperiences(personaId) {
+    return tx(()=>{
+      const p=person(personaId);
+      if (!p?.enabled) return 0;
+      const rows=db.prepare(`SELECT i.commitRef,o.permissionVersion,f.kind,o.payload FROM inbox i
+        JOIN outbox o USING(eventId,consumerId,recipientRef,purpose) JOIN facts f USING(eventId)
+        JOIN fact_scope s USING(eventId) LEFT JOIN experiences x ON x.commitRef=i.commitRef
+        WHERE i.recipientRef=? AND i.consumerId='personal' AND i.purpose='memory' AND i.filtered=0
+          AND o.permissionVersion=? AND o.state='confirmed' AND s.sessionId='' AND s.bindingVersion=0
+          AND x.commitRef IS NULL AND f.schemaVersion=1 ORDER BY f.streamId,f.streamSeq LIMIT 32`)
+        .all(personaId,p.permissionVersion);
+      for(const r of rows) db.prepare('INSERT INTO experiences VALUES(?,?,?,?,?)')
+        .run(r.commitRef,personaId,r.permissionVersion,r.kind,r.payload);
+      return rows.length;
+    });
+  }
   function memories(personaId) {
     const p = person(personaId);
     if (!p?.enabled) return [];
-    return db.prepare(`SELECT source,description,occurredAt,eventId FROM experiences JOIN inbox USING(commitRef)
-      JOIN facts USING(eventId) WHERE EXISTS(SELECT 1 FROM fact_scope s WHERE s.eventId=facts.eventId AND s.sessionId='' AND s.bindingVersion=0) AND personaId=? AND permissionVersion=? ORDER BY seq DESC LIMIT 8`)
+    return db.prepare(`SELECT e.source,e.description,f.occurredAt,f.eventId FROM experiences e JOIN inbox i USING(commitRef)
+      JOIN outbox o USING(eventId,consumerId,recipientRef,purpose) JOIN facts f USING(eventId) JOIN fact_scope s USING(eventId)
+      WHERE s.sessionId='' AND s.bindingVersion=0 AND i.filtered=0 AND i.cursor=f.seq
+        AND o.consumerId='personal' AND o.purpose='memory' AND o.recipientRef=e.personaId AND o.permissionVersion=e.permissionVersion
+        AND e.personaId=? AND e.permissionVersion=? AND e.source=f.kind AND e.description=o.payload
+      ORDER BY f.occurredAt DESC,f.streamSeq DESC,f.seq DESC LIMIT 8`)
       .all(personaId,p.permissionVersion).map(r => ({...r,description:JSON.parse(r.description)}));
   }
-  return {publish,batch,consume,confirm,renew,drain,memories};
+  return {publish,batch,claim,consume,confirm,renew,drain,memories,repairExperiences};
 }

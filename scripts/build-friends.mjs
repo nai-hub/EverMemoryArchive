@@ -1,34 +1,143 @@
-import {cpSync,mkdirSync,mkdtempSync,rmSync,symlinkSync,copyFileSync,readFileSync,writeFileSync} from 'node:fs';
-import {homedir,tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
-import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {closeSync,constants,fstatSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,
+  realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {homedir,tmpdir} from 'node:os';
+import {dirname,join,resolve} from 'node:path';
+
 const repo=resolve(import.meta.dirname,'..');
 const lib=resolve(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'));
+const workbench='workbenches/ema-friends';
+const engine=[
+  'cognition','cleanup','core','delivery','gate','life-tools','material','penguin','penguin-worker','planning',
+  'runtime','turn-control','social-directory','world-management','plan-schedule','social','stages','store','town','town-models','town-budget','town-admin','town-connections','town-growth','town-maintenance','town-archive','town-bilibili','town-channels','town-identity',
+  'town-qq','town-room','town-training','town-world','world','world-agent',
+];
+const assets=[
+  'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json','lib/local.mjs','lib/service.mjs',
+  'ui/town-glyphs.png','ui/town-scene.png','ui/town-overworld.webp','ui/town-sources.txt',
+  'ui/town.html','ui/town.js','ui/town.css','ui/town-garden.svg','ui/town-sea.svg','ui/icon.svg',
+];
+const companion={
+  'qqbot.mjs':'83da858e710fa05603a3f0ca3c41a0e8375c135ff0e7342b3b1cdca28b8d1069',
+  'bilibili.mjs':'1efc57d1ae383881d4edf9bbc77b23c70ab218dad30933bebf8afc301c683818',
+  'LICENSE':'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4',
+  'NOTICE.md':'b1acc0868a373de43d688bb4aeb4d9b38745a437e108c7dd425c47e9ebc98598',
+};
+const sha256=data=>createHash('sha256').update(data).digest('hex');
+
+// Never enumerate or copy the input trees. Reject linked parents, links at the
+// leaf, shared inodes and special files before reading a declared input.
+function read(root,name) {
+  const file=join(root,name);
+  assert.equal(realpathSync(dirname(file)),dirname(file),`Linked parent: ${name}`);
+  const before=lstatSync(file);
+  assert.ok(before.isFile() && before.nlink===1,`Unsafe input: ${name}`);
+  const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW);
+  try {
+    const stat=fstatSync(fd);
+    assert.ok(stat.dev===before.dev && stat.ino===before.ino && stat.nlink===1,`Changed input: ${name}`);
+    return readFileSync(fd);
+  } finally {closeSync(fd);}
+}
+function write(root,name,data) {
+  const file=join(root,name);
+  mkdirSync(dirname(file),{recursive:true});
+  writeFileSync(file,data,{flag:'wx'});
+}
+
+// Use the Python 3 standard library to check entry types, exact membership and
+// uncompressed bytes without extracting either archive or following links.
+const archive=String.raw`
+import hashlib, io, json, pathlib, stat, sys, tarfile, zipfile
+expected = json.load(sys.stdin)
+prefix = 'workbenches/ema-friends/'
+workbench = {k[len(prefix):]: v for k,v in expected.items() if k.startswith(prefix)}
+package = {'package/'+k: v for k,v in expected.items()}
+root = pathlib.Path('package')
+folders = {p for name in package for p in pathlib.Path(name).parents if p != pathlib.Path('.')}
+assert root.is_dir() and not root.is_symlink()
+assert set(root.rglob('*')) == (folders - {root}) | {pathlib.Path(k) for k in package}
+for path in folders:
+    assert stat.S_ISDIR(path.lstat().st_mode), path
+
+def verify(name, data, digest):
+    assert hashlib.sha256(data).hexdigest() == digest, name
+
+with zipfile.ZipFile('ema-friends.zip','x',zipfile.ZIP_DEFLATED) as z, tarfile.open('ema-friends.tgz','x:gz') as t:
+    for name,digest in expected.items():
+        path = root / name
+        info = path.lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1, name
+        data = path.read_bytes()
+        verify(name, data, digest)
+        member = tarfile.TarInfo(str(path))
+        member.size = len(data)
+        t.addfile(member, io.BytesIO(data))
+        if name.startswith(prefix):
+            entry = zipfile.ZipInfo(name[len(prefix):])
+            entry.external_attr = (stat.S_IFREG | 0o644) << 16
+            z.writestr(entry, data, zipfile.ZIP_DEFLATED)
+
+with zipfile.ZipFile('ema-friends.zip') as z:
+    assert sorted(z.namelist()) == sorted(workbench)
+    for entry in z.infolist():
+        assert stat.S_ISREG(entry.external_attr >> 16), entry.filename
+        verify(entry.filename, z.read(entry), workbench[entry.filename])
+with tarfile.open('ema-friends.tgz','r:gz') as t:
+    assert sorted(t.getnames()) == sorted(package)
+    for member in t.getmembers():
+        assert member.isfile(), member.name
+        verify(member.name, t.extractfile(member).read(), package[member.name])
+print('Verified SHA256 per file: package',len(package),'tgz',len(package),'zip',len(workbench))
+`;
+
 const tmp=mkdtempSync(join(tmpdir(),'ema-friends-build-'));
-const sdk=join(lib,'node_modules/@prismshadow/penguin-core');
-const bundle=join(tmp,'package'),wk=join(bundle,'workbenches/ema-friends');
 const env={HOME:tmp,TMPDIR:tmp,PENGUIN_HOME:join(tmp,'p'),PENGUIN_MACHINE_HOME:join(tmp,'m'),PENGUIN_LIB:lib,PATH:process.env.PATH};
-const run=(file,args,cwd=tmp)=>execFileSync(file,args,{cwd,env,timeout:60000,stdio:'inherit'});
+const run=(args,cwd=tmp)=>execFileSync(process.execPath,['--permission',`--allow-fs-read=${lib}`,
+  `--allow-fs-read=${tmp}`,`--allow-fs-write=${tmp}`,...args],{cwd,env,timeout:60000,stdio:'inherit'});
 try {
-  cpSync(join(repo,'plugin'),bundle,{recursive:true,filter:file=>!file.split('/').some(p=>p.startsWith('.')||p==='node_modules'||p==='state.json')});
-  cpSync(join(repo,'src'),join(wk,'lib/engine'),{recursive:true});
-  copyFileSync(join(wk,'ui/icon.svg'),join(bundle,'icon.svg'));
-  symlinkSync(join(lib,'node_modules'),join(bundle,'node_modules'),'dir');
-  run(process.execPath,[join(sdk,'bin/penguin-kit.mjs'),'build','--project','tsconfig.json','--out','ifaces.json'],bundle);
-  rmSync(join(bundle,'node_modules'));
-  for (const file of ['src','tsconfig.json']) rmSync(join(bundle,file),{recursive:true});
-  run(process.execPath,['--check',join(wk,'ui/app.js')]);
-  const probe=join(repo,'scripts/check-friends.mjs');
-  run(process.execPath,['--permission','--allow-worker',`--allow-fs-read=${lib}`,`--allow-fs-read=${probe}`,`--allow-fs-read=${tmp}`,
-    `--allow-fs-write=${tmp}`,probe,lib,bundle]);
+  const bundle=join(tmp,'package');
+  const hashes={};
+  function include(name,data) {
+    write(bundle,name,data);
+    hashes[name]=sha256(data);
+  }
+  include('package.json',read(repo,'plugin/package.json'));
+  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v052/')}`,read(repo,`plugin/${workbench}/${name}`));
+  include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
+  for (const name of engine) include(`${workbench}/lib-v052/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
+  for (const [name,digest] of Object.entries(companion)) {
+    const data=read(repo,`vendor/companion/${name}`);
+    assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);
+    include(`${workbench}/lib-v052/vendor/companion/${name}`,data);
+  }
+
+  // Only the compiler sees node_modules. Only its interface manifest ships.
+  const compiler=join(tmp,'compiler');
+  for (const name of ['package.json','tsconfig.json','src/index.ts']) write(compiler,name,read(repo,`plugin/${name}`));
+  symlinkSync(join(lib,'node_modules'),join(compiler,'node_modules'),'dir');
+  const kit=join(lib,'node_modules/@prismshadow/penguin-core/bin/penguin-kit.mjs');
+  run([kit,'build','--project','tsconfig.json','--out','ifaces.json'],compiler);
+  include('ifaces.json',read(compiler,'ifaces.json'));
+  const wk=join(bundle,workbench);
+  run(['--check',join(wk,'ui/town.js')]);
+  run(['--input-type=module','-e',"await import('./lib-v052/engine/town-bilibili.mjs')"],wk);
+  write(tmp,'check-friends.mjs',read(repo,'scripts/check-friends.mjs'));
+  run(['--allow-worker',join(tmp,'check-friends.mjs'),lib,bundle]);
+
   const dest=join(repo,'dist');
   mkdirSync(dest,{recursive:true});
+  assert.equal(realpathSync(dest),dest,'Linked dist');
   const out=mkdtempSync(join(dest,'ema-friends-'));
-  cpSync(bundle,join(out,'package'),{recursive:true});
-  run('zip',['-q','-X','-r',join(out,'ema-friends.zip'),'.'],wk);
-  run('tar',['-czf',join(out,'ema-friends.tgz'),'package']);
-  assert.ok(readFileSync(join(out,'ema-friends.zip')).length>0);
-  writeFileSync(join(dest,'friends-build.txt'),out+'\n');
+  try {
+    for (const name of Object.keys(hashes)) write(join(out,'package'),name,read(bundle,name));
+    execFileSync('python3',['-I','-B','-S','-c',archive],{cwd:out,env,timeout:60000,
+      input:JSON.stringify(hashes),stdio:['pipe','inherit','inherit']});
+    // Publish only after all three forms have passed verification.
+    write(out,'friends-build.txt',out+'\n');
+    renameSync(join(out,'friends-build.txt'),join(dest,'friends-build.txt'));
+  } catch (error) {rmSync(out,{recursive:true,force:true});throw error;}
   console.log('Penguin workbench and plugin',out);
 } finally {rmSync(tmp,{recursive:true,force:true});}

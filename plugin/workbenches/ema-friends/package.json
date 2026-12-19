@@ -1,9 +1,9 @@
 {
   "name": "ema-friends",
-  "version": "0.2.0",
+  "version": "0.5.2",
   "type": "module",
   "penguin": {
-    "version": "2026.12.18.2",
+    "version": "2026.12.19.4",
     "icon": "ui/icon.svg",
     "appCenter": {
       "show": true, "title": "EMA~异世界朋友收集", "titleZh": "EMA~异世界朋友收集",
@@ -17,7 +17,7 @@
         "WebModule.sessionTabs": [{
           "id": "ema-friends.main", "key": "ema-friends", "title": "EMA~异世界朋友收集",
           "titleZh": "EMA~异世界朋友收集", "shortName": "异世界朋友",
-          "renderer": {"iframe": {"src": "ui/index.html"}}
+          "renderer": {"iframe": {"src": "ui/town.html"}}
         }]
       }
     }]

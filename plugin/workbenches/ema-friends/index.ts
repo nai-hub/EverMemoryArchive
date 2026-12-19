@@ -6,9 +6,13 @@ export default {
   modules:{
     Workbench:{
       create({use,effect}) {
-        const app = import(new URL('lib/service.mjs',source).href)
-          .then(module=>module.service(use.host)).catch(()=>null);
-        effect(()=>{void app.then(instance=>instance?.close());});
+        const lifetime = new AbortController();
+        const app = import(new URL('lib-v052/service.mjs',source).href)
+          .then(module=>module.service(use.host,{signal:lifetime.signal})).catch(()=>null);
+        effect(()=>{
+          lifetime.abort();
+          void app.then(instance=>instance?.close());
+        });
         return {api:{main:{async handle(req):Promise<WorkbenchResponse> {
           const instance=await app;
           if (!instance) return {status:503,body:{error:'UNAVAILABLE'}};

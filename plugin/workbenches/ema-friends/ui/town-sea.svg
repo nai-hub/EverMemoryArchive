@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" role="img" aria-label="晚霞里的帆船">
+  <defs>
+    <linearGradient id="dawn" x2="0" y2="1"><stop stop-color="#df9291"/><stop offset=".55" stop-color="#ffdaa3"/><stop offset="1" stop-color="#f2f4c5"/></linearGradient>
+    <linearGradient id="tide" x2="0" y2="1"><stop stop-color="#93bcb0"/><stop offset="1" stop-color="#4b898a"/></linearGradient>
+  </defs>
+  <path fill="url(#dawn)" d="M0 0h720v232H0z"/>
+  <circle fill="#fff3bf" cx="248" cy="154" r="77"/>
+  <path fill="#fff4ce" d="M0 107q70-5 92-14 42-8 65 4l43 10zm310 31q31-11 78-12 31-20 66-2l48 14zm180-63 55-8q44-32 90-3l85 11z"/>
+  <path fill="#779487" d="M0 125q60 1 94 52l71 34H0zm720 7q-126-11-201 79h201z"/>
+  <path fill="url(#tide)" d="M0 207h720v153H0z"/>
+  <path fill="none" stroke="#fce2ac" stroke-width="6" stroke-linecap="round" d="M177 212h146m-120 13h73m12 0h20m-139 14h122m-70 11h43m21 11h32m-137 0h52m35 13h12m-71 15h29m-82 21h55m38 16h42m-78 20h13M47 243h36m531-6h45m-294 47h37m38 14h105"/>
+  <path fill="#385863" d="M380 255h161l-26 22H403z"/><path stroke="#684941" stroke-width="5" d="M462 254V85"/>
+  <path fill="#fff3c9" d="M451 98q-11 52-78 139l78 8z"/><path fill="#e77d51" d="M475 113v133l68-9zM464 87l42 9-42 10Z"/>
+  <path fill="none" stroke="#625e55" stroke-width="4" stroke-linecap="round" d="M279 71q12-2 18 5 6-11 17-11m-4 31q9-1 15 5 5-8 14-9M183 41q11 0 16 6 6-9 16-8"/>
+</svg>

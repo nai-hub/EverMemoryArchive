@@ -189,6 +189,12 @@ test('V-W15: P1 blackout lifecycle, idempotent replay, reading pause, consumptio
   const f = fixture(t, { file: true, enabled: true, tick: 11820 });
   const a = f.personaCtx('pa', 1);
 
+  // Consumption before the outage must survive both light transitions.
+  const food = f.world.snapshot(a).items.find(i => i.name === '饼干');
+  const ate = f.world.dispatch(a, call('eat-1', 'eat', { itemRef: food.itemRef }));
+  assert.equal(ate.outcome, 'committed');
+  assert.equal(ate.visible.portions, 1);
+
   // Start reading book-1 at 11820 -> 12000 is 180s = 3 full pages
   const snap = f.world.snapshot(a);
   const book = snap.items.find(i => i.name === '纸书');
@@ -302,12 +308,9 @@ test('V-W15: P1 blackout lifecycle, idempotent replay, reading pause, consumptio
   assert.equal(actDuring.progress, 3);
   assert.equal(actDuring.reasonCode, 'TOO_DARK');
 
-  // During blackout at 12100, A eats 1 portion of 饼干
   f.tick = 12100;
-  const food = f.world.snapshot(a).items.find(i => i.name === '饼干');
-  const ate = f.world.dispatch(a, call('eat-1', 'eat', { itemRef: food.itemRef }));
-  assert.equal(ate.outcome, 'committed');
-  assert.equal(ate.visible.portions, 1);
+  assert.deepEqual(f.world.snapshot(a).items, []);
+  assert.equal(f.world.dispatch(a, call('eat-2', 'eat', {itemRef:food.itemRef})).outcome, 'rejected');
 
   // Reopen before expiry and advance to 12300: independent environment.expired event,
   // light restored ON, consumption NOT reversed, paused reading NOT auto-resumed!

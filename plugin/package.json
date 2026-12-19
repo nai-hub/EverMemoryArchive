@@ -1,7 +1,7 @@
 {
   "name": "@local/ema-friends",
-  "version": "0.2.0",
-  "description": "EMA single-companion workbench, single-user validation release",
+  "version": "0.5.2",
+  "description": "EMA social workbench with a shared town and independent companions",
   "private": true,
   "type": "module",
   "keywords": ["penguin-plugin"],

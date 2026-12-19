@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createGate, fixturePolicy } from '../src/gate.mjs';
+import { createGate, fixturePolicy, penguinPolicy } from '../src/gate.mjs';
 
 function file(t) {
   const dir = mkdtempDisposableSync(join(tmpdir(), 'ema-synthetic-gate-'));
@@ -333,4 +333,160 @@ test('V-R05: SDK fixture overrides and a root deadline shorter than the lease', 
   assert.ok(h.gate.valid(c));
   h.time += policy.rootMs;
   assert.equal(h.gate.valid(c), false);
+});
+
+test('I04 short model window rejects both long wire and expanded SDK body without a handoff or unknown charge',async t=>{
+  const h=open(t,{policy:penguinPolicy});
+  const model=Object.freeze({provider:'demo',modelId:'chat',id:'demo/chat',contextWindow:4096,
+    inputPrice:1000000,outputPrice:1000000});
+  const gate=createGate({db:h.db,tx:h.tx,policy:penguinPolicy,now:()=>h.time,authorize:()=>true,selectModel:()=>model});
+  denied(await gate.run(lease(),text('1',1,'汉'.repeat(3000)),h.send),'invalid');
+  assert.equal(h.received.length,0);
+  let allowed;
+  denied(await gate.run(lease(),text('2',1,'ok'),async ({permit})=>{
+    allowed=permit(9000);
+    throw Object.assign(new Error('too large'),{unsent:true});
+  }),'disabled');
+  assert.equal(allowed,false);
+  assert.equal(h.db.prepare('SELECT count(*) n FROM gate_handoff').get().n,0);
+  assert.equal(gate.stats().unknown,0);
+  assert.equal(gate.stats().reserved,0);
+});
+
+test('I04 a timeout before Penguin permit releases the reservation and invalidates any late permit',async t=>{
+  for(const handed of [false,true]) {
+    const h=open(t,{policy:penguinPolicy});
+    let authorize;
+    const result=await h.gate.run(lease('slow','A',{expiresAt:h.time+20}),text(),({permit})=>{
+      authorize=permit;
+      if(handed) assert.ok(permit(1000));
+      return new Promise(()=>{});
+    });
+    denied(result,handed?'unknown':'disabled');
+    assert.equal(authorize(1000),false);
+    for(let i=0;i<3;i++) {
+      const stats=h.create(penguinPolicy).stats();
+      assert.equal(stats.active,+handed);assert.equal(stats.unknown,+handed);
+    }
+  }
+});
+
+test('I04 recovery uses committed Penguin permit evidence, preserving legacy cases without the guard',async t=>{
+  for(const mode of ['unsent','legacy','sent']) {
+    const h=open(t,{policy:penguinPolicy});
+    const send=async({permit})=>{
+      if(mode==='sent') assert.ok(permit(1000));
+      if(mode==='legacy') h.db.exec('UPDATE gate_attempt SET reason=NULL');
+      h.time+=120000;
+      const stats=h.create(penguinPolicy).stats();
+      assert.equal(stats.released,+(mode==='unsent'));assert.equal(stats.unknown,+(mode!=='unsent'));
+      assert.equal(permit(1000),false);
+      throw Error('simulation ended');
+    };
+    await h.gate.run(lease(),text(),send);
+    assert.equal(h.gate.stats().released,+(mode==='unsent'));
+    assert.equal(h.gate.stats().unknown,+(mode!=='unsent'));
+  }
+});
+
+test('I04 UTC rollover or startup exception before the Penguin permit cannot freeze the next day',async t=>{
+  for(const sent of [false,true]) {
+    const h=open(t,{policy:penguinPolicy,time:86400000-1});
+    const result=await h.gate.run(lease(),text(),async ({submitBefore,permit})=>{
+      if (sent) assert.ok(permit(1000));
+      h.time++;
+      assert.equal(h.time,submitBefore);
+      throw sent?Object.assign(Error('ambiguous'),{unsent:true}):Error('STALE');
+    });
+    denied(result,sent?'unknown':'disabled');
+    for(let i=0;i<3;i++) assert.equal(h.create(penguinPolicy).stats().unknown,+sent);
+    if (!sent) {
+      const next=await h.gate.run(lease('next','B'),text(),async ({permit})=>{
+        assert.ok(permit(1000));return {...reply(),inputUnits:100};
+      });
+      assert.ok(next.ok);assert.equal(h.gate.stats().settled,1);
+    }
+  }
+});
+
+test('I04 Penguin expiration before construction of the SDK worker does not reserve funds',async t=>{
+  const {generatePenguin}=await import('../src/penguin.mjs');
+  const h=open(t,{policy:penguinPolicy});let expired=false;
+  const result=await h.gate.run(lease(),text(),async request=>{
+    try {
+      return await generatePenguin({...request,root:'/synthetic',projectId:'fixture',
+        sdkPath:'/synthetic/@prismshadow/penguin-core/dist/index.js',submitBefore:1});
+    } catch (e) {expired=e.code==='PENGUIN_EXPIRED';throw e;}
+  });
+  denied(result,'disabled');assert.equal(expired,true);
+  assert.equal(h.gate.stats().reserved,0);assert.equal(h.gate.stats().unknown,0);
+});
+
+function dynamicGate(h) {
+  const model=Object.freeze({provider:'fixture',modelId:'chat',id:'fixture/chat',contextWindow:1e6,inputPrice:1000000,outputPrice:1000000});
+  return createGate({db:h.db,tx:h.tx,policy:penguinPolicy,authorize:()=>true,now:()=>h.time,selectModel:()=>model,
+    admit:()=>true,spendingLimits:()=>({taskBudget:null,sharedBudget:null,sharedAttempts:null})});
+}
+test('I04 unknown cannot retry its task or root, new work competes for one slot, late meter only settles its own row',async t=>{
+  const path=file(t),h=open(t,{path,policy:penguinPolicy}),gate=dynamicGate(h);
+  const slow=Promise.withResolvers();let sends=0;
+  const old=lease('slow','A',{expiresAt:h.time+20});
+  denied(await gate.run(old,text(),({permit})=>{assert.ok(permit(2000));sends++;return slow.promise;}),'unknown');
+  const original=h.last();assert.equal(gate.stats().reserved,5072);assert.equal(gate.stats().active,0);
+  const peer=dynamicGate(open(t,{path,policy:penguinPolicy}));
+  const no=()=>assert.fail('duplicate submission');
+  denied(await peer.run(old,text(),no),'duplicate');
+  denied(await peer.run(old,text('second',2),no),'task-concurrency');
+  denied(await peer.run(lease('descendant','B',{rootEventId:old.rootEventId}),text(),no),'root-concurrency');
+  const held=Promise.withResolvers(),next=gate.run(lease('new'),text(),({permit})=>{
+    assert.ok(permit(3000));sends++;return held.promise;
+  });
+  for(let i=0;i<120;i++) denied(await peer.run(lease('blocked'+i,'B'),text(),no),'world-concurrency');
+  slow.resolve({...reply(),inputUnits:450});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(gate.stats().unknown,0);assert.equal(gate.stats().spent,650);assert.equal(gate.stats().reserved,6072);
+  assert.equal(gate.valid({...old,attemptId:original.id}),false);
+  held.resolve({...reply(),inputUnits:650});assert.equal((await next).ok,true);
+  assert.equal(sends,2);assert.equal(gate.stats().spent,1500);
+});
+
+test('I04 handoff and final amount roll back together, legacy ambiguity and metering breaches stay blocked',async t=>{
+  for (const mode of ['rollback','legacy','overrun','worker-overrun']) {
+    const h=open(t,{policy:penguinPolicy}),gate=dynamicGate(h);
+    if (mode==='rollback') h.db.exec(`CREATE TRIGGER injected BEFORE INSERT ON gate_handoff BEGIN SELECT RAISE(ABORT,'stop'); END`);
+    const r=await gate.run(lease(),text(),async({permit})=>{
+      if(mode==='legacy') {h.db.exec(`UPDATE gate_attempt SET reason=NULL`);throw Error('legacy');}
+      assert.ok(permit(5000));
+      if(mode==='worker-overrun') throw Object.assign(Error('violation'),{code:'PENGUIN_METER'});
+      return {...reply(),inputUnits:6025};
+    });
+    assert.equal(r.ok,false);
+    if (mode==='rollback') {
+      assert.equal(gate.stats().released,1);assert.equal(gate.stats().reserved,0);
+      assert.equal(h.db.prepare('SELECT count(*) n FROM gate_handoff').get().n,0);
+    } else {
+      assert.equal(gate.stats().blocking,1);
+      if(mode.endsWith('overrun')) assert.equal(gate.stats().reserved,1002048);
+      assert.equal((await gate.run(lease('new','B'),text(),()=>assert.fail('unexpected'))).ok,false);
+    }
+  }
+});
+
+test('I04 independent durable stops survive failed quarantine, failed meter write and crash recovery',async t=>{
+  for (const mode of ['control','attempt','both']) {
+    const h=open(t,{policy:penguinPolicy}),gate=dynamicGate(h);
+    if(mode!=='attempt') h.db.exec(`CREATE TRIGGER injected_control BEFORE UPDATE OF quarantined ON gate_control BEGIN SELECT RAISE(ABORT,'stop'); END`);
+    if(mode!=='control') h.db.exec(`CREATE TRIGGER injected_attempt BEFORE UPDATE ON gate_attempt WHEN NEW.reason='meter-violation' BEGIN SELECT RAISE(ABORT,'stop'); END`);
+    denied(await gate.run(lease(),text(),async({permit})=>{
+      assert.ok(permit(2000));return {...reply(),inputUnits:3025};
+    }),'storage');
+    h.db.exec('DROP TRIGGER IF EXISTS injected_control; DROP TRIGGER IF EXISTS injected_attempt');
+    h.time+=31000;
+    const reopened=dynamicGate(h);
+    if(mode==='control') {assert.equal(h.last().reason,'meter-violation');assert.equal(reopened.stats().reserved,1002048);}
+    if(mode==='both') assert.equal(h.last().reason,'unverified-handoff');
+    assert.equal(reopened.stats().blocking,1);
+    let sent=false;
+    const next=await reopened.run(lease('new','B'),text(),()=>{sent=true;});
+    assert.equal(next.ok,false);assert.equal(sent,false);
+  }
 });

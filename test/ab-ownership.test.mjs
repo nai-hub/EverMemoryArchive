@@ -1,0 +1,79 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readdirSync,readFileSync} from 'node:fs';
+import {constants as sql} from 'node:sqlite';
+import {setup,settings,tool,sdk,data,result} from './ab-fixture.mjs';
+
+// An explicit file/table allowlist, including trigger bodies. Multiple kernel
+// files implement one consistency domain. An isolated restore never runs live.
+const writers={
+  cleanup:'cleanup_failures',
+  cognition:'cognition_history intent_scope intentions relationship_evidence',
+  core:'native_calls social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
+  delivery:'delivery_claim delivery_filter experiences fact_scope facts inbox outbox',
+  gate:'gate_attempt gate_control gate_handoff gate_model',
+  material:'mat_activities mat_blackouts mat_bodies mat_cursors mat_effects mat_environment mat_grants mat_items mat_lights mat_pages world_items',
+  'plan-schedule':'schedule_index reminder_cursor due_dispatch reconsider reminder_attempts',
+  planning:'appointments calendars plan_authority plan_outcomes plan_receipts',
+  runtime:'consumption people scope_proof stimuli turns wake_scope',
+  'turn-control':'turn_cutoff turns',
+  'social-directory':'social_actor_state social_actors world_place_meta',
+  social:'joint_activities joint_consents joint_participants joint_revocations social_actor_state social_actors social_event_peers social_expiry_cursor social_expiry_failures social_hearing social_speeches social_streams world_invitations world_place_meta',
+  solo:'letters solo_config solo_decisions solo_requests',
+  stages:'activities stage_effects world_clock',
+  store:'ema_store',
+  'town-admin':'town_channel_admin',
+  'town-archive':'ema_recovery gate_attempt restored_store town_channel_links town_channel_outbox town_commands town_inputs town_training turns',
+  'town-budget':'town_budget town_budget_quotes town_budget_shared town_spending',
+  'town-channels':'town_channel_conflicts town_channel_inbox town_channel_links town_channel_outbox town_channel_quota town_channel_reads town_channel_requests',
+  'town-connections':'town_connection_heads',
+  'town-growth':'town_notes',
+  'town-identity':'town_people town_sessions town_training',
+  'town-models':'town_model_preferences',
+  'town-room':'town_drafts town_inputs town_messages town_moments town_rate town_readings town_tools',
+  'town-world':'town_public_sound',
+  town:'town_commands town_revision',
+  'world-agent':'environment_advance environment_effects world_agent_seed world_agent_streams world_expiry_cursor world_expiry_failures world_opportunities world_proposals world_sources',
+  'world-management':'town_arrivals town_builds world_actors world_edges world_items world_places',
+  world:'world_stage_grants world_actors world_calls world_edges world_effects world_items world_places world_seed',
+};
+const owns=(module,table)=>writers[module]?.split(' ').includes(table);
+test('G04 static owner ledger covers live, fixture and isolated restore writers',()=>{
+  const base=new URL('../src/',import.meta.url);
+  for(const file of readdirSync(base).filter(n=>n.endsWith('.mjs'))){
+    const source=readFileSync(new URL(file,base),'utf8');
+    for(const [,table] of source.matchAll(/\b(?:INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE(?: OR \w+)?|DELETE FROM)\s+(?:main\.)?([\w${}]+)/g)) {
+      if(['SET','OF'].includes(table))continue;
+      if(file==='core.mjs' && table==='${table}') {
+        assert.match(source,/const table=agent\?'world_agent_calls':'native_calls'/);continue;
+      }
+      assert.ok(owns(file.slice(0,-4),table),`${file} writes ${table}`);
+    }
+  }
+});
+
+test('G04 SQLite authorizer observes the actual I11, config, plan, intent and I08 write stacks',async t=>{
+  const violations=[],seen=new Set();let ready=false;
+  const f=setup(t,{connections:{view:()=>({}),bind(db){
+    db.setAuthorizer((action,table,column,database,trigger)=>{
+      if(ready && database==='main' && [sql.SQLITE_INSERT,sql.SQLITE_UPDATE,sql.SQLITE_DELETE].includes(action)) {
+        const stack=new Error().stack;
+        const module=trigger?({town_authorization_version:'town',town_connection_version:'town',social_cut_grant:'social',town_freeze_sound:'town-world'})[trigger]:stack.match(/\/src\/([\w-]+)\.mjs:/)?.[1];
+        seen.add(table);
+        if(!owns(module,table)) violations.push({module,table,trigger});
+      }
+      return sql.SQLITE_OK;
+    });
+  }}});
+  ready=true;
+  const {session}=(await f.add('reader')).people[0];
+  await f.send('build',{kind:'facility',name:'Gallery',placeId:'study'});
+  await f.say(session,'test');
+  const startAt=f.one('SELECT tick FROM world_clock').tick+180;
+  f.reply.push(()=>tool('rememberIntent',{operation:'create',text:'test'}),i=>tool('changePlan',{
+    operation:'add',planRef:data(i).plan.planRef,goalRef:result(i).intentRef,
+    timeWindow:{startAt,endAt:startAt+60,timeZone:'UTC'}}),()=>sdk.assistantText(''));
+  await f.pulse();await f.send('settings',settings('reader'));
+  assert.deepEqual(violations,[]);
+  for(const key of ['social_actors','world_places','town_builds','mat_lights','facts','outbox','inbox','intentions','appointments','schedule_index','turns','turn_cutoff']) assert.ok(seen.has(key),key);
+});

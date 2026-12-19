@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {fork} from 'node:child_process';
 import {once} from 'node:events';
 import {openStore} from '../src/store.mjs';
-import {runtime} from '../src/runtime.mjs';
+import {runtime,digest} from '../src/runtime.mjs';
 import {delivery} from '../src/delivery.mjs';
 import {createGate,fixturePolicy} from '../src/gate.mjs';
 
@@ -263,7 +263,7 @@ test('I05/I08: restart after effect commit only looks up durable results, missin
   const c={...context,attemptId:model.attemptId};
   const world=createWorld({...s,authorize:x=>gate.valid(x),publish:s.events.publish});
   const itemRef=world.snapshot(c).items[0].itemRef;
-  for(const k of ['accepted','missing']) s.db.prepare(`INSERT INTO native_calls VALUES(?,?,?,?,'pending',NULL)`).run(c.turnId,k,'fixture',model.attemptId);
+  for(const k of ['accepted','missing']) s.db.prepare(`INSERT INTO native_calls VALUES(?,?,?,?,'pending',NULL)`).run(c.turnId,k,digest(['take',{itemRef}]),model.attemptId);
   const result=world.dispatch(c,{callId:'accepted',name:'take',args:{itemRef}});
   assert.equal(result.visible.status,'committed');
   s.close();
@@ -346,4 +346,45 @@ test('private parent scope is neither transferable nor valid after rotation',t=>
   assert.ok(rt.signal(signal('a','own',parent)));
   assert.ok(rt.rotate('a',1,{enabled:true,tools:[]}));
   assert.equal(rt.signal(signal('a','stale',parent)),null);
+});
+
+test('G04 I08 stale claimant and stale ACK across restart never repeat a local commit',t=>{
+  let s=fixture(t);
+  s.tx(()=>s.events.publish(fact(1)));
+  const [d]=s.events.batch(),a=s.events.claim(d);
+  assert.ok(a);assert.equal(s.events.claim(d),null);
+  const old=s.events.consume(a);
+  for(let i=0;i<3;i++){s=s.reopen();assert.equal(s.events.batch().length,0);}
+  s.tick(3100);
+  const b=s.events.claim(s.events.batch()[0]);
+  assert.equal(s.events.confirm(old),false);assert.equal(s.events.consume(a),null);
+  const next=s.events.consume(b);assert.equal(next.commitRef,old.commitRef);
+  assert.equal(s.events.confirm(next),true);
+  assert.equal(s.events.memories('a').length,1);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM delivery_claim').get().n,0);
+});
+
+test('G04 I08 W17 out-of-order 22,20,21,21 with restart, frozen audience and projection repair',t=>{
+  let s=fixture(t);
+  const put=(i,type)=>s.tx(()=>s.events.publish({...fact(i),streamId:'room',seq:i,type}));
+  // The first 19 facts are outside the memory purpose of this audience.
+  s.tx(()=>{for(let i=1;i<20;i++)s.events.publish({...fact(i),streamId:'room',seq:i},
+    [{recipientRef:'b',purpose:'view',visible:{}}]);});
+  assert.equal(s.events.drain(),19);
+  put(22,'social.spoken');assert.equal(s.events.drain(),0);
+  put(20,'activity.started');assert.equal(s.events.drain(),1);
+  assert.deepEqual(s.events.memories('a').map(r=>r.eventId),['e20']);
+  s=s.reopen();put(21,'presence.moved');
+  const [arrival,speech]=s.events.batch();assert.equal(s.events.consume(speech),null);
+  const ack=s.events.consume(arrival);assert.deepEqual(s.events.consume(arrival),ack);
+  assert.ok(s.events.confirm(ack));assert.equal(s.events.drain(),1);
+  const prior=s.events.memories('a');assert.deepEqual(prior.map(r=>r.eventId),['e22','e21','e20']);
+  s.db.exec('DELETE FROM experiences');
+  assert.equal(s.events.repairExperiences('b'),0);
+  assert.equal(s.events.repairExperiences('a'),3);assert.equal(s.events.repairExperiences('a'),0);
+  assert.deepEqual(s.events.memories('a'),prior);
+  s.rt.rotate('a',1,{enabled:true,tools:[]});
+  assert.equal(s.events.memories('a').length,0);assert.equal(s.events.repairExperiences('a'),0);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM turns').get().n,0);
+  assert.equal(s.db.prepare('SELECT count(*) n FROM facts').get().n,22);
 });

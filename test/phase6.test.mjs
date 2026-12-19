@@ -930,7 +930,8 @@ test('M-3 & M-1: reconcile expires stale world_agent_turns and dispatchSocialWak
   const beforeWakes = s.db.prepare('SELECT count(*) n FROM social_wakes').get().n;
 
   s.db.exec("CREATE TEMP TRIGGER fail_social_wake BEFORE INSERT ON social_wakes BEGIN SELECT RAISE(ABORT, 'crash_before_record_wake'); END;");
-  assert.throws(() => s.core.dispatchSocialWakes(), /crash_before_record_wake/);
+  assert.equal(s.core.dispatchSocialWakes().signaled,0);
+  assert.ok(s.db.prepare("SELECT 1 FROM cleanup_failures WHERE job='social-wake' AND attempts=1").get());
   assert.equal(s.db.prepare('SELECT count(*) n FROM stimuli').get().n, beforeStimuli);
   assert.equal(s.db.prepare('SELECT count(*) n FROM turns').get().n, beforeTurns);
   assert.equal(s.db.prepare('SELECT count(*) n FROM social_wakes').get().n, beforeWakes);
@@ -1040,7 +1041,9 @@ test('V-W15: pending outage batches withhold stale light, retain the queued turn
   s.reopen(); // setupCore replays advance at the same tick.
   const read = await s.runQueued('pa', [({ input }) => {
     assert.equal(input.life.lit, false);
-    return ['read', { itemRef: input.scene.items.find(i => i.name === '纸书').itemRef }];
+    assert.equal(input.scene.visibility, 'limited');
+    assert.deepEqual(input.scene.items, []);
+    return ['read', { itemRef: 'unavailable-in-dark' }];
   }]);
   assert.deepEqual(read.toolOutputs, [{ status: 'rejected', reasonCode: 'NOT_AVAILABLE' }]);
   assert.equal(s.db.prepare('SELECT count(*) n FROM mat_activities').get().n, 0);
