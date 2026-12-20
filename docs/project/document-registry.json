@@ -344,6 +344,18 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "跨阶段通用专项优化台账（EO-01 Prompt Prefix Caching 优化等）"
+    },
+    {
+      "path": "docs/project/rebuild/13-动态世界生态与工坊体验开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十三阶段动态世界生态与工坊体验（活着的海边小镇）目标、防坑约束、里程碑与 R13 验收标准"
+    },
+    {
+      "path": "docs/project/rebuild/13-动态世界生态与工坊体验开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十三阶段具体实现路径：设施模板 DDL、plans 跨版本修复、环境求值公式、world-agent 接通、ema-tools/6 与迁入方案"
     }
   ]
 }
