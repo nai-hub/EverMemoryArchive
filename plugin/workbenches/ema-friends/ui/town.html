@@ -77,6 +77,7 @@
               <div class="thread-actions"><button id="open-growth"><svg><use href="#i-flower"/></svg>成长与记忆</button>
               <button id="review"><svg><use href="#i-clock"/></svg>回顾</button></div>
               <p id="audience"></p>
+              <div id="thread-status" class="thread-status" hidden></div>
               <button id="mobile-world" type="button" hidden><svg><use href="#i-pin"/></svg><span id="mobile-place"></span><span id="mobile-activity"></span></button>
             </div>
             <div id="scroll" tabindex="0" aria-label="对话记录">
@@ -84,7 +85,7 @@
               <div id="messages"></div>
             </div>
             <form id="composer" autocomplete="off">
-              <div id="public-tools" class="row"><select id="mention" aria-label="公开点名"></select><small>点名只作称呼，不指定谁回复。即时机会仍按公平顺序轮转。已读统计仅限本次即时机会，不含后来翻阅。</small></div>
+              <div id="public-tools" class="row"><select id="mention" aria-label="公开点名"></select><small>普通发言将进入大家收件箱等待各自有空查看；@点名 会向对方发送优先提醒，不强迫立即回复。</small></div>
               <p id="chat-hint"></p>
               <textarea id="draft" aria-label="消息正文" maxlength="500" rows="2"></textarea>
               <div class="row"><small id="length"></small><button class="primary" id="send">发送<svg><use href="#i-send"/></svg></button></div>

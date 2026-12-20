@@ -326,7 +326,44 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
       LEFT JOIN turns t ON t.turnId=i.turnId WHERE room=? AND (m.sender IS NULL OR NOT town_protocol(m.text)) AND (?=0 OR m.seq<?) ORDER BY m.seq DESC LIMIT 81`,room,before,before);
     const page=messages.slice(0,80).reverse();
     feedback(page,room);
+    if (page.length) {
+      const readers=all(`SELECT r.seq,t.id,t.name FROM town_readings r JOIN turns u USING(turnId)
+        JOIN town_people t ON t.id=u.personaId JOIN people p ON p.personaId=t.id
+        WHERE p.enabled=1 AND r.seq IN (SELECT value FROM json_each(?))
+        GROUP BY r.seq,t.id ORDER BY t.rowid`,JSON.stringify(page.map(m=>m.seq)));
+      const bySeq=new Map();
+      for (const {seq,id:pid,name} of readers) {
+        let list=bySeq.get(seq);
+        if (!list) {list=[];bySeq.set(seq,list);}
+        list.push({id:pid,name});
+      }
+      for (const m of page) m.readBy=bySeq.get(m.seq)??[];
+    }
     return {messages:page,more:messages.length>80};
+  }
+  function threadStates(ms=now()) {
+    const actors=all(`SELECT t.id,t.name,t.session FROM town_people t JOIN people p ON p.personaId=t.id WHERE p.enabled=1 ORDER BY t.rowid`);
+    const rows=all(`SELECT personaId,room,lastReadSeq,unreadCount,hasPendingMention,lastMentionSeq,focusUntilMs FROM chat_thread_state`);
+    const map=new Map(rows.map(r=>[`${r.personaId}\0${r.room}`,r]));
+    const out=[];
+    for (const p of actors) {
+      const rooms=['public',...(p.session?[p.session]:[])];
+      for (const r of rooms) {
+        const row=map.get(`${p.id}\0${r}`);
+        out.push({
+          personaId:p.id,
+          name:p.name,
+          room:r,
+          roomKind:r==='public'?'public':'private',
+          lastReadSeq:row?row.lastReadSeq:0,
+          unreadCount:row?row.unreadCount:0,
+          hasPendingMention:row?Boolean(row.hasPendingMention):false,
+          lastMentionSeq:row?row.lastMentionSeq:0,
+          inFocusWindow:row?row.focusUntilMs>ms:false,
+        });
+      }
+    }
+    return out;
   }
   const display=persona=>persona?identity.person(persona)?.name:'来信人';
   const feed=(before=0)=>{
@@ -758,7 +795,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     return r?JSON.parse(r.result):null;
   }
   return {expireInputs,message,history,feed,personalExport,source,sourceOk,offer,wakePendingMentions,resolve,finish,seen,grant,
-    initMember,inboxSnapshot,clearFocus,inFocusWindow,isChatV4,growth:(...a)=>resolveArchive().growth(...a),
+    initMember,inboxSnapshot,clearFocus,inFocusWindow,isChatV4,threadStates,growth:(...a)=>resolveArchive().growth(...a),
     port:{freezeAction,privateLetter,definitions,execute,valid,lookup,browse,
       supports:name=>toolHandler(name,'persona')==='conversation' && (Object.hasOwn(tools,name) || Object.hasOwn(chatTools,name))}};
 }

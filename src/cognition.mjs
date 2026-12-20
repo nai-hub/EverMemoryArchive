@@ -808,6 +808,13 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         tokenize='unicode61'
       );
     `);
+    const fixTs = now();
+    if (time(fixTs)) {
+      db.prepare(`UPDATE persona_cognitions
+        SET value=?, updatedAt=?
+        WHERE personaId='atori' AND kind='self_alias' AND status='active' AND value='莉莉好不好'`)
+        .run('主人给我取了昵称“莉莉”，我很喜欢这个名字', fixTs);
+    }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('cognition_memory_meta') WHERE name='ftsIndexed'").get()) {
       db.exec('ALTER TABLE cognition_memory_meta ADD COLUMN ftsIndexed INTEGER NOT NULL DEFAULT 0');
     }
@@ -1879,8 +1886,13 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   function cleanAliasCandidate(rawCandidate, hadClosingQuote) {
     if (typeof rawCandidate !== 'string') return '';
     let v = rawCandidate.trim().replace(/^[「"'《“‘]+|[」"'》”’]+$/gu, '').trim();
-    if (!hadClosingQuote && v.length >= 2 && /[吧呀哦啊啦呢嘛]$/u.test(v)) {
-      v = v.slice(0, -1);
+    if (!hadClosingQuote) {
+      const suffixRe = /(?:好不好|行不行|可不可以|可以吗|好吗|行吗|对不对|对吗|怎么样|可以不|行不|好不|好呀|好啊|好嘛|好啦|吗|呢|吧|呀|哦|啊|啦|嘛)$/u;
+      while (v.length >= 2) {
+        const next = v.replace(suffixRe, '');
+        if (next === v || !next.length) break;
+        v = next;
+      }
     }
     return v;
   }

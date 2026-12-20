@@ -105,13 +105,13 @@ try {
     hashes[name]=sha256(data);
   }
   include('package.json',read(repo,'plugin/package.json'));
-  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v0512/')}`,read(repo,`plugin/${workbench}/${name}`));
+  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v0514/')}`,read(repo,`plugin/${workbench}/${name}`));
   include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
-  for (const name of engine) include(`${workbench}/lib-v0512/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
+  for (const name of engine) include(`${workbench}/lib-v0514/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
   for (const [name,digest] of Object.entries(companion)) {
     const data=read(repo,`vendor/companion/${name}`);
     assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);
-    include(`${workbench}/lib-v0512/vendor/companion/${name}`,data);
+    include(`${workbench}/lib-v0514/vendor/companion/${name}`,data);
   }
 
   // Only the compiler sees node_modules. Only its interface manifest ships.
@@ -123,7 +123,7 @@ try {
   include('ifaces.json',read(compiler,'ifaces.json'));
   const wk=join(bundle,workbench);
   run(['--check',join(wk,'ui/town.js')]);
-  run(['--input-type=module','-e',"await import('./lib-v0512/engine/town-bilibili.mjs')"],wk);
+  run(['--input-type=module','-e',"await import('./lib-v0514/engine/town-bilibili.mjs')"],wk);
   write(tmp,'check-friends.mjs',read(repo,'scripts/check-friends.mjs'));
   run(['--allow-worker',join(tmp,'check-friends.mjs'),lib,bundle]);
 

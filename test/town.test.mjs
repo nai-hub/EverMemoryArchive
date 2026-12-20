@@ -753,3 +753,26 @@ test('I04 exact final SDK expansion rechecks the last micro-dollar, all applicab
   assert.deepEqual({...row},{worst,actual:1191,contextWindow:1e6,bytes});
   assert.equal((await f.state()).people[0].usage.quotes.base.denied,false);
 });
+
+test('M3 · state preserves people[0] schema, exposes chatThreads to owner only, and growthVersion tolerates missing cognition tables', async t => {
+  const f = setup(t);
+  await f.add('sea');
+  const st = await f.state();
+  assert.ok(Array.isArray(st.chatThreads));
+  assert.equal(st.chatThreads.length, 2);
+  assert.deepEqual(Object.keys(st.people[0]).sort(), [
+    'address', 'avatar', 'baseline', 'channels', 'external', 'id', 'name', 'session', 'sessions', 'settings', 'styleRef', 'usage',
+  ]);
+  const member = openTown({...f.args, viewer: 'member'});
+  try {
+    const mst = await f.call('state', null, 200, member);
+    assert.equal(Object.hasOwn(mst, 'chatThreads'), false);
+  } finally {
+    await member.close();
+  }
+  const gvBefore = st.growthVersion;
+  await f.restart();
+  f.db.exec('DROP TABLE IF EXISTS persona_cognitions; DROP TABLE IF EXISTS cognition_summaries;');
+  const legacyLike = await f.state();
+  assert.equal(legacyLike.growthVersion, gvBefore);
+});

@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.5.12';
+const APP_VERSION = '0.5.14';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -694,13 +694,31 @@ function mount(state, signal) {
     show('welcome', !key);
     show('conversation', key);
     text('count', `${state.people.length} 位朋友`);
-    if (changed('contacts', [selected, publicChat, state.people.map(x => [x.id,x.name,x.avatar])])) {
+    const threads = Array.isArray(state.chatThreads) ? state.chatThreads : [];
+    const threadKey = threads.map(t => [t?.personaId, t?.name, t?.room, t?.roomKind, t?.lastReadSeq, t?.unreadCount, Boolean(t?.hasPendingMention), t?.lastMentionSeq, Boolean(t?.inFocusWindow)]);
+    if (changed('contacts', [selected, publicChat, state.people.map(x => [x.id,x.name,x.avatar]), threadKey])) {
+      const contactMeta = (title, subtitle, items) => {
+        const wrap = node('span', '', title, node('small', '', subtitle));
+        if (items.length) wrap.append(node('span', 'thread-badges', ...items.map(([txt, cls]) => node('span', `thread-pill ${cls}`, txt))));
+        return wrap;
+      };
+      const pubThreads = threads.filter(t => t.room === 'public');
+      const pubUnread = Math.max(0, ...pubThreads.map(t => Number(t.unreadCount) || 0));
+      const pubBadges = [];
+      if (pubThreads.some(t => t.inFocusWindow)) pubBadges.push(['查看中', 'focus']);
+      if (pubThreads.some(t => t.hasPendingMention)) pubBadges.push(['@提醒中', 'mention']);
+      if (pubUnread > 0) pubBadges.push([`未读 ${pubUnread}`, 'unread']);
       const town = button(node('span','avatar town', icon('home')), () => choose(selected, true), 'contact');
-      town.append(node('span','', '公开聊天室', node('small','','本世界所有人可见')));
+      town.append(contactMeta('公开聊天室', '本世界所有人可见', pubBadges));
       town.setAttribute('aria-pressed', publicChat);
       $('contacts').replaceChildren(town, ...state.people.map(x => {
+        const t = threads.find(row => row.personaId === x.id && row.room === x.session);
+        const pBadges = [];
+        if (t?.inFocusWindow) pBadges.push(['正在查看', 'focus']);
+        if (t?.hasPendingMention) pBadges.push(['@提醒中', 'mention']);
+        if (Number(t?.unreadCount) > 0) pBadges.push([`未读 ${t.unreadCount}`, 'unread']);
         const b = button(avatar(x), () => choose(x.id), 'contact');
-        b.append(node('span','', x.name, node('small','',`私聊 · ${x.id}`)));
+        b.append(contactMeta(x.name, `私聊 · ${x.id}`, pBadges));
         b.setAttribute('aria-pressed', !publicChat && x.id === selected);
         return b;
       }));
@@ -708,8 +726,11 @@ function mount(state, signal) {
     renderSummary();
     if (!key) {
       text('room-title',''); text('audience','');
+      $('thread-status').replaceChildren();
+      show('thread-status', false);
       $('messages').replaceChildren();
       fingerprints.delete('messages');
+      fingerprints.delete('thread-status');
       return;
     }
     const draft = roomDrafts.get(key);
@@ -719,6 +740,32 @@ function mount(state, signal) {
     }
     text('room-title',publicChat ? '公开聊天室' : personLabel(p));
     text('audience', publicChat ? '本世界所有人可见，新成员也可查看历史。可见不等于已读。' : '私聊对其他角色不可见。同一项目的获准成员共享小镇账号，可查看私聊。');
+    const roomThreads = Array.isArray(state.chatThreads) ? state.chatThreads.filter(t => t.room === key) : [];
+    if (changed('thread-status', [key, publicChat, roomThreads, state.people.map(x => [x.id, x.name])])) {
+      const pills = [];
+      if (publicChat) {
+        for (const t of roomThreads) {
+          const memberName = person(t.personaId)?.name || t.name || t.personaId;
+          const parts = [];
+          if (t.inFocusWindow) parts.push('正在查看');
+          if (t.hasPendingMention) parts.push('@提醒中');
+          if (Number(t.unreadCount) > 0) parts.push(`未读 ${t.unreadCount}`);
+          else if (Number(t.lastReadSeq) > 0) parts.push(`已读 #${t.lastReadSeq}`);
+          else if (!parts.length) parts.push('暂无未读');
+          const cls = t.hasPendingMention ? 'mention' : t.inFocusWindow ? 'focus' : Number(t.unreadCount) > 0 ? 'unread' : Number(t.lastReadSeq) > 0 ? 'read' : 'idle';
+          pills.push(node('span', `thread-pill ${cls}`, `${memberName}：${parts.join(' · ')}`));
+        }
+      } else if (roomThreads.length) {
+        const t = roomThreads[0];
+        if (t.inFocusWindow) pills.push(node('span', 'thread-pill focus', '正在查看（专注窗口）'));
+        if (t.hasPendingMention) pills.push(node('span', 'thread-pill mention', '@提醒中'));
+        if (Number(t.unreadCount) > 0) pills.push(node('span', 'thread-pill unread', `未读 ${t.unreadCount} 条`));
+        if (Number(t.lastReadSeq) > 0) pills.push(node('span', 'thread-pill read', `已读至 #${t.lastReadSeq}`));
+        else if (!pills.length) pills.push(node('span', 'thread-pill idle', '暂未阅读'));
+      }
+      $('thread-status').replaceChildren(...pills);
+      show('thread-status', pills.length > 0);
+    }
     show('review', !publicChat); show('open-growth', !publicChat);
     show('public-tools', publicChat);
     options('mention', [['','不点名'],...members().map(([v,t]) => [v,`@ ${t}`])], publicChat ? draft?.mention || '' : '');
@@ -741,6 +788,10 @@ function mount(state, signal) {
     const status = !feedback && m.status ? ` · ${messageStatus}` : '';
     const body = node('div','',node('small','',`${who} · ${stamp(m.at)}${status}`),content);
     if (feedback) body.append(feedback);
+    if (mine && Array.isArray(m.readBy)) {
+      const readers = m.readBy.map(r => r?.name).filter(Boolean);
+      body.append(node('div', 'thread-receipt', `已送达 · ${readers.length ? '已读：' + readers.join('、') : '暂未翻阅'}`));
+    }
     line.dataset.seq = m.seq;
     line.append(body);
     return line;
@@ -759,7 +810,8 @@ function mount(state, signal) {
     const id = archive ? 'history' : 'messages', earlier = archive ? 'older-archive' : 'earlier';
     const scroll = archive ? $('sheet').querySelector('.sheet-body') : $('scroll');
     const saved = !archive && positions.get(key);
-    const redraw = changed(id,[key,items,members(),cache?.loading,cache?.more]) || reset;
+    const readSig = items.map(m => [m.seq, Array.isArray(m.readBy) ? m.readBy.map(r => [r?.id, r?.name]) : null]);
+    const redraw = changed(id,[key,items,readSig,members(),cache?.loading,cache?.more]) || reset;
     if (!redraw && !saved) return;
     if (!archive) positions.delete(key);
     const pos = saved || (!reset && readingPosition(scroll));

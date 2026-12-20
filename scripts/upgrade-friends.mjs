@@ -5,12 +5,13 @@ import {join} from 'node:path';
 import {writeFileSync} from 'node:fs';
 import {folder,projectId,localArchive} from '../plugin/workbenches/ema-friends/lib/local.mjs';
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
-import {previewTownUpgrade,previewM2M3Upgrade,cutoverSeconds} from '../src/town-upgrade.mjs';
+import {previewTownUpgrade,previewM2M3Upgrade,previewChatUpgrade,cutoverSeconds} from '../src/town-upgrade.mjs';
 import {protectTown,recoverTown} from '../src/town-archive.mjs';
 import {privateFile} from '../src/town-maintenance.mjs';
 const args=process.argv.slice(2);
-const scene=args[0]==='--m2-m3';
-if (scene) args.shift();
+const chat=args[0]==='--chat';
+const scene=!chat && args[0]==='--m2-m3';
+if (chat || scene) args.shift();
 let cutover;
 if (scene && args[0]==='--cutover') {
   args.shift();const from=args.shift();
@@ -27,24 +28,25 @@ function inspect() {
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
     if (cutover==='now') cutover=db.prepare('SELECT tick FROM world_clock').get().tick;
-    return scene?previewM2M3Upgrade({db,...scope,world,authorizeTools:true,cutover}):previewTownUpgrade({db,...scope,world});
+    return chat?previewChatUpgrade({db,...scope,authorizeTools:true}):scene?previewM2M3Upgrade({db,...scope,world,authorizeTools:true,cutover}):previewTownUpgrade({db,...scope,world});
   } finally {db.close();}
 }
 const plan=inspect();
 const {status,approval}=plan;
 if (status==='applied') console.log(JSON.stringify({status,approval}));
 else {
-  const summary={approval,actors:plan.actors.map(({permissionVersion,previewDigest})=>({permissionVersion,previewDigest})),
-    bookmarks:plan.bookmarks.length,...(scene?{added:['focus'],catalog:'ema-tools/3',rule:plan.toRule,
-      ...(cutover!==undefined && {cutover,through:cutover+cutoverSeconds}),
-      soloIntentions:plan.intentions.length,bodies:plan.bodies.length,activities:plan.activities.length,facilities:plan.facilities.length,sights:plan.sights.length}
-      :{added:['open','close','use'],catalog:'ema-tools/2',places:plan.places.length,objects:plan.objects.length})};
+  const summary={approval,actors:plan.actors.map(({personaId,permissionVersion,previewDigest})=>({...(personaId && {personaId}),permissionVersion,previewDigest})),
+    ...(chat?{added:['readChat','readRoom','sendChat'],catalog:'ema-tools/4',backfill:plan.backfill.length}
+      :{bookmarks:plan.bookmarks.length,...(scene?{added:['focus'],catalog:'ema-tools/3',rule:plan.toRule,
+        ...(cutover!==undefined && {cutover,through:cutover+cutoverSeconds}),
+        soloIntentions:plan.intentions.length,bodies:plan.bodies.length,activities:plan.activities.length,facilities:plan.facilities.length,sights:plan.sights.length}
+        :{added:['open','close','use'],catalog:'ema-tools/2',places:plan.places.length,objects:plan.objects.length})})};
   if (!args.length) console.log(JSON.stringify({...summary,status:'preview'}));
   else {
     if (approval!==args[1]) throw Error('STALE_UPGRADE');
     const backup=await protectTown({folder,...scope});
     if (recoverTown({folder,...scope,name:backup.name}).status!=='verified' || inspect().approval!==approval) throw Error('STALE_UPGRADE');
-    writeFileSync(join(folder,scene?(cutover===undefined?'seaside-m2-m3.json':'seaside-m2-m3-058.json'):'seaside-life-054.json'),JSON.stringify({approval,cutover,expires:Date.now()+300000}),{flag:'wx',mode:0o600,flush:true});
+    writeFileSync(join(folder,chat?'seaside-r11-chat.json':scene?(cutover===undefined?'seaside-m2-m3.json':'seaside-m2-m3-058.json'):'seaside-life-054.json'),JSON.stringify({approval,cutover,expires:Date.now()+300000}),{flag:'wx',mode:0o600,flush:true});
     console.log(JSON.stringify({...summary,status:'staged',backup:backup.name}));
   }
 }

@@ -4,7 +4,7 @@ import {characterCards} from './cards.mjs';
 import {avatar} from './engine/town-identity.mjs';
 import {generatePenguin,listPenguinModels} from './engine/penguin.mjs';
 import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
-import {sceneCatalogVersion} from './engine/tool-catalog.mjs';
+import {chatCatalogVersion} from './engine/tool-catalog.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
 import {hostConnections} from './engine/town-connections.mjs';
@@ -68,19 +68,19 @@ async function start(sdk,qqAccess,signal) {
       const now=Date.now();
       if (Number.isSafeInteger(expires) && expires>now && expires<=now+300000 && /^[a-f0-9]{64}$/.test(approval)) return {approval,cutover};
     }
-    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058');
+    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058'),chat=approved('seaside-r11-chat');
     if ([upgrade,exact,online].filter(Boolean).length>1 || (online && !Number.isSafeInteger(online.cutover))) throw Error('INVALID_UPGRADE');
-    const config={...archive,bodyRule:2,catalogVersion:sceneCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
+    const config={...archive,bodyRule:2,catalogVersion:chatCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
       cards:characterCards(sdk,avatar,root),models,refreshModels,connections,companion:{plugin,access},
       adapters:{bilibili:companionBilibili({folder,worldInstanceId,connections})},
       generate:request=>generatePenguin({...options,...request})};
     try {
-      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover});
+      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover,chatApproval:chat?.approval});
     } catch (error) {
       // A natural turn may have started during live handoff. Never refresh the
       // approval on its behalf. Reopen unchanged only for a stale/idle fence.
-      if (!online || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
-      console.warn('M2/M3 not applied: new operator review required');
+      if (!(online || chat) || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
+      console.warn(chat ? 'R11 chat upgrade not applied: new operator review required' : 'M2/M3 not applied: new operator review required');
       api=openTown(config);
     }
     qq.attach(api);

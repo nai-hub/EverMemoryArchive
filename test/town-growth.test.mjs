@@ -7,6 +7,8 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {openTown} from '../src/town.mjs';
 import {validNote} from '../src/town-growth.mjs';
+import {roomMemoryKey} from '../src/town-room.mjs';
+import {chatCatalogVersion} from '../src/tool-catalog.mjs';
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
 
 // S-DET. Local SDK transport, synthetic model records, no provider or adapters.
@@ -341,4 +343,104 @@ test('M2: townGrowth supports onNoteSaved, chatV4/allowAllNotebook full notebook
   assert.equal(w1.status, 'withdrawn');
   assert.equal(savedEvents.length, 3);
   assert.equal(tg.searchNotes('p1', 1, 1, '海边', { publicOnly: true }).length, 0);
+});
+
+test('M3 · profile/growth/relations 只读投影跨场景认知与公开或个人入睡摘要，绝不泄露私聊摘要或内部ID', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-growth-m3-'));
+  const file = join(dir, 'test.sqlite');
+  const actions = [];
+  let ms = Date.UTC(2026, 11, 2);
+  let api = openTown({
+    file, sdk, projectId: 'growth-m3', world, card: {name: '测试', summary: '测试'},
+    automatic: false, bodyRule: 2, catalogVersion: chatCatalogVersion, sleepConsolidation: true,
+    authorized: () => true, clock: () => ms,
+    async generate({permit, wire}) {
+      assert.equal(permit(Buffer.byteLength(wire)), true);
+      const input = JSON.parse(wire);
+      const record = actions.length ? await actions.shift()(input) : sdk.assistantText('收到');
+      return {value: Array.isArray(record) ? record : [record], inputUnits: 500, outputUnits: 100};
+    },
+  });
+  const db = new DatabaseSync(file);
+  t.after(async () => { await api.close(); db.close(); rmSync(dir, {recursive: true, force: true}); });
+  const call = async (op, body) => {
+    const res = await api.handle({path: '/town/' + op, method: body ? 'POST' : 'GET', headers: {'content-type': 'application/json'}, body});
+    assert.equal(res.status, 200, op + ': ' + res.body?.error);
+    return res.body;
+  };
+  const send = async (op, data) => call(op, {...data, version: (await call('state')).version, requestId: randomUUID()});
+  const page = async (tab, id = 'aa', before = 0) => call('growth', {id, tab, before, version: (await call('state')).growthVersion});
+
+  const room = (await send('create', {name: 'aa', id: 'aa', training: '', address: '老朋友', avatar: '', profile: '海边成长'})).people[0].session;
+
+  // 1) Extract self_alias & owner_alias via real chat flow
+  await send('message', {room, text: '以后叫你小星，以后叫我阿明', mention: null});
+  actions.push(
+    () => tool('readChat', {}),
+    () => tool('sendChat', {room, text: '记住啦，阿明！'}),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await api.pulse(false), 'completed');
+
+  const gvAfterAlias = (await call('state')).growthVersion;
+  const profile1 = await page('profile');
+  assert.ok(profile1.items.some(i => i.title === '本人稳定认知 · 自我称呼' && i.text === '小星' && i.source === '跨场景稳定认知 · 只读' && i.at === Math.floor(ms / 1000)));
+  assert.ok(profile1.items.some(i => i.title === '本人稳定认知 · 主人称呼' && i.text === 'owner：阿明' && i.source === '跨场景稳定认知 · 只读'));
+
+  // 2) Add preference, growth_trait, habit, relation_fact + retracted cognition; verify growthVersion increments
+  ms += 5000;
+  db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run('cog-pref', 'aa', 'preference', '饮品', '喜欢海盐乌龙', 1.0, 'personal', 'ev-secret-1', 'sess-secret-1', 'active', ms, ms);
+  db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run('cog-trait', 'aa', 'growth_trait', '心态', '更加从容', 1.0, 'public', 'ev-secret-2', 'public', 'active', ms, ms);
+  db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run('cog-habit', 'aa', 'habit', '清晨', '去灯塔散步', 1.0, 'personal', null, null, 'active', ms, ms);
+  db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run('cog-rel', 'aa', 'relation_fact', 'bob', '一起看日出', 1.0, 'public', 'ev-secret-3', 'public', 'active', ms, ms);
+  db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run('cog-old', 'aa', 'preference', '旧爱好', '已撤回认知', 1.0, 'personal', null, null, 'retracted', ms, ms);
+
+  const gvAfterCog = (await call('state')).growthVersion;
+  assert.equal(gvAfterCog, gvAfterAlias + 4);
+
+  const profile2 = await page('profile');
+  assert.ok(profile2.items.some(i => i.title === '本人稳定认知 · 偏好' && i.text === '饮品：喜欢海盐乌龙' && i.source === '跨场景稳定认知 · 只读'));
+  assert.ok(profile2.items.some(i => i.title === '本人稳定认知 · 成长特征' && i.text === '心态：更加从容' && i.source === '跨场景稳定认知 · 只读'));
+  assert.ok(profile2.items.some(i => i.title === '本人稳定认知 · 习惯' && i.text === '清晨：去灯塔散步' && i.source === '跨场景稳定认知 · 只读'));
+  assert.ok(profile2.items.some(i => i.title === '小镇角色档案'));
+
+  const relations = await page('relations');
+  assert.ok(relations.items.some(i => i.title === '本人关系认知' && i.text === 'bob：一起看日出' && i.source === '跨场景关系认知 · 只读' && i.at === Math.floor(ms / 1000)));
+
+  // 3) Add sleep summaries for personal(''), public(roomMemoryKey('public', pv)) and private DM(roomMemoryKey(room, pv))
+  ms += 5000;
+  const pv = db.prepare("SELECT permissionVersion FROM people WHERE personaId='aa'").get().permissionVersion;
+  const pubKey = roomMemoryKey('public', pv);
+  const dmKey = roomMemoryKey(room, pv);
+  db.prepare(`INSERT INTO cognition_summaries(summaryId,worldInstanceId,personaId,permissionVersion,session,sleepActivityId,summaryText,semanticTags,sourceEventIds,createdAt,ftsIndexed)
+    VALUES(?,?,?,?,?,?,?,?,?,?,0)`).run('sum-life', 'seaside-town-1', 'aa', pv, '', 'sleep-act-1', '独自去灯塔听风', JSON.stringify(['灯塔', '海风']), JSON.stringify(['ev-life-1']), ms);
+  db.prepare(`INSERT INTO cognition_summaries(summaryId,worldInstanceId,personaId,permissionVersion,session,sleepActivityId,summaryText,semanticTags,sourceEventIds,createdAt,ftsIndexed)
+    VALUES(?,?,?,?,?,?,?,?,?,?,0)`).run('sum-pub', 'seaside-town-1', 'aa', pv, pubKey, 'sleep-act-1', '公开室聊起周末野餐', JSON.stringify([]), JSON.stringify(['ev-pub-1']), ms + 1000);
+  db.prepare(`INSERT INTO cognition_summaries(summaryId,worldInstanceId,personaId,permissionVersion,session,sleepActivityId,summaryText,semanticTags,sourceEventIds,createdAt,ftsIndexed)
+    VALUES(?,?,?,?,?,?,?,?,?,?,0)`).run('sum-dm', 'seaside-town-1', 'aa', pv, dmKey, 'sleep-act-1', '私聊秘密摘要绝对不能泄露', JSON.stringify(['秘密标签']), JSON.stringify(['ev-dm-1']), ms + 2000);
+
+  const gvAfterSum = (await call('state')).growthVersion;
+  assert.equal(gvAfterSum, gvAfterCog + 3);
+
+  const growth = await page('growth');
+  assert.ok(growth.items.some(i =>
+    i.title === '入睡记忆整理摘要' &&
+    i.text === '独自去灯塔听风\n标签：灯塔、海风' &&
+    i.source === '入睡阶段摘要 · 只读' &&
+    i.at === Math.floor(ms / 1000)));
+  assert.ok(growth.items.some(i =>
+    i.title === '入睡记忆整理摘要' &&
+    i.text === '公开室聊起周末野餐' &&
+    i.source === '入睡阶段摘要 · 只读' &&
+    i.at === Math.floor((ms + 1000) / 1000)));
+
+  // 4) Strict privacy check across all tabs
+  const allTabs = Object.fromEntries(await Promise.all(tabs.map(async tab => [tab, await page(tab)])));
+  const serialized = JSON.stringify(allTabs);
+  assert.doesNotMatch(serialized, /私聊秘密摘要绝对不能泄露|秘密标签|已撤回认知|receipt|turnId|noteRef|sourceEventId|sourceSessionId|permissionVersion|thinking|sum-life|sum-pub|sum-dm|sleep-act-1|ev-secret|ev-life|ev-pub|ev-dm|cog-pref/);
 });

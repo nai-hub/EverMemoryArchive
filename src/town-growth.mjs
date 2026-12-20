@@ -1,5 +1,7 @@
 import {randomUUID} from 'node:crypto';
-import {digest,containsToolProtocol,id as validId} from './runtime.mjs';
+import {digest,sessionKey,containsToolProtocol,id as validId} from './runtime.mjs';
+const publicMemoryKey=bindingVersion=>digest([sessionKey({channelPluginId:'ema-town',accountRef:'local',ownerId:'owner',scope:'public',
+  senderRef:'owner',externalConversationRef:'public',audienceRef:'members',bindingVersion}),bindingVersion]);
 import {exact,requireThat,text} from './town-identity.mjs';
 
 import {kinds,progress,idleKinds} from './conversation-tools.mjs';
@@ -101,8 +103,9 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
   // I11. Only the visible streams are paginated. No cursor or revision exposes
   // the number of private notes. A reply must point back to the actual input,
   // accepted turn and room. An addressed, unread or silent letter is no exchange.
+  const hasTable=name=>!!one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",name);
   const notes=`SELECT n.at,4 rank,n.rowid ord,n.title,n.text,'本人主动分享 · 个人记录' source,
-      n.progress,n.dueAt,NULL room,NULL seq FROM town_notes n
+      n.progress,n.dueAt,NULL room,NULL seq,NULL tags FROM town_notes n
     JOIN town_tools r ON r.receipt=n.receipt JOIN native_calls k USING(turnId,callId)
     JOIN turns t USING(turnId) JOIN stimuli s USING(wakeId)
     WHERE n.persona=$id AND n.kind=$tab AND n.audience='owner' AND n.permissionVersion=$pv AND n.runtimeGeneration=$rg
@@ -114,7 +117,7 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
       CASE WHEN m.room='public' THEN '公开聊天室回复' ELSE '私聊回复' END title,
       '主人来信' || char(10) || x.text || char(10) || '本人回复' || char(10) || m.text text,
       '消息 #' || x.seq || ' → #' || m.seq || ' · 对话原文' source,NULL progress,NULL dueAt,
-      CASE WHEN m.room!='public' THEN m.room END room,m.seq
+      CASE WHEN m.room!='public' THEN m.room END room,m.seq,NULL tags
     FROM town_messages m JOIN town_messages x ON x.seq=m.replyTo AND x.room=m.room AND x.sender IS NULL
     JOIN town_inputs i ON i.seq=x.seq AND i.persona=m.sender AND i.turnId=m.receipt
     JOIN turns t ON t.turnId=i.turnId AND t.personaId=m.sender
@@ -122,7 +125,7 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
       AND i.status='completed' AND t.state='completed' AND (m.room='public' OR EXISTS(
         SELECT 1 FROM town_sessions h WHERE h.id=m.room AND h.persona=$id))`;
   const moments=`SELECT m.at,2 rank,m.seq ord,'发布朋友圈动态' title,d.body text,
-      '本人发布 · 朋友圈 #' || m.seq source,NULL progress,NULL dueAt,NULL room,NULL seq
+      '本人发布 · 朋友圈 #' || m.seq source,NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags
     FROM town_moments m JOIN town_drafts d ON m.content=d.content AND d.author=m.sender
     JOIN town_tools r ON r.receipt=m.receipt AND r.turnId=d.turnId
     JOIN native_calls k ON k.receiptId=m.receipt AND k.turnId=d.turnId AND k.callId=r.callId AND k.state='returned'
@@ -130,11 +133,35 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
     WHERE m.sender=$id AND s.permissionVersion=$pv AND s.runtimeGeneration=$rg
       AND json_extract(r.result,'$.status')='confirmed' AND json_extract(r.result,'$.purpose')='moments'`;
   const sessions=`SELECT at,1 rank,rowid ord,'建立私聊会话' title,'可回看此会话中的通信记录。' text,
-      '小镇会话档案' source,NULL progress,NULL dueAt,id room,NULL seq FROM town_sessions WHERE persona=$id`;
+      '小镇会话档案' source,NULL progress,NULL dueAt,id room,NULL seq,NULL tags FROM town_sessions WHERE persona=$id`;
   // Establish milestones only within the authorized history. A first visible
   // reply says nothing about the author's personality or the other party.
-  const earliest=scope=>`SELECT at,rank,ord,'最早可回查的' || title title,text,source,progress,dueAt,room,seq
+  const earliest=scope=>`SELECT at,rank,ord,'最早可回查的' || title title,text,source,progress,dueAt,room,seq,NULL tags
     FROM (${exchanges} AND m.room${scope==='public'?'=':'!='}'public' ORDER BY m.seq LIMIT 1)`;
+  const profileCognitions=`SELECT CAST(updatedAt/1000 AS INTEGER) at,2 rank,rowid ord,
+      CASE kind
+        WHEN 'self_alias' THEN '本人稳定认知 · 自我称呼'
+        WHEN 'owner_alias' THEN '本人稳定认知 · 主人称呼'
+        WHEN 'preference' THEN '本人稳定认知 · 偏好'
+        WHEN 'growth_trait' THEN '本人稳定认知 · 成长特征'
+        WHEN 'habit' THEN '本人稳定认知 · 习惯'
+        ELSE '本人稳定认知'
+      END title,
+      CASE WHEN kind!='self_alias' AND subject!='' AND subject!='self' THEN subject || '：' || value ELSE value END text,
+      '跨场景稳定认知 · 只读' source,NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags
+    FROM persona_cognitions
+    WHERE personaId=$id AND status='active' AND kind IN ('self_alias','owner_alias','preference','growth_trait','habit')`;
+  const relationCognitions=`SELECT CAST(updatedAt/1000 AS INTEGER) at,2 rank,rowid ord,
+      '本人关系认知' title,
+      CASE WHEN subject!='' THEN subject || '：' || value ELSE value END text,
+      '跨场景关系认知 · 只读' source,NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags
+    FROM persona_cognitions
+    WHERE personaId=$id AND status='active' AND kind='relation_fact'`;
+  const sleepSummaries=`SELECT CAST(createdAt/1000 AS INTEGER) at,2 rank,rowid ord,
+      '入睡记忆整理摘要' title,summaryText text,
+      '入睡阶段摘要 · 只读' source,NULL progress,NULL dueAt,NULL room,NULL seq,semanticTags tags
+    FROM cognition_summaries
+    WHERE personaId=$id AND permissionVersion=$pv AND session IN ('', $pubKey)`;
   const sources={memory:[exchanges,moments],relations:[exchanges,sessions],growth:[moments,earliest('private'),earliest('public')]};
 
   function growth({id,tab,before}) {
@@ -148,15 +175,26 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
     const streams=tab==='profile'?[]:[notes,...(sources[tab]??[])];
     const params={};
     if (tab!=='profile') Object.assign(params,{id,tab,pv,rg});
+    if (tab==='profile' && hasTable('persona_cognitions')) {
+      params.id=id;
+      streams.push(profileCognitions);
+    }
+    if (tab==='relations' && hasTable('persona_cognitions')) {
+      streams.push(relationCognitions);
+    }
+    if (tab==='growth' && hasTable('cognition_summaries')) {
+      params.pubKey=publicMemoryKey(pv);
+      streams.push(sleepSummaries);
+    }
     if ((tab==='profile' || tab==='growth') && created!==null) {
       params.created=created;
       params.identity=tab==='profile'?`当前名字为${name}，称呼小镇主人为${address}。`:'首次建立小镇私聊会话。';
       streams.push(`SELECT $created at,0 rank,0 ord,'小镇角色档案' title,$identity text,'首次会话 · 角色登记' source,
-        NULL progress,NULL dueAt,NULL room,NULL seq`);
+        NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags`);
       if (/^town-style-\d+:[a-f0-9]{64}$/.test(trainingSource)) {
         params.style=trainingSource.split(':')[1].slice(0,12);
         streams.push(`SELECT $created at,0 rank,1 ord,'创建时的表达风格参考' title,'仅供表达参考，不构成个人经历或关系。' text,
-          '本地训练 · ' || $style source,NULL progress,NULL dueAt,NULL room,NULL seq`);
+          '本地训练 · ' || $style source,NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags`);
       }
     }
     const rows=streams.length?all(`${streams.join(' UNION ALL ')} ORDER BY at DESC,rank DESC,ord DESC LIMIT $limit OFFSET $before`,
@@ -164,12 +202,21 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
     // Quarantine historical assistant output at read time, not in the ledger.
     // Preserve offsets and don't filter a user's own quoted protocol examples.
     const items=rows.slice(0,pageSize).map(row=>{
-      const {rank,ord,title,text}=row;
+      const {rank,ord,title,tags}=row;
+      let text=row.text;
+      if (tags!==null && tags!==undefined) {
+        let parsed=[];
+        try {
+          const arr=JSON.parse(tags);
+          if (Array.isArray(arr)) parsed=arr.filter(x=>typeof x==='string' && x.trim());
+        } catch {}
+        if (parsed.length) text=`${text}\n标签：${parsed.join('、')}`;
+      }
       const body=rank===3?one('SELECT text FROM town_messages WHERE seq=?',ord)?.text:text;
       if (rank>=2 && (containsToolProtocol(body) || containsToolProtocol(title))) {
         return {...row,title:'历史记录',text:'异常输出已隐藏',source:'未作为行动依据',room:null,seq:null};
       }
-      return row;
+      return {...row,text};
     }).map(({at,title,text,source,rank,progress:state,dueAt,room,seq})=>({
       at,title,text:dueAt?`${text}\n期限（UTC） ${new Date(dueAt*1000).toISOString()}`:text,source,
       ...(rank===4 && {status:progress[state]??'本人自述'}),...(room && {room}),...(seq && {seq})}));

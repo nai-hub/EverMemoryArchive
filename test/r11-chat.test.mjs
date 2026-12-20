@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {setup, tool, data, result, sdk, world} from './ab-fixture.mjs';
+import {openTown} from '../src/town.mjs';
 import {openStore} from '../src/store.mjs';
 import {openCore} from '../src/core.mjs';
 import {penguinPolicy, penguinCallLimits} from '../src/gate.mjs';
@@ -832,4 +833,117 @@ test('M2.5 E2E · openTown sleep consolidation degrades cleanly on malformed out
   const recalled = result(f.requests.at(-2));
   assert.equal(recalled.status, 'recalled');
   assert.ok(recalled.memories.some(m => JSON.stringify(m).includes('温热牛奶')));
+});
+
+test('M3 · /town/state chatThreads, /town/history readBy and viewer===member isolation', async t => {
+  const f = setup(t, {bodyRule: 2, catalogVersion: chatCatalogVersion});
+  const sAtori = (await f.add('atori')).people[0].session;
+  const sBob = (await f.add('bob')).people[1].session;
+
+  // 1) Initial chatThreads: 2 actors * 2 rooms in town_people.rowid order, all zeros
+  const initState = await f.state();
+  assert.deepEqual(initState.chatThreads, [
+    {personaId: 'atori', name: 'atori', room: 'public', roomKind: 'public', lastReadSeq: 0, unreadCount: 0, hasPendingMention: false, lastMentionSeq: 0, inFocusWindow: false},
+    {personaId: 'atori', name: 'atori', room: sAtori, roomKind: 'private', lastReadSeq: 0, unreadCount: 0, hasPendingMention: false, lastMentionSeq: 0, inFocusWindow: false},
+    {personaId: 'bob', name: 'bob', room: 'public', roomKind: 'public', lastReadSeq: 0, unreadCount: 0, hasPendingMention: false, lastMentionSeq: 0, inFocusWindow: false},
+    {personaId: 'bob', name: 'bob', room: sBob, roomKind: 'private', lastReadSeq: 0, unreadCount: 0, hasPendingMention: false, lastMentionSeq: 0, inFocusWindow: false},
+  ]);
+
+  // 2) Unmentioned public post (seq=1) + @bob public post (seq=2)
+  await f.say('public', '大家早上好');
+  await f.say('public', 'bob早安', 'bob');
+  const afterPub = await f.state();
+  assert.deepEqual(afterPub.chatThreads.find(x => x.personaId === 'atori' && x.room === 'public'), {
+    personaId: 'atori', name: 'atori', room: 'public', roomKind: 'public',
+    lastReadSeq: 0, unreadCount: 2, hasPendingMention: false, lastMentionSeq: 0, inFocusWindow: false,
+  });
+  assert.deepEqual(afterPub.chatThreads.find(x => x.personaId === 'bob' && x.room === 'public'), {
+    personaId: 'bob', name: 'bob', room: 'public', roomKind: 'public',
+    lastReadSeq: 0, unreadCount: 2, hasPendingMention: true, lastMentionSeq: 2, inFocusWindow: false,
+  });
+
+  // 3) bob wakes, calls readRoom + sendChat (seq=3) -> bob enters focusWindow, unread=0, readBy=[bob]
+  f.reply.push(
+    () => tool('readRoom', {limit: 10}),
+    () => tool('sendChat', {room: 'public', text: '早安！'}),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  const afterBob = await f.state();
+  assert.deepEqual(afterBob.chatThreads.find(x => x.personaId === 'bob' && x.room === 'public'), {
+    personaId: 'bob', name: 'bob', room: 'public', roomKind: 'public',
+    lastReadSeq: 3, unreadCount: 0, hasPendingMention: false, lastMentionSeq: 2, inFocusWindow: true,
+  });
+  assert.equal(afterBob.chatThreads.find(x => x.personaId === 'atori' && x.room === 'public').unreadCount, 3);
+
+  const pubHist1 = await f.call('history', {room: 'public', before: 0});
+  assert.deepEqual(pubHist1.messages.map(m => ({seq: m.seq, readBy: m.readBy})), [
+    {seq: 1, readBy: [{id: 'bob', name: 'bob'}]},
+    {seq: 2, readBy: [{id: 'bob', name: 'bob'}]},
+    {seq: 3, readBy: []},
+  ]);
+  assert.ok(pubHist1.messages[0].attention && pubHist1.messages[1].attention);
+
+  // 4) DM to atori (seq=4) -> atori reads and replies (seq=5) -> private thread focusWindow + readBy
+  await f.say(sAtori, '私聊消息');
+  assert.deepEqual((await f.state()).chatThreads.find(x => x.personaId === 'atori' && x.room === sAtori), {
+    personaId: 'atori', name: 'atori', room: sAtori, roomKind: 'private',
+    lastReadSeq: 0, unreadCount: 1, hasPendingMention: true, lastMentionSeq: 4, inFocusWindow: false,
+  });
+  f.reply.push(
+    () => tool('readChat', {limit: 10}),
+    () => tool('sendChat', {room: sAtori, text: '收到私聊啦'}),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.deepEqual((await f.state()).chatThreads.find(x => x.personaId === 'atori' && x.room === sAtori), {
+    personaId: 'atori', name: 'atori', room: sAtori, roomKind: 'private',
+    lastReadSeq: 5, unreadCount: 0, hasPendingMention: false, lastMentionSeq: 4, inFocusWindow: true,
+  });
+  const dmHist = await f.call('history', {room: sAtori, before: 0});
+  assert.deepEqual(dmHist.messages[0].readBy, [{id: 'atori', name: 'atori'}]);
+  assert.equal(dmHist.messages[0].feedback.reply, 'delivered');
+  assert.deepEqual(dmHist.messages[1].readBy, []);
+
+  // 5) Advance past focusWindow -> inFocusWindow becomes false; atori reads public -> readBy sorted by town_people.rowid
+  f.wait(121);
+  const expiredState = await f.state();
+  assert.equal(expiredState.chatThreads.every(x => x.inFocusWindow === false), true);
+
+  await f.say('public', 'atori来看看', 'atori');
+  f.reply.push(
+    () => tool('readRoom', {limit: 10}),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'silent');
+  const pubHist2 = await f.call('history', {room: 'public', before: 0});
+  // seq 1..3 read by both atori (rowid 1) and bob (rowid 2); seq 6 read by atori only
+  assert.deepEqual(pubHist2.messages.find(m => m.seq === 1).readBy, [
+    {id: 'atori', name: 'atori'},
+    {id: 'bob', name: 'bob'},
+  ]);
+  assert.deepEqual(pubHist2.messages.find(m => m.seq === 3).readBy, [
+    {id: 'atori', name: 'atori'},
+  ]);
+  assert.deepEqual(pubHist2.messages.find(m => m.seq === 6).readBy, [
+    {id: 'atori', name: 'atori'},
+  ]);
+
+  // 6) viewer === 'member' / 'ops' / 'guest' never expose chatThreads or readBy or private sessions
+  for (const viewer of ['member', 'ops', 'guest']) {
+    const host = openTown({...f.args, viewer});
+    try {
+      const st = await f.call('state', null, 200, host);
+      assert.equal(Object.hasOwn(st, 'chatThreads'), false);
+      if (viewer === 'member') {
+        assert.ok(st.messages.every(m => !Object.hasOwn(m, 'readBy') && !Object.hasOwn(m, 'attention')));
+        const h = await f.call('history', {room: 'public', before: 0}, 200, host);
+        assert.ok(h.messages.every(m => !Object.hasOwn(m, 'readBy') && !Object.hasOwn(m, 'attention')));
+        await f.call('history', {room: sAtori, before: 0}, 403, host);
+      }
+    } finally {
+      await host.close();
+    }
+  }
 });

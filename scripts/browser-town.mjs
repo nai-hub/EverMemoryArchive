@@ -247,7 +247,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -271,7 +271,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.5\.12(?!\.\d)/);
+    assert.match(sync, /版本 0\.5\.14(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -446,7 +446,7 @@ async function exercise(page,{origin},width) {
   await fill('draft','第一位朋友的草稿');
   await click('#contacts .contact:first-child');
   assert.match(await page.textContent('#audience'),/本世界所有人可见.*可见不等于已读/);
-  assert.match(await page.textContent('#public-tools'),/点名只作称呼.*不指定谁回复.*公平.*轮转.*不含后来翻阅/);
+  assert.match(await page.textContent('#public-tools'),/普通发言将进入大家收件箱等待各自有空查看.*@点名 会向对方发送优先提醒.*不强迫立即回复/);
   assert.equal(await page.inputValue('#draft'),'');
   await select('mention','yu_02');
   await fill('draft','这里的傍晚真美。');
@@ -855,6 +855,73 @@ async function exercise(page,{origin},width) {
     assert.equal(writes().length,reads);
     console.log(`M1 mock projections verified at ${width}px`);
   }
+  // M3 mock projections: chatThreads badges/pills and m.readBy delivery receipts.
+  {
+    let showThreads = true, dynamicRead = false;
+    await page.route(stateRoute, async route => {
+      const real = await route.fetch(), data = await real.json();
+      const lin = data.people.find(x => x.id === 'lin_01');
+      const yu = data.people.find(x => x.id === 'yu_02');
+      if (!showThreads) {
+        delete data.chatThreads;
+        return route.fulfill({response:real,json:data});
+      }
+      data.chatThreads = [
+        {personaId:lin.id, name:lin.name, room:'public', roomKind:'public', lastReadSeq:12, unreadCount:0, hasPendingMention:false, lastMentionSeq:0, inFocusWindow:true},
+        {personaId:yu.id, name:yu.name, room:'public', roomKind:'public', lastReadSeq:9, unreadCount:3, hasPendingMention:true, lastMentionSeq:12, inFocusWindow:false},
+        {personaId:lin.id, name:lin.name, room:lin.session, roomKind:'private', lastReadSeq:15, unreadCount:0, hasPendingMention:false, lastMentionSeq:0, inFocusWindow:true},
+        {personaId:yu.id, name:yu.name, room:yu.session, roomKind:'private', lastReadSeq:8, unreadCount:2, hasPendingMention:true, lastMentionSeq:10, inFocusWindow:false},
+      ];
+      const msgBase = data.messages.filter(m => m.room !== 'public' && m.room !== lin.session);
+      const readers = dynamicRead ? [{id:lin.id, name:lin.name}] : [];
+      data.messages = [
+        ...msgBase,
+        {seq:901, at, room:'public', sender:null, text:'公开已读测试', mention:null, status:'CONFIRMED', readBy:[{id:lin.id, name:lin.name}, {id:yu.id, name:'<b>小羽</b>'}]},
+        {seq:902, at, room:'public', sender:null, text:'公开未翻阅测试', mention:'yu_02', status:'CONFIRMED', readBy:readers},
+        {seq:903, at, room:lin.session, sender:null, text:'私聊已读回执测试', mention:null, status:'CONFIRMED', readBy:[{id:lin.id, name:lin.name}], feedback:{read:true, reply:'delivered', actions:[]}},
+      ];
+      await route.fulfill({response:real,json:data});
+    });
+    await tab('chat');
+    await click('#contacts .contact:first-child');
+    await refresh();
+    const contacts = page.locator('#contacts .contact');
+    assert.match(await contacts.nth(0).textContent(), /公开聊天室.*本世界所有人可见/);
+    assert.match(await contacts.nth(0).locator('.thread-badges').textContent(), /查看中.*@提醒中.*未读 3/);
+    assert.match(await contacts.nth(1).textContent(), /林溪.*私聊 · lin_01/);
+    assert.match(await contacts.nth(1).locator('.thread-badges').textContent(), /正在查看/);
+    assert.match(await contacts.nth(2).locator('.thread-badges').textContent(), /@提醒中.*未读 2/);
+    assert.equal(await page.isVisible('#thread-status'), true);
+    const pubStatus = await page.textContent('#thread-status');
+    assert.match(pubStatus, /正在查看 · 已读 #12/);
+    assert.match(pubStatus, /@提醒中 · 未读 3/);
+    const receipts = await page.locator('#messages .thread-receipt').allTextContents();
+    assert.deepEqual(receipts, ['已送达 · 已读：林溪、<b>小羽</b>', '已送达 · 暂未翻阅']);
+    assert.equal(await page.locator('#messages b').count(), 0);
+    await checkChatViewport('m3-public');
+    await screenshot('m3-public-status');
+    // Same-version poll updates m.readBy dynamically via renderMessages fingerprint.
+    dynamicRead = true;
+    await refresh();
+    assert.equal(await page.locator('#messages .thread-receipt').nth(1).textContent(), '已送达 · 已读：林溪');
+    await select('person', 'lin_01');
+    const dmStatus = await page.textContent('#thread-status');
+    assert.match(dmStatus, /正在查看（专注窗口）.*已读至 #15/);
+    assert.equal(await page.locator('#messages .thread-receipt').last().textContent(), '已送达 · 已读：林溪');
+    assert.match(await page.textContent('#messages .mine .feedback'), /^已读 · 回复已送达$/);
+    await checkChatViewport('m3-private');
+    await screenshot('m3-private-status');
+    await select('person', 'yu_02');
+    assert.match(await page.textContent('#thread-status'), /@提醒中.*未读 2 条.*已读至 #8/);
+    showThreads = false;
+    await refresh();
+    assert.equal(await page.isVisible('#thread-status'), false);
+    assert.equal(await page.locator('#contacts .thread-badges').count(), 0);
+    await page.unroute(stateRoute);
+    await select('person', 'lin_01');
+    await refresh();
+    console.log(`M3 chatThreads and readBy verified at ${width}px`);
+  }
   const moment = {at,seq:3,sender:'yu_02',text:'海边散步。',image:'town-sea.svg'};
   await page.route(stateRoute,route => overlay(route,{moments:[moment,{...moment,seq:2,image:'town-garden.svg'}],more:true}));
   await page.route(base+'feed',route => route.fulfill({json:{moments:[{...moment,seq:1,text:'更早的动态',image:'https://invalid.example/none.png'}],more:false}}));
@@ -973,16 +1040,23 @@ async function exercise(page,{origin},width) {
     await category('channels');
     assert.equal(await page.locator('#growth-items .record').count(),0);
     await page.unroute(base+'growth');
-    assert.equal(writes().length,beforeRead);
     await select('person','lin_01');
 
     const syntheticCode = 'fixture-1234';
-    fixture.channelAdmin = 'setup';
     const privateBot = {channel:'qq',configurable:true,configured:false,available:false,connected:false,status:'DISCONNECTED'};
     const video = {...privateBot,channel:'bilibili'};
-    owner.channels = [privateBot,video];
+    let synced = false;
     const projection = route => route.fulfill({json:fixture});
-    await page.route(stateRoute,projection);
+    await page.route(stateRoute, async route => {
+      if (!synced) {
+        synced = true;
+        const real = await route.fetch();
+        Object.assign(fixture, await real.json(), {channelAdmin:'setup'});
+        fixture.people[0].channels = [privateBot,video];
+        return route.fulfill({response:real, json:fixture});
+      }
+      return projection(route);
+    });
     await page.route(base+'connection',route => {
       const {channel,remove} = route.request().postDataJSON();
       fixture.channelAdmin = 'required';
@@ -1111,6 +1185,36 @@ async function exercise(page,{origin},width) {
     await page.unroute(base+'ledger');
   }
   await verifyPanels();
+  // M3 growth panel read-only verification: persona_cognitions & cognition_summaries.
+  {
+    const beforeGrowthReads = writes().length;
+    await page.route(base+'growth', async route => {
+      const {tab} = route.request().postDataJSON();
+      const map = {
+        profile: [{at, title:'本人稳定认知 · 自我称呼', text:'莉莉<b>XSS</b>', source:'跨场景稳定认知 · 只读', status:null, room:null}],
+        relations: [{at, title:'本人关系认知', text:'主人：小舟', source:'跨场景关系认知 · 只读', status:null, room:null}],
+        growth: [{at, title:'入睡记忆整理摘要', text:'今天约定了海边散步。\n标签：散步、海边', source:'入睡阶段摘要 · 只读', status:null, room:null}],
+      };
+      await route.fulfill({json:{items:map[tab] || [], more:false, next:0}});
+    });
+    await category('growth');
+    await click('[data-tab=profile]');
+    await page.waitForSelector('#growth-items .record:has-text("本人稳定认知")');
+    assert.match(await page.textContent('#growth-items'), /莉莉<b>XSS<\/b>.*跨场景稳定认知 · 只读/);
+    assert.equal(await page.locator('#growth-items b').count(), 0);
+    await click('[data-tab=growth]');
+    await page.waitForSelector('#growth-items .record:has-text("入睡记忆整理摘要")');
+    assert.match(await page.textContent('#growth-items'), /今天约定了海边散步。.*标签：散步、海边.*入睡阶段摘要 · 只读/s);
+    await click('[data-tab=relations]');
+    await page.waitForSelector('#growth-items .record:has-text("本人关系认知")');
+    assert.match(await page.textContent('#growth-items'), /主人：小舟.*跨场景关系认知 · 只读/);
+    assert.equal(await page.locator('#growth-panel button:not(#refresh-growth,#more-growth,#growth-tabs button)').count(), 0);
+    assert.doesNotMatch(await page.textContent('#growth-panel'), /编辑|新增|添加|删除|修改记忆/);
+    await screenshot('m3-growth-readonly');
+    await category('profile');
+    await page.unroute(base+'growth');
+    assert.equal(writes().length, beforeGrowthReads);
+  }
   // Exercise packaged routes against a private temporary archive after removing the mock responses.
   await category('growth');await click('[data-tab=profile]');
   await page.waitForSelector('#growth-items .record:has-text("小镇角色档案")');

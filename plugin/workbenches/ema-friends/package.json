@@ -1,9 +1,9 @@
 {
   "name": "ema-friends",
-  "version": "0.5.12",
+  "version": "0.5.14",
   "type": "module",
   "penguin": {
-    "version": "2026.12.20.2",
+    "version": "2026.12.20.4",
     "icon": "ui/icon.svg",
     "appCenter": {
       "show": true, "title": "EMA~异世界朋友收集", "titleZh": "EMA~异世界朋友收集",

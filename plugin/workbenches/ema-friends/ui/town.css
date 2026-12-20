@@ -102,8 +102,8 @@ footer span:last-child { text-align:right; max-width:48%; text-overflow:ellipsis
 .contact { justify-content:flex-start; width:100%; color:var(--ink); padding:14px 18px; gap:14px; text-align:left; min-height:76px; font-size:15px; border-radius:0; border-bottom:1px solid #283151; }
 .contact[aria-pressed=true] { background:#302e4d; color:#ffe2a4; border-color:transparent; box-shadow:inset 3px 0 var(--gold); }
 .contact:focus-visible { outline-offset:-3px; }
-.contact span:last-child { flex:1; }
-.contact span:last-child,.contact small,.marker>span,.marker>small { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.contact>span:last-child { flex:1; }
+.contact>span:last-child,.contact small,.marker>span,.marker>small { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .contact small { margin-top:5px; font-size:12px; }
 .avatar { flex:none; display:grid; place-items:center; width:46px; height:46px; font-size:19px; font-weight:700; color:#2f2143; border-radius:7px; background:#f4b5a3; box-shadow:0 2px #101628; overflow:hidden; }
 .avatar img { width:100%; height:100%; object-fit:cover; }
@@ -150,6 +150,17 @@ footer span:last-child { text-align:right; max-width:48%; text-overflow:ellipsis
 .feedback { width:fit-content; margin:7px 0 0 auto; padding:5px 9px; border-radius:5px; background:#19213e; color:var(--secondary); font-size:13px; }
 .action-state { color:#a3efdb; }
 .feedback .caution { color:var(--gold); }
+.thread-badges { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; white-space:normal; max-width:100%; }
+.thread-status { display:flex; flex-wrap:wrap; align-items:center; gap:6px; grid-column:1 / -1; margin-top:4px; min-width:0; max-width:100%; }
+.thread-head:has(#review[hidden]) .thread-status { justify-content:center; }
+.thread-pill { display:inline-flex; align-items:center; max-width:100%; padding:2px 8px; border-radius:999px; border:1px solid #45527a; background:#242d50; color:#d4defd; font-size:12px; font-weight:500; line-height:1.35; overflow-wrap:anywhere; }
+.contact .thread-pill { padding:1px 6px; }
+.thread-pill.focus { background:#184745; border-color:#4da89b; color:#d9fff5; }
+.thread-pill.mention { background:#4d2e3d; border-color:#c97b93; color:#ffe8ef; }
+.thread-pill.unread { background:#403622; border-color:#c8a258; color:#ffefc4; }
+.thread-pill.read { background:#1f334d; border-color:#4b74a8; color:#d8ecff; }
+.thread-pill.idle { background:#242d50; border-color:#45527a; color:#d4defd; }
+.thread-receipt { width:fit-content; max-width:100%; margin:5px 0 0 auto; padding:3px 9px; border-radius:5px; border:1px solid #354168; background:#19213e; color:var(--quiet); font-size:12px; line-height:1.4; text-align:right; overflow-wrap:anywhere; }
 #history { overflow-anchor:none; }
 .message:not(.mine) .bubble strong { color:var(--gold); }
 #composer { padding:12px; margin:10px 16px 16px; border-radius:8px; background:#19213e; box-shadow:var(--shadow); max-height:55%; overflow:auto; }
@@ -350,6 +361,7 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
   .contact[aria-pressed=true] { box-shadow:inset 0 -3px var(--gold); }
   .contact .avatar { width:34px; height:34px; font-size:16px; }
   .contact small { margin-top:1px; }
+  .contact .thread-badges { margin-top:3px; gap:3px; }
   .thread-actions { grid-row:1; }
   .thread-head p,#mobile-world { grid-column:1 / -1; line-height:1.45; }
   #mobile-world { display:flex; background:var(--raised); gap:7px; margin-top:4px; }
@@ -457,6 +469,7 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
 @media(max-width:459px) and (max-height:360px) {
   #contacts,.contact { min-height:46px; }
   .contact { padding-block:0; }
+  .contact .thread-badges { display:none; }
 }
 /* Respond to space left in the thread, including wrapped chrome and safe areas. */
 @container (max-height:500px) {
@@ -469,7 +482,9 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
   #send { min-width:0; padding-inline:10px; }
 }
 @container (max-height:200px) {
-  .thread-head { min-height:44px; padding-block:0; }
+  .thread-head { min-height:44px; padding-block:0; max-height:46px; }
+  .thread-status { margin-top:2px; gap:4px; }
+  .thread-pill { padding:1px 6px; }
   #scroll { min-height:32px; }
   #composer { padding-block:0; }
   #chat-hint { max-height:22px; }
@@ -478,6 +493,7 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
   #public-tools select { width:100%; max-width:100%; }
 }
 @container (max-height:145px) {
+  .thread-head { max-height:46px; }
   #scroll { min-height:24px; }
   #composer:has(#chat-hint:not(:empty)) { grid-template-columns:30% 1fr auto; }
   #chat-hint { grid-column:1; max-height:44px; margin:0; font-size:12px; line-height:1.3; }

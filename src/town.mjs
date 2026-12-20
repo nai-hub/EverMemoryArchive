@@ -173,8 +173,14 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
   const version=()=>one('SELECT version FROM town_revision').version;
   // Replies and moments can arrive without an owner command. Invalidate
   // paginated growth reads without disrupting unrelated editing drafts.
-  const growthVersion=()=>version()+one(`SELECT coalesce((SELECT max(seq) FROM town_messages),0)
-    +coalesce((SELECT max(seq) FROM town_moments),0) n`).n;
+  const hasTable=name=>!!one(`SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?`,name);
+  const growthVersion=()=>{
+    let n=version()+one(`SELECT coalesce((SELECT max(seq) FROM town_messages),0)
+      +coalesce((SELECT max(seq) FROM town_moments),0) n`).n;
+    if (hasTable('persona_cognitions')) n+=one(`SELECT count(*) n FROM persona_cognitions WHERE status='active'`).n;
+    if (hasTable('cognition_summaries')) n+=one(`SELECT count(*) n FROM cognition_summaries`).n;
+    return n;
+  };
   const member=()=>viewer==='owner'||viewer==='member';
   function state() {
     const ms=clock(),time=tick();
@@ -210,7 +216,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     const histories=[pub,...people.map(p=>room.history(p.session))];
     const shared=identity.budgets.shared(ms);
     if (admin) base.channelAdmin=admin.status();
-    return {...base,recoveryScope,budgetMode,growthVersion:growthVersion(),people,shared,cards:cards.map(t=>({...t,templateRef:digest(t)})),models:models.view(),card:{name:card.name,profile:card.summary},world:map,
+    return {...base,recoveryScope,budgetMode,growthVersion:growthVersion(),chatThreads:room.threadStates(ms),people,shared,cards:cards.map(t=>({...t,templateRef:digest(t)})),models:models.view(),card:{name:card.name,profile:card.summary},world:map,
       messages:histories.flatMap(h=>h.messages).sort((a,b)=>a.seq-b.seq),
       ...room.feed(),moreMessages:histories.some(h=>h.more)};
   }

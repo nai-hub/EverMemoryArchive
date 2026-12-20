@@ -12,6 +12,8 @@ import {parseOptions,release} from '../scripts/friends-release.mjs';
 const repo=resolve(import.meta.dirname,'..');
 const soloPackage=join(repo,'dist/ema-friends-upXshy/package');
 const townPackages={
+  '0.5.13':join(repo,'dist/ema-friends-NdUEoH/package'),
+  '0.5.12':join(repo,'dist/ema-friends-C9ZqaF/package'),
   '0.5.11':join(repo,'dist/ema-friends-hRMtVs/package'),
   '0.5.10':join(repo,'dist/ema-friends-7e4mel/package'),
   '0.5.9':join(repo,'dist/ema-friends-Fm5ILW/package'),
@@ -41,9 +43,9 @@ function put(file,body) {
   mkdirSync(dirname(file),{recursive:true});
   writeFileSync(file,body);
 }
-function fixture(bundle,version='0.5.12') {
-  const legacy=version!=='0.5.12', name='ema-friends';
-  const build={'0.2.0':'2026.12.18.2','0.3.1':'2026.12.18.4','0.5.12':'2026.12.20.2'}[version];
+function fixture(bundle,version='0.5.14') {
+  const legacy=version!=='0.5.14', name='ema-friends';
+  const build={'0.2.0':'2026.12.18.2','0.3.1':'2026.12.18.4','0.5.14':'2026.12.20.4'}[version];
   put(join(bundle,'package.json'),json({name:'@local/ema-friends',version}));
   put(join(bundle,'icon.svg'),'<svg/>');
   put(join(bundle,'ifaces.json'),json({hash:'a'.repeat(64),ifaces:{},types:{},modules:{Test:{name:'Test',kind:'component',requires:{},provides:{},children:[],contributes:{
@@ -51,7 +53,7 @@ function fixture(bundle,version='0.5.12') {
   }}},plugin:{modules:['Test'],replaces:[]}}));
   const code=join(bundle,'workbenches',name);
   put(join(code,'package.json'),json({name,version,penguin:{version:build,modules:[{name:'Workbench'}]}}));
-  const lib=legacy?'lib':'lib-v0512';
+  const lib=legacy?'lib':'lib-v0514';
   const engines=version==='0.2.0'?['cognition','core','delivery','gate','life-tools','material','penguin',
     'penguin-worker','planning','runtime','solo','stages','store','world']:['town','store'];
   if (!legacy) engines.push('town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
@@ -105,8 +107,14 @@ if (process.argv[2]!=='isolated') {
     const pkg=sdk.readLibraryPackage(townPackages[scenario]);
     assert.equal(pkg.version,scenario);
     await sdk.installPluginWorkbenches(root,projectId,agentId,pkg);
-    const original=tree(target),online=scenario==='0.5.11',stopped=scenario==='0.3.1';
+    const original=tree(target),online=scenario==='0.5.13',stopped=scenario==='0.3.1';
     if (online) {
+      assert.equal(pkg.workbenches[0].version,'2026.12.20.3');
+      assert.equal(sha(json(original)),'ed3e048a480b13055751240bfb9e96306f1d4b228974a1cb589b68fb324ad4a6');
+    } else if (scenario==='0.5.12') {
+      assert.equal(pkg.workbenches[0].version,'2026.12.20.2');
+      assert.equal(sha(json(original)),'6ec07cbc1bdc33f50b5dcb37a4f7f7a80285c89df5f1628bfc78da82ca114939');
+    } else if (scenario==='0.5.11') {
       assert.equal(pkg.workbenches[0].version,'2026.12.20.1');
       assert.equal(sha(json(original)),'04bd6a6ebc2ff32b8d5c9be9dfbcf42636e97f6a271d4165471bc71096a21099');
     } else if (scenario==='0.5.10') {
@@ -129,12 +137,12 @@ if (process.argv[2]!=='isolated') {
       assert.equal(sha(json(original)),'01f43d3463b23789c3cd825d89ea2bbe87acf2939c960041cde2a06b5923134c');
     }
     const plan=await run();
-    assert.equal(plan.from,scenario);assert.equal(plan.to,'0.5.12');
+    assert.equal(plan.from,scenario);assert.equal(plan.to,'0.5.14');
     assert.equal(plan.rollbackVersion,scenario);
     const archive=join(dirname(base),'.ema-friends-releases',plan.sha256);
     assert.equal(plan.requiresHostStopped,stopped);
     const lib=join(target,stopped?'lib':'lib-v'+scenario.replaceAll('.',''));
-    if (['0.4.2','0.5.0','0.5.1','0.5.2','0.5.3','0.5.4','0.5.5','0.5.6','0.5.7','0.5.8','0.5.9','0.5.10','0.5.11'].includes(scenario)) {
+    if (['0.4.2','0.5.0','0.5.1','0.5.2','0.5.3','0.5.4','0.5.5','0.5.6','0.5.7','0.5.8','0.5.9','0.5.10','0.5.11','0.5.12','0.5.13'].includes(scenario)) {
       for (const file of ['cards.mjs','cards.json']) assert.ok(existsSync(join(lib,file)));
     } else {
       put(join(lib,'cards.json'),'[]');
@@ -158,12 +166,12 @@ if (process.argv[2]!=='isolated') {
       const result=await run({apply:true,rollback,stopped,withMaintenance:async(path,fn,mode)=>{
         assert.deepEqual(mode,{online:online&&!rollback});return args.withMaintenance(path,fn);
       }});
-      assert.equal(result.from,rollback?'0.5.12':scenario);
-      assert.equal(result.to,rollback?scenario:'0.5.12');
+      assert.equal(result.from,rollback?'0.5.14':scenario);
+      assert.equal(result.to,rollback?scenario:'0.5.14');
       if (rollback) assert.deepEqual(tree(target),original);
       else {
         assert.equal(existsSync(lib),false);
-        assert.ok(existsSync(join(target,'lib-v0512','service.mjs')));
+        assert.ok(existsSync(join(target,'lib-v0514','service.mjs')));
         assert.equal(sha(json(tree(target))),plan.sha256);
         assert.deepEqual(tree(join(archive,scenario)),original);
         assert.deepEqual(JSON.parse(readFileSync(join(archive,'rollback.json'))),
@@ -171,7 +179,7 @@ if (process.argv[2]!=='isolated') {
       }
     }
     assert.equal(locks,3);
-    if (online || scenario==='0.5.10' || scenario==='0.5.9' || scenario==='0.5.8' || scenario==='0.5.7' || scenario==='0.5.6') {
+    if (online || scenario==='0.5.12' || scenario==='0.5.11' || scenario==='0.5.10' || scenario==='0.5.9' || scenario==='0.5.8' || scenario==='0.5.7' || scenario==='0.5.6') {
       const {DatabaseSync}=await import('node:sqlite');
       const db=new DatabaseSync(join(folder,'town.sqlite'));
       const migrated=tree(target);
@@ -179,7 +187,7 @@ if (process.argv[2]!=='isolated') {
         // Each new marker must protect a partial schema on its own, even if
         // the old life and conversation tables are absent.
         for (const table of ['mat_body_rule_state','mat_focus_targets','world_facilities','facility_occupancy',
-          'world_plant_states','world_sights','world_sight_vias']) {
+          'world_plant_states','world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs']) {
           db.exec(`CREATE TABLE ${table}(id TEXT)`);
           assert.equal((await run({rollback:true})).rollbackBlocked,true,table);
           db.exec(`ALTER TABLE ${table} RENAME TO fixture_${table}`);
@@ -237,7 +245,7 @@ if (process.argv[2]!=='isolated') {
         assert.equal(lstatSync(state).ino,inode);
         assert.equal(readFileSync(state,'utf8'),'host state');
         assert.equal((await run()).recoverStateLink,false);
-        assert.equal((await run()).from,rollback?'0.2.0':'0.5.12');
+        assert.equal((await run()).from,rollback?'0.2.0':'0.5.14');
         // Return to the starting version for the second crash in each direction.
         if (point==='before') await run({apply:true,withMaintenance,rollback:!rollback});
       }
@@ -275,7 +283,7 @@ if (process.argv[2]!=='isolated') {
     assert.equal(existsSync(join(target,'.harness')),false);
     assert.ok(tree(archive).some(([k,h])=>k.endsWith('/.harness/types.d.ts') && h===sha('generated')));
     assert.equal(existsSync(join(target,'lib')),false);
-    assert.equal(existsSync(join(target,'lib-v0512','service.mjs')),true);
+    assert.equal(existsSync(join(target,'lib-v0514','service.mjs')),true);
     assert.ok(tree(archive).some(([k,h])=>k.endsWith('/.build/nested/output') && h===sha('opaque')));
     assert.equal(lstatSync(state).ino,inode);
     assert.equal(lstatSync(state).nlink,1);
@@ -326,8 +334,8 @@ if (process.argv[2]!=='isolated') {
     assert.equal(locks,1);
     await assert.rejects(run({rollback:true}));
     const receipt=JSON.parse(readFileSync(join(target,'.plugin.json')));
-    assert.equal(receipt.pluginVersion,'0.5.12');assert.equal(receipt.version,'2026.12.20.2');
-    for (const file of ['cards.mjs','cards.json']) assert.ok(receipt.files.includes('lib-v0512/'+file));
+    assert.equal(receipt.pluginVersion,'0.5.14');assert.equal(receipt.version,'2026.12.20.4');
+    for (const file of ['cards.mjs','cards.json']) assert.ok(receipt.files.includes('lib-v0514/'+file));
     put(join(target,'lib-v050','service.mjs'),'stale');
     await assert.rejects(run(apply),/Mixed library directories/);
     assert.equal(locks,1);
@@ -351,7 +359,7 @@ if (process.argv[2]!=='isolated') {
     }
     put(manifest,savedManifest);
     for (const file of ['cards.mjs','cards.json']) {
-      const path=join(code,'lib-v0512',file),saved=readFileSync(path);
+      const path=join(code,'lib-v0514',file),saved=readFileSync(path);
       rmSync(path);
       await assert.rejects(run(apply),/Incompatible workbench/);
       put(path,'');
@@ -366,9 +374,9 @@ if (process.argv[2]!=='isolated') {
     put(join(code,'lib','extra.mjs'),'mixed');
     await assert.rejects(run(apply),/legacy lib/);
     rmSync(join(code,'lib'),{recursive:true});
-    renameSync(join(code,'lib-v0512'),join(code,'lib'));
+    renameSync(join(code,'lib-v0514'),join(code,'lib'));
     await assert.rejects(run(apply),/legacy lib/);
-    renameSync(join(code,'lib'),join(code,'lib-v0512'));
+    renameSync(join(code,'lib'),join(code,'lib-v0514'));
     mkdirSync(target,{recursive:true});
     await assert.rejects(run(apply),/Empty/);
     put(join(target,'index.ts'),'local edits');
@@ -420,7 +428,7 @@ if (process.argv[2]!=='isolated') {
       assert.deepEqual(tree(target),updated);
       await run({...apply,rollback:true});
       assert.deepEqual(tree(target),original);
-      assert.deepEqual(tree(join(history,'0.5.12')),updated);
+      assert.deepEqual(tree(join(history,'0.5.14')),updated);
       await run(apply);
       assert.deepEqual(tree(target),updated);
       put(join(history,'0.3.1','.plugin.json'),'{}');

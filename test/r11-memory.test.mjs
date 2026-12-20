@@ -154,7 +154,7 @@ function r11Fixture(t) {
     });
   }
 
-  return { db, now, core, growth, requests, actions, runTurn };
+  return { db, store, now, core, growth, requests, actions, runTurn };
 }
 
 test('R11-01 & R11-02: 私聊约定"以后叫你莉莉" -> 新建私聊会话记住 + 公开聊天室认出"莉莉"', async t => {
@@ -556,4 +556,32 @@ test('R11-15 & R11-16: 真实入睡语义整理支持同义词跨会话召回且
   f.actions.push(() => tool('recall', { query: '点心' }));
   await f.runTurn('atori', { room: 'priv-dessert', text: '再来确认下点心' });
   assert.equal(toolOut(f.requests.at(-1)).status, 'recalled');
+});
+
+test('M4 hotfix: 口语问句尾缀（如“莉莉好不好”）准确提取称呼“莉莉”，且旧库“莉莉好不好”重启幂等修正', async t => {
+  const f = r11Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-alias-fix', 1));
+
+  // 1) 新消息带“好不好/行不行/可以吗/好吗”尾缀不会污染称呼
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-alias-fix',
+    sessionId: privKey, bindingVersion: 1,
+    seq: 1, speaker: '主人', text: '亚托莉，我以后就叫你莉莉好不好，莉莉这个名字很好听', selfSpoken: false, occurredAt: 100,
+  });
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-alias-fix',
+    sessionId: privKey, bindingVersion: 1,
+    seq: 2, speaker: '主人', text: '以后叫我舟舟行不行', selfSpoken: false, occurredAt: 101,
+  });
+  const active = core.cognition.list({ personaId: 'atori' });
+  assert.ok(active.some(c => c.kind === 'self_alias' && c.value === '莉莉'));
+  assert.equal(active.some(c => c.value === '莉莉好不好'), false);
+  assert.ok(active.some(c => c.kind === 'owner_alias' && c.value === '舟舟'));
+
+  // 2) 模拟线上存量“莉莉好不好”记录，重开 openCore 自动幂等修正为“主人给我取了昵称“莉莉”，我很喜欢这个名字”
+  db.prepare(`UPDATE persona_cognitions SET value='莉莉好不好' WHERE personaId='atori' AND kind='self_alias'`).run();
+  const reopened = openCore({ store: f.store, projectId: 'r11-proj', worldInstanceId: 'r11-world', policy: penguinPolicy });
+  const fixed = reopened.cognition.list({ personaId: 'atori' }).find(c => c.kind === 'self_alias');
+  assert.equal(fixed.value, '主人给我取了昵称“莉莉”，我很喜欢这个名字');
 });
