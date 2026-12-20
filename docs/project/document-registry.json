@@ -259,7 +259,7 @@
       "path": "docs/project/rebuild/08-数据保护与切换.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第八阶段数据保护、界面改版、0.5.3 热更新与回退限制"
+      "purpose": "第八阶段数据保护、界面改版、0.5.3–0.5.6 热更新与回退限制"
     },
     {
       "path": "docs/project/rebuild/08-A-架构差距清单与完善计划.md",
@@ -296,6 +296,24 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "第十阶段源码入口、领域实现、生活对照实验、体验用例与验证方法"
+    },
+    {
+      "path": "docs/project/rebuild/10-M1-可信交流.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十阶段 M1 可信交流、M1.1 连续行动能力扩展与 2 vs 5 工具对照、独立复验及 0.5.6 上线证据"
+    },
+    {
+      "path": "docs/project/rebuild/10-M2-生活与意愿.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十阶段 M2 身体参数、四组对照、意愿隔离和旧档转换边界"
+    },
+    {
+      "path": "docs/project/rebuild/10-M3-场景与工坊.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十阶段 M3 观景、建设、投影、原回执恢复与隔离升级证据"
     }
   ]
 }
