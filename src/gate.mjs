@@ -14,10 +14,39 @@ export const fixturePolicy = Object.freeze({
   windowMs: 86_400_000, rootMs: 600_000, timeoutMs: 30_000,
 });
 
+export const legacyCallLimits = Object.freeze({
+  toolCalls: 2, worldAgentToolCalls: 2, turnAttempts: 3, perRound: 1,
+  rootAttempts: 6, rootTasks: 5, rootDepth: 3, rootFanout: 2,
+  rootMs: 600_000, maxRetries: 0, publicOffers: 2,
+});
+export const penguinCallLimits = Object.freeze({
+  ...legacyCallLimits, toolCalls: 5, turnAttempts: 6, rootAttempts: 12,
+});
+const callLimitKeys = Object.keys(legacyCallLimits);
+export function resolveCallLimits(overrides = {}) {
+  if (!overrides || typeof overrides !== "object" || Array.isArray(overrides) ||
+      Object.keys(overrides).some(k => !callLimitKeys.includes(k))) {
+    throw Error("INVALID_CALL_LIMITS");
+  }
+  const limits = Object.freeze({ ...penguinCallLimits, ...overrides });
+  for (const k of callLimitKeys) {
+    const v = limits[k];
+    if (k === "maxRetries" ? v !== 0 : (!Number.isSafeInteger(v) || v <= 0 || v > 2_147_483_647)) {
+      throw Error("INVALID_CALL_LIMITS");
+    }
+  }
+  if (limits.perRound !== 1 || limits.turnAttempts < limits.toolCalls + 1 || limits.rootAttempts < limits.turnAttempts) {
+    throw Error("INVALID_CALL_LIMITS");
+  }
+  if (callLimitKeys.every(k => limits[k] === penguinCallLimits[k])) return penguinCallLimits;
+  if (callLimitKeys.every(k => limits[k] === legacyCallLimits[k])) return legacyCallLimits;
+  return limits;
+}
+
 // I04. Shared limits and legacy DeepSeek V4 Flash rate, micro-USD. Rates in
 // millionths of a dollar per million tokens. The legacy solo example retains
 // full-window pricing. Only the metered town has two-stage admission.
-export const penguinPolicy = Object.freeze({
+const penguinBasePolicy = Object.freeze({
   ...fixturePolicy, route:'penguin', version:'v4-flash-1', inputPrice:142857, outputPrice:285714, fixedFee:0,
   textBytes:98304, outputUnits:2048, embeddingAttempts:0, fragments:0, rounds:3, perRound:1,
   taskAttempts:3, taskBudget:450000, rootBudget:900000,
@@ -25,6 +54,43 @@ export const penguinPolicy = Object.freeze({
   personaBudget:1000000, worldBudget:1000000, sharedBudget:1000000,
   concurrency:1, personaConcurrency:1, worldConcurrency:1, rootConcurrency:1,
 });
+const penguinPolicies = new WeakMap();
+export function createPenguinPolicy(overrides = penguinCallLimits) {
+  const limits = resolveCallLimits(overrides);
+  const policy = Object.freeze({
+    ...penguinBasePolicy,
+    rounds: limits.turnAttempts,
+    perRound: limits.perRound,
+    textAttempts: limits.turnAttempts,
+    taskAttempts: limits.turnAttempts,
+    rootAttempts: limits.rootAttempts,
+    rootMs: limits.rootMs,
+    maxRetries: limits.maxRetries,
+    taskBudget: Math.max(450000, limits.turnAttempts * 150000),
+    rootBudget: Math.max(900000, limits.rootAttempts * 150000),
+  });
+  penguinPolicies.set(policy, limits);
+  return policy;
+}
+export const legacyPenguinPolicy = createPenguinPolicy(legacyCallLimits);
+export const penguinPolicy = createPenguinPolicy(penguinCallLimits);
+export const isPenguinPolicy = policy => penguinPolicies.has(policy);
+export function callLimitsOf(policy = penguinPolicy) {
+  const registered = penguinPolicies.get(policy);
+  if (registered) return registered;
+  const toolCalls = legacyCallLimits.toolCalls;
+  const turnAttempts = Math.max(toolCalls + 1, Number.isSafeInteger(policy?.textAttempts) && policy.textAttempts > 0 ? policy.textAttempts : legacyCallLimits.turnAttempts);
+  const rootAttempts = Math.max(turnAttempts, Number.isSafeInteger(policy?.rootAttempts) && policy.rootAttempts > 0 ? policy.rootAttempts : legacyCallLimits.rootAttempts);
+  const rootMs = Number.isSafeInteger(policy?.rootMs) && policy.rootMs > 0 ? policy.rootMs : legacyCallLimits.rootMs;
+  return Object.freeze({
+    ...legacyCallLimits,
+    turnAttempts,
+    perRound: 1,
+    rootAttempts,
+    rootMs,
+    maxRetries: 0,
+  });
+}
 const micro = (tokens,price) => Math.ceil(tokens * price / 1000000);
 const contextWindow=1_000_000;
 // Text-only SDK requests. Charge one input unit per UTF-8 byte, including
@@ -65,7 +131,7 @@ const binding = c => hash(...fields.map(k => c[k]));
 
 function checkedPolicy(policy) {
   if (!policy) return;
-  if (policy === penguinPolicy) return penguinPolicy;
+  if (isPenguinPolicy(policy)) return policy;
   const keys = Object.keys(fixturePolicy);
   const p = Object.freeze({ ...policy });
   if (Object.keys(p).length !== keys.length) return;
@@ -98,7 +164,7 @@ function measure(p, request, model, dynamic) {
       if (!Array.isArray(parts) || !parts.length || parts.length > p.fragments || !parts.every(id)) return;
     }
   }
-  if (p === penguinPolicy) {
+  if (isPenguinPolicy(p)) {
     if (!text) return;
     const units=dynamic ? input+framing : model?.contextWindow??contextWindow;
     const worst=model ? modelReservation(model,units) : penguinReservation;
@@ -144,9 +210,11 @@ const schema = `
 
 export function createGate({ db, tx, now, authorize, policy, admit, accepted, selectModel, spendingLimits, recordQuote }) {
   const p = checkedPolicy(policy);
-  const custom = p===penguinPolicy && typeof spendingLimits==='function' && typeof admit==='function';
+  const livePolicy = isPenguinPolicy(p);
+  const custom = livePolicy && typeof spendingLimits==='function' && typeof admit==='function';
   const dynamic=custom && typeof selectModel==='function';
-  const fingerprint = p && hash(...Object.keys(fixturePolicy).map(k => p[k]));
+  const penguinFingerprint = hash(...Object.keys(fixturePolicy).map(k => legacyPenguinPolicy[k]));
+  const fingerprint = p && (livePolicy ? penguinFingerprint : hash(...Object.keys(fixturePolicy).map(k => p[k])));
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const write = (sql, ...args) => db.prepare(sql).run(...args).changes;
   const control = () => get('SELECT * FROM gate_control');
@@ -194,7 +262,7 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
           AND gate_attempt.input_units<m.contextWindow) THEN 'unverified-handoff' ELSE 'NEEDS_ATTENTION' END
       WHERE seq IN (SELECT seq FROM gate_attempt WHERE state='metered'
         OR (state IN ('reserved','possible') AND deadline<=?) ORDER BY seq LIMIT 32)`,
-      +(p===penguinPolicy),+(p===penguinPolicy),t);
+      +livePolicy,+livePolicy,t);
   }
   const recover = () => atomic(() => recoverAt(clock()));
   // Schema installation can join the host's synchronous boot transaction.
@@ -291,11 +359,11 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
       return false;
     }
     return write(`UPDATE gate_attempt SET state='possible',reason=? WHERE id=? AND state='reserved'`,
-      p===penguinPolicy?'awaiting-permit':null,attemptId) === 1;
+      livePolicy?'awaiting-permit':null,attemptId) === 1;
   }
 
   function liveMeterBreach(error,attemptId) {
-    return p===penguinPolicy && error?.code==='PENGUIN_METER' && get('SELECT 1 FROM gate_handoff WHERE id=?',attemptId);
+    return livePolicy && error?.code==='PENGUIN_METER' && get('SELECT 1 FROM gate_handoff WHERE id=?',attemptId);
   }
 
   function freeze(attemptId, breach = false) {
@@ -339,7 +407,7 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
   function receipt(c, r, a, response, timedOut) {
     const { attemptId, deadline } = a;
     const units = response?.outputUnits;
-    const live = p === penguinPolicy;
+    const live = livePolicy;
     if (live && !get('SELECT 1 FROM gate_handoff WHERE id=?',attemptId)) return freeze(attemptId,true);
     const input = live ? response?.inputUnits : r.input;
     const allowed = live ? ['value','outputUnits','inputUnits'] : ['value','outputUnits'];
@@ -372,7 +440,7 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
     if (!p) return fail('disabled');
     try {
       const c = context(ctx);
-      const model = c && p===penguinPolicy && selectModel ? selectModel(c) : undefined;
+      const model = c && livePolicy && selectModel ? selectModel(c) : undefined;
       if (selectModel && !model) return fail('disabled');
       const r = measure(p, request, model,dynamic);
       if (!c || !r || typeof send !== 'function') return fail('invalid');
@@ -395,7 +463,7 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
       // races, cancellation and transport errors. A late permit can only
       // claim a still-possible row. No exception flag can undo a handoff.
       const interrupted=()=>{
-        const unsent=p===penguinPolicy && atomic(()=>write(`UPDATE gate_attempt SET state='released',reason='unsent'
+        const unsent=livePolicy && atomic(()=>write(`UPDATE gate_attempt SET state='released',reason='unsent'
           WHERE id=? AND state='possible' AND reason='awaiting-permit'
           AND NOT EXISTS(SELECT 1 FROM gate_handoff WHERE id=?)`,attemptId,attemptId));
         return unsent?fail('disabled'):freeze(attemptId);
@@ -415,7 +483,7 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
       let refusal;
       const authorizeBody = bytes => atomic(()=>{
         const edge=clock();
-        if (p!==penguinPolicy || refusal || (model && selectModel(c)!==model) || !fitsPenguinInput(bytes,model?.contextWindow) || !enabled() ||
+        if (!livePolicy || refusal || (model && selectModel(c)!==model) || !fitsPenguinInput(bytes,model?.contextWindow) || !enabled() ||
             !authorized(c,edge) || edge>=deadline || Math.floor(edge/p.windowMs)!==a.bucket) return false;
         if (!get(`SELECT 1 FROM gate_attempt WHERE id=? AND binding=? AND state='possible'
           AND NOT EXISTS(SELECT 1 FROM gate_handoff WHERE id=?)`,attemptId,binding(c),attemptId)) return false;
@@ -455,7 +523,7 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
           response = await send(Object.freeze({ attemptId, wire: r.wire, kind: r.kind,
             submitBefore: Math.min(deadline, (a.bucket+1)*p.windowMs),
             signal: controller.signal, deadline, route: p.route, maxRetries: 0, fallback: false,
-            maxOutputUnits: r.maxOutputUnits, includesReasoning: true, ...(p===penguinPolicy && {permit}), ...(model && {model}) }));
+            maxOutputUnits: r.maxOutputUnits, includesReasoning: true, ...(livePolicy && {permit}), ...(model && {model}) }));
         } catch (error) {
           if (liveMeterBreach(error,attemptId)) return freeze(attemptId,true);
           return refusal?fail(refusal):interrupted();
@@ -482,5 +550,26 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
       (SELECT quarantined FROM gate_control) AS quarantined FROM gate_attempt`) };
   }
 
-  return Object.freeze({ run, valid, stats, recover });
+  // Upper bound for constructing the next persona request. Only reserve()
+  // can admit it, including the price, deadline and concurrency checks.
+  function remainingText(c,round) {
+    const task=get(`SELECT count(*) n,count(*) FILTER(WHERE kind='text') texts
+      FROM gate_attempt WHERE task=? AND state!='released'`,hash(c.turnId));
+    const root=get(`SELECT count(*) n FROM gate_attempt WHERE root=? AND state!='released'`,hash(c.rootEventId));
+    const bucket=Math.floor(now()/p.windowMs);
+    const limits=custom?spendingLimits(c,bucket):p;
+    let remaining=Math.min(p.rounds-round,p.textAttempts-task.texts,p.taskAttempts-task.n,p.rootAttempts-root.n,
+      limits?.remainingCalls??Infinity);
+    if (limits?.sharedAttempts!=null) {
+      const shared=get(`SELECT count(*) n FROM gate_attempt WHERE bucket=? AND state!='released'`,bucket);
+      remaining=Math.min(remaining,limits.sharedAttempts-shared.n);
+    }
+    if (!custom) {
+      const used=get(`SELECT count(*) n FROM gate_attempt WHERE bucket=? AND persona=? AND state!='released'`,bucket,hash(c.personaId));
+      const world=get(`SELECT count(*) n FROM gate_attempt WHERE bucket=? AND world=? AND state!='released'`,bucket,hash(c.worldInstanceId));
+      remaining=Math.min(remaining,p.personaAttempts-used.n,p.worldAttempts-world.n);
+    }
+    return remaining;
+  }
+  return Object.freeze({ run, valid, stats, recover, remainingText });
 }

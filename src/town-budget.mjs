@@ -1,6 +1,7 @@
 // I04. Policies and counters live alongside gate_attempt. A settings form never
 // supplies rates, spending, a clock or a route to the reservation transaction.
 import {isChat} from './town-models.mjs';
+import {penguinCallLimits} from './gate.mjs';
 
 export const budgetFields=['id','limit','budget','leisure','monthlyLimit','monthlyBudget','monthlyLeisure',
   'enabled','hardBudget','rate','taskBudget','sharedBudget','sharedLimit'];
@@ -20,7 +21,7 @@ function monthStart(bucket) {
 const charge="CASE WHEN g.state IN ('settled','metered') THEN g.actual ELSE g.worst END";
 const spending=` FROM town_spending s JOIN gate_attempt g ON g.id=s.attemptId WHERE s.persona=? AND g.state!='released'`;
 
-export function townBudget(db,requireThat,applyIdentity,observeOnly=false) {
+export function townBudget(db,requireThat,applyIdentity,observeOnly=false,callLimits=penguinCallLimits) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS town_spending(attemptId TEXT PRIMARY KEY REFERENCES gate_attempt(id) DEFERRABLE INITIALLY DEFERRED,
       persona TEXT NOT NULL REFERENCES town_people,kind TEXT NOT NULL,source TEXT NOT NULL) STRICT;
@@ -42,10 +43,21 @@ export function townBudget(db,requireThat,applyIdentity,observeOnly=false) {
   const one=(q,...args)=>db.prepare(q).get(...args);
   const global=()=>one('SELECT * FROM town_budget_shared WHERE singleton=1');
   const local=id=>one('SELECT * FROM town_budget WHERE persona=?',id);
-  function limits(c) {
+  function limits(c,bucket) {
     if (observeOnly) return {taskBudget:null,sharedBudget:null,sharedAttempts:null};
     const {dayCap,dayCalls}=global();
-    return {taskBudget:local(c.personaId)?.taskCap??null,sharedBudget:dayCap,sharedAttempts:dayCalls};
+    const b=local(c.personaId);
+    const limits={taskBudget:b?.taskCap??null,sharedBudget:dayCap,sharedAttempts:dayCalls};
+    // The request preview only uses deterministic call counts. Monetary
+    // ceilings still require the actual serialized request at handoff.
+    if (bucket!==undefined) {
+      const p=one('SELECT attempts FROM town_people WHERE id=?',c.personaId);
+      const daily=totals(c.personaId,bucket,bucket).n;
+      const monthly=totals(c.personaId,monthStart(bucket),bucket).n;
+      limits.remainingCalls=!p || (b && !b.enabled)?0:Math.min(p.attempts-daily,
+        b?(b.monthCalls??p.attempts*31)-monthly:Infinity);
+    }
+    return limits;
   }
   // New personas start on separate tracks. Until the first budget edit,
   // their monthly defaults follow daily edits by older settings clients.
@@ -104,7 +116,7 @@ export function townBudget(db,requireThat,applyIdentity,observeOnly=false) {
       if (kind==='leisure' && (d.leisure+worst>p.leisure || (b && m.leisure+worst>(b.monthLeisure??p.leisure*31)))) return false;
       if (kind==='base' && b?.hard && (d.base+worst>p.budget || m.base+worst>(b.monthBase??p.budget*31))) return false;
     }
-    if (one(`SELECT count(*) n FROM town_spending s JOIN gate_attempt g ON g.id=s.attemptId WHERE source=? AND state!='released' AND g.id!=?`,c.rootEventId,except).n>=6) return false;
+    if (one(`SELECT count(*) n FROM town_spending s JOIN gate_attempt g ON g.id=s.attemptId WHERE source=? AND state!='released' AND g.id!=?`,c.rootEventId,except).n>=callLimits.rootAttempts) return false;
     if (!resize && !db.prepare('INSERT INTO town_spending VALUES(?,?,?,?)').run(attemptId,p.id,kind,c.rootEventId).changes) return false;
     return true;
   }

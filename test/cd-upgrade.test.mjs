@@ -129,3 +129,46 @@ test('G18 approved memory continuity keeps local public, private and personal sc
   f.db.exec("UPDATE people SET permissionVersion=permissionVersion+1,runtimeGeneration=runtimeGeneration+1 WHERE personaId='reader'");
   assert.equal((await ask(room,'test','私人贝壳')).status,'unknown');
 });
+
+test('M2/M3 · second explicit grant carries same-room memory, bookmark and sleep, faults roll back atomically', async t=>{
+  const {previewM2M3Upgrade}=await import('../src/town-upgrade.mjs');
+  const f=await legacy(t);
+  await f.chat('reader',({scene})=>tool('read',{itemRef:scene.items.find(i=>i.pages).itemRef}));
+  f.wait(180);await f.pulse(false);
+  f.args.upgradeApproval=f.preview().approval;
+  await f.restart();
+  delete f.args.upgradeApproval;
+  await f.chat('other',()=>tool('sleep',{duration:600}));
+  f.wait(60);await f.pulse(false);
+  const preview=(options={})=>{
+    f.db.exec('BEGIN');
+    try {return previewM2M3Upgrade({...f.args,db:f.db,worldInstanceId:'seaside-town-1',authorizeTools:true,...options});}
+    finally {f.db.exec('ROLLBACK');}
+  };
+  const plan=preview(),before=stable(f),attempts=f.one('SELECT count(*) n FROM gate_attempt').n;
+  assert.throws(()=>preview({projectId:'other'}),/UPGRADE_CONFLICT/);
+  assert.notEqual(preview({authorizeTools:false}).approval,plan.approval);
+  f.args.m2m3Approval=plan.approval;
+  for (const table of ['mat_body_rule_state','tool_migrations','town_feature_upgrades']) {
+    f.db.exec(`CREATE TRIGGER fail_migration BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'fault'); END`);
+    await assert.rejects(f.restart(),/fault/);
+    assert.deepEqual(stable(f),before);
+    assert.deepEqual(preview(),plan);
+    f.db.exec('DROP TRIGGER fail_migration');
+  }
+  await f.restart();await f.restart();await f.restart();
+  assert.equal(preview().status,'applied');
+  assert.equal(f.one('SELECT count(*) n FROM people WHERE permissionVersion=3 AND runtimeGeneration=3').n,2);
+  assert.equal(f.one('SELECT count(*) n FROM mat_activities WHERE permissionVersion=3 AND runtimeGeneration=3 AND rule=2').n,2);
+  assert.equal(f.one('SELECT count(*) n FROM gate_attempt').n,attempts);
+  const lookup=()=>tool('recall',{query:'海连成一片'});
+  assert.equal((await f.chat('reader',lookup)).status,'recalled');
+  const resumed=await f.chat('reader',({life})=>{
+    assert.equal(life.activity.progress,3);
+    return tool('controlActivity',{operation:'resume',activityRef:life.activity.activityRef});
+  });
+  assert.equal(resumed.status,'committed');
+  f.wait(600);await f.pulse(false);
+  assert.equal(f.one("SELECT count(*) n FROM mat_activities WHERE status='completed'").n,2);
+  assert.equal((await f.chat('other',lookup)).status,'unknown');
+});

@@ -283,14 +283,34 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     return !!get(`SELECT 1 ${liveJoint} LIMIT 1`,personaId,clock());
   }
 
-  function postureOf(personaId) {
-    if (isSleeping(personaId)) return 'sleeping';
-    if (hasMat()) {
-      const mat = get("SELECT action FROM mat_activities WHERE personaId=? AND status='active' ORDER BY rowid DESC LIMIT 1", personaId);
-      if (mat?.action) return mat.action;
+  // Occupancy and hearing remain gated by isSleeping, including preparation.
+  // A visible phase needs independent evidence. Never infer it from presence,
+  // a timer, or an activity from a previous grant or location.
+  function postureOf({personaId, revision, asleep}, place) {
+    if (asleep) return {posture:'sleeping', wakefulness:'asleep'};
+    const at = clock();
+    const mat = hasMat() && get(`SELECT m.action,m.status,m.stage FROM mat_activities m
+      JOIN people p ON p.personaId=m.personaId AND p.enabled=1 AND p.permissionVersion=m.permissionVersion
+        AND p.runtimeGeneration=m.runtimeGeneration
+      JOIN mat_grants g ON g.activityId=m.activityId AND g.generation=m.generation
+      JOIN mat_effects e ON e.activityId=m.activityId AND e.revision=m.revision
+      WHERE m.rowid=coalesce((SELECT rowid FROM mat_activities WHERE personaId=? AND
+          (status='active' OR (status='paused' AND action!='read')) LIMIT 1),
+        (SELECT rowid FROM mat_activities WHERE personaId=? ORDER BY rowid DESC LIMIT 1))
+        AND m.place=? AND m.actorRevision=? AND m.rule=1 AND m.since<=? AND (m.status!='active' OR m.due>?)
+        AND json_extract(e.fact,'$.stage')=m.stage AND json_extract(e.fact,'$.visible.status')=m.status
+        AND json_extract(e.fact,'$.visible.action')=m.action AND json_extract(e.fact,'$.occurredAt')=m.since`,
+      personaId,personaId,place,revision,at,at);
+    if (mat?.action === 'sleep') {
+      if (mat.status === 'active' && ['preparing','asleep'].includes(mat.stage)) {
+        return {posture:mat.stage === 'asleep' ? 'sleeping' : 'present', wakefulness:mat.stage};
+      }
+      if (mat.stage === 'awake' && ['completed','paused','cancelled'].includes(mat.status)) {
+        return {posture:participating(personaId) ? 'joint_activity' : 'present', wakefulness:'awake'};
+      }
     }
-    if (participating(personaId)) return 'joint_activity';
-    return 'present';
+    if (mat?.status === 'active' && ['read','rest'].includes(mat.action)) return {posture:mat.action};
+    return {posture:participating(personaId) ? 'joint_activity' : 'present'};
   }
 
   function displayNameOf(personaId) {
@@ -408,7 +428,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
         personaId: p.personaId,
         name: displayNameOf(p.personaId),
         actorRef: s.ref('actor', p.personaId, p.revision),
-        posture: postureOf(p.personaId),
+        ...postureOf(p, s.actor.place),
       }));
   }
 

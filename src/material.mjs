@@ -1,38 +1,38 @@
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
-import { applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions } from './body-dimensions.mjs';
+import { currentPolicy, sceneCatalogVersion } from './tool-catalog.mjs';
+import {
+  applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions,
+  applyBodyElapsed, validBodyRule, bodyLevel, bodyRules,
+} from './body-dimensions.mjs';
+import {
+  acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById,
+} from './object-rules.mjs';
 
-// Phase 5, P02–06/P08–10, I03/I05/I07/I02/I08. Internal world domain, one
-// project/world per SQLite store. world owns call authorization, itemRef
-// resolution, idempotency and the enclosing seed/apply write transactions.
-// snapshot(c) => {lit, body, activity: {action,status,stage,progress,total,
-//   activityRef?,text?} | null}. describe(c,id) => {uses,...} | {}.
-// check(c,{name,args}) => boolean. apply(c,{callId,name,args},receiptId) =>
-// {visible,eventIds,evidenceIds,beforeRevision,afterRevision,...} and publishes.
-// read/eat/drink take {itemId}. rest/sleep take {duration} (1..86400 world
-// seconds, excluding 30s sleep preparation). controlActivity takes
-// {activityRef,operation} (pause/resume/cancel). One grant per turn including
-// resume. One page per uninterrupted 60s, at most three pages per grant.
-// advance() => count of activities advanced, at most 16 per call.
-// Trusted synthetic environment only: light(placeId,lit,sourceId?),
-// noise(placeId,sourceId?). Neither is a persona tool. No model or scheduler.
+export { bodyRules };
 
 const RULE = 1, BATCH = 16, STAGES = 3, MAX_ATTEMPTS = 3, PAGE = 60, PREPARE = 30, LEASE_MS = 1000;
 const actions = new Map([['book', 'read'], ['food', 'eat'], ['water', 'drink']]);
 const bounded = (n, max) => Number.isSafeInteger(n) && n > 0 && n <= max;
 const text = s => typeof s === 'string' && s.length <= 1024 && !!s.trim() && !s.includes('\0') && s.isWellFormed();
-const clamp = n => Math.min(3600, Math.max(0, n));
-const level = n => n < 1200 ? 'low' : n < 2400 ? 'moderate' : 'high';
 const open = a => a?.status === 'active' || a?.status === 'paused';
 
-// Synthetic rule v1: integer need units, closed-form baseline, no tick jobs.
-// Only an earned interval can replace baseline fatigue with recovery.
-function elapsed(b, at, effect) {
-  if (b.rule !== RULE || at < b.at) throw Error('INVALID_BODY_BOUNDARY');
-  const dt = clamp(at - b.at);
-  const rate = effect === 'rest' ? -2 : effect === 'sleep' ? -4 : 1;
-  return { ...b, at, hunger: clamp(b.hunger + dt - (effect === 'eat' ? 1500 : 0)),
-    thirst: clamp(b.thirst + dt - (effect === 'drink' ? 1500 : 0)), fatigue: clamp(b.fatigue + dt * rate) };
+function ensureBodyRuleStateTable(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS mat_body_rule_state(
+    personaId TEXT PRIMARY KEY REFERENCES world_actors,
+    rule INTEGER NOT NULL CHECK(rule IN (1, 2)),
+    hungerSub INTEGER NOT NULL DEFAULT 0 CHECK(hungerSub BETWEEN 0 AND 359),
+    thirstSub INTEGER NOT NULL DEFAULT 0 CHECK(thirstSub BETWEEN 0 AND 359),
+    fatigueSub INTEGER NOT NULL DEFAULT 0 CHECK(fatigueSub BETWEEN 0 AND 359)
+  ) STRICT;`);
+}
+
+function defaultBodyRule(db) {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_body_rule_state'").get() &&
+      db.prepare('SELECT 1 FROM mat_body_rule_state WHERE rule=2 LIMIT 1').get()) return 2;
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_feature_upgrades'").get() &&
+      db.prepare("SELECT 1 FROM town_feature_upgrades WHERE feature IN ('seaside-m2-m3','seaside-m2-m3-body')").get()) return 2;
+  return 1;
 }
 
 // Same rule and initial state for seed and later I11 additions. This only
@@ -77,8 +77,182 @@ export function carryBookmark(db,row) {
     throw Error('BOOKMARK_CONFLICT');
 }
 
-export function appendMaterial(db, at, { places = [], actors = [], items = [] }) {
+// I08: bind the exact pre-cut activity to its native grant and current event.
+// No matching by nearest tick/previous revision; neither the private payload
+// nor the original permission is copied into a new delivery.
+export function activitySource(db, a) {
+  const { activityId, personaId, generation, revision, action, stage, progress, total, since } = a;
+  const interval = stage === 'preparing' ? PREPARE : action === 'read' ? PAGE : total - progress;
+  if (a.status !== 'active' || !validBodyRule(a.rule) || progress < 0 || progress >= total || a.due !== since + interval ||
+      !(action === 'sleep' && ['preparing','asleep'].includes(stage) || action === 'rest' && stage === 'resting' ||
+        action === 'read' && stage === 'reading')) return null;
+  const get = (sql, ...args) => db.prepare(sql).get(...args);
+  const grant = get('SELECT * FROM mat_grants WHERE activityId=? AND generation=?', activityId, generation);
+  if (!grant) return null;
+  const { turnId, rootEventId, sourceReceipt } = grant;
+  const call = get('SELECT * FROM world_calls WHERE receipt_id=?', sourceReceipt);
+  let origin, response;
+  try { origin = JSON.parse(call.origin); response = JSON.parse(call.response); } catch { return null; }
+  const name = generation === 1 ? action : 'controlActivity';
+  if (origin?.name !== name || origin.worldInstanceId !== 'seaside-town-1' || origin.personaId !== personaId ||
+      origin.turnId !== turnId || origin.rootEventId !== rootEventId || origin.permissionVersion !== a.permissionVersion ||
+      origin.runtimeGeneration !== a.runtimeGeneration || typeof origin.callId !== 'string' ||
+      response?.receiptId !== sourceReceipt || response.callId !== origin.callId || response.activityId !== activityId ||
+      response.generation !== generation || response.visible?.activity?.action !== action ||
+      response.visible.activity.total !== total || response.visible.activity.progress !== grant.startProgress ||
+      response.outcome !== (generation === 1 ? 'accepted' : 'committed')) return null;
+  const native = get(`SELECT * FROM native_calls WHERE turnId=? AND callId=? AND state='returned' AND receiptId=?`,
+    turnId, origin.callId, sourceReceipt);
+  if (!native || native.attemptId !== origin.attemptId || native.digest !== call.payload_digest ||
+      response.payloadDigest !== native.digest) return null;
+  const event = seq => get(`SELECT f.*, e.fact, e.evidenceId, s.sessionId, s.bindingVersion, o.payload, i.commitRef
+    FROM facts f JOIN mat_effects e ON e.activityId=f.streamId AND e.revision=f.streamSeq
+      AND e.eventId=f.eventId AND e.receiptId=f.receiptId
+    JOIN fact_scope s USING(eventId) JOIN outbox o USING(eventId)
+    JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
+    WHERE f.streamId=? AND f.streamSeq=? AND f.schemaVersion=1 AND f.turnId=? AND f.rootEventId=?
+      AND f.kind IN ('activity.started','activity.progressed') AND o.consumerId='personal' AND o.purpose='memory'
+      AND o.recipientRef=? AND o.permissionVersion=? AND o.state='confirmed' AND i.filtered=0 AND i.cursor=f.seq`,
+    activityId, seq, turnId, rootEventId, personaId, a.permissionVersion);
+  if (!Number.isSafeInteger(response.afterRevision) || response.afterRevision > revision) return null;
+  const start = event(response.afterRevision), current = response.afterRevision === revision ? start : event(revision);
+  if (!start || !current || start.receiptId !== sourceReceipt || start.eventId !== response.eventIds?.[0] ||
+      start.kind !== (generation === 1 ? 'activity.started' : 'activity.progressed') || current.occurredAt !== since ||
+      ((stage === 'asleep' || current !== start) && current.kind !== 'activity.progressed')) return null;
+  let fact;
+  try { fact = JSON.parse(current.fact); } catch { return null; }
+  const v = fact?.visible;
+  if (fact?.schemaVersion !== 1 || fact.worldInstanceId !== origin.worldInstanceId || fact.personaId !== personaId ||
+      fact.activityId !== activityId || fact.streamId !== activityId || fact.seq !== revision || fact.afterRevision !== revision ||
+      fact.turnId !== turnId || fact.rootEventId !== rootEventId || fact.generation !== generation || fact.rule !== a.rule ||
+      fact.eventId !== current.eventId || fact.receiptId !== current.receiptId || fact.type !== current.kind ||
+      fact.occurredAt !== since || fact.stage !== stage || (fact.sessionId ?? '') !== current.sessionId ||
+      (fact.bindingVersion ?? 0) !== current.bindingVersion || (current !== start && fact.sourceReceipt !== sourceReceipt) ||
+      v?.action !== action || v.status !== 'active' || v.stage !== stage || v.progress !== progress || v.total !== total ||
+      JSON.stringify(v) !== current.payload) return null;
+  return digest({ a, grant, call, native, start, current });
+}
+
+// A feature approval alone cannot prove which revision was carried. Persist
+// only the changed coordinates and a commitment to both sides of the cut.
+function carryProof(db, row, source, upgrade) {
+  const p = db.prepare('SELECT * FROM people WHERE personaId=?').get(row.personaId);
+  if (!source || currentPolicy(p)?.catalogVersion !== sceneCatalogVersion || p.enabled !== 1 ||
+      p.permissionVersion !== row.permissionVersion || p.runtimeGeneration !== row.runtimeGeneration) return null;
+  const migration = db.prepare(`SELECT * FROM tool_migrations WHERE personaId=? AND permissionVersion=? AND source='host'`)
+    .get(row.personaId, row.permissionVersion);
+  if (!migration || migration.runtimeGeneration !== p.runtimeGeneration || migration.approvedTools !== p.tools ||
+      migration.catalogVersion !== p.toolCatalogVersion || migration.catalogDigest !== p.toolCatalogDigest) return null;
+  return digest({ row, source, upgrade, migration });
+}
+
+export function recordActivityCarry(db, a, source, upgrade) {
+  const row = db.prepare('SELECT * FROM mat_activities WHERE activityId=?').get(a.activityId);
+  const expected = { ...a, permissionVersion: a.permissionVersion + 1, runtimeGeneration: a.runtimeGeneration + 1, rule: 2 };
+  if (a.rule === 1 && ['resting','asleep'].includes(a.stage)) {
+    expected.since = upgrade.at;
+    expected.progress += upgrade.at - a.since;
+  }
+  if (!db.isTransaction || !row || digest(row) !== digest(expected) || activitySource(db, a) !== source) throw Error('ACTIVITY_FENCE');
+  const proof = carryProof(db, row, source, upgrade);
+  if (!proof) throw Error('ACTIVITY_FENCE');
+  db.exec(`CREATE TABLE IF NOT EXISTS mat_activity_carries(
+    activityId TEXT PRIMARY KEY REFERENCES mat_activities, revision INTEGER NOT NULL,
+    since INTEGER NOT NULL, progress INTEGER NOT NULL, rule INTEGER NOT NULL, proof TEXT NOT NULL) STRICT`);
+  if (db.prepare('INSERT INTO mat_activity_carries VALUES(?,?,?,?,?,?)')
+    .run(a.activityId, a.revision, a.since, a.progress, a.rule, proof).changes !== 1) throw Error('ACTIVITY_FENCE');
+}
+
+export function activityCarries(db, at) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_activity_carries'").get()) return {};
+  const upgrade = db.prepare("SELECT * FROM town_feature_upgrades WHERE feature='seaside-m2-m3'").get();
+  const result = Object.create(null);
+  for (const c of db.prepare(`SELECT c.* FROM mat_activity_carries c JOIN mat_activities m USING(activityId,revision)
+    WHERE m.status='active' AND m.since<=? AND m.due>?`).all(at, at)) {
+    const row = db.prepare('SELECT * FROM mat_activities WHERE activityId=?').get(c.activityId);
+    const prior = { ...row, since: c.since, progress: c.progress, rule: c.rule,
+      permissionVersion: row.permissionVersion - 1, runtimeGeneration: row.runtimeGeneration - 1 };
+    result[c.activityId] = !!upgrade && upgrade.at <= at && upgrade.at >= c.since &&
+      carryProof(db, row, activitySource(db, prior), upgrade) === c.proof;
+  }
+  return result;
+}
+
+// An explicit catalog migration may preserve only a live grant. Do not
+// replace its receipt, reset attempts, or assign a new duration.
+export function carryActivity(db,a) {
+  if (!db.isTransaction || db.prepare(`UPDATE mat_activities SET permissionVersion=permissionVersion+1,runtimeGeneration=runtimeGeneration+1
+    WHERE activityId=? AND permissionVersion=? AND runtimeGeneration=? AND status=? AND lease IS NULL AND rule=2
+    AND EXISTS (SELECT 1 FROM mat_grants g WHERE g.activityId=mat_activities.activityId AND g.generation=mat_activities.generation)`)
+    .run(a.activityId,a.permissionVersion,a.runtimeGeneration,a.status).changes!==1) throw Error('ACTIVITY_FENCE');
+}
+
+// Idempotent migration from body rule 1 to rule 2 at cutoff tick `at`.
+// Segments any active rest/sleep/focus activity at `at` (settling [since, at]
+// under rule 1 and advancing since=at, rule=2; sleep preparing keeps its
+// prepare window without premature recovery), preserves paused read bookmarks.
+export function upgradeBodyRule(db, at, { toRule = 2, carries = new Set() } = {}) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  if (toRule !== 2 || !Number.isSafeInteger(at) || at < 0) throw Error('INVALID_BODY_RULE');
+  ensureBodyRuleStateTable(db);
+  const bodies = db.prepare('SELECT * FROM mat_bodies ORDER BY personaId').all();
+  let upgraded = 0;
+  for (const b of bodies) {
+    if (b.rule === 2) {
+      const sub = db.prepare('SELECT rule FROM mat_body_rule_state WHERE personaId=?').get(b.personaId);
+      if (sub?.rule !== 2) throw Error('BODY_RULE_FENCE');
+      continue;
+    }
+    if (b.rule !== 1) throw Error('INVALID_BODY_RULE');
+    if (at < b.at) throw Error('INVALID_BODY_BOUNDARY');
+    const a = db.prepare(`SELECT * FROM mat_activities WHERE personaId=? AND action IN ('rest','sleep','focus')
+      AND status IN ('active','paused') ORDER BY rowid DESC LIMIT 1`).get(b.personaId);
+    // An approved live carry is fenced by the new permission and runtime
+    // generation. Keep its event sequence contiguous: this is not a step.
+    const bump = carries.has(a?.activityId) ? 0 : 1;
+    let nextBody;
+    if (a && a.status === 'active' && (a.stage === 'resting' || a.stage === 'asleep' || a.stage === 'focusing')) {
+      if (at < a.since || (a.due !== null && at > a.due)) throw Error('UPGRADE_NOT_SETTLED');
+      let cur = b;
+      if (a.since > cur.at) cur = applyBodyElapsed(cur, null, a.since).body;
+      cur = applyBodyElapsed(cur, null, at, a.action === 'focus' ? undefined : a.action).body;
+      nextBody = cur;
+      const dt = at - a.since;
+      if (db.prepare(`UPDATE mat_activities SET rule=2,since=?,progress=?,revision=revision+?
+        WHERE activityId=? AND revision=?`).run(at, a.progress + dt, bump, a.activityId, a.revision).changes !== 1) {
+        throw Error('ACTIVITY_FENCE');
+      }
+    } else {
+      nextBody = applyBodyElapsed(b, null, at).body;
+      if (a) {
+        if (a.status === 'active' && a.stage === 'preparing' && (at < a.since || (a.due !== null && at > a.due))) {
+          throw Error('UPGRADE_NOT_SETTLED');
+        }
+        if (db.prepare(`UPDATE mat_activities SET rule=2,revision=revision+?
+          WHERE activityId=? AND revision=?`).run(bump, a.activityId, a.revision).changes !== 1) {
+          throw Error('ACTIVITY_FENCE');
+        }
+      }
+    }
+    if (db.prepare(`UPDATE mat_bodies SET rule=2,at=?,hunger=?,thirst=?,fatigue=?,revision=revision+1
+      WHERE personaId=? AND revision=? AND rule=1`)
+      .run(at, nextBody.hunger, nextBody.thirst, nextBody.fatigue, b.personaId, b.revision).changes !== 1) {
+      throw Error('BODY_FENCE');
+    }
+    if (db.prepare('INSERT INTO mat_body_rule_state VALUES(?,2,0,0,0)').run(b.personaId).changes !== 1) {
+      throw Error('BODY_RULE_FENCE');
+    }
+    db.prepare("UPDATE mat_activities SET rule=2 WHERE personaId=? AND action='read' AND status IN ('active','paused') AND rule=1").run(b.personaId);
+    upgraded++;
+  }
+  return { upgraded, at, toRule };
+}
+
+export function appendMaterial(db, at, { places = [], actors = [], items = [], bodyRule }) {
   if (!db.isTransaction) throw Error('material requires a transaction');
+  const rule = bodyRule ?? defaultBodyRule(db);
+  if (!validBodyRule(rule)) throw TypeError('invalid body rule');
+  if (rule === 2) ensureBodyRuleStateTable(db);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   for (const place of places) {
     const { id, lit = true } = place;
@@ -92,7 +266,8 @@ export function appendMaterial(db, at, { places = [], actors = [], items = [] })
     }
   }
   for (const { personaId } of actors) {
-    run('INSERT INTO mat_bodies VALUES(?,?,1,?,1800,1800,1800)', personaId, RULE, at);
+    run('INSERT INTO mat_bodies VALUES(?,?,1,?,1800,1800,1800)', personaId, rule, at);
+    if (rule === 2) run('INSERT INTO mat_body_rule_state VALUES(?,2,0,0,0)', personaId);
     const position = db.prepare(`SELECT a.place,a.revision,t.temperature FROM world_actors a
       LEFT JOIN mat_place_temperatures t ON t.place=a.place WHERE a.id=?`).get(personaId);
     if (position?.temperature) {
@@ -117,10 +292,11 @@ export function appendMaterial(db, at, { places = [], actors = [], items = [] })
   }
 }
 
-export function material({ db, tx, now, worldInstanceId, person, publish, clock, scopeOf, endReading }) {
+export function material({ db, tx, now, worldInstanceId, person, publish, clock, scopeOf, endReading, bodyRule = 1 }) {
   if (!worldInstanceId || ![tx, now, person, publish, clock].every(f => typeof f === 'function')) {
     throw TypeError('material dependencies');
   }
+  if (!validBodyRule(bodyRule)) throw TypeError('invalid body rule');
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   function writing() {
@@ -192,6 +368,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     CREATE INDEX IF NOT EXISTS mat_person ON mat_activities(personaId);
     CREATE UNIQUE INDEX IF NOT EXISTS mat_reading ON mat_activities(personaId)
       WHERE action='read' AND status IN ('active','paused');
+    CREATE TABLE IF NOT EXISTS mat_focus_targets(
+      activityId TEXT PRIMARY KEY REFERENCES mat_activities,
+      targetKind TEXT NOT NULL CHECK(targetKind IN ('sight','item','object','facility','actor')),
+      targetId TEXT NOT NULL, targetLabel TEXT NOT NULL, targetRevision INTEGER,
+      viaObjectId TEXT, viaObjectRevision INTEGER) STRICT;
     CREATE TABLE IF NOT EXISTS mat_choices(activityId TEXT PRIMARY KEY REFERENCES mat_activities,
       sourceReceipt TEXT UNIQUE NOT NULL, choiceJSON TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS mat_grants(activityId TEXT REFERENCES mat_activities, generation INTEGER,
@@ -202,6 +383,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       evidenceId TEXT UNIQUE, activityId TEXT, revision INTEGER NOT NULL, fact TEXT NOT NULL,
       UNIQUE(activityId,revision)) STRICT;
     `);
+    ensureBodyRuleStateTable(db);
 
     // Only the foreground activity occupies the body. Keep one resumable
     // reading per person. Replace exactly the legacy index, never any data.
@@ -216,23 +398,25 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
 
   function seed(data) {
     writing();
-    appendMaterial(db, time(), data);
+    appendMaterial(db, time(), { bodyRule, ...data });
   }
 
   const actor = id => get(`SELECT a.*,l.lit,l.revision lightRevision FROM world_actors a
     JOIN mat_lights l ON a.place=l.place WHERE a.id=?`, id);
   const body = id => get('SELECT * FROM mat_bodies WHERE personaId=?', id);
+  const ruleState = id => get('SELECT * FROM mat_body_rule_state WHERE personaId=?', id);
+  const focusTarget = activityId => get('SELECT * FROM mat_focus_targets WHERE activityId=?', activityId);
   const registry = id => get(`SELECT * FROM mat_body_dimension_registry WHERE personaId=? AND kind='temperature'`, id);
   const dimension = id => get(`SELECT * FROM mat_body_dimensions WHERE personaId=? AND kind='temperature'`, id);
   const placeTemperature = place => get('SELECT rule,temperature,definedAt FROM mat_place_temperatures WHERE place=?', place);
-  // Use the indexed high-water mark, never count the entire movement history.
-  // A lost or changed interior interval independently invalidates the registry.
   const lastInterval = id => get('SELECT ordinal FROM mat_body_place_history WHERE personaId=? ORDER BY ordinal DESC LIMIT 1', id)?.ordinal ?? 0;
 
-  // A dimension row is synchronized either with the exact actor revision, or
-  // with the one move whose pre-boundary was recorded by beforeMove(). A
-  // durable registry prevents a lost row from being mistaken for a legacy
-  // persona, while expectedHistory prevents continuation across a lost interval.
+  function elapsed(b, at, effect) {
+    const sub = b?.rule === 2 ? ruleState(b.personaId) : null;
+    if (b?.rule === 2 && sub?.rule !== 2) throw Error('BODY_RULE_FENCE');
+    return applyBodyElapsed(b, sub, at, effect).body;
+  }
+
   function temperatureState(personaId, at) {
     const p = get('SELECT id,place,revision FROM world_actors WHERE id=?', personaId);
     const r = registry(personaId), d = dimension(personaId);
@@ -258,7 +442,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   }
 
   function bodySignals(personaId, b) {
-    return { observedAt: b.at, hunger: level(b.hunger), thirst: level(b.thirst), fatigue: level(b.fatigue),
+    return { observedAt: b.at, hunger: bodyLevel(b.hunger), thirst: bodyLevel(b.thirst), fatigue: bodyLevel(b.fatigue),
       ...temperatureView(personaId, b.at) };
   }
 
@@ -269,8 +453,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   }
 
   // Called by the world command in the same transaction immediately before
-  // its location update. It closes only a certified interval; the following
-  // actor revision is the proof that the new interval began at this boundary.
+  // its location update. Cuts any open focus with LEFT_PLACE, releases any
+  // occupied facility seat, and closes temperature interval.
   function beforeMove(personaId, at) {
     writing();
     if (!text(personaId) || !Number.isSafeInteger(at) || at < 0 || at !== time() || !body(personaId)) {
@@ -278,10 +462,14 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     }
     const p = get('SELECT id,place,revision FROM world_actors WHERE id=?', personaId);
     if (!p) throw Error('NOT_AVAILABLE');
+    const openFocus = get(`SELECT * FROM mat_activities WHERE personaId=? AND action='focus'
+      AND status IN ('active','paused') ORDER BY rowid DESC LIMIT 1`, personaId);
+    if (openFocus && valid(openFocus)) {
+      settle(openFocus, Math.max(openFocus.since, at), { reason: 'LEFT_PLACE', cancel: true, force: true });
+    }
+    releaseFacilityOccupancy(db, { personaId });
     let r = registry(personaId), d = dimension(personaId);
     if (!d) {
-      // A prior enrollment is durable evidence that this is loss, not an old
-      // persona. Never recreate the authoritative value from its location.
       if (r) {
         stopTemperature(personaId);
         return false;
@@ -302,8 +490,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       return false;
     }
     const { environment } = state;
-    // Inactive legacy movement is not temperature history. Enrollment starts
-    // only at a certified transition into a defined pilot place.
     if (at > d.at && (d.status === 'ready' || environment)) {
       if (run(`INSERT INTO mat_body_place_history(personaId,actorRevision,place,fromAt,untilAt,temperature,rule,ordinal)
         VALUES(?,?,?,?,?,?,?,?)`, personaId, p.revision, p.place, d.at, at,
@@ -368,22 +554,24 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         c.runtimeGeneration, c.permissionVersion, c.expiresAt, a.activityId, a.generation, a.revision])).digest('base64url');
   }
   function view(a) {
+    const ft = a.action === 'focus' ? focusTarget(a.activityId) : null;
     return { action: a.action, status: a.status, stage: a.stage, progress: a.progress, total: a.total,
-      ...(a.reasonCode && { reasonCode: a.reasonCode }) };
+      ...(a.reasonCode && { reasonCode: a.reasonCode }),
+      ...(ft && { target: { kind: ft.targetKind, name: ft.targetLabel } }) };
   }
   function snapshot(c) {
     if (!authorized(c)) return {};
     const p = actor(c.personaId), b = body(c.personaId), at = time();
-    if (!p || b?.rule !== RULE || at < b.at) return {};
+    if (!p || !validBodyRule(b?.rule) || at < b.at) return {};
     const latestRow = latest(p.id);
     const a = latestRow && valid(latestRow) ? latestRow : null;
     // Don't extrapolate a recovery across an uncommitted interval.
-    const asOf = a?.status === 'active' && a.action !== 'read' ? Math.min(at, a.since) : at;
+    const asOf = a?.status === 'active' && a.action !== 'read' && a.action !== 'focus' ? Math.min(at, a.since) : at;
     const result = { lit: !!p.lit, body: bodySignals(c.personaId, elapsed(b, asOf)), activity: null };
     if (a) {
       result.activity = view(a);
       if (open(a)) result.activity.activityRef = reference(c, a);
-      if (a.action === 'read' && a.progress > grant(a)?.startProgress && p.lit && a.rule === RULE) {
+      if (a.action === 'read' && a.progress > grant(a)?.startProgress && p.lit && validBodyRule(a.rule)) {
         const book = local(p, a.itemId);
         if (book?.contentRevision === a.contentRevision && book.progress === a.progress) {
           const last = page(a, a.progress);
@@ -399,8 +587,74 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   function canRead(p, item) {
     return !!p.lit && item?.kind === 'book' && item.progress < item.total && !!page(item, item.progress + 1);
   }
-  // A late pause/cancel may not consume an already finished interval while
-  // reporting rejection. Leave completion to its independent due command.
+
+  function checkFocusTarget(a, ft, p) {
+    if (!p || p.place !== a.place || p.revision !== a.actorRevision) return { ok: false, reason: 'LEFT_PLACE' };
+    if (!p.lit || p.lightRevision !== a.lightRevision) return { ok: false, reason: 'TOO_DARK' };
+    const hasSocial = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='social_actor_state'");
+    const viewerState = hasSocial ? get('SELECT occluded,isolatedZone FROM social_actor_state WHERE personaId=?', a.personaId) : null;
+    if (viewerState && (viewerState.occluded || viewerState.isolatedZone != null)) return { ok: false, reason: 'OCCLUDED' };
+    if (!ft) return { ok: false, reason: 'TARGET_REMOVED' };
+    if (ft.targetKind === 'sight') {
+      if (!get('SELECT 1 FROM world_sights WHERE id=?', ft.targetId)) return { ok: false, reason: 'TARGET_REMOVED' };
+      if (ft.viaObjectId) {
+        if (!get('SELECT 1 FROM world_sight_vias WHERE sightId=? AND placeId=? AND objectId=?', ft.targetId, a.place, ft.viaObjectId)) {
+          return { ok: false, reason: 'TARGET_REMOVED' };
+        }
+        const o = get('SELECT * FROM world_objects WHERE id=?', ft.viaObjectId);
+        if (!o || o.place !== a.place || o.rule !== RULE) return { ok: false, reason: 'TARGET_REMOVED' };
+        if (o.transparent === 0 && o.opened === 0) return { ok: false, reason: 'OCCLUDED' };
+        if (o.owner && o.owner !== a.personaId && !JSON.parse(o.users).includes(a.personaId)) return { ok: false, reason: 'OCCLUDED' };
+        if (get('SELECT 1 FROM object_occupancy WHERE id=? AND untilMs>?', o.id, now())) return { ok: false, reason: 'OCCLUDED' };
+      }
+      return { ok: true };
+    }
+    if (ft.targetKind === 'item') {
+      return get('SELECT 1 FROM world_items WHERE id=? AND (place=? OR holder=?)', ft.targetId, a.place, a.personaId)
+        ? { ok: true } : { ok: false, reason: 'TARGET_REMOVED' };
+    }
+    if (ft.targetKind === 'facility') {
+      const site=get('SELECT template FROM world_facilities WHERE id=? AND placeId=?',ft.targetId,a.place);
+      if (!site) return {ok:false,reason:'TARGET_REMOVED'};
+      if (site.template==='seat' && a.status==='active' && !get(`SELECT 1 FROM facility_occupancy
+        WHERE facilityId=? AND personaId=? AND activityId=?`,ft.targetId,a.personaId,a.activityId)) return {ok:false,reason:'SEAT_RELEASED'};
+      return {ok:true};
+    }
+    if (ft.targetKind === 'object') {
+      let cur = get('SELECT * FROM world_objects WHERE id=? AND rule=?', ft.targetId, RULE);
+      if (!cur) return { ok: false, reason: 'TARGET_REMOVED' };
+      let depth = 0;
+      while (cur) {
+        if (cur.owner && cur.owner !== a.personaId && !JSON.parse(cur.users).includes(a.personaId)) return { ok: false, reason: 'OCCLUDED' };
+        if (!cur.inside) {
+          return (cur.place === a.place || cur.holder === a.personaId) ? { ok: true } : { ok: false, reason: 'TARGET_REMOVED' };
+        }
+        if (++depth >= 8) return { ok: false, reason: 'TARGET_REMOVED' };
+        cur = get('SELECT * FROM world_objects WHERE id=? AND rule=?', cur.inside, RULE);
+        if (!cur) return { ok: false, reason: 'TARGET_REMOVED' };
+        if (!cur.opened) return { ok: false, reason: 'OCCLUDED' };
+      }
+      return { ok: false, reason: 'TARGET_REMOVED' };
+    }
+    if (ft.targetKind === 'actor') {
+      const targetActor = get('SELECT * FROM world_actors WHERE id=? AND place=?', ft.targetId, a.place);
+      const targetPerson = person(ft.targetId);
+      if (!targetActor || !targetPerson?.enabled) return { ok: false, reason: 'TARGET_REMOVED' };
+      const st = hasSocial ? get('SELECT occluded,isolatedZone FROM social_actor_state WHERE personaId=?', ft.targetId) : null;
+      if (st && (st.occluded || st.isolatedZone != null)) return { ok: false, reason: 'OCCLUDED' };
+      return { ok: true };
+    }
+    return { ok: false, reason: 'TARGET_REMOVED' };
+  }
+
+  function seatAvailableFor(personaId, facilityId) {
+    const f = facilityById(db, facilityId);
+    if (!f || f.template !== 'seat') return false;
+    if (get('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId<>?', personaId, facilityId)) return false;
+    if (get('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId=?', personaId, facilityId)) return true;
+    return f.occupied < f.capacity;
+  }
+
   function pendingEnd(a, at) {
     if (a.status !== 'active' || at < a.due) return false;
     if (a.action === 'read') {
@@ -413,18 +667,25 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   function check(c, { name, args }) {
     if (!authorized(c) || !args || typeof args !== 'object') return false;
     const p = actor(c.personaId), b = body(c.personaId), at = time();
-    if (!p || b?.rule !== RULE || at < b.at) return false;
+    if (!p || !validBodyRule(b?.rule) || at < b.at) return false;
     const last = latest(p.id);
     const a = last && valid(last) ? last : null;
     const keys = (...fields) => Reflect.ownKeys(args).length === fields.length && fields.every(k => Object.hasOwn(args, k));
     const room = seconds => Number.isSafeInteger(at + seconds);
     const newGrant = () => !get('SELECT 1 FROM mat_grants WHERE turnId=?', c.turnId);
     if (name === 'controlActivity') {
-      if (!keys('activityRef','operation') || !open(a) || a.rule !== RULE || at < a.since || pendingEnd(a, at) ||
+      if (!keys('activityRef','operation') || !open(a) || a.rule !== b.rule || at < a.since || pendingEnd(a, at) ||
           args.activityRef !== reference(c, a)) return false;
       if (args.operation === 'cancel') return true;
       if (args.operation === 'pause') return a.status === 'active';
       if (args.operation !== 'resume' || a.status !== 'paused' || !newGrant()) return false;
+      if (a.action === 'focus') {
+        if (!room(a.total - a.progress)) return false;
+        const ft = focusTarget(a.activityId);
+        if (!checkFocusTarget({ ...a, actorRevision: p.revision, lightRevision: p.lightRevision }, ft, p).ok) return false;
+        if (ft?.targetKind === 'facility' && facilityById(db, ft.targetId)?.template === 'seat' && !seatAvailableFor(p.id, ft.targetId)) return false;
+        return true;
+      }
       if (a.action !== 'read') return room(a.total - a.progress + (a.action === 'sleep' ? PREPARE : 0));
       const item = local(p, a.itemId);
       return canRead(p, item) && item.contentRevision === a.contentRevision && item.progress === a.progress &&
@@ -436,12 +697,15 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     }
     if (!newGrant() || (open(a) && (a.action !== 'read' || name === 'read'))) return false;
     if (name === 'read') return keys('itemId') && room(PAGE * STAGES) && canRead(p, local(p, args.itemId));
+    if (name === 'focus') {
+      if (!keys('duration', 'target') || !bounded(args.duration, 86400) || !room(args.duration) || !p.lit || !args.target) return false;
+      if (args.target.kind === 'facility' && facilityById(db, args.target.id)?.template === 'seat' && !seatAvailableFor(p.id, args.target.id)) return false;
+      return true;
+    }
     return (name === 'rest' || name === 'sleep') && keys('duration') && bounded(args.duration, 86400) &&
       room(args.duration + (name === 'sleep' ? PREPARE : 0));
   }
 
-  // Facts retain exact evidence here, not in the private I08 projection. One
-  // item revision stream covers transfers *and* consumption, without gaps.
   function emit(c, receiptId, type, at, visible, meta, effect) {
     const { personaId, turnId, rootEventId } = c;
     const source = scopeOf ? scopeOf(turnId) : c;
@@ -452,8 +716,9 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       sessionId: source.sessionId, bindingVersion: source.bindingVersion,
       type, occurredAt: at, visible, streamId: activityId ?? digest([worldInstanceId, 'item.transferred', effect.itemId]),
       seq: activityId ? afterRevision : beforeRevision };
+    const bRule = body(personaId)?.rule ?? bodyRule;
     if (!run('INSERT INTO mat_effects VALUES(?,?,?,?,?,?)', eventId, receiptId, evidenceId, activityId ?? null,
-      afterRevision, JSON.stringify({ ...event, ...meta, rule: RULE, evidenceId, effect,
+      afterRevision, JSON.stringify({ ...event, ...meta, rule: bRule, evidenceId, effect,
         sourceReceipt: c.sourceReceipt, environmentEventId: c.environmentEventId })).changes) throw Error('MISSING_EFFECT');
     const result = publish(event);
     if (type==='activity.ended' && visible.action==='read' && visible.status==='completed' && effect && endReading) {
@@ -464,10 +729,22 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return { visible, ...meta, eventIds: [eventId], evidenceIds: evidenceId ? [evidenceId] : [] };
   }
   function changeBody(id, start, end, action) {
-    const b = body(id), next = elapsed(elapsed(b, start), end, action);
+    const b = body(id);
+    if (!validBodyRule(b?.rule)) throw Error('BODY_RULE_FENCE');
+    const sub = b.rule === 2 ? ruleState(id) : null;
+    if (b.rule === 2 && sub?.rule !== 2) throw Error('BODY_RULE_FENCE');
+    const bodyAction = action === 'focus' ? undefined : action;
+    const first = applyBodyElapsed(b, sub, start);
+    const second = applyBodyElapsed(first.body, first.sub, end, bodyAction);
     if (run(`UPDATE mat_bodies SET at=?,hunger=?,thirst=?,fatigue=?,revision=revision+1
-      WHERE personaId=? AND revision=? AND rule=?`, end, next.hunger, next.thirst, next.fatigue, id, b.revision, RULE).changes !== 1) {
+      WHERE personaId=? AND revision=? AND rule=?`, end, second.body.hunger, second.body.thirst, second.body.fatigue, id, b.revision, b.rule).changes !== 1) {
       throw Error('BODY_FENCE');
+    }
+    if (b.rule === 2) {
+      if (run(`UPDATE mat_body_rule_state SET hungerSub=?,thirstSub=?,fatigueSub=?
+        WHERE personaId=? AND rule=2`, second.sub.hungerSub, second.sub.thirstSub, second.sub.fatigueSub, id).changes !== 1) {
+        throw Error('BODY_RULE_FENCE');
+      }
     }
     return { beforeBodyRevision: b.revision, afterBodyRevision: b.revision + 1, from: start, until: end };
   }
@@ -475,7 +752,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (!c || typeof c !== 'object' || (c.subjectKind !== undefined && c.subjectKind !== 'persona') ||
         (c.subjectId !== undefined && c.subjectId !== c.personaId) || !authorized(c)) return false;
     const p = actor(c.personaId), b = body(c.personaId);
-    if (!p || b?.rule !== RULE || !Number.isSafeInteger(at) || at < b.at) return false;
+    if (!p || !validBodyRule(b?.rule) || !Number.isSafeInteger(at) || at < b.at) return false;
     const last = latest(c.personaId);
     const a = last && valid(last) ? last : null;
     return a?.status !== 'active';
@@ -490,6 +767,24 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return { body: bodySignals(c.personaId, body(c.personaId)), effect };
   }
 
+  function consumeWaterPortion(c, itemId, at) {
+    writing();
+    if (!authorized(c) || !Number.isSafeInteger(at) || at < 0 || at !== time()) throw Error('NOT_AVAILABLE');
+    const item = local(actor(c.personaId), itemId);
+    if (!item || item.kind !== 'water' || item.portions <= 0) throw Error('NOT_AVAILABLE');
+    const { revision, portions } = item;
+    if (!Number.isSafeInteger(revision + 1) ||
+        !run('UPDATE world_items SET revision=revision+1 WHERE id=? AND revision=?', itemId, revision).changes ||
+        !run('UPDATE mat_items SET portions=portions-1 WHERE itemId=? AND portions=? AND portions>0', itemId, portions).changes) {
+      throw Error('RESOURCE_FENCE');
+    }
+    if (portions === 1 && !run(`DELETE FROM world_items WHERE id=? AND revision=? AND
+        EXISTS(SELECT 1 FROM mat_items WHERE itemId=? AND portions=0 AND liveItemId IS NULL)`,
+      itemId, revision + 1, itemId).changes) throw Error('DEPLETION_FENCE');
+    if (portions===1) reconcileFocus(actor(c.personaId).place,at);
+    return { itemId, from: itemId, amount: 1, unit: 'portion', place: item.place, holder: item.holder };
+  }
+
   function consume(c, call, receiptId, at) {
     const item = local(actor(c.personaId), call.args.itemId);
     const { itemId, revision, portions } = item;
@@ -498,12 +793,10 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         !run('UPDATE mat_items SET portions=portions-1 WHERE itemId=? AND portions=? AND portions>0', itemId, portions).changes) {
       throw Error('RESOURCE_FENCE');
     }
-    // Only live objects occupy a floor/inventory slot (the world applies
-    // LIMIT before filtering). Preserve the spent batch and its last physical
-    // location in the ledger. A stale object row still fails available().
     if (portions === 1 && !run(`DELETE FROM world_items WHERE id=? AND revision=? AND
         EXISTS(SELECT 1 FROM mat_items WHERE itemId=? AND portions=0 AND liveItemId IS NULL)`,
       itemId, revision + 1, itemId).changes) throw Error('DEPLETION_FENCE');
+    if (portions===1) reconcileFocus(actor(c.personaId).place,at);
     const effect = changeBody(c.personaId, at, at, call.name);
     const visible = { status: 'committed', action: call.name, item: item.name, portions: portions - 1, body: bodySignals(c.personaId, body(c.personaId)) };
     return emit(c, receiptId, 'item.consumed', at, visible,
@@ -511,8 +804,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         place: item.place, holder: item.holder });
   }
 
-  // Mutation of the local row object is private to one synchronous write.
-  // Every transition invalidates prior refs/leases, including an ABA resume.
   function save(a, c, receiptId, type, at, effect, extra = {}) {
     const beforeRevision = a.revision++;
     if (a.status !== 'active') a.due = null;
@@ -542,12 +833,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   }
   function begin(c, call, receiptId, at) {
     const p = actor(c.personaId), resume = call.name === 'controlActivity';
+    const b = body(c.personaId);
     let a = resume && latest(c.personaId);
     const action = resume ? a.action : call.name;
     const item = action === 'read' ? local(p, resume ? a.itemId : call.args.itemId) : null;
     if (!resume) {
-      // A revoked paused grant has no due row. Retire it on the next
-      // authorized start rather than permanently occupying the body.
       const old = latest(p.id);
       if (open(old) && !valid(old)) attention(old);
       const book = reading(p.id);
@@ -556,23 +846,47 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       run(`INSERT INTO mat_activities(activityId,personaId,action,itemId,contentRevision,rule,permissionVersion,
         runtimeGeneration,status,stage,revision,generation,progress,total,place,actorRevision,lightRevision,since)
         VALUES(?,?,?,?,?,?,?,?,'active','accepted',0,0,?,?,?,?,?,?)`, id, p.id, action, item?.itemId ?? null,
-      item?.contentRevision ?? null, RULE, c.permissionVersion, c.runtimeGeneration, item?.progress ?? 0,
+      item?.contentRevision ?? null, b.rule, c.permissionVersion, c.runtimeGeneration, item?.progress ?? 0,
       item?.total ?? call.args.duration, p.place, p.revision, p.lightRevision, at);
       a = latest(p.id);
+      if (action === 'focus') {
+        const t = call.args.target;
+        run(`INSERT INTO mat_focus_targets(activityId,targetKind,targetId,targetLabel,targetRevision,viaObjectId,viaObjectRevision)
+          VALUES(?,?,?,?,?,?,?)`, id, t.kind, t.id, t.name, t.revision ?? null, t.viaObjectId ?? null, t.viaObjectRevision ?? null);
+        if (t.kind === 'facility' && facilityById(db, t.id)?.template === 'seat') {
+          acquireFacilityOccupancy(db, { facilityId: t.id, personaId: p.id, receiptId, activityId: id, since: at });
+        } else {
+          bindFacilityActivity(db, { personaId: p.id, activityId: id });
+        }
+      } else if (action === 'rest') {
+        bindFacilityActivity(db, { personaId: p.id, activityId: id });
+      }
       if (call.choice && !run('INSERT INTO mat_choices VALUES(?,?,?)',id,receiptId,JSON.stringify(call.choice)).changes) throw Error('CHOICE_FENCE');
+    } else if (action === 'focus') {
+      const ft = focusTarget(a.activityId);
+      if (ft?.targetKind === 'facility' && facilityById(db, ft.targetId)?.template === 'seat') {
+        acquireFacilityOccupancy(db, { facilityId: ft.targetId, personaId: p.id, receiptId, activityId: a.activityId, since: at });
+      } else {
+        bindFacilityActivity(db, { personaId: p.id, activityId: a.activityId });
+      }
+    } else if (action === 'rest') {
+      bindFacilityActivity(db, { personaId: p.id, activityId: a.activityId });
     }
     Object.assign(a, { generation: a.generation + 1, status: 'active', reasonCode: null, place: p.place,
       actorRevision: p.revision, lightRevision: p.lightRevision, itemRevision: item?.revision ?? null, since: at,
-      stage: action === 'sleep' ? 'preparing' : action === 'rest' ? 'resting' : 'reading',
+      stage: action === 'sleep' ? 'preparing' : action === 'rest' ? 'resting' : action === 'focus' ? 'focusing' : 'reading',
       due: at + (action === 'sleep' ? PREPARE : action === 'read' ? PAGE : a.total - a.progress) });
     run('INSERT INTO mat_grants VALUES(?,?,?,?,?,?)', a.activityId, a.generation, receiptId, c.turnId, c.rootEventId, a.progress);
     return save(a, c, receiptId, resume ? 'activity.progressed' : 'activity.started', at);
   }
   function stop(a, c, receiptId, at, reason, cancel = false) {
     let effect;
-    if ((a.stage === 'asleep' || a.stage === 'resting') && a.status === 'active' && at > a.since && reason !== 'NOT_AVAILABLE') {
-      effect = recover(a, at);
+    if ((a.stage === 'asleep' || a.stage === 'resting' || a.stage === 'focusing') && a.status === 'active' && at > a.since && reason !== 'NOT_AVAILABLE') {
+      const end = Math.min(at, a.since + (a.total - a.progress));
+      if (end > a.since) effect = recover(a, end);
     }
+    const released = releaseFacilityOccupancy(db, { activityId: a.activityId });
+    if (released > 0) effect = { ...(effect ?? {}), seatReleased: true };
     a.status = cancel ? 'cancelled' : 'paused';
     a.stage = a.action === 'sleep' ? 'awake' : a.status;
     a.reasonCode = reason;
@@ -585,15 +899,18 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     a.progress += amount;
     return { ...changeBody(a.personaId, a.since, end, a.action), amount, unit: 'second' };
   }
-  function intact(a) {
+  function intactResult(a) {
     const p = actor(a.personaId);
-    if (!p || p.place !== a.place || p.revision !== a.actorRevision) return false;
-    if (a.action !== 'read') return true;
+    if (a.action === 'focus') return checkFocusTarget(a, focusTarget(a.activityId), p);
+    if (!p || p.place !== a.place || p.revision !== a.actorRevision) return { ok: false, reason: 'NOT_AVAILABLE' };
+    if (a.action !== 'read') return { ok: true };
     const item = local(p, a.itemId);
-    return !!p.lit && p.lightRevision === a.lightRevision && item?.revision === a.itemRevision &&
+    const ok = !!p.lit && p.lightRevision === a.lightRevision && item?.revision === a.itemRevision &&
       item.contentRevision === a.contentRevision && item.progress === a.progress && item.total === a.total;
+    return { ok, reason: 'NOT_AVAILABLE' };
   }
   function attention(a) {
+    releaseFacilityOccupancy(db, { activityId: a.activityId });
     run(`UPDATE mat_activities SET status='NEEDS_ATTENTION',reasonCode='NEEDS_ATTENTION',
       stage='NEEDS_ATTENTION',due=NULL,lease=NULL,revision=revision+1 WHERE activityId=? AND revision=?`, a.activityId, a.revision);
     a.status = 'NEEDS_ATTENTION';
@@ -627,30 +944,44 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (a.progress === a.total) {
       a.status = 'completed';
       a.stage = a.action === 'sleep' ? 'awake' : 'completed';
+      const released = releaseFacilityOccupancy(db, { activityId: a.activityId });
+      if (released > 0) effect = { ...(effect ?? {}), seatReleased: true };
     }
     const source = { ...g, personaId: a.personaId, environmentEventId: cut?.environmentEventId };
     return save(a, source, uid(), a.status === 'completed' ? 'activity.ended'
       : a.status === 'paused' ? 'activity.paused' : 'activity.progressed', end, effect, extra);
   }
 
-  // Reconcile only committed grants. Never extrapolate past a broken actor,
-  // item or light revision. Full pages ending exactly at a cut are earned.
   function settle(a, at, interruption) {
     const g = grant(a);
-    if (!g || !valid(a) || a.rule !== RULE || body(a.personaId)?.rule !== RULE || at < a.since ||
-        (interruption && a.attempts >= MAX_ATTEMPTS)) return attention(a);
+    const b = body(a.personaId);
+    if (!g || !valid(a) || !validBodyRule(b?.rule) || a.rule !== b.rule ||
+        at < a.since || (interruption && a.attempts >= MAX_ATTEMPTS)) return attention(a);
     const source = { ...g, personaId: a.personaId, environmentEventId: interruption?.environmentEventId };
     if (a.status === 'active') {
-      if (!intact(a)) {
-        return stop(a, interruption?.c ?? source, interruption?.receiptId ?? uid(), at, 'NOT_AVAILABLE', interruption?.cancel);
+      const checkRes = intactResult(a);
+      if (!checkRes.ok) {
+        const reason = a.action === 'focus' ? (interruption?.reason ?? checkRes.reason) : 'NOT_AVAILABLE';
+        return stop(a, interruption?.c ?? source, interruption?.receiptId ?? uid(), at,
+          reason, interruption?.cancel ?? (a.action === 'focus'));
       }
       for (let i = 0; i < STAGES && a.status === 'active' && a.due <= at; i++) {
         step(a, g, a.due === at ? interruption : null);
       }
     }
     if (interruption && open(a)) {
-      if (a.status === 'paused' && !interruption.c) return;
+      if (a.status === 'paused' && !interruption.c && !interruption.force) return;
       return stop(a, interruption.c ?? source, interruption.receiptId ?? uid(), at, interruption.reason, interruption.cancel);
+    }
+  }
+
+  function reconcileFocus(place, at = time()) {
+    writing();
+    const rows = db.prepare(`SELECT * FROM mat_activities WHERE place=? AND action='focus' AND status='active'
+      ORDER BY rowid LIMIT ?`).all(place, BATCH);
+    for (const a of rows) {
+      const res = checkFocusTarget(a, focusTarget(a.activityId), actor(a.personaId));
+      if (!res.ok) settle(a, Math.max(a.since, at), { reason: res.reason, cancel: true });
     }
   }
 
@@ -674,18 +1005,46 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return result;
   }
 
-  // Reserve in a separate durable transaction. A crash/publication failure
-  // consumes an attempt; the due index and activity revision are the cursor.
   function advance(at = time(), environmentPending = () => false) {
-    // Pin the time certified by this advance. Another writer may move the
-    // clock between discovery, lease reservation and the final transaction.
     const ready = () => time() === at && !environmentPending();
-    const due = db.prepare(`SELECT activityId,revision,generation FROM mat_activities WHERE status='active' AND due<=?
+    // First settle any active focus activities whose target/occlusion/authority broke before `due`.
+    const brokenFocus = db.prepare(`SELECT * FROM mat_activities WHERE action='focus' AND status='active' AND due>?
+      ORDER BY rowid LIMIT ?`).all(at, BATCH);
+    for (const row of brokenFocus) {
+      if (!valid(row) || !checkFocusTarget(row, focusTarget(row.activityId), actor(row.personaId)).ok) {
+        const token = write(() => {
+          if (!ready()) return;
+          const a = get("SELECT * FROM mat_activities WHERE activityId=? AND status='active' AND revision=? AND generation=?",
+            row.activityId, row.revision, row.generation);
+          const host = now();
+          if (!a || a.untilMs > host) return;
+          if (a.attempts >= MAX_ATTEMPTS || !valid(a)) return attention(a);
+          const lease = uid();
+          run('UPDATE mat_activities SET lease=?,untilMs=?,attempts=attempts+1 WHERE activityId=?', lease, host + LEASE_MS, a.activityId);
+          return lease;
+        });
+        if (!token) continue;
+        write(() => {
+          const a = get("SELECT * FROM mat_activities WHERE activityId=? AND status='active' AND revision=? AND generation=?",
+            row.activityId, row.revision, row.generation);
+          if (!a || a.lease !== token || now() >= a.untilMs) return;
+          if (!ready()) {
+            run(`UPDATE mat_activities SET lease=NULL,untilMs=0,attempts=attempts-1
+              WHERE activityId=? AND revision=? AND generation=? AND lease=?`, a.activityId, a.revision, a.generation, token);
+            return;
+          }
+          settle(a, at);
+        });
+      }
+    }
+
+    const due = db.prepare(`SELECT activityId,revision,generation,permissionVersion,runtimeGeneration FROM mat_activities WHERE status='active' AND due<=?
       ORDER BY due,activityId LIMIT ?`).all(at, BATCH);
     let count = 0;
     for (const key of due) {
       const current = () => get(`SELECT * FROM mat_activities WHERE activityId=? AND status='active'
-        AND revision=? AND generation=? AND due<=?`, key.activityId, key.revision, key.generation, at);
+        AND revision=? AND generation=? AND permissionVersion=? AND runtimeGeneration=? AND due<=?`,
+        key.activityId, key.revision, key.generation, key.permissionVersion, key.runtimeGeneration, at);
       const token = write(() => {
         if (!ready()) return;
         const a = current(), host = now();
@@ -700,7 +1059,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         const a = current();
         if (!a || a.lease !== token || now() >= a.untilMs) return 0;
         if (!ready()) {
-          // Yield only our unused lease. No progress or evidence was written.
           run(`UPDATE mat_activities SET lease=NULL,untilMs=0,attempts=attempts-1
             WHERE activityId=? AND revision=? AND generation=? AND lease=?`, a.activityId, a.revision, a.generation, token);
           return 0;
@@ -713,9 +1071,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return count;
   }
 
-  // Trusted fixture changes are audited locally, not invented persona calls.
-  // Bound the affected set *before* changing anything, then cut affected
-  // intervals and change the fixture in the same transaction. No auto-resume.
   function environment(place, change, sourceId, atTick) {
     return write(() => {
       const currentTick = time();
@@ -740,10 +1095,17 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       if (switchChanged) run('UPDATE mat_blackouts SET requestedLit=? WHERE place=?', +requested, place);
       if (!changed && !switchChanged && !sourceId) return false;
       if (changed && !lit) {
-        const rows = db.prepare(`SELECT * FROM mat_activities WHERE place=? AND action=? AND status='active'
-          ORDER BY rowid LIMIT ?`).all(place, noise ? 'sleep' : 'read', BATCH + 1);
+        const rows = noise
+          ? db.prepare(`SELECT * FROM mat_activities WHERE place=? AND action='sleep' AND status='active'
+              ORDER BY rowid LIMIT ?`).all(place, BATCH + 1)
+          : db.prepare(`SELECT * FROM mat_activities WHERE place=? AND action IN ('read','focus') AND status='active'
+              ORDER BY rowid LIMIT ?`).all(place, BATCH + 1);
         if (rows.length > BATCH) throw Error('ENVIRONMENT_LIMIT');
-        for (const a of rows) settle(a, Math.max(a.since, at), { reason: noise ? 'NOISE' : 'TOO_DARK', environmentEventId });
+        for (const a of rows) settle(a, Math.max(a.since, at), {
+          reason: noise ? 'NOISE' : 'TOO_DARK',
+          environmentEventId,
+          ...(a.action === 'focus' && { cancel: true }),
+        });
       }
       if (!noise && changed) run('UPDATE mat_lights SET lit=?,revision=revision+1 WHERE place=?', +lit, place);
       run('INSERT INTO mat_environment VALUES(?,?,?,?,?,?)', sourceId ?? uid(), environmentEventId, place, change, at,
@@ -752,8 +1114,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       return changed || !!switchChanged;
     });
   }
-  // The switch and the effective illumination can differ during an outage.
-  // The kernel serializes non-overlapping outages for each place.
   function blackout(place, effectId, active, at) {
     writing();
     const sourceId = `env:apply:${effectId}`;
@@ -770,8 +1130,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (saved) {
       run('DELETE FROM mat_blackouts WHERE place=? AND effectId=?', place, effectId);
     } else {
-      // Pre-upgrade outages have only the material log. Restore only a proven
-      // on -> off transition with no later switch operation.
       const cut = get(`SELECT rowid,revision FROM mat_environment WHERE place=? AND sourceId=? AND change='off'`, place, sourceId);
       if (!cut) throw Error('NEEDS_ATTENTION');
       const previous = get('SELECT revision FROM mat_environment WHERE place=? AND rowid<? ORDER BY rowid DESC LIMIT 1', place, cut.rowid);
@@ -792,6 +1150,6 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return a?.status==='active' && a.action==='sleep';
   }
   return { backlogged, contentVersion, vision, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout,
-    beforeMove, canDrink, drinkPortion,
+    beforeMove, canDrink, drinkPortion, consumeWaterPortion, reconcileFocus,
     noise: (place, sourceId, atTick) => environment(place, 'noise', sourceId, atTick) };
 }

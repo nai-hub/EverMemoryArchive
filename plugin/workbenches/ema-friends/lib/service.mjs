@@ -4,6 +4,7 @@ import {characterCards} from './cards.mjs';
 import {avatar} from './engine/town-identity.mjs';
 import {generatePenguin,listPenguinModels} from './engine/penguin.mjs';
 import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
+import {sceneCatalogVersion} from './engine/tool-catalog.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
 import {hostConnections} from './engine/town-connections.mjs';
@@ -59,18 +60,29 @@ async function start(sdk,qqAccess,signal) {
   let api;
   try {
     signal?.throwIfAborted();
-    const request=join(folder,'seaside-life-054.json');
-    let upgradeApproval;
-    if (exists(request)) {
+    function approved(feature) {
+      const request=join(folder,feature+'.json');
+      if (!exists(request)) return;
       if (privateFile(request).size>512) throw Error('INVALID_UPGRADE');
-      const {approval,expires}=JSON.parse(readFileSync(request,'utf8'));
-      if (Number.isSafeInteger(expires) && expires>Date.now() && expires<=Date.now()+300000 && /^[a-f0-9]{64}$/.test(approval))
-        upgradeApproval=approval;
+      const {approval,expires,cutover}=JSON.parse(readFileSync(request,'utf8'));
+      const now=Date.now();
+      if (Number.isSafeInteger(expires) && expires>now && expires<=now+300000 && /^[a-f0-9]{64}$/.test(approval)) return {approval,cutover};
     }
-    api=openTown({...archive,upgradeApproval,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
+    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058');
+    if ([upgrade,exact,online].filter(Boolean).length>1 || (online && !Number.isSafeInteger(online.cutover))) throw Error('INVALID_UPGRADE');
+    const config={...archive,bodyRule:2,catalogVersion:sceneCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
       cards:characterCards(sdk,avatar,root),models,refreshModels,connections,companion:{plugin,access},
       adapters:{bilibili:companionBilibili({folder,worldInstanceId,connections})},
-      generate:request=>generatePenguin({...options,...request})});
+      generate:request=>generatePenguin({...options,...request})};
+    try {
+      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover});
+    } catch (error) {
+      // A natural turn may have started during live handoff. Never refresh the
+      // approval on its behalf. Reopen unchanged only for a stale/idle fence.
+      if (!online || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
+      console.warn('M2/M3 not applied: new operator review required');
+      api=openTown(config);
+    }
     qq.attach(api);
     return {...api,async close(){try {await api.close();} finally {qq.close();}}};
   } catch(error) {

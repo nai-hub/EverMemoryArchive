@@ -341,7 +341,7 @@ test('V-W16: no_proposal persists across restart, strict publicContext privacy a
       CREATE TABLE IF NOT EXISTS letters(id TEXT PRIMARY KEY, text TEXT NOT NULL);
       INSERT INTO letters VALUES('secret-letter-1', 'C3_PRIVATE_LETTER_SECRET');
     `);
-    f.db.prepare('INSERT INTO intentions VALUES(?,?,?,?,1,1,?)')
+    f.db.prepare('INSERT INTO intentions(intentId,personaId,permissionVersion,text,revision,active,receiptId) VALUES(?,?,?,?,1,1,?)')
       .run('intent-secret', 'pa', 1, 'HIDDEN_INTENT_SECRET', 'r-int');
     f.db.prepare('INSERT INTO calendars VALUES(?,?,1)').run('pa', 'plan-secret');
     f.db.prepare('INSERT INTO appointments VALUES(?,?,?,?,?,?,?,?,?,?,1,1)')

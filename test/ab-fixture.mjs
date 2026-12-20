@@ -17,15 +17,21 @@ const settings=(id,more)=>({id,budget:1,leisure:0,limit:60,sharing:false,thinkin
 function setup(t,options={}) {
   const dir=mkdtempSync(join(tmpdir(),'ema7-test-')),headers={'content-type':'application/json'};
   let ms=Date.UTC(2026,10,7),allowed=true;
-  const reply=[],requests=[],routes=[];
-  const args={sdk,file:join(dir,'town.sqlite'),projectId:'demo',world,card,clock:()=>ms,automatic:false,
+  const reply=[],requests=[],routes=[],outputs=[];
+  // Capture the SDK return independently of a subsequent inference request.
+  const observedSDK={...sdk,toolCallOutput(args){
+    const event=sdk.toolCallOutput(args);
+    outputs.push(structuredClone(event));
+    return event;
+  }};
+  const args={sdk:observedSDK,file:join(dir,'town.sqlite'),projectId:'demo',world,card,clock:()=>ms,automatic:false,
     authorized:()=>allowed,async generate({wire,permit,model}) {
       routes.push(model?.id);
       assert.equal(permit(Buffer.byteLength(wire)),true);
       const input=JSON.parse(wire);requests.push(input);
       const fn=reply.shift();
       const value=fn?await fn(input):sdk.assistantText('收到啦。');
-      return {inputUnits:1000,outputUnits:52,value:[value]};
+      return {inputUnits:1000,outputUnits:52,value:Array.isArray(value)?value:[value]};
     },...options};
   if (options.bili) args.adapters={bilibili:companionBilibili({worldInstanceId:'seaside-town-1',folder:dir,now:args.clock,...options.bili})};
   let api=openTown(args);
@@ -48,6 +54,6 @@ function setup(t,options={}) {
     api=openTown(args);
   };
   t.after(async()=>{await api.close();db.close();rmSync(dir,{recursive:true,force:true});});
-  return {dir,routes,handle:req=>api.handle(req),gateway:(...a)=>api.gateway(...a),one,state,send,add,say,wait,pulse,requests,reply,args,call,restart,db,authorize:v=>{allowed=v;}};
+  return {dir,routes,outputs,handle:req=>api.handle(req),gateway:(...a)=>api.gateway(...a),one,state,send,add,say,wait,pulse,requests,reply,args,call,restart,db,authorize:v=>{allowed=v;}};
 }
 export {setup,tool,settings,data,result,world,card,sdk,create};

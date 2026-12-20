@@ -9,14 +9,14 @@ import {setup,settings,tool,sdk,data,result} from './ab-fixture.mjs';
 const writers={
   cleanup:'cleanup_failures',
   'town-upgrade':'town_feature_upgrades',
-  cognition:'cognition_continuity life_habit_controls cognition_history intent_scope intentions relationship_evidence',
+  cognition:'cognition_successors cognition_continuity life_habit_controls cognition_history intent_scope intentions relationship_evidence',
   core:'native_calls social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
   delivery:'delivery_claim delivery_filter experiences fact_scope facts inbox outbox',
   gate:'gate_attempt gate_control gate_handoff gate_model',
   'personal-goals':'commitments commitment_actions commitment_effects personal_interpretations',
   'life-opportunities':'life_dispatch life_opportunities life_opportunity_sources life_body_observations life_opportunity_outcomes',
   'plan-routes':'plan_route_observations plan_route_legs',
-  material:'mat_choices mat_body_dimension_registry mat_body_dimensions mat_body_place_history mat_place_temperatures mat_activities mat_blackouts mat_bodies mat_cursors mat_effects mat_environment mat_grants mat_items mat_lights mat_pages world_items',
+  material:'mat_activity_carries mat_body_rule_state mat_focus_targets mat_choices mat_body_dimension_registry mat_body_dimensions mat_body_place_history mat_place_temperatures mat_activities mat_blackouts mat_bodies mat_cursors mat_effects mat_environment mat_grants mat_items mat_lights mat_pages world_items',
   'plan-schedule':'schedule_index reminder_cursor due_dispatch reconsider reminder_attempts',
   planning:'appointments calendars plan_authority plan_outcomes plan_receipts',
   runtime:'tool_migrations turn_tool_sets consumption people scope_proof stimuli turns wake_scope',
@@ -34,13 +34,13 @@ const writers={
   'town-growth':'town_notes',
   'town-identity':'town_baselines town_people town_sessions town_training',
   'town-models':'town_model_preferences',
-  'town-room':'town_drafts town_inputs town_messages town_moments town_rate town_readings town_tools',
+  'town-room':'town_action_views town_drafts town_inputs town_messages town_moments town_rate town_readings town_tools',
   'town-world':'town_public_sound',
   town:'town_commands town_revision',
   'world-agent':'environment_advance environment_effects world_agent_seed world_agent_streams world_expiry_cursor world_expiry_failures world_opportunities world_proposals world_sources',
   'world-management':'town_arrivals town_builds world_actors world_edges world_items world_places',
-  'object-rules':'world_objects object_origins object_portions object_occupancy',
-  world:'world_observations world_stage_grants world_actors world_calls world_edges world_effects world_items world_places world_seed',
+  'object-rules':'world_objects object_origins object_portions object_occupancy world_facilities facility_occupancy world_plant_states',
+  world:'world_sights world_sight_vias world_observations world_stage_grants world_actors world_calls world_edges world_effects world_items world_places world_seed',
 };
 const owns=(module,table)=>writers[module]?.split(' ').includes(table);
 test('G04 static owner ledger covers live, fixture and isolated restore writers',()=>{

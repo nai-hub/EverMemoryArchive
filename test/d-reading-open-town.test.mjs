@@ -84,7 +84,7 @@ async function idleReadThenCancel(f, id, title) {
     return tool('controlActivity', { activityRef: started.activityRef, operation: 'cancel' });
   });
   assert.equal(await f.pulse(), 'completed', 'idle read/cancel');
-  const cancelled = result(f.requests.at(-1));
+  const cancelled = result({messages:f.outputs});
   assert.equal(cancelled.status, 'committed');
   assert.equal(cancelled.activity.reasonCode, 'REQUESTED');
   return cancelled;
@@ -278,7 +278,7 @@ test('G17/G13 openTown: two voluntary contexts, active counterexample, limited b
   });
   assert.equal(await f.pulse(), 'completed');
   assert.equal(f.one('SELECT count(*) n FROM town_channel_outbox').n, 0);
-  assert.equal(f.requests.length, 26, '11 ordinary tool rounds, one two-tool turn and one text turn');
+  assert.equal(f.requests.length, 26, '11 ordinary tool rounds, one two-tool idle turn with remaining tool capacity and one text turn');
 });
 
 for (const count of [63, 64])

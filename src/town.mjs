@@ -3,8 +3,8 @@ import {turnControl,currentQueuedTurn} from './turn-control.mjs';
 import {randomUUID} from 'node:crypto';
 import {openCore} from './core.mjs';
 import {openStore} from './store.mjs';
-import {penguinPolicy} from './gate.mjs';
-import {digest,id} from './runtime.mjs';
+import {penguinPolicy,createPenguinPolicy,callLimitsOf} from './gate.mjs';
+import {digest,id,containsToolProtocol} from './runtime.mjs';
 import {companionQQ} from './town-qq.mjs';
 import {budgetFields} from './town-budget.mjs';
 import {channelAdmin} from './town-admin.mjs';
@@ -12,12 +12,13 @@ import {isChat} from './town-models.mjs';
 import {townWorld} from './town-world.mjs';
 import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
-import {applyTownUpgrade} from './town-upgrade.mjs';
+import {lifeCatalogVersion,sceneCatalogVersion} from './tool-catalog.mjs';
+import {applyTownUpgrade,applyM2M3Upgrade} from './town-upgrade.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
   profile:['id','name','address','avatar'],session:['id'],message:['room','text','mention'],
-  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[]};
+  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],restock:[]};
 const allowQQGroups=false;
 const seconds=t=>Math.floor(t/1000);
 const reply=(status,body)=>({status,headers:{'cache-control':'no-store, private'},body});
@@ -28,15 +29,18 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,clock=Date.now,worldClock,automatic=true,budgetMode='observe',adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
   const observeOnly=budgetMode==='observe';
   requireThat(typeof authorized==='function' && ['owner','member','guest','ops'].includes(viewer));
   requireThat(worldClock===undefined || (!automatic && typeof worldClock==='function'));
+  const policy=callLimits!==undefined?createPenguinPolicy(callLimits):penguinPolicy;
+  const activeLimits=callLimitsOf(policy);
   const store=openStore({file,projectId,worldInstanceId,clock});
   const {db,now}=store;
+  const recoveryScope=digest(['world-receipt-v1',projectId,worldInstanceId,store.databaseId,viewer]);
   const tx=fn=>db.isTransaction?fn(db):store.tx(fn);
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   const tick=()=>one('SELECT tick FROM world_clock').tick;
@@ -62,7 +66,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
   }
   function finish(c,result) {
     if (channels.owns(c.turnId)) {
-      if (result.outcome==='completed' && result.reply) channels.reply(c,result.reply);
+      if (result.outcome==='completed' && result.reply && !containsToolProtocol(result.reply)) channels.reply(c,result.reply);
     } else room.finish(c,result);
   }
   let boot;
@@ -73,16 +77,16 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     store.tx(()=>{
       cleanup=cleanupLedger(db);
       const shared={db,tx,now,worldInstanceId,cleanup};
-      const conversation=Object.fromEntries(['privateLetter','supports','definitions','execute','valid','lookup','browse'].map(key=>[key,(...args)=>room.port[key](...args)]));
-      core=openCore({store:{...store,tx},projectId,worldInstanceId,policy:penguinPolicy,authority,onFinish:finish,selectModel:c=>models.select(c),
-        conversation,spendingLimits:c=>identity.budgets.limits(c),recordQuote:(...args)=>identity.budgets.quote(...args),admit:(...args)=>identity.admit(...args),accepted:c=>channels.owns(c.turnId)?core.received(c,channels.resolve(c).text):room.seen(c)});
+      const conversation=Object.fromEntries(['freezeAction','privateLetter','supports','definitions','execute','valid','lookup','browse'].map(key=>[key,(...args)=>room.port[key](...args)]));
+      core=openCore({store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,selectModel:c=>models.select(c),
+        conversation,spendingLimits:(c,bucket)=>identity.budgets.limits(c,bucket),recordQuote:(...args)=>identity.budgets.quote(...args),admit:(...args)=>identity.admit(...args),accepted:c=>channels.owns(c.turnId)?core.received(c,channels.resolve(c).text):room.seen(c)});
       db.exec(`CREATE TABLE IF NOT EXISTS town_commands(requestId TEXT PRIMARY KEY,digest TEXT NOT NULL,version INTEGER NOT NULL,
         kind TEXT NOT NULL,receipt TEXT UNIQUE NOT NULL,result TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS town_revision(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL) STRICT;
         INSERT OR IGNORE INTO town_revision VALUES(1,0)`);
       turns=turnControl(db,cleanup);
-      geography=townWorld(shared);
-      identity=townIdentity({...shared,observeOnly,core,geography,turns,entries,cards});
+      geography=townWorld({...shared,bodyRule});
+      identity=townIdentity({...shared,observeOnly,callLimits:activeLimits,catalogVersion,core,geography,turns,entries,cards});
       models=identity.models;
       if (connections) admin=channelAdmin(db,requireThat);
       if (companion?.access && viewer==='owner') {
@@ -91,7 +95,9 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         },content:e=>{
           requireThat(room.grant({...e,phase:'send'}) && one(`SELECT 1 FROM town_channel_outbox WHERE deliveryKey=? AND
             status='SENDING' AND claimed=1 AND operation='share' AND json_extract(envelope,'$.contentRef')=?`,e.deliveryKey,e.contentRef),'FORBIDDEN');
-          return one('SELECT body FROM town_drafts WHERE content=? AND turnId=? AND author=?',e.contentRef,e.turnId,e.personaId)?.body;
+          const body=one('SELECT body FROM town_drafts WHERE content=? AND turnId=? AND author=?',e.contentRef,e.turnId,e.personaId)?.body;
+          requireThat(!containsToolProtocol(body),'FORBIDDEN');
+          return body;
         }});
         adapters={...adapters,qq};
       }
@@ -104,13 +110,14 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         CREATE TRIGGER IF NOT EXISTS town_connection_version AFTER UPDATE OF status ON town_channel_links
         WHEN OLD.action IS NOT NULL AND NEW.action IS NULL
         BEGIN UPDATE town_revision SET version=version+1; END;`);
-      room=townRoom({...shared,core,turns,identity,channels,active,available,changed:()=>bumpVersion()});
+      room=townRoom({...shared,clock,core,turns,geography,identity,channels,active,available,callLimits:activeLimits,changed:()=>bumpVersion()});
       if (!one('SELECT 1 FROM world_seed')) {
         requireThat(!one('SELECT 1 FROM people') && !one('SELECT 1 FROM town_commands'),'NEEDS_ATTENTION');
         core.advance(worldClock ? worldClock() : seconds(now()));
         core.seed({...world,actors:[]});
       }
       if (upgradeApproval) applyTownUpgrade({db,core,world,projectId,worldInstanceId,approval:upgradeApproval,ms:boot});
+      if (m2m3Approval) applyM2M3Upgrade({db,core,world,projectId,worldInstanceId,approval:m2m3Approval,cutover:m2m3Cutover,ms:boot,authorizeTools:true});
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });
@@ -157,7 +164,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     const histories=[pub,...people.map(p=>room.history(p.session))];
     const shared=identity.budgets.shared(ms);
     if (admin) base.channelAdmin=admin.status();
-    return {...base,budgetMode,growthVersion:growthVersion(),people,shared,cards:cards.map(t=>({...t,templateRef:digest(t)})),models:models.view(),card:{name:card.name,profile:card.summary},world:map,
+    return {...base,recoveryScope,budgetMode,growthVersion:growthVersion(),people,shared,cards:cards.map(t=>({...t,templateRef:digest(t)})),models:models.view(),card:{name:card.name,profile:card.summary},world:map,
       messages:histories.flatMap(h=>h.messages).sort((a,b)=>a.seq-b.seq),
       ...room.feed(),moreMessages:histories.some(h=>h.more)};
   }
@@ -194,6 +201,9 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       case 'create': case 'profile': identity.save(path,b,receiptId);break;
       case 'session': identity.session(b.id);break;
       case 'message': room.message(b);break;
+      case 'restock':
+        requireThat(!!one('SELECT 1 FROM town_people'));
+        result={restocked:geography.restock(b)};break;
       case 'build':
         requireThat(text(b.name,32) && (b.pages===undefined || Array.isArray(b.pages) && b.pages.length<=20 && b.pages.every(x=>text(x,500))) &&
           (b.portions===undefined || b.portions<=100) && !!one('SELECT 1 FROM town_people'));
@@ -272,6 +282,18 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           return reply(200,{...tx(state),...result});
         } finally {proof.dispose();}
       }
+      if (op==='receipt') {
+        requireThat(viewer==='owner','FORBIDDEN');
+        requireThat(exact(b,['requestId']) && typeof b.requestId==='string' && /^[\w-]{8,64}$/.test(b.requestId));
+        const data=tx(()=>{
+          requireThat(active(),'FORBIDDEN');
+          const row=one('SELECT * FROM town_commands WHERE requestId=?',b.requestId);
+          if (!row) return {found:false,requestId:b.requestId,...state()};
+          return {found:true,requestId:row.requestId,kind:row.kind,digest:row.digest,committedVersion:row.version,receiptId:row.receipt,...(row.kind==='restock' && {restocked:JSON.parse(row.result).restocked}),...state()};
+        });
+        requireThat(active(),'FORBIDDEN');
+        return reply(200,data);
+      }
       if (op==='export') {
         requireThat(viewer==='owner','FORBIDDEN');
         requireThat(exact(b,['version']) && Number.isSafeInteger(b.version));
@@ -295,7 +317,13 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       const {fresh,...result}=tx(()=>{requireThat(active(),'FORBIDDEN');return mutate(op,b);});
       if (automatic && fresh && ['message','channel'].includes(op)) setImmediate(()=>pulse(false));
       requireThat(active(),'FORBIDDEN');
-      return reply(200,op==='train'?result:{...tx(state),...result});
+      if (op==='train') return reply(200,result);
+      // The write has already committed. A projection failure is not a
+      // definitive rejection; the client must retain its original key.
+      let snapshot;
+      try { snapshot=tx(state); } catch { return reply(503,{error:'NEEDS_ATTENTION'}); }
+      requireThat(active(),'FORBIDDEN');
+      return reply(200,{...snapshot,...result});
     } catch(e) {
       const error=Object.hasOwn(statuses,e.message)?e.message:'NEEDS_ATTENTION';
       return reply(statuses[error],{error});

@@ -1,4 +1,5 @@
-import { digest, id } from './runtime.mjs';
+import { digest, id, previewPolicy } from './runtime.mjs';
+import { currentPolicy, lifeCatalogVersion, sceneCatalogVersion, sceneTownTools } from './tool-catalog.mjs';
 import { visibleDimensions } from './body-dimensions.mjs';
 
 // P03/P08, I08 -> I03/I06. Only the trusted memory consumer may ingest.
@@ -34,6 +35,13 @@ function names(list) {
   return list.map(o => o.name);
 }
 
+function appearance(d) {
+  requireEvidence(object(d) && text(d.name) && text(d.posture) &&
+    (d.wakefulness === undefined || ['preparing','asleep','awake'].includes(d.wakefulness)));
+  return {name:d.name,posture:d.posture,...(d.wakefulness && {wakefulness:d.wakefulness}),
+    ...(d.ambiguous === true && {ambiguous:true})};
+}
+
 // Assertions concern the local view (including an empty view), never a
 // global object identity, destination or cause inferred from a missing item.
 function perception(d, at, evidence) {
@@ -50,6 +58,10 @@ function perception(d, at, evidence) {
     const items = names(d.items);
     const result = {category:'direct', description:{...base, place:d.place.name, items,
       inventory:names(d.inventory), destinations:names(d.destinations)}};
+    if (d.actors !== undefined) {
+      requireEvidence(Array.isArray(d.actors) && d.actors.length <= 64);
+      result.description.actors = d.actors.map(appearance);
+    }
     if (!evidence.ambiguous && !evidence.partial) result.claim = {subject:d.place.name,
       attribute:'visibleItems', value:items.toSorted(), scopeKey:evidence.scopeKey};
     return result;
@@ -58,8 +70,7 @@ function perception(d, at, evidence) {
   const description = {...base, kind:d.kind, name:d.name};
   if (d.kind === 'place') return {category:'direct', description};
   if (d.kind === 'actor') {
-    requireEvidence(text(d.posture));
-    return {category:'direct', description:{...description, posture:d.posture}};
+    return {category:'direct', description:{...description,...appearance(d),...(text(d.place) && {place:d.place})}};
   }
   requireEvidence(typeof d.held === 'boolean');
   const result = {category:'direct', description:{...description, held:d.held}};
@@ -286,14 +297,18 @@ function assertion(row, latest) {
   return latest?.disputed ? {...result,state:'disputed'} : result;
 }
 
+function actorMatches(actor,query) {
+  return [actor.name,actor.posture,actor.wakefulness].some(s => s && normalize(s).includes(query));
+}
+
 // Restrict a returned view without implying the omitted part was empty.
 function fragment(row,query) {
   const {source,category,occurredAt,observedAt,learnedAt,version} = row;
   const description = {...row.description};
-  for (const k of ['items','inventory','destinations']) {
+  for (const k of ['items','inventory','destinations','actors']) {
     if (description[k]?.length > 4) {
       const values = description[k];
-      const index = query ? values.findIndex(s => normalize(s).includes(query)) : -1;
+      const index = query ? values.findIndex(s => k === 'actors' ? actorMatches(s,query) : normalize(s).includes(query)) : -1;
       description[k] = index < 4 ? values.slice(0,4) : [...values.slice(0,3),values[index]];
       description.partial = true;
     }
@@ -309,7 +324,11 @@ const DEFAULT_DECAY = Object.freeze({ version: 1, halfLifeSec: 7 * 86400, minWei
 // Only the local operator's one-time upgrade grants a read-through. No
 // historical row is relabelled, duplicated, or used to authorize an action.
 export function carryMemories(db,{personaId,permissionVersion,runtimeGeneration,previewDigest},previous,current,previousPublic,currentPublic) {
-  if (!db.isTransaction || db.prepare(`INSERT INTO cognition_continuity VALUES(?,?,?,?,?,?,?,?,?)`)
+  // Keep the first approved link intact. Older engines key that table by actor.
+  const sql=db.prepare('SELECT 1 FROM cognition_continuity WHERE personaId=?').get(personaId)
+    ? 'INSERT INTO cognition_successors VALUES(?,?,?,?,?,?,?,?,?)'
+    : 'INSERT INTO cognition_continuity VALUES(?,?,?,?,?,?,?,?,?)';
+  if (!db.isTransaction || db.prepare(sql)
     .run(personaId,permissionVersion+1,runtimeGeneration+1,permissionVersion,previous,current,previousPublic,currentPublic,previewDigest).changes!==1)
     throw Error('CONTINUITY_CONFLICT');
 }
@@ -328,6 +347,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     CREATE TABLE IF NOT EXISTS cognition_continuity(personaId TEXT PRIMARY KEY,permissionVersion INTEGER NOT NULL,
       runtimeGeneration INTEGER NOT NULL,previousPermission INTEGER NOT NULL,previousSession TEXT NOT NULL,
       currentSession TEXT NOT NULL,previousPublic TEXT NOT NULL,currentPublic TEXT NOT NULL,approvedDigest TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS cognition_successors(personaId TEXT NOT NULL,permissionVersion INTEGER NOT NULL,
+      runtimeGeneration INTEGER NOT NULL,previousPermission INTEGER NOT NULL,previousSession TEXT NOT NULL,
+      currentSession TEXT NOT NULL,previousPublic TEXT NOT NULL,currentPublic TEXT NOT NULL,approvedDigest TEXT NOT NULL,
+      PRIMARY KEY(personaId,permissionVersion)) STRICT;
     CREATE INDEX IF NOT EXISTS cognition_read_pages ON cognition_history(
       worldInstanceId,personaId,permissionVersion,session,version DESC)
       WHERE source IN ('activity.progressed','activity.paused','activity.ended')
@@ -429,6 +452,14 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     }
     const observation = observationEvidence(e,d);
     const projection = project(source,d,occurredAt,observation);
+    // The positional comparison keys must describe the exact actors and order
+    // actually returned. Compare allowlisted projections, since I08 drops refs.
+    if (observation && (d.actors || d.kind === 'actor') &&
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_calls'").get()) {
+      const receipt = db.prepare('SELECT response FROM world_calls WHERE receipt_id=?').get(eventId);
+      const original = receipt && JSON.parse(receipt.response).visible;
+      requireEvidence(original?.version === d.version && digest(perception(original,occurredAt,observation)) === digest(projection));
+    }
     const {topic,choice,context} = projection.description;
     const learnedAt = now();
     requireEvidence(time(learnedAt));
@@ -521,6 +552,37 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
     return {observedAt:last.observedAt,disputed:first.claimValue !== last.claimValue};
   }
 
+  // One scene may contain several independent observations. Its item claim
+  // cannot revise a person, and an omitted person supplies no contrary evidence.
+  // Compare only the same bounded, authorized history as lexical recall.
+  function actorViews(params) {
+    const keys = new Map(), latest = new Map();
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_calls'").get()) {
+      const rows = db.prepare(`SELECT h.version,h.observedAt,h.projection,json_extract(w.origin,'$.actorScopes') scopes
+        FROM (SELECT version,eventId,source,observedAt,projection FROM cognition_history
+          WHERE ${scope} ORDER BY version DESC LIMIT ?) h JOIN world_calls w ON w.receipt_id=h.eventId
+        WHERE h.source='perception.local' AND h.observedAt IS NOT NULL AND scopes IS NOT NULL`).all(...params,policy.window);
+      for (const row of rows) {
+        const {description:d} = JSON.parse(row.projection);
+        const actors = d.kind === 'actor' ? [d] : d.actors;
+        const scopes = JSON.parse(row.scopes);
+        if (d.partial || d.visibility === 'limited' || !actors || actors.length !== scopes.length) continue;
+        keys.set(row.version,scopes);
+        actors.forEach(({wakefulness,ambiguous},i) => {
+          const key = scopes[i], prior = latest.get(key);
+          if (!key || ambiguous || !wakefulness) return;
+          if (!prior || row.observedAt > prior.observedAt) latest.set(key,{observedAt:row.observedAt,wakefulness});
+          else if (row.observedAt === prior.observedAt && wakefulness !== prior.wakefulness) prior.disputed = true;
+        });
+      }
+    }
+    return (row,actor,i) => {
+      const view = latest.get(keys.get(row.version)?.[i]);
+      if (!view || !actor.wakefulness || actor.ambiguous) return {state:'historical'};
+      return assertion({observedAt:row.observedAt,claim:{subject:actor.name,attribute:'wakefulness'}},view);
+    };
+  }
+
   function readable(c, purpose) {
     return c?.worldInstanceId === worldInstanceId && id(c.turnId) && authorized(c) &&
       (c.purpose === undefined || c.purpose === 'memory' || c.purpose === purpose);
@@ -558,9 +620,17 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
       }
     }
     const results = [], topics = new Set();
+    let actorAssertion;
     for (const row of rows) {
-      if (query && !Object.values(row.description).flat().some(s => typeof s === 'string' && normalize(s).includes(query))) continue;
+      const d = row.description;
+      if (query && !Object.values(d).flat().some(s => typeof s === 'string' && normalize(s).includes(query)) &&
+          !d.actors?.some(a => actorMatches(a,query))) continue;
       row.assertion = assertion(row,latestView(params,row.claimKey));
+      if (row.source === 'perception.local' && (d.kind === 'actor' || d.actors?.length)) {
+        actorAssertion ??= actorViews(params);
+        if (d.kind === 'actor') row.assertion = actorAssertion(row,d,0);
+        else d.actors.forEach((a,i) => { a.assertion = actorAssertion(row,a,i); });
+      }
       const item = fragment(row,query);
       const {topic} = row.description;
       if (topic && !topics.has(topic)) {
@@ -577,18 +647,24 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
   function read(c, query, purpose) {
     if (!readable(c,purpose)) return [];
     const scopes=readScopes(c);
-    const prior=c.lifeV2 && db.prepare(`SELECT * FROM cognition_continuity WHERE personaId=? AND permissionVersion=?
-      AND runtimeGeneration=?`).get(c.personaId,c.permissionVersion,c.runtimeGeneration);
+    const link=db.prepare(`SELECT * FROM cognition_successors WHERE personaId=? AND permissionVersion=? AND runtimeGeneration=?
+      UNION ALL SELECT * FROM cognition_continuity WHERE personaId=? AND permissionVersion=? AND runtimeGeneration=?`);
     return scopes.flatMap(({key,lifeOnly})=>{
       const current=readScope(c,key,query,purpose,lifeOnly);
-      if (!prior || current.length>=policy[purpose]) return current;
-      // Resolve only the same local room. Never transfer a public observation
-      // to private chat, a private letter to public chat, or a platform binding.
-      const previousKey=!key ? '' : c.privateLifeRecall && key===prior.currentSession ? prior.previousSession
-        : !c.privateLifeRecall && key===prior.currentPublic ? prior.previousPublic : null;
-      if (previousKey===null) return current;
-      const previous=readScope({...c,permissionVersion:prior.previousPermission},previousKey,query,purpose,lifeOnly);
-      return current.concat(previous.slice(0,policy[purpose]-current.length));
+      // At most the two reviewed transitions (v1→v2→v3). A gap or a room
+      // change stops the chain. Platform and unrelated room keys never match.
+      let version=c.permissionVersion, generation=c.runtimeGeneration;
+      for(let hop=0;c.lifeV2 && hop<2 && current.length<policy[purpose];hop++) {
+        const args=[c.personaId,version,generation], prior=link.get(...args,...args);
+        if (!prior || prior.previousPermission!==version-1) break;
+        key=!key ? '' : c.privateLifeRecall && key===prior.currentSession ? prior.previousSession
+          : !c.privateLifeRecall && key===prior.currentPublic ? prior.previousPublic : null;
+        if (key===null) break;
+        version--;generation--;
+        const previous=readScope({...c,permissionVersion:version,runtimeGeneration:generation},key,query,purpose,lifeOnly);
+        current.push(...previous.slice(0,policy[purpose]-current.length));
+      }
+      return current;
     });
   }
   // I05 lease, call and tool checks belong to the host. Keep identity checks
@@ -920,6 +996,108 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer})
   return Object.freeze({ingest,context,recall,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView});
 }
 
+// I05/I06: only a v2 create in solitude may cross this specific host grant.
+// Neither the original receipt nor its audiences acquire the new authority.
+function checkSolo(ok) {
+  if (!ok) throw Error('UPGRADE_CONFLICT');
+}
+
+function soloProof(db, intent, {runtimeGeneration,previewDigest,previousTools}) {
+  const get=(sql,...args)=>db.prepare(sql).get(...args);
+  const {intentId,personaId,permissionVersion,revision,receiptId}=intent;
+  const scope=get('SELECT * FROM intent_scope WHERE intentId=?',intentId);
+  checkSolo(id(intentId) && id(personaId) && id(receiptId) && text(intent.text) &&
+    intent.active===1 && revision===1 && intent.scope==='session' && scope?.sessionId==='' &&
+    intent.reconsiderAt===null && intent.expiresAt===null && intent.targetKind===null &&
+    intent.targetId===null && intent.targetLabel===null && intent.sourceEventId===null);
+
+  const fact=get('SELECT * FROM facts WHERE streamId=? AND streamSeq=1',intentId);
+  checkSolo(fact?.kind==='intent.changed' && fact.schemaVersion===1 && fact.receiptId===receiptId &&
+    time(fact.occurredAt) && !get('SELECT 1 FROM facts WHERE streamId=? AND streamSeq<>1 LIMIT 1',intentId));
+  const {eventId,turnId,rootEventId}=fact;
+  const audience=get('SELECT * FROM fact_scope WHERE eventId=?',eventId);
+  const turn=get('SELECT * FROM turns WHERE turnId=?',turnId);
+  checkSolo(audience?.sessionId==='' && audience.bindingVersion===0 && turn?.personaId===personaId &&
+    turn.rootEventId===rootEventId && ['completed','silent'].includes(turn.state));
+  const wake=get('SELECT * FROM wake_scope WHERE wakeId=?',turn.wakeId);
+  const seal=get('SELECT proof FROM scope_proof WHERE wakeId=?',turn.wakeId);
+  const stimulus=get('SELECT * FROM stimuli WHERE wakeId=?',turn.wakeId);
+  checkSolo(wake?.sessionId===null && wake.bindingVersion===null && wake.reminderId===null &&
+    seal?.proof===digest(wake) && stimulus?.personaId===personaId && stimulus.confirmed===1 &&
+    stimulus.parentTaskRef===turn.parentTaskRef && stimulus.permissionVersion===permissionVersion &&
+    stimulus.runtimeGeneration===runtimeGeneration);
+  // A private ingress cannot become a solo wake by clearing just its scope.
+  const signal={personaId,contentRef:stimulus.contentRef,deadline:stimulus.deadline,
+    parentTaskRef:stimulus.parentTaskRef,route:null};
+  checkSolo(stimulus.payloadDigest===digest(signal) || stimulus.payloadDigest===digest({...signal,worldCausal:true}));
+
+  const call=get('SELECT * FROM world_calls WHERE receipt_id=?',receiptId);
+  let origin,response;
+  try { origin=JSON.parse(call.origin); response=JSON.parse(call.response); }
+  catch { throw Error('UPGRADE_CONFLICT'); }
+  const {callId,attemptId}=origin??{};
+  const worldInstanceId='seaside-town-1', name='rememberIntent';
+  const payload=digest([name,{operation:'create',text:intent.text}]);
+  checkSolo(id(callId) && id(attemptId) && digest(origin)===digest({worldInstanceId,personaId,turnId,
+    rootEventId,callId,name,runtimeGeneration,permissionVersion,attemptId}) &&
+    call.business_key===digest([worldInstanceId,personaId,turnId,callId]) && call.payload_digest===payload &&
+    call.scope===digest([worldInstanceId,personaId,turnId,runtimeGeneration,permissionVersion,
+      turn.leaseId,rootEventId,turn.expiresAt]));
+  const native=get('SELECT * FROM native_calls WHERE turnId=? AND callId=?',turnId,callId);
+  const visible=response?.visible;
+  checkSolo(native?.state==='returned' && native.receiptId===receiptId && native.attemptId===attemptId &&
+    native.digest===payload && response?.receiptId===receiptId && response.callId===callId &&
+    response.businessKey===call.business_key && response.payloadDigest===payload && response.outcome==='committed' &&
+    digest(response.eventIds??null)===digest([eventId]) && visible?.status==='committed' &&
+    visible.operation==='create' && visible.state==='active' && visible.text===intent.text);
+  return digest({intent,scope,fact,audience,turn,wake,seal,stimulus,call,native,previewDigest,previousTools});
+}
+
+export function previewSoloIntentions(db,actors) {
+  checkSolo(db.isTransaction && Array.isArray(actors) && actors.length<=16);
+  // Match the I03 retained window per actor. SELECT * also permits an empty
+  // old table before personalIntentions.migrate() has added the v3 columns.
+  const rows=db.prepare('SELECT * FROM intentions WHERE active<>0 ORDER BY intentId LIMIT ?').all(actors.length*32+1);
+  checkSolo(rows.length<=actors.length*32);
+  if (!rows.length) return [];
+  const store=db.prepare('SELECT project_id projectId,world_instance_id worldInstanceId FROM ema_store').get();
+  checkSolo(store?.worldInstanceId==='seaside-town-1');
+  const grants=new Map();
+  for (const a of actors) {
+    if (!a.previewDigest) continue;
+    const p=db.prepare('SELECT * FROM people WHERE personaId=?').get(a.personaId);
+    checkSolo(!grants.has(a.personaId) && a.enabled===1 && currentPolicy(p)?.catalogVersion===lifeCatalogVersion &&
+      p.toolCatalogDigest===a.catalog && p.permissionVersion===a.permissionVersion && p.runtimeGeneration===a.runtimeGeneration);
+    const plan=previewPolicy(store,p,p.permissionVersion,{tools:sceneTownTools,catalogVersion:sceneCatalogVersion});
+    checkSolo(plan.previewDigest===a.previewDigest && !plan.removed.length && plan.added.join(',')==='focus');
+    grants.set(a.personaId,{...a,previousTools:JSON.stringify(plan.currentTools),count:0});
+  }
+  return rows.map(intent=>{
+    const {intentId,personaId,permissionVersion,revision}=intent;
+    const grant=grants.get(personaId);
+    checkSolo(grant?.permissionVersion===permissionVersion && ++grant.count<=32);
+    return {intentId,personaId,permissionVersion,revision,proof:soloProof(db,intent,grant)};
+  });
+}
+
+export function carrySoloIntention(db,{intentId,personaId,permissionVersion,revision,proof}) {
+  checkSolo(db.isTransaction);
+  const p=db.prepare('SELECT * FROM people WHERE personaId=?').get(personaId);
+  const migration=db.prepare(`SELECT * FROM tool_migrations WHERE personaId=? AND permissionVersion=?
+    AND source='host'`).get(personaId,permissionVersion+1);
+  checkSolo(currentPolicy(p)?.catalogVersion===sceneCatalogVersion && migration &&
+    p.permissionVersion===migration.permissionVersion && p.runtimeGeneration===migration.runtimeGeneration &&
+    p.tools===migration.approvedTools && p.tools===JSON.stringify(sceneTownTools) &&
+    p.toolCatalogVersion===migration.catalogVersion &&
+    p.toolCatalogDigest===migration.catalogDigest);
+  const intent=db.prepare('SELECT * FROM intentions WHERE intentId=?').get(intentId);
+  checkSolo(intent?.personaId===personaId && intent.permissionVersion===permissionVersion && intent.revision===revision &&
+    proof===soloProof(db,intent,{...migration,runtimeGeneration:p.runtimeGeneration-1}));
+  checkSolo(db.prepare(`UPDATE intentions SET permissionVersion=permissionVersion+1
+    WHERE intentId=? AND personaId=? AND permissionVersion=? AND revision=? AND active=1 AND receiptId=?`)
+    .run(intentId,personaId,permissionVersion,revision,intent.receiptId).changes===1);
+}
+
 // I06. The caller supplies the current, already resolved temporary reference.
 // Save in the command transaction so a failed publication also rolls this back.
 export function personalIntentions(db) {
@@ -928,22 +1106,69 @@ export function personalIntentions(db) {
     text TEXT NOT NULL, revision INTEGER NOT NULL, active INTEGER NOT NULL, receiptId TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS intent_scope(intentId TEXT PRIMARY KEY REFERENCES intentions,sessionId TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS intent_owner ON intentions(personaId,active)`);
-  function save(c,{intentId,revision,keep,text,receiptId,operation}) {
-    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
-    if (operation==='create' && revision===1 && keep) {
-      db.prepare('INSERT INTO intentions VALUES(?,?,?,?,1,1,?)').run(intentId,c.personaId,c.permissionVersion,text,receiptId);
-      db.prepare('INSERT INTO intent_scope VALUES(?,?)').run(intentId,c.sessionId??'');
-      return;
-    }
-    const current=db.prepare('SELECT active FROM intentions WHERE intentId=?').get(intentId)?.active;
-    const allowed=keep ? ['revise',current===2?'resume':'suspend'] : ['withdraw'];
-    const next=!keep?0:operation==='revise'?current:operation==='suspend'?2:1;
-    if (![1,2].includes(current) || !allowed.includes(operation) || !db.prepare(`UPDATE intentions
-      SET text=coalesce(?,text),active=?,revision=?,receiptId=? WHERE intentId=? AND revision=? AND active=?
-      AND personaId=? AND permissionVersion=? AND EXISTS(SELECT 1 FROM intent_scope WHERE intentId=? AND sessionId=?)`)
-      .run(text??null,next,revision,receiptId,intentId,revision-1,current,c.personaId,c.permissionVersion,intentId,c.sessionId??'').changes) {
-      throw Error('STALE_VERSION');
+  const extraColumns = [
+    ["reconsiderAt", "INTEGER"],
+    ["expiresAt", "INTEGER"],
+    ["targetKind", "TEXT"],
+    ["targetId", "TEXT"],
+    ["targetLabel", "TEXT"],
+    ["sourceEventId", "TEXT"],
+    ["scope", "TEXT NOT NULL DEFAULT 'session'"],
+  ];
+  const cols = () => new Set(db.prepare("PRAGMA table_info(intentions)").all().map(r => r.name));
+  const hasExtended = () => cols().has("scope");
+  function migrate() {
+    const present = cols();
+    for (const [name, type] of extraColumns) {
+      if (!present.has(name)) db.exec(`ALTER TABLE intentions ADD COLUMN ${name} ${type}`);
     }
   }
-  return Object.freeze({save});
+  function save(c,{intentId,revision,keep,text,receiptId,operation,reconsiderAt,expiresAt,target,sourceEventId,scope}) {
+    if (!db.isTransaction) throw Error("TRANSACTION_REQUIRED");
+    const needsV3 = c?.lifeV3 === true || reconsiderAt !== undefined || expiresAt !== undefined ||
+      target !== undefined || sourceEventId !== undefined || scope !== undefined;
+    if (needsV3) migrate();
+    const extended = hasExtended();
+    if (operation==="create" && revision===1 && keep) {
+      if (extended) {
+        db.prepare(`INSERT INTO intentions(intentId,personaId,permissionVersion,text,revision,active,receiptId,
+          reconsiderAt,expiresAt,targetKind,targetId,targetLabel,sourceEventId,scope)
+          VALUES(?,?,?,?,1,1,?,?,?,?,?,?,?,?)`)
+          .run(intentId,c.personaId,c.permissionVersion,text,receiptId,
+            reconsiderAt??null,expiresAt??null,target?.targetKind??null,target?.targetId??null,target?.targetLabel??null,
+            sourceEventId??null,scope??"session");
+      } else {
+        db.prepare("INSERT INTO intentions VALUES(?,?,?,?,1,1,?)").run(intentId,c.personaId,c.permissionVersion,text,receiptId);
+      }
+      db.prepare("INSERT INTO intent_scope VALUES(?,?)").run(intentId,c.sessionId??"");
+      return;
+    }
+    const prior=db.prepare("SELECT * FROM intentions WHERE intentId=?").get(intentId);
+    const current=prior?.active;
+    const allowed=keep ? ["revise",current===2?"resume":"suspend"] : ["withdraw"];
+    const next=!keep?0:operation==="revise"?current:operation==="suspend"?2:1;
+    const isPersonal = extended && prior?.scope === "personal";
+    const scopeCheck = isPersonal
+      ? "EXISTS(SELECT 1 FROM intent_scope WHERE intentId=?)"
+      : "EXISTS(SELECT 1 FROM intent_scope WHERE intentId=? AND sessionId=?)";
+    const scopeArgs = isPersonal ? [intentId] : [intentId, c.sessionId??""];
+    if (![1,2].includes(current) || !allowed.includes(operation)) throw Error("STALE_VERSION");
+    const changed = extended && operation === "revise"
+      ? db.prepare(`UPDATE intentions SET text=coalesce(?,text),active=?,revision=?,receiptId=?,
+          reconsiderAt=?,expiresAt=?,targetKind=?,targetId=?,targetLabel=?,scope=?
+          WHERE intentId=? AND revision=? AND active=? AND personaId=? AND permissionVersion=? AND ${scopeCheck}`)
+          .run(text??null,next,revision,receiptId,
+            reconsiderAt!==undefined?reconsiderAt:(prior.reconsiderAt??null),
+            expiresAt!==undefined?expiresAt:(prior.expiresAt??null),
+            target?target.targetKind:(prior.targetKind??null),
+            target?target.targetId:(prior.targetId??null),
+            target?target.targetLabel:(prior.targetLabel??null),
+            scope??prior.scope??"session",
+            intentId,revision-1,current,c.personaId,c.permissionVersion,...scopeArgs).changes
+      : db.prepare(`UPDATE intentions SET text=coalesce(?,text),active=?,revision=?,receiptId=?
+          WHERE intentId=? AND revision=? AND active=? AND personaId=? AND permissionVersion=? AND ${scopeCheck}`)
+          .run(text??null,next,revision,receiptId,intentId,revision-1,current,c.personaId,c.permissionVersion,...scopeArgs).changes;
+    if (!changed) throw Error("STALE_VERSION");
+  }
+  return Object.freeze({save,migrate});
 }

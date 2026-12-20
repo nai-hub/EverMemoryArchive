@@ -1,9 +1,19 @@
 import {turnJobs} from './cleanup.mjs';
+import {penguinCallLimits,resolveCallLimits} from './gate.mjs';
 import {turnControl,currentQueuedTurn} from './turn-control.mjs';
 import { createHash, randomUUID as uid } from 'node:crypto';
-import {configuredToolPolicy,lifeCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
+import {configuredToolPolicy,lifeCatalogVersion,sceneCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
 
 export const id = s => typeof s === 'string' && /^[\w.:-]{1,128}$/u.test(s);
+
+// Detection only: never decode a request, extract arguments or rewrite prose.
+// Callers join assistant fragments first. Plain XML and terminology are data.
+export function containsToolProtocol(text) {
+  if (typeof text!=='string' || !text) return false;
+  const compact=text.normalize('NFKC').replace(/[\s\p{Cf}]/gu,'').replace(/\|{2,}/gu,'|');
+  return /<\/?\|DSML\||\|DSML\|\/?(?:function_calls?|tool_calls?|invoke|parameter|calls?>)|<\|tool[_▁]calls?[_▁](?:begin|end)\|>/iu.test(compact);
+}
+
 export function digest(value) {
   return createHash('sha256').update(JSON.stringify(value, (_,v) =>
     v && typeof v === 'object' && !Array.isArray(v)
@@ -15,10 +25,10 @@ export const sessionKey = route => digest([route.channelPluginId,route.accountRe
 
 // The I06 preflight and the authoritative I02 consumption use the same
 // descendant limits. A preflight never reserves a new turn or resets a root.
-export function canDeriveTurn(db,parent) {
-  return !!parent && parent.depth<3 &&
-    db.prepare('SELECT count(*) n FROM turns WHERE rootEventId=?').get(parent.rootEventId).n<5 &&
-    db.prepare('SELECT count(*) n FROM turns WHERE parentTaskRef=?').get(parent.turnId).n<2;
+export function canDeriveTurn(db,parent,limits=penguinCallLimits) {
+  return !!parent && parent.depth<limits.rootDepth &&
+    db.prepare('SELECT count(*) n FROM turns WHERE rootEventId=?').get(parent.rootEventId).n<limits.rootTasks &&
+    db.prepare('SELECT count(*) n FROM turns WHERE parentTaskRef=?').get(parent.turnId).n<limits.rootFanout;
 }
 
 export function previewPolicy({projectId,worldInstanceId},current,expected,{enabled=true,tools,catalogVersion}) {
@@ -34,7 +44,8 @@ export function previewPolicy({projectId,worldInstanceId},current,expected,{enab
 }
 
 // Trusted ingress only. A source is not an authorization to act.
-export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority}) {
+export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,callLimits=penguinCallLimits}) {
+  const limits=resolveCallLimits(callLimits);
   db.exec(`
     CREATE TABLE IF NOT EXISTS people(
       personaId TEXT PRIMARY KEY, profile TEXT NOT NULL, permissionVersion INTEGER NOT NULL,
@@ -101,9 +112,10 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     try {
       const current=person(personaId);
       if(!Array.isArray(policy?.tools)) throw Error('INVALID_POLICY');
-      if (current && (policy?.catalogVersion || policy?.tools?.some(name=>['open','close','use'].includes(name))) &&
+      if (current && (policy?.catalogVersion || policy?.tools?.some(name=>['open','close','use','focus'].includes(name))) &&
           (!current.toolCatalogVersion || !currentPolicy({...current,enabled:1}))) throw Error('CATALOG_VERSION_REQUIRED');
       if (policy.catalogVersion===lifeCatalogVersion && current?.toolCatalogVersion!==lifeCatalogVersion) throw Error('INVALID_POLICY');
+      if (policy.catalogVersion===sceneCatalogVersion && current?.toolCatalogVersion!==sceneCatalogVersion) throw Error('INVALID_POLICY');
       return applyPolicy(personaId,expected,policy);
     } catch (error) { if (error.message.startsWith('INVALID_') || error.message==='CATALOG_VERSION_REQUIRED') throw Error('INVALID_POLICY'); throw error; }
   }
@@ -111,7 +123,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     return previewPolicy({projectId,worldInstanceId},person(personaId),expected,policy);
   }
   function authorizeToolMigration(personaId,expected,{enabled=true,tools,catalogVersion,previewDigest}) {
-    if (![toolCatalogVersion,lifeCatalogVersion].includes(catalogVersion) || typeof previewDigest!=='string') throw Error('INVALID_POLICY');
+    if (![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion].includes(catalogVersion) || typeof previewDigest!=='string') throw Error('INVALID_POLICY');
     // This is a trusted host operation. No model or HTTP request can approve a migration.
     return write(()=>{
       const preview=previewToolMigration(personaId,expected,{enabled,tools,catalogVersion});
@@ -188,11 +200,11 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       const p = person(s.personaId);
       const time = now();
       const parent = s.parentTaskRef && turn(s.parentTaskRef);
-      const rootDeadline = parent?.rootDeadline ?? time + 600000;
+      const rootDeadline = parent?.rootDeadline ?? time + limits.rootMs;
       let outcome = 'queued';
       if (!p.enabled || p.permissionVersion !== s.permissionVersion || p.runtimeGeneration !== s.runtimeGeneration) outcome = 'FORBIDDEN';
       else if (!permitted(s) || Math.min(rootDeadline,s.deadline) <= time) outcome = 'EXPIRED';
-      else if (s.parentTaskRef && !canDeriveTurn(db,parent)) outcome = 'ROOT_LIMIT';
+      else if (s.parentTaskRef && !canDeriveTurn(db,parent,limits)) outcome = 'ROOT_LIMIT';
       const turnId = outcome === 'queued' ? uid() : null;
       if (turnId) run(`INSERT INTO turns(turnId,wakeId,rootEventId,parentTaskRef,depth,rootDeadline,traceId,state,personaId,expiresAt,leaseId,revision)
         VALUES(?,?,?,?,?,?,?,'queued',?,?,NULL,1)`,turnId,wakeId,parent?.rootEventId ?? wakeId,s.parentTaskRef,
@@ -252,7 +264,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     c.permissionVersion,c.runtimeGeneration,c.expiresAt,now());
   }
   function bindToolSet(c,snapshot) {
-    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
+    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
     return write(()=>{
       if (!authorize(c) || !validToolSet(person(c.personaId),snapshot)) return false;
       const summary=JSON.stringify(snapshot.summary);

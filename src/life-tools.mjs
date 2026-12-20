@@ -150,3 +150,41 @@ export function validV2(name,args) {
   if ((choice && commitmentRef) || (name==='say' && !args.targetRef) || (name==='changePlan' && args.operation==='cancel')) return false;
   return validArgs(name,base);
 }
+
+// ema-tools/3: scene observation focus and extended intention retention/timing.
+const v3IntentProps = {
+  ...extended.get('rememberIntent').properties,
+  reconsiderAt: int(0, Number.MAX_SAFE_INTEGER),
+  expiresAt: int(1, Number.MAX_SAFE_INTEGER),
+  targetRef: ref,
+  scope: action('session', 'personal'),
+};
+const v3Extended = new Map([
+  ['focus', object({targetRef: ref, duration})],
+  ['use', object({targetRef: ref, affordanceRef: ref, inputRefs: {type: 'array', items: ref, minItems: 0, maxItems: 1}}, ['targetRef', 'affordanceRef'])],
+  ['rememberIntent', object(v3IntentProps, ['operation'])],
+]);
+const v3Help = {
+  focus: 'Keep your attention on one currently visible target for duration world seconds.',
+  use: 'Use one visible declared affordance, with an authorized input reference when the affordance requires input.',
+  rememberIntent: `${extendedHelp.rememberIntent} Optional on create/revise: reconsiderAt (UTC world seconds >= 0), expiresAt (> 0 and > reconsiderAt), targetRef (current reachable target), scope (session: original scope only; personal: also in solitude, not other conversations).`,
+};
+export function lifeV3Definition(name) {
+  if (v3Extended.has(name)) return {name, description: v3Help[name], parameters: structuredClone(v3Extended.get(name))};
+  return lifeV2Definition(name);
+}
+export function validV3(name, args) {
+  if (name === 'focus') return conforms(args, v3Extended.get('focus'));
+  if (name === 'use') return conforms(args, v3Extended.get('use'));
+  if (validV2(name, args)) return true;
+  if (name !== 'rememberIntent' || !conforms(args, v3Extended.get('rememberIntent'))) return false;
+  if (args.operation !== 'create' && args.operation !== 'revise') return false;
+  if (args.operation === 'create' && ('intentRef' in args || !('text' in args))) return false;
+  if (args.operation === 'revise' && (!('intentRef' in args) || !('text' in args))) return false;
+  const allowed = new Set(args.operation === 'create'
+    ? ['operation', 'text', 'reconsiderAt', 'expiresAt', 'targetRef', 'scope']
+    : ['operation', 'intentRef', 'text', 'reconsiderAt', 'expiresAt', 'targetRef', 'scope']);
+  if (Object.keys(args).some(k => !allowed.has(k))) return false;
+  if (args.reconsiderAt !== undefined && args.expiresAt !== undefined && args.expiresAt <= args.reconsiderAt) return false;
+  return true;
+}

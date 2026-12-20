@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {digest,id as validId} from './runtime.mjs';
+import {digest,containsToolProtocol,id as validId} from './runtime.mjs';
 import {exact,requireThat,text} from './town-identity.mjs';
 
 import {kinds,progress,idleKinds} from './conversation-tools.mjs';
@@ -10,7 +10,7 @@ export function validNote(a) {
     (exact(a,['operation','page']) || exact(a,['operation','page','kind']) && kinds.includes(a.kind));
   if (a?.operation==='withdraw') return exact(a,['operation','noteRef']) && validId(a.noteRef);
   if (!['create','update'].includes(a?.operation) || !kinds.includes(a.kind) || !['self','owner'].includes(a.audience) ||
-      !text(a.title,64) || !text(a.text,1024)) return false;
+      !text(a.title,64) || !text(a.text,1024) || containsToolProtocol(a.title) || containsToolProtocol(a.text)) return false;
   const keys=['operation','kind','audience','title','text'];
   if (a.operation==='update') {
     if (!validId(a.noteRef)) return false;
@@ -65,7 +65,7 @@ export function townGrowth({db,now,active,changed}) {
       const rows=all(`SELECT noteRef,at,kind,audience,title,text,progress,dueAt FROM town_notes WHERE ${own}
         AND (? IS NULL OR kind=?) ORDER BY at DESC,rowid DESC LIMIT ? OFFSET ?`,
         ...scope,a.kind??null,a.kind??null,reviewSize+1,reviewSize*a.page);
-      return {status:'notes',entries:rows.slice(0,reviewSize),more:rows.length>reviewSize};
+      return {status:'notes',entries:rows.slice(0,reviewSize).filter(r=>!containsToolProtocol(r.title) && !containsToolProtocol(r.text)),more:rows.length>reviewSize};
     }
     const noteRef=randomUUID(),at=Math.floor(ms/1000);
     const old=a.operation==='create'?null:one(`SELECT noteId,kind,audience FROM town_notes WHERE ${own} AND noteRef=?`,...scope,a.noteRef);
@@ -148,7 +148,16 @@ export function townGrowth({db,now,active,changed}) {
     }
     const rows=streams.length?all(`${streams.join(' UNION ALL ')} ORDER BY at DESC,rank DESC,ord DESC LIMIT $limit OFFSET $before`,
       {...params,limit:pageSize+1,before}):[];
-    const items=rows.slice(0,pageSize).map(({at,title,text,source,rank,progress:state,dueAt,room,seq})=>({
+    // Quarantine historical assistant output at read time, not in the ledger.
+    // Preserve offsets and don't filter a user's own quoted protocol examples.
+    const items=rows.slice(0,pageSize).map(row=>{
+      const {rank,ord,title,text}=row;
+      const body=rank===3?one('SELECT text FROM town_messages WHERE seq=?',ord)?.text:text;
+      if (rank>=2 && (containsToolProtocol(body) || containsToolProtocol(title))) {
+        return {...row,title:'历史记录',text:'异常输出已隐藏',source:'未作为行动依据',room:null,seq:null};
+      }
+      return row;
+    }).map(({at,title,text,source,rank,progress:state,dueAt,room,seq})=>({
       at,title,text:dueAt?`${text}\n期限（UTC） ${new Date(dueAt*1000).toISOString()}`:text,source,
       ...(rank===4 && {status:progress[state]??'本人自述'}),...(room && {room}),...(seq && {seq})}));
     const more=rows.length>pageSize;

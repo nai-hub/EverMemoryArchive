@@ -1,25 +1,33 @@
 // Local owner only. A tool, message, API request or ordinary restart cannot
 // authorize this transition. The approved projection must still match at boot.
 import {digest,previewPolicy} from './runtime.mjs';
-import {currentPolicy,lifeCatalogVersion,townTools} from './tool-catalog.mjs';
-import {worldLimit} from './world.mjs';
-import {objectRules,floorCount} from './object-rules.mjs';
-import {enableTemperature,carryBookmark} from './material.mjs';
-import {carryMemories} from './cognition.mjs';
+import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,townTools,sceneTownTools} from './tool-catalog.mjs';
+import {worldLimit,seedSights} from './world.mjs';
+import {objectRules,floorCount,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
+import {enableTemperature,carryBookmark,carryActivity,activitySource,recordActivityCarry,upgradeBodyRule} from './material.mjs';
+import {carryMemories,personalIntentions,previewSoloIntentions,carrySoloIntention} from './cognition.mjs';
 import {roomMemoryKey} from './town-room.mjs';
 
 const policy={enabled:true,tools:townTools,catalogVersion:lifeCatalogVersion};
+const scenePolicy={enabled:true,tools:sceneTownTools,catalogVersion:sceneCatalogVersion};
 const check=(ok,reason='UPGRADE_CONFLICT')=>{if (!ok) throw Error(reason);};
 const feature='seaside-life-054';
-const idle=[
+const m2m3Feature='seaside-m2-m3';
+const unsettled=[
   "turns WHERE state IN ('running','queued')", "native_calls WHERE state='pending'",
   "world_agent_calls WHERE state='pending'", "gate_attempt WHERE state IN ('possible','reserved','metered')",
+];
+const pendingTurns=[
   "town_inputs WHERE status='pending'", "outbox WHERE state='pending'",
   "town_channel_outbox WHERE status IN ('SENDING','ACCEPTED')", 'town_channel_links WHERE action IS NOT NULL',
-  "life_opportunities WHERE state IN ('pending','attached')", "mat_activities WHERE status='active'",
+  "life_opportunities WHERE state IN ('pending','attached')",
+];
+const pendingPlans=[
   "joint_activities WHERE state='active'", "appointments WHERE state IN ('scheduled','active')",
-  "world_invitations WHERE state IN ('open','accepted')", 'intentions WHERE active<>0',
-  'commitments','world_objects','object_origins','object_portions','mat_place_temperatures',
+  "world_invitations WHERE state IN ('open','accepted')",
+  'commitments',
+];
+const idle=[...unsettled,...pendingTurns,...pendingPlans,'intentions WHERE active<>0',"mat_activities WHERE status='active'",'world_objects','object_origins','object_portions','mat_place_temperatures',
   'mat_body_dimension_registry','mat_body_dimensions','mat_body_place_history',
 ];
 export function previewTownUpgrade({db,projectId,worldInstanceId,world}) {
@@ -81,4 +89,153 @@ export function applyTownUpgrade(options) {
   check(db.prepare('INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)')
     .run(feature,approval,at,ms,actors.length,bookmarks.length).changes===1);
   check(!db.prepare('PRAGMA foreign_key_check').get());
+}
+
+// An online owner can approve a bounded clock interval instead of one tick.
+// Only the clock can drift. Scene sources, bodies, plans and grants stay fenced.
+export const cutoverSeconds=120;
+export function previewM2M3Upgrade({db,projectId,worldInstanceId,world,toRule=2,authorizeTools=false,cutover}) {
+  check(db.isTransaction && toRule===2 && typeof authorizeTools==='boolean' && worldInstanceId==='seaside-town-1');
+  const one=(sql,...args)=>db.prepare(sql).get(...args);
+  const all=(sql,...args)=>db.prepare(sql).all(...args);
+  const store=one('SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1',projectId,worldInstanceId);
+  check(store && !one("SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'") && one('SELECT 1 FROM world_seed'));
+  const featureKey=authorizeTools?m2m3Feature:m2m3Feature+'-body';
+  if (one("SELECT 1 FROM sqlite_schema WHERE name='town_feature_upgrades'")) {
+    const prior=one('SELECT approval FROM town_feature_upgrades WHERE feature=?',featureKey);
+    if (prior) return {status:'applied',approval:prior.approval};
+  }
+  // The cutover cannot consume or re-authorize queued choices. A body-only
+  // conversion keeps pending plans; a tool grant must wait for them to settle.
+  for(const condition of unsettled)
+    check(!one(`SELECT 1 FROM ${condition} LIMIT 1`),'UPGRADE_NOT_IDLE');
+  if (authorizeTools) {
+    for (const condition of [...pendingTurns,...pendingPlans]) check(!one(`SELECT 1 FROM ${condition} LIMIT 1`),'UPGRADE_NOT_IDLE');
+  }
+  const tick=one('SELECT tick FROM world_clock').tick;
+  const online=cutover!==undefined;
+  if (online) check(authorizeTools && Number.isSafeInteger(cutover) && cutover>=0 &&
+    Number.isSafeInteger(cutover+cutoverSeconds) && tick>=cutover && tick<=cutover+cutoverSeconds,'STALE_UPGRADE');
+  const bodies=all('SELECT * FROM mat_bodies ORDER BY personaId');
+  const activities=all(`SELECT * FROM mat_activities WHERE status IN ('active','paused') ORDER BY activityId`);
+  const bookmarks=activities.filter(a=>a.action==='read' && a.status==='paused');
+  const people=all(`SELECT p.*,t.session FROM people p JOIN town_people t ON t.id=p.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
+    JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
+  check(people.length===bodies.length && people.length<=16 && ['people','town_people','world_actors'].every(t=>one(`SELECT count(*) n FROM ${t}`).n===people.length));
+  const actors=people.map(p=>{
+    const {personaId,permissionVersion,runtimeGeneration,session}=p;
+    let preview;
+    if(authorizeTools && p.enabled && p.toolCatalogVersion!==sceneCatalogVersion) {
+      check(p.toolCatalogVersion===lifeCatalogVersion && currentPolicy(p));
+      preview=previewPolicy({projectId,worldInstanceId},p,permissionVersion,scenePolicy);
+      check(preview && !preview.removed.length && preview.added.join(',')==='focus');
+    }
+    return {personaId,permissionVersion,runtimeGeneration,session,enabled:p.enabled,catalog:p.toolCatalogDigest,
+      ...(preview && {previewDigest:preview.previewDigest})};
+  });
+  // A private create, pause or edit during handoff is normal activity, not
+  // an invitation to reinterpret the new scope. Evidence/CAS faults still fail.
+  if (online) check(!one(`SELECT 1 FROM intentions i JOIN intent_scope s USING(intentId)
+    WHERE i.active<>0 AND (s.sessionId<>'' OR i.revision>1 OR i.active=2) LIMIT 1`),'UPGRADE_NOT_IDLE');
+  const intentions=authorizeTools?previewSoloIntentions(db,actors):[];
+  for (const a of activities) {
+    if (online && a.status==='active') check(a.since<=tick && a.due!==null && a.due>tick &&
+      one('SELECT 1 FROM mat_grants WHERE activityId=? AND generation=?',a.activityId,a.generation),'UPGRADE_NOT_IDLE');
+    check(!a.lease && !a.attempts && actors.some(p=>p.enabled && p.personaId===a.personaId &&
+      p.permissionVersion===a.permissionVersion && p.runtimeGeneration===a.runtimeGeneration),'UPGRADE_NOT_IDLE');
+  }
+  const carries=[];
+  for (const a of activities) {
+    if (a.status!=='active' || !actors.some(p=>p.personaId===a.personaId && p.previewDigest)) continue;
+    const source=activitySource(db,a);
+    if (source && a.since<=tick && a.due>tick) carries.push({activityId:a.activityId,source});
+  }
+  const transparentObjects=(world?.objects??[]).filter(o=>o?.transparent===true && o?.shape==='panel');
+  const facilities=(world?.facilities??[]).filter(f=>one('SELECT 1 FROM world_places WHERE id=?',f.placeId));
+  const sights=(world?.sights??[]).filter(s=>one('SELECT 1 FROM world_places WHERE id=?',s.placeId));
+  const plants=(world?.items??[]).filter(i=>i?.id==='plant'||i?.template==='planter');
+  const sources=[];
+  if (online) {
+    check(actors.length && actors.every(a=>a.enabled===1) && bodies.every(b=>b.at<=tick));
+    check(facilities.length===world.facilities.length && sights.length===world.sights.length);
+    for (const o of transparentObjects) {
+      const row=one("SELECT * FROM world_objects WHERE id=? AND place=? AND fixed=1 AND shape='panel'",o.id,o.placeId);
+      check(row);sources.push(row);
+    }
+    for (const p of plants) {
+      const row=one('SELECT * FROM world_items WHERE id=?',p.id);
+      check(row);sources.push(row,one('SELECT * FROM world_plant_states WHERE itemId=?',p.id)??null);
+    }
+    for (const f of facilities) {
+      const row=one('SELECT * FROM world_facilities WHERE id=?',f.id);
+      const floor=floorCount(db,f.placeId);
+      check(row ? row.source==='seed' && row.template===f.template && row.placeId===f.placeId &&
+        row.capacity===f.capacity && row.name===f.name && row.affordances===JSON.stringify(f.affordances) && row.rule===1 :
+        floor<worldLimit && one('SELECT count(*) n FROM world_facilities').n<48 &&
+        !one('SELECT 1 FROM world_objects WHERE id=?',f.id) && !one('SELECT 1 FROM world_items WHERE id=?',f.id));
+      sources.push(row??null,floor);
+    }
+    for (const s of sights) {
+      const row=one('SELECT * FROM world_sights WHERE id=?',s.id);
+      check(!row || (row.placeId===s.placeId && row.name===s.name && row.focusable===+(s.focusable??true)));
+      const vias=all('SELECT * FROM world_sight_vias WHERE sightId=? ORDER BY placeId,objectId',s.id);
+      check(vias.every(v=>s.via.some(w=>w.placeId===v.placeId && w.objectId===v.objectId)));
+      sources.push(row??null,vias);
+    }
+  }
+  const projection={feature:featureKey,store,projectId,worldInstanceId,toRule,authorizeTools,bodies,activities,bookmarks,
+    ...(carries.length && {carries}),intentions,tick:online?{from:cutover,through:cutover+cutoverSeconds,sources}:tick,revision:one('SELECT version FROM town_revision').version,
+    transparentObjects,facilities,sights,plants,actors};
+  return {status:'ready',featureKey,approval:digest(projection),toRule,bodies,activities,bookmarks,intentions,carries,
+    transparentObjects,facilities,sights,plants,actors};
+}
+
+export function applyM2M3Upgrade(options) {
+  const {db,approval,ms=Date.now(),toRule=2,core,authorizeTools=false}=options;
+  const pending=previewM2M3Upgrade(options);
+  if (pending.status==='applied') {
+    check(approval===pending.approval,'STALE_UPGRADE');
+    return {status:'applied',approval:pending.approval};
+  }
+  check(approval===pending.approval,'STALE_UPGRADE');
+  const at=db.prepare('SELECT tick FROM world_clock').get().tick;
+  db.exec(`CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+    at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT`);
+  upgradeBodyRule(db,at,{toRule,carries:new Set(pending.carries.map(c=>c.activityId))});
+  personalIntentions(db).migrate();
+  ensureTransparentObjects(db,pending.transparentObjects);
+  seedFacilities(db,pending.facilities,true,worldLimit);
+  seedPlantStates(db,pending.plants,true);
+  seedSights(db,pending.sights,true);
+  if (authorizeTools) {
+    check(core);
+    for (const actor of pending.actors) {
+      if (actor.previewDigest) {
+        const {personaId,permissionVersion:v,session}=actor;
+        check(core.authorizeToolMigration(personaId,v,{...scenePolicy,previewDigest:actor.previewDigest}));
+        carryMemories(db,actor,roomMemoryKey(session,v),roomMemoryKey(session,v+1),roomMemoryKey('public',v),roomMemoryKey('public',v+1));
+        for (const row of pending.intentions.filter(i=>i.personaId===personaId)) carrySoloIntention(db,row);
+        for (const a of pending.activities.filter(a=>a.personaId===personaId)) {
+          if (a.action==='read' && a.status==='paused') carryBookmark(db,a);
+          else carryActivity(db,a);
+        }
+      }
+    }
+  }
+  check(db.prepare('INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)')
+    .run(pending.featureKey,approval,at,ms,pending.bodies.length,pending.bookmarks.length).changes===1);
+  if (pending.carries.length) {
+    const upgrade=db.prepare('SELECT * FROM town_feature_upgrades WHERE feature=?').get(pending.featureKey);
+    check(upgrade?.approval===approval && upgrade.at===at);
+    for (const {activityId,source} of pending.carries) {
+      const a=pending.activities.find(a=>a.activityId===activityId);
+      const actor=pending.actors.find(p=>p.personaId===a.personaId);
+      check(db.prepare(`SELECT 1 FROM tool_migrations WHERE personaId=? AND permissionVersion=? AND previewDigest=?`)
+        .get(a.personaId,a.permissionVersion+1,actor.previewDigest));
+      recordActivityCarry(db,a,source,upgrade);
+    }
+  }
+  check(!db.prepare('PRAGMA foreign_key_check').get());
+  return {status:'applied',approval,at};
 }

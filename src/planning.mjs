@@ -9,6 +9,7 @@ import {createHmac,randomUUID as uid} from 'node:crypto';
 // adjacent destination grants deterministic movement. Other goals are reminders.
 export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf,rootAvailable}) {
   const intentions=personalIntentions(db);
+  intentions.migrate();
   db.exec(`CREATE TABLE IF NOT EXISTS plan_authority(receiptId TEXT PRIMARY KEY,binding TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS plan_receipts(receiptId TEXT PRIMARY KEY,itemId TEXT NOT NULL,revision INTEGER NOT NULL,
       sourceReceipt TEXT NOT NULL,status TEXT NOT NULL,eventId TEXT UNIQUE,UNIQUE(itemId,revision));
@@ -40,10 +41,25 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
   }
   function scopedIntentions(c,states=[1]) {
     const marks=states.map(()=>'?').join(',');
-    return rows(`SELECT i.*,w.origin FROM intentions i JOIN intent_scope s USING(intentId)
+    const nowTick=clock();
+    return rows(`SELECT i.*,s.sessionId AS scopeSessionId,w.origin FROM intentions i JOIN intent_scope s USING(intentId)
       JOIN world_calls w ON w.receipt_id=i.receiptId WHERE i.personaId=? AND i.permissionVersion=?
-      AND s.sessionId=? AND active IN (${marks}) ORDER BY i.rowid DESC LIMIT 32`,c.personaId,c.permissionVersion,
-      c.sessionId??'',...states).filter(i=>sameSession(c,JSON.parse(i.origin).turnId));
+      AND active IN (${marks}) AND (i.expiresAt IS NULL OR i.expiresAt>?)
+      AND (s.sessionId=? OR (? AND i.scope='personal'))
+      ORDER BY i.rowid DESC LIMIT 64`,c.personaId,c.permissionVersion,...states,nowTick,c.sessionId??'',+!c.sessionId)
+      .filter(i=>{
+        if (i.expiresAt!=null && i.expiresAt<=nowTick) return false;
+        const origin=JSON.parse(i.origin);
+        if (i.scope==='personal') {
+          // Explicit opt-in extends the original scope to solitary life only.
+          // A subsequent edit during solitude must not publish it in a new room.
+          if (!scopeOf?.(origin.turnId) || origin.personaId!==c.personaId || origin.permissionVersion!==c.permissionVersion) return false;
+          if (!c.sessionId) return true;
+          const source=i.sourceEventId && scopeOf(i.sourceEventId);
+          return i.scopeSessionId===c.sessionId && source?.sessionId===c.sessionId && source.bindingVersion===(c.bindingVersion??null);
+        }
+        return i.scopeSessionId===(c.sessionId??'') && sameSession(c,origin.turnId);
+      }).slice(0,32);
   }
   const active=c=>scopedIntentions(c,[1]);
   const retained=c=>scopedIntentions(c,[1,2]);
@@ -78,9 +94,20 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     return merged;
   }
   function view(c,w,s,permits) {
-    const intents=(c.lifeV2===true?retained(c):active(c)).map(i=>({intentRef:intentRef(c,i),goalRef:intentRef(c,i),text:i.text,
-      ...(c.lifeV2===true && {state:i.active===2?'suspended':'active'})}));
-    const result={status:'plan',observedAt:clock(),planRef:planRef(c),intentions:intents,
+    const nowTick=clock();
+    const intents=(c.lifeV2===true?retained(c):active(c)).map(i=>{
+      const row={intentRef:intentRef(c,i),goalRef:intentRef(c,i),text:i.text,
+        ...(c.lifeV2===true && {state:i.active===2?'suspended':'active'})};
+      if (c.lifeV3===true) {
+        row.scope=i.scope??'session';
+        row.readyForReconsider=i.active===1 && (i.reconsiderAt==null || i.reconsiderAt<=nowTick);
+        if (i.reconsiderAt!=null) row.reconsiderAt=i.reconsiderAt;
+        if (i.expiresAt!=null) row.expiresAt=i.expiresAt;
+        if (i.targetKind) row.target={kind:i.targetKind,id:i.targetId,label:i.targetLabel};
+      }
+      return row;
+    });
+    const result={status:'plan',observedAt:nowTick,planRef:planRef(c),intentions:intents,
       items:entries(c).filter(i=>!w || (i.startAt<w.endAt && i.endAt>w.startAt)).map(i=>{
         const goal=JSON.parse(i.goal),completed=c.lifeV2===true && goal.kind==='route'?routes.completed(i.itemId):0;
         return {itemRef:itemRef(c,i),goal:goal.label,timeWindow:{startAt:i.startAt,endAt:i.endAt,timeZone:'UTC'},state:i.state,
@@ -117,21 +144,61 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     return {...pages[index],partial:true,pageRef:refs[index],pages:refs.map(pageRef=>({pageRef})),
       ...(refs[index+1] && {nextPageRef:refs[index+1]})};
   }
+  function resolveTarget(s,targetRef) {
+    if (!s || !targetRef) return null;
+    const dest=s.destinations?.find(d=>d.destinationRef===targetRef);
+    if (dest) return {targetKind:'place',targetId:dest.id,targetLabel:dest.name};
+    const item=[...(s.items??[]),...(s.inventory??[])].find(i=>i.itemRef===targetRef);
+    if (item) return {targetKind:item.object?'object':'item',targetId:item.id,targetLabel:item.name};
+    const sight=s.sights?.find(x=>x.sightRef===targetRef);
+    if (sight) return {targetKind:'sight',targetId:sight.id,targetLabel:sight.name};
+    const fac=s.facilities?.find(f=>f.facilityRef===targetRef);
+    if (fac) return {targetKind:'facility',targetId:fac.id,targetLabel:fac.name};
+    return null;
+  }
   function resolve(c,call,s) {
     const a=call.args;
     if (call.name==='viewPlan') return {scene:s};
     if (call.name==='rememberIntent') {
-      if (a.operation==='create') return retained(c).length<32 ? {} : null;
+      const nowTick=clock();
+      if (a.operation==='create') {
+        if (retained(c).length>=32) return null;
+        if (a.expiresAt!==undefined && a.expiresAt<=nowTick) return null;
+        if (a.reconsiderAt!==undefined && a.expiresAt!==undefined && a.expiresAt<=a.reconsiderAt) return null;
+        let resolvedTarget=null;
+        if (a.targetRef!==undefined) {
+          resolvedTarget=resolveTarget(s,a.targetRef);
+          if (!resolvedTarget) return null;
+        }
+        return {...(resolvedTarget && {target:resolvedTarget})};
+      }
       const intention=retained(c).find(i=>intentRef(c,i)===a.intentRef);
       if (!intention) return null;
       if (a.operation==='suspend' && intention.active!==1 || a.operation==='resume' && intention.active!==2) return null;
+      if (a.operation==='revise') {
+        if (a.scope==='session' && intention.scopeSessionId!==(c.sessionId??'')) return null;
+        const effReconsider=a.reconsiderAt!==undefined?a.reconsiderAt:(intention.reconsiderAt??null);
+        const effExpires=a.expiresAt!==undefined?a.expiresAt:(intention.expiresAt??null);
+        if (effExpires!=null && effExpires<=nowTick) return null;
+        if (effReconsider!=null && effExpires!=null && effExpires<=effReconsider) return null;
+        let newTarget=null;
+        if (a.targetRef!==undefined) {
+          newTarget=resolveTarget(s,a.targetRef);
+          if (!newTarget) return null;
+        }
+        return {...intention,...(newTarget && {newTarget})};
+      }
       return intention;
     }
     if (a.planRef!==planRef(c)) return null;
     if (a.operation!=='add') return entries(c).find(i=>itemRef(c,i)===a.itemRef);
     if (entries(c).length>=32) return null;
     const intention=active(c).find(i=>intentRef(c,i)===a.goalRef);
-    if (intention) return {goal:{kind:'reminder',intentId:intention.intentId,revision:intention.revision,label:intention.text}};
+    if (intention) {
+      if (intention.reconsiderAt!=null && a.timeWindow.startAt<intention.reconsiderAt) return null;
+      if (intention.expiresAt!=null && a.timeWindow.startAt>=intention.expiresAt) return null;
+      return {goal:{kind:'reminder',intentId:intention.intentId,revision:intention.revision,label:intention.text}};
+    }
     const canMove=JSON.parse(person(c.personaId).tools).includes('move');
     const route=c.lifeV2===true && canMove && routes.resolve(c,s,a.goalRef);
     if (route) return {goal:route};
@@ -159,10 +226,18 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     const parent=itemId?reminderParent(itemId):get('SELECT * FROM turns WHERE turnId=? AND rootEventId=?',c.turnId,c.rootEventId);
     if (!parent || parent.personaId!==c.personaId || !sameSession(c,parent.turnId) ||
         !active(c).some(i=>i.intentId===goal.intentId && i.revision===goal.revision)) return 'STALE_VERSION';
+    if (!intentReady(goal.intentId,goal.revision,startAt)) return 'STALE_VERSION';
     // Only compare durations. Host and world epochs need not coincide and a
     // frozen world never extends a host deadline. I02/I04 recheck at use.
     if ((startAt-clock())*1000>=parent.rootDeadline-now()) return 'ROOT_DEADLINE';
     if (!canDeriveTurn(db,parent) || (rootAvailable && !rootAvailable(parent.rootEventId))) return 'ROOT_LIMIT';
+  }
+  function intentReady(intentId,revision,at=clock()) {
+    const row=get('SELECT * FROM intentions WHERE intentId=? AND active=1 AND revision=?',intentId,revision);
+    if (!row) return false;
+    if (row.expiresAt!=null && row.expiresAt<=at) return false;
+    if (row.reconsiderAt!=null && row.reconsiderAt>at) return false;
+    return true;
   }
   function apply(c,call,target,receiptId) {
     const a=call.args;
@@ -171,10 +246,21 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       const intentId=target.intentId??uid();
       const revision=(target.revision??0)+1;
       const keep=a.operation!=='withdraw';
-      intentions.save(c,{intentId,revision,keep,text:a.text,receiptId,operation:a.operation});
+      const v3=c.lifeV3===true;
+      const resolvedTarget=v3?(target.newTarget??target.target??(target.targetKind?{targetKind:target.targetKind,targetId:target.targetId,targetLabel:target.targetLabel}:undefined)):undefined;
+      const scope=v3?(a.scope??target.scope):undefined;
+      const reconsiderAt=v3?(a.reconsiderAt!==undefined?a.reconsiderAt:target.reconsiderAt):undefined;
+      const expiresAt=v3?(a.expiresAt!==undefined?a.expiresAt:target.expiresAt):undefined;
+      const sourceEventId=v3?(a.operation==='create'?(c.turnId):target.sourceEventId):undefined;
+      intentions.save(c,{intentId,revision,keep,text:a.text,receiptId,operation:a.operation,
+        reconsiderAt,expiresAt,target:resolvedTarget,sourceEventId,scope});
       return emit(c,receiptId,'intent.changed',{status:'committed',operation:a.operation,
         ...(keep?{...(a.text!==undefined && {text:a.text}),intentRef:intentRef(c,{intentId,revision}),
-          ...(c.lifeV2===true && {state:a.operation==='suspend'||a.operation==='revise' && target.active===2?'suspended':'active'})}:{})},intentId,revision);
+          ...(c.lifeV2===true && {state:a.operation==='suspend'||a.operation==='revise' && target.active===2?'suspended':'active'}),
+          ...(c.lifeV3===true && {scope:scope??'session',
+            ...(reconsiderAt!=null && {reconsiderAt}),
+            ...(expiresAt!=null && {expiresAt}),
+            ...(resolvedTarget && {target:{kind:resolvedTarget.targetKind,id:resolvedTarget.targetId,label:resolvedTarget.targetLabel}})})}:{})},intentId,revision);
     }
     const old=calendar(c);
     const planId=old?.planId??uid(), itemId=target.itemId??uid();
@@ -260,7 +346,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
             } else status='completed';
           }
         }
-        if (goal.kind==='reminder' && get('SELECT 1 FROM intentions WHERE intentId=? AND active=1 AND revision=?',goal.intentId,goal.revision)) {
+        if (goal.kind==='reminder' && intentReady(goal.intentId,goal.revision)) {
           parent=reminderParent(itemId);
           if (parent?.personaId===a.personaId && sameSession(scopeOf(a.turnId),parent.turnId)) {
             status=parent.rootDeadline>now()?'due':'expired';
@@ -300,6 +386,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       itemId,personaId,parentTaskRef,clock(),now());
     if (!r) return null;
     const goal=JSON.parse(r.goal);
+    if (!intentReady(goal.intentId,goal.revision)) return null;
     const intent=active({...source,personaId,permissionVersion:person(personaId)?.permissionVersion})
       .find(i=>i.intentId===goal.intentId && i.revision===goal.revision);
     return intent && {intentReceipt:intent.receiptId,dueReceipt:r.dueReceipt};

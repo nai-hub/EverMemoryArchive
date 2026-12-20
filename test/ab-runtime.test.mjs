@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {setup,tool,settings,data,result} from './ab-fixture.mjs';
 import {openCore} from '../src/core.mjs';
-import {penguinPolicy} from '../src/gate.mjs';
+import {penguinPolicy,legacyCallLimits,penguinCallLimits} from '../src/gate.mjs';
 import {digest} from '../src/runtime.mjs';
 
 // 08-A / S-DET. All choices are SDK events supplied to the isolated town.
@@ -30,9 +30,11 @@ async function plan(f,{entry='chat',kind='reminder',delay=120,lag=0,window}={}) 
   assert.equal(await f.pulse(),'completed');
   const parent=f.one('SELECT * FROM turns');
   assert.equal(parent.rootDeadline,origin+600000);
-  const output=f.requests.at(-1);
+  const output={messages:f.outputs};
   assert.equal(output.messages.at(-1).payload.tool_call_id,'add');
-  assert.equal(submitted(f,parent.rootEventId),kind==='reminder'?3:2);
+  const attempts=kind==='reminder'?3:2;
+  assert.equal(submitted(f,parent.rootEventId),attempts);
+  assert.equal(f.requests.length,attempts);
   return {session,parent,answer:result(output),timeWindow};
 }
 function limited(answer,reasonCode='ROOT_DEADLINE') {
@@ -270,24 +272,29 @@ test('G01 exhausted parent fan-out is visible at add, no replacement root',async
   assert.equal(appointment(f),undefined);
 });
 
-test('G01 public recipients use all six I04 attempts before due, no seventh submission',async t=>{
-  const f=setup(t);
-  await resident(f);await f.add('other');
-  await f.say('public','test','fixture');
-  f.reply.push(()=>tool('rememberIntent',{operation:'create',text:'test'}),i=>tool('changePlan',{
-    operation:'add',goalRef:result(i).intentRef,planRef:data(i).plan.planRef,timeWindow:windowAt(data(i).scene.observedAt+120)}));
-  assert.equal(await f.pulse(),'completed');
-  const {rootEventId}=appointment(f);
-  f.wait(5);
-  f.reply.push(()=>tool('observe'),()=>tool('observe'));
-  assert.equal(await f.pulse(),'completed');
-  assert.equal(submitted(f,rootEventId),6);
-  f.wait(115);await f.pulse();await f.pulse();await f.restart();await f.pulse();
-  assert.equal(f.requests.length,6);
-  assert.equal(count(f,'gate_handoff'),6);
-  assert.equal(dueTurns(f),0);
-  assert.equal(f.one('SELECT outcome FROM reconsider').outcome,'ROOT_LIMIT');
-  assert.equal(count(f,'world_effects'),0);
+test('G01 public recipients use all I04 root attempts before due (6 legacy / 12 default), no extra submission',async t=>{
+  for (const limits of [legacyCallLimits, penguinCallLimits]) {
+    const f=setup(t,{callLimits:limits});
+    await resident(f);await f.add('other');
+    await f.say('public','test','fixture');
+    f.reply.push(
+      ()=>tool('rememberIntent',{operation:'create',text:'test'}),
+      i=>tool('changePlan',{operation:'add',goalRef:result(i).intentRef,planRef:data(i).plan.planRef,timeWindow:windowAt(data(i).scene.observedAt+120)}),
+      ...Array.from({length:limits.toolCalls-2},()=>()=>tool('observe')),
+    );
+    assert.equal(await f.pulse(),'completed');
+    const {rootEventId}=appointment(f);
+    f.wait(5);
+    f.reply.push(...Array.from({length:limits.toolCalls},()=>()=>tool('observe')));
+    assert.equal(await f.pulse(),'completed');
+    assert.equal(submitted(f,rootEventId),limits.rootAttempts);
+    f.wait(115);await f.pulse();await f.pulse();await f.restart();await f.pulse();
+    assert.equal(f.requests.length,limits.rootAttempts);
+    assert.equal(count(f,'gate_handoff'),limits.rootAttempts);
+    assert.equal(dueTurns(f),0);
+    assert.equal(f.one('SELECT outcome FROM reconsider').outcome,'ROOT_LIMIT');
+    assert.equal(count(f,'world_effects'),0);
+  }
 });
 
 for (const hostDelay of [599,600]) test(`G01 W11 town pulse, independent world clock and H+${hostDelay}s`,async t=>{
@@ -399,8 +406,13 @@ for (const [tick,h,expected] of [[7000,199,'completed'],[7000,201,'stale'],[7600
 
 test('G01 W11 one I04 attempt keeps the observation after continuation denial',async t=>{
   const f=setup(t,{budgetMode:'enforced'});
-  await f.say(await resident(f,{limit:1}),'test');
-  f.reply.push(()=>tool('observe'));
+  await f.say(await resident(f),'test');
+  f.reply.push(()=>{
+    // Fault injection after admission. A cap known in advance would leave
+    // this last expression tool-free and would not exercise W11.
+    f.db.exec('UPDATE town_budget_shared SET dayCalls=1');
+    return tool('observe');
+  });
   assert.equal(await f.pulse(),'BUDGET_DENIED');
   await f.restart();await f.pulse();
   assert.equal(count(f,"experiences WHERE source='perception.local'"),1);
@@ -509,8 +521,11 @@ for (const committed of [false,true]) test(`G05 I05 conversation transaction, co
   const f=recoveryFixture(t,{},'enforced');
   // The committed case stops at finish, after the tool succeeded. Keep its
   // separate, ordinary continuation out of this interruption fixture.
-  await f.say(await resident(f,committed?{limit:1}:{}),'test');
-  f.reply.push(()=>tool('notebook',note,'cut'));
+  await f.say(await resident(f),'test');
+  f.reply.push(()=>{
+    if (committed) f.db.exec('UPDATE town_budget_shared SET dayCalls=1');
+    return tool('notebook',note,'cut');
+  });
   await interrupt(f,committed?'finish':'complete');
   const expected=Number(committed);
   assert.equal(count(f,'town_notes'),expected);

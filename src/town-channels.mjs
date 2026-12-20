@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { digest, id, sessionKey } from './runtime.mjs';
+import { digest, id, sessionKey, containsToolProtocol } from './runtime.mjs';
 
 const channels = ['qq', 'bilibili'];
 const controlStates = {connect:'CONNECTING', check:'CHECKING', cancel:'CANCELLING', disconnect:'DISCONNECTING'};
@@ -359,7 +359,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
       WHERE i.world=? AND i.personaId=? AND i.sessionId=? AND i.rowid<? AND i.state='ACCEPTED'
       ORDER BY i.rowid DESC LIMIT 10`,world,c.personaId,c.sessionId,row.rowid)
       .filter(r=>current(JSON.parse(r.envelope),'runtime')).reverse().map(r=>({at:r.at,text:r.body,
-        reply:r.outbound && current(JSON.parse(r.outbound),'runtime') ? r.reply : null}));
+        reply:r.outbound && !containsToolProtocol(r.reply) && current(JSON.parse(r.outbound),'runtime') ? r.reply : null}));
     return {text:row.body,scope:JSON.parse(row.envelope).scope,background:false,prior};
   }
   function sessions(personaId) {
@@ -379,7 +379,8 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
         WHERE o.world=? AND o.personaId=? AND o.sessionId=? AND o.operation='reply' ORDER BY at DESC,seq DESC,direction DESC LIMIT 50`,
     world,personaId,sessionId,world,personaId,sessionId).filter(r=>current(JSON.parse(r.envelope),'owner'));
     requireAccess(list.length);
-    return list.reverse().map(({text,at,direction,status})=>({text,at,direction,status}));
+    return list.reverse().filter(r=>r.direction!=='out' || !containsToolProtocol(r.text))
+      .map(({text,at,direction,status})=>({text,at,direction,status}));
   }
 
   // I09a keys derive only from the I01 source. I09b keys derive from the
@@ -404,7 +405,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     return {deliveryKey,status:'ACCEPTED'};
   }
   function reply(c,text) {
-    if (!textOk(text,8192)) invalid();
+    if (!textOk(text,8192) || containsToolProtocol(text)) invalid();
     return tx(()=>{
       const row = authorizedLetter(c);
       requireAccess(row && c.contentRef===row.contentRef);
@@ -492,6 +493,11 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
       ORDER BY due,rowid LIMIT 1`,world,t);
     if (!row) return;
     const e = JSON.parse(row.envelope);
+    // A legacy reply may already be in flight: never classify it as unsent.
+    if (!row.claimed && row.operation==='reply' && containsToolProtocol(row.body)) {
+      settle(e,'REJECTED');
+      return {done:true};
+    }
     if (row.claimed && row.checks>=policy.checks) {
       settle(e,'NEEDS_ATTENTION');
       return {done:true};

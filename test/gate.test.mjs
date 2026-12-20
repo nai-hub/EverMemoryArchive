@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createGate, fixturePolicy, penguinPolicy } from '../src/gate.mjs';
+import { createGate, fixturePolicy, penguinPolicy, legacyPenguinPolicy, legacyCallLimits, penguinCallLimits, resolveCallLimits, createPenguinPolicy, isPenguinPolicy, callLimitsOf } from '../src/gate.mjs';
 
 function file(t) {
   const dir = mkdtempDisposableSync(join(tmpdir(), 'ema-synthetic-gate-'));
@@ -489,4 +489,73 @@ test('I04 independent durable stops survive failed quarantine, failed meter writ
     const next=await reopened.run(lease('new','B'),text(),()=>{sent=true;});
     assert.equal(next.ok,false);assert.equal(sent,false);
   }
+});
+
+test('I04 unified call limits, policy registry and legacy database fingerprint upgrade compatibility', async t => {
+  assert.deepEqual(legacyCallLimits, {
+    toolCalls: 2, worldAgentToolCalls: 2, turnAttempts: 3, perRound: 1,
+    rootAttempts: 6, rootTasks: 5, rootDepth: 3, rootFanout: 2,
+    rootMs: 600_000, maxRetries: 0, publicOffers: 2,
+  });
+  assert.deepEqual(penguinCallLimits, {
+    ...legacyCallLimits, toolCalls: 5, turnAttempts: 6, rootAttempts: 12,
+  });
+  assert.equal(callLimitsOf(legacyPenguinPolicy), legacyCallLimits);
+  assert.equal(callLimitsOf(penguinPolicy), penguinCallLimits);
+  assert.equal(callLimitsOf(fixturePolicy).toolCalls, 2);
+  assert.equal(callLimitsOf(fixturePolicy).rootAttempts, 6);
+  assert.equal(isPenguinPolicy(legacyPenguinPolicy), true);
+  assert.equal(isPenguinPolicy(penguinPolicy), true);
+  assert.equal(isPenguinPolicy(fixturePolicy), false);
+  assert.equal(isPenguinPolicy({ ...penguinPolicy }), false);
+
+  for (const invalid of [
+    null, [], { unknownKey: 1 }, { perRound: 2 }, { maxRetries: 1 },
+    { toolCalls: 0 }, { toolCalls: 5, turnAttempts: 5 },
+    { toolCalls: 5, turnAttempts: 6, rootAttempts: 5 },
+    { rootAttempts: 2_147_483_648 },
+  ]) {
+    assert.throws(() => resolveCallLimits(invalid), /INVALID_CALL_LIMITS/);
+    assert.throws(() => createPenguinPolicy(invalid), /INVALID_CALL_LIMITS/);
+  }
+
+  // Upgrade compatibility: 0.5.0-0.5.5 DB initialized with legacyPenguinPolicy
+  // seamlessly upgrades to M1.1 penguinPolicy with identical gate_control.policy fingerprint.
+  const h = open(t, { policy: legacyPenguinPolicy });
+  const send = async ({ permit }) => {
+    assert.ok(permit(1000));
+    return { ...reply(), inputUnits: 100 };
+  };
+  const oldTask = lease('legacy-task', 'A', { rootEventId: 'shared-root' });
+  let lastOld;
+  for (let r = 1; r <= 3; r++) {
+    lastOld = await h.gate.run(oldTask, text(`old-${r}`, r), send);
+    assert.equal(lastOld.ok, true);
+  }
+  denied(await h.gate.run(oldTask, text('old-4', 4), send), 'invalid');
+  denied(await h.gate.run(oldTask, text('old-3b', 3), send), 'attempt-limit');
+  const fingerprint = h.db.prepare('SELECT policy FROM gate_control').get().policy;
+  assert.equal(fingerprint, '76a7e5e2d0e081be1aedfdd6bb50dc89023ed1c10cbc8a72ba452f1993f0986c');
+
+  // Unregistered clone is rejected even if all fields match penguinPolicy
+  const forged = h.create({ ...penguinPolicy });
+  denied(await forged.run(lease('forged', 'A'), text(), send), 'disabled');
+
+  // Reopen with M1.1 penguinPolicy
+  const upgraded = h.create(penguinPolicy);
+  assert.equal(upgraded.valid({ ...oldTask, attemptId: lastOld.attemptId }), true);
+  const nextTask = lease('m11-task', 'A', { rootEventId: 'shared-root' });
+  for (let r = 1; r <= 6; r++) {
+    const res = await upgraded.run(nextTask, text(`m11-${r}`, r), send);
+    assert.equal(res.ok, true);
+  }
+  denied(await upgraded.run(nextTask, text('m11-7', 7), send), 'invalid');
+  denied(await upgraded.run(nextTask, text('m11-6b', 6), send), 'attempt-limit');
+  const thirdTask = lease('m11-task-2', 'A', { rootEventId: 'shared-root' });
+  for (let r = 1; r <= 3; r++) {
+    assert.equal((await upgraded.run(thirdTask, text(`t3-${r}`, r), send)).ok, true);
+  }
+  // 3 (legacyTask) + 6 (nextTask) + 3 (thirdTask) = 12 rootAttempts reached
+  denied(await upgraded.run(thirdTask, text('t3-4', 4), send), 'root-budget');
+  assert.equal(h.db.prepare('SELECT policy FROM gate_control').get().policy, fingerprint);
 });

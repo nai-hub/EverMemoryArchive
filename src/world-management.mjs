@@ -2,19 +2,18 @@ import { publishConstruction } from './delivery.mjs';
 import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, id as validId } from './runtime.mjs';
-import {floorCount} from './object-rules.mjs';
+import { floorCount, buildFacility, buildObject } from './object-rules.mjs';
 import { worldLimit, worldText } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
 
 // P03/P05/P09 · I11. One store per world. The caller owns the authenticated
 // manager, global config revision and transaction. No persona call or I10
 // proposal is created. The construction receipt is also the map event source.
-// Match the town identity limit and the material interruption batch. Every
-// reader in a single room must be interruptible by the same outage.
 const actorLimit = 16;
 const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'item']);
-const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture']);
+const templates = new Set(['seat', 'planter', 'vessel', 'storage', 'panel']);
+const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const invalid = () => { throw Error('INVALID_ARGUMENT'); };
 
@@ -25,22 +24,28 @@ function validate(command) {
     if (!fields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
   }
   const has = key => Object.hasOwn(command, key);
-  const { requestId, version, kind, name, placeId, pages, region, texture } = command;
+  const { requestId, version, kind, name, placeId, pages, region, texture, template, capacity } = command;
   const supply = kind === 'food' || kind === 'water';
   if (!required.every(has) || ![requestId, name, placeId].every(worldText) ||
       !Number.isSafeInteger(version) || version < 0 || !(places.has(kind) || items.has(kind)) ||
       (has('texture') && typeof texture !== 'boolean') ||
       (has('region') && (!places.has(kind) || !worldText(region) || [...region].length > 20)) ||
-      has('pages') !== (kind === 'book') || (has('portions') && !supply)) invalid();
+      has('pages') !== (kind === 'book') || (has('portions') && !supply) ||
+      (has('template') && (kind !== 'item' || !templates.has(template))) ||
+      (has('capacity') && (!has('template') || template === 'panel' || !Number.isSafeInteger(capacity) || capacity < 1 || capacity > 16))) {
+    invalid();
+  }
   const portions = has('portions') ? command.portions : supply ? 1 : undefined;
   if (!validMaterialItem({ kind, pages, portions })) invalid();
   if (kind === 'book' && (Object.getPrototypeOf(pages) !== Array.prototype ||
       Reflect.ownKeys(pages).length !== pages.length + 1)) invalid();
-  return { kind, pages, portions };
+  const resolvedCapacity = has('template')
+    ? (has('capacity') ? capacity : template === 'storage' ? 4 : template === 'panel' ? 0 : 1)
+    : undefined;
+  return { kind, pages, portions, template: has('template') ? template : null, capacity: resolvedCapacity };
 }
 
-// Deliberately leave tx and now to the host. store.now() updates host_ms.
-export function worldManagement({ db, worldInstanceId }) {
+export function worldManagement({ db, worldInstanceId, bodyRule }) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const directory = socialDirectory(db);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
@@ -56,11 +61,16 @@ export function worldManagement({ db, worldInstanceId }) {
       receiptId TEXT NOT NULL UNIQUE, eventId TEXT NOT NULL UNIQUE, at INTEGER NOT NULL,
       source TEXT NOT NULL CHECK(source='I11'), objectId TEXT NOT NULL UNIQUE,
       kind TEXT NOT NULL, name TEXT NOT NULL, placeId TEXT NOT NULL REFERENCES world_places,
-      region TEXT, texture INTEGER NOT NULL CHECK(texture IN (0,1)), portions INTEGER) STRICT;
+      region TEXT, texture INTEGER NOT NULL CHECK(texture IN (0,1)), portions INTEGER,
+      template TEXT, capacity INTEGER, ruleVersion INTEGER NOT NULL DEFAULT 1) STRICT;
     CREATE VIEW IF NOT EXISTS town_public_places AS
       SELECT p.id,p.name,l.lit FROM world_places p JOIN world_place_meta m ON m.placeId=p.id
       JOIN mat_lights l ON l.place=p.id WHERE m.isPrivate=0 AND m.isolatedZone IS NULL;
   `);
+  const buildCols = new Set(db.prepare('PRAGMA table_info(town_builds)').all().map(r => r.name));
+  if (!buildCols.has('template')) db.exec('ALTER TABLE town_builds ADD COLUMN template TEXT');
+  if (!buildCols.has('capacity')) db.exec('ALTER TABLE town_builds ADD COLUMN capacity INTEGER');
+  if (!buildCols.has('ruleVersion')) db.exec('ALTER TABLE town_builds ADD COLUMN ruleVersion INTEGER NOT NULL DEFAULT 1');
 
   function tick() {
     if (!db.isTransaction) throw Error('FORBIDDEN');
@@ -87,8 +97,7 @@ export function worldManagement({ db, worldInstanceId }) {
     if (get('SELECT count(*) n FROM world_actors').n >= actorLimit) throw Error('NOT_AVAILABLE');
     const receiptId = randomUUID();
     run("INSERT INTO world_actors(id,place) VALUES(?,'study')", personaId);
-    appendMaterial(db, at, { actors: [{ personaId }] });
-    // There is no public name in this contract. Never derive one from private profile text.
+    appendMaterial(db, at, { actors: [{ personaId }], bodyRule });
     const alias = `同伴-${digest([worldInstanceId, 'alias', personaId]).slice(0, 6)}`;
     directory.joinActor(personaId, alias);
     run("INSERT INTO town_arrivals VALUES(?,?,'study',?)", personaId, receiptId, at);
@@ -114,21 +123,45 @@ export function worldManagement({ db, worldInstanceId }) {
       run('INSERT INTO world_places VALUES(?,?)', id, name);
       run('INSERT INTO world_edges VALUES(?,?),(?,?)', placeId, id, id, placeId);
       directory.addPlace(id);
-      // In temperature-enabled towns a new facility starts with its site's
-      // environment, effective only from the construction boundary.
       const environment=get('SELECT temperature FROM mat_place_temperatures WHERE place=?',placeId);
       appendMaterial(db, at, { places: [{ id,...environment }] });
+    } else if (material.template) {
+      if (floorCount(db, placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
+      if (material.template === 'seat' || material.template === 'planter') {
+        buildFacility(db, { id, name, placeId, template: material.template, capacity: material.capacity, source: 'I11', limit: worldLimit });
+      } else {
+        buildObject(db, { id, name, placeId, shape: material.template, capacity: material.capacity,
+          transparent: material.template === 'panel', fixed: material.template !== 'vessel', at, source: 'I11', limit: worldLimit });
+      }
     } else {
       if (floorCount(db,placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
       run('INSERT INTO world_items(id,name,place) VALUES(?,?,?)', id, name, placeId);
       appendMaterial(db, at, { items: [{ id, ...material }] });
     }
     run(`INSERT INTO town_builds(requestId,payloadDigest,version,receiptId,eventId,at,source,
-      objectId,kind,name,placeId,region,texture,portions) VALUES(?,?,?,?,?,?,'I11',?,?,?,?,?,?,?)`, requestId, payload, version,
-      receiptId, eventId, at, id, kind, name, placeId, region ?? null, +(texture ?? false), material.portions ?? null);
+      objectId,kind,name,placeId,region,texture,portions,template,capacity,ruleVersion) VALUES(?,?,?,?,?,?,'I11',?,?,?,?,?,?,?,?,?,1)`,
+      requestId, payload, version, receiptId, eventId, at, id, kind, name, placeId,
+      region ?? null, +(texture ?? false), material.portions ?? null, material.template, material.capacity ?? null);
     publishConstruction(db, worldInstanceId, eventId);
     return { receiptId, id };
   }
 
-  return { join, build, displayName: directory.displayName, tick, member };
+  // I11 only. Both additions and their construction facts share the outer
+  // command transaction. Do not refill held items, revive deleted IDs, or feed
+  // a character. A second explicit click can only replace a fresh shortfall.
+  function restock({requestId,version}) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    const placeId='kitchen';
+    site(placeId);
+    const restocked={};
+    for(const [kind,name,goal] of [['food','补给饭团',72],['water','补给饮用水',96]]) {
+      const {stock}=get(`SELECT coalesce(sum(m.portions),0) stock FROM mat_items m
+        JOIN world_items w ON w.id=m.liveItemId WHERE m.kind=? AND m.rule=1 AND w.place=? AND w.holder IS NULL`,kind,placeId);
+      const portions=Math.max(0,goal-stock);
+      if (portions) build({requestId:digest([worldInstanceId,'restock',requestId,kind]),version,placeId,kind,name,portions});
+      restocked[kind]=portions;
+    }
+    return restocked;
+  }
+  return { join, build, restock, displayName: directory.displayName, tick, member };
 }

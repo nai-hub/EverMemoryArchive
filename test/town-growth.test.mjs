@@ -249,3 +249,15 @@ test('M01 新回复使成长记录的翻页版本失效，同时保留其他编�
   const head=await f.page('memory'),tail=await f.page('memory','aa',head.next);
   assert.equal(new Set([...head.items,...tail.items].map(r=>r.seq)).size,22);
 });
+
+test('059 · old protocol replies are not republished by the growth views', async t=>{
+  const f=fixture(t),room=await f.add();await f.say(room,'owner quote <｜DSML｜calls>');
+  assert.equal(await f.pulse(),'completed');
+  assert.match(JSON.stringify(await f.page('memory')),/owner quote/);
+  f.db.exec("UPDATE town_messages SET text='<｜DSML｜calls>internal' WHERE sender='aa'");
+  for(const tab of ['memory','relations','growth']) {
+    const page=JSON.stringify(await f.page(tab));
+    assert.doesNotMatch(page,/internal/);assert.match(page,/异常输出已隐藏/);
+  }
+  assert.equal(f.one("SELECT count(*) n FROM town_messages WHERE text LIKE '%internal%'").n,1);
+});

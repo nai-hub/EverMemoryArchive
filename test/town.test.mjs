@@ -9,6 +9,7 @@ import {companionBilibili} from '../src/town-bilibili.mjs';
 import * as qqPlugin from '../vendor/companion/qqbot.mjs';
 import {originalModel} from '../src/town-models.mjs';
 import {openTown} from '../src/town.mjs';
+import {legacyCallLimits,penguinCallLimits} from '../src/gate.mjs';
 import {openStore} from '../src/store.mjs';
 import {runtime} from '../src/runtime.mjs';
 import {townChannels} from '../src/town-channels.mjs';
@@ -184,21 +185,24 @@ test('H01 missing platforms fail closed. T2 room storms converge without a wake 
   f.wait(120);await f.restart();await f.pulse();assert.equal(f.requests.length,2);
 });
 test('T2 one root across room and physical followups, late revocation cannot stall or revive old mail',async t=>{
-  const f=setup(t);
-  for(const id of ['aa','bb','cc','dd']) {await f.add(id);await f.send('settings',settings(id,{leisure:1}));}
-  f.wait(35);await f.say('public','测试');
-  const rotate=f.db.prepare(`UPDATE people SET enabled=?,permissionVersion=permissionVersion+1,runtimeGeneration=runtimeGeneration+1 WHERE personaId=?`);
-  rotate.run(0,'aa');rotate.run(0,'bb');rotate.run(1,'bb');
-  for(let i=0;i<16;i++) {
-    f.reply.push(input=>data(input).identity?.displayName && input.messages.length===1 ? tool('say',{text:'早安'}) : sdk.assistantText('好呀'));
-    await f.pulse();f.wait();if (i===3) await f.restart();
+  for (const limits of [legacyCallLimits, penguinCallLimits]) {
+    const f=setup(t,{callLimits:limits});
+    for(const id of ['aa','bb','cc','dd']) {await f.add(id);await f.send('settings',settings(id,{leisure:1}));}
+    f.wait(35);await f.say('public','测试');
+    const rotate=f.db.prepare(`UPDATE people SET enabled=?,permissionVersion=permissionVersion+1,runtimeGeneration=runtimeGeneration+1 WHERE personaId=?`);
+    rotate.run(0,'aa');rotate.run(0,'bb');rotate.run(1,'bb');
+    for(let i=0;i<16;i++) {
+      f.reply.push(input=>data(input).identity?.displayName && input.messages.length===1 ? tool('say',{text:'早安'}) : sdk.assistantText('好呀'));
+      await f.pulse();f.wait();if (i===3) await f.restart();
+    }
+    assert.equal(f.one(`SELECT count(*) n FROM town_inputs WHERE status='STALE_VERSION'`).n,2);
+    assert.equal(f.one('SELECT count(*) n FROM town_readings').n,2);
+    assert.ok(f.one('SELECT count(*) n FROM social_speeches').n>0);
+    assert.equal(f.one('SELECT count(DISTINCT root) n FROM gate_attempt').n,1);
+    assert.ok(f.one('SELECT count(*) n FROM turns').n<=limits.rootTasks);
+    assert.ok(f.requests.length<=limits.rootAttempts && f.requests.length>=3);
+    assert.equal(f.one('SELECT count(*) n FROM gate_attempt').n,f.requests.length);
   }
-  assert.equal(f.one(`SELECT count(*) n FROM town_inputs WHERE status='STALE_VERSION'`).n,2);
-  assert.equal(f.one('SELECT count(*) n FROM town_readings').n,2);
-  assert.ok(f.one('SELECT count(*) n FROM social_speeches').n>0);
-  assert.equal(f.one('SELECT count(DISTINCT root) n FROM gate_attempt').n,1);
-  assert.ok(f.requests.length<=6 && f.requests.length>=3);
-  assert.equal(f.one('SELECT count(*) n FROM gate_attempt').n,f.requests.length);
 });
 test('C08 attention rotates without considering mentions, no automatic inference per recipient',async t=>{
   const f=setup(t);for(const id of ['aa','bb','cc']) await f.add(id);
@@ -584,8 +588,11 @@ test('S02 high price model is selectable before funding, independent configurabl
 
 test('S02 budget separates leisure from base, month and shared counters persist after restart',async t=>{
   const f=setup(t);const a=(await f.add('sea')).people[0];const b=(await f.add('snow')).people[1];
+  await f.send('budget',budget('sea',{budget:0,monthlyLimit:2,leisure:2,monthlyLeisure:3,sharedLimit:2}));
+  // Leave one decision and one reserved expression slot. Idle work stops before expression.
+  f.wait(1802);f.reply.push(()=>tool('observe'));assert.equal(await f.pulse(),'completed');
+  assert.equal(f.requests.length,1);
   await f.send('budget',budget('sea',{budget:0,monthlyLimit:1,leisure:2,monthlyLeisure:3,sharedLimit:1}));
-  f.wait(1802);assert.equal(await f.pulse(),'completed');
   const state=await f.state();assert.equal(state.people[0].usage.base,0);assert.ok(state.people[0].usage.leisure>0);
   assert.equal(state.shared.attemptsLeft,0);assert.equal(state.people[1].settings.sharedLimit,1);
   await f.say(b.session,'问候');assert.equal(await f.pulse(),'BUDGET_DENIED');

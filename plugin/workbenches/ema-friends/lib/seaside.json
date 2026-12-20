@@ -8,11 +8,17 @@
     {"id":"square","temperature":"mild","name":"灯塔广场","neighbors":["beach"]}
   ],
   "objects": [
-    {"id":"casement","rule":1,"name":"朝海的窗","shape":"panel","placeId":"kitchen","fixed":true},
+    {"id":"casement","rule":1,"name":"朝海的窗","shape":"panel","placeId":"kitchen","fixed":true,"transparent":true},
     {"id":"cupboard","rule":1,"name":"木柜","shape":"storage","placeId":"kitchen","fixed":true,"capacity":4},
     {"id":"jug","rule":1,"name":"玻璃水壶","shape":"vessel","placeId":"kitchen","capacity":4,"water":2},
     {"id":"cup-blue","rule":1,"name":"蓝杯","shape":"vessel","inside":"cupboard","capacity":1},
     {"id":"cup-white","rule":1,"name":"白杯","shape":"vessel","placeId":"kitchen","capacity":1}
+  ],
+  "sights": [
+    {"id":"sea","name":"海面","placeId":"terrace","via":[{"placeId":"kitchen","objectId":"casement"}]}
+  ],
+  "facilities": [
+    {"id":"terrace-bench","name":"露台长椅","placeId":"terrace","template":"seat","capacity":1,"affordances":["sit"]}
   ],
   "items": [
     {"id":"pool","placeId":"study","name":"《潮池手记》","kind":"book","pages":[

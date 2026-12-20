@@ -1,6 +1,6 @@
 import {objectRules} from './object-rules.mjs';
-import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion} from './tool-catalog.mjs';
-import {toolDefinition,validArgs,validV2} from './life-tools.mjs';
+import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion} from './tool-catalog.mjs';
+import {toolDefinition,validArgs,validV2,validV3} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
@@ -14,6 +14,57 @@ export { LIMIT as worldLimit, text as worldText };
 const version = n => Number.isSafeInteger(n) && n >= 0;
 const rejected = reasonCode => ({ receiptId: null, visible: { status: 'rejected', reasonCode } });
 
+export function ensureSightTables(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS world_sights (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      focusable INTEGER NOT NULL DEFAULT 1 CHECK(focusable IN (0, 1))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_sight_vias (
+      sightId TEXT NOT NULL REFERENCES world_sights,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      objectId TEXT NOT NULL REFERENCES world_objects,
+      PRIMARY KEY(sightId, placeId, objectId)
+    ) STRICT;
+  `);
+}
+
+export function seedSights(db, sights = [], idempotent = false) {
+  if (!db.isTransaction) throw new Error('world requires a transaction');
+  ensureSightTables(db);
+  if (!Array.isArray(sights)) throw new TypeError('invalid sights');
+  for (const sight of sights) {
+    if (!sight || typeof sight !== 'object' || !text(sight.id) || !text(sight.name) ||
+        !db.prepare('SELECT 1 FROM world_places WHERE id=?').get(sight.placeId)) {
+      throw new TypeError('invalid sight');
+    }
+    const focusable = sight.focusable ?? true;
+    if (typeof focusable !== 'boolean') throw new TypeError('invalid sight focusable');
+    if (idempotent) {
+      db.prepare('INSERT OR IGNORE INTO world_sights VALUES(?,?,?,?)').run(sight.id, sight.name, sight.placeId, +focusable);
+      if (!db.prepare('SELECT 1 FROM world_sights WHERE id=? AND name=? AND placeId=? AND focusable=?')
+        .get(sight.id, sight.name, sight.placeId, +focusable)) throw Error('SIGHT_CONFLICT');
+    } else {
+      db.prepare('INSERT INTO world_sights VALUES(?,?,?,?)').run(sight.id, sight.name, sight.placeId, +focusable);
+    }
+    for (const via of sight.via ?? []) {
+      if (!via || typeof via !== 'object' ||
+          !db.prepare('SELECT 1 FROM world_places WHERE id=?').get(via.placeId)) {
+        throw new TypeError('invalid sight via');
+      }
+      if (!db.prepare('SELECT 1 FROM world_objects WHERE id=? AND place=?').get(via.objectId, via.placeId)) {
+        continue;
+      }
+      if (idempotent) {
+        db.prepare('INSERT OR IGNORE INTO world_sight_vias VALUES(?,?,?)').run(sight.id, via.placeId, via.objectId);
+      } else {
+        db.prepare('INSERT INTO world_sight_vias VALUES(?,?,?)').run(sight.id, via.placeId, via.objectId);
+      }
+    }
+  }
+}
+
 function exact(obj, keys) {
   if (!obj || typeof obj !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(obj))) return false;
   return Reflect.ownKeys(obj).length === keys.length && keys.every(k => {
@@ -22,10 +73,11 @@ function exact(obj, keys) {
   });
 }
 
-function parseCall(call, subjectKind = 'persona',v2=false) {
+function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false) {
   if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
   const { callId, name, args } = call;
-  return (v2?validV2(name,args):validArgs(name,args,subjectKind)) ? structuredClone({callId,name,args}) : null;
+  const ok = v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
+  return ok ? structuredClone({callId,name,args}) : null;
 }
 
 // References survive a continuation attempt, not a different turn, lease or
@@ -62,7 +114,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       throw err;
     }
   }
-  write(() => db.exec(`
+  write(() => {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS world_seed (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1), ref_key BLOB NOT NULL
     ) STRICT;
@@ -99,11 +152,13 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       evidence_id TEXT NOT NULL UNIQUE, stream_id TEXT NOT NULL, seq INTEGER NOT NULL,
       fact TEXT NOT NULL, UNIQUE(stream_id,seq)
     ) STRICT;
-  `));
+  `);
+    ensureSightTables(db);
+  });
 
   const objects=write(()=>objectRules(db,clock,body,LIMIT));
 
-  function seed({ places, actors, items, sources, objects:instances }) {
+  function seed({ places, actors, items, sources, objects:instances, sights, facilities }) {
     return write(() => {
       if (db.prepare('SELECT 1 FROM world_seed').get()) throw new Error('world already seeded');
       if (!Array.isArray(places) || !places.length || !Array.isArray(actors) || !Array.isArray(items)) {
@@ -136,6 +191,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       }
       body?.seed({places,actors,items});
       objects.seed(instances,actors);
+      if (facilities?.length) objects.seedFacilities(facilities, false);
+      objects.seedPlantStates(items, false);
+      if (sights?.length) seedSights(db, sights, false);
       social?.seed({places,actors});
       worldAgent?.seed({places,sources});
       return true;
@@ -157,9 +215,6 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       now() < c.expiresAt && authorize(c) === true;
   }
 
-  // I11 only appends exits. Existing references remain bound to the same
-  // destination and position. Position revision fences leave/return;
-  // object revision fences take/put ABA without invalidating unrelated objects.
   function scene(c) {
     const actor = db.prepare(`SELECT a.place,a.revision,p.name,s.ref_key FROM world_actors a
       JOIN world_places p ON p.id=a.place CROSS JOIN world_seed s WHERE a.id=?`).get(c.personaId);
@@ -184,26 +239,67 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       destinations: exits.map(row => ({ ...row, destinationRef: ref('exit', row.id) })),
     };
     const counts=db.prepare(`SELECT count(*) FILTER (WHERE place=?) floor,count(*) FILTER (WHERE holder=?) hand FROM world_objects`).get(actor.place,c.personaId);
-    s.floorFull=local.length+counts.floor>=LIMIT;
+    const facCount=db.prepare('SELECT count(*) n FROM world_facilities WHERE placeId=?').get(actor.place).n;
+    s.floorFull=local.length+counts.floor+facCount>=LIMIT;
     s.handFull=held.length+counts.hand>=LIMIT;
     objects.extend(s,now());
+    s.canFocus=vision.lit && !(social && db.prepare(`SELECT 1 FROM social_actor_state WHERE personaId=? AND (occluded<>0 OR isolatedZone IS NOT NULL)`).get(c.personaId));
+    if (s.canFocus) {
+      const directSights = db.prepare('SELECT id,name,focusable FROM world_sights WHERE placeId=? ORDER BY id LIMIT ?')
+        .all(actor.place, LIMIT)
+        .map(({ id, name, focusable }) => ({
+          id, name, focusable: !!focusable, sound: 'clear', sightRef: ref('sight', id, 'direct'),
+        }));
+      const viaSights = db.prepare(`SELECT s.id,s.name,s.focusable,v.objectId,o.name AS viaName,
+          o.opened,o.transparent,o.revision AS objectRevision,o.owner,o.users
+        FROM world_sight_vias v JOIN world_sights s ON s.id=v.sightId
+        JOIN world_objects o ON o.id=v.objectId
+        WHERE v.placeId=? AND o.place=? AND o.rule=1 ORDER BY s.id,o.id LIMIT ?`)
+        .all(actor.place, actor.place, LIMIT)
+        .filter(r => (!r.owner || r.owner === c.personaId || JSON.parse(r.users).includes(c.personaId)) &&
+          (r.transparent === 1 || r.opened === 1))
+        .map(r => ({
+          id: r.id, name: r.name, focusable: !!r.focusable, via: r.viaName,
+          viaObjectId: r.objectId, viaObjectRevision: r.objectRevision,
+          sound: r.opened ? 'clear' : 'muffled',
+          sightRef: ref('sight', r.id, 'via', r.objectId, r.objectRevision),
+        }));
+      const sights = [...directSights, ...viaSights];
+      if (sights.length) s.sights = sights;
+    }
     if (social) {
       s.actors = vision.lit ? social.visibleActors(c, s) : [];
+      const names = new Set(), duplicates = new Set();
+      for (const {name} of s.actors) {
+        if (names.has(name)) duplicates.add(name);
+        names.add(name);
+      }
+      for (const peer of s.actors) if (duplicates.has(peer.name)) peer.ambiguous = true;
       s.invitations = social.visibleInvitations(c, s);
       s.jointActivities = social.visibleJointActivities(c, s);
     }
     return s;
   }
 
-  // Page only visible candidates. Cursor validity depends on the whole visible
-  // list and current authorization, never on the contents of a closed cabinet.
+  function appearance({name,posture,wakefulness,ambiguous}) {
+    return {name,posture,...(wakefulness && {wakefulness}),...(ambiguous && {ambiguous:true})};
+  }
+
   function observe(s, observedAt, areaRef) {
     const visibleItem = ({ name, itemRef, id, info }) => ({ name, itemRef, ...(info??body?.describe(s.viewer,id)) });
     const lists = {
       items: s.items.map(visibleItem), inventory: s.inventory.map(visibleItem),
       destinations: s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef })),
     };
-    if (s.actors?.length) lists.actors = s.actors.map(({ name, actorRef, posture }) => ({ name, actorRef, posture }));
+    if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
+      name, sightRef, focusable, sound, ...(via && { via }),
+    }));
+    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, hydrated, waterUnits }) => ({
+      name, facilityRef, template, capacity, occupied, affordances,
+      ...(uses?.length && { uses }), ...(affordance && { affordance, affordanceRef }),
+      ...(hydrated !== undefined && { hydrated, waterUnits }),
+    }));
+    if (s.actors?.length) lists.actors = s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef}));
     if (s.invitations?.length) lists.invitations = s.invitations.map(({ invitationId, proposerId, recipientId, ...pub }) => pub);
     if (s.jointActivities?.length) lists.jointActivities = s.jointActivities.map(({ activityId, ...pub }) => pub);
     const empty=()=>({items:[],inventory:[],destinations:[]});
@@ -224,12 +320,10 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     return { status:'observed',source:'world',scope:'local',observedAt,version:digest(view),...view };
   }
 
-  // I08 joins this private evidence to the original observation receipt. A
-  // claim is local to a viewer and place, never a global tracker for an item.
   function observation(c,s,receiptId,view) {
     const inspected=view.kind==='item';
     const candidates=[...s.items,...s.inventory].filter(o=>o.name===view.name);
-    const ambiguous=inspected && candidates.length!==1;
+    const ambiguous=view.kind==='actor' ? !!view.ambiguous : inspected && candidates.length!==1;
     const anchor=['local-v1',c.worldInstanceId,c.personaId,c.permissionVersion,c.sessionId??'',c.bindingVersion??0,
       s.actor.place,view.kind??'area',inspected && !ambiguous ? [view.name,candidates[0].id] : null];
     const scopeKey=createHmac('sha256',s.actor.ref_key).update(JSON.stringify(anchor)).digest('hex');
@@ -242,11 +336,24 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     }
   }
 
+  function actorScopes(c,s,call,view) {
+    const peers = new Map(s.actors.map(peer => [peer.actorRef,peer]));
+    const refs = view.kind === 'actor' ? [call.args.targetRef] : view.actors.map(a => a.actorRef);
+    return refs.map(ref => {
+      const peer = peers.get(ref);
+      if (!peer || peer.ambiguous || !peer.wakefulness) return null;
+      return createHmac('sha256',s.actor.ref_key).update(JSON.stringify(['local-actor-v1',c.worldInstanceId,
+        c.personaId,c.permissionVersion,c.sessionId??'',c.bindingVersion??0,s.actor.place,peer.personaId])).digest('hex');
+    });
+  }
+
   function trustedContext(ctx) {
-    const policy=ctx.lifeV2===true && currentPolicy(person?.(ctx.personaId));
-    const lifeV2=policy?.catalogVersion===lifeCatalogVersion;
+    const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true;
+    const policy=hasPolicyFlag && currentPolicy(person?.(ctx.personaId));
+    const lifeV3=policy ? policy.catalogVersion===sceneCatalogVersion : (ctx.lifeV3===true && !person);
+    const lifeV2=policy ? (policy.catalogVersion===lifeCatalogVersion || lifeV3) : (ctx.lifeV2===true && !person || lifeV3);
     const privateLifeRecall=lifeV2 && ctx.privateLifeRecall===true && privateLetter?.(ctx)===true;
-    return Object.freeze({...ctx,lifeV2,originalPlan:!!policy?.original,privateLifeRecall});
+    return Object.freeze({...ctx,lifeV2,lifeV3,originalPlan:!!policy?.original,privateLifeRecall});
   }
   function context(ctx) {
     const c=trustedContext(ctx);
@@ -256,16 +363,25 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       if (body?.sleeping(c) || worldAgent?.backlogged()) return unavailable('NOT_AVAILABLE');
       const s=scene(c);
       if (!s || now()>=c.expiresAt) return unavailable('NOT_AVAILABLE');
-      // The trusted adapter can register uses from the full authorized list.
-      // Only the selected page, never the private list, enters the prompt.
-      const visibleUses=new Set([...s.items,...s.inventory].flatMap(o=>o.info?.uses??[]));
+      const visibleUses=new Set([...s.items,...s.inventory,...(s.facilities??[])].flatMap(o=>o.info?.uses??o.uses??[]));
       return {scene:observe(s,clock()),visibleUses,plan:plans && {...plans.view(c,undefined,s,goals?.permits),...goals?.view(c)}};
     });
   }
   const snapshot=ctx=>context(ctx).scene;
 
-  // Resolve only against this person's current candidates. A stale, foreign,
-  // fabricated or invisible reference follows exactly the same rejection path.
+  function resolveFocusTarget(s, targetRef) {
+    if (!s.canFocus) return null;
+    const sight = s.sights?.find(x => x.sightRef === targetRef && x.focusable);
+    if (sight) return { kind: 'sight', id: sight.id, name: sight.name, viaObjectId: sight.viaObjectId ?? null, viaObjectRevision: sight.viaObjectRevision ?? null };
+    const fac = s.facilities?.find(f => f.facilityRef === targetRef);
+    if (fac) return { kind: 'facility', id: fac.id, name: fac.name, revision: fac.revision };
+    const item = [...s.items, ...s.inventory].find(i => i.itemRef === targetRef);
+    if (item) return { kind: item.object ? 'object' : 'item', id: item.id, name: item.name, revision: item.revision };
+    const peer = s.actors?.find(a => a.actorRef === targetRef && !a.ambiguous);
+    if (peer) return { kind: 'actor', id: peer.personaId, name: peer.name };
+    return null;
+  }
+
   function resolve(s, call) {
     const {name,args}=call;
     const c=s.viewer;
@@ -286,10 +402,14 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (name==='recall') return memory && {};
     if (handler==='body') {
       if (!body) return null;
-      if ((['sleep','rest','read'].includes(name) || (name==='controlActivity' && args.operation==='resume')) &&
+      if ((['sleep','rest','read','focus'].includes(name) || (name==='controlActivity' && args.operation==='resume')) &&
           social?.participating(c.personaId)) return null;
       let internal=call;
-      if (args.itemRef) {
+      if (name==='focus') {
+        const target = resolveFocusTarget(s, args.targetRef);
+        if (!target) return null;
+        internal = { ...call, args: { duration: args.duration, target } };
+      } else if (args.itemRef) {
         const item=[...s.items,...s.inventory].find(i=>i.itemRef===args.itemRef);
         if (!item) return null;
         internal={...call,args:{itemId:item.id}};
@@ -315,12 +435,18 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         const ref = args.targetRef;
         const item = floorItem(ref) || heldItem(ref);
         if (item) return { kind: 'item', name: item.name, held: !!heldItem(ref), ...(item.info??body?.describe(c,item.id)) };
-        const place = ref === s.here.destinationRef ? s.here : exit(ref);
+        const sight = s.sights?.find(x => x.sightRef === ref);
+        if (sight) return { kind: 'sight', name: sight.name, focusable: sight.focusable, sound: sight.sound, ...(sight.via && { via: sight.via }) };
+        const fac = s.facilities?.find(f => f.facilityRef === ref);
+        if (fac) return { kind: 'facility', name: fac.name, template: fac.template, capacity: fac.capacity, occupied: fac.occupied, affordances: fac.affordances,
+          ...(fac.uses?.length && { uses: fac.uses }), ...(fac.affordance && { affordance: fac.affordance, affordanceRef: fac.affordanceRef }),
+          ...(fac.hydrated !== undefined && { hydrated: fac.hydrated, waterUnits: fac.waterUnits }) };
+        const place = ref === s.here.destinationRef ? s : exit(ref);
         if (place) return { kind:'place', name:place.name };
         const local=observe(s,clock());
         if (ref===local.areaRef || local.pages?.some(p=>p.areaRef===ref)) return {kind:'place',name:s.here.name};
         const peer = s.actors?.find(a => a.actorRef === ref);
-        return peer && { kind: 'actor', name: peer.name, posture: peer.posture };
+        return peer && { kind:'actor', place:s.here.name, ...appearance(peer) };
       }
       case 'move': return exit(args.destinationRef);
       case 'take': return !s.handFull && floorItem(args.itemRef);
@@ -367,6 +493,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           taking ? actor.place : null, taking ? null : c.personaId);
     }
     if (change.changes !== 1) throw new Error('world version fence');
+    if (moving || taking) body?.reconcileFocus?.(actor.place, clock());
     const visible = moving
       ? { status: 'committed', action: name, from: actor.name, to: target.name }
       : { status: 'committed', action: name, item: target.name, place: actor.name };
@@ -379,12 +506,10 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     };
   }
 
-  // Policy 1. Reserve the entire deterministic prefix including release.
-  // A cancellation cannot recycle slots. I02 and I08 are counted separately.
   function stages({name,args}) {
     if (name==='read' || (name==='controlActivity' && args.operation==='resume')) return 3;
     if (name==='sleep' || name==='proposeEvent') return 2;
-    if (name==='rest' || name==='startJoint' || (name==='changePlan' && args.operation!=='cancel')) return 1;
+    if (name==='rest' || name==='focus' || name==='startJoint' || (name==='changePlan' && args.operation!=='cancel')) return 1;
     return 0;
   }
   function fits(root,turn,n) {
@@ -429,13 +554,15 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     }
     else if (name === 'inspect') {
       visible = { status: 'inspected', source: 'world', scope: 'local', observedAt: clock(),
-        version: digest(call.args.targetRef), ...target };
+        version: digest(target.kind === 'actor' ? [call.args.targetRef,target] : call.args.targetRef), ...target };
     } else {
       effect = apply(c, name, s, target);
       visible = { ...effect.visible };
       if (name === 'take') visible.itemRef = s.itemRef('held-item', target.id, effect.afterRevision);
     }
-    // Read results have an SDK correlation ID, never a synthetic action effect.
+    if ((name === 'inspect' && visible.kind === 'actor') || (name === 'observe' && !visible.partial && visible.actors?.length)) {
+      origin.actorScopes = actorScopes(c,s,call,visible);
+    }
     const response = { receiptId, callId, visible, committedAt: at };
     if (toolPolicy(name,c.subjectKind)?.permission!=='r') {
       Object.assign(response, { commandId: randomUUID(), businessKey: key, payloadDigest: payload,
@@ -461,8 +588,6 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       event = { eventId, receiptId, worldInstanceId, personaId, turnId, rootEventId, type,
         sessionId: c.sessionId, bindingVersion: c.bindingVersion,
         occurredAt: clock(), visible: effect.visible, permissionVersion: c.permissionVersion,
-        // A transfer may revise both vessels and ancestors. Order these
-        // commands by committed fact sequence, not one participant's revision.
         streamId: type==='object.changed'?digest([worldInstanceId,type]):digest([worldInstanceId, type, objectRef]),
         seq: type==='object.changed'?db.prepare('SELECT coalesce(max(seq),0)+1 n FROM world_effects WHERE stream_id=?')
           .get(digest([worldInstanceId,type])).n:afterRevision-1,
@@ -504,8 +629,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         }
       }
     }
+    const v3=subjectKind==='persona' && c.lifeV3;
     const v2=subjectKind==='persona' && c.lifeV2;
-    const call = parseCall(raw, subjectKind,v2);
+    const call = parseCall(raw, subjectKind, v2, v3);
     if (!call || (c.originalPlan && call.name==='viewPlan' && call.args.pageRef)) {
       return rejected(text(raw?.name) && !toolDefinition(raw.name, subjectKind)
         ? 'CAPABILITY_UNAVAILABLE' : 'INVALID_ARGUMENT');
@@ -527,9 +653,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     }
     const first = read(check);
     if (first.result) return first.result;
-    if (first.target) beforeCommit?.(); // test seam, never hold a writer across it
+    if (first.target) beforeCommit?.();
     return write(() => {
-      if (!parseCall(call, subjectKind,v2)) return rejected('INVALID_ARGUMENT');
+      if (!parseCall(call, subjectKind, v2, v3)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();
