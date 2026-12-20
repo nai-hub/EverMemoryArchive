@@ -1,19 +1,22 @@
 // Offline S-DET. The preview owns the temporary archive and synthetic Penguin responses.
-import {preview} from './preview-friends.mjs';
+import {preview,sourcePreview} from './preview-friends.mjs';
 import assert from 'node:assert/strict';
-import {existsSync, readFileSync} from 'node:fs';
-import {homedir} from 'node:os';
+import {existsSync, mkdtempSync, readFileSync} from 'node:fs';
+import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 const cached = join(homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs');
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE ?? (existsSync(cached) ? cached : 'playwright'));
-const out = readFileSync(new URL('../dist/friends-build.txt',import.meta.url),'utf8').trim();
+const out = sourcePreview ? mkdtempSync(join(process.env.EMA_TOWN_SHOTS ?? tmpdir(),'town-browser-')) : readFileSync(new URL('../dist/friends-build.txt',import.meta.url),'utf8').trim();
+console.log(sourcePreview ? 'S-DET worktree' : 'S-DET packaged',out);
 const browser = await chromium.launch({
   executablePath:process.env.CHROME_BIN ?? '/bin/google-chrome',
   args:['--disable-background-networking','--disable-component-update','--disable-sync','--no-first-run','--disable-default-apps'],
 });
 try {
   for (const width of [1366,390]) {
+    await sceneReceipt(width);
+    await windowReceipt(width);
     const app = await preview({town:true});
     try {
       assert.equal(new URL(app.origin).hostname,'127.0.0.1');
@@ -24,6 +27,109 @@ try {
     } finally { await app.close(); }
   }
 } finally { await browser.close(); }
+
+// Synthetic SDK → gate → world → private history → browser. The injected
+// choices are test events. No message inspection or HTTP response overrides.
+async function windowReceipt(width) {
+  const sizes=[];
+  let ref;
+  const app=await preview({town:true,choose(sdk,scene,tools){
+    sizes.push(tools.length);
+    const call=(name,args)=>sdk.toolCall({name,arguments:JSON.stringify(args),toolCallId:'probe'+sizes.length});
+    switch(sizes.length) {
+      case 1: return call('move',{destinationRef:scene.destinations.find(d=>d.name==='小厨房').destinationRef});
+      case 2: return sdk.assistantText('到了。');
+      case 3: ref=scene.items.find(o=>o.name==='朝海的窗').itemRef;return call('open',{targetRef:ref});
+      case 4: return call('inspect',{targetRef:ref});
+      default: return call('observe',{});
+    }
+  }});
+  try {
+    const page=await browser.newPage({viewport:{width,height:850},locale:'zh-CN',hasTouch:width<500,serviceWorkers:'block'});
+    try {
+      await page.route('**/*',route=>route.request().url().startsWith(app.origin+'/')?route.continue():route.abort());
+      const base=app.origin+'/api/town/';
+      const created=await page.request.post(base+'create',{headers:{origin:app.origin},data:{requestId:crypto.randomUUID(),
+        version:0,id:'leaf',name:'小叶',address:'朋友',profile:'喜欢在海边散步。',training:'',avatar:''}});
+      assert.equal(created.status(),200);
+      await page.goto(app.origin+'/ui/town.html');
+      const send=async text=>{await page.fill('#draft',text);await page.click('#send');};
+      await send('你想去厨房吗？');
+      await page.locator('#messages .message:not(.mine)').filter({hasText:'到了。'}).waitFor();
+      await send('能开一下窗吗？');
+      const visible=page.locator('#messages .action-state').filter({hasText:'朝海的窗已打开'});
+      await visible.waitFor();
+      const verify=async()=>{
+        await visible.waitFor();
+        assert.match(await page.locator('#messages .mine').last().textContent(),/已读 · 回复失败朝海的窗已打开/);
+        assert.equal(await page.locator('#messages .message:not(.mine)').count(),1);
+        assert.equal(await visible.count(),1);
+        assert.deepEqual(sizes.slice(2),[27,27,27,27,27,0]);
+      };
+      await verify();
+      await page.screenshot({path:join(out,`town-window-${width}.png`)});
+      await page.reload();await verify();
+      const state=await (await page.request.get(base+'state')).json();
+      assert.equal(state.world.items.find(o=>o.name==='朝海的窗').opened,true);
+      console.log(`M1 window receipt verified at ${width}px`);
+    } finally {await page.close();}
+  } finally {await app.close();}
+}
+
+// Explicitly grant the scene catalog to a fresh synthetic role only. The UI
+// reads the resulting projection, never a scripted activity or timer.
+async function sceneReceipt(width) {
+  let step = 0;
+  const app = await preview({town:true,sceneTools:true,choose(sdk,scene,tools,last) {
+    const call = (name,args) => sdk.toolCall({name,arguments:JSON.stringify(args),toolCallId:'scene'+step});
+    switch (++step) {
+      case 1: return call('move',{destinationRef:scene.destinations.find(d => d.name === '海景露台').destinationRef});
+      case 2: return sdk.assistantText('到了。');
+      case 3: return call('observe',{});
+      case 4: {
+        const seat = JSON.parse(last.payload.output).facilities.find(f => f.name === '露台长椅');
+        return call('use',{targetRef:seat.facilityRef,affordanceRef:seat.affordanceRef,inputRefs:[]});
+      }
+      case 5: return call('observe',{});
+      case 6: return call('focus',{targetRef:JSON.parse(last.payload.output).sights[0].sightRef,duration:300});
+      default: return sdk.assistantText('嗯。');
+    }
+  }});
+  try {
+    const page = await browser.newPage({viewport:{width,height:850},locale:'zh-CN',hasTouch:width<500,serviceWorkers:'block'});
+    try {
+      await page.route('**/*',route => route.request().url().startsWith(app.origin+'/') ? route.continue() : route.abort());
+      const base = app.origin+'/api/town/';
+      const created = await page.request.post(base+'create',{headers:{origin:app.origin},data:{requestId:crypto.randomUUID(),
+        version:0,id:'sea',name:'小海',address:'朋友',profile:'喜欢在海边散步。',training:'',avatar:''}});
+      assert.equal(created.status(),200);
+      await page.goto(app.origin+'/ui/town.html');
+      await page.fill('#draft','下午好。');
+      await page.click('#send');
+      // Only a fresh turn at the terrace may gain the seat's use capability.
+      await page.locator('#messages .bubble').filter({hasText:'到了。'}).waitFor({timeout:15000});
+      await page.fill('#draft','那边怎么样？');
+      await page.click('#send');
+      await page.locator('#messages .action-state').filter({hasText:'专注观察已受理'}).waitFor({timeout:15000});
+      assert.equal(step,7);
+      assert.match(await page.textContent(width===390?'#mobile-world':'#glance'),/海景露台.*观察海面/);
+      await page.locator(width===390?'#mobile-world':'#to-world').press('Enter');
+      assert.equal(await page.evaluate(() => document.activeElement.id),'detail');
+      for (const id of ['.marker[aria-pressed=true]','#entities','#detail']) {
+        assert.match(await page.textContent(id),/观察海面/);
+        assert.doesNotMatch(await page.textContent(id),/已完成|focusing|factRef/);
+      }
+      assert.match(await page.textContent('#detail .activity-progress'),/已记录 0\/300 秒.*开始.*预计.*结束/);
+      for (const id of ['#entities','#detail']) assert.match(await page.textContent(id),/露台长椅.*已占用 1\/1/);
+      await page.screenshot({path:join(out,`town-focus-${width}.png`),fullPage:true});
+      const state = await (await page.request.get(base+'state')).json();
+      assert.equal(state.world.actors[0].activity,'focus');
+      assert.equal(state.world.watermark.complete,true);
+      assert.equal(step,7,'viewing did not invoke the SDK again');
+      console.log(`M3 focus and occupied seat verified at ${width}px`);
+    } finally { await page.close(); }
+  } finally { await app.close(); }
+}
 
 async function exercise(page,{origin},width) {
   const base = `${origin}/api/town/`, errors = [], requests = [], external = [];
@@ -49,6 +155,8 @@ async function exercise(page,{origin},width) {
     external.push(new URL(url).origin);
     return route.abort();
   });
+  await page.route(`${origin}/workbench-ui.css`, route =>
+    route.fulfill({status:200, contentType:'text/css', body:'body { padding: 16px; }'}));
   const click = selector => page.click(selector);
   const fill = (id,value) => page.fill('#'+id,value);
   const select = (id,value) => page.selectOption('#'+id,value);
@@ -56,7 +164,7 @@ async function exercise(page,{origin},width) {
   const category = id => click(`#categories [aria-controls="${id}-panel"]`);
   const flash = 'deepseek/deepseek-v4-flash', pro = 'deepseek/deepseek-v4-pro';
   const bodies = path => requests.filter(r => r.path === path).map(r => r.body);
-  const writes = () => requests.filter(r => r.method === 'POST' && !['feed','history','external','export','growth','qr','ledger'].includes(r.path));
+  const writes = () => requests.filter(r => r.method === 'POST' && !['feed','history','external','export','growth','qr','ledger','receipt'].includes(r.path));
   const response = path => page.waitForResponse(r => r.url() === base+path);
   async function command(selector,path,fields) {
     const count = bodies(path).length;
@@ -70,6 +178,33 @@ async function exercise(page,{origin},width) {
     assert.ok(Number.isSafeInteger(b.version));
     assert.match(b.requestId,/^[a-f0-9-]{36}$/);
     return {b,result};
+  }
+  // The workbench lives inside an iframe. Full-page captures hide overflow and
+  // Playwright clicks may scroll obscured controls into view before acting.
+  async function checkChatViewport(room) {
+    const initial = page.viewportSize();
+    const sizes = width === 1366 ? [[1366,850],[1280,580],[1024,480],[871,512],[800,600]] :
+      [[390,850],[375,667],[320,568],[320,320],[375,320],[768,420],[667,375]];
+    try {
+      for (const [w,h] of sizes) {
+        await page.setViewportSize({width:w,height:h});
+        const issues = await page.evaluate(() => {
+          const root = document.documentElement, errors = [];
+          if (root.scrollHeight > innerHeight || root.scrollWidth > innerWidth || scrollY || scrollX) errors.push('document');
+          for (const box of document.querySelectorAll('main,#conversation')) {
+            if (box.scrollHeight > box.clientHeight + 1) errors.push(box.id || 'main');
+          }
+          for (const selector of ['#person','nav [data-view=chat]','#draft','#send','#scroll']) {
+            const el = document.querySelector(selector), box = el.getBoundingClientRect();
+            if (box.top < 0 || box.bottom > innerHeight || box.left < 0 || box.right > innerWidth || box.height < 32 ||
+              !el.contains(document.elementFromPoint(box.x + box.width/2, box.y + box.height/2))) errors.push(selector);
+          }
+          return errors;
+        });
+        assert.deepEqual(issues,[],`${room} ${w}×${h}: ${issues.join(', ')}`);
+      }
+      console.log(`${room} viewport verified`,sizes.map(s=>s.join('x')).join(' '));
+    } finally { await page.setViewportSize(initial); }
   }
   async function screenshot(name) {
     const layout = await page.evaluate(async () => {
@@ -112,7 +247,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#channels,.role-bar,.models,#card-list,.bubble,.save-row,.setting-menu')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -134,6 +269,65 @@ async function exercise(page,{origin},width) {
     assert.doesNotMatch(await page.textContent('body'),/配对/);
     assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length),0);
     assert.equal(page.url(),origin+'/ui/town.html');
+    assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
+    const sync = await page.textContent('#sync');
+    assert.match(sync, /版本 0\.5\.12(?!\.\d)/);
+    assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
+  }
+  async function checkHostDefense() {
+    const padding = await page.evaluate(async () => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = '/workbench-ui.css';
+      await new Promise((resolve, reject) => {
+        link.onload = resolve;
+        link.onerror = () => reject(new Error('workbench-ui.css failed to load'));
+        document.head.prepend(link);
+      });
+      try {
+        const style = getComputedStyle(document.body);
+        return [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft];
+      } finally {
+        link.remove();
+      }
+    });
+    assert.deepEqual(padding, ['0px', '0px', '0px', '0px']);
+    const initial = page.viewportSize();
+    const sizes = width === 1366 ? [[1366,850],[800,600]] : [[390,850],[320,568]];
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = '20px';
+      document.documentElement.style.colorScheme = 'light';
+    });
+    try {
+      for (const [w,h] of sizes) {
+        await page.setViewportSize({width:w,height:h});
+        for (const view of ['chat', 'world', 'feed', 'settings']) {
+          await tab(view);
+          const overflow = await page.evaluate(() => {
+            const root = document.documentElement;
+            return {
+              scrollHeight:root.scrollHeight, innerHeight,
+              scrollWidth:root.scrollWidth, innerWidth,
+              scrollY, scrollX,
+            };
+          });
+          assert.ok(
+            overflow.scrollHeight <= overflow.innerHeight &&
+            overflow.scrollWidth <= overflow.innerWidth &&
+            overflow.scrollY === 0 && overflow.scrollX === 0,
+            `host style overflow in ${view} ${w}×${h}: ${JSON.stringify(overflow)}`
+          );
+        }
+      }
+      console.log(`host style defense verified at ${width}px`);
+    } finally {
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = '';
+        document.documentElement.style.colorScheme = '';
+      });
+      await page.setViewportSize(initial);
+      await tab('chat');
+    }
   }
   async function checkFetches() {
     const calls = await page.evaluate(() => window.townFetches);
@@ -219,7 +413,22 @@ async function exercise(page,{origin},width) {
   assert.equal(message.b.room,session); assert.equal(message.b.mention,null);
   await page.waitForSelector('#messages .message:not(.mine) .bubble:text-is("收到啦。")');
   assert.equal(await page.locator('#messages b').count(),0);
+  // S-DET preview routes, temporary town and synthetic SDK text. No projection mocks here.
+  assert.match(await page.textContent('#audience'),/其他角色不可见.*获准成员共享小镇账号/);
+  assert.match(await page.textContent('#messages .mine .feedback'),/^已读 · 回复已送达$/);
+  assert.equal(await page.locator('#messages .action-state,#messages .message:not(.mine) .feedback').count(),0);
+  await checkChatViewport('private');
   await screenshot('chat');
+  const jump = width === 390 ? '#mobile-world' : '#to-world';
+  const summary = width === 390 ? '#mobile-world' : '#glance';
+  const initialActor = message.result.world.actors.find(a => a.id === first.b.id);
+  const initialPlace = message.result.world.places.find(p => p.id === initialActor?.placeId);
+  if (initialPlace) {
+    assert.ok((await page.textContent(summary)).includes(initialPlace.name));
+    await click(jump);
+    assert.equal(await page.textContent('#detail h2'),initialPlace.name);
+    await tab('chat');
+  } else assert.ok(await page.isDisabled(jump));
 
   await click('#add');
   await fill('identifier','yu_02');
@@ -236,7 +445,8 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.inputValue('#draft'),'');
   await fill('draft','第一位朋友的草稿');
   await click('#contacts .contact:first-child');
-  assert.match(await page.textContent('#audience'),/本世界所有人可见/);
+  assert.match(await page.textContent('#audience'),/本世界所有人可见.*可见不等于已读/);
+  assert.match(await page.textContent('#public-tools'),/点名只作称呼.*不指定谁回复.*公平.*轮转.*不含后来翻阅/);
   assert.equal(await page.inputValue('#draft'),'');
   await select('mention','yu_02');
   await fill('draft','这里的傍晚真美。');
@@ -247,8 +457,12 @@ async function exercise(page,{origin},width) {
   const shared = await command('#send','message',['room','text','mention']);
   assert.equal(shared.b.room,'public'); assert.equal(shared.b.mention,'yu_02');
   assert.equal((await page.textContent('#messages')).includes(greeting),false);
+  const broadcast = shared.result.messages.find(m => m.room === 'public' && m.sender === null && m.text === shared.b.text);
+  assert.ok(broadcast.attention.offered >= 0 && broadcast.attention.offered <= 2);
+  assert.match(await page.textContent('#messages .mine .attention'),/^本次即时机会 [0-2] 次 · 已读 [0-2] 人 · 已回复 [0-2] 人/);
   await fill('draft','给所有人问好');
   assert.equal((await command('#send','message',['room','text','mention'])).b.mention,null);
+  await checkChatViewport('public');
   await screenshot('public');
   await select('person','lin_01');
   assert.equal(await page.inputValue('#draft'),'第一位朋友的草稿');
@@ -263,6 +477,7 @@ async function exercise(page,{origin},width) {
   await page.waitForSelector('#history .bubble');
   assert.ok((await page.textContent('#history')).includes(greeting));
   assert.deepEqual(bodies('history').at(-1),{room:session,before:0});
+  assert.match(await page.textContent('#history .mine .feedback'),/已读 · 回复已送达/);
   await screenshot('archive');
   await click('#close');
 
@@ -280,6 +495,72 @@ async function exercise(page,{origin},width) {
   await screenshot('entities');
   await click('#map-tab');
   if (await page.isEnabled('#follow')) await page.check('#follow');
+  // A full kitchen must produce a real no-op receipt. Its lost response can
+  // only be recovered by a read with the original key, never a second POST.
+  assert.match(await page.textContent('#kitchen-stock'),/食物 72 份.*饮水 96 份/);
+  // Inspect the tab before the intercepted command can reach the server.
+  const recoveryKey = 'ema.town.world-receipt.v1';
+  const stored = () => page.evaluate(key => {
+    if (localStorage.length || sessionStorage.length !== 1) return null;
+    return JSON.parse(sessionStorage.getItem(key));
+  },recoveryKey);
+  async function checkStored(saved,kind,{requestId,version},scope) {
+    assert.match(scope,/^[a-f0-9]{64}$/);
+    assert.match(saved.digest,/^[a-f0-9]{64}$/);
+    assert.ok(Number.isSafeInteger(saved.timestamp) && Math.abs(Date.now()-saved.timestamp) < 60000);
+    assert.deepEqual(saved,{kind,requestId,version,scope,digest:saved.digest,timestamp:saved.timestamp});
+    assert.deepEqual(await stored(),saved);
+  }
+  const receiptStart = bodies('receipt').length;
+  let full, storedRestock;
+  await page.route(base+'restock',async route => {
+    storedRestock = await stored();
+    const r = await route.fetch();
+    assert.equal(r.status(),200);
+    full = await r.json();
+    await route.abort();
+  },{times:1});
+  await page.route(base+'receipt',async route => {
+    const r = await route.fetch();
+    await route.fulfill({response:r,json:{...await r.json(),committedVersion:bodies('restock')[0].version-1}});
+  },{times:1});
+  const restockLost = page.waitForEvent('requestfailed',r => r.url() === base+'restock');
+  await page.locator('#restock').evaluate(button => {
+    button.click();
+    if (!button.disabled) throw Error('restock did not lock synchronously');
+    button.click();
+  });
+  await restockLost;
+  await page.reload();
+  await page.waitForSelector('#sheet-error:has-text("不符")');
+  await page.waitForSelector('#check-build:enabled');
+  assert.deepEqual(full.restocked,{food:0,water:0});
+  const [request] = bodies('restock');
+  assert.deepEqual(Object.keys(request).sort(),['requestId','version']);
+  assert.match(await page.textContent('#build-recovery'),/补给结果未知/);
+  await checkStored(storedRestock,'restock',request,full.recoveryScope);
+  assert.deepEqual(bodies('receipt').slice(receiptStart),[{requestId:request.requestId}]);
+  await click('#close'); await click('#restock');
+  await click('#check-build'); await page.waitForSelector('#sheet',{state:'hidden'});
+  assert.deepEqual(bodies('receipt').slice(receiptStart),Array(2).fill({requestId:request.requestId}));
+  assert.equal(bodies('restock').length,1);
+  assert.equal(await page.textContent('#receipt'),`回执 ${full.receiptId}`);
+  assert.match(await page.textContent('#restock-result'),/足量.*未新增/);
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length),0);
+  await screenshot('restock-full');
+  const previousLookups = bodies('receipt').length;
+  // Isolated projection: show the receipt deltas, not a guess from the floor.
+  await page.route(base+'restock',async route => {
+    const state = await (await page.request.get(base+'state')).json();
+    state.version++; state.world.watermark.version = state.version;
+    await route.fulfill({json:{...state,receiptId:'synthetic-restock',restocked:{food:3,water:1}}});
+  },{times:1});
+  await command('#restock','restock',[]);
+  assert.match(await page.textContent('#restock-result'),/新增.*食物 3 份.*饮水 1 份/);
+  await screenshot('restock-delta');
+  await page.reload(); await entered(); await tab('world');
+  if (await page.isEnabled('#follow')) await page.check('#follow');
+  console.log(`restock receipt, no-op and synthetic delta verified at ${width}px`);
   const buildKeys = ['name','placeId','kind','texture'];
   await click('#build');
   await click('.presets button:first-of-type');
@@ -307,14 +588,273 @@ async function exercise(page,{origin},width) {
   assert.match(await page.textContent('#entities'),/纸风车/);
   await click('#map-tab');
 
+  // UX11: same item form, server-provided templates and bounds, one visible collection.
+  const prepare = async (template,name) => {
+    await click('#build'); await select('kind','item'); await select('target',location.id);
+    await select('item-template',template); await fill('building-name',name);
+  };
+  await prepare('seat','靠窗座位');
+  assert.deepEqual(await page.locator('#item-template option').evaluateAll(opts => opts.map(o => o.value)),
+    ['',...library.result.world.templates.map(t => t.id)]);
+  assert.equal(await page.inputValue('#capacity'),'1');
+  await fill('capacity','17');
+  assert.equal(await page.locator('#construction').evaluate(form => form.checkValidity()),false);
+  await fill('capacity','2');
+  await screenshot('facility');
+  const seat = await command('#confirm-build','build',[...buildKeys,'template','capacity']);
+  assert.equal(seat.b.template,'seat'); assert.equal(seat.b.capacity,2);
+  await prepare('panel','临海玻璃窗');
+  assert.ok(await page.isHidden('#capacity'));
+  const panel = await command('#confirm-build','build',[...buildKeys,'template']);
+  assert.equal(panel.b.template,'panel');
+  for (const id of ['#entities','#detail']) {
+    assert.match(await page.textContent(id),/靠窗座位.*已占用 0\/2/);
+    assert.match(await page.textContent(id),/临海玻璃窗.*已关闭 · 透明/);
+  }
+  // UX12: transport loss *after* commit, then failed/mismatched reads and an
+  // authorized lookup. Route.fetch makes a real request to this isolated API.
+  const buildCount = bodies('build').length;
+  await prepare('planter','窗边的薄荷');
+  let committed, storedBuild;
+  await page.route(base+'build',async route => {
+    storedBuild = await stored();
+    const r = await route.fetch();
+    assert.equal(r.status(),200);
+    committed = await r.json();
+    await route.abort();
+  },{times:1});
+  await page.route(base+'receipt',route => route.fulfill({json:{found:false,requestId:route.request().postDataJSON().requestId}}),{times:1});
+  const buildLost = page.waitForEvent('requestfailed',r => r.url() === base+'build');
+  await click('#confirm-build');
+  await buildLost;
+  await page.reload();
+  await page.waitForSelector('#sheet-error:has-text("暂未查到")');
+  await page.waitForSelector('#check-build:enabled');
+  assert.match(await page.textContent('#build-recovery'),/结果未知/);
+  assert.ok(await page.isHidden('#confirm-build'));
+  const lost = bodies('build').at(-1);
+  assert.equal(lost.template,'planter');
+  await checkStored(storedBuild,'build',lost,committed.recoveryScope);
+  assert.deepEqual(bodies('receipt').slice(previousLookups),[{requestId:lost.requestId}]);
+  await screenshot('build-unknown');
+  await click('#close'); await select('person','yu_02');
+  // Selection isn't persisted with a receipt. Reopen the location explicitly.
+  await click('#list-tab'); await click('#entities button:has-text("山海图书馆")'); await click('#map-tab');
+  await click('#build');
+  await page.route(base+'receipt',async route => {
+    const r = await route.fetch();
+    await route.fulfill({response:r,json:{...await r.json(),digest:'0'.repeat(64)}});
+  },{times:1});
+  await click('#check-build');
+  await page.waitForSelector('#sheet-error:has-text("不符")');
+  const [verified] = await Promise.all([response('receipt'),click('#check-build')]);
+  const receipt = await verified.json();
+  await page.waitForSelector('#sheet',{state:'hidden'});
+  assert.equal(await page.inputValue('#person'),'yu_02');
+  assert.equal(receipt.receiptId,committed.receiptId);
+  assert.equal(receipt.digest,storedBuild.digest);
+  assert.equal(await page.textContent('#receipt'),`回执 ${committed.receiptId}`);
+  assert.deepEqual(bodies('receipt').slice(previousLookups),Array(3).fill({requestId:lost.requestId}));
+  assert.equal(bodies('build').length,buildCount+1);
+  assert.equal(receipt.world.items.filter(item => item.name === lost.name).length,1);
+  assert.match(await page.textContent('#detail'),/窗边的薄荷.*未浇水/);
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length),0);
+  await select('person','lin_01');
+  // Second client: a reused key with a different body is not a new command.
+  const postBuild = data => page.request.post(base+'build',{headers:{origin},data});
+  const changedKey = await postBuild({...lost,capacity:2});
+  assert.equal(changedKey.status(),409); assert.equal((await changedKey.json()).error,'CONFLICT');
+  await prepare('seat','旧草稿');
+  // Inject the other writer immediately before the browser's request arrives.
+  await page.route(base+'build',async route => {
+    const other = await postBuild({...route.request().postDataJSON(),requestId:crypto.randomUUID(),name:'另一把座椅'});
+    assert.equal(other.status(),200);
+    await route.continue();
+  },{times:1});
+  const [conflict] = await Promise.all([response('build'),click('#confirm-build')]);
+  assert.equal(conflict.status(),409); assert.equal((await conflict.json()).error,'STALE_VERSION');
+  await page.waitForSelector('#construction-conflict button:enabled');
+  assert.ok(await page.isDisabled('#confirm-build'));
+  assert.equal(await page.inputValue('#building-name'),'旧草稿');
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length),0);
+  await click('#close');
+  assert.match(await page.textContent('#entities'),/另一把座椅/);
+  assert.doesNotMatch(await page.textContent('#entities'),/旧草稿/);
+  console.log(`M3 templates, original receipt and conflict verified at ${width}px`);
+
   // Separate projection fixtures exercise older content without asking anyone to publish.
   const reads = writes().length;
   const at = library.result.world.tick;
   const stateRoute = base+'state';
+  // UX08: reject partial and older projections even at the current town
+  // version. A subsequent full authorized read converges without a write.
+  for (const damage of ['gap','older','missing']) {
+    await page.route(stateRoute,async route => {
+      const r = await route.fetch(), data = await r.json();
+      if (damage === 'gap') data.world.watermark.complete = false;
+      if (damage === 'older') data.world.watermark.seq = 0;
+      if (damage === 'missing') delete data.world.watermark;
+      data.world.items[0].name = '不可采纳的旧物品';
+      await route.fulfill({response:r,json:data});
+    });
+    await refresh();
+    assert.match(await page.textContent('#notice'),/陈旧或不完整/);
+    assert.doesNotMatch(await page.textContent('#entities'),/不可采纳/);
+    if (damage === 'gap') await screenshot('stale');
+    await page.unroute(stateRoute); await refresh();
+    assert.ok(await page.isHidden('#notice'));
+    assert.match(await page.textContent('#entities'),/窗边的薄荷/);
+  }
+  assert.equal(writes().length,reads);
   const overlay = async (route,extra) => {
     const real = await route.fetch();
     await route.fulfill({response:real,json:{...await real.json(),...extra}});
   };
+  // M1 S-DET mock routes. Exercise UI projections the text-only preview cannot produce.
+  {
+    const room = 'mock-m1', owner = 'lin_01';
+    const actor = {id:owner,placeId:location.id,activity:'joint_activity',activityLabel:'一起读《春日来信》'};
+    const mockMessage = (seq,text,feedback) => ({room,seq,text,at,sender:null,status:'CAPABILITY_UNAVAILABLE',feedback});
+    const result = {read:true,reply:'failed',actions:[{status:'committed',label:'窗已打开'}]};
+    const earlier = mockMessage(9,'更早的一封信',{...result,actions:[{status:'accepted',label:'已受理 <b>阅读</b>'}]});
+    const states = {waiting:'等待处理',processing:'正在处理',delivered:'回复已送达',declined:'对方选择不回复',silent:'本次未回复',
+      unavailable:'回复暂不可用',unknown:'回复结果未知',limited:'回复受限',expired:'回复机会已过期'};
+    const messages = Array.from({length:80},(_,i) => mockMessage(10+i,`第 ${i+1} 封信`));
+    Object.keys(states).forEach((reply,i) => { messages[i].feedback = {read:i>0,reply,actions:[]}; });
+    messages[9].feedback = {...result,actions:['committed','accepted','rejected','unknown'].map(status => ({status}))};
+    messages[10].status = 'CONFIRMED';
+    messages[11] = {...messages[11],sender:owner,status:'CONFIRMED',feedback:result};
+    messages[78].text = '长消息'.repeat(100);
+    messages[79] = mockMessage(89,'能开一下窗吗？',result);
+    const publicPost = {...mockMessage(90,'大家好',result),room:'public',mention:owner,
+      attention:{offered:2,read:1,replied:0,failed:1,pending:true}};
+    let visible = true, authorized = true;
+    await page.route(stateRoute,async route => {
+      const real = await route.fetch(), data = await real.json();
+      if (authorized) {
+        const p = data.people.find(p => p.id === owner);
+        p.session = room;
+        p.sessions = [{id:room,at}];
+        data.messages = [...messages,publicPost,{...publicPost,seq:91,sender:owner}];
+        data.world.actors = visible ? [actor] : [];
+      }
+      await route.fulfill({response:real,json:data});
+    });
+    await page.route(base+'history',route => {
+      const request = route.request().postDataJSON();
+      assert.equal(request.room,room);
+      return route.fulfill({json:request.before ? {messages:[earlier],more:false} : {messages,more:true}});
+    });
+    await tab('chat'); await refresh();
+    assert.ok(await page.isVisible(jump));
+    assert.match(await page.textContent(summary),/山海图书馆.*一起读《春日来信》/);
+    const feedback = await page.locator('#messages .feedback').allTextContents();
+    assert.deepEqual(feedback.slice(0,9),Object.values(states).map((value,i) => `${i ? '已读' : '暂无已读记录'} · ${value}`));
+    assert.deepEqual(await page.locator('#messages .action-state').allTextContents(),
+      ['行动已生效','行动已受理','行动请求被拒绝','行动结果未知','窗已打开']);
+    assert.match(await page.textContent('#messages [data-seq="20"] small'),/消息已发送/);
+    assert.match(await page.textContent('#messages [data-seq="21"] small'),/消息已收录/);
+    for (const seq of [20,21]) assert.doesNotMatch(await page.textContent(`#messages [data-seq="${seq}"]`),/已确认|已读|行动/);
+    assert.equal(await page.locator('#messages .message:not(.mine) .feedback').count(),0);
+    const last = page.locator('#messages .message').last();
+    assert.match(await last.textContent(),/已读 · 回复失败窗已打开/);
+    assert.doesNotMatch(await last.textContent(),/暂不可用|行动已生效/);
+    await screenshot('mock-m1-feedback');
+    await click('#earlier');
+    await page.waitForSelector('#messages [data-seq="9"]');
+    assert.equal(bodies('history').at(-1).before,10);
+    assert.match(await page.textContent('#messages [data-seq="9"]'),/已受理 <b>阅读<\/b>/);
+    assert.equal(await page.locator('#messages b').count(),0);
+    await fill('draft','地点往返草稿');
+    const position = await page.evaluate(() => {
+      document.querySelector('#draft').setSelectionRange(2,4);
+      const scroll = document.querySelector('#scroll');
+      scroll.scrollTop = 480;
+      return scroll.scrollTop;
+    });
+    assert.ok(position > 0);
+    const readingAnchor = () => page.locator('#scroll').evaluate(scroll => {
+      const top=scroll.getBoundingClientRect().top;
+      const message=[...scroll.querySelectorAll('.message')].find(el=>el.getBoundingClientRect().bottom>top);
+      return {seq:message.dataset.seq,offset:message.getBoundingClientRect().top-top};
+    });
+    const anchor = await readingAnchor();
+    await click(jump);
+    assert.equal(await page.textContent('#detail h2'),location.name);
+    assert.ok(await page.isChecked('#follow'));
+    for (const selector of ['.marker[aria-pressed=true]','#detail','#entities']) {
+      assert.match(await page.textContent(selector),/一起读《春日来信》/);
+    }
+    delete actor.activityLabel;
+    await refresh();
+    assert.match(await page.textContent('#detail'),/共同活动/);
+    await tab('chat');
+    const checkReading = async () => {
+      assert.equal(await page.inputValue('#draft'),'地点往返草稿');
+      assert.deepEqual(await page.evaluate(() => [document.activeElement.id,document.activeElement.selectionStart,document.activeElement.selectionEnd]),['draft',2,4]);
+      const current = await readingAnchor();
+      assert.equal(current.seq,anchor.seq);
+      assert.ok(Math.abs(current.offset-anchor.offset) <= 1);
+    };
+    await checkReading();
+    assert.ok(Math.abs(await page.locator('#scroll').evaluate(el => el.scrollTop) - position) <= 1);
+    // Poll with focus intact. A message can lose a result without changing its sequence or version.
+    async function poll() {
+      await page.waitForSelector('#refresh:enabled',{state:'attached'});
+      await Promise.all([response('state'),page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))]);
+      await page.waitForSelector('#refresh:enabled',{state:'attached'});
+    }
+    actor.activity = 'preparing';
+    messages[79].feedback = {read:true,reply:'unknown',actions:[]};
+    await poll();
+    assert.match(await page.textContent(summary),/准备入睡/);
+    assert.match(await last.textContent(),/回复结果未知/);
+    assert.doesNotMatch(await last.textContent(),/窗已打开/);
+    await checkReading();
+    // Redaction must also remove the previous map, details and raw target.
+    actor.activity = 'focus';
+    actor.stage = 'focusing'; actor.progress = 10; actor.total = 60;
+    actor.target = {name:'不应直接展示的目标'};
+    await poll();
+    assert.match(await page.textContent(summary),/持续观察/);
+    await click(jump);
+    assert.match(await page.textContent('#detail'),/已记录 10\/60 秒/);
+    assert.doesNotMatch(await page.textContent('#app'),/不应直接展示的目标|一起读《春日来信》/);
+    await tab('chat');
+    actor.activity = 'mock_internal_mode';
+    await poll();
+    assert.match(await page.textContent(summary),/活动中/);
+    assert.doesNotMatch(await page.textContent(summary),/mock_internal_mode/);
+    visible = false;
+    await poll();
+    assert.ok(await page.isDisabled(jump));
+    assert.match(await page.textContent('#messages [data-seq="9"]'),/更早的一封信/);
+    assert.equal(await page.locator('#messages [data-seq="9"] .action-state').count(),0,'location loss withdraws earlier results');
+    assert.match(await page.textContent(summary),/暂无可见位置.*暂无可见活动/);
+    await click('#contacts .contact:first-child');
+    assert.equal(await page.locator('#messages .feedback').count(),1);
+    assert.equal(await page.textContent('#messages .attention'),'本次即时机会 2 次 · 已读 1 人 · 已回复 0 人 · 失败 1 次 · 尚有待处理的机会');
+    assert.doesNotMatch(await page.textContent('#messages'),/沉默|未回复|窗已打开|回复失败/);
+    publicPost.attention = {offered:0,read:0,replied:0,failed:0,pending:false};
+    await refresh();
+    assert.equal(await page.textContent('#messages .attention'),'本次即时机会 0 次 · 已读 0 人 · 已回复 0 人 · 失败 0 次');
+    await select('person',owner);
+    await click('#review');
+    await page.waitForSelector('#older-archive:enabled');
+    await click('#older-archive');
+    await page.waitForSelector('#history [data-seq="9"]');
+    messages[79].feedback = result;
+    await poll();
+    assert.match(await page.textContent('#history'),/窗已打开/);
+    authorized = false;
+    await poll();
+    assert.equal(await page.isVisible('#sheet'),false);
+    assert.equal(await page.inputValue('#draft'),'');
+    assert.doesNotMatch(await page.textContent('#app'),/窗已打开|更早的一封信|一起读《春日来信》/);
+    await page.unroute(base+'history'); await page.unroute(stateRoute);
+    assert.equal(writes().length,reads);
+    console.log(`M1 mock projections verified at ${width}px`);
+  }
   const moment = {at,seq:3,sender:'yu_02',text:'海边散步。',image:'town-sea.svg'};
   await page.route(stateRoute,route => overlay(route,{moments:[moment,{...moment,seq:2,image:'town-garden.svg'}],more:true}));
   await page.route(base+'feed',route => route.fulfill({json:{moments:[{...moment,seq:1,text:'更早的动态',image:'https://invalid.example/none.png'}],more:false}}));
@@ -387,9 +927,10 @@ async function exercise(page,{origin},width) {
   await tab('chat'); await click('#review');
   assert.equal(await page.locator('#sessions option[value="old-group"]').count(),0);
   assert.match(await page.textContent('#sessions option[value="qq-private"]'),/QQ 私聊/);
-  await page.route(base+'external',route => route.fulfill({json:{messages:[{direction:'in',at,text:'私聊回顾'}],more:false}}),{times:1});
+  await page.route(base+'external',route => route.fulfill({json:{messages:[{direction:'in',at,text:'私聊回顾',feedback:{read:true,reply:'delivered',actions:[]}}],more:false}}),{times:1});
   await select('sessions','qq-private');
   await page.waitForSelector('#history .bubble:text-is("私聊回顾")');
+  assert.equal(await page.locator('#history .feedback').count(),0);
   assert.deepEqual(bodies('external'),[{id:'lin_01',sessionId:'qq-private'}]);
   await click('#close'); await tab('settings');
   assert.equal(writes().length,reads);
@@ -746,6 +1287,7 @@ async function exercise(page,{origin},width) {
       const body = route.request().postDataJSON();
       owner.settings = {thinking:body.thinking,sharing:body.sharing,chatModel:body.chatModel,lifeModel:body.lifeModel};
       fixture.version += 1;
+      fixture.world.watermark.version = fixture.version;
       return route.fulfill({json:{...fixture,receiptId:'synthetic-settings-receipt'}});
     },{times:1});
     await select('chatModel',flash);
@@ -759,6 +1301,7 @@ async function exercise(page,{origin},width) {
     await page.reload(); await entered();
   }
   await verifyCosts(structuredClone(retained.result));
+  await checkHostDefense();
   await fill('draft','断线草稿');
   await page.route(stateRoute,route => route.abort(),{times:1});
   await click('#refresh');
@@ -825,6 +1368,42 @@ async function exercise(page,{origin},width) {
   await tab('settings'); await category('models');
   assert.equal(await page.isChecked('#sharing'),true);
   assert.equal(writes().length,beforeLock+1);
+
+  // Losing access during an original-key lookup also discards its correlation.
+  await tab('world'); await prepare('seat','未确认的座位');
+  await page.route(base+'build',route => route.abort(),{times:1});
+  await click('#confirm-build'); await page.waitForSelector('#check-build:enabled');
+  await page.route(base+'receipt',route => route.fulfill({status:403,body:''}),{times:1});
+  await click('#check-build'); await retryAfter(403);
+  await tab('world'); await click('#build');
+  assert.ok(await page.isVisible('#construction'));
+  assert.equal(await page.inputValue('#building-name'),'');
+  await click('#close'); await tab('chat');
+  assert.equal(writes().length,beforeLock+2);
+
+  await checkFetches();
+  // A damaged, expired or foreign tab entry cannot authorize even a receipt lookup.
+  const readCount = bodies('receipt').length;
+  const foreign = (storedBuild.scope[0] === '0' ? '1' : '0') + storedBuild.scope.slice(1);
+  for (const raw of ['{', JSON.stringify({...storedBuild,scope:foreign}),
+    JSON.stringify({...storedBuild,timestamp:Date.now()-86400001}), JSON.stringify({...storedBuild,pages:[]})]) {
+    await page.evaluate(([key,value]) => sessionStorage.setItem(key,value),[recoveryKey,raw]);
+    await page.reload(); await entered();
+    assert.equal(bodies('receipt').length,readCount);
+  }
+  // Explicit abandonment discards the old key but does not submit a replacement.
+  await page.evaluate(([key,value]) => sessionStorage.setItem(key,value),[recoveryKey,JSON.stringify(storedBuild)]);
+  await page.route(base+'receipt',route => route.abort(),{times:1});
+  await page.reload(); await page.waitForSelector('#sheet-error:has-text("仍未知")');
+  await click('#new-build'); await page.waitForSelector('#construction');
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length),0);
+  assert.equal(await page.inputValue('#building-name'),'');
+  await click('#close');
+  await page.evaluate(() => Object.defineProperty(window,'sessionStorage',{get() { throw new Error('disabled'); }}));
+  await click('#restock'); await page.waitForSelector('#notice:has-text("未提交")');
+  assert.equal(writes().length,beforeLock+2);
+  await page.reload(); await entered();
+  assert.deepEqual(bodies('receipt').slice(readCount),[{requestId:lost.requestId}]);
 
   // A template alone is sufficient, including the avatar. Reuse suggests a free identifier.
   await click('#add'); await chooseCard('aoi_rei');

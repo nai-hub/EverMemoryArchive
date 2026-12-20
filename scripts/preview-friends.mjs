@@ -4,18 +4,25 @@ import {join} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
-const folder=join(readFileSync(new URL('../dist/friends-build.txt',import.meta.url),'utf8').trim(),'package/workbenches/ema-friends');
+// Source runs are explicit: never silently replace the packaged release gate.
+export const sourcePreview=process.env.EMA_TOWN_SOURCE==='1';
+const repo=join(import.meta.dirname,'..');
+const folder=sourcePreview ? join(repo,'plugin/workbenches/ema-friends') :
+  join(readFileSync(join(repo,'dist/friends-build.txt'),'utf8').trim(),'package/workbenches/ema-friends');
+const lib=join(folder,sourcePreview?'lib':'lib-v0512');
+const engine=sourcePreview?join(repo,'src'):join(lib,'engine');
 import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
-const {openTown}=await import(join(folder,'lib-v055/engine/town.mjs'));
-const {characterCards}=await import(join(folder,'lib-v055/cards.mjs'));
-const {avatar}=await import(join(folder,'lib-v055/engine/town-identity.mjs'));
-const {originalModel}=await import(join(folder,'lib-v055/engine/town-models.mjs'));
+const {openTown}=await import(join(engine,'town.mjs'));
+const {characterCards}=await import(join(lib,'cards.mjs'));
+const {avatar}=await import(join(engine,'town-identity.mjs'));
+const {originalModel}=await import(join(engine,'town-models.mjs'));
 const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',modelId:'deepseek-v4-pro',inputPrice:250000,outputPrice:500000}];
-const plugin=await import(join(folder,'lib-v055/vendor/companion/qqbot.mjs'));
-const {companionBilibili}=await import(join(folder,'lib-v055/engine/town-bilibili.mjs'));
-const {hostConnections}=await import(join(folder,'lib-v055/engine/town-connections.mjs'));
-export async function preview({town=false}={}) {
+const plugin=await import(join(sourcePreview?repo:lib,'vendor/companion/qqbot.mjs'));
+const {companionBilibili}=await import(join(engine,'town-bilibili.mjs'));
+const {hostConnections}=await import(join(engine,'town-connections.mjs'));
+export async function preview({town=false,choose,sceneTools=false}={}) {
+  const {sceneCatalogVersion} = sceneTools ? await import(join(engine,'tool-catalog.mjs')) : {};
   const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
   // The packaged host persists and validates fixture settings in the temp
   // directory. No platform transport or browser adapter is attached.
@@ -25,14 +32,16 @@ export async function preview({town=false}={}) {
   const access=town?{connections:host.connections,companion:{plugin,access:host.access},
     adapters:{bilibili:companionBilibili({folder:dir,worldInstanceId,connections:host.connections,loginSessionFactory:offline,feedBrowser:offline})},authorized:()=>true,models,cards:characterCards(null,avatar)}:{pair:randomUUID()};
   const ui=town?folder:join(import.meta.dirname,'../plugin/workbenches/ema-friends');
-  const read=name=>JSON.parse(readFileSync(join(folder,`lib-v055/${name}.json`)));
+  const read=name=>JSON.parse(readFileSync(join(lib,`${name}.json`)));
   let count=0;
   const api=(town?openTown:openSolo)({projectId:'preview',file:join(dir,town?'town.sqlite':'solo.sqlite'),card:read('atori'),world:read('seaside'),sdk,...access,
+    ...(sceneTools && {catalogVersion:sceneCatalogVersion}),
     generate:async ({wire,permit})=>{
       if (!permit(Buffer.byteLength(wire))) throw Error('DENIED');
-      const scene=JSON.parse(JSON.parse(wire).systemPrompt.split('\n').at(-1)).scene;
+      const input=JSON.parse(wire);
+      const scene=JSON.parse(input.systemPrompt.split('\n').at(-1)).scene;
       const itemRef=scene.items.find(i=>i.uses?.includes('read'))?.itemRef;
-      const record=!town && count++===0?sdk.toolCall({name:'read',arguments:JSON.stringify({itemRef}),toolCallId:'reading'}):sdk.assistantText('收到啦。');
+      const record=choose?choose(sdk,scene,input.tools,input.messages.at(-1)):!town && count++===0?sdk.toolCall({name:'read',arguments:JSON.stringify({itemRef}),toolCallId:'reading'}):sdk.assistantText('收到啦。');
       return {inputUnits:1000,outputUnits:100,value:[record]};
     }});
   const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml'};

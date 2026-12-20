@@ -1,6 +1,6 @@
 // Rehearse the actual release in a disposable Penguin home. Do not pass
 // a real project path to install, recovery or the compiled workbench.
-import {mkdtempSync,mkdirSync,rmSync,readdirSync,existsSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,rmSync,renameSync,readdirSync,existsSync,writeFileSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
@@ -8,7 +8,8 @@ import {execFileSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 const repo=resolve(import.meta.dirname,'..');
-const previous=join(repo,'dist/ema-friends-CWfRyu/package');
+const seed=join(repo,'dist/ema-friends-8O5aQI/package');
+const previous=join(repo,'dist/ema-friends-hRMtVs/package');
 // Workers inherit --import, including the ones inspecting the synthetic model routes.
 const offline='data:text/javascript,'+encodeURIComponent(`
   import {Socket} from 'node:net';
@@ -23,11 +24,15 @@ if (!process.argv[2]) {
         PENGUIN_LIB:resolve(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'))}});
     } finally {rmSync(dir,{recursive:true,force:true});}
   }
+  assert.ok(existsSync(seed),'Required 0.5.6 seed missing: 8O5aQI');
+  assert.ok(existsSync(previous),'Required 0.5.11 predecessor missing: hRMtVs');
   rehearse('isolated');
-  if (existsSync(previous)) rehearse('online-054');
-  else console.log('0.5.4 online rehearsal skipped · CWfRyu package absent');
+  rehearse('online-0511');
+  rehearse('solo-ok');
+  rehearse('solo-drift');
 } else {
-  const online=process.argv[2]==='online-054';
+  const soloProbe=['solo-ok','solo-drift'].includes(process.argv[2]);
+  const online=process.argv[2]==='online-0511'||soloProbe;
   assert.ok(online || process.argv[2]==='isolated');
   assert.match(process.cwd(),/\/ema-rehearsal-[a-zA-Z0-9]{6}$/);
   assert.equal(process.env.HOME,process.cwd());assert.equal(process.env.PENGUIN_HOME,resolve('host'));
@@ -38,6 +43,7 @@ if (!process.argv[2]) {
   const {release,readBundle}=await import('./friends-release.mjs');
   const {acquireWriter,withMaintenance}=await import('../src/town-maintenance.mjs');
   const {recoverTown}=await import('../src/town-archive.mjs');
+  const {DatabaseSync}=await import('node:sqlite');
   const bundle=readBundle(join(repo,'dist'));
   const base=sdk.workbenchesDir(root,projectId,agentId),target=join(base,'ema-friends');
   const run=options=>release({sdk,root,projectId,agentId,folder,bundle,withMaintenance,...options});
@@ -45,8 +51,8 @@ if (!process.argv[2]) {
   const solo=join(repo,'dist/ema-friends-upXshy/package');
   const legacy=!online && existsSync(solo);
   const host={dataPaths:()=>({dataDir:sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')})};
-  const currentService=()=>import(join(target,'lib-v055/service.mjs'));
-  const oldService=()=>import(join(target,'lib-v054/service.mjs'));
+  const currentService=()=>import(join(target,'lib-v0512/service.mjs'));
+  const oldService=()=>import(join(target,'lib-v0511/service.mjs'));
   const flash='deepseek/deepseek-v4-flash',pro='deepseek/deepseek-v4-pro';
   const defaults={chatModel:flash,lifeModel:flash};
   if (online) {
@@ -87,13 +93,15 @@ output = 0.28
       assert.equal(result.version,version);
       verified.add(name);
     }
+    return names;
   }
   async function switchOnline(version) {
     assertWriterHeld();
     const result=await run({apply:true});
-    assert.equal(result.from,'0.5.4');
-    assert.equal(result.to,'0.5.5');
-    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v055']);
+    assert.equal(result.from,'0.5.11');
+    assert.equal(result.to,'0.5.12');
+    assert.equal(result.rollbackVersion,'0.5.11');
+    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v0512']);
     assertWriterHeld();
     verifyNewBackups(1,version);
     // Mimic Penguin starting the new module before disposing the old one.
@@ -133,22 +141,197 @@ output = 0.28
       assert.ok(snapshot.models.every(m=>Number.isFinite(m.reservation) && m.reservation>0));
     }
   }
+  // Only the isolated fixture and its restores are inspected. Never boot a quarantined copy.
+  function inspect(dir,read) {
+    const db=new DatabaseSync(join(dir,'town.sqlite'),{readOnly:true});
+    try {
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
+      return read(db);
+    } finally {db.close();}
+  }
+  function migrationState(dir=folder) {
+    return inspect(dir,db=>{
+      const one=sql=>db.prepare(sql).get();
+      const rows=table=>db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)
+        ? db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all() : [];
+      assert.equal(one('PRAGMA integrity_check').integrity_check,'ok');
+      assert.equal(one('PRAGMA foreign_key_check'),undefined);
+      const store=one('SELECT database_id,recovery_generation FROM ema_store');
+      assert.equal(store.recovery_generation,dir===folder?1:2);
+      assert.equal(one('SELECT count(*) n FROM gate_attempt').n,0);
+      assert.equal(one('SELECT count(*) n FROM town_channel_outbox').n,0);
+      assert.equal(one('SELECT count(*) n FROM people').n,1);
+      const actor=one(`SELECT p.personaId,p.permissionVersion,p.runtimeGeneration,p.tools,p.toolCatalogVersion,
+        p.toolCatalogDigest,t.session FROM people p JOIN town_people t ON t.id=p.personaId WHERE p.enabled=1`);
+      assert.equal(actor.personaId,'sea');
+      return {id:store.database_id,actor,body:one("SELECT * FROM mat_bodies WHERE personaId='sea'"),
+        rules:rows('mat_body_rule_state'),grants:rows('tool_migrations'),receipts:rows('town_feature_upgrades'),
+        facilities:rows('world_facilities'),sights:rows('world_sights'),continuity:rows('cognition_continuity')};
+    });
+  }
+  async function rehearseApproval(before,legacyState) {
+    const lib=join(target,'lib-v0512');
+    const {service}=await currentService();
+    const {previewM2M3Upgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
+    const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
+    const worldInstanceId='seaside-town-1',request=join(folder,'seaside-m2-m3-058.json');
+    const cutover=inspect(folder,db=>db.prepare('SELECT tick FROM world_clock').get().tick);
+    const preview=()=>inspect(folder,db=>previewM2M3Upgrade({db,projectId,worldInstanceId,world,authorizeTools:true,cutover}));
+    assertWriterHeld();assert.equal(existsSync(request),false);
+    assert.deepEqual(migrationState(),legacyState);
+    await api.close();
+    // Approval binds the tick and revision. Keep the writer stopped from preview
+    // through the verified backup; only the packaged service may apply the plan.
+    async function snapshot(label,version,expected,stage) {
+      await withMaintenance(folder,()=>{
+        assertWriterHeld();
+        const names=verifyNewBackups(1,version);
+        assert.equal(names.length,1);
+        const copy=resolve('restored-'+label);
+        const spec={folder,projectId,worldInstanceId,name:names[0],target:copy};
+        assert.equal(recoverTown(spec).status,'ready');
+        assert.equal(recoverTown({...spec,apply:true}).status,'restored-isolated');
+        assert.equal(recoverTown({...spec,apply:true}).status,'already-restored');
+        assert.deepEqual(migrationState(copy),expected);
+        assert.deepEqual(migrationState(),expected);
+        stage?.();
+      });
+    }
+    const plan=preview();
+    assert.equal(plan.status,'ready');assert.equal(plan.toRule,2);
+    assert.equal(plan.actors.length,1);assert.equal(plan.actors[0].personaId,'sea');
+    assert.match(plan.actors[0].previewDigest,/^[a-f0-9]{64}$/);
+    await snapshot('before',before.version,legacyState,()=>{
+      assert.deepEqual(preview(),plan);
+      writeFileSync(request,JSON.stringify({approval:plan.approval,cutover,expires:Date.now()+240000}),
+        {flag:'wx',mode:0o600,flush:true});
+    });
+    api=await service(host);assertWriterHeld();
+    const after=await state(),converted=migrationState();
+    checkContinuity(after,{...before,version:before.version+1});
+    assert.equal(after.fault,false);
+    const {actor,body,rules,grants,receipts,facilities,sights,continuity}=converted;
+    assert.equal(converted.id,legacyState.id);
+    assert.equal(actor.session,legacyState.actor.session);
+    assert.equal(actor.toolCatalogVersion,'ema-tools/3');
+    assert.equal(actor.permissionVersion,legacyState.actor.permissionVersion+1);
+    assert.equal(actor.runtimeGeneration,legacyState.actor.runtimeGeneration+1);
+    assert.deepEqual(JSON.parse(actor.tools),[...JSON.parse(legacyState.actor.tools),'focus']);
+    assert.equal(body.rule,2);assert.equal(body.revision,legacyState.body.revision+1);
+    assert.equal(rules.length,1);assert.equal(rules[0].rule,2);
+    assert.equal(grants.length,1);assert.equal(grants[0].previewDigest,plan.actors[0].previewDigest);
+    assert.equal(grants[0].catalogDigest,actor.toolCatalogDigest);
+    assert.equal(continuity.length,1);assert.equal(continuity[0].approvedDigest,grants[0].previewDigest);
+    assert.equal(receipts.length,1);assert.equal(receipts[0].feature,'seaside-m2-m3');
+    assert.equal(receipts[0].approval,plan.approval);assert.equal(receipts[0].at,body.at);
+    assert.ok(plan.facilities.length && plan.sights.length);
+    assert.deepEqual(facilities.map(f=>f.id),plan.facilities.map(f=>f.id));
+    assert.deepEqual(sights.map(s=>s.id),plan.sights.map(s=>s.id));
+    assert.deepEqual(preview(),{status:'applied',approval:plan.approval});
+    await assert.rejects(run({apply:true,rollback:true}),/INCOMPATIBLE_TOWN_ROLLBACK/);
+    await api.close();
+    await assert.rejects(run({apply:true,rollback:true}),/INCOMPATIBLE_TOWN_ROLLBACK/);
+    await snapshot('after',after.version,converted);
+    // The same still-valid approval must be a no-op on the next boot.
+    api=await service(host);assertWriterHeld();
+    checkContinuity(await state(),after);
+    assert.deepEqual(migrationState(),converted);
+    console.log('0.5.6 seed → 0.5.11 → 0.5.12 · no implicit grant · approved tools v2 → v3 / body 1 → 2 · idempotent reopen · two isolated restores');
+  }
   async function post(op,version,fields) {
     const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
       body:{requestId:randomUUID(),version,...fields}});
     assert.equal(res.status,200);return res.body;
   }
-  try {
+  async function installPredecessor() {
+    // Offline fixture setup only. Move just the temporary code tree, keeping
+    // the same archive. Verify the SDK receipt before loading 0511's graph.
+    renameSync(target,resolve('seed-code-056'));
+    const predecessor=sdk.readLibraryPackage(previous);
+    assert.equal(predecessor.version,'0.5.11');
+    assert.equal(predecessor.workbenches[0].version,'2026.12.20.1');
+    await sdk.installPluginWorkbenches(root,projectId,agentId,predecessor);
+    const handoff=await run();
+    assert.equal(handoff.action,'upgrade');assert.equal(handoff.from,'0.5.11');assert.equal(handoff.to,'0.5.12');
+  }
+  // Separate HOME per case. Write both intentions through the 0511 engine's
+  // actual tool path, then hand the same archive to the installed 0.5.12 service.
+  async function soloCase(drift) {
+    // A fresh 0511 role already has rule 2. Create a rule 1 role on 056 first.
+    const plugin=sdk.readLibraryPackage(seed);
+    await sdk.installPluginWorkbenches(root,projectId,agentId,plugin);
+    assert.equal((await run()).from,'0.5.6');
+    let ms=Date.now()-1810000;
+    const start=ms;
+    const seedLib=join(target,'lib-v056');
+    const {openTown:openSeed}=await import(join(seedLib,'engine/town.mjs'));
+    const {localArchive:seedArchive}=await import(join(seedLib,'local.mjs'));
+    const worldInstanceId='seaside-town-1';
+    const unlock=acquireWriter(folder);
+    api=openSeed({...seedArchive(),projectId,worldInstanceId,sdk,automatic:false,clock:()=>ms,
+      world:(await import(join(seedLib,'seaside.json'),{with:{type:'json'}})).default,
+      card:(await import(join(seedLib,'atori.json'),{with:{type:'json'}})).default});
+    const room=(await post('create',0,{id:'solo',name:'海',address:'朋友',profile:'海边读书',training:'',avatar:''})).people[0].session;
+    await api.close();unlock();
+    await installPredecessor();
+    const lib=join(target,'lib-v0511');
+    const {openTown}=await import(join(lib,'engine/town.mjs'));
+    const {localArchive}=await import(join(lib,'local.mjs'));
+    const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
+    const {default:card}=await import(join(lib,'atori.json'),{with:{type:'json'}});
+    const {previewM2M3Upgrade}=await import(join(bundle,'workbenches/ema-friends/lib-v0512/engine/town-upgrade.mjs'));
+    const lock=acquireWriter(folder);
+    const queue=['solo-a','solo-b',null];
+    api=openTown({...localArchive(),projectId,worldInstanceId,world,card,sdk,automatic:false,clock:()=>ms,
+      async generate({wire,permit}) {
+        assert.equal(permit(Buffer.byteLength(wire)),true);
+        assert.ok(queue.length);const text=queue.shift();
+        return {value:[text?sdk.toolCall({name:'rememberIntent',toolCallId:randomUUID(),arguments:JSON.stringify({operation:'create',text})}):
+          sdk.assistantText(drift && ms>start+1800000?'done':'')],inputUnits:1000,outputUnits:52};
+      }});
+    ms+=1800000;assert.equal(await api.pulse(),'silent');
+    const cutover=inspect(folder,db=>db.prepare('SELECT tick FROM world_clock').get().tick);
+    const plan=inspect(folder,db=>previewM2M3Upgrade({db,projectId,worldInstanceId,world,authorizeTools:true,cutover}));
+    assert.equal(plan.intentions.length,2);
+    const stage=JSON.parse(execFileSync(process.execPath,['--import',offline,join(repo,'scripts/upgrade-friends.mjs'),'--m2-m3','--cutover',String(cutover),'--stage',plan.approval],{encoding:'utf8'}));
+    assert.equal(stage.status,'staged');assert.equal(stage.soloIntentions,2);
+    if (drift) {
+      ms+=6000;queue.push('private',null);
+      await post('message',(await state()).version,{room,text:'test',mention:null});
+      assert.equal(await api.pulse(false),'completed');
+    }
+    const rows=()=>inspect(folder,db=>db.prepare('SELECT * FROM intentions JOIN intent_scope USING(intentId) ORDER BY intentId').all().map(r=>({...r})));
+    const before=rows(),attempts=()=>inspect(folder,db=>db.prepare('SELECT count(*) n FROM gate_attempt').get().n),count=attempts();
+    assert.equal(before.length,drift?3:2);
+    assert.equal((await run({apply:true})).from,'0.5.11');
+    const {service}=await currentService();const replacement=service(host);
+    await api.close();lock();api=await replacement;
+    for (let i=0;i<2;i++) {
+      assertWriterHeld();assert.equal((await state()).fault,false);
+      assert.deepEqual(rows(),before.map(r=>({...r,permissionVersion:r.permissionVersion+(drift?0:1)})));
+      assert.equal(attempts(),count);
+      assert.equal(inspect(folder,db=>db.prepare('SELECT rule FROM mat_bodies').get().rule),drift?1:2);
+      assert.equal(inspect(folder,db=>db.prepare('SELECT count(*) n FROM tool_migrations').get().n),drift?0:1);
+      await api.close();if (!i) api=await service(host);
+    }
+    console.log('0511 two solo intentions → 0.5.12 staged online ·',drift?'private drift: original grants preserved':'approved once','· reopen · no extra attempts');
+  }
+  if (soloProbe) await soloCase(process.argv[2]==='solo-drift');
+  else   try {
     if (online || legacy) {
-      const plugin=sdk.readLibraryPackage(online?previous:solo);
-      assert.equal(plugin.version,online?'0.5.4':'0.2.0');
+      const plugin=sdk.readLibraryPackage(online?seed:solo);
+      assert.equal(plugin.version,online?'0.5.6':'0.2.0');
+      if (online) assert.equal(plugin.workbenches[0].version,'2026.12.19.8');
       await sdk.installPluginWorkbenches(root,projectId,agentId,plugin);
     }
     const plan=await run();assert.equal(plan.action,online || legacy?'upgrade':'install');
-    assert.equal(plan.to,'0.5.5');
-    // Verify the installed tree before loading it. Keep its ESM graph resident across the switch.
-    if (online) api=await (await oldService()).service(host);
-    else {
+    assert.equal(plan.to,'0.5.12');
+    if (online) {
+      // New 0511 roles already have catalog 3 / rule 2. Create the legacy role
+      // using the verified 056 service, not by editing a database or a package.
+      assert.equal(plan.from,'0.5.6');
+      api=await (await import(join(target,'lib-v056/service.mjs'))).service(host);
+    } else {
       if (legacy) await import(join(target,'lib/service.mjs'));
       await run({apply:true});
       api=await (await currentService()).service(host);
@@ -161,19 +344,35 @@ output = 0.28
     const before=await state();
     assert.deepEqual(before.people.map(p=>p.id),['sea']);
     assert.deepEqual(before.people[0].settings,settings);
-    let expected=before;
+    let expected=before,legacyState;
     if (online) {
-      // 0.5.4 already observes costs and stores both model choices.
+      const seeded=migrationState();
+      assert.equal(seeded.actor.toolCatalogVersion,'ema-tools/2');
+      assert.equal(seeded.body.rule,1);
+      await api.close();
+      acquireWriter(folder)();
+      await installPredecessor();
+      api=await (await oldService()).service(host);
+      assertWriterHeld();
+      checkContinuity(await state(),before);
+      assert.deepEqual(migrationState(),seeded);
+      // Make the last settings change on 0511 and keep its writer through the exchange.
       const life={...settings,chatModel:flash,lifeModel:pro};
       const first=await post('settings',before.version,{id:'sea',...life});
       const policy={budget:0.25,limit:0,leisure:0,monthlyLimit:1200,enabled:false,hardBudget:true,
         monthlyBudget:25,monthlyLeisure:0,sharedBudget:null,sharedLimit:null,rate:7.25,taskBudget:1};
       const original=first;
       assert.deepEqual(original.people[0].settings,life);
+      legacyState=migrationState();
+      assert.equal(legacyState.actor.toolCatalogVersion,'ema-tools/2');
+      assert.equal(legacyState.body.rule,1);
+      assert.equal(JSON.parse(legacyState.actor.tools).includes('focus'),false);
+      assert.deepEqual(legacyState.grants,[]);assert.deepEqual(legacyState.receipts,[]);
       await switchOnline(original.version);
+      assert.deepEqual(migrationState(),legacyState);
       const upgraded=await state();
       checkContinuity(upgraded,original);
-      assert.ok(!original.world.items.some(i=>i.kind==='vessel'));
+      assert.ok(original.world.items.some(i=>i.kind==='vessel' && i.portions===2));
       assert.ok(upgraded.world.items.some(i=>i.kind==='vessel' && i.portions===2));
       assert.equal(upgraded.world.items.filter(i=>i.kind==='storage').length,1);
       assert.ok(original.world.items.every(i=>upgraded.world.items.some(j=>j.id===i.id)));
@@ -188,7 +387,7 @@ output = 0.28
       assert.equal(disabled.status,404);
       assert.equal((await state()).version,saved.version);
       const plan=await run({rollback:true});
-      assert.equal(plan.to,'0.5.4');assert.equal(plan.rollbackBlocked,true);
+      assert.equal(plan.to,'0.5.11');assert.equal(plan.rollbackBlocked,true);
       await assert.rejects(run({apply:true,rollback:true}),/INCOMPATIBLE_TOWN_ROLLBACK/);
       expected=await state();
       await api.close();
@@ -213,6 +412,7 @@ output = 0.28
     else assert.deepEqual(after.people,expected.people);
     assert.equal(after.version,expected.version);assert.equal(after.people[0].usage.attempts,0);
     assert.equal(existsSync(join(folder,'solo.sqlite')),false);
+    if (online) await rehearseApproval(after,legacyState);
     const adminCode=randomUUID();
     const platforms=[{channel:'qq',appId:'1001234',appSecret:'fixture-hidden',privateIds:['peer_one'],shareTarget:'',sandbox:true},
       {channel:'bilibili',remember:false,browse:false}];
@@ -228,7 +428,7 @@ output = 0.28
     assert.ok(loaded.people[0].channels.every(c=>c.configured && !c.connected));
     for(const {channel} of platforms) await change({channel,remove:true});
     assert.equal((await state()).people[0].usage.attempts,0);
-    const scenario=online?'0.5.4 online → 0.5.5 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.5.5 → 0.2.0 → 0.5.5':'0.5.5 install + reopen';
+    const scenario=online?'0.5.11 online → 0.5.12 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.5.12 → 0.2.0 → 0.5.12':'0.5.12 install + reopen';
     await api.close();
     acquireWriter(folder)();
     console.log(scenario,'· single writer · same role and settings · zero attempts · verified backups',verified.size);
@@ -285,7 +485,7 @@ async function rehearseHold(sdk,target) {
   assert.equal(hold.length,1);assert.equal(hold[0].actual,null);
   assert.equal(hold[0].input_units,1000000);assert.equal(hold[0].worst,1588224);
 
-  const {openTown}=await import(join(target,'lib-v055/engine/town.mjs'));
+  const {openTown}=await import(join(target,'lib-v0512/engine/town.mjs'));
   town=openTown(args);
   async function checkHold(attempts) {
     const snapshot=await call('state'),person=snapshot.people[0],usage=person.usage;
@@ -309,5 +509,5 @@ async function rehearseHold(sdk,target) {
     assert.deepEqual(usage.ledger.map(({kind,state,cost})=>[kind,state,cost]),
       [['base','settled',0.001789],['leisure','unknown',amount]]);
   } finally {await town.close();}
-  console.log('0.5.0 → 0.5.5 · hold.sqlite · $1.588224 unchanged · independent chat settled · two simulated attempts, no replay');
+  console.log('0.5.0 → 0.5.12 · hold.sqlite · $1.588224 unchanged · independent chat settled · two simulated attempts, no replay');
 }
