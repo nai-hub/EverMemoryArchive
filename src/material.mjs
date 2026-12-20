@@ -1,6 +1,6 @@
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
-import { currentPolicy, sceneCatalogVersion, chatCatalogVersion } from './tool-catalog.mjs';
+import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion } from './tool-catalog.mjs';
 import {
   applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions,
   applyBodyElapsed, validBodyRule, bodyLevel, bodyRules,
@@ -137,7 +137,7 @@ export function activitySource(db, a) {
 // only the changed coordinates and a commitment to both sides of the cut.
 function carryProof(db, row, source, upgrade) {
   const p = db.prepare('SELECT * FROM people WHERE personaId=?').get(row.personaId);
-  if (!source || ![sceneCatalogVersion, chatCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
+  if (!source || ![sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
       p.permissionVersion !== row.permissionVersion || p.runtimeGeneration !== row.runtimeGeneration) return null;
   const migration = db.prepare(`SELECT * FROM tool_migrations WHERE personaId=? AND permissionVersion=? AND source='host'`)
     .get(row.personaId, row.permissionVersion);

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempDisposableSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createGate, fixturePolicy, penguinPolicy, legacyPenguinPolicy, legacyCallLimits, penguinCallLimits, resolveCallLimits, createPenguinPolicy, isPenguinPolicy, callLimitsOf } from '../src/gate.mjs';
+import { createGate, fixturePolicy, penguinPolicy, m11PenguinPolicy, legacyPenguinPolicy, legacyCallLimits, m11CallLimits, penguinCallLimits, resolveCallLimits, createPenguinPolicy, isPenguinPolicy, callLimitsOf } from '../src/gate.mjs';
 
 function file(t) {
   const dir = mkdtempDisposableSync(join(tmpdir(), 'ema-synthetic-gate-'));
@@ -497,22 +497,36 @@ test('I04 unified call limits, policy registry and legacy database fingerprint u
     rootAttempts: 6, rootTasks: 5, rootDepth: 3, rootFanout: 2,
     rootMs: 600_000, maxRetries: 0, publicOffers: 2,
   });
-  assert.deepEqual(penguinCallLimits, {
+  assert.deepEqual(m11CallLimits, {
     ...legacyCallLimits, toolCalls: 5, turnAttempts: 6, rootAttempts: 12,
   });
+  assert.deepEqual(penguinCallLimits, {
+    ...legacyCallLimits, toolCalls: 8, turnAttempts: 9, rootAttempts: 18,
+  });
+  assert.equal(resolveCallLimits(), penguinCallLimits);
+  assert.equal(resolveCallLimits(m11CallLimits), m11CallLimits);
+  assert.equal(resolveCallLimits(legacyCallLimits), legacyCallLimits);
   assert.equal(callLimitsOf(legacyPenguinPolicy), legacyCallLimits);
+  assert.equal(callLimitsOf(m11PenguinPolicy), m11CallLimits);
   assert.equal(callLimitsOf(penguinPolicy), penguinCallLimits);
   assert.equal(callLimitsOf(fixturePolicy).toolCalls, 2);
   assert.equal(callLimitsOf(fixturePolicy).rootAttempts, 6);
   assert.equal(isPenguinPolicy(legacyPenguinPolicy), true);
+  assert.equal(isPenguinPolicy(m11PenguinPolicy), true);
   assert.equal(isPenguinPolicy(penguinPolicy), true);
   assert.equal(isPenguinPolicy(fixturePolicy), false);
   assert.equal(isPenguinPolicy({ ...penguinPolicy }), false);
+  assert.equal(legacyPenguinPolicy.personaBudget, 1_000_000);
+  assert.equal(m11PenguinPolicy.personaBudget, 1_800_000);
+  assert.equal(penguinPolicy.personaBudget, 2_700_000);
+  assert.equal(penguinPolicy.worldBudget, 2_700_000);
+  assert.equal(penguinPolicy.sharedBudget, 2_700_000);
 
   for (const invalid of [
     null, [], { unknownKey: 1 }, { perRound: 2 }, { maxRetries: 1 },
     { toolCalls: 0 }, { toolCalls: 5, turnAttempts: 5 },
-    { toolCalls: 5, turnAttempts: 6, rootAttempts: 5 },
+    { toolCalls: 8, turnAttempts: 8 },
+    { toolCalls: 8, turnAttempts: 9, rootAttempts: 8 },
     { rootAttempts: 2_147_483_648 },
   ]) {
     assert.throws(() => resolveCallLimits(invalid), /INVALID_CALL_LIMITS/);
@@ -520,7 +534,8 @@ test('I04 unified call limits, policy registry and legacy database fingerprint u
   }
 
   // Upgrade compatibility: 0.5.0-0.5.5 DB initialized with legacyPenguinPolicy
-  // seamlessly upgrades to M1.1 penguinPolicy with identical gate_control.policy fingerprint.
+  // seamlessly upgrades to m11PenguinPolicy (5/6/12) and then penguinPolicy (8/9/18)
+  // with identical gate_control.policy fingerprint.
   const h = open(t, { policy: legacyPenguinPolicy });
   const send = async ({ permit }) => {
     assert.ok(permit(1000));
@@ -541,21 +556,48 @@ test('I04 unified call limits, policy registry and legacy database fingerprint u
   const forged = h.create({ ...penguinPolicy });
   denied(await forged.run(lease('forged', 'A'), text(), send), 'disabled');
 
-  // Reopen with M1.1 penguinPolicy
-  const upgraded = h.create(penguinPolicy);
-  assert.equal(upgraded.valid({ ...oldTask, attemptId: lastOld.attemptId }), true);
+  // Stage 1 -> 2: Reopen with M1.1 m11PenguinPolicy (5/6/12)
+  const m11Upgraded = h.create(m11PenguinPolicy);
+  assert.equal(m11Upgraded.valid({ ...oldTask, attemptId: lastOld.attemptId }), true);
   const nextTask = lease('m11-task', 'A', { rootEventId: 'shared-root' });
   for (let r = 1; r <= 6; r++) {
-    const res = await upgraded.run(nextTask, text(`m11-${r}`, r), send);
+    const res = await m11Upgraded.run(nextTask, text(`m11-${r}`, r), send);
     assert.equal(res.ok, true);
   }
-  denied(await upgraded.run(nextTask, text('m11-7', 7), send), 'invalid');
-  denied(await upgraded.run(nextTask, text('m11-6b', 6), send), 'attempt-limit');
+  denied(await m11Upgraded.run(nextTask, text('m11-7', 7), send), 'invalid');
+  denied(await m11Upgraded.run(nextTask, text('m11-6b', 6), send), 'attempt-limit');
   const thirdTask = lease('m11-task-2', 'A', { rootEventId: 'shared-root' });
   for (let r = 1; r <= 3; r++) {
-    assert.equal((await upgraded.run(thirdTask, text(`t3-${r}`, r), send)).ok, true);
+    assert.equal((await m11Upgraded.run(thirdTask, text(`t3-${r}`, r), send)).ok, true);
   }
-  // 3 (legacyTask) + 6 (nextTask) + 3 (thirdTask) = 12 rootAttempts reached
-  denied(await upgraded.run(thirdTask, text('t3-4', 4), send), 'root-budget');
+  // 3 (legacyTask) + 6 (nextTask) + 3 (thirdTask) = 12 rootAttempts reached under M1.1
+  denied(await m11Upgraded.run(thirdTask, text('t3-4', 4), send), 'root-budget');
   assert.equal(h.db.prepare('SELECT policy FROM gate_control').get().policy, fingerprint);
+
+  // Stage 2 -> 3: Reopen with upgraded penguinPolicy (8/9/18)
+  const upgraded = h.create(penguinPolicy);
+  assert.equal(upgraded.valid({ ...oldTask, attemptId: lastOld.attemptId }), true);
+  const fourthTask = lease('v2-shared-task', 'A', { rootEventId: 'shared-root' });
+  for (let r = 1; r <= 6; r++) {
+    assert.equal((await upgraded.run(fourthTask, text(`t4-${r}`, r), send)).ok, true);
+  }
+  // 12 (previous) + 6 (fourthTask) = 18 rootAttempts reached on shared-root
+  denied(await upgraded.run(fourthTask, text('t4-7', 7), send), 'root-budget');
+  assert.equal(h.db.prepare('SELECT policy FROM gate_control').get().policy, fingerprint);
+
+  // Non-custom createGate(penguinPolicy) completes full 9 rounds / 18 rootAttempts
+  // on a fresh root without premature persona-budget/world-budget/shared-budget failures.
+  const fresh = open(t, { policy: penguinPolicy });
+  const nineTask1 = lease('nine-1', 'A', { rootEventId: 'root-9' });
+  for (let r = 1; r <= 9; r++) {
+    assert.equal((await fresh.gate.run(nineTask1, text(`n1-${r}`, r), send)).ok, true);
+  }
+  denied(await fresh.gate.run(nineTask1, text('n1-10', 10), send), 'invalid');
+  denied(await fresh.gate.run(nineTask1, text('n1-9b', 9), send), 'attempt-limit');
+  const nineTask2 = lease('nine-2', 'A', { rootEventId: 'root-9' });
+  for (let r = 1; r <= 9; r++) {
+    assert.equal((await fresh.gate.run(nineTask2, text(`n2-${r}`, r), send)).ok, true);
+  }
+  const nineTask3 = lease('nine-3', 'A', { rootEventId: 'root-9' });
+  denied(await fresh.gate.run(nineTask3, text('n3-1', 1), send), 'root-budget');
 });

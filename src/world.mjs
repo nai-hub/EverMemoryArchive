@@ -1,6 +1,6 @@
 import {objectRules} from './object-rules.mjs';
-import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion} from './tool-catalog.mjs';
-import {toolDefinition,validArgs,validV2,validV3} from './life-tools.mjs';
+import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
+import {toolDefinition,lifeV5Definition,validArgs,validV2,validV3,validV5} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
@@ -73,10 +73,10 @@ function exact(obj, keys) {
   });
 }
 
-function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false) {
+function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false) {
   if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
   const { callId, name, args } = call;
-  const ok = v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
+  const ok = v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
   return ok ? structuredClone({callId,name,args}) : null;
 }
 
@@ -348,12 +348,13 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
   }
 
   function trustedContext(ctx) {
-    const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true;
+    const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true || ctx.bionicMemory===true;
     const policy=hasPolicyFlag && currentPolicy(person?.(ctx.personaId));
-    const lifeV3=policy ? (policy.catalogVersion===sceneCatalogVersion || policy.catalogVersion===chatCatalogVersion) : (ctx.lifeV3===true && !person);
-    const lifeV2=policy ? (policy.catalogVersion===lifeCatalogVersion || lifeV3) : (ctx.lifeV2===true && !person || lifeV3);
+    const bionicMemory=policy ? policy.catalogVersion===bionicCatalogVersion : (ctx.bionicMemory===true && !person);
+    const lifeV3=policy ? ([sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion].includes(policy.catalogVersion)) : ((ctx.lifeV3===true || bionicMemory) && !person);
+    const lifeV2=policy ? (policy.catalogVersion===lifeCatalogVersion || lifeV3) : ((ctx.lifeV2===true && !person) || lifeV3);
     const privateLifeRecall=lifeV2 && ctx.privateLifeRecall===true && privateLetter?.(ctx)===true;
-    return Object.freeze({...ctx,lifeV2,lifeV3,originalPlan:!!policy?.original,privateLifeRecall});
+    return Object.freeze({...ctx,lifeV2,lifeV3,bionicMemory,originalPlan:!!policy?.original,privateLifeRecall});
   }
   function context(ctx) {
     const c=trustedContext(ctx);
@@ -399,7 +400,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       return target;
     }
     if (handler==='social') return social?.resolve(c,call,s);
-    if (name==='recall') return memory && {};
+    if (name==='recall' || name==='remember') return memory && {};
     if (handler==='body') {
       if (!body) return null;
       if ((['sleep','rest','read','focus'].includes(name) || (name==='controlActivity' && args.operation==='resume')) &&
@@ -542,6 +543,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       origin.objectRule=effect.changes.rule;
     }
     else if (name === 'recall') visible=memory.recall(c,call.args);
+    else if (name === 'remember') visible=memory.remember(c,call.args);
     else if (toolHandler(name)!=='scene') {
       domain = target.personal ? goals.apply(c,call.args,target,receiptId)
         : name==='viewPlan' && c.lifeV2 ? {visible:plans.page(c,call.args,s,goals)}
@@ -624,16 +626,18 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         if (raw.name === 'proposeEvent') return rejected('FORBIDDEN');
         const handler=toolHandler(raw.name);
         if ((handler==='body' && !body) || (handler==='plan' && !plans) || (handler==='object' && !body) ||
-            (handler==='social' && !social) || (raw.name === 'recall' && !memory)) {
+            (handler==='social' && !social) || ((raw.name === 'recall' || raw.name === 'remember') && !memory)) {
           return rejected('CAPABILITY_UNAVAILABLE');
         }
       }
     }
+    const v5=subjectKind==='persona' && c.bionicMemory;
     const v3=subjectKind==='persona' && c.lifeV3;
     const v2=subjectKind==='persona' && c.lifeV2;
-    const call = parseCall(raw, subjectKind, v2, v3);
+    const call = parseCall(raw, subjectKind, v2, v3, v5);
     if (!call || (c.originalPlan && call.name==='viewPlan' && call.args.pageRef)) {
-      return rejected(text(raw?.name) && !toolDefinition(raw.name, subjectKind)
+      const knownDef = v5 ? lifeV5Definition(raw?.name) : toolDefinition(raw?.name, subjectKind);
+      return rejected(text(raw?.name) && !knownDef
         ? 'CAPABILITY_UNAVAILABLE' : 'INVALID_ARGUMENT');
     }
     const payload = canonicalDigest([call.name, call.args]);
@@ -655,7 +659,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (first.result) return first.result;
     if (first.target) beforeCommit?.();
     return write(() => {
-      if (!parseCall(call, subjectKind, v2, v3)) return rejected('INVALID_ARGUMENT');
+      if (!parseCall(call, subjectKind, v2, v3, v5)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();

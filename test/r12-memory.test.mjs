@@ -1,0 +1,787 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { openCore } from '../src/core.mjs';
+import { openStore } from '../src/store.mjs';
+import { cognition, COGNITION_KINDS, COGNITION_STATUSES } from '../src/cognition.mjs';
+import { runtime, sessionKey } from '../src/runtime.mjs';
+import { penguinPolicy, penguinCallLimits } from '../src/gate.mjs';
+import {
+  bionicCatalogVersion,
+  bionicTownTools,
+  chatCatalogVersion,
+} from '../src/tool-catalog.mjs';
+import { previewMemoryUpgrade } from '../src/town-upgrade.mjs';
+import { setup as townSetup, tool as townTool, data as townData, result as townResult, sdk as townSdk } from './ab-fixture.mjs';
+
+const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
+const tool = (name, args, toolCallId = randomUUID()) => sdk.toolCall({ name, arguments: JSON.stringify(args), toolCallId });
+const snapOf = req => JSON.parse(req.systemPrompt.split('\n').at(-1));
+const toolOut = req => JSON.parse(req.messages.at(-1).payload.output);
+const toolOuts = req => req.messages.filter(m => m.payload.type === 'tool_call_output').map(m => JSON.parse(m.payload.output));
+
+const routeFor = (room, bindingVersion = 1) => ({
+  channelPluginId: 'ema-town',
+  accountRef: 'local',
+  ownerId: 'owner',
+  scope: room === 'public' ? 'public' : 'private',
+  senderRef: 'owner',
+  externalConversationRef: room,
+  audienceRef: room === 'public' ? 'members' : 'owner',
+  bindingVersion,
+});
+
+function r12Fixture(t, { catalogVersion = bionicCatalogVersion, tools = [...bionicTownTools] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-r12-memory-'));
+  const file = join(dir, 'r12.sqlite');
+  let ms = Date.UTC(2026, 11, 20);
+  const store = openStore({ file, projectId: 'r12-proj', worldInstanceId: 'r12-world', clock: () => ms++ });
+  const { db, now } = store;
+  const pubSession = sessionKey(routeFor('public', 1));
+  let changedCount = 0;
+
+  const core = openCore({
+    store,
+    projectId: 'r12-proj',
+    worldInstanceId: 'r12-world',
+    policy: penguinPolicy,
+    personalInChat: true,
+    onCognitionChanged: () => { changedCount++; },
+    conversation: {
+      supports: () => false,
+      valid: () => false,
+      definitions: () => [],
+      execute: () => ({ receiptId: null, visible: { status: 'rejected', reasonCode: 'NOT_AVAILABLE' } }),
+      lookup: () => null,
+      privateLetter: c => Boolean(c.sessionId && c.sessionId !== pubSession),
+      freezeAction: () => {},
+    },
+  });
+
+  t.after(() => {
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const id of ['atori', 'peer']) {
+    core.register({ personaId: id, profile: `${id}-灵魂基线`, tools, catalogVersion });
+  }
+  core.seed({
+    places: [
+      { id: 'plaza', name: '海边广场', neighbors: ['lighthouse'] },
+      { id: 'lighthouse', name: '灯塔', neighbors: ['plaza'] },
+    ],
+    actors: [{ personaId: 'atori', placeId: 'plaza' }, { personaId: 'peer', placeId: 'plaza' }],
+    items: [],
+  });
+
+  const requests = [];
+  const actions = [];
+  const outputs = [];
+  const observedSDK = {
+    ...sdk,
+    toolCallOutput(a) {
+      const ev = sdk.toolCallOutput(a);
+      outputs.push(JSON.parse(a.output));
+      return ev;
+    },
+  };
+
+  async function runTurn(personaId, { room = null, text = '空闲', scope = null, isChatV4 = true } = {}) {
+    const route = room ? routeFor(room, 1) : null;
+    const wakeId = core.signal({
+      personaId,
+      sourceId: `src-${randomUUID()}`,
+      contentRef: room ? `letter:${randomUUID()}` : 'initiative',
+      deadline: ms + 60000,
+      ...(route && { route }),
+    });
+    const ack = core.consume(wakeId);
+    assert.equal(ack.outcome, 'queued');
+    core.confirm(ack);
+
+    return core.run(personaId, {
+      sdk: observedSDK,
+      expectedTurn: ack.turnId,
+      resolve: () => ({
+        text,
+        scope: scope ?? (room === 'public' ? 'public' : room ? 'private' : undefined),
+        background: !room,
+        thinking: 'low',
+        prior: [],
+        identity: { displayName: personaId === 'atori' ? '亚托莉' : '同伴' },
+        isChatV4,
+        bionicMemory: catalogVersion === bionicCatalogVersion,
+      }),
+      generate: async ({ wire, permit }) => {
+        permit(Buffer.byteLength(wire));
+        const req = JSON.parse(wire);
+        requests.push(req);
+        const rec = actions.length ? await actions.shift()(req) : sdk.assistantText(room ? '好的' : '');
+        return { value: Array.isArray(rec) ? rec : [rec], inputUnits: 200, outputUnits: 50 };
+      },
+    });
+  }
+
+  return { dir, file, db, store, now, core, requests, actions, outputs, runTurn, getChangedCount: () => changedCount };
+}
+
+test('setup() 方案 A 原子前向迁移：旧 CHECK 约束、各旧枚举、atori 修复与幂等复跑零丢失', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-r12-migrate-'));
+  const file = join(dir, 'legacy.sqlite');
+  let ts = 10000;
+  const store = openStore({ file, projectId: 'mig-proj', worldInstanceId: 'mig-world', clock: () => ++ts });
+  const { db, tx, now } = store;
+
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 模拟 0.5.14 旧版 persona_cognitions（含旧 CHECK 约束与存量行）
+  db.exec(`
+    CREATE TABLE persona_cognitions(
+      cognitionId TEXT PRIMARY KEY,
+      personaId TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('self_alias','owner_alias','relation_fact','preference','habit','growth_trait')),
+      subject TEXT NOT NULL,
+      value TEXT NOT NULL,
+      confidence REAL NOT NULL DEFAULT 1.0,
+      visibility TEXT NOT NULL DEFAULT 'personal' CHECK(visibility IN ('personal','public')),
+      sourceEventId TEXT,
+      sourceSessionId TEXT,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded','retracted')),
+      createdAt INTEGER NOT NULL,
+      updatedAt INTEGER NOT NULL
+    ) STRICT;
+    INSERT INTO persona_cognitions VALUES('id-atori', 'atori', 'self_alias', 'self', '莉莉好不好', 1.0, 'personal', 'ev-0', 'priv-0', 'active', 100, 100);
+    INSERT INTO persona_cognitions VALUES('id-rel', 'atori', 'relation_fact', '大肥鱼', '喜欢一起看海', 0.9, 'public', 'ev-1', 'public', 'active', 200, 250);
+    INSERT INTO persona_cognitions VALUES('id-hab', 'atori', 'habit', 'reading', '晚上看书', 0.85, 'personal', NULL, NULL, 'active', 300, 350);
+    INSERT INTO persona_cognitions VALUES('id-gro', 'atori', 'growth_trait', 'self', '越来越温柔', 0.9, 'personal', 'ev-2', 'priv-0', 'active', 400, 450);
+    INSERT INTO persona_cognitions VALUES('id-ret', 'atori', 'preference', 'food', '旧偏好', 0.7, 'personal', NULL, NULL, 'retracted', 500, 550);
+  `);
+
+  const actors = runtime({ db, tx, now, projectId: 'mig-proj', worldInstanceId: 'mig-world' });
+  actors.register({ personaId: 'atori', profile: 'base', tools: [...bionicTownTools], catalogVersion: bionicCatalogVersion });
+
+  assert.ok(COGNITION_KINDS.includes('wish') && COGNITION_KINDS.includes('relationship_note'));
+  assert.ok(COGNITION_STATUSES.includes('forgotten') && COGNITION_STATUSES.includes('retracted'));
+
+  // 第一次 cognition() 触发原子迁移
+  const mem1 = cognition({ db, tx, person: actors.person, worldInstanceId: 'mig-world', now });
+  const schema1 = db.prepare(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='persona_cognitions'`).get().sql;
+  assert.match(schema1, /'wish'/);
+  assert.match(schema1, /'forgotten'/);
+
+  // 验证所有旧行零丢失且字段保留，atori 污点行幂等修复
+  const rows = db.prepare('SELECT * FROM persona_cognitions ORDER BY createdAt ASC').all();
+  assert.equal(rows.length, 5);
+  assert.equal(rows[0].cognitionId, 'id-atori');
+  assert.equal(rows[0].value, '主人给我取了昵称“莉莉”，我很喜欢这个名字');
+  assert.equal(rows[0].sourceEventId, 'ev-0');
+  assert.equal(rows[0].sourceSessionId, 'priv-0');
+  assert.equal(rows[0].salience, 0.95);
+  assert.ok(rows[0].lastReinforcedAt > 100);
+
+  assert.equal(rows[1].kind, 'relation_fact');
+  assert.equal(rows[1].salience, 0.8);
+  assert.equal(rows[1].lastReinforcedAt, 250);
+  assert.equal(rows[2].kind, 'habit');
+  assert.equal(rows[3].kind, 'growth_trait');
+  assert.equal(rows[4].status, 'retracted');
+
+  // 新建索引存在
+  const indexes = db.prepare(`SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='persona_cognitions'`).all().map(r => r.name);
+  assert.ok(indexes.includes('persona_cognitions_active'));
+  assert.ok(indexes.includes('persona_cognitions_salience'));
+
+  // 新枚举可正常写入
+  const wishRes = mem1.recordCognition({ personaId: 'atori', kind: 'wish', subject: '灯塔', value: '明天去看日落' });
+  assert.equal(wishRes.kind, 'wish');
+
+  // 第二次 cognition() 幂等复跑不破坏既有行
+  const beforeReopen = db.prepare('SELECT * FROM persona_cognitions ORDER BY rowid').all();
+  cognition({ db, tx, person: actors.person, worldInstanceId: 'mig-world', now });
+  const afterReopen = db.prepare('SELECT * FROM persona_cognitions ORDER BY rowid').all();
+  assert.deepEqual(afterReopen, beforeReopen);
+});
+
+test('R12-01: remember(store) 原生工具写入要点、world_calls rw 留证、去重强化与 96 条软上限沉降', async t => {
+  const f = r12Fixture(t);
+
+  // 1) 通过原生 remember 工具在私聊轮次写入昵称、喜好、念头
+  f.actions.push(() => [
+    tool('remember', { operation: 'store', kind: 'self_alias', subject: 'self', value: '莉莉', salience: 9 }),
+    tool('remember', { operation: 'store', kind: 'preference', subject: '蛋糕', value: '不太喜欢太甜的奶油蛋糕', salience: 8 }),
+    tool('remember', { operation: 'store', kind: 'wish', subject: '灯塔', value: '明天去海边灯塔看夕阳', salience: 7, targetHint: '傍晚' }),
+  ]);
+  const res1 = await f.runTurn('atori', { room: 'priv-r12', text: '以后叫你莉莉好不好，我不太吃太甜的蛋糕，明天提醒我看灯塔' });
+  assert.equal(res1.outcome, 'completed');
+  assert.ok(f.getChangedCount() >= 3);
+
+  const outs1 = toolOuts(f.requests[1]);
+  assert.equal(outs1[0].status, 'remembered');
+  assert.ok(outs1[0].cognitionRef);
+  assert.equal(outs1[1].status, 'remembered');
+  assert.equal(outs1[2].status, 'remembered');
+  assert.equal(outs1[2].targetHint, '傍晚');
+
+  // 校验 world_calls rw 账本留证（含 commandId 与 receiptId）
+  const calls = f.db.prepare(`SELECT response FROM world_calls WHERE json_extract(origin,'$.name')='remember'`).all();
+  assert.equal(calls.length, 3);
+  for (const row of calls) {
+    const resp = JSON.parse(row.response);
+    assert.ok(resp.commandId);
+    assert.ok(resp.receiptId);
+    assert.equal(resp.outcome, 'remembered');
+  }
+
+  // 验证 systemPrompt 含 remember 指引与 personaCognitions
+  assert.match(f.requests[0].systemPrompt, /remember/);
+  assert.ok(snapOf(f.requests[0]).memoryCues.personaCognitions);
+
+  // 2) 同语义重复 store 触发 deduplicated + evidenceCount 递增 + salience 强化
+  f.actions.push(() => tool('remember', { operation: 'store', kind: 'preference', subject: '蛋糕', value: '不太喜欢太甜的奶油蛋糕', salience: 8 }));
+  await f.runTurn('atori', { room: 'priv-r12', text: '再说一次我不喜欢太甜的蛋糕' });
+  const dupOut = toolOut(f.requests.at(-1));
+  assert.equal(dupOut.status, 'deduplicated');
+  assert.equal(dupOut.evidenceCount, 2);
+  assert.equal(dupOut.salience, 0.85);
+  assert.ok(dupOut.cognitionRef);
+
+  // 3) 软上限 96 条验证：写入共 > 96 条非别名认知，最久未强化且 salience 最低的非别名条目沉降为 forgotten，别名不被忘
+  const turnCtx = {
+    worldInstanceId: 'r12-world',
+    personaId: 'atori',
+    permissionVersion: 1,
+    runtimeGeneration: 1,
+    turnId: 'turn-softcap',
+    leaseId: 'lease-softcap',
+  };
+  const lowSal = f.core.cognition.remember(turnCtx, {
+    operation: 'store', kind: 'fact', subject: '旧琐事', value: '路边有一块普通石头', salience: 1,
+  });
+  assert.equal(lowSal.status, 'remembered');
+
+  // 目前有 3 条（1 alias + 1 pref + 1 wish）+ 1 条 lowSal = 4 条；再补 94 条高 salience fact -> 总数试图达 98，沉降 2 条
+  for (let i = 1; i <= 94; i++) {
+    const r = f.core.cognition.remember(turnCtx, {
+      operation: 'store', kind: 'fact', subject: `主题${i}`, value: `要点记录${i}`, salience: 9,
+    });
+    assert.equal(r.status, 'remembered');
+  }
+  const activeCount = f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE personaId='atori' AND status='active'`).get().n;
+  assert.equal(activeCount, 96);
+  const forgottenLow = f.db.prepare(`SELECT status FROM persona_cognitions WHERE personaId='atori' AND subject='旧琐事'`).get();
+  assert.equal(forgottenLow.status, 'forgotten');
+  const aliasRow = f.db.prepare(`SELECT status FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias'`).get();
+  assert.equal(aliasRow.status, 'active');
+});
+
+test('R12-02: remember(revise) 置旧条 superseded + supersedesId 链与 remember(forget) 置 forgotten', async t => {
+  const f = r12Fixture(t);
+
+  // Turn 1: 写入初始偏好
+  f.actions.push(() => tool('remember', { operation: 'store', kind: 'preference', subject: '咖啡', value: '喜欢加很多糖的美式', salience: 8 }));
+  await f.runTurn('atori', { room: 'priv-rev', text: '我爱喝甜咖啡' });
+  const storedOut = toolOut(f.requests.at(-1));
+  assert.equal(storedOut.status, 'remembered');
+
+  // Turn 2: 从本轮 memoryCues 中取得 cognitionRef 并执行 revise
+  f.actions.push(req => {
+    const pref = snapOf(req).memoryCues.personaCognitions.preferencesAndTraits.find(c => c.subject === '咖啡');
+    assert.ok(pref?.cognitionRef);
+    return tool('remember', { operation: 'revise', cognitionRef: pref.cognitionRef, value: '现在更喜欢无糖黑咖啡', salience: 9 });
+  });
+  await f.runTurn('atori', { room: 'priv-rev', text: '其实我改口味啦' });
+  const revOut = toolOut(f.requests.at(-1));
+  assert.equal(revOut.status, 'revised');
+  assert.equal(revOut.value, '现在更喜欢无糖黑咖啡');
+  assert.ok(revOut.cognitionRef);
+
+  const oldRow = f.db.prepare(`SELECT cognitionId, status FROM persona_cognitions WHERE personaId='atori' AND value='喜欢加很多糖的美式'`).get();
+  const newRow = f.db.prepare(`SELECT cognitionId, status, supersedesId FROM persona_cognitions WHERE personaId='atori' AND value='现在更喜欢无糖黑咖啡'`).get();
+  assert.equal(oldRow.status, 'superseded');
+  assert.equal(newRow.status, 'active');
+  assert.equal(newRow.supersedesId, oldRow.cognitionId);
+
+  // Turn 3: forget 该新条目（不物理删库，且不再进入 personaView）
+  f.actions.push(req => {
+    const pref = snapOf(req).memoryCues.personaCognitions.preferencesAndTraits.find(c => c.subject === '咖啡');
+    assert.ok(pref?.cognitionRef);
+    return tool('remember', { operation: 'forget', cognitionRef: pref.cognitionRef });
+  });
+  await f.runTurn('atori', { room: 'priv-rev', text: '忘掉这件事吧' });
+  const forgetOut = toolOut(f.requests.at(-1));
+  assert.equal(forgetOut.status, 'forgotten');
+
+  const afterForgetRow = f.db.prepare(`SELECT status FROM persona_cognitions WHERE cognitionId=?`).get(newRow.cognitionId);
+  assert.equal(afterForgetRow.status, 'forgotten');
+
+  // Turn 4: 不再出现在 personaView / selfCognitions 中
+  await f.runTurn('atori', { room: 'priv-rev', text: '你好' });
+  const snap4 = snapOf(f.requests.at(-1));
+  assert.equal(snap4.memoryCues.selfCognitions.some(c => c.subject === '咖啡'), false);
+});
+
+test('R12-03: cognitionRef 防伪造/跨轮/跨角色拒斥、私聊禁止标 public、协议注入与别名约束拒斥', async t => {
+  const f = r12Fixture(t);
+
+  // Turn 1 (atori): 写入一条认知并记录当轮 cognitionRef
+  f.actions.push(() => tool('remember', { operation: 'store', kind: 'trait', subject: '性格', value: '有点害羞但很真诚', salience: 8 }));
+  await f.runTurn('atori', { room: 'priv-sec', text: '记住我的性格' });
+  const turn1Ref = toolOut(f.requests.at(-1)).cognitionRef;
+  assert.ok(turn1Ref);
+
+  // 1) 伪造 ref / 跨轮旧 turn1Ref / 跨角色使用 atori 的 ref 均被拒斥 (NOT_AVAILABLE)
+  f.actions.push(() => [
+    tool('remember', { operation: 'revise', cognitionRef: 'forged-ref-123', value: '篡改' }),
+    tool('remember', { operation: 'revise', cognitionRef: turn1Ref, value: '用上一轮旧ref篡改' }),
+  ]);
+  await f.runTurn('atori', { room: 'priv-sec', text: '试试旧ref' });
+  const atoriRejects = toolOuts(f.requests.at(-1));
+  assert.equal(atoriRejects[0].status, 'rejected');
+  assert.equal(atoriRejects[0].reasonCode, 'NOT_AVAILABLE');
+  assert.equal(atoriRejects[1].status, 'rejected');
+  assert.equal(atoriRejects[1].reasonCode, 'NOT_AVAILABLE');
+
+  // 跨角色 peer 使用 turn1Ref 也被拒斥
+  f.actions.push(() => tool('remember', { operation: 'forget', cognitionRef: turn1Ref }));
+  await f.runTurn('peer', { room: 'public', text: '越权忘记', scope: 'public' });
+  const peerReject = toolOut(f.requests.at(-1));
+  assert.equal(peerReject.status, 'rejected');
+  assert.equal(peerReject.reasonCode, 'NOT_AVAILABLE');
+
+  // 2) 私聊上下文显式传 visibility='public' -> FORBIDDEN（store 与 revise 均拒绝）
+  f.actions.push(() => tool('remember', { operation: 'store', kind: 'fact', subject: '秘密', value: '不能公开的私聊要点', visibility: 'public' }));
+  const privStoreRes = await f.runTurn('atori', { room: 'priv-sec', text: '私聊测试store' });
+  assert.equal(privStoreRes.outcome, 'NEEDS_ATTENTION');
+  const privStoreOut = f.outputs.at(-1);
+  assert.equal(privStoreOut.status, 'rejected');
+  assert.equal(privStoreOut.reasonCode, 'FORBIDDEN');
+
+  f.actions.push(req => {
+    const trait = snapOf(req).memoryCues.personaCognitions.preferencesAndTraits.find(c => c.subject === '性格');
+    return tool('remember', { operation: 'revise', cognitionRef: trait.cognitionRef, value: '试着公开', visibility: 'public' });
+  });
+  const privRevRes = await f.runTurn('atori', { room: 'priv-sec', text: '私聊测试revise' });
+  assert.equal(privRevRes.outcome, 'NEEDS_ATTENTION');
+  const privRevOut = f.outputs.at(-1);
+  assert.equal(privRevOut.status, 'rejected');
+  assert.equal(privRevOut.reasonCode, 'FORBIDDEN');
+
+  // 3) 公开聊天室默认 visibility='public'，且允许显式传 visibility='personal' 作为本人内心感悟
+  f.actions.push(() => [
+    tool('remember', { operation: 'store', kind: 'fact', subject: '广场', value: '海风很舒服' }),
+    tool('remember', { operation: 'store', kind: 'wish', subject: '内心', value: '想偷偷练习唱歌', visibility: 'personal' }),
+  ]);
+  await f.runTurn('atori', { room: 'public', text: '海边广场真舒服', scope: 'public' });
+  const pubOuts = toolOuts(f.requests.at(-1));
+  assert.equal(pubOuts[0].status, 'remembered');
+  assert.equal(pubOuts[0].visibility, 'public');
+  assert.equal(pubOuts[1].status, 'remembered');
+  assert.equal(pubOuts[1].visibility, 'personal');
+
+  // 4) 协议注入与别名超长/换行拒斥
+  const directCtx = {
+    worldInstanceId: 'r12-world', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    turnId: 'turn-sec-direct', leaseId: 'lease-sec-direct',
+  };
+  assert.equal(f.core.cognition.remember(directCtx, {
+    operation: 'store', kind: 'fact', subject: 'bad', value: '<|DSML|function_calls>',
+  }).reasonCode, 'INVALID_ARGUMENT');
+  assert.equal(f.core.cognition.remember(directCtx, {
+    operation: 'store', kind: 'self_alias', subject: 'self', value: '第一行\n第二行',
+  }).reasonCode, 'INVALID_ARGUMENT');
+  assert.equal(f.core.cognition.remember(directCtx, {
+    operation: 'store', kind: 'self_alias', subject: 'self', value: 'a'.repeat(65),
+  }).reasonCode, 'INVALID_ARGUMENT');
+});
+
+test('R12-07: 双层人格（people.profile 锁死 + emerge 无字面撞词常驻）与 recall(depth) 分层检索', async t => {
+  const f = r12Fixture(t);
+  const { db, core } = f;
+
+  // 模拟 town_lock_profile 触发器锁定 people.profile
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS town_people(id TEXT PRIMARY KEY) STRICT;
+    INSERT OR IGNORE INTO town_people VALUES('atori');
+    CREATE TRIGGER IF NOT EXISTS town_lock_profile BEFORE UPDATE OF profile,personaId ON people
+      WHEN EXISTS(SELECT 1 FROM town_people WHERE id=OLD.personaId)
+      BEGIN SELECT RAISE(ABORT,'LOCKED_PROFILE'); END;
+  `);
+  assert.throws(() => db.prepare(`UPDATE people SET profile='被篡改' WHERE personaId='atori'`).run(), /LOCKED_PROFILE/);
+
+  const ctx = {
+    worldInstanceId: 'r12-world', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    turnId: 'turn-r1207', leaseId: 'lease-r1207',
+  };
+  // 写入不同 kind 认知（含旧版兼容 growth_trait/relation_fact 与新版 trait/preference/relationship_note/wish/fact）
+  core.cognition.record({ personaId: 'atori', kind: 'growth_trait', subject: 'self', value: '学会了耐心倾听' });
+  core.cognition.record({ personaId: 'atori', kind: 'relation_fact', subject: 'peer', value: '在广场认识的同伴' });
+  core.cognition.remember(ctx, { operation: 'store', kind: 'preference', subject: '点心', value: '偏爱柠檬塔', salience: 9 });
+  core.cognition.remember(ctx, { operation: 'store', kind: 'trait', subject: 'self', value: '好奇心很强', salience: 10 });
+  core.cognition.remember(ctx, { operation: 'store', kind: 'relationship_note', subject: 'owner', value: '总是很信赖主人', salience: 9 });
+  core.cognition.remember(ctx, { operation: 'store', kind: 'relationship_note', subject: 'absent_npc', value: '很久没见的路人甲', salience: 8 });
+  core.cognition.remember(ctx, { operation: 'store', kind: 'wish', subject: '贝壳', value: '想收集七枚发光贝壳', salience: 8, targetHint: '海边' });
+  core.cognition.remember(ctx, { operation: 'store', kind: 'fact', subject: '钢琴', value: '客厅角落有架旧钢琴', salience: 7 });
+
+  // 在无任何字面撞词的普通打招呼回合："你好呀"（现场只有 atori 和 peer）
+  f.actions.push(() => [
+    tool('recall', { query: '柠檬塔', scope: 'cognitions' }),
+  ]);
+  await f.runTurn('atori', { room: 'priv-greet', text: '你好呀' });
+  const snap = snapOf(f.requests[0]);
+  const pc = snap.memoryCues.personaCognitions;
+
+  // preferencesAndTraits 无条件常驻 Top 6（含 preference/trait/growth_trait）
+  assert.ok(pc.preferencesAndTraits.some(c => c.value === '好奇心很强'));
+  assert.ok(pc.preferencesAndTraits.some(c => c.value === '偏爱柠檬塔'));
+  assert.ok(pc.preferencesAndTraits.some(c => c.value === '学会了耐心倾听'));
+
+  // relationships 自动带上 owner 与在场对象 peer（即使未提及 "owner" 或 "peer"），不带上未在场且未提及的 absent_npc
+  assert.ok(pc.relationships.some(c => c.subject === 'owner'));
+  assert.ok(pc.relationships.some(c => c.subject === 'peer'));
+  assert.equal(pc.relationships.some(c => c.subject === 'absent_npc'), false);
+
+  // wishes 常驻 Top 4
+  assert.ok(pc.wishes.some(c => c.value === '想收集七枚发光贝壳'));
+  // facts 仅在撞词时浮现，故 "你好呀" 下不浮现 "钢琴"
+  assert.equal(pc.facts.length, 0);
+
+  // recall 命中的 persona_cognitions 带 cognitionRef
+  const recOut = toolOut(f.requests[1]);
+  assert.equal(recOut.status, 'recalled');
+  assert.ok(recOut.memories.some(m => m.source === 'persona_cognitions' && m.value === '偏爱柠檬塔' && typeof m.cognitionRef === 'string'));
+
+  // recall(depth='surface') 过滤 faded/archived 历史，recall(depth='deep') 可检索
+  const privKey = sessionKey(routeFor('priv-depth', 1));
+  const rChat = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-depth', sessionId: privKey, bindingVersion: 1,
+    seq: 1, speaker: '主人', text: '去年秋天一起去山顶看过流星雨', selfSpoken: false, occurredAt: 10, extract: false,
+  });
+  db.prepare(`UPDATE cognition_memory_meta SET reachability='faded' WHERE personaId='atori' AND eventId=?`).run(rChat.eventId);
+
+  f.actions.push(() => [
+    tool('recall', { query: '流星雨', depth: 'surface' }),
+    tool('recall', { query: '流星雨', depth: 'deep' }),
+  ]);
+  await f.runTurn('atori', { room: 'priv-depth', text: '问个往事' });
+  const depthOuts = toolOuts(f.requests.at(-1));
+  assert.equal(depthOuts[0].status, 'unknown');
+  assert.equal(depthOuts[1].status, 'recalled');
+  assert.ok(depthOuts[1].memories.some(m => m.description?.text?.includes('流星雨')));
+});
+
+test('R12-10 E2E: openTown 下 ema-tools/4 -> ema-tools/5 升级、旧正则退役、原生 remember 落库与 0.5.14 存量零丢失', async t => {
+  const f = townSetup(t, { bodyRule: 2, catalogVersion: chatCatalogVersion });
+  const atoriSession = (await f.add('atori')).people[0].session;
+  await f.add('peer');
+
+  // 1) 在 ema-tools/4 下验证旧正则仍生效（经 readChat 触发 onChatCommitted read 提取）
+  await f.say(atoriSession, '以后叫你小星');
+  f.reply.push(
+    () => townTool('readChat', { limit: 5 }),
+    () => townTool('sendChat', { room: atoriSession, text: '好的！' }),
+    () => townSdk.assistantText('好的！'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星'`));
+  // 注入 0.5.14 存量 atori 记录（莉莉好不好）验证升级后自动幂等修复且零丢失
+  f.db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
+    VALUES('atori-0514','atori','self_alias','self','莉莉好不好',1.0,'personal',NULL,?,'active',100,100)`).run(atoriSession);
+
+  // 2) 计算 memoryApproval 并通过 openTown({ memoryApproval }) 升级到 ema-tools/5
+  f.db.exec('BEGIN');
+  const plan = previewMemoryUpgrade({ ...f.args, db: f.db, worldInstanceId: 'seaside-town-1' });
+  f.db.exec('ROLLBACK');
+  assert.equal(plan.status, 'ready');
+
+  f.args.memoryApproval = plan.approval;
+  f.args.catalogVersion = bionicCatalogVersion;
+  await f.restart();
+
+  assert.equal(f.one(`SELECT count(*) n FROM people WHERE toolCatalogVersion=?`, bionicCatalogVersion).n, 2);
+  assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星'`));
+
+  // 3) 升级后：私聊收到 "以后叫你大壮" 但模型不调用 remember -> 旧正则已退役，绝不自动写入 '大壮'
+  await f.say(atoriSession, '以后叫你大壮');
+  f.reply.push(
+    () => townTool('readChat', { limit: 5 }),
+    () => townTool('sendChat', { room: atoriSession, text: '先记住这个话题' }),
+    () => townSdk.assistantText('明白。'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND value='大壮'`), undefined);
+
+  // 接着处于 focusWindow 的第二条私聊（走 seen 分支）也不触发旧正则抽取
+  await f.say(atoriSession, '以后叫你二狗');
+  f.reply.push(() => townSdk.assistantText('哈哈。'));
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND value='二狗'`), undefined);
+
+  // 4) 升级后通过原生 remember 工具写入偏好与新称呼，触发 growthVersion / version 刷新且不损坏存量行
+  const beforeVer = (await f.state()).version;
+  await f.say(atoriSession, '以后叫我舟舟吧，还有我喜欢喝热抹茶');
+  f.reply.push(
+    () => townTool('readChat', { limit: 5 }),
+    () => [
+      townTool('remember', { operation: 'store', kind: 'owner_alias', subject: 'owner', value: '舟舟', salience: 9 }),
+      townTool('remember', { operation: 'store', kind: 'preference', subject: '饮品', value: '主人喜欢喝热抹茶', salience: 8 }),
+      townTool('sendChat', { room: atoriSession, text: '记住啦，舟舟！' }),
+    ],
+    () => townSdk.assistantText('记住啦，舟舟！'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  const afterVer = (await f.state()).version;
+  assert.ok(afterVer > beforeVer);
+  assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='owner_alias' AND value='舟舟' AND status='active'`));
+  assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='preference' AND value='主人喜欢喝热抹茶' AND status='active'`));
+  // 存量 "小星" 与 0.5.14 "atori-0514" 修复行均完好保留
+  assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星' AND status='active'`));
+  const atoriLegacy = f.one(`SELECT value, status FROM persona_cognitions WHERE cognitionId='atori-0514'`);
+  assert.equal(atoriLegacy.status, 'active');
+  assert.equal(atoriLegacy.value, '主人给我取了昵称“莉莉”，我很喜欢这个名字');
+
+  // 检查公开聊天室 @atori 消息同样可正常使用 remember 并带 personaCognitions
+  await f.say('public', '小星，明天一起去灯塔吧', 'atori');
+  f.reply.push(
+    () => townTool('readRoom', { limit: 5 }),
+    () => townTool('remember', { operation: 'store', kind: 'wish', subject: '灯塔', value: '明天和大家一起去灯塔', salience: 8, targetHint: '明天' }),
+    () => townTool('sendChat', { room: 'public', text: '好呀！' }),
+    () => townSdk.assistantText('好呀！'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  const pubWish = f.one(`SELECT visibility, targetHint FROM persona_cognitions WHERE personaId='atori' AND kind='wish' AND status='active'`);
+  assert.equal(pubWish.visibility, 'public');
+  assert.equal(pubWish.targetHint, '明天');
+});
+
+test('R12-11: remember(items) 有界批量原子落库、同批去重强化、越界混用拒斥与整批零残留回滚', async t => {
+  const f = r12Fixture(t);
+  const { db, core, store } = f;
+  const privSessionId = sessionKey(routeFor('priv-batch', 1));
+  const ctx = {
+    worldInstanceId: 'r12-world',
+    personaId: 'atori',
+    permissionVersion: 1,
+    runtimeGeneration: 1,
+    turnId: 'turn-batch-1',
+    leaseId: 'lease-batch-1',
+    sessionId: privSessionId,
+  };
+
+  // 1) 一次批量写入 self_alias + preference + wish（3 条），仅触发 1 次 onCognitionChanged
+  const beforeChanged = f.getChangedCount();
+  const batch1 = core.cognition.remember(ctx, {
+    items: [
+      { operation: 'store', kind: 'self_alias', subject: 'self', value: '小海星', salience: 9 },
+      { operation: 'store', kind: 'preference', subject: '点心', value: '偏爱海盐焦糖布丁', salience: 8 },
+      { operation: 'store', kind: 'wish', subject: '灯塔', value: '黄昏去灯塔吹海风', salience: 7, targetHint: '黄昏' },
+    ],
+  });
+  assert.equal(batch1.status, 'batch');
+  assert.equal(batch1.count, 3);
+  assert.equal(batch1.results.length, 3);
+  assert.equal(f.getChangedCount(), beforeChanged + 1);
+  assert.equal(batch1.results[0].status, 'remembered');
+  assert.equal(batch1.results[0].kind, 'self_alias');
+  assert.ok(batch1.results[0].cognitionRef);
+  assert.equal(batch1.results[1].status, 'remembered');
+  assert.equal(batch1.results[1].kind, 'preference');
+  assert.ok(batch1.results[1].cognitionRef);
+  assert.equal(batch1.results[2].status, 'remembered');
+  assert.equal(batch1.results[2].kind, 'wish');
+  assert.equal(batch1.results[2].targetHint, '黄昏');
+  assert.ok(batch1.results[2].cognitionRef);
+
+  // 2) 同批量内混用 store + 同语义重复 store（同事务内可见并去重强化）+ revise + forget（4 条上限）
+  const beforeChanged2 = f.getChangedCount();
+  const batch2 = core.cognition.remember(ctx, {
+    items: [
+      { operation: 'store', kind: 'fact', subject: '贝壳', value: '退潮时海岸有许多蓝贝壳', salience: 7 },
+      { operation: 'store', kind: 'fact', subject: '贝壳', value: '退潮时海岸有许多蓝贝壳', salience: 8 },
+      { operation: 'revise', cognitionRef: batch1.results[1].cognitionRef, value: '现在更喜欢微苦的黑巧布丁', salience: 9 },
+      { operation: 'forget', cognitionRef: batch1.results[2].cognitionRef },
+    ],
+  });
+  assert.equal(batch2.status, 'batch');
+  assert.equal(batch2.count, 4);
+  assert.equal(f.getChangedCount(), beforeChanged2 + 1);
+  assert.equal(batch2.results[0].status, 'remembered');
+  assert.equal(batch2.results[1].status, 'deduplicated');
+  assert.equal(batch2.results[1].evidenceCount, 2);
+  assert.equal(batch2.results[1].salience, 0.85);
+  assert.equal(batch2.results[2].status, 'revised');
+  assert.equal(batch2.results[2].value, '现在更喜欢微苦的黑巧布丁');
+  assert.equal(batch2.results[3].status, 'forgotten');
+
+  const oldPref = db.prepare(`SELECT cognitionId, status FROM persona_cognitions WHERE personaId='atori' AND value='偏爱海盐焦糖布丁'`).get();
+  const newPref = db.prepare(`SELECT status, supersedesId FROM persona_cognitions WHERE personaId='atori' AND value='现在更喜欢微苦的黑巧布丁'`).get();
+  const forgottenWish = db.prepare(`SELECT status FROM persona_cognitions WHERE personaId='atori' AND kind='wish' AND subject='灯塔'`).get();
+  assert.equal(oldPref.status, 'superseded');
+  assert.equal(newPref.status, 'active');
+  assert.equal(newPref.supersedesId, oldPref.cognitionId);
+  assert.equal(forgottenWish.status, 'forgotten');
+
+  // 3) 越界与混用顶层字段拒斥：超过 4 条（5 条）、空数组、混入 operation/kind、非数组
+  const countBeforeReject = f.getChangedCount();
+  const fiveItems = Array.from({ length: 5 }, (_, i) => ({
+    operation: 'store', kind: 'fact', subject: `超限${i}`, value: `内容${i}`,
+  }));
+  assert.deepEqual(core.cognition.remember(ctx, { items: fiveItems }), { status: 'rejected', reasonCode: 'INVALID_ARGUMENT' });
+  assert.deepEqual(core.cognition.remember(ctx, { items: [] }), { status: 'rejected', reasonCode: 'INVALID_ARGUMENT' });
+  assert.deepEqual(core.cognition.remember(ctx, {
+    items: [{ operation: 'store', kind: 'fact', subject: '混用', value: '不应通过' }],
+    operation: 'store',
+  }), { status: 'rejected', reasonCode: 'INVALID_ARGUMENT' });
+  assert.deepEqual(core.cognition.remember(ctx, { items: 'not-array' }), { status: 'rejected', reasonCode: 'INVALID_ARGUMENT' });
+  assert.equal(f.getChangedCount(), countBeforeReject);
+  assert.equal(db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject LIKE '超限%' OR subject='混用'`).get().n, 0);
+
+  // 4) 原子回滚验证（外层无事务 & 外层已有事务 SAVEPOINT 两种路径）：
+  // 4a) 第 1 条合法 store，第 2 条伪造 cognitionRef -> NOT_AVAILABLE，第 1 条绝不残留
+  const rollbackForged = core.cognition.remember(ctx, {
+    items: [
+      { operation: 'store', kind: 'fact', subject: '回滚伪造ref', value: '不应落盘的条目', salience: 8 },
+      { operation: 'revise', cognitionRef: 'forged-batch-ref', value: '篡改失败' },
+    ],
+  });
+  assert.deepEqual(rollbackForged, { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
+  assert.equal(db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='回滚伪造ref'`).get().n, 0);
+  assert.equal(f.getChangedCount(), countBeforeReject);
+
+  // 4b) 第 1 条合法 store，第 2 条私聊 visibility='public' -> FORBIDDEN，第 1 条绝不残留
+  const rollbackPub = core.cognition.remember(ctx, {
+    items: [
+      { operation: 'store', kind: 'trait', subject: '回滚私聊围栏', value: '不应落盘的性格', salience: 8 },
+      { operation: 'store', kind: 'fact', subject: '私聊公开', value: '触发隐私围栏', visibility: 'public' },
+    ],
+  });
+  assert.deepEqual(rollbackPub, { status: 'rejected', reasonCode: 'FORBIDDEN' });
+  assert.equal(db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='回滚私聊围栏'`).get().n, 0);
+  assert.equal(f.getChangedCount(), countBeforeReject);
+
+  // 4c) 在已开启写事务内调用 remember(items)（模拟 world.mjs 外层事务）触发 SAVEPOINT 回滚，第 1 条同样零残留
+  const nestedRes = store.tx(() => core.cognition.remember(ctx, {
+    items: [
+      { operation: 'store', kind: 'wish', subject: '回滚嵌套事务', value: '不应残留', salience: 8 },
+      { operation: 'forget', cognitionRef: 'forged-nested-ref' },
+    ],
+  }));
+  assert.deepEqual(nestedRes, { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
+  assert.equal(db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='回滚嵌套事务'`).get().n, 0);
+  assert.equal(f.getChangedCount(), countBeforeReject);
+});
+
+test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown 默认 toolCalls === 8 单回合连续动作', async t => {
+  // Part A: r12Fixture 下验证原生工具路由 remember({ items }) 的 1 次工具调用落库、越界拒斥与原子回滚
+  const f = r12Fixture(t);
+  f.actions.push(() => tool('remember', {
+    items: [
+      { operation: 'store', kind: 'self_alias', subject: 'self', value: '晴天娃娃', salience: 9 },
+      { operation: 'store', kind: 'preference', subject: '茶饮', value: '偏爱热焙茶', salience: 8 },
+      { operation: 'store', kind: 'wish', subject: '海边', value: '想收集玻璃浮球', salience: 7, targetHint: '退潮时' },
+    ],
+  }));
+  const resBatch = await f.runTurn('atori', { room: 'priv-e2e-batch', text: '记住这三件事' });
+  assert.equal(resBatch.outcome, 'completed');
+  const batchOut = toolOut(f.requests.at(-1));
+  assert.equal(batchOut.status, 'batch');
+  assert.equal(batchOut.count, 3);
+  assert.equal(batchOut.results.length, 3);
+  assert.ok(batchOut.results.every(r => r.status === 'remembered' && typeof r.cognitionRef === 'string'));
+
+  // 仅占 1 次原生工具调用（world_calls 仅有 1 条 remember 账本）却已原子落库 3 条认知
+  const remCalls = f.db.prepare(`SELECT response FROM world_calls WHERE json_extract(origin,'$.name')='remember'`).all();
+  assert.equal(remCalls.length, 1);
+  assert.equal(JSON.parse(remCalls[0].response).outcome, 'batch');
+  assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE personaId='atori' AND status='active'`).get().n, 3);
+
+  // 原生工具路径下越界（5 条）/ 空数组 / 顶层混用字段均被拒斥
+  f.actions.push(() => [
+    tool('remember', { items: Array.from({ length: 5 }, (_, i) => ({ operation: 'store', kind: 'fact', subject: `超${i}`, value: `值${i}` })) }),
+    tool('remember', { items: [] }),
+    tool('remember', { items: [{ operation: 'store', kind: 'fact', subject: '混', value: '错' }], operation: 'store' }),
+  ]);
+  await f.runTurn('atori', { room: 'priv-e2e-batch', text: '校验边界' });
+  const badOuts = toolOuts(f.requests.at(-1));
+  assert.equal(badOuts.length, 3);
+  for (const o of badOuts) {
+    assert.equal(o.status, 'rejected');
+    assert.equal(o.reasonCode, 'NOT_AVAILABLE');
+  }
+
+  // 原生工具路径下原子回滚：第 1 条合法 + 第 2 条伪造 cognitionRef -> 第 1 条不落库
+  f.actions.push(() => tool('remember', {
+    items: [
+      { operation: 'store', kind: 'fact', subject: '原生回滚1', value: '绝不能残留' },
+      { operation: 'revise', cognitionRef: 'forged-native-ref', value: '失败' },
+    ],
+  }));
+  await f.runTurn('atori', { room: 'priv-e2e-batch', text: '测试原生回滚ref' });
+  assert.deepEqual(toolOut(f.requests.at(-1)), { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
+  assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='原生回滚1'`).get().n, 0);
+
+  // 原生工具路径下原子回滚：第 1 条合法 + 第 2 条私聊 visibility='public' -> FORBIDDEN，第 1 条不落库
+  f.actions.push(() => tool('remember', {
+    items: [
+      { operation: 'store', kind: 'fact', subject: '原生回滚2', value: '绝不能残留2' },
+      { operation: 'store', kind: 'fact', subject: '越界公开', value: '禁止', visibility: 'public' },
+    ],
+  }));
+  const privFbRes = await f.runTurn('atori', { room: 'priv-e2e-batch', text: '测试原生回滚围栏' });
+  assert.equal(privFbRes.outcome, 'NEEDS_ATTENTION');
+  assert.deepEqual(f.outputs.at(-1), { status: 'rejected', reasonCode: 'FORBIDDEN' });
+  assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='原生回滚2'`).get().n, 0);
+
+  // Part B: openTown 端到端验证默认 toolCalls === 8（perRound === 1，不改 systemPrompt），单回合完成 remember 批量 + 连续动作
+  assert.equal(penguinCallLimits.toolCalls, 8);
+  assert.equal(penguinCallLimits.perRound, 1);
+
+  const town = townSetup(t, { bodyRule: 2, catalogVersion: bionicCatalogVersion });
+  const atoriSession = (await town.add('atori')).people[0].session;
+
+  await town.say(atoriSession, '以后叫你小星吧，我超爱喝热抹茶，周末想去海景露台看日出');
+  town.reply.push(
+    () => townTool('readChat', { limit: 5 }),
+    () => townTool('remember', {
+      items: [
+        { operation: 'store', kind: 'self_alias', subject: 'self', value: '小星', salience: 9 },
+        { operation: 'store', kind: 'preference', subject: '饮品', value: '主人超爱喝热抹茶', salience: 8 },
+        { operation: 'store', kind: 'wish', subject: '海景露台', value: '周末去海景露台看日出', salience: 8, targetHint: '周末' },
+      ],
+    }),
+    () => townTool('observe'),
+    req => townTool('move', { destinationRef: townResult(req).destinations[0].destinationRef }),
+    () => townTool('observe'),
+    req => townTool('move', { destinationRef: townResult(req).destinations[0].destinationRef }),
+    () => townTool('recall', { query: '热抹茶', scope: 'cognitions' }),
+    () => townTool('sendChat', { room: atoriSession, text: '好呀，我记住啦！刚还去露台看了一眼呢。' }),
+    () => townSdk.assistantText('好呀，我记住啦！刚还去露台看了一眼呢。'),
+  );
+  assert.equal(await town.pulse(false), 'completed');
+
+  // 验证首轮 systemPrompt 保持原样并体现默认 8 次工具调用上限
+  assert.match(town.requests[0].systemPrompt, /本轮最多调用 8 次工具/);
+  assert.match(town.requests[0].systemPrompt, /本轮还可调用 8 次工具。/);
+
+  // 第 2 次脉冲请求的 remember 批量结果与第 8 次后 finalOnly
+  const batchToolOut = townResult(town.requests[2]);
+  assert.equal(batchToolOut.status, 'batch');
+  assert.equal(batchToolOut.count, 3);
+  assert.equal(town.requests.at(-1).tools.length, 0);
+  assert.match(town.requests.at(-1).systemPrompt, /本轮无可用工具/);
+
+  // 校验单回合 8 次原生工具调用全部落账，且 remember 仅占 1 次却落库 3 条认知
+  assert.equal(town.one(`SELECT count(*) n FROM native_calls`).n, 8);
+  assert.equal(town.one(`SELECT count(*) n FROM world_calls WHERE json_extract(origin,'$.name')='remember'`).n, 1);
+  assert.ok(town.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星' AND status='active'`));
+  assert.ok(town.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='preference' AND value='主人超爱喝热抹茶' AND status='active'`));
+  assert.ok(town.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='wish' AND value='周末去海景露台看日出' AND status='active'`));
+});

@@ -4,7 +4,7 @@ import { openStore } from '../src/store.mjs';
 import { runtime } from '../src/runtime.mjs';
 import { delivery } from '../src/delivery.mjs';
 import { material } from '../src/material.mjs';
-import { legacyCallLimits, penguinCallLimits } from '../src/gate.mjs';
+import { legacyCallLimits, m11CallLimits, penguinCallLimits } from '../src/gate.mjs';
 import { setup, tool, data, result, sdk, world } from './ab-fixture.mjs';
 
 // M1 group A, rule 1. Only the initial body is set directly. The default
@@ -182,7 +182,7 @@ for (const initial of [0, 3600]) test(`UX05/06 · default kitchen, 24 h, every o
 });
 
 for (const initial of [0, 3600]) test(`UX05/06 · M1.1 5-tool penguinCallLimits, 24 h same eat+drink choice preserves 3 post-meal tool slots, initial ${initial}`, async t => {
-  const res = await run24hEatDrinkBaseline(t, initial, penguinCallLimits);
+  const res = await run24hEatDrinkBaseline(t, initial, m11CallLimits);
   assert.equal(res.postMealRemaining, 3);
   assert.equal(res.postMealOpportunities, 48);
   assert.equal(res.cost.calls, 144);
@@ -251,8 +251,8 @@ test('UX05/06 · M1.1 post-meal continuous autonomous life chain (eat -> drink -
   assert.equal(f2.one("SELECT count(*) n FROM mat_activities WHERE action='read' AND status='active' AND itemId='pool'").n, 1);
   assert.equal(f2.one('SELECT count(*) n FROM town_messages').n, messagesBefore2);
 
-  // 2. 5-tool cap (penguinCallLimits): single idle opportunity completes eat -> drink -> move(study) -> observe -> read(pool) (5/5 = 100%).
-  const f5 = await fixture(t, 2400, { callLimits: penguinCallLimits });
+  // 2. 5-tool cap (m11CallLimits): single idle opportunity completes eat -> drink -> move(study) -> observe -> read(pool) (5/5 = 100%).
+  const f5 = await fixture(t, 2400, { callLimits: m11CallLimits });
   const baseline5 = f5.one('SELECT max(seq) seq FROM gate_attempt').seq;
   const messagesBefore5 = f5.one('SELECT count(*) n FROM town_messages').n;
   const callsBefore5 = f5.requests.length;

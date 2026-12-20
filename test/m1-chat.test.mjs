@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setup,tool,data,result,sdk} from './ab-fixture.mjs';
-import {legacyCallLimits,penguinCallLimits} from '../src/gate.mjs';
+import {legacyCallLimits,m11CallLimits,penguinCallLimits} from '../src/gate.mjs';
 
 const count=(f,from)=>f.one(`SELECT count(*) n FROM ${from}`).n;
 const ask=async(f,name='试试窗户')=>{
@@ -29,7 +29,7 @@ for(const [kind,end,outcome,reply] of [
   ['mixed',()=>[sdk.assistantText('不应投递'),sixthTool()],'failed','failed'],
   ['loss',()=>{throw Error('lost');},'NEEDS_ATTENTION','unknown'],
 ]) test(`UX01/02 S-DET · five tool calls, stale reference rejection, final ${kind}`,async t=>{
-  const f=await kitchen(t);
+  const f=await kitchen(t,{callLimits:m11CallLimits});
   let ref,freshWindow,freshCabinet;
   f.reply.push(
     i=>tool('open',{targetRef:ref=windowRef(i)},'first'),
@@ -103,8 +103,8 @@ test('M1.1 vs M1 controlled comparison · 5-step embodied kitchen chain under id
   // 5) drink water (饮水桶)
   // + final reply
 
-  // Case A: M1.1 default (5 tool calls / 6 turnAttempts) completes all 5 steps in 1 turn.
-  const f5=await kitchen(t,{callLimits:penguinCallLimits});
+  // Case A: M1.1 (5 tool calls / 6 turnAttempts) completes all 5 steps in 1 turn.
+  const f5=await kitchen(t,{callLimits:m11CallLimits});
   let freshWin5,freshCab5,freshWater5;
   f5.reply.push(
     i=>tool('open',{targetRef:windowRef(i)},'s1-open-win'),
@@ -252,7 +252,7 @@ test('M1.1 vs M1 controlled comparison · 5-step embodied kitchen chain under id
 test('M1.1 rootAttempts 6 vs 12 isolation · two public recipients and due reminder under 5-tool turns',async t=>{
   // Isolation Experiment 1: Public broadcast with 2 recipients, each using 5 tool calls + 1 reply (6 attempts).
   const runPublic=async rootAttempts=>{
-    const f=setup(t,{callLimits:{...penguinCallLimits,rootAttempts}});
+    const f=setup(t,{callLimits:{...m11CallLimits,rootAttempts}});
     await f.add('reader');
     await f.add('peer');
     f.db.prepare("UPDATE chat_thread_state SET focusUntilMs=? WHERE room='public'").run(f.args.clock()+120000);
@@ -285,7 +285,7 @@ test('M1.1 rootAttempts 6 vs 12 isolation · two public recipients and due remin
   // Isolation Experiment 2: Single chat turn using 5 tools (including scheduling a +120s reminder) + 1 reply,
   // then advancing to +120s when the reminder falls due under the same rootEventId.
   const runReminder=async rootAttempts=>{
-    const f=setup(t,{callLimits:{...penguinCallLimits,rootAttempts}});
+    const f=setup(t,{callLimits:{...m11CallLimits,rootAttempts}});
     const {session}=(await f.add('reader')).people[0];
     await f.send('settings',{id:'reader',budget:2,leisure:2,limit:60,sharing:false,thinking:'high'});
     await f.say(session,'安排两分钟后的提醒并观察周围');
@@ -329,7 +329,7 @@ test('M1.1 rootAttempts 6 vs 12 isolation · two public recipients and due remin
 });
 
 test('UX01 · multi-call SDK batch counts reads and denials up to five, sixth returns TOOL_LIMIT with no orphaned call',async t=>{
-  const f=await kitchen(t);
+  const f=await kitchen(t,{callLimits:m11CallLimits});
   f.reply.push(i=>[
     tool('inspect',{targetRef:windowRef(i)},'inspect-1'),
     tool('open',{targetRef:'missing-1'},'deny-2'),
@@ -351,7 +351,7 @@ test('UX01 · multi-call SDK batch counts reads and denials up to five, sixth re
 });
 
 test('UX01 · repeated call id returns the original receipt. Reusing an id in a malformed batch executes nothing',async t=>{
-  const f=await kitchen(t);
+  const f=await kitchen(t,{callLimits:m11CallLimits});
   let first;
   f.reply.push(
     i=>first=tool('open',{targetRef:windowRef(i)},'repeat'),
@@ -373,7 +373,7 @@ test('UX01 · repeated call id returns the original receipt. Reusing an id in a 
 });
 
 test('UX01 · an idle actor can use five calls without a paid narration or a letter',async t=>{
-  const f=await kitchen(t);
+  const f=await kitchen(t,{callLimits:m11CallLimits});
   f.wait(1801);
   f.reply.push(
     i=>tool('open',{targetRef:windowRef(i)}),

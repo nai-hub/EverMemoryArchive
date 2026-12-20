@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {openStore} from '../src/store.mjs';
 import {runtime} from '../src/runtime.mjs';
 import {lifeDefinition,validLife} from '../src/life-tools.mjs';
-import {catalogSnapshot,configuredToolPolicy,hasObjectGrant,lifeCatalogVersion,sceneCatalogVersion,sceneTownTools,toolCatalogDigest,toolCatalogVersion,chatCatalogVersion,toolHandler,toolPolicy,townTools,trimToolResult} from '../src/tool-catalog.mjs';
+import {bionicCatalogVersion,bionicTownTools,catalogSnapshot,configuredToolPolicy,hasObjectGrant,lifeCatalogVersion,sceneCatalogVersion,sceneTownTools,toolCatalogDigest,toolCatalogVersion,chatCatalogVersion,toolHandler,toolPolicy,townTools,trimToolResult} from '../src/tool-catalog.mjs';
 import {chatTools} from '../src/conversation-tools.mjs';
-import {lifeV3Definition} from '../src/life-tools.mjs';
+import {lifeV3Definition,lifeV5Definition,validV5} from '../src/life-tools.mjs';
 
 const legacy=['observe','inspect','move','take','put','read','eat','drink','rest','sleep','controlActivity',
   'recall','rememberIntent','viewPlan','changePlan','listen','say','invite','respond','startJoint','leaveJoint'];
@@ -168,4 +168,128 @@ test('R11 ema-tools/4 chat catalog adds readChat/sendChat/extended readRoom with
   assert.ok(snap.names.includes('sendChat'));
   assert.ok(snap.names.includes('readRoom'));
   assert.throws(() => catalogSnapshot([chatTools.readChat], 'persona', sceneCatalogVersion), /INVALID_TOOL_CATALOG/);
+});
+
+test('R12 ema-tools/5 bionic catalog preserves v1..v4 digests and adds remember + recall(scope/depth)', t => {
+  assert.equal(bionicCatalogVersion, 'ema-tools/5');
+  assert.equal(Object.isFrozen(bionicTownTools), true);
+  assert.deepEqual(bionicTownTools, [...sceneTownTools, 'remember']);
+
+  // Verify v1..v4 digests are byte-for-byte unchanged
+  assert.equal(toolCatalogDigest('persona', toolCatalogVersion), '942969b99886ade3ea5e64164e8f5959465cb244dcf2267b18d7d42fa870c846');
+  assert.equal(toolCatalogDigest('world_agent', toolCatalogVersion), '972a089ff51349c5d7f547619e9b688e055cda456fca9df61dfcff8e852ff75e');
+  assert.equal(toolCatalogDigest('persona', lifeCatalogVersion), '7382df9998047ef5362e5f2a911bddc9b747fc15676a052876b871f3383242fa');
+  assert.equal(toolCatalogDigest('persona', sceneCatalogVersion), '6bde46fe442a63dcb3e2c9d2dc634896670d211ae5b890520b204eaacd81b3a7');
+  assert.equal(toolCatalogDigest('persona', chatCatalogVersion), '55e7162fd153edf80f6784b01d9b5dfa266a4e2a0c15c5a481221b14c7331f2f');
+  assert.notEqual(toolCatalogDigest('persona', bionicCatalogVersion), toolCatalogDigest('persona', chatCatalogVersion));
+
+  // remember policy & handler
+  assert.equal(toolHandler('remember'), 'memory');
+  assert.equal(toolHandler('remember', 'world_agent'), undefined);
+  const memPolicy = toolPolicy('remember');
+  assert.equal(memPolicy.handler, 'memory');
+  assert.equal(memPolicy.permission, 'rw');
+  assert.equal(memPolicy.maxCostUnits, 0);
+  assert.equal(memPolicy.timeoutMs, 5000);
+  assert.equal(memPolicy.maxResultBytes, 16384);
+
+  // configuredToolPolicy & catalogSnapshot isolation
+  const policy = configuredToolPolicy(bionicTownTools, {catalogVersion: bionicCatalogVersion});
+  assert.equal(policy.catalogVersion, bionicCatalogVersion);
+  assert.equal(policy.catalogDigest, toolCatalogDigest('persona', bionicCatalogVersion));
+  assert.equal(policy.objectGrant, true);
+  assert.throws(() => configuredToolPolicy(bionicTownTools, {catalogVersion: null}), /CATALOG_VERSION_REQUIRED/);
+  assert.throws(() => configuredToolPolicy(bionicTownTools, {catalogVersion: chatCatalogVersion}), /INVALID_POLICY/);
+  assert.throws(() => configuredToolPolicy([...bionicTownTools, 'unknown'], {catalogVersion: bionicCatalogVersion}), /INVALID_POLICY/);
+
+  const snap = catalogSnapshot([
+    ...bionicTownTools.map(n => lifeV5Definition(n)),
+    chatTools.readRoom, chatTools.readChat, chatTools.sendChat,
+  ], 'persona', bionicCatalogVersion);
+  assert.equal(snap.catalogVersion, bionicCatalogVersion);
+  assert.ok(snap.names.includes('remember'));
+  assert.ok(snap.names.includes('recall'));
+  assert.throws(() => catalogSnapshot([lifeV5Definition('remember')], 'persona', chatCatalogVersion), /INVALID_TOOL_CATALOG/);
+  assert.throws(() => catalogSnapshot([lifeV5Definition('remember')], 'persona', sceneCatalogVersion), /INVALID_TOOL_CATALOG/);
+  assert.throws(() => catalogSnapshot([lifeV3Definition('recall')], 'persona', bionicCatalogVersion), /INVALID_TOOL_CATALOG/);
+
+  // validV5 for remember & recall
+  const rememberDef = lifeV5Definition('remember');
+  assert.deepEqual(rememberDef.parameters.required, []);
+  assert.equal(rememberDef.parameters.properties.items.type, 'array');
+  assert.equal(rememberDef.parameters.properties.items.minItems, 1);
+  assert.equal(rememberDef.parameters.properties.items.maxItems, 4);
+  assert.deepEqual(rememberDef.parameters.properties.items.items.required, ['operation']);
+  assert.equal(validV5('remember', {operation: 'store', kind: 'preference', subject: 'self', value: '喜欢热茶'}), true);
+  assert.equal(validV5('remember', {operation: 'store', kind: 'wish', subject: 'self', value: '去灯塔看夕阳', targetHint: '傍晚', salience: 8, visibility: 'personal'}), true);
+  assert.equal(validV5('remember', {operation: 'store', kind: 'preference', subject: 'self', value: '喜欢热茶', targetHint: '早上'}), false);
+  assert.equal(validV5('remember', {operation: 'store', kind: 'preference', subject: 'self', value: '喜欢热茶', cognitionRef: 'ref-1'}), false);
+  assert.equal(validV5('remember', {operation: 'store', kind: 'preference', value: '缺少subject'}), false);
+  assert.equal(validV5('remember', {operation: 'store', kind: 'preference', subject: 'self', value: 'x'.repeat(201)}), false);
+  assert.equal(validV5('remember', {operation: 'store', kind: 'preference', subject: 'self', value: '好', salience: 11}), false);
+
+  assert.equal(validV5('remember', {operation: 'revise', cognitionRef: 'ref_123', value: '改喜欢冰美式'}), true);
+  assert.equal(validV5('remember', {operation: 'revise', cognitionRef: 'ref_123', value: '改喜欢冰美式', subject: 'self', visibility: 'public', salience: 9}), true);
+  assert.equal(validV5('remember', {operation: 'revise', cognitionRef: 'ref_123'}), false);
+  assert.equal(validV5('remember', {operation: 'revise', value: '缺少ref'}), false);
+  assert.equal(validV5('remember', {operation: 'revise', cognitionRef: 'ref_123', value: '禁改kind', kind: 'trait'}), false);
+  assert.equal(validV5('remember', {operation: 'revise', cognitionRef: 'ref_123', value: '禁带hint', targetHint: '明天'}), false);
+
+  assert.equal(validV5('remember', {operation: 'forget', cognitionRef: 'ref_123'}), true);
+  assert.equal(validV5('remember', {operation: 'forget'}), false);
+  assert.equal(validV5('remember', {operation: 'forget', cognitionRef: 'ref_123', value: '多余'}), false);
+  assert.equal(validV5('remember', {operation: 'forget', cognitionRef: 'ref_123', kind: 'wish'}), false);
+  assert.equal(validV5('remember', {operation: 'forget', cognitionRef: 'ref_123', salience: 3}), false);
+  assert.equal(validV5('remember', {}), false);
+
+  // Batch items (1..4 entries): valid & invalid cases
+  const itemStorePref = {operation: 'store', kind: 'preference', subject: 'self', value: '喜欢热茶'};
+  const itemStoreWish = {operation: 'store', kind: 'wish', subject: 'self', value: '去灯塔看夕阳', targetHint: '傍晚', salience: 8, visibility: 'personal'};
+  const itemRevise = {operation: 'revise', cognitionRef: 'ref_123', value: '改喜欢冰美式'};
+  const itemForget = {operation: 'forget', cognitionRef: 'ref_456'};
+  assert.equal(validV5('remember', {items: [itemStorePref]}), true);
+  assert.equal(validV5('remember', {items: [itemStorePref, itemRevise]}), true);
+  assert.equal(validV5('remember', {items: [itemStorePref, itemStoreWish, itemRevise]}), true);
+  assert.equal(validV5('remember', {items: [itemStorePref, itemStoreWish, itemRevise, itemForget]}), true);
+  // 0 items or >4 items rejected
+  assert.equal(validV5('remember', {items: []}), false);
+  assert.equal(validV5('remember', {items: [itemStorePref, itemStoreWish, itemRevise, itemForget, itemStorePref]}), false);
+  // Mixing top-level single-entry fields with items rejected
+  assert.equal(validV5('remember', {operation: 'store', items: [itemStorePref]}), false);
+  assert.equal(validV5('remember', {kind: 'preference', items: [itemStorePref]}), false);
+  assert.equal(validV5('remember', {items: [itemStorePref], salience: 5}), false);
+  // Invalid single item inside items rejected (all-or-nothing)
+  assert.equal(validV5('remember', {items: [itemStorePref, {operation: 'store', kind: 'preference', subject: 'self', value: 'x', targetHint: '早'}]}), false);
+  assert.equal(validV5('remember', {items: [itemStorePref, {operation: 'store', kind: 'preference', subject: 'self', value: 'x', cognitionRef: 'ref_1'}]}), false);
+  assert.equal(validV5('remember', {items: [itemStorePref, {operation: 'revise', cognitionRef: 'ref_1', value: 'x', kind: 'trait'}]}), false);
+  assert.equal(validV5('remember', {items: [itemStorePref, {operation: 'forget', cognitionRef: 'ref_1', value: '多余'}]}), false);
+  assert.equal(validV5('remember', {items: [{...itemStorePref, items: [itemForget]}]}), false);
+
+  const recallDef = lifeV5Definition('recall');
+  assert.deepEqual(recallDef.parameters.required, ['query']);
+  assert.equal(validV5('recall', {query: '灯塔'}), true);
+  assert.equal(validV5('recall', {query: '灯塔', depth: 'surface'}), true);
+  assert.equal(validV5('recall', {query: '灯塔', depth: 'deep'}), true);
+  assert.equal(validV5('recall', {query: '灯塔', scope: 'cognitions', depth: 'deep'}), true);
+  assert.equal(validV5('recall', {depth: 'deep'}), false);
+  assert.equal(validV5('recall', {query: '灯塔', depth: 'abyss'}), false);
+  assert.equal(validV5('recall', {query: '灯塔', scope: 'unknown'}), false);
+  assert.equal(validV5('focus', {targetRef: 'ref_1', duration: 10}), true);
+
+  // runtime migration & bindToolSet for ema-tools/4 -> ema-tools/5
+  const {actors} = fixture(t);
+  actors.register({personaId: 'v4', profile: 'v4', tools: sceneTownTools, catalogVersion: chatCatalogVersion});
+  assert.throws(() => actors.rotate('v4', 1, {enabled: true, tools: bionicTownTools, catalogVersion: bionicCatalogVersion}), /INVALID_POLICY/);
+  const preview = actors.previewToolMigration('v4', 1, {enabled: true, tools: bionicTownTools, catalogVersion: bionicCatalogVersion});
+  assert.deepEqual(preview.added, ['remember']);
+  assert.deepEqual(preview.removed, []);
+  assert.equal(actors.authorizeToolMigration('v4', 1, {enabled: true, tools: bionicTownTools, catalogVersion: bionicCatalogVersion, previewDigest: preview.previewDigest}), true);
+  assert.equal(actors.person('v4').toolCatalogVersion, bionicCatalogVersion);
+
+  const wake = actors.signal({personaId: 'v4', sourceId: 's5', contentRef: 'c5', deadline: 5000});
+  actors.confirm(actors.consume(wake));
+  const c = actors.claim('v4');
+  assert.equal(actors.bindToolSet(c, snap), true);
+  assert.equal(actors.toolSetAllows(c, snap, 'remember'), true);
+  assert.equal(actors.toolSetAllows(c, snap, 'recall'), true);
 });

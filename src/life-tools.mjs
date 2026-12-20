@@ -188,3 +188,63 @@ export function validV3(name, args) {
   if (args.reconsiderAt !== undefined && args.expiresAt !== undefined && args.expiresAt <= args.reconsiderAt) return false;
   return true;
 }
+
+// ema-tools/5: bionic memory tool (remember) and recall depth/scope extension.
+const rememberItemProps = {
+  operation: action('store', 'revise', 'forget'),
+  kind: action('self_alias', 'owner_alias', 'preference', 'trait', 'fact', 'boundary', 'relationship_note', 'wish'),
+  subject: {...text, maxLength: 64},
+  value: {...text, maxLength: 200},
+  visibility: action('personal', 'public'),
+  cognitionRef: ref,
+  salience: int(1, 10),
+  targetHint: {...text, maxLength: 128},
+};
+const v5Extended = new Map([
+  ['remember', object({
+    ...rememberItemProps,
+    items: {type: 'array', minItems: 1, maxItems: 4, items: object(rememberItemProps, ['operation'])},
+  }, [])],
+  ['recall', object({
+    query: {...text, maxLength: 128},
+    scope: action('all', 'personal', 'public', 'session', 'cognitions', 'notes'),
+    depth: action('surface', 'deep'),
+  }, ['query'])],
+]);
+const v5Help = {
+  remember: '自主总结并写入、修正或淡忘自己大脑中的重要认知、称呼约定、喜好、性格变化、相处边界、对某人的印象或想做的念头（wish）。只写简明要点（<=200字），勿直接抄录私聊长文或编造世界事实。',
+  recall: `${explanations.recall} Optional scope filters sources; depth=deep (default) searches all reachability layers, depth=surface searches vivid and summary memories only.`,
+};
+export function lifeV5Definition(name) {
+  if (v5Extended.has(name)) return {name, description: v5Help[name], parameters: structuredClone(v5Extended.get(name))};
+  return lifeV3Definition(name);
+}
+function validRememberEntry(entry) {
+  if (entry.operation === 'store') {
+    if (!('kind' in entry) || !('subject' in entry) || !('value' in entry) || ('cognitionRef' in entry)) return false;
+    if ('targetHint' in entry && entry.kind !== 'wish') return false;
+    return true;
+  }
+  if (entry.operation === 'revise') {
+    if (!('cognitionRef' in entry) || !('value' in entry)) return false;
+    if ('kind' in entry || 'targetHint' in entry) return false;
+    return true;
+  }
+  if (entry.operation === 'forget') {
+    if (!('cognitionRef' in entry)) return false;
+    return Object.keys(entry).every(k => k === 'operation' || k === 'cognitionRef');
+  }
+  return false;
+}
+export function validV5(name, args) {
+  if (name === 'remember') {
+    if (!conforms(args, v5Extended.get('remember'))) return false;
+    if ('items' in args) {
+      return Object.keys(args).length === 1 && Array.isArray(args.items) &&
+        args.items.length >= 1 && args.items.length <= 4 && args.items.every(validRememberEntry);
+    }
+    return 'operation' in args && validRememberEntry(args);
+  }
+  if (name === 'recall') return conforms(args, v5Extended.get('recall'));
+  return validV3(name, args);
+}

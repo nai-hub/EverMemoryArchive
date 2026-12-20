@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setup,world,tool,data,result,sdk} from './ab-fixture.mjs';
-import {previewTownUpgrade,migrateChatThreadState,previewChatUpgrade,applyChatUpgrade} from '../src/town-upgrade.mjs';
-import {currentPolicy,townTools,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion} from '../src/tool-catalog.mjs';
+import {previewTownUpgrade,migrateChatThreadState,previewChatUpgrade,applyChatUpgrade,previewMemoryUpgrade,applyMemoryUpgrade} from '../src/town-upgrade.mjs';
+import {currentPolicy,townTools,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,bionicTownTools} from '../src/tool-catalog.mjs';
+import {runtime} from '../src/runtime.mjs';
 
 async function legacy(t,solo=false) {
   const original=structuredClone(world);
@@ -378,4 +379,95 @@ test('M2.5 upgrade · restart backfills FTS5 & memory metadata on legacy cogniti
   );
   assert.equal(await f.pulse(false), 'completed');
   assert.equal(result(f.requests.at(-2)).status, 'unknown');
+});
+
+test('R12-M1 · previewMemoryUpgrade and applyMemoryUpgrade idempotently upgrade ema-tools/4 -> ema-tools/5 with zero data loss', async t => {
+  const f = setup(t, {bodyRule: 2, catalogVersion: chatCatalogVersion});
+  const readerRoom = (await f.add('reader')).people[0].session;
+  await f.add('other');
+
+  await f.say('public', '海风好轻', 'reader');
+  f.reply.push(() => sdk.assistantText('收到公聊'));
+  assert.equal(await f.pulse(false), 'completed');
+
+  f.wait(6);
+  await f.say(readerRoom, '以后叫我莉莉吧，喜欢热抹茶');
+  f.reply.push(
+    () => tool('notebook', {operation: 'create', kind: 'diary', title: '茶与海', text: '热抹茶很好喝', audience: 'self'}),
+    () => sdk.assistantText('记住啦，莉莉'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  f.db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run('cog-seed-1', 'reader', 'self_alias', 'self', '莉莉', 1.0, 'personal', null, readerRoom, 'active', 1000, 1000);
+
+  const txRun = fn => {
+    if (f.db.isTransaction) return fn();
+    f.db.exec('BEGIN IMMEDIATE');
+    try { const out = fn(); f.db.exec('COMMIT'); return out; }
+    catch (e) { f.db.exec('ROLLBACK'); throw e; }
+  };
+  const core = runtime({db: f.db, tx: txRun, now: f.args.clock, projectId: f.args.projectId, worldInstanceId: 'seaside-town-1'});
+
+  // Must run inside transaction
+  assert.throws(() => previewMemoryUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1'}), /UPGRADE_CONFLICT/);
+
+  const preview = () => {
+    f.db.exec('BEGIN');
+    try { return previewMemoryUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1'}); }
+    finally { f.db.exec('ROLLBACK'); }
+  };
+
+  // Non-v4 actor must fail closed
+  f.db.prepare(`UPDATE people SET toolCatalogVersion=? WHERE personaId='other'`).run(sceneCatalogVersion);
+  assert.throws(() => preview(), /UPGRADE_CONFLICT/);
+  f.db.prepare(`UPDATE people SET toolCatalogVersion=? WHERE personaId='other'`).run(chatCatalogVersion);
+
+  const plan = preview();
+  assert.equal(plan.status, 'ready');
+  assert.equal(plan.featureKey, 'seaside-r12-memory');
+  assert.equal(plan.actors.length, 2);
+  assert.ok(plan.actors.every(a => typeof a.previewDigest === 'string'));
+
+  const beforeCognitions = f.db.prepare('SELECT * FROM persona_cognitions ORDER BY rowid').all();
+  const beforeNotes = f.db.prepare('SELECT * FROM town_notes ORDER BY rowid').all();
+  const beforeMessages = f.db.prepare('SELECT * FROM town_messages ORDER BY rowid').all();
+  const beforeHistory = f.db.prepare('SELECT * FROM cognition_history ORDER BY rowid').all();
+
+  // Bad approval rejects with STALE_UPGRADE and writes nothing
+  assert.throws(() => txRun(() => applyMemoryUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', core, approval: '0'.repeat(64), ms: f.args.clock()})), /STALE_UPGRADE/);
+  assert.equal(f.one('SELECT count(*) n FROM tool_migrations').n, 0);
+  assert.equal(f.one('SELECT count(*) n FROM people WHERE toolCatalogVersion=?', chatCatalogVersion).n, 2);
+
+  // Apply valid approval
+  const applied1 = txRun(() => applyMemoryUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', core, approval: plan.approval, ms: f.args.clock()}));
+  assert.equal(applied1.status, 'applied');
+  assert.equal(applied1.approval, plan.approval);
+
+  // Idempotent re-apply and re-preview
+  assert.deepEqual(preview(), {status: 'applied', approval: plan.approval});
+  const applied2 = txRun(() => applyMemoryUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', core, approval: plan.approval, ms: f.args.clock()}));
+  assert.deepEqual(applied2, {status: 'applied', approval: plan.approval});
+  assert.throws(() => txRun(() => applyMemoryUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', core, approval: 'f'.repeat(64), ms: f.args.clock()})), /STALE_UPGRADE/);
+
+  // Verify upgraded policies, receipts, continuity & zero data loss
+  for (const person of f.db.prepare('SELECT * FROM people ORDER BY personaId').all()) {
+    const pol = currentPolicy(person);
+    assert.equal(pol.catalogVersion, bionicCatalogVersion);
+    assert.deepEqual(pol.tools, bionicTownTools);
+    assert.equal(person.permissionVersion, 2);
+    assert.equal(person.runtimeGeneration, 2);
+  }
+  assert.equal(f.one('SELECT count(*) n FROM tool_migrations').n, 2);
+  assert.equal(f.one('SELECT count(*) n FROM cognition_continuity').n, 2);
+  assert.equal(f.one('SELECT approval FROM town_feature_upgrades WHERE feature=?', 'seaside-r12-memory').approval, plan.approval);
+  assert.deepEqual(f.db.prepare('SELECT * FROM persona_cognitions ORDER BY rowid').all(), beforeCognitions);
+  assert.deepEqual(f.db.prepare('SELECT * FROM town_notes ORDER BY rowid').all(), beforeNotes);
+  assert.deepEqual(f.db.prepare('SELECT * FROM town_messages ORDER BY rowid').all(), beforeMessages);
+  assert.deepEqual(f.db.prepare('SELECT * FROM cognition_history ORDER BY rowid').all(), beforeHistory);
+  assert.equal(f.db.prepare('PRAGMA foreign_key_check').get(), undefined);
+
+  // Town restart preserves v5 state without regression
+  await f.restart();
+  assert.equal(f.one('SELECT count(*) n FROM people WHERE toolCatalogVersion=?', bionicCatalogVersion).n, 2);
 });

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {containsToolProtocol} from '../src/runtime.mjs';
 import {sceneCatalogVersion} from '../src/tool-catalog.mjs';
+import {m11CallLimits} from '../src/gate.mjs';
 import {openTown} from '../src/town.mjs';
 import {setup,tool,settings,data,result,sdk} from './ab-fixture.mjs';
 
@@ -29,7 +30,7 @@ test('R01 · recognize protocol framing, not ordinary XML, JSON, terms or unmark
 });
 
 test('R01 · final text after five native calls: retain movement, receipts and all six charges, no delivery or retry',async t=>{
-  const f=setup(t),room=(await f.add('reader')).people[0].session;
+  const f=setup(t,{callLimits:m11CallLimits}),room=(await f.add('reader')).people[0].session;
   f.reply.push(i=>tool('move',{destinationRef:data(i).scene.destinations.find(x=>x.name==='小厨房').destinationRef},'real'),
     ...Array.from({length:4},(_,j)=>()=>tool('observe',{},`look${j}`)),()=>sdk.assistantText(leaked));
   assert.equal(await ask(f,room),'failed');
@@ -52,7 +53,7 @@ test('R01 · final text after five native calls: retain movement, receipts and a
 });
 
 test('R01 · public room: double fullwidth bars in a text-only sixth response never dispatch eat or publish',async t=>{
-  const f=setup(t,{bodyRule:2,catalogVersion:sceneCatalogVersion});
+  const f=setup(t,{bodyRule:2,catalogVersion:sceneCatalogVersion,callLimits:m11CallLimits});
   await f.add('sea');await f.say('public','在吗？','sea');
   f.reply.push(...Array.from({length:5},()=>()=>tool('observe')),()=>sdk.assistantText(doubleBar));
   assert.equal(await f.pulse(false),'failed');

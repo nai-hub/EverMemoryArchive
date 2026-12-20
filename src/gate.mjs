@@ -19,8 +19,11 @@ export const legacyCallLimits = Object.freeze({
   rootAttempts: 6, rootTasks: 5, rootDepth: 3, rootFanout: 2,
   rootMs: 600_000, maxRetries: 0, publicOffers: 2,
 });
-export const penguinCallLimits = Object.freeze({
+export const m11CallLimits = Object.freeze({
   ...legacyCallLimits, toolCalls: 5, turnAttempts: 6, rootAttempts: 12,
+});
+export const penguinCallLimits = Object.freeze({
+  ...legacyCallLimits, toolCalls: 8, turnAttempts: 9, rootAttempts: 18,
 });
 const callLimitKeys = Object.keys(legacyCallLimits);
 export function resolveCallLimits(overrides = {}) {
@@ -39,6 +42,7 @@ export function resolveCallLimits(overrides = {}) {
     throw Error("INVALID_CALL_LIMITS");
   }
   if (callLimitKeys.every(k => limits[k] === penguinCallLimits[k])) return penguinCallLimits;
+  if (callLimitKeys.every(k => limits[k] === m11CallLimits[k])) return m11CallLimits;
   if (callLimitKeys.every(k => limits[k] === legacyCallLimits[k])) return legacyCallLimits;
   return limits;
 }
@@ -57,6 +61,7 @@ const penguinBasePolicy = Object.freeze({
 const penguinPolicies = new WeakMap();
 export function createPenguinPolicy(overrides = penguinCallLimits) {
   const limits = resolveCallLimits(overrides);
+  const poolBudget = Math.max(1000000, limits.rootAttempts * 150000);
   const policy = Object.freeze({
     ...penguinBasePolicy,
     rounds: limits.turnAttempts,
@@ -68,11 +73,15 @@ export function createPenguinPolicy(overrides = penguinCallLimits) {
     maxRetries: limits.maxRetries,
     taskBudget: Math.max(450000, limits.turnAttempts * 150000),
     rootBudget: Math.max(900000, limits.rootAttempts * 150000),
+    personaBudget: poolBudget,
+    worldBudget: poolBudget,
+    sharedBudget: poolBudget,
   });
   penguinPolicies.set(policy, limits);
   return policy;
 }
 export const legacyPenguinPolicy = createPenguinPolicy(legacyCallLimits);
+export const m11PenguinPolicy = createPenguinPolicy(m11CallLimits);
 export const penguinPolicy = createPenguinPolicy(penguinCallLimits);
 export const isPenguinPolicy = policy => penguinPolicies.has(policy);
 export function callLimitsOf(policy = penguinPolicy) {

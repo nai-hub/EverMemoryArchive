@@ -4,7 +4,7 @@ import {requireThat,exact,text} from './town-identity.mjs';
 import {tools,idleNotebook,chatTools} from './conversation-tools.mjs';
 import {townGrowth,validNote} from './town-growth.mjs';
 import {publicFloorObjects} from './object-rules.mjs';
-import {toolHandler,currentPolicy,chatCatalogVersion} from './tool-catalog.mjs';
+import {toolHandler,currentPolicy,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
 import {penguinCallLimits} from './gate.mjs';
 
 const seconds=t=>Math.floor(t/1000);
@@ -144,7 +144,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
   const source=turn=>one(`SELECT i.*,m.room,m.sender,m.text,m.mention,m.at FROM town_inputs i JOIN town_messages m USING(seq) WHERE turnId=?`,turn);
   const sourceOk=(c,r)=>!!r && r.persona===c.personaId && r.permissionVersion===c.permissionVersion && r.runtimeGeneration===c.runtimeGeneration && r.permissionVersion===c.bindingVersion && r.generation===identity.person(c.personaId)?.version &&
     sessionKey(route(r.room,r.permissionVersion))===c.sessionId && c.contentRef===`letter:${r.seq}`;
-  const isChatV4=personaId=>currentPolicy(one('SELECT * FROM people WHERE personaId=?',personaId))?.catalogVersion===chatCatalogVersion;
+  const isChatV4=personaId=>[chatCatalogVersion,bionicCatalogVersion].includes(currentPolicy(one('SELECT * FROM people WHERE personaId=?',personaId))?.catalogVersion);
   const isSleeping=personaId=>!!one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep'",personaId);
   const isBusy=personaId=>!!one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active'",personaId);
   const inFocusWindow=(personaId,room,t=now())=>{

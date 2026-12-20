@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { digest, id, previewPolicy, sessionKey, containsToolProtocol } from './runtime.mjs';
 import { currentPolicy, lifeCatalogVersion, sceneCatalogVersion, sceneTownTools } from './tool-catalog.mjs';
 import { visibleDimensions } from './body-dimensions.mjs';
@@ -16,7 +16,9 @@ const object = v => v && typeof v === 'object' && !Array.isArray(v);
 const normalize = s => s.normalize('NFKC').toLowerCase();
 const CJK_RUN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
 const WORD_RUN = /[\p{L}\p{N}_-]+/gu;
-const COGNITION_KINDS = Object.freeze(['self_alias','owner_alias','relation_fact','preference','habit','growth_trait']);
+export const COGNITION_KINDS = Object.freeze(['self_alias','owner_alias','relation_fact','preference','habit','growth_trait','trait','fact','boundary','relationship_note','wish']);
+export const COGNITION_STATUSES = Object.freeze(['active','superseded','retracted','forgotten']);
+const REMEMBER_KINDS = Object.freeze(['self_alias','owner_alias','preference','trait','fact','boundary','relationship_note','wish']);
 const COGNITION_VISIBILITIES = Object.freeze(['personal','public']);
 
 function publicRoute(bindingVersion) {
@@ -652,7 +654,7 @@ export function carryMemories(db,{personaId,permissionVersion,runtimeGeneration,
     throw Error('CONTINUITY_CONFLICT');
 }
 
-export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,notesLookup}) {
+export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,notesLookup,onCognitionChanged}) {
   if (!text(worldInstanceId) || ![tx,person,now].every(fn => typeof fn === 'function')) throw Error('INVALID_SCOPE');
   const setup = () => {
     db.exec(`CREATE TABLE IF NOT EXISTS cognition_history(
@@ -722,21 +724,98 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       PRIMARY KEY(worldInstanceId,personaId,permissionVersion,session,habitKey),
       UNIQUE(worldInstanceId,receiptId)
     );
-    CREATE TABLE IF NOT EXISTS persona_cognitions(
-      cognitionId TEXT PRIMARY KEY,
-      personaId TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK(kind IN ('self_alias','owner_alias','relation_fact','preference','habit','growth_trait')),
-      subject TEXT NOT NULL,
-      value TEXT NOT NULL,
-      confidence REAL NOT NULL DEFAULT 1.0,
-      visibility TEXT NOT NULL DEFAULT 'personal' CHECK(visibility IN ('personal','public')),
-      sourceEventId TEXT,
-      sourceSessionId TEXT,
-      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded','retracted')),
-      createdAt INTEGER NOT NULL,
-      updatedAt INTEGER NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS persona_cognitions_active ON persona_cognitions(personaId, status, kind);`);
+`);
+    const pcSchema = db.prepare(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='persona_cognitions'`).get();
+    if (!pcSchema) {
+      db.exec(`CREATE TABLE persona_cognitions(
+        cognitionId TEXT PRIMARY KEY,
+        personaId TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN (
+          'self_alias','owner_alias','relation_fact','preference','habit','growth_trait',
+          'trait','fact','boundary','relationship_note','wish'
+        )),
+        subject TEXT NOT NULL,
+        value TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 1.0,
+        visibility TEXT NOT NULL DEFAULT 'personal' CHECK(visibility IN ('personal','public')),
+        sourceEventId TEXT,
+        sourceSessionId TEXT,
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded','retracted','forgotten')),
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        salience REAL NOT NULL DEFAULT 0.8,
+        evidenceCount INTEGER NOT NULL DEFAULT 1,
+        lastReinforcedAt INTEGER,
+        supersedesId TEXT,
+        targetHint TEXT
+      ) STRICT;`);
+    } else if (!pcSchema.sql?.includes("'wish'") || !pcSchema.sql?.includes("'forgotten'")) {
+      const existingCols = new Set(db.prepare(`PRAGMA table_info('persona_cognitions')`).all().map(r => r.name));
+      const allCols = [
+        ['cognitionId', 'cognitionId'],
+        ['personaId', 'personaId'],
+        ['kind', 'kind'],
+        ['subject', 'subject'],
+        ['value', 'value'],
+        ['confidence', 'confidence'],
+        ['visibility', 'visibility'],
+        ['sourceEventId', 'sourceEventId'],
+        ['sourceSessionId', 'sourceSessionId'],
+        ['status', 'status'],
+        ['createdAt', 'createdAt'],
+        ['updatedAt', 'updatedAt'],
+        ['salience', existingCols.has('salience') ? 'salience' : "CASE WHEN kind IN ('self_alias','owner_alias') THEN 0.95 ELSE 0.80 END"],
+        ['evidenceCount', existingCols.has('evidenceCount') ? 'evidenceCount' : '1'],
+        ['lastReinforcedAt', existingCols.has('lastReinforcedAt') ? 'lastReinforcedAt' : 'NULL'],
+        ['supersedesId', existingCols.has('supersedesId') ? 'supersedesId' : 'NULL'],
+        ['targetHint', existingCols.has('targetHint') ? 'targetHint' : 'NULL'],
+      ];
+      const targetNames = allCols.map(([name]) => name).join(', ');
+      const selectExprs = allCols.map(([, expr]) => expr).join(', ');
+      db.exec(`DROP TABLE IF EXISTS temp.persona_cognitions_bak;
+        CREATE TEMP TABLE persona_cognitions_bak AS
+          SELECT ${selectExprs} FROM persona_cognitions ORDER BY rowid ASC;
+        DROP TABLE persona_cognitions;
+        CREATE TABLE persona_cognitions(
+          cognitionId TEXT PRIMARY KEY,
+          personaId TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN (
+            'self_alias','owner_alias','relation_fact','preference','habit','growth_trait',
+            'trait','fact','boundary','relationship_note','wish'
+          )),
+          subject TEXT NOT NULL,
+          value TEXT NOT NULL,
+          confidence REAL NOT NULL DEFAULT 1.0,
+          visibility TEXT NOT NULL DEFAULT 'personal' CHECK(visibility IN ('personal','public')),
+          sourceEventId TEXT,
+          sourceSessionId TEXT,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded','retracted','forgotten')),
+          createdAt INTEGER NOT NULL,
+          updatedAt INTEGER NOT NULL,
+          salience REAL NOT NULL DEFAULT 0.8,
+          evidenceCount INTEGER NOT NULL DEFAULT 1,
+          lastReinforcedAt INTEGER,
+          supersedesId TEXT,
+          targetHint TEXT
+        ) STRICT;
+        INSERT INTO persona_cognitions(${targetNames})
+          SELECT * FROM temp.persona_cognitions_bak ORDER BY rowid ASC;
+        DROP TABLE temp.persona_cognitions_bak;`);
+    } else {
+      const existingCols = new Set(db.prepare(`PRAGMA table_info('persona_cognitions')`).all().map(r => r.name));
+      const incremental = [
+        ['salience', 'REAL NOT NULL DEFAULT 0.8'],
+        ['evidenceCount', 'INTEGER NOT NULL DEFAULT 1'],
+        ['lastReinforcedAt', 'INTEGER'],
+        ['supersedesId', 'TEXT'],
+        ['targetHint', 'TEXT'],
+      ];
+      for (const [col, def] of incremental) {
+        if (!existingCols.has(col)) db.exec(`ALTER TABLE persona_cognitions ADD COLUMN ${col} ${def}`);
+      }
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS persona_cognitions_active ON persona_cognitions(personaId, status, kind);
+      CREATE INDEX IF NOT EXISTS persona_cognitions_salience ON persona_cognitions(personaId, status, salience DESC, updatedAt DESC);`);
     if (!db.prepare(`SELECT 1 FROM pragma_table_info('cognition_history') WHERE name='observedAt'`).get()) {
       db.exec('ALTER TABLE cognition_history ADD COLUMN observedAt INTEGER');
     }
@@ -815,6 +894,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         WHERE personaId='atori' AND kind='self_alias' AND status='active' AND value='莉莉好不好'`)
         .run('主人给我取了昵称“莉莉”，我很喜欢这个名字', fixTs);
     }
+    db.exec(`UPDATE persona_cognitions
+      SET lastReinforcedAt = coalesce(updatedAt, createdAt),
+          salience = CASE WHEN kind IN ('self_alias','owner_alias') THEN 0.95 ELSE 0.80 END
+      WHERE lastReinforcedAt IS NULL;`);
     if (!db.prepare("SELECT 1 FROM pragma_table_info('cognition_memory_meta') WHERE name='ftsIndexed'").get()) {
       db.exec('ALTER TABLE cognition_memory_meta ADD COLUMN ftsIndexed INTEGER NOT NULL DEFAULT 0');
     }
@@ -1482,7 +1565,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     return map;
   }
 
-  function ftsSearchScopes({ c, scopes, ftsQuery, query, stimuliTokens, limit, withShareable, pub, rankMode = 'relevance' }) {
+  function ftsSearchScopes({ c, scopes, ftsQuery, query, stimuliTokens, limit, withShareable, pub, rankMode = 'relevance', surfaceOnly = false }) {
     if (!hasFtsTable() || !ftsQuery || !scopes.length) return [];
     const pubKey = publicMemoryKey(c.permissionVersion);
     const hasMeta = hasTable('cognition_memory_meta');
@@ -1538,6 +1621,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           let proj;
           try { proj = JSON.parse(r.projection); } catch { continue; }
           if (sc.lifeOnly && !['activity', 'action', 'direct'].includes(proj.category)) continue;
+          if (surfaceOnly && r.reachability !== 'vivid') continue;
           const d = proj.description;
           if (stimuliTokens) {
             if (stimuliTokens.length > 0 && scoreStimuliMatch(d, stimuliTokens) === 0) continue;
@@ -1669,7 +1753,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     return out;
   }
 
-  function expandAssociations({ c, primaryHits, scopes, query, withShareable, limit, pub }) {
+  function expandAssociations({ c, primaryHits, scopes, query, withShareable, limit, pub, surfaceOnly = false }) {
     const primaryIds = primaryHits.filter(h => h.kind === 'history' && h.eventId).map(h => h.eventId);
     if (!primaryIds.length || !scopes.length || !hasTable('memory_associations')) return [];
     const ruleMap = scopeRuleMap(scopes);
@@ -1720,6 +1804,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       let proj;
       try { proj = JSON.parse(r.projection); } catch { continue; }
       if (rule.lifeOnly && !['activity', 'action', 'direct'].includes(proj.category)) continue;
+      if (surfaceOnly && r.reachability !== 'vivid') continue;
       seen.add(r.toEventId);
       const params = [worldInstanceId, c.personaId, r.permissionVersion, r.session];
       const frag = buildHistoryFragment(params, { ...r, eventId: r.toEventId, ...proj }, query || '', { withShareable }, getState(r.permissionVersion, r.session));
@@ -1743,8 +1828,11 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const scanWindow = opts.window ?? (query ? (purpose === 'recall' || purpose === 'emerge' ? policy.recallWindow : policy.window) : limit);
     const params = binding(c, key);
     const category = lifeOnly ? "AND json_extract(projection,'$.category') IN ('activity','action','direct')" : '';
+    const surfaceFilter = (opts.surfaceOnly && hasTable('cognition_memory_meta'))
+      ? `AND NOT EXISTS(SELECT 1 FROM cognition_memory_meta m WHERE m.worldInstanceId=cognition_history.worldInstanceId AND m.personaId=cognition_history.personaId AND m.eventId=cognition_history.eventId AND m.reachability<>'vivid')`
+      : '';
     const rows = db.prepare(`SELECT eventId,session,version,source,occurredAt,observedAt,learnedAt,claimKey,projection FROM cognition_history
-      WHERE ${scope} ${category} ORDER BY version DESC LIMIT ?`).all(...params, scanWindow)
+      WHERE ${scope} ${category} ${surfaceFilter} ORDER BY version DESC LIMIT ?`).all(...params, scanWindow)
       .map(({ projection, ...row }) => ({ ...row, ...JSON.parse(projection) }));
     if (query && !key && rows.length === scanWindow) {
       const pages = db.prepare(`SELECT eventId,session,version,source,occurredAt,observedAt,learnedAt,claimKey,projection
@@ -1813,7 +1901,50 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   const history = (...args) => withReadTx(() => read(...args));
   const context = c => history(c, '', 'context', { purpose: 'context' });
 
-  function sanitizeCognition(row) {
+  function getRefKey() {
+    if (!hasTable('world_seed')) return null;
+    return db.prepare('SELECT ref_key FROM world_seed').get()?.ref_key ?? null;
+  }
+
+  function canSignCognitionRef(c) {
+    return !!(c && id(c.personaId) && time(c.permissionVersion) && c.permissionVersion &&
+      id(c.turnId) && text(c.leaseId) && getRefKey());
+  }
+
+  function cognitionRefFor(c, cognitionId) {
+    const key = getRefKey();
+    if (!key || !c || !id(c.personaId) || !time(c.permissionVersion) || !c.permissionVersion ||
+        !id(c.turnId) || !text(c.leaseId) || !text(cognitionId, 128)) {
+      return null;
+    }
+    return createHmac('sha256', key)
+      .update(JSON.stringify(['cognition', worldInstanceId, c.personaId, c.permissionVersion, c.turnId, c.leaseId, cognitionId]))
+      .digest('base64url');
+  }
+
+  function selectActiveCognitions(personaId, { orderBy = 'updatedAt DESC, rowid DESC', limit = 128 } = {}) {
+    if (!hasTable('persona_cognitions')) return [];
+    const cols = new Set(db.prepare(`PRAGMA table_info('persona_cognitions')`).all().map(r => r.name));
+    const hasNew = cols.has('salience') && cols.has('evidenceCount') && cols.has('lastReinforcedAt') &&
+      cols.has('supersedesId') && cols.has('targetHint');
+    if (hasNew) {
+      return db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
+        FROM persona_cognitions WHERE personaId=? AND status='active' ORDER BY ${orderBy} LIMIT ?`).all(personaId, limit);
+    }
+    const rows = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,createdAt,updatedAt
+      FROM persona_cognitions WHERE personaId=? AND status='active' ORDER BY updatedAt DESC, rowid DESC LIMIT ?`).all(personaId, limit);
+    return rows.map(r => ({
+      ...r,
+      salience: ['self_alias', 'owner_alias'].includes(r.kind) ? 0.95 : 0.8,
+      evidenceCount: 1,
+      lastReinforcedAt: r.updatedAt ?? r.createdAt,
+      supersedesId: null,
+      targetHint: null,
+    }));
+  }
+
+  function sanitizeCognition(row, c = null) {
+    const ref = canSignCognitionRef(c) ? cognitionRefFor(c, row.cognitionId) : null;
     return {
       cognitionId: row.cognitionId,
       kind: row.kind,
@@ -1822,6 +1953,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       confidence: row.confidence,
       visibility: row.visibility,
       status: row.status,
+      salience: row.salience ?? (['self_alias', 'owner_alias'].includes(row.kind) ? 0.95 : 0.8),
+      evidenceCount: row.evidenceCount ?? 1,
+      lastReinforcedAt: row.lastReinforcedAt ?? row.updatedAt ?? row.createdAt,
+      ...(row.supersedesId ? { supersedesId: row.supersedesId } : {}),
+      ...(row.targetHint ? { targetHint: row.targetHint } : {}),
+      ...(ref ? { cognitionRef: ref } : {}),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
@@ -1837,9 +1974,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       return [];
     }
     if (!hasTable('persona_cognitions')) return [];
-    return withReadTx(() => db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,createdAt,updatedAt
-      FROM persona_cognitions WHERE personaId=? AND status='active' ORDER BY updatedAt DESC,rowid DESC`)
-      .all(c.personaId).map(sanitizeCognition));
+    return withReadTx(() => selectActiveCognitions(c.personaId, { limit: 128 }).map(r => sanitizeCognition(r)));
   }
 
   function recordCognition({ personaId, kind, subject, value, visibility = 'personal', sourceEventId = null, sourceSessionId = null, confidence = 1.0, at }) {
@@ -1863,8 +1998,9 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const timestamp = at !== undefined ? at : now();
     if (!time(timestamp)) throw Error('INVALID_ARGUMENT');
     const normVal = normalize(cleanValue);
+    const defaultSalience = ['self_alias', 'owner_alias'].includes(kind) ? 0.95 : 0.8;
     return write(() => {
-      const existing = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,createdAt,updatedAt
+      const existing = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
         FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? AND subject=?`)
         .all(personaId, kind, cleanSubject)
         .find(r => normalize(r.value.trim()) === normVal);
@@ -1873,14 +2009,257 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       }
       const cognitionId = randomUUID();
       db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,
-        sourceEventId,sourceSessionId,status,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?)`)
+        sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint)
+        VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?,?,?,?,NULL,NULL)`)
         .run(cognitionId, personaId, kind, cleanSubject, cleanValue, confidence, visibility,
-          sourceEventId, sourceSessionId, timestamp, timestamp);
+          sourceEventId, sourceSessionId, timestamp, timestamp, defaultSalience, 1, timestamp);
       return {
         cognitionId, personaId, kind, subject: cleanSubject, value: cleanValue, confidence, visibility,
-        status: 'active', createdAt: timestamp, updatedAt: timestamp, deduplicated: false, created: true,
+        status: 'active', salience: defaultSalience, evidenceCount: 1, lastReinforcedAt: timestamp,
+        createdAt: timestamp, updatedAt: timestamp, deduplicated: false, created: true,
       };
     });
+  }
+
+  class RememberBatchAbort extends Error {
+    constructor(reasonCode) {
+      super(reasonCode);
+      this.reasonCode = reasonCode;
+    }
+  }
+
+  function applyRememberEntry(c, entry, ts) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    const reject = reasonCode => ({ status: 'rejected', reasonCode });
+    if (!object(entry) || !['store', 'revise', 'forget'].includes(entry.operation)) {
+      return reject('INVALID_ARGUMENT');
+    }
+    const op = entry.operation;
+    const pub = isPublicContext(c);
+    const isPrivateSession = Boolean(c.sessionId && !pub);
+
+    if (op === 'store') {
+      if (!REMEMBER_KINDS.includes(entry.kind) || !text(entry.subject, 64) || !text(entry.value, 200) ||
+          containsToolProtocol(entry.subject) || containsToolProtocol(entry.value) ||
+          Object.hasOwn(entry, 'cognitionRef')) {
+        return reject('INVALID_ARGUMENT');
+      }
+      if (entry.visibility !== undefined && !COGNITION_VISIBILITIES.includes(entry.visibility)) {
+        return reject('INVALID_ARGUMENT');
+      }
+      if (entry.salience !== undefined && (!Number.isSafeInteger(entry.salience) || entry.salience < 1 || entry.salience > 10)) {
+        return reject('INVALID_ARGUMENT');
+      }
+      if (entry.targetHint !== undefined && (entry.kind !== 'wish' || !text(entry.targetHint, 128) || containsToolProtocol(entry.targetHint))) {
+        return reject('INVALID_ARGUMENT');
+      }
+      const allowedStoreKeys = new Set(['operation', 'kind', 'subject', 'value', 'visibility', 'salience', 'targetHint']);
+      if (Object.keys(entry).some(k => !allowedStoreKeys.has(k))) return reject('INVALID_ARGUMENT');
+
+      const cleanSubject = entry.subject.trim();
+      const cleanValue = entry.value.trim();
+      if ((entry.kind === 'self_alias' || entry.kind === 'owner_alias') && (cleanValue.length > 64 || /[\r\n]/.test(cleanValue))) {
+        return reject('INVALID_ARGUMENT');
+      }
+      if (isPrivateSession && entry.visibility === 'public') {
+        return reject('FORBIDDEN');
+      }
+      const visibility = entry.visibility ?? (pub ? 'public' : 'personal');
+      const reqSalience = Number(((entry.salience ?? 8) / 10).toFixed(4));
+      const cleanHint = entry.targetHint !== undefined ? entry.targetHint.trim() : null;
+      const sourceEventId = text(c.triggerRef, 256) ? c.triggerRef : null;
+      const sourceSessionId = pub ? 'public' : (text(c.sessionId, 256) ? c.sessionId : null);
+      const normVal = normalize(cleanValue);
+
+      const existing = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
+        FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? AND subject=?`)
+        .all(c.personaId, entry.kind, cleanSubject)
+        .find(r => normalize(r.value.trim()) === normVal);
+      if (existing) {
+        const nextCount = (existing.evidenceCount ?? 1) + 1;
+        const nextSalience = Number(Math.min(1.0, Math.max(existing.salience ?? 0.8, reqSalience) + 0.05).toFixed(4));
+        db.prepare(`UPDATE persona_cognitions SET evidenceCount=?, salience=?, lastReinforcedAt=?, updatedAt=? WHERE cognitionId=?`)
+          .run(nextCount, nextSalience, ts, ts, existing.cognitionId);
+        const ref = cognitionRefFor(c, existing.cognitionId);
+        return {
+          status: 'deduplicated',
+          kind: existing.kind,
+          subject: existing.subject,
+          value: existing.value,
+          visibility: existing.visibility,
+          salience: nextSalience,
+          evidenceCount: nextCount,
+          ...(existing.targetHint ? { targetHint: existing.targetHint } : {}),
+          ...(ref ? { cognitionRef: ref } : {}),
+        };
+      }
+      const cognitionId = randomUUID();
+      db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,
+        sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint)
+        VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?,?,?,?,NULL,?)`)
+        .run(cognitionId, c.personaId, entry.kind, cleanSubject, cleanValue, 1.0, visibility,
+          sourceEventId, sourceSessionId, ts, ts, reqSalience, 1, ts, cleanHint);
+
+      const activeCount = db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE personaId=? AND status='active'`).get(c.personaId).n;
+      if (activeCount > 96) {
+        const overflow = activeCount - 96;
+        const toForget = db.prepare(`SELECT cognitionId FROM persona_cognitions
+          WHERE personaId=? AND status='active' AND kind NOT IN ('self_alias','owner_alias')
+          ORDER BY salience ASC, coalesce(lastReinforcedAt, updatedAt, createdAt) ASC, updatedAt ASC, rowid ASC
+          LIMIT ?`).all(c.personaId, overflow);
+        const updForget = db.prepare(`UPDATE persona_cognitions SET status='forgotten', updatedAt=? WHERE cognitionId=?`);
+        for (const row of toForget) updForget.run(ts, row.cognitionId);
+      }
+
+      const ref = cognitionRefFor(c, cognitionId);
+      return {
+        status: 'remembered',
+        kind: entry.kind,
+        subject: cleanSubject,
+        value: cleanValue,
+        visibility,
+        salience: reqSalience,
+        evidenceCount: 1,
+        ...(cleanHint ? { targetHint: cleanHint } : {}),
+        ...(ref ? { cognitionRef: ref } : {}),
+      };
+    }
+
+    if (op === 'revise') {
+      if (!text(entry.cognitionRef, 128) || !text(entry.value, 200) || containsToolProtocol(entry.value) ||
+          Object.hasOwn(entry, 'kind') || Object.hasOwn(entry, 'targetHint')) {
+        return reject('INVALID_ARGUMENT');
+      }
+      if (entry.subject !== undefined && (!text(entry.subject, 64) || containsToolProtocol(entry.subject))) {
+        return reject('INVALID_ARGUMENT');
+      }
+      if (entry.visibility !== undefined && !COGNITION_VISIBILITIES.includes(entry.visibility)) {
+        return reject('INVALID_ARGUMENT');
+      }
+      if (entry.salience !== undefined && (!Number.isSafeInteger(entry.salience) || entry.salience < 1 || entry.salience > 10)) {
+        return reject('INVALID_ARGUMENT');
+      }
+      const allowedReviseKeys = new Set(['operation', 'cognitionRef', 'subject', 'value', 'visibility', 'salience']);
+      if (Object.keys(entry).some(k => !allowedReviseKeys.has(k))) return reject('INVALID_ARGUMENT');
+      if (isPrivateSession && entry.visibility === 'public') return reject('FORBIDDEN');
+      if (!canSignCognitionRef(c)) return reject('NOT_AVAILABLE');
+
+      const cleanValue = entry.value.trim();
+      const sourceEventId = text(c.triggerRef, 256) ? c.triggerRef : null;
+      const sourceSessionId = pub ? 'public' : (text(c.sessionId, 256) ? c.sessionId : null);
+
+      const activeRows = selectActiveCognitions(c.personaId, { limit: 256 });
+      const old = activeRows.find(r => cognitionRefFor(c, r.cognitionId) === entry.cognitionRef);
+      if (!old) return reject('NOT_AVAILABLE');
+      if ((old.kind === 'self_alias' || old.kind === 'owner_alias') && (cleanValue.length > 64 || /[\r\n]/.test(cleanValue))) {
+        return reject('INVALID_ARGUMENT');
+      }
+      const newSubject = entry.subject !== undefined ? entry.subject.trim() : old.subject;
+      const newVisibility = entry.visibility ?? old.visibility;
+      const newSalience = entry.salience !== undefined
+        ? Number((entry.salience / 10).toFixed(4))
+        : (old.salience ?? (['self_alias', 'owner_alias'].includes(old.kind) ? 0.95 : 0.8));
+      const newId = randomUUID();
+      const upd = db.prepare(`UPDATE persona_cognitions SET status='superseded', updatedAt=? WHERE cognitionId=? AND personaId=? AND status='active'`)
+        .run(ts, old.cognitionId, c.personaId);
+      if (upd.changes !== 1) return reject('NOT_AVAILABLE');
+      db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,
+        sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint)
+        VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?,?,?,?,?,?)`)
+        .run(newId, c.personaId, old.kind, newSubject, cleanValue, old.confidence ?? 1.0, newVisibility,
+          sourceEventId, sourceSessionId, ts, ts, newSalience, 1, ts, old.cognitionId, old.targetHint ?? null);
+      const ref = cognitionRefFor(c, newId);
+      return {
+        status: 'revised',
+        kind: old.kind,
+        subject: newSubject,
+        value: cleanValue,
+        visibility: newVisibility,
+        salience: newSalience,
+        ...(old.targetHint ? { targetHint: old.targetHint } : {}),
+        ...(ref ? { cognitionRef: ref } : {}),
+      };
+    }
+
+    // op === 'forget'
+    if (!text(entry.cognitionRef, 128) || Object.keys(entry).some(k => k !== 'operation' && k !== 'cognitionRef')) {
+      return reject('INVALID_ARGUMENT');
+    }
+    if (!canSignCognitionRef(c)) return reject('NOT_AVAILABLE');
+    const activeRows = selectActiveCognitions(c.personaId, { limit: 256 });
+    const old = activeRows.find(r => cognitionRefFor(c, r.cognitionId) === entry.cognitionRef);
+    if (!old) return reject('NOT_AVAILABLE');
+    const upd = db.prepare(`UPDATE persona_cognitions SET status='forgotten', updatedAt=? WHERE cognitionId=? AND personaId=? AND status='active'`)
+      .run(ts, old.cognitionId, c.personaId);
+    if (upd.changes !== 1) return reject('NOT_AVAILABLE');
+    return {
+      status: 'forgotten',
+      kind: old.kind,
+      subject: old.subject,
+      value: old.value,
+    };
+  }
+
+  function remember(c, args) {
+    const reject = reasonCode => ({ status: 'rejected', reasonCode });
+    if (isReadOnlyDb()) return reject('CAPABILITY_UNAVAILABLE');
+    if (!c || (c.worldInstanceId !== undefined && c.worldInstanceId !== worldInstanceId) ||
+        !authorized(c) || (c.purpose !== undefined && c.purpose !== 'memory')) {
+      return reject('FORBIDDEN');
+    }
+    if (!hasTable('persona_cognitions')) return reject('NOT_AVAILABLE');
+    if (!object(args)) return reject('INVALID_ARGUMENT');
+
+    const isBatch = Object.hasOwn(args, 'items');
+    if (isBatch) {
+      if (Object.keys(args).length !== 1 || !Array.isArray(args.items) ||
+          args.items.length < 1 || args.items.length > 4) {
+        return reject('INVALID_ARGUMENT');
+      }
+    } else if (!['store', 'revise', 'forget'].includes(args.operation)) {
+      return reject('INVALID_ARGUMENT');
+    }
+
+    const ts = now();
+    if (!time(ts)) return reject('NEEDS_ATTENTION');
+
+    const runAtomic = fn => {
+      if (!db.isTransaction) return write(fn);
+      db.exec('SAVEPOINT remember_tx');
+      try {
+        const out = fn();
+        db.exec('RELEASE remember_tx');
+        return out;
+      } catch (err) {
+        db.exec('ROLLBACK TO remember_tx; RELEASE remember_tx');
+        throw err;
+      }
+    };
+
+    if (!isBatch) {
+      return runAtomic(() => {
+        const res = applyRememberEntry(c, args, ts);
+        if (res.status === 'rejected') return res;
+        onCognitionChanged?.(c);
+        return res;
+      });
+    }
+
+    try {
+      return runAtomic(() => {
+        const results = [];
+        for (const entry of args.items) {
+          const res = applyRememberEntry(c, entry, ts);
+          if (res.status === 'rejected') throw new RememberBatchAbort(res.reasonCode);
+          results.push(res);
+        }
+        onCognitionChanged?.(c);
+        return { status: 'batch', count: results.length, results };
+      });
+    } catch (err) {
+      if (err instanceof RememberBatchAbort) return reject(err.reasonCode);
+      throw err;
+    }
   }
 
   function cleanAliasCandidate(rawCandidate, hadClosingQuote) {
@@ -2091,33 +2470,72 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function emerge(c, stimuliText = '', opts = {}) {
+    const emptyPersonaCognitions = () => ({ aliases: [], preferencesAndTraits: [], relationships: [], wishes: [], facts: [] });
     if (!readable(c, 'context')) {
-      return { selfCognitions: [], relevantMemories: [], recentLife: [] };
+      return { selfCognitions: [], personaCognitions: emptyPersonaCognitions(), relevantMemories: [], recentLife: [] };
     }
     const pub = isPublicContext(c, opts);
     const tokens = tokenizeStimuli(stimuliText);
     return withReadTx(() => {
-      const allCognitions = hasTable('persona_cognitions')
-        ? db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,updatedAt
-          FROM persona_cognitions WHERE personaId=? AND status='active' ORDER BY updatedAt DESC,rowid DESC LIMIT 64`)
-          .all(c.personaId)
-        : [];
-      const selfCognitions = [];
-      for (const row of allCognitions) {
-        const isAlias = row.kind === 'self_alias' || row.kind === 'owner_alias';
-        const match = tokens.length > 0 && tokens.some(t => normalize(row.value).includes(t) || normalize(row.subject).includes(t));
-        if (isAlias || match || (tokens.length === 0 && selfCognitions.length < 8)) {
-          selfCognitions.push({
-            cognitionId: row.cognitionId,
-            kind: row.kind,
-            subject: row.subject,
-            value: row.value,
-            confidence: row.confidence,
-            visibility: row.visibility,
-            updatedAt: row.updatedAt,
-          });
+      const allCognitions = selectActiveCognitions(c.personaId, {
+        orderBy: 'salience DESC, evidenceCount DESC, updatedAt DESC, rowid DESC',
+        limit: 128,
+      });
+      const toCognitionItem = row => sanitizeCognition(row, c);
+      const aliases = allCognitions
+        .filter(r => r.kind === 'self_alias' || r.kind === 'owner_alias')
+        .slice(0, 6)
+        .map(toCognitionItem);
+
+      const prefKinds = new Set(['preference', 'trait', 'growth_trait', 'boundary', 'habit']);
+      const preferencesAndTraits = allCognitions
+        .filter(r => prefKinds.has(r.kind))
+        .sort((a, b) => (b.salience - a.salience) || (b.evidenceCount - a.evidenceCount) || (b.updatedAt - a.updatedAt))
+        .slice(0, 6)
+        .map(toCognitionItem);
+
+      const relKinds = new Set(['relationship_note', 'relation_fact']);
+      const presentTargets = new Set(['owner', '主人']);
+      if (Array.isArray(opts.presentActors)) {
+        for (const name of opts.presentActors) {
+          if (typeof name === 'string' && name.trim()) presentTargets.add(normalize(name.trim()));
         }
       }
+      const relationships = allCognitions
+        .filter(r => {
+          if (!relKinds.has(r.kind)) return false;
+          const ns = normalize(r.subject);
+          const nv = normalize(r.value);
+          if (presentTargets.has(ns)) return true;
+          for (const target of presentTargets) {
+            if (ns.includes(target) || target.includes(ns)) return true;
+          }
+          return tokens.length > 0 && tokens.some(t => nv.includes(t) || ns.includes(t));
+        })
+        .sort((a, b) => (b.salience - a.salience) || (b.evidenceCount - a.evidenceCount) || (b.updatedAt - a.updatedAt))
+        .slice(0, 4)
+        .map(toCognitionItem);
+
+      const wishes = allCognitions
+        .filter(r => r.kind === 'wish')
+        .sort((a, b) => (b.salience - a.salience) || (b.updatedAt - a.updatedAt))
+        .slice(0, 4)
+        .map(toCognitionItem);
+
+      const facts = allCognitions
+        .filter(r => r.kind === 'fact' && tokens.length > 0 && tokens.some(t => normalize(r.value).includes(t) || normalize(r.subject).includes(t)))
+        .sort((a, b) => (b.salience - a.salience) || (b.updatedAt - a.updatedAt))
+        .slice(0, 4)
+        .map(toCognitionItem);
+
+      const selfCognitions = [];
+      const seenCogIds = new Set();
+      for (const item of [...aliases, ...preferencesAndTraits, ...relationships, ...wishes, ...facts]) {
+        if (seenCogIds.has(item.cognitionId)) continue;
+        seenCogIds.add(item.cognitionId);
+        selfCognitions.push(item);
+      }
+      const personaCognitions = { aliases, preferencesAndTraits, relationships, wishes, facts };
 
       const relevantHits = [];
       const currentKey = session(c);
@@ -2236,6 +2654,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
 
       return {
         selfCognitions,
+        personaCognitions,
         relevantMemories: finalRelevant.map(h => h.fragment),
         recentLife,
       };
@@ -2243,17 +2662,21 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   const ALLOWED_RECALL_SCOPES = new Set(['all', 'personal', 'public', 'session', 'cognitions', 'notes']);
+  const ALLOWED_RECALL_DEPTHS = new Set(['surface', 'deep']);
   function recall(c, args) {
     const keys = object(args) ? Object.keys(args) : [];
-    const valid = keys.length >= 1 && keys.length <= 2 &&
+    const valid = keys.length >= 1 && keys.length <= 3 &&
       Object.hasOwn(args, 'query') && text(args.query, 128) &&
-      keys.every(k => k === 'query' || k === 'scope') &&
-      (args.scope === undefined || (typeof args.scope === 'string' && ALLOWED_RECALL_SCOPES.has(args.scope)));
+      keys.every(k => k === 'query' || k === 'scope' || k === 'depth') &&
+      (args.scope === undefined || (typeof args.scope === 'string' && ALLOWED_RECALL_SCOPES.has(args.scope))) &&
+      (args.depth === undefined || (typeof args.depth === 'string' && ALLOWED_RECALL_DEPTHS.has(args.depth)));
     if (!valid || !readable(c, 'recall')) {
       return { status: 'unknown', mode: 'lexical', memories: [] };
     }
     const q = normalize(args.query.trim());
     const reqScope = args.scope ?? 'all';
+    const depth = args.depth ?? 'deep';
+    const surfaceOnly = depth === 'surface';
     const pub = isPublicContext(c);
     const terms = q.split(/\s+/).filter(Boolean);
 
@@ -2263,9 +2686,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const reinforceIds = [];
 
       if ((reqScope === 'all' || reqScope === 'cognitions') && hasTable('persona_cognitions')) {
-        const rows = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,createdAt,updatedAt
-          FROM persona_cognitions WHERE personaId=? AND status='active' ORDER BY updatedAt DESC,rowid DESC LIMIT 64`)
-          .all(c.personaId);
+        const rows = selectActiveCognitions(c.personaId, { limit: 128 });
         for (const row of rows) {
           const nv = normalize(row.value);
           const ns = normalize(row.subject);
@@ -2273,6 +2694,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             (nv.length >= 2 && q.includes(nv)) ||
             (terms.length > 1 && terms.some(t => t.length >= 2 && (nv.includes(t) || ns.includes(t))));
           if (!matched) continue;
+          const ref = canSignCognitionRef(c) ? cognitionRefFor(c, row.cognitionId) : null;
           collected.push({
             source: 'persona_cognitions',
             category: 'cognition',
@@ -2281,6 +2703,11 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             value: row.value,
             confidence: row.confidence,
             visibility: row.visibility,
+            salience: row.salience,
+            evidenceCount: row.evidenceCount,
+            ...(row.supersedesId ? { supersedesId: row.supersedesId } : {}),
+            ...(row.targetHint ? { targetHint: row.targetHint } : {}),
+            ...(ref ? { cognitionRef: ref } : {}),
             shareable: row.visibility === 'public',
             occurredAt: row.createdAt,
             learnedAt: row.updatedAt,
@@ -2307,6 +2734,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           includePersonalLife: reqScope === 'personal' || c.chatV4 === true,
           includePublic: reqScope === 'public' || (reqScope === 'all' && c.chatV4 === true),
           scopeFilter,
+          surfaceOnly,
         };
         const authorizedScopes = authorizedScopesFor(c, 'recall', scopeOpts);
         const ftsQuery = !isSingleCharQuery(q) ? ftsQueryFor(q, { mode: 'and' }) : '';
@@ -2314,7 +2742,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         if (ftsQuery && hasFtsTable()) {
           historyHits = ftsSearchScopes({
             c, scopes: authorizedScopes, ftsQuery, query: q, stimuliTokens: null,
-            limit: policy.recall, withShareable: true, pub, rankMode: 'recall',
+            limit: policy.recall, withShareable: true, pub, rankMode: 'recall', surfaceOnly,
           }).slice(0, policy.recall);
         }
         if (historyHits.length === 0) {
@@ -2330,7 +2758,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         if (historyHits.some(h => h.kind === 'history')) {
           const assoc = expandAssociations({
             c, primaryHits: historyHits, scopes: authorizedScopes, query: q,
-            withShareable: true, limit: policy.recall, pub,
+            withShareable: true, limit: policy.recall, pub, surfaceOnly,
           });
           associatedMemories = assoc.map(h => h.fragment);
           for (const h of assoc) if (h.kind === 'history' && h.eventId) reinforceIds.push(h.eventId);
@@ -2871,7 +3299,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   const microDream = () => ({status:'disabled'});
-  return Object.freeze({ingest,context,recall,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob});
+  return Object.freeze({ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob});
 }
 
 // I05/I06: only a v2 create in solitude may cross this specific host grant.

@@ -1,8 +1,9 @@
 import {createHash} from 'node:crypto';
 
-import {toolDefinition,lifeV2Definition,lifeV3Definition} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition} from './life-tools.mjs';
 import {tools as conversation,idleNotebook,chatTools} from './conversation-tools.mjs';
 
+export const bionicCatalogVersion = 'ema-tools/5';
 export const chatCatalogVersion = 'ema-tools/4';
 export const sceneCatalogVersion = 'ema-tools/3';
 export const lifeCatalogVersion = 'ema-tools/2';
@@ -13,6 +14,7 @@ const legacyTownTools = ['observe','inspect','move','take','put','read','eat','d
 const objectTools = ['open','close','use'];
 export const townTools = Object.freeze([...legacyTownTools,...objectTools]);
 export const sceneTownTools = Object.freeze([...townTools,'focus']);
+export const bionicTownTools = Object.freeze([...sceneTownTools,'remember']);
 
 const groups = Object.freeze({
   scene: ['observe','inspect','move','take','put'],
@@ -20,7 +22,7 @@ const groups = Object.freeze({
   body: ['read','eat','drink','rest','sleep','controlActivity'],
   social: ['listen','say','invite','respond','startJoint','leaveJoint'],
   plan: ['rememberIntent','viewPlan','changePlan'],
-  memory: ['recall'],
+  memory: ['recall','remember'],
   environment: ['proposeEvent'],
   conversation: ['notebook','browseFeed','readRoom','readMoments','declineReply','compose','share'],
 });
@@ -35,6 +37,7 @@ function freeze(value) {
 const issued=new WeakSet();
 const entries = new Map();
 for (const [handler,names] of Object.entries(groups)) for (const name of names) {
+  if (name==='remember') continue;
   const subjectKind=handler==='environment'?'world_agent':'persona';
   const definitions=handler==='conversation'?[conversation[name],...(name==='notebook'?[idleNotebook]:[])]:[toolDefinition(name,subjectKind)];
   if(entries.has(name) || definitions.some(d=>d?.name!==name || !boundedSchema(d.parameters))) throw Error('INVALID_TOOL_CATALOG');
@@ -113,12 +116,44 @@ const chatList = [
 const chatEntries = new Map(chatList.map(e => [e.name, e]));
 const chatDigest = hash([chatCatalogVersion, ...chatEntries.values()]);
 
+// ema-tools/5: bionic memory catalog with remember and recall(scope/depth).
+const recallV5Def = lifeV5Definition('recall');
+const rememberV5Def = lifeV5Definition('remember');
+if (!recallV5Def || !boundedSchema(recallV5Def.parameters)) throw Error('INVALID_TOOL_CATALOG');
+if (!rememberV5Def || !boundedSchema(rememberV5Def.parameters)) throw Error('INVALID_TOOL_CATALOG');
+const recallV5Entry = freeze({
+  ...chatEntries.get('recall'),
+  version: '5',
+  definitions: [recallV5Def],
+});
+const rememberEntry = freeze({
+  name: 'remember',
+  version: '5',
+  subjectKind: 'persona',
+  handler: 'memory',
+  definitions: [rememberV5Def],
+  permission: readOnly.has('remember') ? 'r' : 'rw',
+  costCategory: 'world-local',
+  maxCostUnits: 0,
+  timeoutMs: 5000,
+  maxResultBytes: 16384,
+  revocation: 'permission-version-and-turn',
+  affordance: null,
+});
+const bionicList = [
+  ...chatList.filter(e => e.name !== 'recall'),
+  recallV5Entry,
+  rememberEntry,
+].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+const bionicEntries = new Map(bionicList.map(e => [e.name, e]));
+const bionicDigest = hash([bionicCatalogVersion, ...bionicEntries.values()]);
+
 export function toolHandler(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name)) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry.handler:undefined;
 }
 export function toolPolicy(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name)) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry:undefined;
 }
 export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersion) {
@@ -126,6 +161,7 @@ export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersi
   if (subjectKind==='persona' && version===lifeCatalogVersion) return lifeDigest;
   if (subjectKind==='persona' && version===sceneCatalogVersion) return sceneDigest;
   if (subjectKind==='persona' && version===chatCatalogVersion) return chatDigest;
+  if (subjectKind==='persona' && version===bionicCatalogVersion) return bionicDigest;
 }
 
 function boundedSchema(schema,depth=0) {
@@ -149,7 +185,8 @@ export function catalogSnapshot(definitions,subjectKind='persona',catalogVersion
   if (original && (subjectKind!=='persona' || catalogVersion!==lifeCatalogVersion)) throw Error('INVALID_TOOL_CATALOG');
   const catalogDigest=original?originalLifeDigest:toolCatalogDigest(subjectKind,catalogVersion);
   if (!catalogDigest) throw Error('INVALID_TOOL_CATALOG');
-  const policy=name=>catalogVersion===chatCatalogVersion ? chatEntries.get(name)
+  const policy=name=>catalogVersion===bionicCatalogVersion ? bionicEntries.get(name)
+    : catalogVersion===chatCatalogVersion ? chatEntries.get(name)
     : catalogVersion===sceneCatalogVersion ? sceneEntries.get(name)
     : catalogVersion===lifeCatalogVersion ? (original?originalLife:lifeEntries).get(name)
     : (() => { const e = entries.get(name); return e?.subjectKind===subjectKind ? e : undefined; })();
@@ -193,7 +230,12 @@ export function validToolSet(person,snapshot) {
 }
 
 export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=false}={}) {
-  if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>sceneTownTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length) throw Error('INVALID_POLICY');
+  if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>bionicTownTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length) throw Error('INVALID_POLICY');
+  if (catalogVersion===bionicCatalogVersion) {
+    if (tools.some(name=>!bionicTownTools.includes(name))) throw Error('INVALID_POLICY');
+    const expanded=tools.some(name=>objectTools.includes(name));
+    return Object.freeze({tools:Object.freeze([...tools]),catalogVersion,catalogDigest:bionicDigest,objectGrant:expanded});
+  }
   if (catalogVersion===chatCatalogVersion) {
     if (tools.some(name=>!sceneTownTools.includes(name))) throw Error('INVALID_POLICY');
     const expanded=tools.some(name=>objectTools.includes(name));
@@ -205,7 +247,7 @@ export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=fals
     return Object.freeze({tools:Object.freeze([...tools]),catalogVersion,catalogDigest:sceneDigest,objectGrant:expanded});
   }
   if (tools.some(name=>!townTools.includes(name))) {
-    if (tools.every(name=>sceneTownTools.includes(name)) && catalogVersion===null) throw Error('CATALOG_VERSION_REQUIRED');
+    if (tools.every(name=>bionicTownTools.includes(name)) && catalogVersion===null) throw Error('CATALOG_VERSION_REQUIRED');
     throw Error('INVALID_POLICY');
   }
   const expanded=tools.some(name=>objectTools.includes(name));
@@ -235,7 +277,7 @@ export function trimToolResult(name,value,subjectKind='persona') {
   const policy=toolPolicy(name,subjectKind);
   if (!policy) return {status:'rejected',reasonCode:'CAPABILITY_UNAVAILABLE'};
   const maxResultBytes=subjectKind==='persona'
-    ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0)
+    ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0,bionicEntries.get(name)?.maxResultBytes??0)
     : policy.maxResultBytes;
   let nodes=0;
   const copy=(v,depth=0)=>{
