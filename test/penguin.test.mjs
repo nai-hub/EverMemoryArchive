@@ -93,7 +93,7 @@ globalThis.fetch = async (input, init = {}) => {
   let response=responseBody;
   if (['solo','final'].includes(process.env.EMA_MODE)) {
     const count=JSON.parse(body).input.filter(item=>item.type==='function_call_output').length;
-    const follow=count>=(process.env.EMA_MODE==='final'?8:1);
+    const follow=count>=(process.env.EMA_MODE==='final'?12:1);
     if (count>0) response=response.replaceAll('call_fixture','call_'+(count+1));
     response=response.split('\\n\\n').filter(block=>!follow || !block.includes('fc_fixture'))
       .join('\\n\\n').replaceAll('remember','observe').replaceAll('{\\\\"fact\\\\":\\\\"blue\\\\"}','{}');
@@ -249,20 +249,20 @@ test('owner letter through SDK session and provider adapter returns an actual co
   } finally {await f.close();}
 });
 
-test('UX01 · offline Penguin worker hands off all eight results and no tools on the final expression',async()=>{
+test('UX01 · offline Penguin worker hands off all twelve results and no tools on the final expression',async()=>{
   const f=await fixture();
   try {
     const run=await offlineGeneration(f.root,f.projectId,'final');
     assert.equal(run.payload.messages[0].outcome,'completed');
     assert.equal(run.payload.messages[0].reply,'fixture answer');
-    assert.equal(run.payload.usage.attempts,9);
-    assert.equal(run.captures.length,9);
+    assert.equal(run.payload.usage.attempts,13);
+    assert.equal(run.captures.length,13);
     const bodies=run.captures.map(c=>JSON.parse(c.body));
-    for(const req of bodies.slice(0,8)) assert.equal(req.tools.length,15);
+    for(const req of bodies.slice(0,12)) assert.equal(req.tools.length,15);
     const last=bodies.at(-1);
     assert.deepEqual(last.tools??[],[]);
     const paired=last.input.filter(m=>m.type==='function_call_output');
-    assert.deepEqual(paired.map(m=>m.call_id),['call_fixture','call_2','call_3','call_4','call_5','call_6','call_7','call_8']);
+    assert.deepEqual(paired.map(m=>m.call_id),['call_fixture','call_2','call_3','call_4','call_5','call_6','call_7','call_8','call_9','call_10','call_11','call_12']);
     for(const r of paired) assert.match(JSON.stringify(r.output),/observed/);
   } finally {await f.close();}
 });

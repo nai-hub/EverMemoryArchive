@@ -679,7 +679,7 @@ test('R12-11: remember(items) 有界批量原子落库、同批去重强化、�
   assert.equal(f.getChangedCount(), countBeforeReject);
 });
 
-test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown 默认 toolCalls === 8 单回合连续动作', async t => {
+test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown 默认 toolCalls === 12 单回合连续动作', async t => {
   // Part A: r12Fixture 下验证原生工具路由 remember({ items }) 的 1 次工具调用落库、越界拒斥与原子回滚
   const f = r12Fixture(t);
   f.actions.push(() => tool('remember', {
@@ -740,8 +740,8 @@ test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown �
   assert.deepEqual(f.outputs.at(-1), { status: 'rejected', reasonCode: 'FORBIDDEN' });
   assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='原生回滚2'`).get().n, 0);
 
-  // Part B: openTown 端到端验证默认 toolCalls === 8（perRound === 1，不改 systemPrompt），单回合完成 remember 批量 + 连续动作
-  assert.equal(penguinCallLimits.toolCalls, 8);
+  // Part B: openTown 端到端验证默认 toolCalls === 12（perRound === 1，不改 systemPrompt），单回合完成 remember 批量 + 连续动作
+  assert.equal(penguinCallLimits.toolCalls, 12);
   assert.equal(penguinCallLimits.perRound, 1);
 
   const town = townSetup(t, { bodyRule: 2, catalogVersion: bionicCatalogVersion });
@@ -761,25 +761,30 @@ test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown �
     req => townTool('move', { destinationRef: townResult(req).destinations[0].destinationRef }),
     () => townTool('observe'),
     req => townTool('move', { destinationRef: townResult(req).destinations[0].destinationRef }),
+    () => townTool('observe'),
+    req => townTool('move', { destinationRef: townResult(req).destinations[0].destinationRef }),
+    () => townTool('observe'),
+    () => townTool('viewPlan', {}),
     () => townTool('recall', { query: '热抹茶', scope: 'cognitions' }),
     () => townTool('sendChat', { room: atoriSession, text: '好呀，我记住啦！刚还去露台看了一眼呢。' }),
     () => townSdk.assistantText('好呀，我记住啦！刚还去露台看了一眼呢。'),
   );
   assert.equal(await town.pulse(false), 'completed');
 
-  // 验证首轮 systemPrompt 保持原样并体现默认 8 次工具调用上限
-  assert.match(town.requests[0].systemPrompt, /本轮最多调用 8 次工具/);
-  assert.match(town.requests[0].systemPrompt, /本轮还可调用 8 次工具。/);
+  // 验证首轮 systemPrompt 保持原样并体现默认 12 次工具调用上限
+  assert.match(town.requests[0].systemPrompt, /本轮最多调用 12 次工具/);
+  assert.match(town.requests[0].systemPrompt, /本轮还可调用 12 次工具。/);
 
-  // 第 2 次脉冲请求的 remember 批量结果与第 8 次后 finalOnly
+  // 第 2 次脉冲请求的 remember 批量结果与第 12 次后 finalOnly
   const batchToolOut = townResult(town.requests[2]);
   assert.equal(batchToolOut.status, 'batch');
   assert.equal(batchToolOut.count, 3);
   assert.equal(town.requests.at(-1).tools.length, 0);
   assert.match(town.requests.at(-1).systemPrompt, /本轮无可用工具/);
+  assert.match(town.requests.at(-1).messages.at(-1).payload.text, /^【本轮收尾提示】本轮无可用工具/);
 
-  // 校验单回合 8 次原生工具调用全部落账，且 remember 仅占 1 次却落库 3 条认知
-  assert.equal(town.one(`SELECT count(*) n FROM native_calls`).n, 8);
+  // 校验单回合 12 次原生工具调用全部落账，且 remember 仅占 1 次却落库 3 条认知
+  assert.equal(town.one(`SELECT count(*) n FROM native_calls`).n, 12);
   assert.equal(town.one(`SELECT count(*) n FROM world_calls WHERE json_extract(origin,'$.name')='remember'`).n, 1);
   assert.ok(town.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星' AND status='active'`));
   assert.ok(town.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='preference' AND value='主人超爱喝热抹茶' AND status='active'`));
@@ -1067,7 +1072,7 @@ test('R12-06: faded 强多线索共振偶发浮现带 clarity:fuzzy（弱单线�
 
   // systemPrompt 含 clarity:"fuzzy" 认知边界提示且不改 "本轮最多调用 ... 按需逐一调用" 引导语
   assert.ok(lastReq.systemPrompt.includes('带有 clarity:"fuzzy" 标记的旧事代表模糊印象，切勿编造原话细节；需要查证往事细节时请主动调用 recall。'));
-  assert.match(lastReq.systemPrompt, /本轮最多调用 8 次工具，按需逐一调用。/);
+  assert.match(lastReq.systemPrompt, /本轮最多调用 12 次工具，按需逐一调用。/);
 });
 
 test('R12-08: consolidateSleep v2 双产物结晶、私聊强制 personal、stabilityDays 1.2x 与畸形降级兼容', async t => {

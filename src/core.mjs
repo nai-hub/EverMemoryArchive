@@ -1081,7 +1081,7 @@ export function openCore(options) {
 
 const denied = reasonCode => ({status:'rejected',reasonCode});
 
-async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,channel,gateCtx=x=>x,remainingCalls,limits=callLimitsOf(),policy=penguinPolicy) {
+export async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,channel,gateCtx=x=>x,remainingCalls,limits=callLimitsOf(),policy=penguinPolicy) {
   const {tools,toolSet,...input} = view;
   const isWorldAgent = c.subjectKind === 'world_agent';
   let attempt,round = 0,stop,reply = '',waiting = new Map(),sentChat = false;
@@ -1092,7 +1092,9 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
   const shownItems=new Set();
   function rememberPage(page) {
     if (page?.status!=='observed') return;
-    for (const item of [...page.items,...page.inventory]) shownItems.add(item.itemRef);
+    for (const item of [...(page.items??[]),...(page.inventory??[])]) {
+      if (item?.itemRef) shownItems.add(item.itemRef);
+    }
   }
   rememberPage(input.scene);
   const isChatV4 = channel?.isChatV4 === true || c.chatV4 === true;
@@ -1182,7 +1184,7 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
           visible=await Promise.race([handle(execution,{name:p.name,callId:p.tool_call_id,args},toolSet),timeout]);
         } finally {clearTimeout(timer);}
         if (policy) visible=trimToolResult(p.name,visible,c.subjectKind);
-        if (p.name==='observe') rememberPage(visible);
+        if (p.name==='observe' || (p.name==='move' && visible?.scene)) rememberPage(p.name==='move' ? visible.scene : visible);
       }
       catch (error) {stop='NEEDS_ATTENTION';throw error;}
       if (p.name==='sendChat' && visible?.status==='sent') sentChat=true;
@@ -1197,7 +1199,7 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
         stop ??= 'NEEDS_ATTENTION';
         return {status:'fatal',errorCode:'denied'};
       }
-      let prompt=basePrompt,finalOnly=false;
+      let prompt=basePrompt,finalOnly=false,limitNotice='';
       if (live && !isWorldAgent) {
         const attempts=gate.remainingText(c,round),calls=remainingCalls(c.turnId);
         if (attempts<=0) {
@@ -1210,11 +1212,15 @@ async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,chan
           return {status:'completed'};
         }
         offered=finalOnly?[]:offered;
-        const limit=finalOnly?'本轮无可用工具。只根据已有结果用自然语言作最终表达，也可以保持沉默。不要模拟调用或输出任何工具协议标记。受理不等于完成。':`本轮还可调用 ${calls} 次工具。`;
+        const limit=finalOnly?'本轮无可用工具。只根据已有结果用自然语言作最终表达，也可以保持沉默；若原计划尚未走完（例如只走到半路），请直接用自然语言如实告知当前所处位置和进度即可。不要模拟调用或输出任何工具协议标记。受理不等于完成。':`本轮还可调用 ${calls} 次工具。`;
+        limitNotice=limit;
         prompt=`${basePrompt},"turnNotice":${JSON.stringify(limit)}}`;
       }
       if (live) history.push(...structuredClone(newMessages));
-      const wire = live ? JSON.stringify({systemPrompt:prompt,tools:offered,messages:history,thinking:channel.thinking,sessionId:c.turnId})
+      const requestMessages = live && !isWorldAgent && finalOnly
+        ? [...history, sdk.userText(`【本轮收尾提示】${limitNotice}`)]
+        : history;
+      const wire = live ? JSON.stringify({systemPrompt:prompt,tools:offered,messages:requestMessages,thinking:channel.thinking,sessionId:c.turnId})
         : JSON.stringify({input,tools,...(channel && {channel}),messages:newMessages.map(m => m.payload)});
       ++round;
       const res = await gate.run(gateCtx(c),{kind:'text',key:`decision:${round}`,round,wire},async request => {

@@ -247,7 +247,7 @@ test('V-R10: two independent executors race a single authorized completion', {ti
   assert.equal(s.events.drain(),1);
 });
 
-import {openCore} from '../src/core.mjs';
+import {openCore, session} from '../src/core.mjs';
 import {createWorld} from '../src/world.mjs';
 test('I05/I08: restart after effect commit only looks up durable results, missing command is quarantined',async t=>{
   const s=fixture(t);
@@ -392,7 +392,8 @@ test('G04 I08 W17 out-of-order 22,20,21,21 with restart, frozen audience and pro
 import { homedir } from 'node:os';
 import { sessionKey } from '../src/runtime.mjs';
 import { penguinPolicy, createPenguinPolicy } from '../src/gate.mjs';
-import { sceneTownTools, sceneCatalogVersion, bionicTownTools, bionicCatalogVersion } from '../src/tool-catalog.mjs';
+import { sceneTownTools, sceneCatalogVersion, bionicTownTools, bionicCatalogVersion, catalogSnapshot } from '../src/tool-catalog.mjs';
+import { lifeV5Definition } from '../src/life-tools.mjs';
 
 test('M2: openCore exposes cognition, MindSnapshot context/prompt (chatInbox+memoryCues), onActivityCommitted and delivery publicRoom', async t => {
   const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
@@ -795,7 +796,13 @@ test('Prefix Caching: static rules precede profile, turnNotice sits at end of so
     }
   }
   assert.equal(snap0.turnNotice, '本轮还可调用 2 次工具。');
-  assert.match(snap1.turnNotice, /本轮无可用工具.*不要模拟调用/);
+  assert.match(snap1.turnNotice, /本轮无可用工具.*若原计划尚未走完（例如只走到半路），请直接用自然语言如实告知当前所处位置和进度即可。.*不要模拟调用/);
+  assert.equal(reqsA[0].messages.every(m => !m.payload?.text?.includes?.('【本轮收尾提示】')), true);
+  assert.equal(reqsA[1].messages.at(-1).payload.role, 'user');
+  assert.equal(reqsA[1].messages.at(-1).payload.text, `【本轮收尾提示】${snap1.turnNotice}`);
+  assert.equal(reqsA[1].messages.filter(m => m.payload?.text?.includes?.('【本轮收尾提示】')).length, 1);
+  assert.equal(reqsA[1].messages.at(-2).payload.type, 'tool_call_output');
+  assert.ok(sdk.groupHistoryToUniMessages(reqsA[1].messages).length > 1);
   assert.deepEqual(
     Object.keys(snap0),
     ['memoryCues', 'plan', 'prior', 'identity', 'chatInbox', 'memories', 'life', 'scene', 'localTime', 'turnNotice'],
@@ -826,8 +833,30 @@ test('Prefix Caching: static rules precede profile, turnNotice sits at end of so
     };
   });
   assert.deepEqual(reqsBlocked[1].tools, []);
+  assert.match(reqsBlocked[1].messages.at(-1).payload.text, /^【本轮收尾提示】本轮无可用工具/);
   assert.equal(resBlocked.outcome, 'failed');
   assert.equal(resBlocked.endReason, 'FINAL_TOOL_REQUEST');
+
+  // finalOnly safety gate: TOOL_PROTOCOL_TEXT interception & 3-round non-finalOnly prefix preservation
+  const { res: resProto, reqs: reqsProto } = await runLive(core1, 'a', 'init-a-proto', 'initiative', initResolve, (_req, idx) => {
+    if (idx === 0) {
+      return { value: [sdk.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'c-obs-3' })], inputUnits: 120, outputUnits: 20 };
+    }
+    if (idx === 1) {
+      return { value: [sdk.toolCall({ name: 'viewPlan', arguments: '{}', toolCallId: 'c-plan-3' })], inputUnits: 120, outputUnits: 20 };
+    }
+    return { value: [sdk.assistantText('<｜DSML｜function_calls><｜DSML｜invoke name="observe"></｜DSML｜invoke></｜DSML｜function_calls>')], inputUnits: 120, outputUnits: 20 };
+  });
+  assert.equal(reqsProto.length, 3);
+  assert.equal(reqsProto[0].messages.every(m => !m.payload?.text?.includes?.('【本轮收尾提示】')), true);
+  assert.equal(reqsProto[1].messages.every(m => !m.payload?.text?.includes?.('【本轮收尾提示】')), true);
+  assert.equal(reqsProto[0].systemPrompt.slice(0, cut0), reqsProto[1].systemPrompt.slice(0, reqsProto[1].systemPrompt.indexOf(marker)));
+  assert.equal(reqsProto[0].systemPrompt.slice(0, cut0), reqsProto[2].systemPrompt.slice(0, reqsProto[2].systemPrompt.indexOf(marker)));
+  assert.deepEqual(reqsProto[2].tools, []);
+  assert.equal(reqsProto[2].messages.filter(m => m.payload?.text?.includes?.('【本轮收尾提示】')).length, 1);
+  assert.match(reqsProto[2].messages.at(-1).payload.text, /^【本轮收尾提示】本轮无可用工具/);
+  assert.equal(resProto.outcome, 'failed');
+  assert.equal(resProto.endReason, 'TOOL_PROTOCOL_TEXT');
 
   // Part 2: non-isChatV4 branch (sceneCatalogVersion) also puts static rules + room notice before profile and sorts snapshot keys
   const core2 = openCore({
@@ -884,4 +913,128 @@ test('Prefix Caching: static rules precede profile, turnNotice sits at end of so
     Object.keys(snapL0),
     ['plan', 'prior', 'identity', 'memories', 'life', 'scene', 'localTime', 'turnNotice'],
   );
+});
+
+test('EO-02 · move returning visible.scene indexes new location itemRef into shownItems without separate observe', async t => {
+  const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
+  let ms = 1_700_000_500_000;
+  const store = openStore({ file: ':memory:', projectId: 'p-move', worldInstanceId: 'w-move', clock: () => ms++ });
+  t.after(() => store.close());
+  const limits = { ...penguinPolicy, rounds: 4 };
+  const policy = createPenguinPolicy({ toolCalls: 3, turnAttempts: 4, rootAttempts: 8 });
+  const callLimits = { toolCalls: 3, worldAgentToolCalls: 2, turnAttempts: 4, perRound: 1, rootAttempts: 8, rootTasks: 5, rootDepth: 3, rootFanout: 2, rootMs: 600_000, maxRetries: 0, publicOffers: 2 };
+  const actors = runtime({ ...store, projectId: 'p-move', worldInstanceId: 'w-move', callLimits, validReminder: () => true });
+  actors.register({ personaId: 'a', profile: 'MOVE_PROFILE', tools: [...bionicTownTools], catalogVersion: bionicCatalogVersion });
+  const gate = createGate({ ...store, authorize: actors.authorize, policy });
+
+  const wake = actors.signal({ personaId: 'a', sourceId: 'move-scene-1', contentRef: 'letter:1', deadline: ms + 60000 });
+  const ack = actors.consume(wake);
+  assert.equal(ack.outcome, 'queued');
+  actors.confirm(ack);
+  const c = actors.claim('a');
+  const toolSet = catalogSnapshot(['observe', 'move', 'read', 'inspect'].map(n => lifeV5Definition(n)), 'persona', bionicCatalogVersion);
+  assert.equal(actors.bindToolSet(c, toolSet), true);
+
+  const view = {
+    profile: 'MOVE_PROFILE',
+    scene: {
+      status: 'observed',
+      observedAt: 1000,
+      place: { name: '客厅' },
+      items: [{ name: '旧杯子', itemRef: 'old-cup-ref' }],
+      inventory: [],
+      destinations: [{ name: '书房', destinationRef: 'dest-study' }],
+    },
+    memories: [],
+    life: { body: { hunger: 'low', thirst: 'low', fatigue: 'low', observedAt: 1000 } },
+    plan: { planRef: 'plan-1', items: [], intentions: [], commitments: [] },
+    chatInbox: [],
+    memoryCues: {},
+    tools: toolSet.definitions,
+    toolSet,
+    inputRef: 'letter:1',
+  };
+
+  let remaining = 3;
+  const seenShownAtCall = [];
+  const reqs = [];
+  const res = await session(
+    {
+      sdk,
+      generate: async ({ wire, permit }) => {
+        permit(Buffer.byteLength(wire));
+        const req = JSON.parse(wire);
+        reqs.push(req);
+        const idx = reqs.length - 1;
+        if (idx === 0) {
+          return { value: [sdk.toolCall({ name: 'move', arguments: JSON.stringify({ destinationRef: 'dest-study' }), toolCallId: 'call-move' })], inputUnits: 100, outputUnits: 20 };
+        }
+        if (idx === 1) {
+          return { value: [sdk.toolCall({ name: 'read', arguments: JSON.stringify({ itemRef: 'study-book-ref', choice: 'voluntary' }), toolCallId: 'call-read' })], inputUnits: 100, outputUnits: 20 };
+        }
+        if (idx === 2) {
+          return { value: [sdk.toolCall({ name: 'inspect', arguments: JSON.stringify({ targetRef: 'study-book-ref' }), toolCallId: 'call-inspect' })], inputUnits: 100, outputUnits: 20 };
+        }
+        return { value: [sdk.assistantText('到了书房，已经开始读新书。')], inputUnits: 100, outputUnits: 20 };
+      },
+    },
+    c,
+    view,
+    gate,
+    async (execution, call) => {
+      remaining--;
+      seenShownAtCall.push({ name: call.name, shown: new Set(execution.shownItems) });
+      if (call.name === 'move') {
+        return {
+          status: 'committed',
+          action: 'move',
+          from: '客厅',
+          to: '书房',
+          scene: {
+            status: 'observed',
+            observedAt: 1001,
+            place: { name: '书房' },
+            items: [{ name: '新书', itemRef: 'study-book-ref' }],
+            inventory: [{ name: '随身笔记', itemRef: 'inv-note-ref' }],
+            destinations: [],
+          },
+        };
+      }
+      if (call.name === 'read') {
+        return { status: 'accepted', action: 'read' };
+      }
+      return {
+        status: 'inspected',
+        scene: {
+          status: 'observed',
+          items: [{ name: '不应索引', itemRef: 'sneaky-ref' }],
+          inventory: [],
+        },
+      };
+    },
+    () => ms++,
+    true,
+    { text: '去书房看书', scope: 'private', background: false, thinking: 'low', prior: [], identity: { displayName: 'a' }, isChatV4: true, bionicMemory: true },
+    x => x,
+    () => remaining,
+    callLimits,
+    policy,
+  );
+
+  assert.equal(res.outcome, 'completed');
+  assert.equal(res.reply, '到了书房，已经开始读新书。');
+  assert.equal(seenShownAtCall.length, 3);
+  assert.equal(seenShownAtCall[0].shown.has('old-cup-ref'), true);
+  assert.equal(seenShownAtCall[0].shown.has('study-book-ref'), false);
+  // After move returned visible.scene, read immediately sees study-book-ref & inv-note-ref without observe
+  assert.equal(seenShownAtCall[1].shown.has('old-cup-ref'), true);
+  assert.equal(seenShownAtCall[1].shown.has('study-book-ref'), true);
+  assert.equal(seenShownAtCall[1].shown.has('inv-note-ref'), true);
+  // Non-observe/non-move tools returning scene must not leak into shownItems
+  assert.equal(seenShownAtCall[2].shown.has('sneaky-ref'), false);
+  // finalOnly round 4 checks
+  assert.equal(reqs.length, 4);
+  assert.deepEqual(reqs[3].tools, []);
+  assert.match(reqs[3].messages.at(-1).payload.text, /^【本轮收尾提示】本轮无可用工具/);
+  assert.equal(reqs[3].messages.filter(m => m.payload?.text?.includes?.('【本轮收尾提示】')).length, 1);
 });

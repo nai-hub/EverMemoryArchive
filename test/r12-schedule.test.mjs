@@ -206,7 +206,7 @@ test('R12-09 E2E: openTown(ema-tools/5) 空闲自主回合 -> personalDrivers + 
   const chatReq = f.requests.at(-1);
   const chatSnap = townData(chatReq);
   assert.equal(Object.hasOwn(chatSnap.memoryCues, 'personalDrivers'), false);
-  assert.match(chatReq.systemPrompt, /本轮最多调用 8 次工具，按需逐一调用。/);
+  assert.match(chatReq.systemPrompt, /本轮最多调用 12 次工具，按需逐一调用。/);
 
   // 2) 推进 49 小时进入第三天傍晚 18:00（> 48h 使旧经历退出 L1 workingMemory，且到达自主空闲时间），触发 initiative 回合
   ms += 49 * 3600 * 1000;
@@ -237,7 +237,7 @@ test('R12-09 E2E: openTown(ema-tools/5) 空闲自主回合 -> personalDrivers + 
 
       // 验证自主生活指引与工具引导语并存
       assert.ok(req.systemPrompt.includes('当你自主生活或安排日程（changePlan / rememberIntent）时，请优先结合自己的性格与喜好（personaCognitions）、活跃念头（activeWishes）、未履约约定与物理路线做真实选择'));
-      assert.match(req.systemPrompt, /本轮最多调用 8 次工具，按需逐一调用。/);
+      assert.match(req.systemPrompt, /本轮最多调用 12 次工具，按需逐一调用。/);
 
       // 先尝试一个非法/非相邻目标的 changePlan -> 必须被 planning.mjs 拒绝，不可被记忆文本绕过
       const startAt = snap.scene.observedAt + 120;

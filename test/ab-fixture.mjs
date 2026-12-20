@@ -10,7 +10,7 @@ import card from '../plugin/workbenches/ema-friends/lib/atori.json' with {type:'
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
 const tool=(name,args={},toolCallId=randomUUID())=>sdk.toolCall({name,arguments:JSON.stringify(args),toolCallId});
-const result=i=>JSON.parse(i.messages.at(-1).payload.output);
+const result=i=>JSON.parse(i.messages.findLast(m=>m.payload?.type==='tool_call_output').payload.output);
 const data=i=>JSON.parse(i.systemPrompt.split('\n').at(-1));
 const create=id=>({id,name:id,address:'朋友',profile:'喜欢在海边读书',training:'',avatar:''});
 const settings=(id,more)=>({id,budget:1,leisure:0,limit:60,sharing:false,thinking:'high',...more});

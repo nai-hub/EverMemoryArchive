@@ -2,6 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { createWorld } from '../src/world.mjs';
+import { openStore } from '../src/store.mjs';
+import { runtime } from '../src/runtime.mjs';
+import { cognition } from '../src/cognition.mjs';
+import { delivery } from '../src/delivery.mjs';
+import { material } from '../src/material.mjs';
+import { createSocial } from '../src/social.mjs';
+import { sceneCatalogVersion } from '../src/tool-catalog.mjs';
 
 const a = { worldInstanceId: 'world-1', personaId: 'actor-A', turnId: 'turn-1', rootEventId: 'root-1',
   runtimeGeneration: 1, permissionVersion: 2, leaseId: 'lease-1', attemptId: 'attempt-1', expiresAt: 500 };
@@ -280,4 +287,165 @@ test('a full destination rejects put without losing the held object; exits are d
   denied(w.dispatch(a, put('p', there.inventory[0], there.place)));
   assert.deepEqual(w.snapshot(a), there);
   assert.equal(w.events().length, 3);
+});
+
+test('EO-02 · move receipt embeds bounded local scene for multi-hop move without observe and preserves compact events', t => {
+  const fourHopSeed = {
+    places: [
+      { id: 'place-a', name: '大厅', neighbors: ['place-b'] },
+      { id: 'place-b', name: '小院', neighbors: ['place-a', 'place-c'] },
+      { id: 'place-c', name: '小径', neighbors: ['place-b', 'place-d'] },
+      { id: 'place-d', name: '图书馆', neighbors: ['place-c'] },
+    ],
+    actors: [a, b].map(({ personaId }) => ({ personaId, placeId: 'place-a' })),
+    items: [
+      { id: 'item-1', name: '杯子', placeId: 'place-a' },
+      { id: 'item-2', name: '地图', placeId: 'place-b' },
+      { id: 'item-3', name: '路牌', placeId: 'place-c' },
+      { id: 'item-4', name: '潮汐表', placeId: 'place-d' },
+    ],
+  };
+  const w = fixture(t, fourHopSeed);
+  const start = w.snapshot(a);
+  // 1st hop: 大厅 -> 小院 (only 1 move call, no observe call)
+  const m1 = w.dispatch(a, move('m1', start.destinations.find(d => d.name === '小院')));
+  assert.equal(m1.visible.status, 'committed');
+  assert.equal(m1.visible.action, 'move');
+  assert.equal(m1.visible.from, '大厅');
+  assert.equal(m1.visible.to, '小院');
+  assert.ok(Buffer.byteLength(JSON.stringify(m1.visible)) <= 16384);
+  assert.equal(m1.visible.scene.status, 'observed');
+  assert.equal(m1.visible.scene.place.name, '小院');
+  assert.deepEqual(m1.visible.scene.destinations.map(d => d.name).sort(), ['大厅', '小径'].sort());
+  assert.deepEqual(m1.visible.scene.items.map(i => i.name), ['地图']);
+
+  // Cannot skip intermediate edge or reuse stale destinationRef
+  denied(w.dispatch(a, move('skip', { destinationRef: start.destinations[0].destinationRef })));
+
+  // 2nd hop: 小院 -> 小径 using ONLY m1.visible.scene.destinations (no observe!)
+  const m2 = w.dispatch(a, move('m2', m1.visible.scene.destinations.find(d => d.name === '小径')));
+  assert.equal(m2.visible.status, 'committed');
+  assert.equal(m2.visible.scene.place.name, '小径');
+  assert.deepEqual(m2.visible.scene.items.map(i => i.name), ['路牌']);
+
+  // 3rd hop: 小径 -> 图书馆 using ONLY m2.visible.scene.destinations (no observe!)
+  const m3 = w.dispatch(a, move('m3', m2.visible.scene.destinations.find(d => d.name === '图书馆')));
+  assert.equal(m3.visible.status, 'committed');
+  assert.equal(m3.visible.scene.place.name, '图书馆');
+  assert.deepEqual(m3.visible.scene.items.map(i => i.name), ['潮汐表']);
+  assert.equal(w.snapshot(a).place.name, '图书馆');
+
+  // Replay preserves the exact move receipt with scene
+  const replayed = w.dispatch(a, move('m1', start.destinations.find(d => d.name === '小院')));
+  assert.equal(replayed.replayed, true);
+  assert.deepEqual(replayed.visible, m1.visible);
+
+  // world_observations must remain untouched by move
+  assert.equal(w.db.prepare('SELECT count(*) n FROM world_observations').get().n, 0);
+
+  // world_effects & published events keep compact { status, action, from, to } without scene
+  const effectRows = w.db.prepare('SELECT fact FROM world_effects ORDER BY rowid').all().map(r => JSON.parse(r.fact));
+  const published = w.events();
+  assert.equal(effectRows.length, 3);
+  assert.equal(published.length, 3);
+  for (const [idx, expected] of [
+    ['大厅', '小院'],
+    ['小院', '小径'],
+    ['小径', '图书馆'],
+  ].entries()) {
+    const compact = { status: 'committed', action: 'move', from: expected[0], to: expected[1] };
+    assert.deepEqual(effectRows[idx].visible, compact);
+    assert.deepEqual(published[idx].visible, compact);
+    assert.equal(Object.hasOwn(effectRows[idx].visible, 'scene'), false);
+  }
+});
+
+test('EO-02 · move scene respects facilities, container/ownership isolation, dark visibility=limited, facts compactness and actorScopes', t => {
+  const worldInstanceId = 'eo02-world';
+  let at = 100;
+  const store = openStore({ file: ':memory:', worldInstanceId, projectId: 'eo02', clock: () => at });
+  t.after(store.close);
+  const people = runtime(store);
+  const shared = { ...store, clock: () => at, person: people.person };
+  const memory = cognition(shared);
+  const events = delivery({ ...shared, ingest: memory.ingest });
+  const services = { ...shared, publish: events.publish };
+  const body = material(services);
+  const social = createSocial({ ...services, body });
+  const world = createWorld({ ...services, body, social, memory, authorize: c => people.person(c.personaId)?.enabled === 1 });
+  for (const [id, name] of [['aa', '观察者'], ['bb', '同行者']]) {
+    people.register({ personaId: id, profile: name, tools: ['observe', 'move', 'sleep', 'take', 'put', 'open', 'close', 'use'], catalogVersion: sceneCatalogVersion });
+  }
+  world.seed({
+    places: [
+      { id: 'lit-hall', name: '灯厅', neighbors: ['peer-room'] },
+      { id: 'peer-room', name: '会客厅', neighbors: ['lit-hall', 'dark-cellar'] },
+      { id: 'dark-cellar', name: '暗室', neighbors: ['peer-room'] },
+    ],
+    actors: [
+      { personaId: 'aa', name: '观察者', placeId: 'lit-hall' },
+      { personaId: 'bb', name: '同行者', placeId: 'peer-room' },
+    ],
+    items: [
+      { id: 'room-map', name: '大厅指南', placeId: 'peer-room' },
+      { id: 'secret-item', name: '暗室秘密', placeId: 'dark-cellar' },
+    ],
+    facilities: [
+      { id: 'peer-bench', name: '会客厅长椅', placeId: 'peer-room', template: 'seat', capacity: 1 },
+      { id: 'dark-bench', name: '暗室长椅', placeId: 'dark-cellar', template: 'seat', capacity: 1 },
+    ],
+    objects: [
+      { id: 'box-peer', name: '上锁木箱', rule: 1, shape: 'storage', placeId: 'peer-room', capacity: 2, opened: false },
+      { id: 'secret-note', name: '箱内密信', rule: 1, shape: 'solid', inside: 'box-peer' },
+      { id: 'b-held', name: '乙随身私物', rule: 1, shape: 'solid', holder: 'bb' },
+    ],
+  });
+  body.light('dark-cellar', false);
+  const ctxA = { worldInstanceId, personaId: 'aa', turnId: 'turn-a', rootEventId: 'root-a',
+    runtimeGeneration: 1, permissionVersion: 1, leaseId: 'lease-a', attemptId: 'att-a', expiresAt: 5000 };
+  const ctxB = { ...ctxA, personaId: 'bb', turnId: 'turn-b', rootEventId: 'root-b' };
+
+  // Make bb enter preparing sleep so wakefulness is populated for actorScopes audit
+  assert.equal(world.dispatch(ctxB, call('b-sleep', 'sleep', { duration: 60 })).visible.status, 'accepted');
+
+  const hallView = world.snapshot(ctxA);
+  const mPeer = world.dispatch(ctxA, move('m-peer', hallView.destinations.find(d => d.name === '会客厅')));
+  assert.equal(mPeer.visible.status, 'committed');
+  assert.equal(mPeer.visible.scene.place.name, '会客厅');
+  assert.deepEqual(mPeer.visible.scene.items.map(i => i.name), ['大厅指南', '上锁木箱']);
+  assert.deepEqual(mPeer.visible.scene.facilities.map(f => f.name), ['会客厅长椅']);
+  assert.doesNotMatch(JSON.stringify(mPeer.visible.scene), /箱内密信|乙随身私物/);
+  assert.equal(mPeer.visible.scene.actors.length, 1);
+  assert.equal(mPeer.visible.scene.actors[0].name, '同行者');
+  const peerOrigin = JSON.parse(store.db.prepare('SELECT origin FROM world_calls WHERE receipt_id=?').get(mPeer.receiptId).origin);
+  assert.equal(peerOrigin.actorScopes.length, 1);
+  assert.match(peerOrigin.actorScopes[0], /^[a-f0-9]{64}$/);
+
+  // Move into unlit dark-cellar using move receipt scene destinationRef directly
+  const mDark = world.dispatch(ctxA, move('m-dark', mPeer.visible.scene.destinations.find(d => d.name === '暗室')));
+  assert.equal(mDark.visible.status, 'committed');
+  assert.equal(mDark.visible.scene.visibility, 'limited');
+  assert.equal(mDark.visible.scene.place.name, '暗室');
+  assert.deepEqual(mDark.visible.scene.items, []);
+  assert.equal(mDark.visible.scene.facilities, undefined);
+  assert.equal(mDark.visible.scene.actors, undefined);
+  assert.deepEqual(mDark.visible.scene.destinations.map(d => d.name), ['会客厅']);
+  assert.doesNotMatch(JSON.stringify(mDark.visible.scene), /暗室秘密|暗室长椅/);
+  const darkOrigin = JSON.parse(store.db.prepare('SELECT origin FROM world_calls WHERE receipt_id=?').get(mDark.receiptId).origin);
+  assert.equal(darkOrigin.actorScopes, undefined);
+
+  // Confirm world_observations has 0 entries from moves
+  assert.equal(store.db.prepare('SELECT count(*) n FROM world_observations').get().n, 0);
+
+  // Confirm facts / outbox / experiences only carry compact { status, action, from, to }
+  events.drain();
+  const moveFacts = store.db.prepare("SELECT payload FROM outbox o JOIN facts f USING(eventId) WHERE f.kind='presence.moved' ORDER BY f.seq").all()
+    .map(r => JSON.parse(r.payload));
+  assert.deepEqual(moveFacts, [
+    { status: 'committed', action: 'move', from: '灯厅', to: '会客厅' },
+    { status: 'committed', action: 'move', from: '会客厅', to: '暗室' },
+  ]);
+  const expDescriptions = store.db.prepare("SELECT description FROM experiences WHERE source='presence.moved' ORDER BY rowid").all()
+    .map(r => JSON.parse(r.description));
+  assert.deepEqual(expDescriptions, moveFacts);
 });

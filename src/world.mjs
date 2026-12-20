@@ -561,6 +561,13 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       effect = apply(c, name, s, target);
       visible = { ...effect.visible };
       if (name === 'take') visible.itemRef = s.itemRef('held-item', target.id, effect.afterRevision);
+      if (name === 'move' && visible.status === 'committed') {
+        const afterS = scene(c);
+        visible.scene = observe(afterS, clock());
+        if (!visible.scene.partial && visible.scene.actors?.length) {
+          origin.actorScopes = actorScopes(c, afterS, call, visible.scene);
+        }
+      }
     }
     if ((name === 'inspect' && visible.kind === 'actor') || (name === 'observe' && !visible.partial && visible.actors?.length)) {
       origin.actorScopes = actorScopes(c,s,call,visible);

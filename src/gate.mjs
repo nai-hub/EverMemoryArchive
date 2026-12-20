@@ -23,7 +23,7 @@ export const m11CallLimits = Object.freeze({
   ...legacyCallLimits, toolCalls: 5, turnAttempts: 6, rootAttempts: 12,
 });
 export const penguinCallLimits = Object.freeze({
-  ...legacyCallLimits, toolCalls: 8, turnAttempts: 9, rootAttempts: 18,
+  ...legacyCallLimits, toolCalls: 12, turnAttempts: 13, rootAttempts: 26,
 });
 const callLimitKeys = Object.keys(legacyCallLimits);
 export function resolveCallLimits(overrides = {}) {

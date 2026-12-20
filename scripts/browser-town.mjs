@@ -75,7 +75,7 @@ async function windowReceipt(width) {
         assert.match(await page.locator('#messages .mine .thread-receipt').last().textContent(),/已送达 · 已读：小叶/);
         assert.equal(await page.locator('#messages .message:not(.mine)').count(),1);
         assert.equal(await visible.count(),1);
-        assert.deepEqual(sizes.slice(2),[27,27,27,27,27,27,27,27,0]);
+        assert.deepEqual(sizes.slice(2),[27,27,27,27,27,27,27,27,27,27,27,27,0]);
       };
       await verify();
       await page.screenshot({path:join(out,`town-window-${width}.png`)});
@@ -298,7 +298,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.5\.16(?!\.\d)/);
+    assert.match(sync, /版本 0\.5\.17(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
