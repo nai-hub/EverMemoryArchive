@@ -259,6 +259,43 @@ function scoreSummaryStimuli(row, tokens) {
   return score;
 }
 
+const REACHABILITY_RANK = Object.freeze({ vivid: 0, faded: 1, archived: 2 });
+
+function computeStabilityDays(importance) {
+  const imp = Number.isFinite(importance) ? importance : 0.5;
+  if (imp >= 0.80) return 30.0;
+  if (imp >= 0.65) return 14.0;
+  if (imp >= 0.45) return 7.0;
+  return 2.0;
+}
+
+function retentionOf(row, refSec) {
+  const anchorSec = Math.max(row.occurredAt || 0, row.lastRecalledWorldAt || 0);
+  const elapsedDays = Math.max(0, (refSec - anchorSec) / 86400);
+  let stability = Math.max(1.0, Number(row.stabilityDays || computeStabilityDays(row.importance ?? 0.5)));
+  if (row.consolidatedAt != null && (row.importance ?? 0.5) >= 0.85) {
+    stability = Math.max(stability, 45.0);
+  }
+  return Math.exp(-elapsedDays / stability);
+}
+
+function effectiveReachability(row, refSec, latestVersion = null) {
+  const r = retentionOf(row, refSec);
+  let state = r >= 0.40 ? 'vivid' : r >= 0.12 ? 'faded' : 'archived';
+  if ((row.importance ?? 0.5) < 0.45 && (row.recallCount || 0) === 0 && latestVersion != null && row.version != null) {
+    const vGap = latestVersion - row.version;
+    if (vGap >= 300) state = 'archived';
+    else if (vGap >= 80 && state === 'vivid') state = 'faded';
+  }
+  const persisted = row.reachability ?? 'vivid';
+  if (row.lastRecalledWorldAt == null || refSec >= row.lastRecalledWorldAt) {
+    if ((REACHABILITY_RANK[persisted] ?? 0) > REACHABILITY_RANK[state]) {
+      state = persisted;
+    }
+  }
+  return state;
+}
+
 function computeImportance(source, projection) {
   const d = projection?.description ?? {};
   let base = 0.5;
@@ -832,6 +869,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         reachability TEXT NOT NULL DEFAULT 'vivid' CHECK(reachability IN ('vivid','faded','archived')),
         consolidatedAt INTEGER,
         ftsIndexed INTEGER NOT NULL DEFAULT 0,
+        stabilityDays REAL NOT NULL DEFAULT 7.0,
+        lastRecalledWorldAt INTEGER,
         PRIMARY KEY(worldInstanceId,personaId,eventId)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS cognition_meta_decay ON cognition_memory_meta(
@@ -898,9 +937,24 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       SET lastReinforcedAt = coalesce(updatedAt, createdAt),
           salience = CASE WHEN kind IN ('self_alias','owner_alias') THEN 0.95 ELSE 0.80 END
       WHERE lastReinforcedAt IS NULL;`);
-    if (!db.prepare("SELECT 1 FROM pragma_table_info('cognition_memory_meta') WHERE name='ftsIndexed'").get()) {
+    const metaCols = new Set(db.prepare("PRAGMA table_info('cognition_memory_meta')").all().map(r => r.name));
+    if (!metaCols.has('ftsIndexed')) {
       db.exec('ALTER TABLE cognition_memory_meta ADD COLUMN ftsIndexed INTEGER NOT NULL DEFAULT 0');
     }
+    if (!metaCols.has('stabilityDays')) {
+      db.exec('ALTER TABLE cognition_memory_meta ADD COLUMN stabilityDays REAL NOT NULL DEFAULT 7.0');
+    }
+    if (!metaCols.has('lastRecalledWorldAt')) {
+      db.exec('ALTER TABLE cognition_memory_meta ADD COLUMN lastRecalledWorldAt INTEGER');
+    }
+    db.exec(`UPDATE cognition_memory_meta
+      SET stabilityDays = CASE
+        WHEN importance >= 0.80 THEN 30.0
+        WHEN importance >= 0.65 THEN 14.0
+        WHEN importance >= 0.45 THEN 7.0
+        ELSE 2.0
+      END
+      WHERE stabilityDays = 7.0 AND importance <> 0.5;`);
     db.exec('CREATE INDEX IF NOT EXISTS cognition_meta_fts ON cognition_memory_meta(worldInstanceId, ftsIndexed)');
     if (!db.prepare("SELECT 1 FROM pragma_table_info('cognition_summaries') WHERE name='ftsIndexed'").get()) {
       db.exec('ALTER TABLE cognition_summaries ADD COLUMN ftsIndexed INTEGER NOT NULL DEFAULT 0');
@@ -915,6 +969,25 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   };
   const hasTable = name => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
   const hasFtsTable = () => hasTable('cognition_fts');
+  const metaHasBionicCols = () => {
+    if (!hasTable('cognition_memory_meta')) return false;
+    const cols = new Set(db.prepare("PRAGMA table_info('cognition_memory_meta')").all().map(r => r.name));
+    return cols.has('stabilityDays') && cols.has('lastRecalledWorldAt');
+  };
+  function resolveWorldRefSec(personaId, fallbackSec = 0) {
+    if (typeof clock === 'function') {
+      const clk = clock();
+      if (Number.isFinite(clk) && clk > 0) return clk;
+    }
+    let maxHist = 0;
+    if (personaId && hasTable('cognition_history')) {
+      const row = db.prepare('SELECT max(occurredAt) m FROM cognition_history WHERE worldInstanceId=? AND personaId=?')
+        .get(worldInstanceId, personaId);
+      if (Number.isFinite(row?.m) && row.m > 0) maxHist = row.m;
+    }
+    const fb = Number.isFinite(fallbackSec) && fallbackSec > 0 ? fallbackSec : 0;
+    return Math.max(fb, maxHist);
+  }
   if (!isReadOnlyDb()) {
     try {
       if (db.isTransaction) setup();
@@ -1029,36 +1102,61 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function applyDecay({ personaId, permissionVersion, session: sessionKeyValue, latestVersion, latestOccurredAt }) {
-    db.prepare(`UPDATE cognition_memory_meta
-      SET reachability='faded'
-      WHERE worldInstanceId=? AND personaId=? AND reachability='vivid' AND importance<0.45 AND recallCount=0
-        AND EXISTS(
-          SELECT 1 FROM cognition_history h
-          WHERE h.worldInstanceId=cognition_memory_meta.worldInstanceId
-            AND h.personaId=cognition_memory_meta.personaId
-            AND h.eventId=cognition_memory_meta.eventId
-            AND h.permissionVersion=? AND h.session=?
-            AND ((?-h.occurredAt>=259200) OR (?-h.version>=80))
-        )`).run(worldInstanceId, personaId, permissionVersion, sessionKeyValue, latestOccurredAt, latestVersion);
-    db.prepare(`UPDATE cognition_memory_meta
-      SET reachability='archived'
-      WHERE worldInstanceId=? AND personaId=? AND reachability='faded' AND importance<0.45 AND recallCount=0
-        AND EXISTS(
-          SELECT 1 FROM cognition_history h
-          WHERE h.worldInstanceId=cognition_memory_meta.worldInstanceId
-            AND h.personaId=cognition_memory_meta.personaId
-            AND h.eventId=cognition_memory_meta.eventId
-            AND h.permissionVersion=? AND h.session=?
-            AND ((?-h.occurredAt>=1209600) OR (?-h.version>=300))
-        )`).run(worldInstanceId, personaId, permissionVersion, sessionKeyValue, latestOccurredAt, latestVersion);
+    if (isReadOnlyDb() || !hasTable('cognition_memory_meta') || !hasTable('cognition_history')) return;
+    if (!metaHasBionicCols()) return;
+    const refSec = Math.max(
+      resolveWorldRefSec(personaId, latestOccurredAt || 0),
+      Number.isFinite(latestOccurredAt) ? latestOccurredAt : 0,
+    );
+    const sel = db.prepare(`SELECT m.eventId, m.importance, m.recallCount, m.reachability, m.consolidatedAt,
+        m.stabilityDays, m.lastRecalledWorldAt, h.version, h.occurredAt
+      FROM cognition_memory_meta m
+      JOIN cognition_history h
+        ON h.worldInstanceId=m.worldInstanceId AND h.personaId=m.personaId AND h.eventId=m.eventId
+      WHERE m.worldInstanceId=? AND m.personaId=?
+        AND h.permissionVersion=? AND h.session=?
+        AND m.reachability IN ('vivid','faded')
+        AND (
+          (m.reachability='vivid' AND (
+            (? - max(h.occurredAt, coalesce(m.lastRecalledWorldAt, 0))) >= 79000 * max(1.0, CASE WHEN m.stabilityDays IS NULL OR m.stabilityDays <= 0 THEN 2.0 ELSE m.stabilityDays END)
+            OR (m.importance < 0.45 AND m.recallCount = 0 AND (? - h.version) >= 80)
+          ))
+          OR
+          (m.reachability='faded' AND (
+            (? - max(h.occurredAt, coalesce(m.lastRecalledWorldAt, 0))) >= 183000 * max(1.0, CASE WHEN m.stabilityDays IS NULL OR m.stabilityDays <= 0 THEN 2.0 ELSE m.stabilityDays END)
+            OR (m.importance < 0.45 AND m.recallCount = 0 AND (? - h.version) >= 300)
+          ))
+        )
+      ORDER BY h.version DESC
+      LIMIT 512`);
+    const upd = db.prepare(`UPDATE cognition_memory_meta SET reachability=?
+      WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
+    for (let batch = 0; batch < 16; batch++) {
+      const rows = sel.all(
+        worldInstanceId, personaId, permissionVersion, sessionKeyValue,
+        refSec, latestVersion ?? 0, refSec, latestVersion ?? 0,
+      );
+      if (!rows.length) break;
+      let changed = 0;
+      for (const row of rows) {
+        const next = effectiveReachability(row, refSec, latestVersion);
+        if (REACHABILITY_RANK[next] > REACHABILITY_RANK[row.reachability]) {
+          upd.run(next, worldInstanceId, personaId, row.eventId);
+          changed++;
+        }
+      }
+      if (rows.length < 512 || changed === 0) break;
+    }
   }
 
   function indexHistoryEntry({ personaId, permissionVersion, session: sessionKeyValue, version, eventId, source, occurredAt, projection }) {
     const importance = computeImportance(source, projection);
+    const stabilityDays = computeStabilityDays(importance);
     const existingMeta = db.prepare(`SELECT ftsIndexed FROM cognition_memory_meta
       WHERE worldInstanceId=? AND personaId=? AND eventId=?`).get(worldInstanceId, personaId, eventId);
     const tokens = ftsTokenizeText(descriptionHaystack(projection.description));
     const hasFts = hasFtsTable();
+    const ftsTouched = Boolean(hasFts && (tokens || existingMeta?.ftsIndexed === 1));
     if (hasFts && existingMeta?.ftsIndexed === 1) {
       db.prepare('DELETE FROM cognition_fts WHERE worldInstanceId=? AND personaId=? AND eventId=?')
         .run(worldInstanceId, personaId, eventId);
@@ -1067,11 +1165,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       db.prepare(`INSERT INTO cognition_fts(tokens, worldInstanceId, personaId, permissionVersion, session, eventId, category)
         VALUES(?,?,?,?,?,?,?)`).run(tokens, worldInstanceId, personaId, permissionVersion, sessionKeyValue, eventId, projection.category);
     }
+    if (ftsTouched) db.exec("INSERT INTO cognition_fts(cognition_fts) VALUES('flush')");
     const ftsDone = hasFts ? 1 : 0;
     if (!existingMeta) {
       db.prepare(`INSERT OR IGNORE INTO cognition_memory_meta(
-        worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed
-      ) VALUES(?,?,?,?,0,NULL,'vivid',NULL,?)`).run(worldInstanceId, personaId, eventId, importance, ftsDone);
+        worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt
+      ) VALUES(?,?,?,?,0,NULL,'vivid',NULL,?,?,NULL)`).run(worldInstanceId, personaId, eventId, importance, ftsDone, stabilityDays);
     } else if (existingMeta.ftsIndexed !== ftsDone) {
       db.prepare(`UPDATE cognition_memory_meta SET ftsIndexed=?
         WHERE worldInstanceId=? AND personaId=? AND eventId=?`).run(ftsDone, worldInstanceId, personaId, eventId);
@@ -1087,6 +1186,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const tokens = ftsTokenizeText([row.summaryText, ...(Array.isArray(tags) ? tags : [])].join(' '));
     const ftsEventId = 'summary:' + row.summaryId;
     const existing = db.prepare('SELECT ftsIndexed FROM cognition_summaries WHERE summaryId=?').get(row.summaryId);
+    const ftsTouched = Boolean(tokens || existing?.ftsIndexed === 1);
     if (existing?.ftsIndexed === 1) {
       db.prepare('DELETE FROM cognition_fts WHERE worldInstanceId=? AND personaId=? AND eventId=?')
         .run(worldInstanceId, row.personaId, ftsEventId);
@@ -1095,6 +1195,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       db.prepare(`INSERT INTO cognition_fts(tokens, worldInstanceId, personaId, permissionVersion, session, eventId, category)
         VALUES(?,?,?,?,?,?,?)`).run(tokens, worldInstanceId, row.personaId, row.permissionVersion, row.session, ftsEventId, 'summary');
     }
+    if (ftsTouched) db.exec("INSERT INTO cognition_fts(cognition_fts) VALUES('flush')");
     db.prepare('UPDATE cognition_summaries SET ftsIndexed=1 WHERE summaryId=?').run(row.summaryId);
     return Boolean(tokens);
   }
@@ -1141,12 +1242,13 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           if (!rows.length) return 0;
           lastMetaRowid = rows.at(-1)._rowid;
           const insMeta = db.prepare(`INSERT OR IGNORE INTO cognition_memory_meta(
-            worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed
-          ) VALUES(?,?,?,?,0,NULL,'vivid',NULL,0)`);
+            worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt
+          ) VALUES(?,?,?,?,0,NULL,'vivid',NULL,0,?,NULL)`);
           for (const r of rows) {
             let proj;
             try { proj = JSON.parse(r.projection); } catch { continue; }
-            metaAdded += insMeta.run(worldInstanceId, r.personaId, r.eventId, computeImportance(r.source, proj)).changes;
+            const imp = computeImportance(r.source, proj);
+            metaAdded += insMeta.run(worldInstanceId, r.personaId, r.eventId, imp, computeStabilityDays(imp)).changes;
             associationsAdded += linkAssociations({
               personaId: r.personaId, permissionVersion: r.permissionVersion, session: r.session,
               version: r.version, eventId: r.eventId, occurredAt: r.occurredAt, projection: proj,
@@ -1208,6 +1310,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
               }
             }
           }
+          db.exec("INSERT INTO cognition_fts(cognition_fts) VALUES('flush')");
           return rows.length;
         });
         if (batch < 200) break;
@@ -1244,6 +1347,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             }
             if (s.ftsIndexed !== 1) markSumIndexed.run(s.summaryId);
           }
+          db.exec("INSERT INTO cognition_fts(cognition_fts) VALUES('flush')");
           return rows.length;
         });
         if (batch < 200) break;
@@ -1477,34 +1581,79 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     };
   }
 
-  function reinforceEvents(personaId, eventIds) {
+  function reinforceEvents(personaId, eventIds, mode = 'emerge') {
     if (!eventIds.length || isReadOnlyDb() || !hasTable('cognition_memory_meta')) return;
     const ts = now();
     if (!time(ts)) return;
+    const uniqueIds = [...new Set(eventIds)];
+    if (!metaHasBionicCols()) {
+      try {
+        const stmt = db.prepare(`UPDATE cognition_memory_meta
+          SET recallCount=recallCount+1,
+              lastRecalledAt=?,
+              reachability=CASE WHEN reachability='faded' THEN 'vivid' ELSE reachability END
+          WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
+        for (const eid of uniqueIds) stmt.run(ts, worldInstanceId, personaId, eid);
+      } catch (err) {
+        if (isReadOnlyError(err)) connectionReadOnly = true;
+      }
+      return;
+    }
     try {
-      const stmt = db.prepare(`UPDATE cognition_memory_meta
+      const refSec = resolveWorldRefSec(personaId);
+      const sel = db.prepare(`SELECT m.importance, m.recallCount, m.reachability, m.consolidatedAt,
+          m.stabilityDays, m.lastRecalledWorldAt, h.occurredAt, h.version
+        FROM cognition_memory_meta m
+        LEFT JOIN cognition_history h
+          ON h.worldInstanceId=m.worldInstanceId AND h.personaId=m.personaId AND h.eventId=m.eventId
+        WHERE m.worldInstanceId=? AND m.personaId=? AND m.eventId=?`);
+      const upd = db.prepare(`UPDATE cognition_memory_meta
         SET recallCount=recallCount+1,
             lastRecalledAt=?,
-            reachability=CASE WHEN reachability='faded' THEN 'vivid' ELSE reachability END
+            lastRecalledWorldAt=?,
+            reachability=?,
+            stabilityDays=?
         WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
-      for (const eid of eventIds) {
-        stmt.run(ts, worldInstanceId, personaId, eid);
+      for (const eid of uniqueIds) {
+        const row = sel.get(worldInstanceId, personaId, eid);
+        if (!row) continue;
+        const curStability = Math.max(1.0, Number(row.stabilityDays || computeStabilityDays(row.importance ?? 0.5)));
+        const prevWorld = row.lastRecalledWorldAt;
+        const anchor = prevWorld == null ? (row.occurredAt ?? refSec) : prevWorld;
+        const spaced = (refSec - anchor) >= 21600;
+        const effReach = effectiveReachability(row, refSec);
+        let nextReach = row.reachability ?? 'vivid';
+        let nextStability = curStability;
+
+        if (mode === 'recall') {
+          if (effReach === 'faded' || effReach === 'archived') {
+            nextReach = 'vivid';
+            nextStability = Math.min(365, curStability * 1.6 + 3.0);
+          } else if (spaced) {
+            nextReach = 'vivid';
+            nextStability = Math.min(365, curStability * 1.6 + 3.0);
+          }
+        } else if (spaced) {
+          nextStability = Math.min(180, curStability * 1.25 + 1.0);
+          if (effReach === 'faded') nextReach = 'vivid';
+        }
+        nextStability = Number(nextStability.toFixed(4));
+        const nextWorldAt = refSec > 0 ? refSec : (prevWorld ?? null);
+        upd.run(ts, nextWorldAt, nextReach, nextStability, worldInstanceId, personaId, eid);
       }
     } catch (err) {
       if (isReadOnlyError(err)) connectionReadOnly = true;
     }
   }
 
-  function scoreFtsCandidate({ bm25Score, importance, recallCount, reachability, occurredAt, refTime, version, maxVersion }) {
+  function scoreFtsCandidate({ bm25Score, importance, recallCount, reachability, retention }) {
     const bm25Rel = Math.round(Math.max(0, -Number(bm25Score || 0)) * 1000) / 1000;
     const bm25Weight = 1 + Math.log1p(bm25Rel) * 0.2;
     const imp = Number.isFinite(importance) ? importance : 0.5;
     const recallBoost = 1 + Math.min(0.8, Math.log1p(Math.max(0, recallCount || 0)) * 0.06);
-    const ageDays = Math.floor(Math.max(0, (refTime || occurredAt || 0) - (occurredAt || 0)) / 86400);
-    const verRatio = maxVersion > 0 ? Math.max(0, (version || 0) / maxVersion) : 1;
-    const freshness = (0.7 + 0.3 * verRatio) / (1 + ageDays / 14);
+    const ret = Number.isFinite(retention) ? retention : 1.0;
     const reachWeight = reachability === 'archived' ? 0.08 : reachability === 'faded' ? 0.35 : 1.0;
-    return bm25Weight * imp * recallBoost * freshness * reachWeight;
+    return bm25Weight * imp * recallBoost * (0.3 + 0.7 * ret) * reachWeight;
   }
 
   function getPriorContinuity(personaId, version, generation) {
@@ -1565,11 +1714,16 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     return map;
   }
 
-  function ftsSearchScopes({ c, scopes, ftsQuery, query, stimuliTokens, limit, withShareable, pub, rankMode = 'relevance', surfaceOnly = false }) {
+  function ftsSearchScopes({ c, scopes, ftsQuery, query, stimuliTokens, limit, withShareable, pub, rankMode = 'relevance', surfaceOnly = false, excludeArchived = false }) {
     if (!hasFtsTable() || !ftsQuery || !scopes.length) return [];
     const pubKey = publicMemoryKey(c.permissionVersion);
     const hasMeta = hasTable('cognition_memory_meta');
+    const hasBionicMeta = hasMeta && metaHasBionicCols();
     const hasSummaries = hasTable('cognition_summaries');
+    const refSec = resolveWorldRefSec(c.personaId);
+    const latestVerStmt = hasTable('cognition_history')
+      ? db.prepare('SELECT max(version) v FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=?')
+      : null;
     const candidates = [];
     const seenIds = new Set();
     for (const sc of scopes) {
@@ -1601,17 +1755,21 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       }
       if (histIds.length && hasTable('cognition_history')) {
+        const latestVer = latestVerStmt?.get(worldInstanceId, c.personaId, sc.permissionVersion, sc.key)?.v ?? null;
         const placeholders = histIds.map(() => '?').join(',');
+        const metaSelect = hasBionicMeta
+          ? 'coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, \'vivid\') AS reachability, m.consolidatedAt, m.stabilityDays, m.lastRecalledWorldAt'
+          : 'coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, \'vivid\') AS reachability, m.consolidatedAt, NULL AS stabilityDays, NULL AS lastRecalledWorldAt';
         const hSql = hasMeta
           ? `SELECT h.eventId, h.permissionVersion, h.session, h.version, h.source, h.occurredAt, h.observedAt, h.learnedAt, h.claimKey, h.projection,
-              coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, 'vivid') AS reachability
+              ${metaSelect}
             FROM cognition_history h
             LEFT JOIN cognition_memory_meta m
               ON m.worldInstanceId=h.worldInstanceId AND m.personaId=h.personaId AND m.eventId=h.eventId
             WHERE h.worldInstanceId=? AND h.personaId=? AND h.permissionVersion=? AND h.session=?
               AND h.eventId IN (${placeholders})`
           : `SELECT h.eventId, h.permissionVersion, h.session, h.version, h.source, h.occurredAt, h.observedAt, h.learnedAt, h.claimKey, h.projection,
-              0.5 AS importance, 0 AS recallCount, 'vivid' AS reachability
+              0.5 AS importance, 0 AS recallCount, 'vivid' AS reachability, NULL AS consolidatedAt, NULL AS stabilityDays, NULL AS lastRecalledWorldAt
             FROM cognition_history h
             WHERE h.worldInstanceId=? AND h.personaId=? AND h.permissionVersion=? AND h.session=?
               AND h.eventId IN (${placeholders})`;
@@ -1621,19 +1779,29 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           let proj;
           try { proj = JSON.parse(r.projection); } catch { continue; }
           if (sc.lifeOnly && !['activity', 'action', 'direct'].includes(proj.category)) continue;
-          if (surfaceOnly && r.reachability !== 'vivid') continue;
+          const liveReach = effectiveReachability(r, refSec, latestVer);
+          if (surfaceOnly && liveReach !== 'vivid') continue;
+          if (excludeArchived && liveReach === 'archived') continue;
           const d = proj.description;
+          let stimuliMatchScore = 0;
           if (stimuliTokens) {
-            if (stimuliTokens.length > 0 && scoreStimuliMatch(d, stimuliTokens) === 0) continue;
+            stimuliMatchScore = scoreStimuliMatch(d, stimuliTokens);
+            if (stimuliTokens.length > 0 && stimuliMatchScore === 0) continue;
           } else if (query && !matchesRecallQuery(d, query)) continue;
+          const bm25Score = bm25ById.get(r.eventId) ?? 0;
+          const bm25Rel = Math.round(Math.max(0, -Number(bm25Score || 0)) * 1000) / 1000;
+          const retention = retentionOf(r, refSec);
           candidates.push({
             kind: 'history',
             sc,
             row: { ...r, ...proj },
-            bm25Score: bm25ById.get(r.eventId) ?? 0,
+            bm25Score,
+            bm25Rel,
+            stimuliMatchScore,
             importance: r.importance,
             recallCount: r.recallCount,
-            reachability: r.reachability,
+            reachability: liveReach,
+            retention,
             occurredAt: r.occurredAt,
             version: r.version,
           });
@@ -1646,17 +1814,24 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             AND summaryId IN (${placeholders})`).all(worldInstanceId, c.personaId, sc.permissionVersion, sc.key, ...sumIds);
         for (const sr of sRows) {
           if (pub && sr.session !== pubKey && sr.session !== '') continue;
+          let stimuliMatchScore = 0;
           if (stimuliTokens) {
-            if (stimuliTokens.length > 0 && scoreSummaryStimuli(sr, stimuliTokens) === 0) continue;
+            stimuliMatchScore = scoreSummaryStimuli(sr, stimuliTokens);
+            if (stimuliTokens.length > 0 && stimuliMatchScore === 0) continue;
           } else if (query && !matchesSummaryQuery(sr, query)) continue;
+          const bm25Score = bm25ById.get('summary:' + sr.summaryId) ?? 0;
+          const bm25Rel = Math.round(Math.max(0, -Number(bm25Score || 0)) * 1000) / 1000;
           candidates.push({
             kind: 'summary',
             sc,
             row: sr,
-            bm25Score: bm25ById.get('summary:' + sr.summaryId) ?? 0,
+            bm25Score,
+            bm25Rel,
+            stimuliMatchScore,
             importance: 0.78,
             recallCount: 0,
             reachability: 'vivid',
+            retention: 1.0,
             occurredAt: sr.createdAt,
             version: 0,
           });
@@ -1664,10 +1839,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       }
     }
     if (!candidates.length) return [];
-    const refTime = candidates.reduce((m, x) => Math.max(m, x.occurredAt || 0), 0);
-    const maxVersion = candidates.reduce((m, x) => Math.max(m, x.version || 0), 1);
     for (const item of candidates) {
-      item.score = scoreFtsCandidate({ ...item, refTime, maxVersion });
+      item.score = scoreFtsCandidate(item);
     }
     if (rankMode === 'recall') {
       const reachRank = x => x.kind === 'summary' ? 0 : x.reachability === 'vivid' ? 0 : x.reachability === 'faded' ? 1 : 2;
@@ -1707,6 +1880,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           permissionVersion: cand.sc.permissionVersion,
           session: cand.sc.key,
           reachability: cand.reachability,
+          retention: cand.retention,
+          bm25Rel: cand.bm25Rel,
+          stimuliMatchScore: cand.stimuliMatchScore,
+          importance: cand.importance,
           kind: 'history',
         });
       } else {
@@ -1717,6 +1894,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           permissionVersion: cand.sc.permissionVersion,
           session: cand.sc.key,
           reachability: 'vivid',
+          retention: 1.0,
+          bm25Rel: cand.bm25Rel,
+          stimuliMatchScore: cand.stimuliMatchScore,
+          importance: 0.78,
           kind: 'summary',
         });
       }
@@ -1753,7 +1934,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     return out;
   }
 
-  function expandAssociations({ c, primaryHits, scopes, query, withShareable, limit, pub, surfaceOnly = false }) {
+  function expandAssociations({ c, primaryHits, scopes, query, withShareable, limit, pub, surfaceOnly = false, excludeArchived = false }) {
     const primaryIds = primaryHits.filter(h => h.kind === 'history' && h.eventId).map(h => h.eventId);
     if (!primaryIds.length || !scopes.length || !hasTable('memory_associations')) return [];
     const ruleMap = scopeRuleMap(scopes);
@@ -1761,10 +1942,22 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const seen = new Set(primaryHits.map(h => h.eventId));
     const placeholders = primaryIds.map(() => '?').join(',');
     const hasMeta = hasTable('cognition_memory_meta');
+    const hasBionicMeta = hasMeta && metaHasBionicCols();
+    const refSec = resolveWorldRefSec(c.personaId);
+    const latestVerStmt = db.prepare('SELECT max(version) v FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=?');
+    const latestVerCache = new Map();
+    const getLatestVer = (pv, sk) => {
+      const k = pv + ':' + sk;
+      if (!latestVerCache.has(k)) latestVerCache.set(k, latestVerStmt.get(worldInstanceId, c.personaId, pv, sk)?.v ?? null);
+      return latestVerCache.get(k);
+    };
+    const metaSelect = hasBionicMeta
+      ? 'coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, \'vivid\') AS reachability, m.consolidatedAt, m.stabilityDays, m.lastRecalledWorldAt'
+      : 'coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, \'vivid\') AS reachability, m.consolidatedAt, NULL AS stabilityDays, NULL AS lastRecalledWorldAt';
     const sql = hasMeta
       ? `SELECT a.fromEventId, a.toEventId, a.relation, a.weight,
           h.permissionVersion, h.session, h.version, h.source, h.occurredAt, h.observedAt, h.learnedAt, h.claimKey, h.projection,
-          coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, 'vivid') AS reachability
+          ${metaSelect}
         FROM memory_associations a
         JOIN cognition_history h
           ON h.worldInstanceId=a.worldInstanceId AND h.personaId=a.personaId AND h.eventId=a.toEventId
@@ -1775,7 +1968,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         LIMIT 32`
       : `SELECT a.fromEventId, a.toEventId, a.relation, a.weight,
           h.permissionVersion, h.session, h.version, h.source, h.occurredAt, h.observedAt, h.learnedAt, h.claimKey, h.projection,
-          0.5 AS importance, 0 AS recallCount, 'vivid' AS reachability
+          0.5 AS importance, 0 AS recallCount, 'vivid' AS reachability, NULL AS consolidatedAt, NULL AS stabilityDays, NULL AS lastRecalledWorldAt
         FROM memory_associations a
         JOIN cognition_history h
           ON h.worldInstanceId=a.worldInstanceId AND h.personaId=a.personaId AND h.eventId=a.toEventId
@@ -1804,7 +1997,9 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       let proj;
       try { proj = JSON.parse(r.projection); } catch { continue; }
       if (rule.lifeOnly && !['activity', 'action', 'direct'].includes(proj.category)) continue;
-      if (surfaceOnly && r.reachability !== 'vivid') continue;
+      const liveReach = effectiveReachability(r, refSec, getLatestVer(r.permissionVersion, r.session));
+      if (surfaceOnly && liveReach !== 'vivid') continue;
+      if (excludeArchived && liveReach === 'archived') continue;
       seen.add(r.toEventId);
       const params = [worldInstanceId, c.personaId, r.permissionVersion, r.session];
       const frag = buildHistoryFragment(params, { ...r, eventId: r.toEventId, ...proj }, query || '', { withShareable }, getState(r.permissionVersion, r.session));
@@ -1814,7 +2009,11 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         eventId: r.toEventId,
         permissionVersion: r.permissionVersion,
         session: r.session,
-        reachability: r.reachability,
+        reachability: liveReach,
+        retention: retentionOf(r, refSec),
+        importance: r.importance,
+        bm25Rel: 0,
+        stimuliMatchScore: 0,
         kind: 'history',
       });
       if (expanded.length >= limit) break;
@@ -1827,36 +2026,72 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const limit = opts.limit ?? policy[purpose];
     const scanWindow = opts.window ?? (query ? (purpose === 'recall' || purpose === 'emerge' ? policy.recallWindow : policy.window) : limit);
     const params = binding(c, key);
-    const category = lifeOnly ? "AND json_extract(projection,'$.category') IN ('activity','action','direct')" : '';
-    const surfaceFilter = (opts.surfaceOnly && hasTable('cognition_memory_meta'))
-      ? `AND NOT EXISTS(SELECT 1 FROM cognition_memory_meta m WHERE m.worldInstanceId=cognition_history.worldInstanceId AND m.personaId=cognition_history.personaId AND m.eventId=cognition_history.eventId AND m.reachability<>'vivid')`
+    const hasMeta = (opts.withMeta || opts.surfaceOnly || opts.excludeArchived) && hasTable('cognition_memory_meta');
+    const hasBionicMeta = hasMeta && metaHasBionicCols();
+    const category = lifeOnly ? "AND json_extract(h.projection,'$.category') IN ('activity','action','direct')" : '';
+    const surfaceFilter = (opts.surfaceOnly && hasMeta)
+      ? `AND coalesce(m.reachability, 'vivid')='vivid'`
       : '';
-    const rows = db.prepare(`SELECT eventId,session,version,source,occurredAt,observedAt,learnedAt,claimKey,projection FROM cognition_history
-      WHERE ${scope} ${category} ${surfaceFilter} ORDER BY version DESC LIMIT ?`).all(...params, scanWindow)
+    const metaJoin = hasMeta
+      ? `LEFT JOIN cognition_memory_meta m ON m.worldInstanceId=h.worldInstanceId AND m.personaId=h.personaId AND m.eventId=h.eventId`
+      : '';
+    const metaCols = hasMeta
+      ? (hasBionicMeta
+        ? 'coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, \'vivid\') AS reachability, m.consolidatedAt, m.stabilityDays, m.lastRecalledWorldAt'
+        : 'coalesce(m.importance, 0.5) AS importance, coalesce(m.recallCount, 0) AS recallCount, coalesce(m.reachability, \'vivid\') AS reachability, m.consolidatedAt, NULL AS stabilityDays, NULL AS lastRecalledWorldAt')
+      : '0.5 AS importance, 0 AS recallCount, \'vivid\' AS reachability, NULL AS consolidatedAt, NULL AS stabilityDays, NULL AS lastRecalledWorldAt';
+    const hScope = 'h.worldInstanceId=? AND h.personaId=? AND h.permissionVersion=? AND h.session=?';
+    const rows = db.prepare(`SELECT h.eventId,h.session,h.version,h.source,h.occurredAt,h.observedAt,h.learnedAt,h.claimKey,h.projection,${metaCols}
+      FROM cognition_history h ${metaJoin}
+      WHERE ${hScope} ${category} ${surfaceFilter} ORDER BY h.version DESC LIMIT ?`).all(...params, scanWindow)
       .map(({ projection, ...row }) => ({ ...row, ...JSON.parse(projection) }));
     if (query && !key && rows.length === scanWindow) {
-      const pages = db.prepare(`SELECT eventId,session,version,source,occurredAt,observedAt,learnedAt,claimKey,projection
-        FROM cognition_history WHERE ${scope} AND version<?
-        AND source IN ('activity.progressed','activity.paused','activity.ended')
-        AND json_extract(projection,'$.description.action')='read'
-        AND json_extract(projection,'$.description.text') IS NOT NULL
-        ORDER BY version DESC LIMIT ?`).all(...params, rows.at(-1).version, scanWindow);
+      const pages = db.prepare(`SELECT h.eventId,h.session,h.version,h.source,h.occurredAt,h.observedAt,h.learnedAt,h.claimKey,h.projection,${metaCols}
+        FROM cognition_history h ${metaJoin} WHERE ${hScope} AND h.version<?
+        AND h.source IN ('activity.progressed','activity.paused','activity.ended')
+        AND json_extract(h.projection,'$.description.action')='read'
+        AND json_extract(h.projection,'$.description.text') IS NOT NULL
+        ORDER BY h.version DESC LIMIT ?`).all(...params, rows.at(-1).version, scanWindow);
       for (const { projection, ...row } of pages) {
         const page = JSON.parse(projection);
         if (page.category === 'activity') rows.push({ ...row, ...page });
       }
     }
+    const needMetaEval = Boolean(opts.withMeta || opts.surfaceOnly || opts.excludeArchived);
+    const refSec = needMetaEval ? resolveWorldRefSec(c.personaId) : 0;
+    const latestVersion = needMetaEval ? (rows[0]?.version ?? null) : null;
     const results = [];
     const state = { topics: new Set(), actorAssertion: undefined, pubKey: publicMemoryKey(c.permissionVersion) };
     const stimuliTokens = Array.isArray(opts.tokens) ? opts.tokens : null;
     for (const row of rows) {
       const d = row.description;
+      let stimuliMatchScore = 0;
       if (stimuliTokens) {
-        if (stimuliTokens.length > 0 && scoreStimuliMatch(d, stimuliTokens) === 0) continue;
+        stimuliMatchScore = scoreStimuliMatch(d, stimuliTokens);
+        if (stimuliTokens.length > 0 && stimuliMatchScore === 0) continue;
       } else if (query && !matchesRecallQuery(d, query)) continue;
+      let liveReach = 'vivid';
+      let retention = 1.0;
+      if (needMetaEval) {
+        liveReach = effectiveReachability(row, refSec, latestVersion);
+        if (opts.surfaceOnly && liveReach !== 'vivid') continue;
+        if (opts.excludeArchived && liveReach === 'archived') continue;
+        retention = retentionOf(row, refSec);
+      }
       const item = buildHistoryFragment(params, row, query, opts, state);
       if (opts.withMeta) {
-        results.push({ fragment: item, eventId: row.eventId, permissionVersion: c.permissionVersion, session: key, kind: 'history' });
+        results.push({
+          fragment: item,
+          eventId: row.eventId,
+          permissionVersion: c.permissionVersion,
+          session: key,
+          kind: 'history',
+          reachability: liveReach,
+          retention,
+          importance: row.importance ?? 0.5,
+          stimuliMatchScore,
+          bm25Rel: 0,
+        });
       } else {
         results.push(item);
       }
@@ -2472,7 +2707,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   function emerge(c, stimuliText = '', opts = {}) {
     const emptyPersonaCognitions = () => ({ aliases: [], preferencesAndTraits: [], relationships: [], wishes: [], facts: [] });
     if (!readable(c, 'context')) {
-      return { selfCognitions: [], personaCognitions: emptyPersonaCognitions(), relevantMemories: [], recentLife: [] };
+      return { selfCognitions: [], personaCognitions: emptyPersonaCognitions(), workingMemory: [], relevantMemories: [], recentLife: [] };
     }
     const pub = isPublicContext(c, opts);
     const tokens = tokenizeStimuli(stimuliText);
@@ -2540,6 +2775,39 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const relevantHits = [];
       const currentKey = session(c);
       const pubKey = publicMemoryKey(c.permissionVersion);
+      const refSec = resolveWorldRefSec(c.personaId);
+
+      // L1 workingMemory: <= 48h (172800s), max 8 items (current session non-lifeOnly + personal physical lifeOnly)
+      const wmScopes = [];
+      if (pub) {
+        wmScopes.push({ key: pubKey, lifeOnly: false });
+        if (pubKey !== '') wmScopes.push({ key: '', lifeOnly: true });
+      } else if (currentKey === '') {
+        wmScopes.push({ key: '', lifeOnly: false });
+      } else if (currentKey !== null) {
+        wmScopes.push({ key: currentKey, lifeOnly: false });
+        wmScopes.push({ key: '', lifeOnly: true });
+      }
+      const wmSeen = new Set();
+      const wmCandidates = [];
+      for (const { key, lifeOnly } of wmScopes) {
+        const rows = readScope(c, key, '', 'emerge', lifeOnly, {
+          window: 16,
+          limit: 16,
+          withMeta: true,
+        });
+        for (const h of rows) {
+          const occ = h.fragment?.occurredAt ?? 0;
+          if (refSec > 0 && (refSec - occ) > 172800) continue;
+          const k = h.eventId ?? `${h.fragment.source}:${occ}:${JSON.stringify(h.fragment.description)}`;
+          if (wmSeen.has(k)) continue;
+          wmSeen.add(k);
+          wmCandidates.push(h);
+        }
+      }
+      wmCandidates.sort((a, b) => ((b.fragment.occurredAt ?? 0) - (a.fragment.occurredAt ?? 0)) || ((b.fragment.version ?? 0) - (a.fragment.version ?? 0)));
+      const workingMemory = wmCandidates.slice(0, 8).map(h => h.fragment);
+
       const emergeScopes = [];
       if (pub) {
         emergeScopes.push({ key: pubKey, lifeOnly: false });
@@ -2556,25 +2824,42 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       }
       const authorizedScopes = authorizedScopesFor(c, 'context', { explicitScopes: emergeScopes });
 
-      if (tokens.length > 0) {
-        const seenEvents = new Set();
-        let archivedCount = 0;
-        const pushEmergeHit = h => {
-          const k = h.eventId ?? `${h.fragment.scope}:${h.fragment.version}:${h.fragment.occurredAt}`;
-          if (seenEvents.has(k)) return;
-          if (h.reachability === 'archived') {
-            if (archivedCount >= 2) return;
-            archivedCount++;
+      const seenEvents = new Set();
+      let vividCount = 0;
+      let fadedCount = 0;
+      let summaryCount = 0;
+      const pushEmergeHit = (h, { isAssociation = false } = {}) => {
+        const k = h.eventId ?? `${h.fragment.scope}:${h.fragment.version}:${h.fragment.occurredAt}`;
+        if (seenEvents.has(k)) return;
+        if (h.kind === 'history') {
+          if (h.reachability === 'archived') return;
+          if (h.reachability === 'faded') {
+            if (tokens.length < 2) return;
+            if (!isAssociation && !((h.bm25Rel ?? 0) >= 1.5 || (h.stimuliMatchScore ?? 0) >= 2 || (h.importance ?? 0.5) >= 0.78)) {
+              return;
+            }
+            if (fadedCount >= 2) return;
+            fadedCount++;
+            h = { ...h, fragment: { ...h.fragment, clarity: 'fuzzy' } };
+          } else {
+            if (vividCount >= 8) return;
+            vividCount++;
           }
-          seenEvents.add(k);
-          relevantHits.push(h);
-        };
+        } else if (h.kind === 'summary') {
+          if (summaryCount >= 4) return;
+          summaryCount++;
+          h = { ...h, fragment: { ...h.fragment, clarity: 'summary' } };
+        }
+        seenEvents.add(k);
+        relevantHits.push(h);
+      };
 
+      if (tokens.length > 0) {
         const ftsQuery = !isSingleCharQuery(stimuliText) ? ftsQueryFor(stimuliText, { mode: 'or' }) : '';
         if (ftsQuery && hasFtsTable()) {
           const ftsHits = ftsSearchScopes({
             c, scopes: authorizedScopes, ftsQuery, query: '', stimuliTokens: tokens,
-            limit: policy.emerge, withShareable: true, pub,
+            limit: policy.emerge, withShareable: true, pub, excludeArchived: true,
           });
           for (const h of ftsHits) pushEmergeHit(h);
         }
@@ -2587,6 +2872,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
               tokens,
               withShareable: true,
               withMeta: true,
+              excludeArchived: true,
             });
             for (const h of hits) pushEmergeHit(h);
           }
@@ -2599,9 +2885,9 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         if (relevantHits.length > 0 && relevantHits.length < 12) {
           const assoc = expandAssociations({
             c, primaryHits: relevantHits, scopes: authorizedScopes, query: '',
-            withShareable: true, limit: Math.min(4, 12 - relevantHits.length), pub,
+            withShareable: true, limit: Math.min(4, 12 - relevantHits.length), pub, excludeArchived: true,
           });
-          for (const h of assoc) pushEmergeHit(h);
+          for (const h of assoc) pushEmergeHit(h, { isAssociation: true });
         }
 
         if (typeof notesLookup === 'function') {
@@ -2639,13 +2925,14 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           limit: 5,
           withShareable: true,
           withMeta: true,
+          excludeArchived: true,
         });
-        for (const h of hits) relevantHits.push(h);
+        for (const h of hits) pushEmergeHit(h);
       }
 
       const finalRelevant = relevantHits.slice(0, 12);
       const reinforceIds = finalRelevant.filter(h => h.kind === 'history' && h.eventId).map(h => h.eventId);
-      reinforceEvents(c.personaId, reinforceIds);
+      reinforceEvents(c.personaId, reinforceIds, 'emerge');
 
       const recentLife = readScope(c, '', '', 'emerge', true, {
         window: policy.emerge,
@@ -2655,6 +2942,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       return {
         selfCognitions,
         personaCognitions,
+        workingMemory,
         relevantMemories: finalRelevant.map(h => h.fragment),
         recentLife,
       };
@@ -2752,7 +3040,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           historyHits = [...boundedHits, ...sumHits].slice(0, policy.recall);
         }
         for (const h of historyHits) {
-          collected.push(h.fragment);
+          const frag = (depth === 'deep' && h.kind === 'history' && h.reachability && h.reachability !== 'vivid')
+            ? { ...h.fragment, clarity: 'fuzzy_recalled' }
+            : h.fragment;
+          collected.push(frag);
           if (h.kind === 'history' && h.eventId) reinforceIds.push(h.eventId);
         }
         if (historyHits.some(h => h.kind === 'history')) {
@@ -2760,7 +3051,11 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             c, primaryHits: historyHits, scopes: authorizedScopes, query: q,
             withShareable: true, limit: policy.recall, pub, surfaceOnly,
           });
-          associatedMemories = assoc.map(h => h.fragment);
+          associatedMemories = assoc.map(h =>
+            (depth === 'deep' && h.kind === 'history' && h.reachability && h.reachability !== 'vivid')
+              ? { ...h.fragment, clarity: 'fuzzy_recalled' }
+              : h.fragment
+          );
           for (const h of assoc) if (h.kind === 'history' && h.eventId) reinforceIds.push(h.eventId);
         }
       }
@@ -2783,7 +3078,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       }
 
-      reinforceEvents(c.personaId, reinforceIds);
+      reinforceEvents(c.personaId, reinforceIds, 'recall');
       if (!collected.length) {
         return { status: 'unknown', mode: 'lexical', memories: [] };
       }
@@ -2957,8 +3252,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       });
 
       const insMeta = db.prepare(`INSERT OR IGNORE INTO cognition_memory_meta(
-        worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt
-      ) VALUES(?,?,?,0.5,0,NULL,'vivid',?)`);
+        worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt
+      ) VALUES(?,?,?,0.5,0,NULL,'vivid',?,0,7.0,NULL)`);
       const updMeta = db.prepare(`UPDATE cognition_memory_meta SET consolidatedAt=coalesce(consolidatedAt, ?)
         WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
       for (const eid of cleanEventIds) {

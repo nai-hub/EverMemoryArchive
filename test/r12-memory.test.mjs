@@ -785,3 +785,287 @@ test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown �
   assert.ok(town.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='preference' AND value='主人超爱喝热抹茶' AND status='active'`));
   assert.ok(town.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='wish' AND value='周末去海景露台看日出' AND status='active'`));
 });
+
+test('R12-04: 全类别连续保持度遗忘（importance=0.75 +14d->faded +30d->archived，无新事件也实时衰退，且迁移幂等）', async t => {
+  // Part A: cognition_memory_meta 旧表前向幂等迁移与 importance -> stabilityDays 回填
+  const migDir = mkdtempSync(join(tmpdir(), 'ema-r12-meta-mig-'));
+  const migFile = join(migDir, 'meta-legacy.sqlite');
+  let migTick = 1000;
+  const migStore = openStore({ file: migFile, projectId: 'mig-p', worldInstanceId: 'mig-w', clock: () => ++migTick });
+  t.after(() => {
+    migStore.close();
+    rmSync(migDir, { recursive: true, force: true });
+  });
+  migStore.db.exec(`
+    CREATE TABLE cognition_memory_meta(
+      worldInstanceId TEXT NOT NULL,
+      personaId TEXT NOT NULL,
+      eventId TEXT NOT NULL,
+      importance REAL NOT NULL DEFAULT 0.5,
+      recallCount INTEGER NOT NULL DEFAULT 0,
+      lastRecalledAt INTEGER,
+      reachability TEXT NOT NULL DEFAULT 'vivid' CHECK(reachability IN ('vivid','faded','archived')),
+      consolidatedAt INTEGER,
+      ftsIndexed INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(worldInstanceId,personaId,eventId)
+    ) STRICT;
+    INSERT INTO cognition_memory_meta VALUES('mig-w','atori','e-high',0.85,0,NULL,'vivid',NULL,1);
+    INSERT INTO cognition_memory_meta VALUES('mig-w','atori','e-mid',0.75,0,NULL,'vivid',NULL,1);
+    INSERT INTO cognition_memory_meta VALUES('mig-w','atori','e-norm',0.50,0,NULL,'vivid',NULL,1);
+    INSERT INTO cognition_memory_meta VALUES('mig-w','atori','e-low',0.25,0,NULL,'vivid',NULL,1);
+  `);
+  const migActors = runtime({ ...migStore, projectId: 'mig-p', worldInstanceId: 'mig-w' });
+  migActors.register({ personaId: 'atori', profile: 'base', tools: [...bionicTownTools], catalogVersion: bionicCatalogVersion });
+  cognition({ ...migStore, person: migActors.person });
+  const metaRows = migStore.db.prepare(`SELECT eventId, stabilityDays, lastRecalledWorldAt FROM cognition_memory_meta ORDER BY importance DESC`).all();
+  assert.deepEqual(metaRows.map(r => [r.eventId, r.stabilityDays, r.lastRecalledWorldAt]), [
+    ['e-high', 30.0, null],
+    ['e-mid', 14.0, null],
+    ['e-norm', 7.0, null],
+    ['e-low', 2.0, null],
+  ]);
+  // 修改其中一条 stabilityDays 后复跑 setup()，验证幂等且不覆盖已强化行
+  migStore.db.prepare(`UPDATE cognition_memory_meta SET stabilityDays=22.5 WHERE eventId='e-mid'`).run();
+  cognition({ ...migStore, person: migActors.person });
+  assert.equal(migStore.db.prepare(`SELECT stabilityDays FROM cognition_memory_meta WHERE eventId='e-mid'`).get().stabilityDays, 22.5);
+
+  // Part B: R12-04 连续保持度衰退（无新事件写入也实时反映，彻底解除 <0.45 死锁）
+  const f = r12Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-decay', 1));
+  const t0 = 10000;
+  core.advance(t0);
+
+  const chatRes = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-decay', sessionId: privKey, bindingVersion: 1,
+    seq: 1, speaker: '主人', text: '旧天文台的星图坐标藏在二楼木箱里', selfSpoken: false, occurredAt: t0, extract: false,
+  });
+  // 同时写入一条高重要度睡眠巩固里程碑记忆，验证 >=0.85 且 consolidatedAt!=null 时受 45 天半衰期保护
+  const milestoneRes = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-decay', sessionId: privKey, bindingVersion: 1,
+    seq: 2, speaker: '主人', text: '一起在雪夜仰望极光', selfSpoken: false, occurredAt: t0, extract: false,
+  });
+  db.prepare(`UPDATE cognition_memory_meta SET importance=0.85, stabilityDays=30.0, consolidatedAt=? WHERE eventId=?`)
+    .run(t0 + 60, milestoneRes.eventId);
+
+  const initMeta = db.prepare(`SELECT importance, stabilityDays, reachability FROM cognition_memory_meta WHERE eventId=?`).get(chatRes.eventId);
+  assert.equal(initMeta.importance, 0.75);
+  assert.equal(initMeta.stabilityDays, 14.0);
+  assert.equal(initMeta.reachability, 'vivid');
+
+  const ctx = {
+    worldInstanceId: 'r12-world', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    sessionId: privKey, bindingVersion: 1, chatV4: true, bionicMemory: true,
+    turnId: 'turn-r1204', leaseId: 'lease-r1204',
+  };
+
+  // +14 天：exp(-14/14)=0.368 -> faded（不写入任何新事件）
+  core.advance(t0 + 14 * 86400);
+  assert.equal(core.cognition.recall(ctx, { query: '星图坐标', depth: 'surface' }).status, 'unknown');
+  assert.equal(core.cognition.emerge(ctx, '木箱').relevantMemories.some(m => m.description?.text?.includes('星图坐标')), false);
+
+  // +30 天：exp(-30/14)=0.117 < 0.12 -> archived（仍无新事件写入）
+  core.advance(t0 + 30 * 86400);
+  assert.equal(core.cognition.recall(ctx, { query: '星图坐标', depth: 'surface' }).status, 'unknown');
+  assert.equal(core.cognition.emerge(ctx, '旧天文台 星图坐标 木箱').relevantMemories.some(m => m.description?.text?.includes('星图坐标')), false);
+
+  // 里程碑记忆（importance=0.85, consolidatedAt!=null -> stability>=45d）在 +30 天仍 vivid：exp(-30/45)=0.513>=0.40
+  const milestoneSurf = core.cognition.recall(ctx, { query: '仰望极光', depth: 'surface' });
+  assert.equal(milestoneSurf.status, 'recalled');
+  assert.equal(milestoneSurf.memories[0].clarity, undefined);
+
+  // 写入一条新事件触发 applyDecay 落盘，验证 importance=0.75 行持久推进为 archived，cognition_history 原行零删改
+  const histCountBefore = db.prepare(`SELECT count(*) n FROM cognition_history WHERE personaId='atori'`).get().n;
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-decay', sessionId: privKey, bindingVersion: 1,
+    seq: 3, speaker: '主人', text: '三十天后回来打个招呼', selfSpoken: false, occurredAt: t0 + 30 * 86400 + 10, extract: false,
+  });
+  assert.equal(db.prepare(`SELECT count(*) n FROM cognition_history WHERE personaId='atori'`).get().n, histCountBefore + 1);
+  assert.equal(db.prepare(`SELECT reachability FROM cognition_memory_meta WHERE eventId=?`).get(chatRes.eventId).reachability, 'archived');
+  assert.equal(db.prepare(`SELECT text FROM (SELECT json_extract(projection,'$.description.text') text FROM cognition_history WHERE eventId=?)`).get(chatRes.eventId).text,
+    '旧天文台的星图坐标藏在二楼木箱里');
+});
+
+test('R12-05: 6h 防刷屏间隔强化、零唤起 vs 间隔唤起对比与 recall(depth=deep) 再巩固', async t => {
+  const f = r12Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-recons', 1));
+  const t0 = 20000;
+  core.advance(t0);
+
+  // 写入两条同重要度(0.75, stabilityDays=14)记忆（间隔 > 600s 且无共用地点词，避免 1-hop 关联连带唤起）：A 零唤起，B 第 3 天间隔唤起
+  const memA = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-recons', sessionId: privKey, bindingVersion: 1,
+    seq: 1, speaker: '老友', text: '零唤起对照：蓝色玻璃风铃挂在廊檐', selfSpoken: false, occurredAt: t0, extract: false,
+  });
+  const memB = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-recons', sessionId: privKey, bindingVersion: 1,
+    seq: 2, speaker: '主人', text: '间隔唤起实验：琥珀音乐盒放在木桌', selfSpoken: false, occurredAt: t0 + 1000, extract: false,
+  });
+
+  const ctx = {
+    worldInstanceId: 'r12-world', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    sessionId: privKey, bindingVersion: 1, chatV4: true, bionicMemory: true,
+    turnId: 'turn-r1205', leaseId: 'lease-r1205',
+  };
+
+  // 第 3 天对 B 间隔唤起 1 次（emerge）-> stabilityDays 增长为 14*1.25+1 = 18.5
+  const day3 = t0 + 3 * 86400;
+  core.advance(day3);
+  const cuesB = core.cognition.emerge(ctx, '琥珀音乐盒 木桌');
+  assert.ok(cuesB.relevantMemories.some(m => m.description?.text?.includes('琥珀音乐盒')));
+  const metaB1 = db.prepare(`SELECT recallCount, stabilityDays, lastRecalledWorldAt FROM cognition_memory_meta WHERE eventId=?`).get(memB.eventId);
+  assert.equal(metaB1.recallCount, 1);
+  assert.equal(metaB1.stabilityDays, 18.5);
+  assert.equal(metaB1.lastRecalledWorldAt, day3);
+
+  // 6 小时内（+1h, +2h）连续刷屏 recall/emerge 命中 B：recallCount 递增，stabilityDays 不虚增！
+  core.advance(day3 + 3600);
+  core.cognition.recall(ctx, { query: '琥珀音乐盒', depth: 'deep' });
+  core.advance(day3 + 7200);
+  core.cognition.emerge(ctx, '琥珀音乐盒 木桌');
+  const metaBSpam = db.prepare(`SELECT recallCount, stabilityDays, lastRecalledWorldAt FROM cognition_memory_meta WHERE eventId=?`).get(memB.eventId);
+  assert.equal(metaBSpam.recallCount, 3);
+  assert.equal(metaBSpam.stabilityDays, 18.5);
+  assert.equal(metaBSpam.lastRecalledWorldAt, day3 + 7200);
+
+  // 第 14 天：A(零唤起) 已成 faded (exp(-14/14)=0.368)，B(第3天唤起过) 仍 vivid (exp(-11/18.5)=0.552>=0.40)
+  core.advance(t0 + 14 * 86400);
+  assert.equal(core.cognition.recall(ctx, { query: '蓝色玻璃风铃', depth: 'surface' }).status, 'unknown');
+  const surfB = core.cognition.recall(ctx, { query: '琥珀音乐盒', depth: 'surface' });
+  assert.equal(surfB.status, 'recalled');
+  assert.equal(surfB.memories[0].clarity, undefined);
+
+  // 第 30 天：A 进入 archived；被动 emerge 0 命中，recall(surface) 0 命中
+  const day30 = t0 + 30 * 86400;
+  core.advance(day30);
+  assert.equal(core.cognition.emerge(ctx, '蓝色玻璃风铃 廊檐 对照').relevantMemories.some(m => m.description?.text?.includes('蓝色玻璃风铃')), false);
+  assert.equal(core.cognition.recall(ctx, { query: '蓝色玻璃风铃', depth: 'surface' }).status, 'unknown');
+
+  // recall(depth='deep') 命中 archived 记忆 A 并标注 clarity:'fuzzy_recalled'，同时再巩固回 'vivid'
+  const deepA = core.cognition.recall(ctx, { query: '蓝色玻璃风铃', depth: 'deep' });
+  assert.equal(deepA.status, 'recalled');
+  const hitA = deepA.memories.find(m => m.description?.text?.includes('蓝色玻璃风铃'));
+  assert.ok(hitA);
+  assert.equal(hitA.clarity, 'fuzzy_recalled');
+
+  const metaARecons = db.prepare(`SELECT reachability, recallCount, stabilityDays, lastRecalledWorldAt FROM cognition_memory_meta WHERE eventId=?`).get(memA.eventId);
+  assert.equal(metaARecons.reachability, 'vivid');
+  assert.equal(metaARecons.recallCount, 1);
+  assert.equal(metaARecons.stabilityDays, 25.4);
+  assert.equal(metaARecons.lastRecalledWorldAt, day30);
+
+  // 再巩固后立刻 surface recall 与被动 emerge 均能命中且恢复清晰（无 clarity 标记）
+  const surfAAfter = core.cognition.recall(ctx, { query: '蓝色玻璃风铃', depth: 'surface' });
+  assert.equal(surfAAfter.status, 'recalled');
+  assert.equal(surfAAfter.memories[0].clarity, undefined);
+  const emergeAAfter = core.cognition.emerge(ctx, '蓝色玻璃风铃 廊檐');
+  const emergedA = emergeAAfter.relevantMemories.find(m => m.description?.text?.includes('蓝色玻璃风铃'));
+  assert.ok(emergedA);
+  assert.equal(emergedA.clarity, undefined);
+});
+
+test('R12-06: faded 强多线索共振偶发浮现带 clarity:fuzzy（弱单线索不浮现，最多2条）+ openTown(ema-tools/5) L1 去重与边界提示', async t => {
+  // Part A: cognition 层 faded 强多线索偶发浮现、弱单线索抑制、至多 2 条配额及 1-hop 关联配额
+  const f = r12Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-fuzzy', 1));
+  const t0 = 50 * 86400;
+  core.advance(t0);
+
+  // 写入 3 条同一天(within 600s -> 互相形成 1-hop 关联)但随后老化为 faded 的记忆，importance=0.75
+  for (let i = 1; i <= 3; i++) {
+    core.cognition.rememberChat({
+      personaId: 'atori', permissionVersion: 1, room: 'priv-fuzzy', sessionId: privKey, bindingVersion: 1,
+      seq: i, speaker: '主人', text: `潮汐秘境第${i}幕：珊瑚礁旁的蓝海贝壳`, selfSpoken: false, occurredAt: t0 + i * 10, extract: false,
+    });
+  }
+  // 写入 1 条已 archived 的同主题记忆（绝对不可进入被动 emerge）
+  const archRes = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-fuzzy', sessionId: privKey, bindingVersion: 1,
+    seq: 4, speaker: '主人', text: '尘封远古：珊瑚礁底的沉船钥匙', selfSpoken: false, occurredAt: t0 - 40 * 86400, extract: false,
+  });
+  assert.ok(archRes.eventId);
+
+  // 推进 +14 天使 seq 1..3 变为 faded，seq 4 处于 54 天前为 archived
+  core.advance(t0 + 14 * 86400);
+
+  const ctx = {
+    worldInstanceId: 'r12-world', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    sessionId: privKey, bindingVersion: 1, chatV4: true, bionicMemory: true,
+    turnId: 'turn-r1206', leaseId: 'lease-r1206',
+  };
+
+  // 1) 弱单线索（tokens.length === 1）时 faded 不浮现
+  const weakCues = core.cognition.emerge(ctx, '珊瑚');
+  assert.equal(weakCues.relevantMemories.filter(m => m.description?.text?.includes('潮汐秘境')).length, 0);
+
+  // 2) 强多线索共振时：faded 偶发浮现最多 2 条且带 clarity:'fuzzy'，archived 0 条
+  //    再写入 1 条 vivid 记忆对比（不带 clarity）
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-fuzzy', sessionId: privKey, bindingVersion: 1,
+    seq: 5, speaker: '主人', text: '今天刚捡到的珊瑚贝壳书签', selfSpoken: false, occurredAt: t0 + 14 * 86400, extract: false,
+  });
+  const strongCues = core.cognition.emerge(ctx, '潮汐秘境 珊瑚礁 蓝海贝壳 沉船钥匙 书签');
+  const fuzzyHits = strongCues.relevantMemories.filter(m => m.clarity === 'fuzzy');
+  const vividHit = strongCues.relevantMemories.find(m => m.description?.text?.includes('珊瑚贝壳书签'));
+  assert.equal(fuzzyHits.length, 2);
+  assert.ok(fuzzyHits.every(m => m.description?.text?.includes('潮汐秘境')));
+  assert.ok(vividHit);
+  assert.equal(vividHit.clarity, undefined);
+  assert.equal(strongCues.relevantMemories.some(m => m.description?.text?.includes('沉船钥匙')), false);
+
+  // Part B: openTown(ema-tools/5) 下 L1 workingMemory 48h 退出、view.memories 零重复占位、systemPrompt 边界提示且不改引导语
+  const town = townSetup(t, { bodyRule: 2, catalogVersion: bionicCatalogVersion });
+  const atoriSession = (await town.add('atori')).people[0].session;
+
+  // 1) 初始私聊写入 1 条经历（将在 48h 后退出 workingMemory）
+  await town.say(atoriSession, '两日前的旧话题：阳台风铃');
+  town.reply.push(
+    () => townTool('readChat', { limit: 5 }),
+    () => townTool('sendChat', { room: atoriSession, text: '记下旧风铃啦' }),
+    () => townSdk.assistantText('记下旧风铃啦'),
+  );
+  assert.equal(await town.pulse(false), 'completed');
+
+  // 2) 推进 > 48h（50 小时 = 180000s）后再发一条近期私聊 + 执行一次 move（48h 内）
+  town.wait(50 * 3600);
+  await town.say(atoriSession, '今天刚泡好的热乌龙茶');
+  town.reply.push(
+    () => townTool('readChat', { limit: 5 }),
+    () => townTool('observe'),
+    req => townTool('move', { destinationRef: townResult(req).destinations[0].destinationRef }),
+    () => townTool('sendChat', { room: atoriSession, text: '乌龙茶好香！' }),
+    () => townSdk.assistantText('乌龙茶好香！'),
+  );
+  assert.equal(await town.pulse(false), 'completed');
+
+  // 3) 再次触发同私聊轮次检查 systemPrompt 中的 memories 与 memoryCues.workingMemory
+  await town.say(atoriSession, '再聊聊刚才的茶');
+  town.reply.push(() => townSdk.assistantText('嗯，还在回味呢。'));
+  assert.equal(await town.pulse(false), 'completed');
+
+  const lastReq = town.requests.at(-1);
+  const snap = townData(lastReq);
+  const wm = snap.memoryCues.workingMemory;
+  assert.ok(Array.isArray(wm) && wm.length >= 2);
+  // 超 48h 旧经历已退出 L1 workingMemory
+  assert.equal(wm.some(m => JSON.stringify(m.description).includes('阳台风铃')), false);
+  // 48h 内经历存在于 workingMemory
+  assert.ok(wm.some(m => JSON.stringify(m.description).includes('热乌龙茶')));
+  assert.ok(wm.some(m => m.source === 'presence.moved'));
+
+  // view.memories 与 memoryCues.workingMemory 零重复事件占位
+  const keyOf = m => m.eventId ?? `${m.source}:${m.occurredAt}:${JSON.stringify(m.description)}`;
+  const wmKeys = new Set(wm.map(keyOf));
+  for (const m of snap.memories) {
+    assert.equal(wmKeys.has(keyOf(m)), false, `duplicate event between memories and workingMemory: ${keyOf(m)}`);
+  }
+
+  // bionic memoryCues 不重复塞入 recentLife
+  assert.equal(Object.hasOwn(snap.memoryCues, 'recentLife'), false);
+
+  // systemPrompt 含 clarity:"fuzzy" 认知边界提示且不改 "本轮最多调用 ... 按需逐一调用" 引导语
+  assert.ok(lastReq.systemPrompt.includes('带有 clarity:"fuzzy" 标记的旧事代表模糊印象，切勿编造原话细节；需要查证往事细节时请主动调用 recall。'));
+  assert.match(lastReq.systemPrompt, /本轮最多调用 8 次工具，按需逐一调用。/);
+});
