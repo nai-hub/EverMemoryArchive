@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>星渡小镇 · EMA 异世界朋友收集</title>
-  <link rel="stylesheet" href="town.css">
+  <link rel="stylesheet" href="town.css" data-workbench-base>
   <script type="module" src="town.js"></script>
 </head>
 <body>
@@ -72,16 +72,19 @@
             </div>
           </div>
           <div id="conversation">
-            <div class="thread-head row"><div><h2 id="room-title"></h2><p id="audience"></p></div>
+            <div class="thread-head">
+              <h2 id="room-title"></h2>
               <div class="thread-actions"><button id="open-growth"><svg><use href="#i-flower"/></svg>成长与记忆</button>
               <button id="review"><svg><use href="#i-clock"/></svg>回顾</button></div>
+              <p id="audience"></p>
+              <button id="mobile-world" type="button" hidden><svg><use href="#i-pin"/></svg><span id="mobile-place"></span><span id="mobile-activity"></span></button>
             </div>
             <div id="scroll" tabindex="0" aria-label="对话记录">
               <button id="earlier">加载更早消息</button>
               <div id="messages"></div>
             </div>
             <form id="composer" autocomplete="off">
-              <div id="public-tools" class="row"><select id="mention" aria-label="公开点名"></select><small>点名仍然公开，谁都可以回应</small></div>
+              <div id="public-tools" class="row"><select id="mention" aria-label="公开点名"></select><small>点名只作称呼，不指定谁回复。即时机会仍按公平顺序轮转。已读统计仅限本次即时机会，不含后来翻阅。</small></div>
               <p id="chat-hint"></p>
               <textarea id="draft" aria-label="消息正文" maxlength="500" rows="2"></textarea>
               <div class="row"><small id="length"></small><button class="primary" id="send">发送<svg><use href="#i-send"/></svg></button></div>
@@ -91,13 +94,21 @@
       </section>
       <section id="world" hidden>
         <div class="section-head row"><div><h1><i class="glyph crystal" aria-hidden="true"></i>小镇漫游</h1><p id="world-time"></p></div><button id="build" class="primary"><svg><use href="#i-add"/></svg>管理小镇</button></div>
+        <section id="kitchen-supply" class="panel" aria-label="小厨房补给">
+          <div><h2>小厨房 · 地面物资</h2>
+            <p id="kitchen-stock"></p>
+            <small id="restock-hint">食物补至 72 份，饮水补至 96 份。只补缺口，足量不变。</small>
+            <p id="restock-result" role="status"></p>
+          </div>
+          <button id="restock" type="button" class="outline" aria-describedby="restock-hint">一键补给</button>
+        </section>
         <div class="split">
           <article class="panel atlas">
             <div class="row"><div class="switch"><button id="map-tab">地图</button><button id="list-tab">实体</button></div><label class="check"><input type="checkbox" id="follow">跟随关注角色</label></div>
             <div id="map" tabindex="0" aria-label="地点连接示意图"></div><div id="entities" hidden></div>
             <p class="map-note">仅显示公开地点有光照时可见的物品，不列出随身物品和容器内的物品。</p>
           </article>
-          <article class="panel inset" id="detail"></article>
+          <article class="panel inset" id="detail" tabindex="-1" aria-label="地点详情"></article>
           <article class="panel inset"><h2><i class="glyph sun" aria-hidden="true"></i>世界事件</h2><div id="events"></div></article>
           <article class="panel inset"><h2><i class="glyph letter" aria-hidden="true"></i>可见计划</h2><div id="plans"></div></article>
         </div>
@@ -249,7 +260,7 @@
           <div class="inline actions"><button id="save-only" class="outline">仅创建</button><button id="save-person" class="primary">创建并私聊</button></div>
         </form>
         <div id="archive" class="stack">
-          <p>仅回顾你与这位朋友的私聊。新会话保留原记录，朋友的生活会继续。</p>
+          <p>同一项目的获准成员共享小镇账号，可回顾与这位朋友的私聊。新会话保留原记录，朋友的生活会继续。</p>
           <div class="row"><select id="sessions" aria-label="选择会话"></select><button class="outline" id="new-session">开始新会话</button></div>
           <button id="older-archive">加载更早记录</button><div id="history"></div>
         </div>
@@ -259,12 +270,22 @@
           <div class="fields"><label>类型<select id="kind"><option value="place">地点</option><option value="facility">公共设施</option><option value="house">住宅</option><option value="book">书籍</option><option value="food">食物</option><option value="water">饮水</option><option value="item">物品</option></select></label>
             <label>名称<input id="building-name" maxlength="32" required></label></div>
           <label><span id="target-label"></span><select id="target" required></select></label>
+          <div class="fields" id="template-fields" hidden>
+            <label>物品模板<select id="item-template"></select></label>
+            <label id="capacity-field">容量<input id="capacity" type="number" min="1" step="1"></label>
+          </div>
           <label id="region-field">所在区域（可选）<input id="region" maxlength="20"></label>
           <label id="pages-field">书页 · 每行一页，共 1–20 页，每页最多 500 字<textarea id="pages" rows="5"></textarea></label>
           <label id="portions-field">份数<input id="portions" type="number" min="1" max="100" value="1"></label>
           <label class="check"><input type="checkbox" id="texture">生成本地程序贴图 · 不调用模型，不计费</label>
           <div class="paper inline" id="build-preview"></div><button id="confirm-build" class="primary">确认建设</button>
         </form>
+        <div id="build-recovery" class="stack" hidden>
+          <p class="warning" role="status" id="recovery-note"></p>
+          <p>核对只查原回执，不会重复提交。本页签保留核对编号 24 小时，刷新后会自动核对一次。</p>
+          <button type="button" class="primary" id="check-build">核对原回执</button>
+          <button type="button" id="new-build">放弃核对，另建新项目</button>
+        </div>
         <form id="confirm" class="stack"><p id="question"></p><button id="accept" class="primary">确认</button></form>
       </div>
       <p id="sheet-error" role="alert"></p>

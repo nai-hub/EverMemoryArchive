@@ -1,4 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
+const APP_VERSION = '0.5.12';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -40,7 +41,7 @@ function stamp(seconds) {
 }
 const dollars = n => Number.isFinite(n) ? `$${n.toFixed(6)}` : '金额暂未提供';
 const labels = {
-  cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
+  running:'处理中', no_proposal:'本次未回复', cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
   place:'地点', facility:'公共设施', house:'住宅', book:'书籍', food:'食物', water:'饮水', item:'物品',
   panel:'开合装置', storage:'收纳容器', vessel:'盛水容器', solid:'物品',
   reserved:'已预留', settled:'已结算', unknown:'待核对', accepted:'已受理', confirmed:'已确认', sleep:'睡眠', rest:'休息', metered:'已计量', expired:'已过期', checking:'检测中', needs_attention:'需人工核对', delivery_unknown:'投递结果未知', sending:'发送中', coalesced:'已合并',
@@ -51,6 +52,52 @@ const labels = {
   sleeping:'睡眠', resting:'休息', moving:'移动', released:'已释放', unavailable:'不可用', low:'低', high:'高', max:'最高',
 };
 function label(v) { const key = String(v).toLowerCase(); return Object.hasOwn(labels, key) ? labels[key] : String(v ?? '暂无记录'); }
+const activities = {
+  read:'阅读中', reading:'阅读中', rest:'休息中', resting:'休息中', sleep:'睡眠中', sleeping:'睡眠中',
+  focus:'持续观察', moving:'移动中', preparing:'准备入睡', joint_activity:'共同活动',
+};
+function activityText(actor) {
+  const title = actor?.activityLabel;
+  if (typeof title === 'string' && title.trim()) return title.trim();
+  const type = actor?.activity;
+  if (!type) return '暂无可见活动';
+  return Object.hasOwn(activities,type) ? activities[type] : '活动中';
+}
+function activityProgress(a) {
+  // Only the kernel settles elapsed seconds. A due time is not a completion.
+  if (a.activity !== 'focus' || a.stage !== 'focusing') return '';
+  const {progress,total,startedAt,expectedEndAt} = a;
+  const parts = [];
+  if (Number.isSafeInteger(progress) && Number.isSafeInteger(total) && progress >= 0 && progress < total)
+    parts.push(`已记录 ${progress}/${total} 秒`);
+  if (Number.isSafeInteger(startedAt) && Number.isSafeInteger(expectedEndAt) && expectedEndAt > startedAt)
+    parts.push(`${stamp(startedAt)} 开始`, `预计 ${stamp(expectedEndAt)} 结束`);
+  return parts.join(' · ');
+}
+const replies = {
+  waiting:'等待处理', processing:'正在处理', delivered:'回复已送达', declined:'对方选择不回复', silent:'本次未回复',
+  failed:'回复失败', unavailable:'回复暂不可用', unknown:'回复结果未知', limited:'回复受限', expired:'回复机会已过期',
+};
+const actionResults = {committed:'行动已生效', accepted:'行动已受理', rejected:'行动请求被拒绝', unknown:'行动结果未知'};
+function messageFeedback(m) {
+  if (m.sender !== null || m.external) return;
+  if (m.room === 'public') {
+    const a = m.attention;
+    if (!a || typeof a.pending !== 'boolean' || ![a.offered,a.read,a.replied,a.failed].every(n => Number.isSafeInteger(n) && n >= 0)) return;
+    return node('div','feedback attention', `本次即时机会 ${a.offered} 次 · 已读 ${a.read} 人 · 已回复 ${a.replied} 人 · 失败 ${a.failed} 次${Number.isSafeInteger(a.unknown) && a.unknown>0 ? ` · 待核对 ${a.unknown} 次` : ''}${a.pending ? ' · 尚有待处理的机会' : ''}`);
+  }
+  const f = m.feedback;
+  if (!f || typeof f.read !== 'boolean') return;
+  const reply = Object.hasOwn(replies,f.reply) ? f.reply : 'unknown';
+  const caution = ['failed','unavailable','unknown','limited','expired'].includes(reply);
+  const result = node('div','feedback',node('div',caution ? 'caution' : '',`${f.read ? '已读' : '暂无已读记录'} · ${replies[reply]}`));
+  for (const action of Array.isArray(f.actions) ? f.actions : []) {
+    const status = Object.hasOwn(actionResults,action?.status) ? action.status : 'unknown';
+    const detail = typeof action?.label === 'string' && action.label.trim();
+    result.append(node('div','action-state' + (['rejected','unknown'].includes(status) ? ' caution' : ''),detail || actionResults[status]));
+  }
+  return result;
+}
 function safePicture(src) {
   return typeof src === 'string' && /^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/]+=*$/i.test(src);
 }
@@ -79,7 +126,19 @@ function snapshot(data) {
     data.people.every(p => p.id && p.session && p.settings && Array.isArray(p.sessions) &&
       Array.isArray(p.channels) && Array.isArray(p.usage?.ledger)) && w.places.every(p => Array.isArray(p.neighbors));
 }
+// I11 returns complete snapshots, not event deltas. A seq jump alone is not a gap.
+function checkSnapshot(data, previous) {
+  if (!snapshot(data)) throw Error('snapshot');
+  const mark = data.world.watermark, before = previous?.world.watermark;
+  const empty = !data.people.length && !data.world.places.length;
+  if (data.version < previous?.version || (!empty || mark) && (
+    mark?.complete !== true || mark.version !== data.version || mark.tick !== data.world.tick ||
+    ['seq','tick','generatedAt'].some(key => !Number.isSafeInteger(mark[key]) || mark[key] < 0 || mark[key] < before?.[key]))) {
+    throw Error('stale-view');
+  }
+}
 function failure(error) {
+  if (error.message === 'stale-view') return '小镇视图已陈旧或不完整，请刷新后再试。';
   if (error.status === 422 && error.code === 'CHANNEL_PASSWORD') return '渠道管理密码错误，请重新输入。';
   if (/ADMIN|PASSWORD/.test(error.code)) return '渠道管理密码未通过验证，请检查密码和首次设置状态。';
   if (/CHANNEL|CONNECTION|OPENID|SECRET/.test(error.code)) return '渠道操作未完成，请核对平台配置、授权范围和绑定状态。';
@@ -91,6 +150,43 @@ function failure(error) {
   if (/TRAIN/.test(error.code)) return '训练草稿无效或已变化，请重新训练或取消训练。';
   if (error.status >= 400 && error.status < 500 || error.code) return '请求未被接受，请检查内容、权限和当前状态。';
   return '未能取得有效响应，请检查宿主连接。';
+}
+
+// I11: this tab keeps only an expiring lookup key, never a replayable command.
+const recoveryKey = 'ema.town.world-receipt.v1';
+const recoveryTTL = 24 * 60 * 60 * 1000;
+const hex64 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+function currentRecovery(pending, state) {
+  const age = Date.now() - pending.timestamp;
+  return hex64(pending.scope) && pending.scope === state.recoveryScope && pending.version <= state.version &&
+    Number.isSafeInteger(pending.timestamp) && age >= 0 && age < recoveryTTL;
+}
+function removeRecovery() {
+  try { sessionStorage.removeItem(recoveryKey); } catch { /* Storage may be disabled. */ }
+}
+function restoreRecovery(state) {
+  try {
+    const raw = sessionStorage.getItem(recoveryKey);
+    if (raw === null) return;
+    // A newly opened tab may inherit a copy of its opener's sessionStorage.
+    const navigation = performance.getEntriesByType('navigation')[0]?.type;
+    if (raw.length <= 512 && ['reload','back_forward'].includes(navigation)) {
+      const saved = JSON.parse(raw);
+      if (saved && Object.keys(saved).length === 6 && ['build','restock'].includes(saved.kind) &&
+          typeof saved.requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved.requestId) &&
+          hex64(saved.digest) && Number.isSafeInteger(saved.version) && saved.version >= 0 && currentRecovery(saved,state)) return saved;
+    }
+  } catch { /* Corrupt or inaccessible data must never start a lookup. */ }
+  removeRecovery();
+}
+function saveRecovery(kind, {requestId,version}, digest, scope) {
+  const pending = {kind,requestId,digest,version,timestamp:Date.now(),scope};
+  const raw = JSON.stringify(pending);
+  try {
+    sessionStorage.setItem(recoveryKey,raw);
+    if (sessionStorage.getItem(recoveryKey) === raw) return pending;
+  } catch { /* Fail before dispatch if this tab cannot retain the key. */ }
+  removeRecovery();
 }
 
 let lifetime;
@@ -117,6 +213,7 @@ async function request(signal, path, body) {
   signal.throwIfAborted();
   const status = response.status;
   if (status === 401 || status === 403) {
+    removeRecovery();
     showAccessError(status === 401
       ? '请回到 Penguin 登录，完成后再重试。'
       : '当前账号没有访问小镇的权限，请在 Penguin 确认权限后重试。');
@@ -139,7 +236,8 @@ async function enter() {
   try {
     const initial = await request(signal, 'state');
     if (signal.aborted) return;
-    if (!snapshot(initial)) throw Error('snapshot');
+    if (!hex64(initial.recoveryScope)) removeRecovery();
+    checkSnapshot(initial);
     show('loading', false);
     $('app').append($('workshop').content.cloneNode(true));
     mount(initial, signal);
@@ -161,10 +259,34 @@ function mount(state, signal) {
   const current = () => person(selected);
   const qqPrivateSessions = p => (p?.external || []).filter(s => s.scope === 'private');
   const room = () => publicChat ? 'public' : current()?.session;
+  const canReview = (p,key) => p && (key === p.session || p.sessions.some(s => s.id === key) ||
+    qqPrivateSessions(p).some(s => s.sessionId === key));
   const name = id => person(id)?.name ?? id;
   const personLabel = p => `${p.name} · ${p.id}`;
   const members = () => state.people.map(p => [p.id, personLabel(p)]);
   const roomDrafts = new Map(), preferences = new Map(), history = new Map();
+  const archives = new Map(), positions = new Map();
+  let returnFocus, pendingWorld = restoreRecovery(state), restockBusy = false;
+  function clearPending() {
+    pendingWorld = undefined;
+    removeRecovery();
+  }
+  function checkScope(data) {
+    if (data.recoveryScope === state.recoveryScope) return;
+    clearPending();
+    showAccessError('小镇或访问权限已变化，请重新进入。');
+    throw Error('scope');
+  }
+  function expirePending() {
+    if (!pendingWorld || currentRecovery(pendingWorld,state)) return false;
+    const supply = pendingWorld.kind === 'restock';
+    clearPending();
+    if (modal?.id === 'build-recovery') closeSheet();
+    if (supply) text('restock-result','');
+    controls();
+    problem('核对编号已过期，结果仍未知。请先查看小镇现状，避免重复操作。');
+    return true;
+  }
   let selected = state.people[0]?.id, publicChat = false, view = 'chat', spot, list = false;
   let writing = false, offline = false, getting = false, epoch = 0, toastTimer;
   let modal, pendingFile = 0, crop, archiveRoom, viewing = '', oldFeed = [], feedMore, feedLoading = false;
@@ -197,23 +319,43 @@ function mount(state, signal) {
     toastTimer = setTimeout(() => show('toast', false), 3200);
   }
   function choose(id, isPublic = false) {
+    if (view === 'chat' && viewing) positions.set(viewing, readingPosition($('scroll')));
+    returnFocus = undefined;
     selected = id;
     publicChat = isPublic;
     if (view === 'feed' && $('feed-filter').value) $('feed-filter').value = id;
     render();
   }
   function navigate(next) {
+    if (view === 'chat' && next !== view && viewing) positions.set(viewing, readingPosition($('scroll')));
+    if (next !== 'world' && next !== 'chat') returnFocus = undefined;
     view = next;
     for (const b of document.querySelectorAll('nav button')) {
       b.setAttribute('aria-current', b.dataset.view === view ? 'page' : 'false');
       show(b.dataset.view, b.dataset.view === view);
     }
     render();
-    window.scrollTo(0, 0);
+    $('app').querySelector('main').scrollTo(0, 0);
+    if (view === 'chat' && returnFocus) {
+      if (room() === returnFocus.room) $(returnFocus.id).focus({preventScroll:true});
+      returnFocus = undefined;
+    }
   }
   for (const b of document.querySelectorAll('nav button')) b.onclick = () => navigate(b.dataset.view);
   on('person', 'change', () => choose($('person').value));
-  click('to-world', () => { $('follow').checked = Boolean(actor()); navigate('world'); });
+  for (const id of ['to-world','mobile-world']) {
+    let fromDraft = false;
+    on(id,'pointerdown', () => { fromDraft = document.activeElement === $('draft'); });
+    click(id, event => {
+      if (!place(actor()?.placeId)) return;
+      returnFocus = {room:room(), id:event.detail && fromDraft ? 'draft' : id};
+      list = false;
+      $('follow').checked = true;
+      navigate('world');
+      $('detail').focus({preventScroll:true});
+      if (matchMedia('(max-width:760px)').matches) $('detail').scrollIntoView({block:'start'});
+    });
+  }
   click('visit-public', () => choose(selected, true));
   const downloads = new Map();
   click('export-data', async () => {
@@ -283,12 +425,18 @@ function mount(state, signal) {
       Boolean(publicChat && chat?.mention && !person(chat.mention));
     text('length', `${$('draft').value.length} / 500`);
     $('refresh').disabled = writing || getting;
-    $('town-build').disabled = $('build').disabled = !state.world.places.length;
+    const checkingStock = pendingWorld?.kind === 'restock';
+    $('town-build').disabled = $('build').disabled = !state.world.places.length || checkingStock;
+    $('restock').disabled = writing || restockBusy || (!checkingStock && (offline || !!pendingWorld || !place('kitchen')));
+    text('restock',restockBusy ? '正在补给…' : checkingStock ? '核对补给回执' : '一键补给');
     $('app').inert = writing;
     if ($('save-connection')) $('save-connection').disabled = locked;
     // A modal dialog escapes ancestor inertness.
     $('sheet').inert = writing;
-    if (modal) {
+    if (modal?.id === 'build-recovery') {
+      $('check-build').disabled = writing;
+      $('new-build').disabled = locked;
+    } else if (modal) {
       const blocked = locked || stale(modal) || Boolean(pendingFile);
       guard(modal.id, modal, modal.id === 'persona' && modal.edit ? `当前资料为 ${personLabel(current())}，称呼 ${current().address}。` : '');
       for (const b of $(modal.id).querySelectorAll('button:not([type=button]), #train, #cancel-training, #new-session')) b.disabled = blocked;
@@ -309,7 +457,8 @@ function mount(state, signal) {
     try {
       const data = await api('state');
       if (signal.aborted || revision !== epoch) return;
-      if (!snapshot(data) || data.version < state.version) throw Error('snapshot');
+      checkScope(data);
+      checkSnapshot(data,state);
       const recovery = offline;
       offline = false;
       if (manual || recovery) {
@@ -320,7 +469,7 @@ function mount(state, signal) {
     } catch (e) {
       if (signal.aborted || revision !== epoch) return;
       offline = true;
-      text('sync', '连接中断 · 上次读取版本 ' + state.version);
+      text('sync', `连接中断 · 版本 ${APP_VERSION} · 上次读取 ${stamp(state.world.tick)}`);
       if (view === 'settings' && panel === 'status') renderSettings();
       problem(`${failure(e)} 当前显示上次读取的内容，已暂停提交。`);
     } finally {
@@ -329,27 +478,56 @@ function mount(state, signal) {
   }
   async function write(path, fields, draft, done) {
     if (writing || offline || signal.aborted || stale(draft)) return;
+    const worldCommand = path === 'build' || path === 'restock';
+    if (worldCommand && pendingWorld) return;
+    let pending;
     epoch++;
     writing = true;
     problem('');
     controls();
     let reload = false;
     try {
-      const data = await api(path, {...fields, version:draft.version, requestId:crypto.randomUUID()});
-      if (signal.aborted) return;
+      const body = {...fields, version:draft.version, requestId:crypto.randomUUID()};
+      if (worldCommand) {
+        const digest = await worldDigest(path,body);
+        if (signal.aborted) return;
+        if (!hex64(state.recoveryScope)) return problem('无法核对小镇权限，未提交操作。请刷新后再试。');
+        pending = saveRecovery(path,body,digest,state.recoveryScope);
+        if (!pending) return problem('无法保存核对编号，未提交操作。请允许本页使用会话存储。');
+        pendingWorld = pending;
+      }
+      const data = await api(path, body);
+      if (signal.aborted || (worldCommand && pendingWorld !== pending)) return;
       if (path === 'train') {
         if (typeof data.training !== 'string' || typeof data.preview !== 'string' || Boolean(data.training) !== Boolean(fields.corpus)) throw Error('training');
         done(data);
       } else {
-        if (!snapshot(data) || data.version < state.version) throw Error('snapshot');
-        state = data;
-        done(data);
-        apply(data);
-        text('receipt', data.receiptId ? `回执 ${data.receiptId}` : `已提交 · 版本 ${data.version}`);
+        checkSnapshot(data,state);
+        checkScope(data);
+        if (worldCommand) {
+          if (!validWorldResult(data,pending,data.version)) throw Error('receipt');
+          clearPending();
+        }
+        apply(data,done);
+        text('receipt', data.receiptId ? `回执 ${data.receiptId}` : '已提交');
       }
     } catch (e) {
       if (signal.aborted) return;
       reload = e.conflict || !e.status || e.status >= 500 || (e.status === 200 && !e.code);
+      if (worldCommand) {
+        if (pendingWorld !== pending) return;
+        if (!pending) {
+          reload = false;
+          return problem('无法核对请求，未提交操作。');
+        }
+        if (reload && !e.conflict) {
+          if (modal) closeSheet();
+          recoverWorld();
+          return;
+        }
+        clearPending();
+      }
+      if (path === 'restock') text('restock-result',e.conflict ? '小镇已更新，本次未补给。请核对库存后再操作。' : failure(e));
       if (reload) {
         draft.uncertain = true;
         offline = true;
@@ -373,28 +551,58 @@ function mount(state, signal) {
       }
     }
   }
-  function apply(data) {
-    state = data;
-    const authorized = new Set(['public']);
-    for (const p of state.people) {
-      authorized.add(p.session);
-      qqPrivateSessions(p).forEach(s => authorized.add(s.sessionId));
-      p.sessions.forEach(s => authorized.add(s.id));
+  // Autonomous movement, darkness or a newly hidden object can narrow a
+  // result's audience without changing the owner command version.
+  function actionScope(snapshot,key) {
+    const id = snapshot.people.find(p => p.session === key)?.id;
+    if (!id) return;
+    const {actors,places,items} = snapshot.world;
+    const actor = actors.find(a => a.id === id);
+    const site = actor?.placeId;
+    return JSON.stringify([site,actor?.activity === 'joint_activity',places.filter(p => p.light).map(p => p.id),
+      items.filter(o => o.placeId === site && ['panel','storage'].includes(o.kind)).map(o => [o.id,o.name])]);
+  }
+  function apply(data,done) {
+    for (const pages of [history,archives]) for (const [key,cache] of pages) {
+      if (actionScope(state,key) === actionScope(data,key)) continue;
+      // Preserve authorized text and the scroll anchor. Replacing the cache
+      // also prevents a pending page from restoring a withdrawn result.
+      const messages = cache.messages.map(m => m.feedback?.actions?.length ?
+        {...m,feedback:{...m.feedback,actions:[]}} : m);
+      pages.set(key,{...cache,messages,loading:false});
     }
-    for (const key of history.keys()) if (!authorized.has(key)) history.delete(key);
-    for (const key of roomDrafts.keys()) if (key !== 'public' && !state.people.some(p => p.session === key)) roomDrafts.delete(key);
+    state = data;
+    done?.(data);
+    // Authorization changes bump the town version. A late page must never revive old feedback.
+    const live = new Set(['public', ...state.people.map(p => p.session)]);
+    for (const [key,cache] of history) if (!live.has(key) || cache.version !== state.version) history.delete(key);
+    for (const key of positions.keys()) if (!live.has(key)) positions.delete(key);
+    for (const key of roomDrafts.keys()) if (!live.has(key)) roomDrafts.delete(key);
+    if (returnFocus && !live.has(returnFocus.room)) returnFocus = undefined;
+    if (view !== 'world' && fingerprints.has('world')) {
+      for (const id of ['map','entities','detail','events','plans']) $(id).replaceChildren();
+      for (const key of ['world','detail','camera']) fingerprints.delete(key);
+    }
+    if (view !== 'settings') $('identity').replaceChildren();
+    if (viewing && (!live.has(viewing) || view !== 'chat')) {
+      $('messages').replaceChildren();
+      fingerprints.delete('messages');
+      if (!live.has(viewing)) { viewing = ''; $('draft').value = ''; }
+    }
     for (const key of preferences.keys()) if (!person(key)) preferences.delete(key);
-    if (modal && ((modal.owner && !person(modal.owner)) || (archiveRoom && !authorized.has(archiveRoom)))) closeSheet();
+    if ((modal?.owner && !person(modal.owner)) || (archiveRoom && !canReview(current(),archiveRoom))) closeSheet();
     if (!current()) selected = state.people[0]?.id;
+    if (archiveRoom && archives.get(archiveRoom)?.version !== state.version) loadHistory(archiveRoom,true,true);
     render();
   }
   function render() {
     options('person', selected ? members() : [['','暂无角色']], selected || '');
     $('person').disabled = !selected;
-    text('sync', `工坊视图 · ${offline ? '连接中断' : '版本 ' + state.version} · ${stamp(state.world.tick)}`);
+    text('sync', `工坊视图 · ${offline ? '连接中断 · ' : ''}版本 ${APP_VERSION} · ${stamp(state.world.tick)}`);
     const p = current(), s = p?.settings;
     text('chat-hint', publicChat || !s ? '' : modelWarning(s) || `私聊上下文将发送给 Penguin · ${s.chatModel}`);
     if (view === 'chat') renderChat();
+    else renderSummary();
     if (view === 'world') renderWorld();
     if (view === 'feed') renderFeed();
     if (!activePanel('growth')) clearGrowth();
@@ -402,7 +610,7 @@ function mount(state, signal) {
     if (!activePanel('channels')) clearChannels();
     if (view === 'settings') renderSettings();
     if (modal?.id === 'construction') updateBuild();
-    if (modal?.id === 'archive') sessionOptions();
+    if (modal?.id === 'archive') { sessionOptions(); renderMessages(archiveRoom,true); }
     controls();
   }
   function openSheet(id, title, values = {}) {
@@ -421,7 +629,10 @@ function mount(state, signal) {
     pendingFile = 0;
     if (modal) $(modal.id).reset?.();
     modal = archiveRoom = crop = undefined;
+    archives.clear();
+    fingerprints.delete('history');
     $('history').replaceChildren();
+    $('sessions').replaceChildren();
     $('portrait').replaceChildren();
     text('preview', '');
     text('sheet-error', '');
@@ -429,7 +640,10 @@ function mount(state, signal) {
   click('close', closeSheet);
   on('sheet', 'cancel', e => { e.preventDefault(); if (!writing) closeSheet(); });
   click('refresh', () => refresh(true));
-  const timer = setInterval(() => refresh(), 5000);
+  const timer = setInterval(() => {
+    if (!writing) expirePending();
+    refresh();
+  }, 5000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); }, {signal});
   signal.addEventListener('abort', () => {
     clearInterval(timer);
@@ -440,11 +654,12 @@ function mount(state, signal) {
     }
     downloads.clear();
     crop?.bitmap.close();
+    pendingWorld = undefined;
     state = modal = crop = selected = spot = archiveRoom = viewing = undefined;
     pendingFile = 0;
     oldFeed = [];
     clearChannels(); clearGrowth(); clearLedger();
-    history.clear(); preferences.clear(); roomDrafts.clear();
+    history.clear(); archives.clear(); positions.clear(); preferences.clear(); roomDrafts.clear();
   });
 
   // Keep focused controls and scroll positions intact across identical projections.
@@ -456,8 +671,26 @@ function mount(state, signal) {
     return true;
   }
   signal.addEventListener('abort', () => fingerprints.clear());
+  function renderSummary() {
+    const p = current();
+    const a = actor(), site = place(a?.placeId), activity = activityText(a);
+    const location = site?.name || '暂无可见位置';
+    $('to-world').disabled = $('mobile-world').disabled = !site;
+    text('mobile-place',location);
+    text('mobile-activity',activity);
+    $('mobile-world').setAttribute('aria-label',`${site ? '查看地点' : ''}${location} · ${activity}`);
+    show('mobile-world', !publicChat && p);
+    $('glance').replaceChildren(node('h2','',p?.name || '共享世界'),
+      node('p','inline',icon('pin'),location),
+      node('p','inline',icon('clock'),stamp(state.world.tick)),
+      node('div','paper', activity),
+      node('p','', `${state.world.places.length} 处地点　${state.world.items.length} 件可见物品`));
+  }
   function renderChat() {
     const p = current(), key = room();
+    if (key && viewing === key && !positions.has(key) && changed('chat-layout',[actor(),publicChat,p?.name])) {
+      positions.set(key,readingPosition($('scroll')));
+    }
     show('welcome', !key);
     show('conversation', key);
     text('count', `${state.people.length} 位朋友`);
@@ -472,20 +705,20 @@ function mount(state, signal) {
         return b;
       }));
     }
-    const a = actor();
-    $('glance').replaceChildren(node('h2','',p?.name || '共享世界'),
-      node('p','inline',icon('pin'),place(a?.placeId)?.name || '暂无可见位置'),
-      node('p','inline',icon('clock'),stamp(state.world.tick)),
-      node('div','paper', a?.activity ? `当前活动 · ${label(a.activity)}` : '暂无可见活动'),
-      node('p','', `${state.world.places.length} 处地点　${state.world.items.length} 件可见物品`));
-    if (!key) return;
+    renderSummary();
+    if (!key) {
+      text('room-title',''); text('audience','');
+      $('messages').replaceChildren();
+      fingerprints.delete('messages');
+      return;
+    }
     const draft = roomDrafts.get(key);
     if (viewing !== key) {
       $('draft').value = draft?.text || '';
       $('composer-conflict')?.remove();
     }
-    text('room-title',publicChat ? '公开聊天室' : p.name);
-    text('audience', publicChat ? '本世界所有人可见 · 新成员也可查看历史' : `私聊 · 仅你与 ${personLabel(p)} 可见`);
+    text('room-title',publicChat ? '公开聊天室' : personLabel(p));
+    text('audience', publicChat ? '本世界所有人可见，新成员也可查看历史。可见不等于已读。' : '私聊对其他角色不可见。同一项目的获准成员共享小镇账号，可查看私聊。');
     show('review', !publicChat); show('open-growth', !publicChat);
     show('public-tools', publicChat);
     options('mention', [['','不点名'],...members().map(([v,t]) => [v,`@ ${t}`])], publicChat ? draft?.mention || '' : '');
@@ -501,24 +734,44 @@ function mount(state, signal) {
     const content = node('div','bubble');
     if (m.room === 'public' && m.mention) content.append(node('strong','',`@${name(m.mention)} · ${m.mention} `));
     content.append(m.text);
-    line.append(node('div','',node('small','',`${who} · ${stamp(m.at)}${m.status ? ' · ' + label(m.status) : ''}`),content));
+    const feedback = messageFeedback(m);
+    const legacy = String(m.status).toLowerCase();
+    const messageStatus = legacy === 'confirmed' ? (mine && !m.external ? '消息已发送' : '消息已收录') :
+      Object.hasOwn(labels,legacy) ? label(legacy) : '状态未知';
+    const status = !feedback && m.status ? ` · ${messageStatus}` : '';
+    const body = node('div','',node('small','',`${who} · ${stamp(m.at)}${status}`),content);
+    if (feedback) body.append(feedback);
+    line.dataset.seq = m.seq;
+    line.append(body);
     return line;
   }
+  // A receipt above the viewport can change height without a new message or town revision.
+  function readingPosition(scroll) {
+    const top = scroll.scrollTop;
+    if (scroll.scrollHeight - top - scroll.clientHeight < 40) return {top, bottom:true};
+    const start = scroll.getBoundingClientRect().top;
+    const first = [...scroll.querySelectorAll('.message')].find(el => el.getBoundingClientRect().bottom > start);
+    return {top, seq:first?.dataset.seq, offset:first && first.getBoundingClientRect().top - start};
+  }
   function renderMessages(key, archive, reset = false, prepend = false) {
-    const cache = history.get(key);
+    const cache = (archive ? archives : history).get(key);
     const items = merge(cache?.messages || [], state.messages.filter(m => m.room === key));
     const id = archive ? 'history' : 'messages', earlier = archive ? 'older-archive' : 'earlier';
     const scroll = archive ? $('sheet').querySelector('.sheet-body') : $('scroll');
-    const bottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 70;
-    const old = scroll.scrollHeight, top = scroll.scrollTop;
+    const saved = !archive && positions.get(key);
+    const redraw = changed(id,[key,items,members(),cache?.loading,cache?.more]) || reset;
+    if (!redraw && !saved) return;
+    if (!archive) positions.delete(key);
+    const pos = saved || (!reset && readingPosition(scroll));
+    const height = scroll.scrollHeight;
     show(earlier, cache?.more ?? (items.length >= 80));
     $(earlier).disabled = Boolean(cache?.loading);
-    if (changed(id,[key,items,members()]) || reset) {
-      rows(id, items.map(bubble), cache?.loading ? '正在读取…' : archive ? '这段会话还没有记录。' : '还没有消息，写下第一句问候吧。');
-      if (prepend) scroll.scrollTop = top + scroll.scrollHeight - old;
-      else if (!archive && (reset || bottom)) scroll.scrollTop = scroll.scrollHeight;
-      else if (archive && reset) scroll.scrollTop = 0;
-    }
+    if (redraw) rows(id, items.map(bubble), cache?.loading ? '正在读取…' : archive ? '这段会话还没有记录。' : '还没有消息，写下第一句问候吧。');
+    const anchor = pos?.seq && [...$(id).children].find(el => el.dataset.seq === pos.seq);
+    if (anchor) scroll.scrollTop += anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - pos.offset;
+    else if (prepend && pos) scroll.scrollTop = pos.top + scroll.scrollHeight - height;
+    else if (!archive && (!pos || pos.bottom)) scroll.scrollTop = scroll.scrollHeight;
+    else scroll.scrollTop = pos?.top || 0;
   }
   function editMessage() {
     const key = room(), draft = roomDrafts.get(key) || {version:state.version};
@@ -541,6 +794,7 @@ function mount(state, signal) {
     const key = room(), draft = roomDrafts.get(key);
     write('message', {room:key, text:draft.text.trim(), mention:publicChat ? draft.mention || null : null}, draft, () => {
       roomDrafts.delete(key);
+      positions.delete(key);
       viewing = '';
     });
   });
@@ -553,20 +807,22 @@ function mount(state, signal) {
   async function loadHistory(key, archive, reset = false) {
     const p = current();
     const external = archive && qqPrivateSessions(p).some(s => s.sessionId === key);
-    if (archive && !external && key !== p?.session && !p?.sessions.some(s => s.id === key)) return;
-    const existing = history.get(key);
+    if (archive && !canReview(p,key)) return;
+    const pages = archive ? archives : history;
+    if (archive && reset) pages.clear();
+    const existing = pages.get(key);
     if (!reset && existing?.loading) return;
-    const cache = reset || !existing ? {messages:[], more:true} : existing;
+    const cache = reset || !existing ? {messages:[], more:true, version:state.version} : existing;
     const before = reset ? 0 : cache.messages[0]?.seq ?? state.messages.find(m => m.room === key)?.seq ?? 0;
     cache.loading = true;
-    history.set(key, cache);
-    const active = () => !signal.aborted && history.get(key) === cache && (archive ? archiveRoom === key : view === 'chat' && room() === key);
+    pages.set(key, cache);
+    const active = () => !signal.aborted && pages.get(key) === cache && (archive ? archiveRoom === key : view === 'chat' && room() === key);
     renderMessages(key, archive, reset);
     try {
       const owner=selected;
       const data = external ? await api('external',{id:owner,sessionId:key}) : await api('history', {room:key, before});
       if (external) data.messages=data.messages.map((m,i)=>({...m,room:key,seq:i+1,external:true,sender:m.direction==='in'?null:owner}));
-      if (signal.aborted || history.get(key) !== cache) return;
+      if (signal.aborted || pages.get(key) !== cache) return;
       if (!Array.isArray(data.messages) || data.messages.some(m => m.room !== key)) throw Error('history');
       cache.messages = merge(data.messages, cache.messages);
       cache.more = Boolean(data.more);
@@ -837,6 +1093,9 @@ function mount(state, signal) {
     renderWorld();
     if (matchMedia('(max-width:760px)').matches) $('detail').scrollIntoView({block:'nearest'});
   }
+  function actorSummary(a) {
+    return `${name(a.id)}（${activityText(a)}）`;
+  }
   function mapGraph(places) {
     const graph = node('div','graph');
     const cols = Math.min(4, Math.max(1, Math.ceil(Math.sqrt(places.length))));
@@ -860,32 +1119,48 @@ function mount(state, signal) {
       mark.style.left = x+'px'; mark.style.top = y+'px';
       mark.append(node('span','',p.name));
       const visitors = state.world.actors.filter(a => a.placeId === p.id);
-      if (visitors.length) mark.append(node('small','',visitors.map(a => name(a.id)).join('、')));
+      if (visitors.length) mark.append(node('small','',visitors.map(actorSummary).join('、')));
       mark.setAttribute('aria-pressed',spot === p.id);
       graph.append(mark);
     }
     $('map').replaceChildren(graph);
   }
   function itemState(item) {
-    if (typeof item.opened === 'boolean') return item.opened ? '已打开' : '已关闭';
-    if (item.portions != null) return item.capacity != null
-      ? `水量 ${item.portions}/${item.capacity} 份` : `${item.portions} 份`;
-    return '';
+    const parts = [];
+    if (typeof item.opened === 'boolean') parts.push(item.opened ? '已打开' : '已关闭');
+    if (item.transparent === true) parts.push('透明');
+    if (item.portions != null) parts.push(item.capacity != null
+      ? `水量 ${item.portions}/${item.capacity} 份` : `${item.portions} 份`);
+    if (typeof item.hydrated === 'boolean') {
+      parts.push(item.hydrated ? '已浇水' : '未浇水');
+      if (Number.isSafeInteger(item.waterUnits)) parts.push(`水量 ${item.waterUnits} 份`);
+    } else if (Number.isSafeInteger(item.occupied) && Number.isSafeInteger(item.capacity)) {
+      parts.push(`已占用 ${item.occupied}/${item.capacity}`);
+    }
+    return parts.join(' · ');
   }
   function renderWorld() {
     const {tick,places,actors,items,events,plans} = state.world;
+    const kitchen = place('kitchen');
+    const stock = {food:0,water:0};
+    for (const item of items) {
+      if (item.placeId === 'kitchen' && Object.hasOwn(stock,item.kind) && Number.isSafeInteger(item.portions) && item.portions > 0)
+        stock[item.kind] += item.portions;
+    }
+    text('kitchen-stock',kitchen?.light === true ? `当前可见：食物 ${stock.food} 份 · 饮水 ${stock.water} 份` : '暂时看不到地面库存');
     const before = spot;
-    if ($('follow').checked && actor()) spot = actor().placeId;
-    if (!place(spot)) spot = places[0]?.id;
+    const followed = place(actor()?.placeId);
+    if ($('follow').checked) spot = followed?.id;
+    else if (!place(spot)) spot = places[0]?.id;
     const p = place(spot);
     text('world-time', `世界视图 · ${stamp(tick)} · ${places.length} 处地点`);
-    $('follow').disabled = !actor();
+    $('follow').disabled = !followed && !$('follow').checked;
     for (const [id,visible] of [['map',!list],['list',list]]) {
       show(id === 'map' ? 'map' : 'entities', visible);
       $(id+'-tab').setAttribute('aria-pressed',visible);
     }
     if (changed('world',[places, actors, items, members()])) {
-      if (p) mapGraph(places);
+      if (places.length) mapGraph(places);
       else $('map').replaceChildren(empty('还没有可见地点。'));
       const entities = [];
       for (const site of places) {
@@ -893,7 +1168,7 @@ function mount(state, signal) {
         const title = button(tile(site), () => locate(site.id));
         title.append(site.name);
         group.append(title);
-        const content = [site.region, ...actors.filter(a => a.placeId === site.id).map(a => name(a.id)),
+        const content = [site.region, ...actors.filter(a => a.placeId === site.id).map(actorSummary),
           ...items.filter(i => i.placeId === site.id).map(i => {
             const stateText = itemState(i);
             return stateText ? `${i.name}（${stateText}）` : i.name;
@@ -910,7 +1185,7 @@ function mount(state, signal) {
         $('map').scrollTop = mark.offsetTop - $('map').clientHeight/2;
       }
     });
-    if (!p) $('detail').replaceChildren(empty('选择一个地点查看详情。'));
+    if (!p) { fingerprints.delete('detail'); $('detail').replaceChildren(empty($('follow').checked ? '暂无可见位置' : '选择一个地点查看详情。')); }
     else if (changed('detail',[p,actors,items,places,members()])) {
       const detail = $('detail');
       detail.replaceChildren(node('small','eyebrow',[p.region,label(p.kind || 'place'),typeof p.light === 'boolean' && (p.light ? '有光照' : '无光照')].filter(Boolean).join(' · ')),
@@ -918,7 +1193,7 @@ function mount(state, signal) {
       const links = p.neighbors.map(place).filter(Boolean).map(q => button(q.name,() => locate(q.id),'outline'));
       detail.append(node('div','inline',...links.length ? links : ['暂无可见连接']));
       const visitors = actors.filter(a => a.placeId === spot).map(a => node('div','inline record',avatar(person(a.id)),
-        node('div','',name(a.id),node('small','',a.activity ? label(a.activity) : '暂无可见活动'))));
+        node('div','',name(a.id),node('small','',activityText(a)),node('small','activity-progress',activityProgress(a)))));
       const objects = items.filter(i => i.placeId === spot).map(i => node('div','inline record',tile(i),i.name,
         node('small','',[Object.hasOwn(labels,i.kind) ? label(i.kind) : '物品',itemState(i)].filter(Boolean).join(' · '))));
       detail.append(node('h3','','在这里的朋友'), ...visitors.length ? visitors : [empty('暂无可见角色')],
@@ -930,6 +1205,85 @@ function mount(state, signal) {
   click('map-tab', () => { list = false; renderWorld(); });
   click('list-tab', () => { list = true; renderWorld(); });
   on('follow','change',renderWorld);
+  // Mirror town.mutate's canonical digest for this owner workbench. The server
+  // still authorizes the lookup; keep only the correlation, never raw pages.
+  async function worldDigest(kind,body) {
+    const sorted = Object.fromEntries(Object.keys(body).sort().map(key => [key,body[key]]));
+    const payload = JSON.stringify(['seaside-town-1','owner',kind,sorted]);
+    const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(payload));
+    return Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2,'0')).join('');
+  }
+  function validWorldResult(data,pending,version) {
+    if (typeof data.receiptId !== 'string' || !data.receiptId || !Number.isSafeInteger(version) || version > data.version) return false;
+    if (pending.kind === 'build') return version > pending.version;
+    const {food,water} = data.restocked || {};
+    return Number.isSafeInteger(food) && food >= 0 && food <= 72 && Number.isSafeInteger(water) && water >= 0 && water <= 96 &&
+      (version > pending.version || version === pending.version && food === 0 && water === 0);
+  }
+  function restockResult({restocked:{food,water}}) {
+    text('restock-result',food || water ? `本次新增：食物 ${food} 份 · 饮水 ${water} 份` : '物资已足量，本次未新增。');
+  }
+  click('restock', async event => {
+    if (writing || restockBusy || event.detail > 1) return;
+    if (pendingWorld) return recoverWorld();
+    if (offline || !place('kitchen')) return;
+    restockBusy = true;
+    text('restock-result','');
+    try {
+      await write('restock',{}, {version:state.version},restockResult);
+    } finally {
+      restockBusy = false;
+      if (!signal.aborted) controls();
+    }
+  });
+  function recoverWorld() {
+    const supply = pendingWorld.kind === 'restock';
+    const operation = supply ? '补给' : '建设';
+    if (supply) text('restock-result','补给结果未知，请核对原回执。');
+    text('recovery-note',`${operation}结果未知。请核对原回执，不要重复${operation}。`);
+    text('new-build',supply ? '放弃核对，查看库存' : '放弃核对，另建新项目');
+    openSheet('build-recovery',`核对${operation}结果`);
+  }
+  async function checkWorld() {
+    const pending = pendingWorld;
+    if (!pending || writing || expirePending()) return;
+    writing = true;
+    epoch++;
+    controls();
+    problem('');
+    try {
+      const data = await api('receipt',{requestId:pending.requestId});
+      if (signal.aborted || pendingWorld !== pending || expirePending()) return;
+      if (Object.hasOwn(data,'recoveryScope')) checkScope(data);
+      if (data.requestId !== pending.requestId || data.found !== true || data.kind !== pending.kind ||
+          data.recoveryScope !== pending.scope || data.digest !== pending.digest || !validWorldResult(data,pending,data.committedVersion)) {
+        return problem(data.found === false ? '暂未查到回执，结果仍未知。' : '回执与原请求不符，结果仍未知。');
+      }
+      checkSnapshot(data,state);
+      clearPending();
+      closeSheet();
+      offline = false;
+      show('notice',false);
+      apply(data);
+      text('receipt',`回执 ${data.receiptId}`);
+      if (pending.kind === 'restock') restockResult(data);
+      toast(pending.kind === 'restock' ? '已核对补给回执。' : '已核对原回执，建设已提交。');
+    } catch (e) {
+      if (!signal.aborted && pendingWorld === pending) problem(`${failure(e)} 操作结果仍未知。`);
+    } finally {
+      if (!signal.aborted) { writing = false; controls(); }
+    }
+  }
+  click('check-build', checkWorld);
+  click('new-build', () => {
+    if (!pendingWorld || writing || offline) return;
+    const supply = pendingWorld.kind === 'restock';
+    clearPending();
+    closeSheet();
+    controls();
+    if (supply) text('restock-result','已停止核对，补给结果仍未知。请先查看库存。');
+    else $('build').click();
+  });
   function building() {
     const kind = $('kind').value;
     const isPlace = ['place','facility','house'].includes(kind);
@@ -937,25 +1291,39 @@ function mount(state, signal) {
     if (isPlace && $('region').value.trim()) b.region = $('region').value.trim();
     if (kind === 'book') b.pages = $('pages').value.split('\n').map(x => x.trim());
     if (['food','water'].includes(kind)) b.portions = $('portions').valueAsNumber;
-    return {b,isPlace};
+    const template = kind === 'item' && state.world.templates?.find(t => t.id === $('item-template').value);
+    if (template) {
+      b.template = template.id;
+      if (template.maxCapacity > 0) b.capacity = $('capacity').valueAsNumber;
+    }
+    return {b,isPlace,template};
   }
   function updateBuild() {
-    const {b,isPlace} = building();
+    const templates = state.world.templates || [];
+    options('item-template',[['','普通物品'], ...templates.map(t => [t.id,t.name])],$('item-template').value);
+    const {b,isPlace,template} = building();
+    show('template-fields', b.kind === 'item' && templates.length);
+    if (template) $('capacity').max = template.maxCapacity;
     options('target',state.world.places.map(p => [p.id,[p.region,p.name].filter(Boolean).join(' / ')]),b.placeId);
     text('target-label', isPlace ? '与哪个地点相连' : '放置地点');
-    for (const [id,display] of [['region',isPlace],['pages',!!b.pages],['portions',b.portions !== undefined]]) {
+    for (const [id,display] of [['region',isPlace],['pages',!!b.pages],['portions',b.portions !== undefined],['capacity',b.capacity !== undefined]]) {
       show(id+'-field', display);
       $(id).disabled = !display;
       $(id).required = display && id !== 'region';
     }
-    const detail = [b.region, label(b.kind), b.name || '未命名', b.pages && `${b.pages.length} 页`, b.portions && `${b.portions} 份`].filter(Boolean);
+    const detail = [b.region, template?.name || label(b.kind), b.name || '未命名', b.capacity && `容量 ${b.capacity}`, b.pages && `${b.pages.length} 页`, b.portions && `${b.portions} 份`].filter(Boolean);
     $('build-preview').replaceChildren(tile(b), node('div','',detail.join(' · '),node('small','',`${isPlace ? '连接' : '放在'} ${place(b.placeId)?.name || '请选择地点'}`)));
   }
   click('build', () => {
+    if (pendingWorld) return recoverWorld();
     $('construction').reset();
     openSheet('construction', '管理小镇');
     options('target',state.world.places.map(p => [p.id,p.name]),spot);
     updateBuild();
+  });
+  on('item-template','input', () => {
+    const {template} = building();
+    $('capacity').value = template?.defaultCapacity || '';
   });
   on('construction','input',updateBuild);
   document.querySelectorAll('.presets button').forEach((btn,i) => btn.onclick = () => {
@@ -965,6 +1333,7 @@ function mount(state, signal) {
     updateBuild();
   });
   submit('construction', () => {
+    if (pendingWorld || modal?.id !== 'construction') return;
     const {b,isPlace} = building();
     if (!b.name || !place(b.placeId)) return problem('请填写名称并选择地点。');
     if (b.pages && (b.pages.length > 20 || b.pages.some(page => !page || page.length > 500))) return problem('请填写 1–20 页，每页 1–500 字，不留空行。');
@@ -1012,19 +1381,22 @@ function mount(state, signal) {
       if (focus) $('role-list').scrollLeft = focus.offsetLeft - ($('role-list').clientWidth - focus.offsetWidth)/2;
     }
     text('town-stats',`${w.places.length} 处地点 · ${w.items.length} 件可见物品 · ${state.people.length} 位朋友`);
-    $('runtime').replaceChildren(stat('视图版本',String(state.version)),stat('小镇时间',stamp(w.tick)),
+    $('runtime').replaceChildren(stat('应用版本',APP_VERSION),stat('状态修订',String(state.version)),stat('小镇时间',stamp(w.tick)),
       stat('宿主',offline ? '连接中断' : state.fault ? '运行受阻' : '已连接'),stat('模型调用',offline ? '暂不可知' : state.available ? '可用' : '不可用'),
       stat('兼容模型',`${models().length} 个`),stat('用量待核对',`${state.unknown} 笔`));
     text('runtime-note',p ? modelWarning(p.settings) : '');
     show('preferences',p); show('no-person',!p);
-    if (!p) return;
+    if (!p) { $('identity').replaceChildren(); return; }
     const draft = preferences.get(selected);
     renderModels(draft || p.settings);
     if (changed('settings',[selected,draft ? 'editing' : p.settings])) {
       $('limits-conflict')?.remove();
       $('sharing').checked = (draft || p.settings).sharing;
     }
-    $('identity').replaceChildren(avatar(p),node('div','',node('h2','',p.name),node('small','',`${selected} · 称你为${p.address}${p.styleRef ? ' · 创建语料版本 '+p.styleRef : ''}`)));
+    const a = actor();
+    $('identity').replaceChildren(avatar(p),node('div','',node('h2','',p.name),
+      node('small','',`${selected} · 称你为${p.address}${p.styleRef ? ' · 创建语料版本 '+p.styleRef : ''}`),
+      node('small','',`${place(a?.placeId)?.name || '暂无可见位置'} · ${activityText(a)}`)));
     renderCosts(p);
     if (panel === 'growth') renderGrowth();
     if (panel === 'channels') renderChannels(p);
@@ -1469,5 +1841,9 @@ function mount(state, signal) {
       else if (loginStatus() === 'connecting') channelScope.awaitingCode = true;
     }
   });
-  navigate('chat');
+  navigate(pendingWorld ? 'world' : 'chat');
+  if (pendingWorld) {
+    recoverWorld();
+    checkWorld(); // One read after an authorized reload; further checks are explicit.
+  }
 }
