@@ -71,6 +71,23 @@ export function buildStimuliText(scene, chatInbox, channel, extra = null) {
         if (typeof w?.targetHint === 'string' && w.targetHint.trim()) parts.push(w.targetHint.trim());
       }
     }
+    const mc = extra.momentContext;
+    if (mc?.sharing === true && (!extra.contentRef || extra.contentRef === 'initiative')) {
+      const nowSec = scene?.observedAt ?? extra.scene?.observedAt;
+      const lastAt = mc.lastMomentAt;
+      const gapExceeded = lastAt == null
+        ? true
+        : (Number.isFinite(lastAt) && Number.isFinite(nowSec) && (nowSec - lastAt) > 43200);
+      const sceneCtx = extra.scene ?? scene;
+      const hasHighlight =
+        mc.hasRecentHighlight === true ||
+        (Array.isArray(extra.wishes) && extra.wishes.length > 0) ||
+        (Array.isArray(sceneCtx?.facilities) && sceneCtx.facilities.length > 0) ||
+        (Array.isArray(sceneCtx?.sights) && sceneCtx.sights.length > 0);
+      if (gapExceeded && hasHighlight) {
+        parts.push('生活随想 · 若有想分享的近况，可自由决定是否用 compose 与 share 发布朋友圈，也可保持沉默');
+      }
+    }
   }
   return parts.join(' ');
 }
@@ -457,7 +474,17 @@ export function openCore(options) {
         const wishes = isInit
           ? memory.cognitions(ctx).filter(r => r.kind === 'wish').sort((a, b) => (b.salience - a.salience) || (b.updatedAt - a.updatedAt)).slice(0, 4)
           : [];
-        const stimuliText = buildStimuliText(scene, chatInbox, channel, { isInitiative: isInit, life, plan, wishes });
+        const momentContext = !ctx.sessionId && ctx.contentRef === 'initiative' && typeof options.momentContext === 'function'
+          ? options.momentContext(ctx)
+          : null;
+        const stimuliText = buildStimuliText(scene, chatInbox, channel, {
+          isInitiative: isInit,
+          contentRef: ctx.contentRef,
+          life,
+          plan,
+          wishes,
+          ...(momentContext && { momentContext }),
+        });
         const unreadSenders = extractUnreadSenders(chatInbox);
         const memoryCues = memory.emerge(ctx, stimuliText, {
           isPublic: pub,
@@ -509,7 +536,17 @@ export function openCore(options) {
             const wishes = isInit
               ? (view.memoryCues?.personaCognitions?.wishes ?? memory.cognitions(c).filter(r => r.kind === 'wish').sort((a, b) => (b.salience - a.salience) || (b.updatedAt - a.updatedAt)).slice(0, 4))
               : [];
-            const stimuliText = buildStimuliText(view.scene, view.chatInbox, channel, { isInitiative: isInit, life: view.life, plan: view.plan, wishes });
+            const momentContext = !c.sessionId && c.contentRef === 'initiative' && typeof options.momentContext === 'function'
+              ? options.momentContext(c)
+              : null;
+            const stimuliText = buildStimuliText(view.scene, view.chatInbox, channel, {
+              isInitiative: isInit,
+              contentRef: c.contentRef,
+              life: view.life,
+              plan: view.plan,
+              wishes,
+              ...(momentContext && { momentContext }),
+            });
             const unreadSenders = extractUnreadSenders(view.chatInbox);
             view.memoryCues = memory.emerge(c, stimuliText, {
               isPublic: pub,

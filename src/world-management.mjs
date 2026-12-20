@@ -12,7 +12,8 @@ import { appendMaterial, validMaterialItem } from './material.mjs';
 const actorLimit = 16;
 const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'item']);
-const templates = new Set(['seat', 'planter', 'vessel', 'storage', 'panel']);
+const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'shelf', 'noteboard']);
+const templates = new Set(['seat', 'planter', 'vessel', 'storage', 'panel', 'bed', 'lamp', 'desk', 'cookware', 'shelf', 'noteboard']);
 const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const invalid = () => { throw Error('INVALID_ARGUMENT'); };
@@ -127,7 +128,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       appendMaterial(db, at, { places: [{ id,...environment }] });
     } else if (material.template) {
       if (floorCount(db, placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
-      if (material.template === 'seat' || material.template === 'planter') {
+      if (facilityTemplates.has(material.template)) {
         buildFacility(db, { id, name, placeId, template: material.template, capacity: material.capacity, source: 'I11', limit: worldLimit });
       } else {
         buildObject(db, { id, name, placeId, shape: material.template, capacity: material.capacity,

@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.5.17';
+const APP_VERSION = '0.5.18';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -39,16 +39,29 @@ function empty(s) { return node('p', 'empty', s); }
 function stamp(seconds) {
   return new Date(seconds * 1000).toLocaleString('zh-CN', {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false});
 }
+function timeOfDayLabel(seconds) {
+  if (!Number.isFinite(seconds)) return '未知时段';
+  const h = new Date(seconds * 1000).getHours();
+  if (h >= 5 && h <= 8) return '清晨';
+  if (h >= 9 && h <= 11) return '上午';
+  if (h >= 12 && h <= 13) return '中午';
+  if (h >= 14 && h <= 17) return '下午';
+  if (h >= 18 && h <= 19) return '傍晚';
+  if (h >= 20) return '夜晚';
+  return '深夜';
+}
 const dollars = n => Number.isFinite(n) ? `$${n.toFixed(6)}` : '金额暂未提供';
 const labels = {
   running:'处理中', no_proposal:'本次未回复', cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
   place:'地点', facility:'公共设施', house:'住宅', book:'书籍', food:'食物', water:'饮水', item:'物品',
   panel:'开合装置', storage:'收纳容器', vessel:'盛水容器', solid:'物品',
+  seat:'座位设施', planter:'植物盆栽', bed:'床铺', lamp:'灯具', desk:'书桌', cookware:'厨具', shelf:'书架', noteboard:'留言板',
   reserved:'已预留', settled:'已结算', unknown:'待核对', accepted:'已受理', confirmed:'已确认', sleep:'睡眠', rest:'休息', metered:'已计量', expired:'已过期', checking:'检测中', needs_attention:'需人工核对', delivery_unknown:'投递结果未知', sending:'发送中', coalesced:'已合并',
   delivered:'已送达', refused:'已拒绝', rejected:'已拒绝', failed:'失败', pending:'待处理', queued:'已排队',
   sent:'已发送', received:'已接收', silent:'本次未回复', replied:'已回复', posted:'已发布', published:'已发布',
   connected:'已连接', disconnected:'未连接', connecting:'连接中', cancelled:'已取消', canceled:'已取消',
-  planned:'已排入', active:'进行中', completed:'已完成', blocked:'受阻', reading:'阅读', read:'阅读',
+  planned:'已排入', active:'进行中', completed:'已完成', blocked:'受阻', wish:'公开心愿', intention:'活跃意愿',
+  reading:'阅读', read:'阅读',
   sleeping:'睡眠', resting:'休息', moving:'移动', released:'已释放', unavailable:'不可用', low:'低', high:'高', max:'最高',
 };
 function label(v) { const key = String(v).toLowerCase(); return Object.hasOwn(labels, key) ? labels[key] : String(v ?? '暂无记录'); }
@@ -62,6 +75,15 @@ function activityText(actor) {
   const type = actor?.activity;
   if (!type) return '暂无可见活动';
   return Object.hasOwn(activities,type) ? activities[type] : '活动中';
+}
+function actorActivityDetail(actor) {
+  const base = activityText(actor);
+  const using = typeof actor?.using === 'string' && actor.using.trim() ? actor.using.trim() : '';
+  if (!using) return base;
+  if (!actor?.activity && !(typeof actor?.activityLabel === 'string' && actor.activityLabel.trim())) {
+    return `正在使用：${using}`;
+  }
+  return `${base} · ${using}`;
 }
 function activityProgress(a) {
   // Only the kernel settles elapsed seconds. A due time is not a completion.
@@ -591,7 +613,7 @@ function mount(state, signal) {
     for (const key of roomDrafts.keys()) if (!live.has(key)) roomDrafts.delete(key);
     if (returnFocus && !live.has(returnFocus.room)) returnFocus = undefined;
     if (view !== 'world' && fingerprints.has('world')) {
-      for (const id of ['map','entities','detail','events','plans']) $(id).replaceChildren();
+      for (const id of ['world-eco','map','entities','detail','events','plans']) $(id).replaceChildren();
       for (const key of ['world','detail','camera']) fingerprints.delete(key);
     }
     if (view !== 'settings') $('identity').replaceChildren();
@@ -1384,7 +1406,7 @@ function mount(state, signal) {
     if (matchMedia('(max-width:760px)').matches) $('detail').scrollIntoView({block:'nearest'});
   }
   function actorSummary(a) {
-    return `${name(a.id)}（${activityText(a)}）`;
+    return `${name(a.id)}（${actorActivityDetail(a)}）`;
   }
   function mapGraph(places) {
     const graph = node('div','graph');
@@ -1421,13 +1443,32 @@ function mount(state, signal) {
     if (item.transparent === true) parts.push('透明');
     if (item.portions != null) parts.push(item.capacity != null
       ? `水量 ${item.portions}/${item.capacity} 份` : `${item.portions} 份`);
-    if (typeof item.hydrated === 'boolean') {
+    if (item.state && typeof item.state.lit === 'boolean') {
+      parts.push(item.state.lit ? '已开灯' : '已关灯');
+    } else if (typeof item.hydrated === 'boolean') {
       parts.push(item.hydrated ? '已浇水' : '未浇水');
       if (Number.isSafeInteger(item.waterUnits)) parts.push(`水量 ${item.waterUnits} 份`);
     } else if (Number.isSafeInteger(item.occupied) && Number.isSafeInteger(item.capacity)) {
-      parts.push(`已占用 ${item.occupied}/${item.capacity}`);
+      if (!item.template || ['seat','bed','desk'].includes(item.template)) {
+        parts.push(`已占用 ${item.occupied}/${item.capacity}`);
+      } else {
+        parts.push(`容量 ${item.capacity}`);
+      }
+    }
+    if (Array.isArray(item.occupants) && item.occupants.length) {
+      parts.push(`占用：${item.occupants.join('、')}`);
     }
     return parts.join(' · ');
+  }
+  const planStatusClasses = new Set(['active','wish','intention','scheduled','completed','blocked','cancelled','canceled','expired']);
+  function planRecord(e) {
+    const raw = String(e.status || '').toLowerCase();
+    const cls = planStatusClasses.has(raw) ? (raw === 'canceled' ? 'cancelled' : raw) : 'other';
+    return node('div','record plan-record',
+      node('div','plan-head',
+        node('small','',`${name(e.personaId)} · ${stamp(e.at)}`),
+        node('span',`plan-status plan-${cls}`,label(e.status))),
+      node('p','',e.text));
   }
   function renderWorld() {
     const {tick,places,actors,items,events,plans} = state.world;
@@ -1443,7 +1484,18 @@ function mount(state, signal) {
     if ($('follow').checked) spot = followed?.id;
     else if (!place(spot)) spot = places[0]?.id;
     const p = place(spot);
-    text('world-time', `世界视图 · ${stamp(tick)} · ${places.length} 处地点`);
+    const tod = timeOfDayLabel(tick);
+    const litCount = places.filter(site => site.light === true).length;
+    const facilitiesList = Array.isArray(state.world.facilities)
+      ? state.world.facilities
+      : items.filter(i => i.kind === 'facility');
+    text('world-time', `世界视图 · ${stamp(tick)}（${tod}） · ${places.length} 处地点`);
+    $('world-eco').replaceChildren(
+      node('span','eco-pill tod',`时段 · ${tod}`),
+      node('span','eco-pill lit',`有光照地点 ${litCount}/${places.length}`),
+      node('span','eco-pill actors',`活跃在场 ${actors.length} 人`),
+      node('span','eco-pill facs',`可用设施 ${facilitiesList.length} 处`),
+    );
     $('follow').disabled = !followed && !$('follow').checked;
     for (const [id,visible] of [['map',!list],['list',list]]) {
       show(id === 'map' ? 'map' : 'entities', visible);
@@ -1483,14 +1535,19 @@ function mount(state, signal) {
       const links = p.neighbors.map(place).filter(Boolean).map(q => button(q.name,() => locate(q.id),'outline'));
       detail.append(node('div','inline',...links.length ? links : ['暂无可见连接']));
       const visitors = actors.filter(a => a.placeId === spot).map(a => node('div','inline record',avatar(person(a.id)),
-        node('div','',name(a.id),node('small','',activityText(a)),node('small','activity-progress',activityProgress(a)))));
-      const objects = items.filter(i => i.placeId === spot).map(i => node('div','inline record',tile(i),i.name,
-        node('small','',[Object.hasOwn(labels,i.kind) ? label(i.kind) : '物品',itemState(i)].filter(Boolean).join(' · '))));
+        node('div','',name(a.id),node('small','',actorActivityDetail(a)),node('small','activity-progress',activityProgress(a)))));
+      const objects = items.filter(i => i.placeId === spot).map(i => {
+        const kindLabel = i.template && Object.hasOwn(labels,i.template)
+          ? label(i.template)
+          : (Object.hasOwn(labels,i.kind) ? label(i.kind) : '物品');
+        return node('div','inline record',tile(i),i.name,
+          node('small','',[kindLabel,itemState(i)].filter(Boolean).join(' · ')));
+      });
       detail.append(node('h3','','在这里的朋友'), ...visitors.length ? visitors : [empty('暂无可见角色')],
         node('h3','','物品'), ...objects.length ? objects : [empty('暂无可见物品')]);
     }
     rows('events',events.map(e => node('div','record',node('small','',stamp(e.at)),e.text)),'暂无可见事件。');
-    rows('plans',plans.map(e => node('div','record',node('small','',`${name(e.personaId)} · ${stamp(e.at)} · ${label(e.status)}`),e.text)),'暂无可见计划。');
+    rows('plans',plans.map(planRecord),'暂无可见计划。');
   }
   click('map-tab', () => { list = false; renderWorld(); });
   click('list-tab', () => { list = true; renderWorld(); });
@@ -1588,11 +1645,26 @@ function mount(state, signal) {
     }
     return {b,isPlace,template};
   }
+  const templateHints = {
+    '': '普通日常物品，可放置在地点中由朋友们自行查看或取用。',
+    seat: '供角色坐下休息或阅读，可设置 1–16 人容量。',
+    planter: '可由角色取水浇灌的盆栽植物。',
+    vessel: '可盛水、倒水或用于浇水的容器，按容量计份。',
+    storage: '可开合与存放物品的收纳容器，支持设置格位容量。',
+    panel: '可开合的透明窗或隔板，不影响通行，可形成跨室视野。',
+    bed: '供角色躺下与安睡（同地占床可加速恢复），可设 1–2 容量。',
+    lamp: '可开关房间照明；夜间熄灯后房间视野会受限。',
+    desk: '可坐下阅读或专心使用的书桌与工作台。',
+    cookware: '厨房灶具/茶壶，供角色自主进行轻烹饪与泡饮。',
+    shelf: '存放与整理书籍的公共书架。',
+    noteboard: '公开留言板，供角色张贴便条并由到场者自行查看。',
+  };
   function updateBuild() {
     const templates = state.world.templates || [];
     options('item-template',[['','普通物品'], ...templates.map(t => [t.id,t.name])],$('item-template').value);
     const {b,isPlace,template} = building();
     show('template-fields', b.kind === 'item' && templates.length);
+    text('template-hint', templateHints[template?.id ?? ''] || (template ? `${template.name} · 放入后由朋友们自行决定是否前往或使用。` : templateHints['']));
     if (template) $('capacity').max = template.maxCapacity;
     options('target',state.world.places.map(p => [p.id,[p.region,p.name].filter(Boolean).join(' / ')]),b.placeId);
     text('target-label', isPlace ? '与哪个地点相连' : '放置地点');
@@ -1900,9 +1972,15 @@ function mount(state, signal) {
       const data = await api('growth',{id,tab,before,version});
       if (signal.aborted || growth !== page) return;
       if (!Array.isArray(data.items) || (data.more && (!Number.isSafeInteger(data.next) || data.next <= 0 || data.next === before))) throw Error('growth');
-      if (tab === 'profile' && before === 0) renderGroupedCognitions(data.groupedCognitions);
+      if (tab === 'profile' && before === 0) {
+        page.hasGrouped = Boolean(data.groupedCognitions && typeof data.groupedCognitions === 'object');
+        renderGroupedCognitions(data.groupedCognitions);
+      }
       const p = current();
-      const entries = data.items.map(item => {
+      const items = tab === 'profile' && page.hasGrouped
+        ? data.items.filter(item => item.source !== '跨场景稳定认知 · 只读')
+        : data.items;
+      const entries = items.map(item => {
         const entry = node('article','record',node('strong','',item.title),node('p','',item.text),
           node('small','',[`来源 · ${item.source || '未注明'}`,item.at && stamp(item.at),item.status].filter(Boolean).join(' · ')));
         if (item.room && (p.session === item.room || p.sessions.some(s => s.id === item.room))) {
@@ -1912,7 +1990,7 @@ function mount(state, signal) {
       });
       $('growth-items').append(...entries);
       page.next = data.next;
-      text('growth-status',$('growth-items').childElementCount ? '' : '这一栏还没有可见记录。');
+      text('growth-status',$('growth-items').childElementCount || page.hasGrouped ? '' : '这一栏还没有可见记录。');
       show('more-growth',data.more);
     } catch (e) {
       if (!signal.aborted && growth === page) {

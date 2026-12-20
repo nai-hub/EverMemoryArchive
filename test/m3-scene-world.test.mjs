@@ -313,7 +313,7 @@ test('UX08 · townWorld.view projects focus activity with target safety, waterma
   f.tx(() => f.db.exec('UPDATE town_revision SET version=7'));
   const view2 = f.tx(() => f.town.view('pb', true));
   assert.equal(view2.watermark.version, 7);
-  assert.equal(view2.templates.length, 5);
+  assert.equal(view2.templates.length, 11);
 
   // Generic item attributes for facilities & plant
   const benchItem = view2.items.find(i => i.id === 'terrace-bench');

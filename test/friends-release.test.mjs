@@ -12,6 +12,7 @@ import {parseOptions,release} from '../scripts/friends-release.mjs';
 const repo=resolve(import.meta.dirname,'..');
 const soloPackage=join(repo,'dist/ema-friends-upXshy/package');
 const townPackages={
+  '0.5.17':join(repo,'dist/ema-friends-3GzGDf/package'),
   '0.5.16':join(repo,'dist/ema-friends-GFXezq/package'),
   '0.5.15':join(repo,'dist/ema-friends-sH2Y0l/package'),
   '0.5.14':join(repo,'dist/ema-friends-Fuis05/package'),
@@ -46,9 +47,9 @@ function put(file,body) {
   mkdirSync(dirname(file),{recursive:true});
   writeFileSync(file,body);
 }
-function fixture(bundle,version='0.5.17') {
-  const legacy=version!=='0.5.17', name='ema-friends';
-  const build={'0.2.0':'2026.12.18.2','0.3.1':'2026.12.18.4','0.5.17':'2026.12.20.7'}[version];
+function fixture(bundle,version='0.5.18') {
+  const legacy=version!=='0.5.18', name='ema-friends';
+  const build={'0.2.0':'2026.12.18.2','0.3.1':'2026.12.18.4','0.5.18':'2026.12.20.8'}[version];
   put(join(bundle,'package.json'),json({name:'@local/ema-friends',version}));
   put(join(bundle,'icon.svg'),'<svg/>');
   put(join(bundle,'ifaces.json'),json({hash:'a'.repeat(64),ifaces:{},types:{},modules:{Test:{name:'Test',kind:'component',requires:{},provides:{},children:[],contributes:{
@@ -56,7 +57,7 @@ function fixture(bundle,version='0.5.17') {
   }}},plugin:{modules:['Test'],replaces:[]}}));
   const code=join(bundle,'workbenches',name);
   put(join(code,'package.json'),json({name,version,penguin:{version:build,modules:[{name:'Workbench'}]}}));
-  const lib=legacy?'lib':'lib-v0517';
+  const lib=legacy?'lib':'lib-v0518';
   const engines=version==='0.2.0'?['cognition','core','delivery','gate','life-tools','material','penguin',
     'penguin-worker','planning','runtime','solo','stages','store','world']:['town','store'];
   if (!legacy) engines.push('town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
@@ -110,8 +111,11 @@ if (process.argv[2]!=='isolated') {
     const pkg=sdk.readLibraryPackage(townPackages[scenario]);
     assert.equal(pkg.version,scenario);
     await sdk.installPluginWorkbenches(root,projectId,agentId,pkg);
-    const original=tree(target),online=scenario==='0.5.16',stopped=scenario==='0.3.1';
+    const original=tree(target),online=scenario==='0.5.17',stopped=scenario==='0.3.1';
     if (online) {
+      assert.equal(pkg.workbenches[0].version,'2026.12.20.7');
+      assert.equal(sha(json(original)),'e0b89b68c4555a77b24920aec08d2c62e03ff5a79b7fdd82ac49d42132947161');
+    } else if (scenario==='0.5.16') {
       assert.equal(pkg.workbenches[0].version,'2026.12.20.6');
       assert.equal(sha(json(original)),'03ff8adabcf2768504946f037a3717164fa2f131ce0d5d3a711c1fa4095d0f87');
     } else if (scenario==='0.5.15') {
@@ -149,12 +153,12 @@ if (process.argv[2]!=='isolated') {
       assert.equal(sha(json(original)),'01f43d3463b23789c3cd825d89ea2bbe87acf2939c960041cde2a06b5923134c');
     }
     const plan=await run();
-    assert.equal(plan.from,scenario);assert.equal(plan.to,'0.5.17');
+    assert.equal(plan.from,scenario);assert.equal(plan.to,'0.5.18');
     assert.equal(plan.rollbackVersion,scenario);
     const archive=join(dirname(base),'.ema-friends-releases',plan.sha256);
     assert.equal(plan.requiresHostStopped,stopped);
     const lib=join(target,stopped?'lib':'lib-v'+scenario.replaceAll('.',''));
-    if (['0.4.2','0.5.0','0.5.1','0.5.2','0.5.3','0.5.4','0.5.5','0.5.6','0.5.7','0.5.8','0.5.9','0.5.10','0.5.11','0.5.12','0.5.13','0.5.14','0.5.15','0.5.16'].includes(scenario)) {
+    if (['0.4.2','0.5.0','0.5.1','0.5.2','0.5.3','0.5.4','0.5.5','0.5.6','0.5.7','0.5.8','0.5.9','0.5.10','0.5.11','0.5.12','0.5.13','0.5.14','0.5.15','0.5.16','0.5.17'].includes(scenario)) {
       for (const file of ['cards.mjs','cards.json']) assert.ok(existsSync(join(lib,file)));
     } else {
       put(join(lib,'cards.json'),'[]');
@@ -178,12 +182,12 @@ if (process.argv[2]!=='isolated') {
       const result=await run({apply:true,rollback,stopped,withMaintenance:async(path,fn,mode)=>{
         assert.deepEqual(mode,{online:online&&!rollback});return args.withMaintenance(path,fn);
       }});
-      assert.equal(result.from,rollback?'0.5.17':scenario);
-      assert.equal(result.to,rollback?scenario:'0.5.17');
+      assert.equal(result.from,rollback?'0.5.18':scenario);
+      assert.equal(result.to,rollback?scenario:'0.5.18');
       if (rollback) assert.deepEqual(tree(target),original);
       else {
         assert.equal(existsSync(lib),false);
-        assert.ok(existsSync(join(target,'lib-v0517','service.mjs')));
+        assert.ok(existsSync(join(target,'lib-v0518','service.mjs')));
         assert.equal(sha(json(tree(target))),plan.sha256);
         assert.deepEqual(tree(join(archive,scenario)),original);
         assert.deepEqual(JSON.parse(readFileSync(join(archive,'rollback.json'))),
@@ -257,7 +261,7 @@ if (process.argv[2]!=='isolated') {
         assert.equal(lstatSync(state).ino,inode);
         assert.equal(readFileSync(state,'utf8'),'host state');
         assert.equal((await run()).recoverStateLink,false);
-        assert.equal((await run()).from,rollback?'0.2.0':'0.5.17');
+        assert.equal((await run()).from,rollback?'0.2.0':'0.5.18');
         // Return to the starting version for the second crash in each direction.
         if (point==='before') await run({apply:true,withMaintenance,rollback:!rollback});
       }
@@ -295,7 +299,7 @@ if (process.argv[2]!=='isolated') {
     assert.equal(existsSync(join(target,'.harness')),false);
     assert.ok(tree(archive).some(([k,h])=>k.endsWith('/.harness/types.d.ts') && h===sha('generated')));
     assert.equal(existsSync(join(target,'lib')),false);
-    assert.equal(existsSync(join(target,'lib-v0517','service.mjs')),true);
+    assert.equal(existsSync(join(target,'lib-v0518','service.mjs')),true);
     assert.ok(tree(archive).some(([k,h])=>k.endsWith('/.build/nested/output') && h===sha('opaque')));
     assert.equal(lstatSync(state).ino,inode);
     assert.equal(lstatSync(state).nlink,1);
@@ -346,8 +350,8 @@ if (process.argv[2]!=='isolated') {
     assert.equal(locks,1);
     await assert.rejects(run({rollback:true}));
     const receipt=JSON.parse(readFileSync(join(target,'.plugin.json')));
-    assert.equal(receipt.pluginVersion,'0.5.17');assert.equal(receipt.version,'2026.12.20.7');
-    for (const file of ['cards.mjs','cards.json']) assert.ok(receipt.files.includes('lib-v0517/'+file));
+    assert.equal(receipt.pluginVersion,'0.5.18');assert.equal(receipt.version,'2026.12.20.8');
+    for (const file of ['cards.mjs','cards.json']) assert.ok(receipt.files.includes('lib-v0518/'+file));
     put(join(target,'lib-v050','service.mjs'),'stale');
     await assert.rejects(run(apply),/Mixed library directories/);
     assert.equal(locks,1);
@@ -371,7 +375,7 @@ if (process.argv[2]!=='isolated') {
     }
     put(manifest,savedManifest);
     for (const file of ['cards.mjs','cards.json']) {
-      const path=join(code,'lib-v0517',file),saved=readFileSync(path);
+      const path=join(code,'lib-v0518',file),saved=readFileSync(path);
       rmSync(path);
       await assert.rejects(run(apply),/Incompatible workbench/);
       put(path,'');
@@ -386,9 +390,9 @@ if (process.argv[2]!=='isolated') {
     put(join(code,'lib','extra.mjs'),'mixed');
     await assert.rejects(run(apply),/legacy lib/);
     rmSync(join(code,'lib'),{recursive:true});
-    renameSync(join(code,'lib-v0517'),join(code,'lib'));
+    renameSync(join(code,'lib-v0518'),join(code,'lib'));
     await assert.rejects(run(apply),/legacy lib/);
-    renameSync(join(code,'lib'),join(code,'lib-v0517'));
+    renameSync(join(code,'lib'),join(code,'lib-v0518'));
     mkdirSync(target,{recursive:true});
     await assert.rejects(run(apply),/Empty/);
     put(join(target,'index.ts'),'local edits');
@@ -440,7 +444,7 @@ if (process.argv[2]!=='isolated') {
       assert.deepEqual(tree(target),updated);
       await run({...apply,rollback:true});
       assert.deepEqual(tree(target),original);
-      assert.deepEqual(tree(join(history,'0.5.17')),updated);
+      assert.deepEqual(tree(join(history,'0.5.18')),updated);
       await run(apply);
       assert.deepEqual(tree(target),updated);
       put(join(history,'0.3.1','.plugin.json'),'{}');

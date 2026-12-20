@@ -4,7 +4,11 @@ import {digest,id} from './runtime.mjs';
 import {objectGrants} from './tool-catalog.mjs';
 
 const RULE=1, MAX=48, MAX_DEPTH=8;
-const TEMPLATES=new Set(['seat','planter','vessel','storage','panel']);
+const TEMPLATES=new Set(['seat','planter','vessel','storage','panel','bed','lamp','desk','cookware','shelf','noteboard']);
+export const OCCUPIABLE_TEMPLATES=new Set(['seat','bed','desk']);
+const FACILITY_AFFORDANCES={seat:['sit'],planter:['water'],bed:['lie_down','get_up'],lamp:['switch_on','switch_off'],desk:['sit','stand']};
+const defaultAffordances=t=>FACILITY_AFFORDANCES[t]??[];
+const defaultState=(t,s)=>JSON.stringify(s??(t==='lamp'?{lit:true}:{}));
 const valid=ok=>{if(!ok) throw Error('INVALID_OBJECT_RULE');};
 const ensure=result=>{if(result.changes!==1) throw Error('OBJECT_FENCE');};
 const fields=new Set(['id','name','shape','placeId','inside','holder','capacity','opened','fixed','owner','users','water','rule','transparent']);
@@ -28,8 +32,9 @@ export function ensureObjectTables(db) {
       receiptId TEXT NOT NULL,untilMs INTEGER NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS world_facilities(
       id TEXT PRIMARY KEY,name TEXT NOT NULL,placeId TEXT NOT NULL REFERENCES world_places,
-      template TEXT NOT NULL CHECK(template IN ('seat','planter','vessel','storage','panel')),
+      template TEXT NOT NULL CHECK(template IN ('seat','planter','vessel','storage','panel','bed','lamp','desk','cookware','shelf','noteboard')),
       capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 16),affordances TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT '{}',
       rule INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL DEFAULT 'seed',
       revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)) STRICT;
     CREATE TABLE IF NOT EXISTS facility_occupancy(
@@ -46,6 +51,35 @@ export function ensureObjectTables(db) {
     BEGIN DELETE FROM facility_occupancy WHERE personaId=OLD.personaId; END;`);
   const cols=new Set(db.prepare('PRAGMA table_info(world_objects)').all().map(r=>r.name));
   if(!cols.has('transparent')) db.exec('ALTER TABLE world_objects ADD COLUMN transparent INTEGER NOT NULL DEFAULT 0 CHECK(transparent IN (0,1))');
+  const wfSchema=db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='world_facilities'").get();
+  const wfCols=new Set(db.prepare('PRAGMA table_info(world_facilities)').all().map(r=>r.name));
+  if(wfSchema && (!wfSchema.sql?.includes("'bed'") || !wfCols.has('state'))) {
+    if(!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    const hasOcc=!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='facility_occupancy'").get();
+    db.exec(`DROP TABLE IF EXISTS temp.world_facilities_bak;
+      CREATE TEMP TABLE world_facilities_bak AS
+        SELECT id,name,placeId,template,capacity,affordances,${wfCols.has('state')?'state':"'{}'"} AS state,rule,source,revision
+        FROM world_facilities ORDER BY rowid ASC;`);
+    if(hasOcc) db.exec(`DROP TABLE IF EXISTS temp.facility_occupancy_bak;
+      CREATE TEMP TABLE facility_occupancy_bak AS
+        SELECT facilityId,personaId,receiptId,activityId,since FROM facility_occupancy ORDER BY rowid ASC;
+      DELETE FROM facility_occupancy;`);
+    db.exec(`DROP TABLE world_facilities;
+      CREATE TABLE world_facilities(
+        id TEXT PRIMARY KEY,name TEXT NOT NULL,placeId TEXT NOT NULL REFERENCES world_places,
+        template TEXT NOT NULL CHECK(template IN ('seat','planter','vessel','storage','panel','bed','lamp','desk','cookware','shelf','noteboard')),
+        capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 16),affordances TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT '{}',
+        rule INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL DEFAULT 'seed',
+        revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)) STRICT;
+      INSERT INTO world_facilities(id,name,placeId,template,capacity,affordances,state,rule,source,revision)
+        SELECT id,name,placeId,template,capacity,affordances,state,rule,source,revision FROM temp.world_facilities_bak ORDER BY rowid ASC;
+      DROP TABLE temp.world_facilities_bak;`);
+    if(hasOcc) db.exec(`INSERT INTO facility_occupancy(facilityId,personaId,receiptId,activityId,since)
+      SELECT facilityId,personaId,receiptId,activityId,since FROM temp.facility_occupancy_bak ORDER BY rowid ASC;
+      DROP TABLE temp.facility_occupancy_bak;`);
+    if(db.prepare('PRAGMA foreign_key_check').get()) throw Error('OBJECT_FENCE');
+  }
 }
 
 // Kept separate from v1 loose world_items: a contained object must never
@@ -61,14 +95,14 @@ export function facilityById(db,facilityId) {
   const f=db.prepare('SELECT * FROM world_facilities WHERE id=?').get(facilityId);
   if(!f) return null;
   const occupied=db.prepare('SELECT count(*) n FROM facility_occupancy WHERE facilityId=?').get(facilityId).n;
-  return {...f,occupied,affordances:JSON.parse(f.affordances)};
+  return {...f,occupied,affordances:JSON.parse(f.affordances),state:f.state?JSON.parse(f.state):{}};
 }
 
 export function acquireFacilityOccupancy(db,{facilityId,personaId,receiptId,activityId=null,since}) {
   if(!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureObjectTables(db);
   const f=db.prepare('SELECT * FROM world_facilities WHERE id=?').get(facilityId);
-  if(!f || f.template!=='seat') throw Error('NOT_AVAILABLE');
+  if(!f || !OCCUPIABLE_TEMPLATES.has(f.template)) throw Error('NOT_AVAILABLE');
   if(db.prepare('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId<>?').get(personaId,facilityId)) throw Error('NOT_AVAILABLE');
   const existing=db.prepare('SELECT * FROM facility_occupancy WHERE facilityId=? AND personaId=?').get(facilityId,personaId);
   if(existing) {
@@ -115,8 +149,10 @@ export function seedFacilities(db,facilities=[],idempotent=false,limit=64) {
       TEMPLATES.has(f.template) && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(f.placeId));
     const capacity=f.capacity??1;
     valid(Number.isSafeInteger(capacity) && capacity>=1 && capacity<=16);
-    const affordances=f.affordances??(f.template==='seat'?['sit']:f.template==='planter'?['water']:[]);
+    const affordances=f.affordances??defaultAffordances(f.template);
     valid(Array.isArray(affordances) && affordances.length<=8 && affordances.every(a=>typeof a==='string' && a.trim()));
+    valid(f.state===undefined || (f.state && typeof f.state==='object' && !Array.isArray(f.state) && JSON.stringify(f.state).length<=1024));
+    const state=defaultState(f.template,f.state);
     if(idempotent) {
       const prior=db.prepare('SELECT * FROM world_facilities WHERE id=?').get(f.id);
       if(prior) {
@@ -127,8 +163,8 @@ export function seedFacilities(db,facilities=[],idempotent=false,limit=64) {
     }
     valid(!db.prepare('SELECT 1 FROM world_items WHERE id=?').get(f.id) && !db.prepare('SELECT 1 FROM world_objects WHERE id=?').get(f.id));
     valid(floorCount(db,f.placeId)<limit && db.prepare('SELECT count(*) n FROM world_facilities').get().n<MAX);
-    ensure(db.prepare("INSERT INTO world_facilities(id,name,placeId,template,capacity,affordances,rule,source,revision) VALUES(?,?,?,?,?,?,1,'seed',1)")
-      .run(f.id,f.name,f.placeId,f.template,capacity,JSON.stringify(affordances)));
+    ensure(db.prepare("INSERT INTO world_facilities(id,name,placeId,template,capacity,affordances,state,rule,source,revision) VALUES(?,?,?,?,?,?,?,1,'seed',1)")
+      .run(f.id,f.name,f.placeId,f.template,capacity,JSON.stringify(affordances),state));
     if(f.template==='planter') {
       db.prepare('INSERT OR IGNORE INTO world_plant_states VALUES(?,0,0,NULL,NULL,1)').run(f.id);
     }
@@ -152,9 +188,10 @@ export function buildFacility(db,{id:facId,name,placeId,template,capacity=1,sour
   ensureObjectTables(db);
   valid(id(facId) && TEMPLATES.has(template) && Number.isSafeInteger(capacity) && capacity>=1 && capacity<=16);
   if(floorCount(db,placeId)>=limit || db.prepare('SELECT count(*) n FROM world_facilities').get().n>=MAX) throw Error('NOT_AVAILABLE');
-  const affordances=template==='seat'?['sit']:template==='planter'?['water']:[];
-  ensure(db.prepare('INSERT INTO world_facilities(id,name,placeId,template,capacity,affordances,rule,source,revision) VALUES(?,?,?,?,?,?,1,?,1)')
-    .run(facId,name,placeId,template,capacity,JSON.stringify(affordances),source));
+  const affordances=defaultAffordances(template);
+  const state=defaultState(template);
+  ensure(db.prepare('INSERT INTO world_facilities(id,name,placeId,template,capacity,affordances,state,rule,source,revision) VALUES(?,?,?,?,?,?,?,1,?,1)')
+    .run(facId,name,placeId,template,capacity,JSON.stringify(affordances),state,source));
   if(template==='planter') ensure(db.prepare('INSERT INTO world_plant_states VALUES(?,0,0,NULL,NULL,1)').run(facId));
 }
 
@@ -173,6 +210,24 @@ export function buildObject(db,{id:objId,name,placeId,shape,capacity=0,transpare
 
 export function publicFacilities(db) {
   if(!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_facilities'").get()) return [];
+  const hasSocial=!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='social_actors'").get() &&
+    !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='social_actor_state'").get() &&
+    !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='people'").get();
+  const occByFac=new Map();
+  if(hasSocial) {
+    for(const row of db.prepare(`SELECT o.facilityId,d.displayName FROM facility_occupancy o
+      JOIN world_facilities f ON f.id=o.facilityId
+      JOIN town_public_places p ON p.id=f.placeId AND p.lit=1
+      JOIN world_actors a ON a.id=o.personaId AND a.place=f.placeId
+      JOIN people u ON u.personaId=a.id AND u.enabled=1
+      JOIN social_actors d ON d.personaId=a.id
+      JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.isolatedZone IS NULL
+      ORDER BY o.since,o.personaId`).all()) {
+      let arr=occByFac.get(row.facilityId);
+      if(!arr) occByFac.set(row.facilityId,arr=[]);
+      arr.push(row.displayName);
+    }
+  }
   return db.prepare(`SELECT f.*,p.name AS placeName,b.texture,
       (SELECT count(*) FROM facility_occupancy o WHERE o.facilityId=f.id) AS occupied,
       ps.hydrated,ps.waterUnits
@@ -184,6 +239,8 @@ export function publicFacilities(db) {
     .map(r=>({
       id:r.id,name:r.name,placeId:r.placeId,kind:'facility',template:r.template,
       capacity:r.capacity,occupied:r.occupied,affordances:JSON.parse(r.affordances),
+      state:r.state?JSON.parse(r.state):{},
+      occupants:occByFac.get(r.id)??[],
       texture:!!r.texture,
       ...(r.hydrated!==null && {hydrated:!!r.hydrated,waterUnits:r.waterUnits}),
     }));
@@ -324,13 +381,23 @@ export function objectRules(db,clock,body,limit) {
     if (facs.length) {
       const otherSeat=!!get('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId NOT IN (SELECT id FROM world_facilities WHERE placeId=?)',who,s.actor.place);
       const anySeated=get('SELECT facilityId FROM facility_occupancy WHERE personaId=?',who)?.facilityId??null;
+      const peerById=new Map((s.actors??[]).map(a=>[a.personaId,a]));
       s.facilities=facs.map(f=>{
         const occupied=get('SELECT count(*) n FROM facility_occupancy WHERE facilityId=?',f.id).n;
         const selfSeated=anySeated===f.id;
         const affordances=JSON.parse(f.affordances);
+        const parsedState=f.state?JSON.parse(f.state):{};
         const facilityRef=s.ref('facility',f.id,f.revision);
         const uses=[];
         let affordance,affordanceRef,hydrated,waterUnits;
+        const occupants=[];
+        for(const occ of db.prepare('SELECT personaId FROM facility_occupancy WHERE facilityId=? ORDER BY since,personaId').all(f.id)) {
+          const peer=peerById.get(occ.personaId);
+          if(peer) {
+            occupants.push({name:peer.name,actorRef:peer.actorRef});
+            peer.using=f.name;
+          }
+        }
         if(f.template==='planter') {
           const ps=get('SELECT hydrated,waterUnits,revision FROM world_plant_states WHERE itemId=?',f.id);
           hydrated=!!ps?.hydrated;waterUnits=ps?.waterUnits??0;
@@ -339,14 +406,23 @@ export function objectRules(db,clock,body,limit) {
             affordance='water';
             affordanceRef=s.ref('water',facilityRef,ps?.revision??1);
           }
-        } else if(f.template==='seat' && grants?.has('use')) {
+        } else if(OCCUPIABLE_TEMPLATES.has(f.template) && grants?.has('use')) {
+          const enterOp=f.template==='bed'?'lie_down':'sit';
+          const leaveOp=f.template==='bed'?'get_up':'stand';
           if(selfSeated) {
-            uses.push('use');affordance='stand';affordanceRef=s.ref('stand',facilityRef);
+            uses.push('use');affordance=leaveOp;affordanceRef=s.ref(leaveOp,facilityRef);
           } else if(!anySeated && !otherSeat && occupied<f.capacity) {
-            uses.push('use');affordance='sit';affordanceRef=s.ref('sit',facilityRef);
+            uses.push('use');affordance=enterOp;affordanceRef=s.ref(enterOp,facilityRef);
           }
+        } else if(f.template==='lamp' && grants?.has('use')) {
+          const isLit=parsedState.lit!==false;
+          uses.push('use');
+          affordance=isLit?'switch_off':'switch_on';
+          affordanceRef=s.ref(affordance,facilityRef);
         }
-        return {...f,facilityRef,occupied,selfSeated,affordances,uses,
+        return {...f,facilityRef,occupied,selfSeated,anySeated:!!anySeated,otherSeat,affordances,uses,
+          stateObj:parsedState,
+          ...(occupants.length && {occupants}),
           ...(affordance && {affordance,affordanceRef}),
           ...(hydrated!==undefined && {hydrated,waterUnits})};
       });
@@ -369,42 +445,67 @@ export function objectRules(db,clock,body,limit) {
     const other=list.find(i=>i.itemRef===inputRef);
     if(!other) return null;
     if(other.object) {
-      if(other.shape!=='vessel' || !other.info.portions) return null;
+      if(other.shape!=='vessel') return {rejected:'INCOMPATIBLE'};
+      if(!other.info.portions) return {rejected:'INSUFFICIENT_QUANTITY'};
       const unit=get('SELECT batch FROM object_portions WHERE vessel=? ORDER BY batch,ordinal LIMIT 1',other.id);
       const source=s.objects?.get(unit?.batch);
       if(!source || source.unsupported || source.shape!=='vessel') return null;
       return other;
     }
     // mat_items water supply
-    const m=get("SELECT portions FROM mat_items WHERE itemId=? AND kind='water' AND portions>0 AND rule=1",other.id);
-    if(!m) return null;
+    const m=get("SELECT portions,kind FROM mat_items WHERE itemId=? AND rule=1",other.id);
+    if(!m || m.kind!=='water') return {rejected:'INCOMPATIBLE'};
+    if(m.portions<=0) return {rejected:'INSUFFICIENT_QUANTITY'};
     return {...other,matWater:true,portions:m.portions};
   }
   function resolve(s,{name,args}) {
     const list=[...s.items,...s.inventory];
     if(name==='use') {
-      const fac=s.facilities?.find(f=>f.facilityRef===args.targetRef);
+      let fac=s.facilities?.find(f=>f.facilityRef===args.targetRef);
+      if(!fac && s.facilities?.length) {
+        const raced=s.facilities.find(f=>OCCUPIABLE_TEMPLATES.has(f.template) && f.revision>1 &&
+          s.ref('facility',f.id,f.revision-1)===args.targetRef);
+        if(raced && !raced.selfSeated && raced.occupied>=raced.capacity &&
+            (args.affordanceRef===s.ref('sit',args.targetRef) || args.affordanceRef===s.ref('lie_down',args.targetRef))) {
+          return {rejected:'TARGET_OCCUPIED'};
+        }
+      }
       if(fac) {
-        if(!fac.uses.includes('use') || fac.affordanceRef!==args.affordanceRef) return null;
         const inputs=args.inputRefs??[];
-        if(fac.template==='seat') {
-          if(inputs.length>1 || (inputs.length===1 && inputs[0]!==fac.facilityRef)) return null;
-          return {object:true,kind:'seat',fac,op:fac.affordance};
+        if(OCCUPIABLE_TEMPLATES.has(fac.template)) {
+          if(inputs.length>1 || (inputs.length===1 && inputs[0]!==fac.facilityRef)) return {rejected:'INCOMPATIBLE'};
+          if(fac.uses.includes('use') && fac.affordanceRef===args.affordanceRef) {
+            return {object:true,kind:'seat',fac,op:fac.affordance};
+          }
+          const enterOp=fac.template==='bed'?'lie_down':'sit';
+          if(args.affordanceRef===s.ref(enterOp,fac.facilityRef)) {
+            if((fac.anySeated || fac.otherSeat) && !fac.selfSeated) return {rejected:'ACTIVITY_CONFLICT'};
+            if(!fac.selfSeated && fac.occupied>=fac.capacity) return {rejected:'TARGET_OCCUPIED'};
+          }
+          return {rejected:'INCOMPATIBLE'};
+        }
+        if(fac.template==='lamp') {
+          if(!fac.uses.includes('use') || fac.affordanceRef!==args.affordanceRef) return {rejected:'INCOMPATIBLE'};
+          if(inputs.length>1 || (inputs.length===1 && inputs[0]!==fac.facilityRef)) return {rejected:'INCOMPATIBLE'};
+          return {object:true,kind:'lamp',fac,op:fac.affordance};
         }
         if(fac.template==='planter') {
-          if(inputs.length!==1) return null;
+          if(!fac.uses.includes('use') || fac.affordanceRef!==args.affordanceRef) return {rejected:'INCOMPATIBLE'};
+          if(inputs.length!==1) return {rejected:'INCOMPATIBLE'};
           const other=resolveWaterSource(s,inputs[0]);
+          if(other?.rejected) return {rejected:other.rejected};
           if(!other) return null;
           return {object:true,kind:'plant',plant:fac,isFacility:true,other};
         }
-        return null;
+        return {rejected:'INCOMPATIBLE'};
       }
       const item=list.find(i=>!i.object && i.itemRef===args.targetRef && i.info?.affordance==='water');
       if(item) {
-        if(!item.info.uses.includes('use') || item.info.affordanceRef!==args.affordanceRef) return null;
+        if(!item.info.uses.includes('use') || item.info.affordanceRef!==args.affordanceRef) return {rejected:'INCOMPATIBLE'};
         const inputs=args.inputRefs??[];
-        if(inputs.length!==1) return null;
+        if(inputs.length!==1) return {rejected:'INCOMPATIBLE'};
         const other=resolveWaterSource(s,inputs[0]);
+        if(other?.rejected) return {rejected:other.rejected};
         if(!other) return null;
         return {object:true,kind:'plant',plant:item,isFacility:false,other};
       }
@@ -412,11 +513,19 @@ export function objectRules(db,clock,body,limit) {
     }
     const object=ref=>list.find(i=>i.object && i.itemRef===ref);
     const o=object(args.itemRef??args.targetRef);
-    if(!o || !o.info.uses.includes(name)) return null;
+    if(!o) return null;
+    if(o.busy) return {rejected:'TARGET_OCCUPIED'};
+    if(!o.info.uses.includes(name)) {
+      if(name==='drink' && o.shape==='vessel' && o.info.portions===0) return {rejected:'INSUFFICIENT_QUANTITY'};
+      if(name==='use' && o.shape==='vessel' && o.info.portions>=o.capacity) return {rejected:'CONTAINER_FULL'};
+      if(name==='take' && s.handFull) return {rejected:'CONTAINER_FULL'};
+      if(name==='put' && args.destinationRef===s.here.destinationRef && s.floorFull) return {rejected:'CONTAINER_FULL'};
+      return null;
+    }
     const who=s.viewer.personaId;
     if(name==='drink' && !body?.canDrink(s.viewer)) return null;
-    if(name==='take' && s.handFull) return null;
-    if(name==='put' && args.destinationRef===s.here.destinationRef && s.floorFull) return null;
+    if(name==='take' && s.handFull) return {rejected:'CONTAINER_FULL'};
+    if(name==='put' && args.destinationRef===s.here.destinationRef && s.floorFull) return {rejected:'CONTAINER_FULL'};
     // Authority to move the outer box does not confer authority over its contents.
     // Require every nested box open, including when empty, to avoid probing it.
     if((name==='take' || name==='put') && o.shape==='storage') {
@@ -434,15 +543,29 @@ export function objectRules(db,clock,body,limit) {
       if(o.holder!==who) return null;
       if(args.destinationRef!==s.here.destinationRef){
         other=list.find(i=>i.object && i.info.destinationRef && i.info.destinationRef===args.destinationRef);
-        if(!other || other.chain.some(p=>p.id===o.id)) return null;
+        if(!other) {
+          const fullOrBad=list.find(i=>i.object && (i.itemRef===args.destinationRef || args.destinationRef===s.ref('storage',i.itemRef)));
+          if(fullOrBad) {
+            if(fullOrBad.shape==='storage' && fullOrBad.opened && usable(fullOrBad,who) && slots(fullOrBad.id)>=fullOrBad.capacity) {
+              return {rejected:'CONTAINER_FULL'};
+            }
+            return {rejected:'INCOMPATIBLE'};
+          }
+          return null;
+        }
+        if(other.chain.some(p=>p.id===o.id)) return {rejected:'INCOMPATIBLE'};
         // Check descendants too: moving a whole box may deepen existing paths.
         const next=new Map(s.objects);next.set(o.id,{...o,inside:other.id,holder:null});
-        for(const v of next.values()) if(!path(next,v)) return null;
+        for(const v of next.values()) if(!path(next,v)) return {rejected:'INCOMPATIBLE'};
       }
     }
     if(name==='use') {
-      other=object(args.inputRefs[0]);
-      if(o.info.affordanceRef!==args.affordanceRef || other?.shape!=='vessel' || !other.info.portions || other.id===o.id) return null;
+      if(o.info.affordanceRef!==args.affordanceRef) return {rejected:'INCOMPATIBLE'};
+      const input=list.find(i=>i.itemRef===args.inputRefs[0]);
+      if(!input) return null;
+      if(!input.object || input.shape!=='vessel' || input.id===o.id) return {rejected:'INCOMPATIBLE'};
+      if(!input.info.portions) return {rejected:'INSUFFICIENT_QUANTITY'};
+      other=input;
     }
     if(name==='use'||name==='drink') {
       const src=other??o;
@@ -456,7 +579,7 @@ export function objectRules(db,clock,body,limit) {
     valid(db.isTransaction && ms<c.expiresAt);
     if(target.kind==='seat') {
       const {fac,op}=target;
-      if(op==='sit') {
+      if(op==='sit' || op==='lie_down') {
         acquireFacilityOccupancy(db,{facilityId:fac.id,personaId:c.personaId,receiptId,activityId:null,since:clock()});
       } else {
         if(releaseFacilityOccupancy(db,{facilityId:fac.id,personaId:c.personaId})!==1) throw Error('RESOURCE_FENCE');
@@ -469,6 +592,21 @@ export function objectRules(db,clock,body,limit) {
         visible:{status:'committed',action:'use',affordance:op,item:fac.name,place:s.actor.name,occupied,capacity:fac.capacity},
         objectRef:fac.id,beforeRevision:fac.revision,afterRevision:fac.revision+1,
         changes:{rule:RULE,facility:{id:fac.id,op,occupied}},
+      };
+    }
+    if(target.kind==='lamp') {
+      const {fac,op}=target;
+      const nextLit=op==='switch_on';
+      const nextState=JSON.stringify({...(fac.stateObj??{}),lit:nextLit});
+      ensure(run('UPDATE world_facilities SET state=?,revision=revision+1 WHERE id=? AND revision=?',nextState,fac.id,fac.revision));
+      const anyOtherLit=!!get("SELECT 1 FROM world_facilities WHERE placeId=? AND template='lamp' AND id<>? AND json_extract(state,'$.lit')=1",fac.placeId,fac.id);
+      const roomLit=nextLit || anyOtherLit;
+      body?.light?.(fac.placeId,roomLit);
+      return {
+        type:'object.changed',
+        visible:{status:'committed',action:'use',affordance:op,item:fac.name,place:s.actor.name,lit:nextLit},
+        objectRef:fac.id,beforeRevision:fac.revision,afterRevision:fac.revision+1,
+        changes:{rule:RULE,facility:{id:fac.id,op,lit:nextLit}},
       };
     }
     if(target.kind==='plant') {

@@ -3,10 +3,10 @@ import { digest } from './runtime.mjs';
 import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion } from './tool-catalog.mjs';
 import {
   applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions,
-  applyBodyElapsed, validBodyRule, bodyLevel, bodyRules,
+  applyBodyElapsed, validBodyRule, bodyLevel, bodyRules, BODY_MAX, BODY_SCALE,
 } from './body-dimensions.mjs';
 import {
-  acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById,
+  acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById, OCCUPIABLE_TEMPLATES,
 } from './object-rules.mjs';
 
 export { bodyRules };
@@ -553,10 +553,17 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       .update(JSON.stringify(['activity', worldInstanceId, c.personaId, c.turnId, c.leaseId, c.rootEventId,
         c.runtimeGeneration, c.permissionVersion, c.expiresAt, a.activityId, a.generation, a.revision])).digest('base64url');
   }
+  function activeBedFor(activityId) {
+    if (!activityId || !get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='facility_occupancy'")) return null;
+    return get(`SELECT f.id,f.name FROM facility_occupancy o JOIN world_facilities f ON f.id=o.facilityId
+      WHERE o.activityId=? AND f.template='bed'`, activityId) ?? null;
+  }
   function view(a) {
     const ft = a.action === 'focus' ? focusTarget(a.activityId) : null;
+    const bed = a.action === 'sleep' ? activeBedFor(a.activityId) : null;
     return { action: a.action, status: a.status, stage: a.stage, progress: a.progress, total: a.total,
       ...(a.reasonCode && { reasonCode: a.reasonCode }),
+      ...(bed && { onBed: true }),
       ...(ft && { target: { kind: ft.targetKind, name: ft.targetLabel } }) };
   }
   function snapshot(c) {
@@ -616,7 +623,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (ft.targetKind === 'facility') {
       const site=get('SELECT template FROM world_facilities WHERE id=? AND placeId=?',ft.targetId,a.place);
       if (!site) return {ok:false,reason:'TARGET_REMOVED'};
-      if (site.template==='seat' && a.status==='active' && !get(`SELECT 1 FROM facility_occupancy
+      if (OCCUPIABLE_TEMPLATES.has(site.template) && a.status==='active' && !get(`SELECT 1 FROM facility_occupancy
         WHERE facilityId=? AND personaId=? AND activityId=?`,ft.targetId,a.personaId,a.activityId)) return {ok:false,reason:'SEAT_RELEASED'};
       return {ok:true};
     }
@@ -649,7 +656,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
 
   function seatAvailableFor(personaId, facilityId) {
     const f = facilityById(db, facilityId);
-    if (!f || f.template !== 'seat') return false;
+    if (!f || !OCCUPIABLE_TEMPLATES.has(f.template)) return false;
     if (get('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId<>?', personaId, facilityId)) return false;
     if (get('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId=?', personaId, facilityId)) return true;
     return f.occupied < f.capacity;
@@ -683,7 +690,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         if (!room(a.total - a.progress)) return false;
         const ft = focusTarget(a.activityId);
         if (!checkFocusTarget({ ...a, actorRevision: p.revision, lightRevision: p.lightRevision }, ft, p).ok) return false;
-        if (ft?.targetKind === 'facility' && facilityById(db, ft.targetId)?.template === 'seat' && !seatAvailableFor(p.id, ft.targetId)) return false;
+        if (ft?.targetKind === 'facility' && OCCUPIABLE_TEMPLATES.has(facilityById(db, ft.targetId)?.template) && !seatAvailableFor(p.id, ft.targetId)) return false;
         return true;
       }
       if (a.action !== 'read') return room(a.total - a.progress + (a.action === 'sleep' ? PREPARE : 0));
@@ -699,7 +706,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (name === 'read') return keys('itemId') && room(PAGE * STAGES) && canRead(p, local(p, args.itemId));
     if (name === 'focus') {
       if (!keys('duration', 'target') || !bounded(args.duration, 86400) || !room(args.duration) || !p.lit || !args.target) return false;
-      if (args.target.kind === 'facility' && facilityById(db, args.target.id)?.template === 'seat' && !seatAvailableFor(p.id, args.target.id)) return false;
+      if (args.target.kind === 'facility' && OCCUPIABLE_TEMPLATES.has(facilityById(db, args.target.id)?.template) && !seatAvailableFor(p.id, args.target.id)) return false;
       return true;
     }
     return (name === 'rest' || name === 'sleep') && keys('duration') && bounded(args.duration, 86400) &&
@@ -728,7 +735,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (result === false || typeof result?.then === 'function') throw Error('PUBLICATION_FAILED');
     return { visible, ...meta, eventIds: [eventId], evidenceIds: evidenceId ? [evidenceId] : [] };
   }
-  function changeBody(id, start, end, action) {
+  function changeBody(id, start, end, action, { onBed = false } = {}) {
     const b = body(id);
     if (!validBodyRule(b?.rule)) throw Error('BODY_RULE_FENCE');
     const sub = b.rule === 2 ? ruleState(id) : null;
@@ -736,6 +743,18 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const bodyAction = action === 'focus' ? undefined : action;
     const first = applyBodyElapsed(b, sub, start);
     const second = applyBodyElapsed(first.body, first.sub, end, bodyAction);
+    if (onBed && bodyAction === 'sleep' && end > start) {
+      if (b.rule === 1) {
+        const dt = Math.min(BODY_MAX, Math.max(0, end - start));
+        second.body.fatigue = Math.max(0, second.body.fatigue - dt);
+      } else {
+        const dt = end - start;
+        const extraSub = Math.floor((dt * (-bodyRules[2].sleepSubRate)) / 4);
+        const total = Math.max(0, second.body.fatigue * BODY_SCALE + second.sub.fatigueSub - extraSub);
+        second.body.fatigue = Math.floor(total / BODY_SCALE);
+        second.sub.fatigueSub = total % BODY_SCALE;
+      }
+    }
     if (run(`UPDATE mat_bodies SET at=?,hunger=?,thirst=?,fatigue=?,revision=revision+1
       WHERE personaId=? AND revision=? AND rule=?`, end, second.body.hunger, second.body.thirst, second.body.fatigue, id, b.revision, b.rule).changes !== 1) {
       throw Error('BODY_FENCE');
@@ -853,24 +872,34 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         const t = call.args.target;
         run(`INSERT INTO mat_focus_targets(activityId,targetKind,targetId,targetLabel,targetRevision,viaObjectId,viaObjectRevision)
           VALUES(?,?,?,?,?,?,?)`, id, t.kind, t.id, t.name, t.revision ?? null, t.viaObjectId ?? null, t.viaObjectRevision ?? null);
-        if (t.kind === 'facility' && facilityById(db, t.id)?.template === 'seat') {
+        if (t.kind === 'facility' && OCCUPIABLE_TEMPLATES.has(facilityById(db, t.id)?.template)) {
           acquireFacilityOccupancy(db, { facilityId: t.id, personaId: p.id, receiptId, activityId: id, since: at });
         } else {
           bindFacilityActivity(db, { personaId: p.id, activityId: id });
         }
       } else if (action === 'rest') {
         bindFacilityActivity(db, { personaId: p.id, activityId: id });
+      } else if (action === 'sleep') {
+        const bed = get(`SELECT o.facilityId FROM facility_occupancy o JOIN world_facilities f ON f.id=o.facilityId
+          WHERE o.personaId=? AND f.placeId=? AND f.template='bed'`, p.id, p.place);
+        if (bed) bindFacilityActivity(db, { personaId: p.id, activityId: id });
+        else releaseFacilityOccupancy(db, { personaId: p.id });
       }
       if (call.choice && !run('INSERT INTO mat_choices VALUES(?,?,?)',id,receiptId,JSON.stringify(call.choice)).changes) throw Error('CHOICE_FENCE');
     } else if (action === 'focus') {
       const ft = focusTarget(a.activityId);
-      if (ft?.targetKind === 'facility' && facilityById(db, ft.targetId)?.template === 'seat') {
+      if (ft?.targetKind === 'facility' && OCCUPIABLE_TEMPLATES.has(facilityById(db, ft.targetId)?.template)) {
         acquireFacilityOccupancy(db, { facilityId: ft.targetId, personaId: p.id, receiptId, activityId: a.activityId, since: at });
       } else {
         bindFacilityActivity(db, { personaId: p.id, activityId: a.activityId });
       }
     } else if (action === 'rest') {
       bindFacilityActivity(db, { personaId: p.id, activityId: a.activityId });
+    } else if (action === 'sleep') {
+      const bed = get(`SELECT o.facilityId FROM facility_occupancy o JOIN world_facilities f ON f.id=o.facilityId
+        WHERE o.personaId=? AND f.placeId=? AND f.template='bed'`, p.id, p.place);
+      if (bed) bindFacilityActivity(db, { personaId: p.id, activityId: a.activityId });
+      else releaseFacilityOccupancy(db, { personaId: p.id });
     }
     Object.assign(a, { generation: a.generation + 1, status: 'active', reasonCode: null, place: p.place,
       actorRevision: p.revision, lightRevision: p.lightRevision, itemRevision: item?.revision ?? null, since: at,
@@ -881,6 +910,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   }
   function stop(a, c, receiptId, at, reason, cancel = false) {
     let effect;
+    const hadBed = a.action === 'sleep' && !!activeBedFor(a.activityId);
     if ((a.stage === 'asleep' || a.stage === 'resting' || a.stage === 'focusing') && a.status === 'active' && at > a.since && reason !== 'NOT_AVAILABLE') {
       const end = Math.min(at, a.since + (a.total - a.progress));
       if (end > a.since) effect = recover(a, end);
@@ -891,13 +921,14 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     a.stage = a.action === 'sleep' ? 'awake' : a.status;
     a.reasonCode = reason;
     a.since = at;
-    return save(a, c, receiptId, cancel ? 'activity.ended' : 'activity.paused', at, effect);
+    return save(a, c, receiptId, cancel ? 'activity.ended' : 'activity.paused', at, effect, hadBed ? { onBed: true } : {});
   }
   function recover(a, end) {
     const amount = end - a.since;
     if (amount <= 0 || amount > a.total - a.progress) throw Error('INVALID_INTERVAL');
+    const onBed = a.action === 'sleep' && !!activeBedFor(a.activityId);
     a.progress += amount;
-    return { ...changeBody(a.personaId, a.since, end, a.action), amount, unit: 'second' };
+    return { ...changeBody(a.personaId, a.since, end, a.action, { onBed }), amount, unit: 'second', ...(onBed && { onBed: true }) };
   }
   function intactResult(a) {
     const p = actor(a.personaId);
@@ -944,6 +975,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (a.progress === a.total) {
       a.status = 'completed';
       a.stage = a.action === 'sleep' ? 'awake' : 'completed';
+      if (effect?.onBed) extra = { ...(extra ?? {}), onBed: true };
       const released = releaseFacilityOccupancy(db, { activityId: a.activityId });
       if (released > 0) effect = { ...(effect ?? {}), seatReleased: true };
     }

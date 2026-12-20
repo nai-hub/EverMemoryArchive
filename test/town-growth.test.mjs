@@ -60,7 +60,7 @@ test('I05/I06 本人主动分享、私存、回顾、改版、撤回，换会话
   const saved=await f.note(room,create());
   assert.equal(saved.status,'saved');assert.equal(saved.audience,'owner');
   assert.equal(f.requests[0].tools.filter(x=>x.name==='notebook').length,1);
-  assert.ok(f.requests[0].tools.length<=25);
+  assert.ok(f.requests[0].tools.length<=26);
   assert.equal(f.version(),old+2);
   const receipt=f.one(`SELECT k.state,r.result FROM town_notes n JOIN town_tools r USING(receipt)
     JOIN native_calls k USING(turnId,callId) WHERE k.receiptId=n.receipt`);

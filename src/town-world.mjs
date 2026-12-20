@@ -10,6 +10,12 @@ const facilityTemplates = Object.freeze([
   Object.freeze({ id: 'vessel', name: '盛水容器', defaultCapacity: 1, maxCapacity: 16 }),
   Object.freeze({ id: 'storage', name: '收纳柜', defaultCapacity: 4, maxCapacity: 16 }),
   Object.freeze({ id: 'panel', name: '透明窗/隔板', defaultCapacity: 0, maxCapacity: 0 }),
+  Object.freeze({ id: 'bed', name: '床铺', defaultCapacity: 1, maxCapacity: 2 }),
+  Object.freeze({ id: 'lamp', name: '灯具', defaultCapacity: 1, maxCapacity: 1 }),
+  Object.freeze({ id: 'desk', name: '书桌/工作台', defaultCapacity: 1, maxCapacity: 4 }),
+  Object.freeze({ id: 'cookware', name: '厨具/茶具', defaultCapacity: 1, maxCapacity: 1 }),
+  Object.freeze({ id: 'shelf', name: '公共书架', defaultCapacity: 8, maxCapacity: 16 }),
+  Object.freeze({ id: 'noteboard', name: '公告留言板', defaultCapacity: 16, maxCapacity: 16 }),
 ]);
 
 export function townWorld({ db, worldInstanceId, bodyRule }) {
@@ -29,8 +35,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       END;
   `);
 
-  function plans(personaId) {
-    return all(`SELECT a.startAt AS at,a.state AS status,w.wakeId,s.proof FROM appointments a
+  function plans(personaId, allPlans = false, visibleActors = null) {
+    const items = all(`SELECT a.startAt AS at,a.state AS status,dst.name AS dstName,w.wakeId,s.proof FROM appointments a
       JOIN calendars c USING(planId) JOIN people p ON p.personaId=c.personaId
       JOIN turns t ON t.turnId=a.turnId AND t.personaId=p.personaId
       JOIN wake_scope w ON w.wakeId=t.wakeId JOIN scope_proof s ON s.wakeId=w.wakeId
@@ -39,7 +45,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       JOIN plan_authority g ON g.receiptId=a.receiptId
       JOIN facts f ON f.streamId=a.itemId AND f.streamSeq=a.revision AND f.turnId=t.turnId
       JOIN fact_scope fs ON fs.eventId=f.eventId
-      WHERE p.personaId=? AND p.permissionVersion=a.permissionVersion AND p.runtimeGeneration=a.runtimeGeneration
+      WHERE p.personaId=? AND (a.state<>'scheduled' OR (p.permissionVersion=a.permissionVersion AND p.runtimeGeneration=a.runtimeGeneration))
       AND w.sessionId IS NULL AND w.bindingVersion IS NULL AND w.reminderId IS NULL
       AND fs.sessionId='' AND fs.bindingVersion=0 AND f.schemaVersion=1 AND f.kind='plan.changed'
       AND json_extract(a.goal,'$.kind')='move' AND a.state IN ('scheduled','cancelled','blocked','expired','completed')
@@ -51,7 +57,33 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
           WHERE e.receipt_id=o.actionReceipt AND e.evidence_id=o.evidenceId))))
       ORDER BY a.state='scheduled' DESC,a.startAt DESC,a.itemId LIMIT 32`, personaId)
       .filter(({ wakeId, proof }) => proof === digest({ wakeId, sessionId: null, bindingVersion: null, reminderId: null }))
-      .map(({ at, status }) => ({ at, text: '移动计划', status }));
+      .map(({ at, status, dstName }) => ({ at, text: allPlans && dstName ? `前往 ${dstName}` : '移动计划', status }));
+    if (allPlans) {
+      if (get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='persona_cognitions'")) {
+        for (const w of all(`SELECT c.updatedAt AS at,c.value,c.targetHint
+          FROM persona_cognitions c JOIN people p ON p.personaId=c.personaId AND p.enabled=1
+          WHERE c.personaId=? AND c.kind='wish' AND c.status='active' AND c.visibility='public'
+          ORDER BY c.salience DESC,c.updatedAt DESC,c.cognitionId LIMIT 16`, personaId)) {
+          items.push({ at: w.at, text: w.targetHint ? `${w.value}（${w.targetHint}）` : w.value, status: 'wish' });
+        }
+      }
+      const actorView = visibleActors?.find(a => a.id === personaId);
+      if (actorView?.activity) {
+        const label = actorView.activityLabel ?? (
+          actorView.activity === 'read' ? '正在阅读' :
+          actorView.activity === 'rest' ? '正在休息' :
+          actorView.activity === 'sleep' ? '睡眠中' :
+          actorView.activity === 'preparing' ? '准备入睡' :
+          actorView.activity
+        );
+        items.push({
+          at: actorView.startedAt ?? tick(),
+          text: actorView.using ? `${label}（${actorView.using}）` : label,
+          status: 'active',
+        });
+      }
+    }
+    return items;
   }
 
   function events() {
@@ -143,6 +175,15 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     // was relabelled. Only a new real phase returns to the ordinary query.
     const carries = JSON.stringify(activityCarries(db, at));
     const hasFocusTargets = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_focus_targets'");
+    const hasFacOcc = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='facility_occupancy'") &&
+      !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_facilities'");
+    const facOccMap = new Map();
+    if (hasFacOcc) {
+      for (const r of all(`SELECT o.personaId,f.id AS facilityId,f.name AS facilityName FROM facility_occupancy o
+        JOIN world_facilities f ON f.id=o.facilityId JOIN world_actors a ON a.id=o.personaId AND a.place=f.placeId`)) {
+        facOccMap.set(r.personaId, { facilityId: r.facilityId, facilityName: r.facilityName });
+      }
+    }
     return all(`SELECT a.id,a.place AS placeId,m.activityId,m.progress,m.total,m.stage,m.since,m.due,CASE
       WHEN m.action='read' AND m.stage='reading' AND m.lightRevision=l.revision AND EXISTS (
         SELECT 1 FROM world_items w JOIN mat_items b ON b.liveItemId=w.id
@@ -174,7 +215,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
             AND (m.stage<>'asleep' OR f.kind='activity.progressed')
             AND f.schemaVersion=1 AND f.kind IN ('activity.started','activity.progressed')))
       ORDER BY a.id`, at, at, carries).map(({ id, placeId, activity, jointId, activityId, progress, total, stage, since, due }) => {
-      const actor = { id, placeId };
+      const occ = facOccMap.get(id);
+      const actor = { id, placeId, ...(occ && { using: occ.facilityName, usingFacilityId: occ.facilityId }) };
       if (jointId && currentJoint(id, placeId, jointId, at)) activity = 'joint_activity';
       if (activity === 'focus') {
         const factRow = get(`SELECT f.eventId FROM mat_activities m JOIN mat_grants g ON g.activityId=m.activityId AND g.generation=m.generation
@@ -243,7 +285,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     const watermark = { seq, version, tick: at, generatedAt, complete: true };
     const out = {
       tick: at, places: [...map.values()], items: floor, actors, events: events(),
-      plans: allPlans ? actors.flatMap(({id})=>plans(id).map(r=>({...r,personaId:id}))) : actors.some(a => a.id === personaId) ? plans(personaId) : [],
+      plans: allPlans ? actors.flatMap(({id})=>plans(id, true, actors).map(r=>({...r,personaId:id}))) : actors.some(a => a.id === personaId) ? plans(personaId, false) : [],
     };
     if (hasRev || facilities.length) {
       out.facilities = facilities;

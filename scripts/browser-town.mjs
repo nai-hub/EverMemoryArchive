@@ -133,12 +133,17 @@ async function sceneReceipt(width) {
         await page.locator('#to-world').press('Enter');
       }
       assert.equal(await page.evaluate(() => document.activeElement.id),'detail');
+      const ecoText = await page.textContent('#world-eco');
+      assert.match(ecoText,/时段 · (?:清晨|上午|中午|下午|傍晚|夜晚|深夜)/);
+      assert.match(ecoText,/有光照地点 \d+\/\d+/);
+      assert.match(ecoText,/活跃在场 1 人/);
+      assert.match(ecoText,/可用设施 \d+ 处/);
       for (const id of ['.marker[aria-pressed=true]','#entities','#detail']) {
-        assert.match(await page.textContent(id),/观察海面/);
+        assert.match(await page.textContent(id),/观察海面 · 露台长椅/);
         assert.doesNotMatch(await page.textContent(id),/已完成|focusing|factRef/);
       }
       assert.match(await page.textContent('#detail .activity-progress'),/已记录 0\/300 秒.*开始.*预计.*结束/);
-      for (const id of ['#entities','#detail']) assert.match(await page.textContent(id),/露台长椅.*已占用 1\/1/);
+      for (const id of ['#entities','#detail']) assert.match(await page.textContent(id),/露台长椅.*已占用 1\/1.*占用：小海/);
       await page.screenshot({path:join(out,`town-focus-${width}.png`),fullPage:true});
       const state = await (await page.request.get(base+'state')).json();
       assert.equal(state.world.actors[0].activity,'focus');
@@ -274,7 +279,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -298,7 +303,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.5\.17(?!\.\d)/);
+    assert.match(sync, /版本 0\.5\.18(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -704,6 +709,44 @@ async function exercise(page,{origin},width) {
   for (const id of ['#entities','#detail']) {
     assert.match(await page.textContent(id),/靠窗座位.*已占用 0\/2/);
     assert.match(await page.textContent(id),/临海玻璃窗.*已关闭 · 透明/);
+  }
+  const worldEco = await page.textContent('#world-eco');
+  assert.match(worldEco,/时段 · (?:清晨|上午|中午|下午|傍晚|夜晚|深夜)/);
+  assert.match(worldEco,/有光照地点 \d+\/\d+/);
+  assert.match(worldEco,/可用设施 \d+ 处/);
+  // Verify seeded 13-M1 facilities in bedroom (bed + lamp).
+  await click('#list-tab');
+  await click('#entities button:has-text("阁楼卧室")');
+  const bedroomDetail = await page.textContent('#detail');
+  assert.match(bedroomDetail,/松木单人床（靠窗）.*床铺 · 已占用 0\/1/);
+  assert.match(bedroomDetail,/暖光台灯.*灯具 · 已开灯/);
+  await click('#map-tab');
+  // Build a 13-M1 bed facility and verify all 11 templates & #template-hint copy.
+  assert.equal(library.result.world.templates.length,11);
+  for (const [tpl, pattern] of [
+    ['lamp', /开关房间照明/],
+    ['desk', /书桌/],
+    ['cookware', /轻烹饪|灶具/],
+    ['shelf', /书架/],
+    ['noteboard', /留言板/],
+    ['bed', /躺下与安睡/],
+  ]) {
+    await prepare(tpl, '测试设施');
+    const hint = await page.textContent('#template-hint');
+    assert.match(hint, pattern);
+    assert.doesNotMatch(hint, /替角色|直接控制|强制/);
+    await click('#close');
+  }
+  await prepare('bed','阁楼加床');
+  assert.equal(await page.inputValue('#capacity'),'1');
+  await fill('capacity','3');
+  assert.equal(await page.locator('#construction').evaluate(form => form.checkValidity()),false);
+  await fill('capacity','2');
+  await screenshot('facility-bed');
+  const bedBuild = await command('#confirm-build','build',[...buildKeys,'template','capacity']);
+  assert.equal(bedBuild.b.template,'bed'); assert.equal(bedBuild.b.capacity,2);
+  for (const id of ['#entities','#detail']) {
+    assert.match(await page.textContent(id),/阁楼加床.*已占用 0\/2/);
   }
   // UX12: transport loss *after* commit, then failed/mismatched reads and an
   // authorized lookup. Route.fetch makes a real request to this isolated API.
@@ -1133,6 +1176,60 @@ async function exercise(page,{origin},width) {
   await click('#close'); await tab('settings');
   assert.equal(writes().length,reads);
   await page.unroute(stateRoute);await refresh();
+  // 13-M1 world eco, lamp/bed state, occupants/using and wish/active/historical plans projections.
+  {
+    let showPlans = true;
+    await page.route(stateRoute, async route => {
+      const real = await route.fetch(), data = await real.json();
+      data.world.actors = [
+        {id:'lin_01', placeId:location.id, activity:'sleep', using:'阁楼加床'},
+        {id:'yu_02', placeId:'bedroom', using:'松木单人床（靠窗）'},
+      ];
+      data.world.items = data.world.items.map(item => {
+        if (item.name === '阁楼加床') return {...item, occupied:1, capacity:2, occupants:['林溪']};
+        if (item.name === '暖光台灯') return {...item, state:{lit:false}};
+        return item;
+      });
+      data.world.items.push({
+        id:'mock-lib-lamp', name:'书房台灯', placeId:location.id, kind:'facility',
+        template:'lamp', capacity:1, occupied:0, state:{lit:false}, occupants:[], texture:false,
+      });
+      data.world.plans = showPlans ? [
+        {personaId:'lin_01', at, text:'睡眠中（阁楼加床）', status:'active'},
+        {personaId:'lin_01', at, text:'想去灯塔看日出', status:'wish'},
+        {personaId:'yu_02', at:at-3600, text:'前往 阁楼卧室', status:'completed'},
+      ] : [];
+      await route.fulfill({response:real, json:data});
+    });
+    await tab('world');
+    await refresh();
+    await click('#list-tab');
+    await click('#entities button:has-text("山海图书馆")');
+    const eco = await page.textContent('#world-eco');
+    assert.match(eco,/活跃在场 2 人/);
+    const detailText = await page.textContent('#detail');
+    assert.match(detailText,/林溪.*睡眠中 · 阁楼加床/s);
+    assert.match(detailText,/阁楼加床.*床铺 · 已占用 1\/2 · 占用：林溪/s);
+    assert.match(detailText,/书房台灯.*灯具 · 已关灯/s);
+    const entitiesText = await page.textContent('#entities');
+    assert.match(entitiesText,/林溪（睡眠中 · 阁楼加床）/);
+    assert.match(entitiesText,/小羽（正在使用：松木单人床（靠窗））/);
+    assert.match(entitiesText,/暖光台灯（已关灯）/);
+    const plansText = await page.textContent('#plans');
+    assert.match(plansText,/进行中.*睡眠中（阁楼加床）/s);
+    assert.match(plansText,/公开心愿.*想去灯塔看日出/s);
+    assert.match(plansText,/已完成.*前往 阁楼卧室/s);
+    await click('#map-tab');
+    await screenshot('m13-world-eco');
+    showPlans = false;
+    await refresh();
+    assert.match(await page.textContent('#plans'),/暂无可见计划/);
+    await page.unroute(stateRoute);
+    await refresh();
+    assert.equal(writes().length,reads);
+    await tab('settings');
+    console.log(`13-M1 world eco, bed/lamp, occupants/using and plans verified at ${width}px`);
+  }
   // Exercise the sensitive flows against in-memory projections only. No platform request leaves the page.
   async function verifyPanels() {
     assert.equal(await page.locator('#categories button').count(),7);
@@ -1319,14 +1416,18 @@ async function exercise(page,{origin},width) {
   // M3 growth panel read-only verification: persona_cognitions & cognition_summaries.
   {
     const beforeGrowthReads = writes().length;
+    let includeGrouped = true;
     await page.route(base+'growth', async route => {
       const {tab} = route.request().postDataJSON();
       const map = {
-        profile: [{at, title:'本人稳定认知 · 自我称呼', text:'莉莉<b>XSS</b>', source:'跨场景稳定认知 · 只读', status:null, room:null}],
+        profile: [
+          {at:null, title:'小镇角色档案', text:'海边小镇的守灯人', source:'小镇角色设定', status:null, room:null},
+          {at, title:'本人稳定认知 · 自我称呼', text:'莉莉<b>XSS</b>', source:'跨场景稳定认知 · 只读', status:null, room:null},
+        ],
         relations: [{at, title:'本人关系认知', text:'主人：小舟', source:'跨场景关系认知 · 只读', status:null, room:null}],
         growth: [{at, title:'入睡记忆整理摘要', text:'今天约定了海边散步。\n标签：散步、海边', source:'入睡阶段摘要 · 只读', status:null, room:null}],
       };
-      const groupedCognitions = tab === 'profile' ? {
+      const groupedCognitions = tab === 'profile' && includeGrouped ? {
         aliases: [{kind:'self_alias', subject:'self', value:'莉莉<b>XSS</b>', salience:0.95, visibility:'personal', updatedAt:at*1000}],
         preferences: [{kind:'preference', subject:'茶饮', value:'喜欢热乌龙', salience:0.85, visibility:'public', updatedAt:at*1000}],
         traits: [{kind:'trait', subject:'性格', value:'温柔细腻', salience:0.8, visibility:'public', updatedAt:at*1000}],
@@ -1338,15 +1439,28 @@ async function exercise(page,{origin},width) {
     });
     await category('growth');
     await click('[data-tab=profile]');
-    await page.waitForSelector('#growth-items .record:has-text("本人稳定认知")');
+    await page.waitForSelector('#growth-items .record:has-text("小镇角色档案")');
     await page.waitForSelector('#growth-cognitions details.cog-group');
     assert.equal(await page.locator('#growth-cognitions details.cog-group').count(), 5);
     const cogText = await page.textContent('#growth-cognitions');
     for (const heading of ['称呼约定','喜好习惯','性格成长','人际印象','公开生活摘要']) assert.ok(cogText.includes(heading), heading);
+    assert.ok(cogText.includes('莉莉<b>XSS</b>'));
     assert.match(cogText, /喜欢热乌龙.*温柔细腻.*深夜不喝咖啡.*傍晚去看夕阳.*聊得很投机/s);
     assert.match(cogText, /底线.*念头/s);
     assert.equal(await page.locator('#growth-cognitions b').count(), 0);
-    assert.match(await page.textContent('#growth-items'), /莉莉<b>XSS<\/b>.*跨场景稳定认知 · 只读/);
+    const dedupedItemsText = await page.textContent('#growth-items');
+    assert.match(dedupedItemsText, /小镇角色档案.*海边小镇的守灯人.*小镇角色设定/s);
+    assert.doesNotMatch(dedupedItemsText, /本人稳定认知 · 自我称呼|跨场景稳定认知 · 只读/);
+    assert.equal(await page.locator('#growth-items b').count(), 0);
+    // Fallback compatibility when groupedCognitions is omitted.
+    includeGrouped = false;
+    await click('#refresh-growth');
+    await page.waitForSelector('#growth-items .record:has-text("本人稳定认知")');
+    assert.equal(await page.isVisible('#growth-cognitions'), false);
+    assert.equal(await page.locator('#growth-cognitions details.cog-group').count(), 0);
+    const fallbackItemsText = await page.textContent('#growth-items');
+    assert.match(fallbackItemsText, /小镇角色档案/);
+    assert.match(fallbackItemsText, /莉莉<b>XSS<\/b>.*跨场景稳定认知 · 只读/);
     assert.equal(await page.locator('#growth-items b').count(), 0);
     await click('[data-tab=growth]');
     await page.waitForSelector('#growth-items .record:has-text("入睡记忆整理摘要")');

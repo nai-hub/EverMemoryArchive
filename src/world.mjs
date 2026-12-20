@@ -1,4 +1,4 @@
-import {objectRules} from './object-rules.mjs';
+import {objectRules, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
 import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
 import {toolDefinition,lifeV5Definition,validArgs,validV2,validV3,validV5} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
@@ -242,6 +242,17 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const facCount=db.prepare('SELECT count(*) n FROM world_facilities WHERE placeId=?').get(actor.place).n;
     s.floorFull=local.length+counts.floor+facCount>=LIMIT;
     s.handFull=held.length+counts.hand>=LIMIT;
+    if (social) {
+      s.actors = vision.lit ? social.visibleActors(c, s) : [];
+      const names = new Set(), duplicates = new Set();
+      for (const {name} of s.actors) {
+        if (names.has(name)) duplicates.add(name);
+        names.add(name);
+      }
+      for (const peer of s.actors) if (duplicates.has(peer.name)) peer.ambiguous = true;
+      s.invitations = social.visibleInvitations(c, s);
+      s.jointActivities = social.visibleJointActivities(c, s);
+    }
     objects.extend(s,now());
     s.canFocus=vision.lit && !(social && db.prepare(`SELECT 1 FROM social_actor_state WHERE personaId=? AND (occluded<>0 OR isolatedZone IS NOT NULL)`).get(c.personaId));
     if (s.canFocus) {
@@ -267,22 +278,11 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       const sights = [...directSights, ...viaSights];
       if (sights.length) s.sights = sights;
     }
-    if (social) {
-      s.actors = vision.lit ? social.visibleActors(c, s) : [];
-      const names = new Set(), duplicates = new Set();
-      for (const {name} of s.actors) {
-        if (names.has(name)) duplicates.add(name);
-        names.add(name);
-      }
-      for (const peer of s.actors) if (duplicates.has(peer.name)) peer.ambiguous = true;
-      s.invitations = social.visibleInvitations(c, s);
-      s.jointActivities = social.visibleJointActivities(c, s);
-    }
     return s;
   }
 
-  function appearance({name,posture,wakefulness,ambiguous}) {
-    return {name,posture,...(wakefulness && {wakefulness}),...(ambiguous && {ambiguous:true})};
+  function appearance({name,posture,wakefulness,using,ambiguous}) {
+    return {name,posture,...(wakefulness && {wakefulness}),...(using && {using}),...(ambiguous && {ambiguous:true})};
   }
 
   function observe(s, observedAt, areaRef) {
@@ -294,9 +294,11 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
       name, sightRef, focusable, sound, ...(via && { via }),
     }));
-    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, hydrated, waterUnits }) => ({
+    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, hydrated, waterUnits, occupants, stateObj }) => ({
       name, facilityRef, template, capacity, occupied, affordances,
       ...(uses?.length && { uses }), ...(affordance && { affordance, affordanceRef }),
+      ...(occupants?.length && { occupants }),
+      ...(stateObj && Object.keys(stateObj).length && { state: stateObj }),
       ...(hydrated !== undefined && { hydrated, waterUnits }),
     }));
     if (s.actors?.length) lists.actors = s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef}));
@@ -388,6 +390,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const c=s.viewer;
     if (body?.sleeping(c) && name!=='controlActivity') return null;
     const handler=toolHandler(name);
+    if(['take','put','use','eat','drink','open','close'].includes(name) &&
+      s.sights?.some(x=>x.sightRef===(args.targetRef??args.itemRef))) return {rejected:'OUT_OF_REACH'};
     if(handler==='object' || (['take','put','drink'].includes(name) &&
       [...s.items,...s.inventory].some(v=>v.object && v.itemRef===args.itemRef))) return objects.resolve(s,call);
     if (name==='rememberIntent' && !['create','revise','withdraw','suspend','resume'].includes(args.operation)) {
@@ -425,7 +429,21 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           internal.choice={topic:item.name,context:s.actor.name,voluntary:true,alternatives:alternatives.length,constraints};
         }
       }
-      return body.check(c,internal) ? internal : null;
+      if (!body.check(c,internal)) {
+        if (name === 'focus' && internal.args.target?.kind === 'facility') {
+          const fac = s.facilities?.find(f => f.id === internal.args.target.id);
+          if (fac && OCCUPIABLE_TEMPLATES.has(fac.template)) {
+            if (!fac.selfSeated && fac.occupied >= fac.capacity) return { rejected: 'TARGET_OCCUPIED' };
+            if ((fac.anySeated || fac.otherSeat) && !fac.selfSeated) return { rejected: 'ACTIVITY_CONFLICT' };
+          }
+        }
+        if (name === 'sleep') {
+          const act = body.snapshot(c).activity;
+          if (act?.status === 'active' && act.action === 'read') return { rejected: 'ACTIVITY_CONFLICT' };
+        }
+        return null;
+      }
+      return internal;
     }
     const floorItem = ref => s.items.find(i => i.itemRef === ref);
     const heldItem = ref => s.inventory.find(i => i.itemRef === ref);
@@ -441,6 +459,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         const fac = s.facilities?.find(f => f.facilityRef === ref);
         if (fac) return { kind: 'facility', name: fac.name, template: fac.template, capacity: fac.capacity, occupied: fac.occupied, affordances: fac.affordances,
           ...(fac.uses?.length && { uses: fac.uses }), ...(fac.affordance && { affordance: fac.affordance, affordanceRef: fac.affordanceRef }),
+          ...(fac.occupants?.length && { occupants: fac.occupants }),
+          ...(fac.stateObj && Object.keys(fac.stateObj).length && { state: fac.stateObj }),
           ...(fac.hydrated !== undefined && { hydrated: fac.hydrated, waterUnits: fac.waterUnits }) };
         const place = ref === s.here.destinationRef ? s : exit(ref);
         if (place) return { kind:'place', name:place.name };
@@ -528,8 +548,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         runtimeGeneration: c.runtimeGeneration, permissionVersion: c.permissionVersion, attemptId: c.attemptId };
     const receiptId = randomUUID();
     let visible, effect, domain;
-    const slots=name==='changePlan' && call.args.operation!=='cancel' && (target?.goal?.kind==='route' || (target?.itemId && JSON.parse(target.goal).kind==='route'))?2:stages(call);
-    if (!target) visible = rejected(name==='changePlan' && call.args.planRef!==plans?.view(c).planRef ? 'STALE_VERSION' : 'NOT_AVAILABLE').visible;
+    const customRejected = !!target?.rejected && toolHandler(name) !== 'social' && c.subjectKind !== 'world_agent';
+    const slots=(!target || customRejected) ? 0 : (name==='changePlan' && call.args.operation!=='cancel' && (target?.goal?.kind==='route' || (target?.itemId && JSON.parse(target.goal).kind==='route'))?2:stages(call));
+    if (!target || customRejected) visible = rejected(target?.rejected ?? (name==='changePlan' && call.args.planRef!==plans?.view(c).planRef ? 'STALE_VERSION' : 'NOT_AVAILABLE')).visible;
     else if (slots && !fits(rootEventId,turnId,slots)) visible=rejected('STAGE_LIMIT').visible;
     else if (c.subjectKind === 'world_agent') {
       domain = worldAgent.apply(c, call, target, receiptId, key, payload);
@@ -553,6 +574,12 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           ? social.apply(c,call,target,receiptId,s)
           : body.apply(c,target,receiptId);
       visible=domain.visible;
+      if ((name === 'sleep' || (name === 'controlActivity' && call.args.operation === 'resume')) && visible?.activity?.onBed) {
+        const fac = s.facilities?.find(f => f.template === 'bed' && f.selfSeated);
+        if (fac) {
+          visible = domain.visible = { ...visible, facilityRef: fac.facilityRef, activity: { ...visible.activity, facilityRef: fac.facilityRef } };
+        }
+      }
     }
     else if (name === 'inspect') {
       visible = { status: 'inspected', source: 'world', scope: 'local', observedAt: clock(),
@@ -660,18 +687,19 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       const s = scene(c);
       const target=s && resolve(s,call);
       const linked=call.args.commitmentRef && call.name!=='rememberIntent';
-      return {key,s,target:linked?goals?.associate(c,call,target):target};
+      return {key,s,target:linked && !target?.rejected?goals?.associate(c,call,target):target};
     }
     const first = read(check);
     if (first.result) return first.result;
-    if (first.target) beforeCommit?.();
+    if (first.target && !first.target.rejected) beforeCommit?.();
     return write(() => {
       if (!parseCall(call, subjectKind, v2, v3, v5)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();
       if (!(at < c.expiresAt)) return rejected('FORBIDDEN');
-      return record(c, call, second.key, payload, second.s, first.target && second.target, at);
+      const finalTarget = first.target?.rejected ? first.target : (first.target && second.target);
+      return record(c, call, second.key, payload, second.s, finalTarget, at);
     });
   }
 

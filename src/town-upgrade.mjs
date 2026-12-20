@@ -3,7 +3,7 @@
 import {digest,previewPolicy} from './runtime.mjs';
 import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,townTools,sceneTownTools,bionicTownTools} from './tool-catalog.mjs';
 import {worldLimit,seedSights} from './world.mjs';
-import {objectRules,floorCount,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
+import {objectRules,floorCount,ensureObjectTables,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
 import {enableTemperature,carryBookmark,carryActivity,activitySource,recordActivityCarry,upgradeBodyRule} from './material.mjs';
 import {carryMemories,personalIntentions,previewSoloIntentions,carrySoloIntention} from './cognition.mjs';
 import {roomMemoryKey,backfillChatThreadState} from './town-room.mjs';
@@ -17,6 +17,8 @@ const feature='seaside-life-054';
 const m2m3Feature='seaside-m2-m3';
 const chatFeature='seaside-r11-chat';
 const memoryFeature='seaside-r12-memory';
+const livingFeature='seaside-r13-living';
+const m2m3FacilityTemplates=new Set(['seat','planter','vessel','storage','panel']);
 const unsettled=[
   "turns WHERE state IN ('running','queued')", "native_calls WHERE state='pending'",
   "world_agent_calls WHERE state='pending'", "gate_attempt WHERE state IN ('possible','reserved','metered')",
@@ -156,13 +158,14 @@ export function previewM2M3Upgrade({db,projectId,worldInstanceId,world,toRule=2,
     if (source && a.since<=tick && a.due>tick) carries.push({activityId:a.activityId,source});
   }
   const transparentObjects=(world?.objects??[]).filter(o=>o?.transparent===true && o?.shape==='panel');
-  const facilities=(world?.facilities??[]).filter(f=>one('SELECT 1 FROM world_places WHERE id=?',f.placeId));
+  const m2m3WorldFacilities=(world?.facilities??[]).filter(f=>m2m3FacilityTemplates.has(f?.template));
+  const facilities=m2m3WorldFacilities.filter(f=>one('SELECT 1 FROM world_places WHERE id=?',f.placeId));
   const sights=(world?.sights??[]).filter(s=>one('SELECT 1 FROM world_places WHERE id=?',s.placeId));
   const plants=(world?.items??[]).filter(i=>i?.id==='plant'||i?.template==='planter');
   const sources=[];
   if (online) {
     check(actors.length && actors.every(a=>a.enabled===1) && bodies.every(b=>b.at<=tick));
-    check(facilities.length===world.facilities.length && sights.length===world.sights.length);
+    check(facilities.length===m2m3WorldFacilities.length && sights.length===world.sights.length);
     for (const o of transparentObjects) {
       const row=one("SELECT * FROM world_objects WHERE id=? AND place=? AND fixed=1 AND shape='panel'",o.id,o.placeId);
       check(row);sources.push(row);
@@ -374,4 +377,58 @@ export function applyMemoryUpgrade(options) {
     .run(pending.featureKey, approval, at, ms, pending.actors.length, 0).changes === 1);
   check(!db.prepare(`PRAGMA foreign_key_check`).get());
   return { status: 'applied', approval, at };
+}
+
+export function previewLivingUpgrade({db, projectId, worldInstanceId, world}) {
+  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  const one = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
+  check(store && !one(`SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'`) && one(`SELECT 1 FROM world_seed`));
+  const featureKey = livingFeature;
+  if (one(`SELECT 1 FROM sqlite_schema WHERE name='town_feature_upgrades'`)) {
+    const prior = one(`SELECT approval FROM town_feature_upgrades WHERE feature=?`, featureKey);
+    if (prior) return { status: 'applied', approval: prior.approval };
+  }
+  const people = all(`SELECT p.personaId FROM people p JOIN town_people t ON t.id=p.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
+    JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
+  check(people.length > 0 && people.length <= 16 && ['people','town_people','world_actors'].every(t => one(`SELECT count(*) n FROM ${t}`).n === people.length));
+  const wfSchema = one(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='world_facilities'`);
+  const wfCols = new Set(wfSchema ? all(`PRAGMA table_info(world_facilities)`).map(r => r.name) : []);
+  const needsDdlMigration = !wfSchema || !wfSchema.sql?.includes("'bed'") || !wfCols.has('state');
+  const existingFacCount = wfSchema ? one(`SELECT count(*) n FROM world_facilities`).n : 0;
+  const placeAdditions = new Map();
+  const missingFacilities = [];
+  for (const f of world?.facilities ?? []) {
+    if (!f || typeof f !== 'object' || !one(`SELECT 1 FROM world_places WHERE id=?`, f.placeId)) continue;
+    if (wfSchema && one(`SELECT 1 FROM world_facilities WHERE id=?`, f.id)) continue;
+    check(!one(`SELECT 1 FROM world_items WHERE id=?`, f.id) && !one(`SELECT 1 FROM world_objects WHERE id=?`, f.id));
+    const addedInPlace = (placeAdditions.get(f.placeId) ?? 0) + 1;
+    placeAdditions.set(f.placeId, addedInPlace);
+    check(floorCount(db, f.placeId) + addedInPlace <= worldLimit);
+    check(existingFacCount + missingFacilities.length + 1 <= 48);
+    missingFacilities.push(f);
+  }
+  const projection = { feature: featureKey, store, projectId, worldInstanceId, facilities: missingFacilities };
+  return { status: 'ready', featureKey, approval: digest(projection), needsDdlMigration, facilities: missingFacilities, actorsCount: people.length };
+}
+
+export function applyLivingUpgrade(options) {
+  const { db, approval, ms = Date.now() } = options;
+  const pending = previewLivingUpgrade(options);
+  if (pending.status === 'applied') {
+    check(approval === pending.approval, 'STALE_UPGRADE');
+    return { status: 'applied', approval: pending.approval };
+  }
+  check(approval === pending.approval, 'STALE_UPGRADE');
+  const at = db.prepare(`SELECT tick FROM world_clock`).get().tick;
+  db.exec(`CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+    at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT`);
+  ensureObjectTables(db);
+  seedFacilities(db, pending.facilities, true, worldLimit);
+  check(db.prepare(`INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)`)
+    .run(pending.featureKey, approval, at, ms, pending.actorsCount, 0).changes === 1);
+  check(!db.prepare(`PRAGMA foreign_key_check`).get());
+  return { status: 'applied', approval, at, added: pending.facilities.length };
 }

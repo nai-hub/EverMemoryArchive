@@ -14,7 +14,7 @@ import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
 import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
-import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade} from './town-upgrade.mjs';
+import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade} from './town-upgrade.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
@@ -30,7 +30,7 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
@@ -88,8 +88,18 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           ORDER BY at DESC,rowid DESC LIMIT ?`,pid,p.permissionVersion,p.runtimeGeneration,kind,kind,limit)
           .filter(r=>!containsToolProtocol(r.title) && !containsToolProtocol(r.text));
       };
+      const momentContext=c=>{
+        const pid=typeof c==='string'?c:c?.personaId;
+        if (!pid) return null;
+        const tp=one('SELECT sharing FROM town_people WHERE id=?',pid);
+        const lastMoment=one('SELECT max(at) AS lastAt FROM town_moments WHERE sender=?',pid);
+        const cutoff=Math.max(0,tick()-43200);
+        const hasRecentHighlight=!!one(`SELECT 1 FROM mat_activities WHERE personaId=? AND since>=? AND status IN ('completed','active','paused') LIMIT 1`,pid,cutoff) ||
+          !!one(`SELECT 1 FROM cognition_history WHERE personaId=? AND occurredAt>=? AND source IN ('activity.ended','object.changed','social.spoken') LIMIT 1`,pid,cutoff);
+        return {sharing:tp?.sharing===1,lastMomentAt:lastMoment?.lastAt??null,hasRecentHighlight};
+      };
       core=openCore({store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,onCognitionChanged:()=>bumpVersion(),selectModel:c=>models.select(c),
-        conversation,personalInChat:true,notesLookup,chatInbox:c=>room.inboxSnapshot(c),
+        conversation,personalInChat:true,notesLookup,momentContext,chatInbox:c=>room.inboxSnapshot(c),
         onActivityCommitted:(c,name,visible)=>{
           if (['move','sleep','rest','read','eat','drink','focus','startJoint'].includes(name) && visible?.status!=='rejected') room.clearFocus(c.personaId);
         },
@@ -172,6 +182,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (m2m3Approval) applyM2M3Upgrade({db,core,world,projectId,worldInstanceId,approval:m2m3Approval,cutover:m2m3Cutover,ms:boot,authorizeTools:true});
       if (chatApproval) applyChatUpgrade({db,core,projectId,worldInstanceId,approval:chatApproval,ms:boot,authorizeTools:true});
       if (memoryApproval) applyMemoryUpgrade({db,core,projectId,worldInstanceId,approval:memoryApproval,ms:boot,authorizeTools:true});
+      if (livingApproval) applyLivingUpgrade({db,world,projectId,worldInstanceId,approval:livingApproval,ms:boot});
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });

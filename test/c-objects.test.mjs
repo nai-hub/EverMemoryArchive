@@ -149,7 +149,7 @@ test('G10 two independent writers observe one remaining portion, only one commit
 test('G07 I03 → I05 · a window on the second page can be opened within the same turn',async t=>{
   const items=Array.from({length:16},(_,i)=>({id:'a'+i,placeId:'study',name:'物件'+i}));
   const objects=[{...world.objects[0],placeId:'study'}];
-  const f=setup(t,{world:{...world,items,objects}}),p=(await f.add('reader')).people[0];
+  const f=setup(t,{world:{...world,items,objects,facilities:[]}}),p=(await f.add('reader')).people[0];
   await f.say(p.session,'test');
   f.reply.push(i=>{
     const v=data(i).scene;
@@ -312,6 +312,6 @@ test('W01/G10 public map excludes restricted, dark, invalid and unsupported plac
     UPDATE world_objects SET rule=99 WHERE id='cupboard';
     UPDATE object_origins SET sourceEvent='invalid' WHERE id='casement';
     UPDATE object_origins SET initialWater=0 WHERE id='jug'`);
-  assert.deepEqual(await kitchen(),world.items.filter(i=>i.placeId==='kitchen').map(i=>i.name).sort());
+  assert.deepEqual((await kitchen()).sort(),[...world.items,...world.facilities].filter(i=>i.placeId==='kitchen').map(i=>i.name).sort());
   assert.equal(f.requests.length,0);
 });

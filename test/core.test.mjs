@@ -247,7 +247,7 @@ test('V-R10: two independent executors race a single authorized completion', {ti
   assert.equal(s.events.drain(),1);
 });
 
-import {openCore, session} from '../src/core.mjs';
+import {openCore, session, buildStimuliText} from '../src/core.mjs';
 import {createWorld} from '../src/world.mjs';
 test('I05/I08: restart after effect commit only looks up durable results, missing command is quarantined',async t=>{
   const s=fixture(t);
@@ -1037,4 +1037,330 @@ test('EO-02 · move returning visible.scene indexes new location itemRef into sh
   assert.deepEqual(reqs[3].tools, []);
   assert.match(reqs[3].messages.at(-1).payload.text, /^【本轮收尾提示】本轮无可用工具/);
   assert.equal(reqs[3].messages.filter(m => m.payload?.text?.includes?.('【本轮收尾提示】')).length, 1);
+});
+
+test('R13-04 Unit: buildStimuliText 闲暇朋友圈自然分享线索（非强迫、12h 门限与非闲暇隔离）', () => {
+  const nowSec = 1_700_100_000;
+
+  // 1) isInitiative=true && sharing=true && 从未发帖(lastMomentAt:null) && hasRecentHighlight=true -> 注入温和线索
+  const firstNeverPosted = buildStimuliText(
+    { place: { name: '客厅' }, actors: [], observedAt: nowSec },
+    [],
+    { text: '一段空闲时间。' },
+    {
+      isInitiative: true,
+      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: true },
+    },
+  );
+  assert.match(firstNeverPosted, /生活随想/);
+  assert.match(firstNeverPosted, /compose/);
+  assert.match(firstNeverPosted, /share/);
+  assert.match(firstNeverPosted, /保持沉默/);
+
+  // 2) 距上次发帖超过 12h (>43200s)，且有 wishes / scene.facilities / scene.sights 其一 -> 注入线索
+  const withWish = buildStimuliText(
+    { place: { name: '书房' }, actors: [], observedAt: nowSec },
+    [],
+    null,
+    {
+      isInitiative: true,
+      wishes: [{ kind: 'wish', value: '想在海边喝热茶' }],
+      momentContext: { sharing: true, lastMomentAt: nowSec - 43201 },
+    },
+  );
+  assert.match(withWish, /生活随想/);
+
+  const withExtraFacility = buildStimuliText(
+    { place: { name: '露台' }, actors: [], observedAt: nowSec },
+    [],
+    null,
+    {
+      isInitiative: true,
+      scene: { facilities: [{ name: '松木长椅' }] },
+      momentContext: { sharing: true, lastMomentAt: nowSec - 50000 },
+    },
+  );
+  assert.match(withExtraFacility, /生活随想/);
+
+  const withSceneSight = buildStimuliText(
+    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
+    [],
+    null,
+    {
+      isInitiative: true,
+      momentContext: { sharing: true, lastMomentAt: null },
+    },
+  );
+  assert.match(withSceneSight, /生活随想/);
+
+  // 3) 无近期亮点/愿望/设施/风景时，即使超过 12h 也不强行注入
+  const noHighlight = buildStimuliText(
+    { place: { name: '走廊' }, actors: [], observedAt: nowSec },
+    [],
+    null,
+    {
+      isInitiative: true,
+      wishes: [],
+      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: false },
+    },
+  );
+  assert.doesNotMatch(noHighlight, /生活随想|compose|share/);
+
+  // 4) lastMomentAt 在 12h 内（含恰好 43200s 边界）-> 不注入
+  const within12h = buildStimuliText(
+    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
+    [],
+    null,
+    {
+      isInitiative: true,
+      momentContext: { sharing: true, lastMomentAt: nowSec - 3600, hasRecentHighlight: true },
+    },
+  );
+  assert.doesNotMatch(within12h, /生活随想/);
+
+  const exact12h = buildStimuliText(
+    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
+    [],
+    null,
+    {
+      isInitiative: true,
+      momentContext: { sharing: true, lastMomentAt: nowSec - 43200, hasRecentHighlight: true },
+    },
+  );
+  assert.doesNotMatch(exact12h, /生活随想/);
+
+  // 5) sharing === false -> 不注入
+  const sharingOff = buildStimuliText(
+    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
+    [],
+    null,
+    {
+      isInitiative: true,
+      momentContext: { sharing: false, lastMomentAt: null, hasRecentHighlight: true },
+    },
+  );
+  assert.doesNotMatch(sharingOff, /生活随想/);
+
+  // 6) 非 isInitiative（如私聊/群聊）-> 不注入
+  const chatTurn = buildStimuliText(
+    { place: { name: '客厅' }, actors: [{ name: '主人' }], observedAt: nowSec, sights: [{ name: '灯塔' }] },
+    [],
+    { text: '今晚吃什么' },
+    {
+      isInitiative: false,
+      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: true },
+    },
+  );
+  assert.doesNotMatch(chatTurn, /生活随想/);
+
+  // 7) 定时提醒轮（contentRef: plan-due）-> 不注入
+  const reminderTurn = buildStimuliText(
+    { place: { name: '书房' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
+    [],
+    { text: '你曾安排的提醒到期了' },
+    {
+      isInitiative: true,
+      contentRef: 'plan-due',
+      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: true },
+    },
+  );
+  assert.doesNotMatch(reminderTurn, /生活随想/);
+});
+
+test('R13-04 Integration: openCore momentContext 仅在 initiative 轮触发，支持自主沉默且保持 EO-01 前缀缓存与 EO-02 收尾门禁', async t => {
+  const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
+  const root = mkdtempSync(join(tmpdir(), 'ema-core-r13-moment-'));
+  let ms = 1_700_200_000_000;
+  const seenMomentCtxCalls = [];
+
+  const core = openCore({
+    file: join(root, 'moment-core.sqlite'),
+    projectId: 'p-r13-m1',
+    worldInstanceId: 'w-r13-m1',
+    clock: () => ms++,
+    policy: createPenguinPolicy({ toolCalls: 2, turnAttempts: 3, rootAttempts: 6 }),
+    momentContext: ctx => {
+      seenMomentCtxCalls.push({ personaId: ctx.personaId, contentRef: ctx.contentRef, sessionId: ctx.sessionId ?? null });
+      return { sharing: true, lastMomentAt: null, hasRecentHighlight: true };
+    },
+  });
+  t.after(() => { core.close(); rmSync(root, { recursive: true, force: true }); });
+
+  core.register({ personaId: 'a', profile: 'PROFILE_MOMENT_A', tools: [...bionicTownTools], catalogVersion: bionicCatalogVersion });
+  core.register({ personaId: 'b', profile: 'PROFILE_MOMENT_B', tools: [...bionicTownTools], catalogVersion: bionicCatalogVersion });
+  core.seed({
+    places: [{ id: 'r1', name: '露台', neighbors: ['r2'] }, { id: 'r2', name: '书房', neighbors: ['r1'] }],
+    actors: [{ personaId: 'a', placeId: 'r1' }, { personaId: 'b', placeId: 'r1' }],
+    items: [],
+    sights: [{ id: 'sea', name: '远处海岸灯塔', placeId: 'r1', focusable: true }],
+  });
+
+  // 写入一条公开 fact，确认 "生活随想 · ... 近况" 线索可自然触发相关记忆浮现
+  core.cognition.record({
+    personaId: 'a',
+    kind: 'fact',
+    subject: '生活随想',
+    value: '最近傍晚在露台看灯塔的近况很想记下来',
+    at: Math.floor(ms / 1000) - 50000,
+  });
+
+  const runLive = async (personaId, sourceId, contentRef, resolveFn, genFn, route = undefined) => {
+    const wake = core.signal({ personaId, sourceId, contentRef, deadline: ms + 60000, ...(route && { route }) });
+    const ack = core.consume(wake);
+    core.confirm(ack);
+    const reqs = [];
+    const res = await core.run(personaId, {
+      sdk,
+      expectedTurn: ack.turnId,
+      resolve: resolveFn,
+      generate: async ({ wire, permit }) => {
+        permit(Buffer.byteLength(wire));
+        const req = JSON.parse(wire);
+        reqs.push(req);
+        return genFn(req, reqs.length - 1);
+      },
+    });
+    return { res, reqs };
+  };
+
+  const initResolve = () => ({
+    text: '一段空闲时间。',
+    scope: 'public',
+    background: false,
+    thinking: 'low',
+    prior: [],
+    identity: { displayName: '角色' },
+    isChatV4: true,
+    bionicMemory: true,
+  });
+
+  // 1) 闲暇 initiative 轮：调用 momentContext，自然浮现近况记忆，支持仅调用 2 个工具并在 finalOnly 时自主选择沉默
+  const { res: resSilent, reqs: reqsSilent } = await runLive('a', 'init-silent', 'initiative', initResolve, (req, idx) => {
+    if (idx === 0) {
+      return {
+        value: [
+          sdk.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'm-obs-1' }),
+          sdk.toolCall({ name: 'viewPlan', arguments: '{}', toolCallId: 'm-plan-1' }),
+        ],
+        inputUnits: 120,
+        outputUnits: 30,
+      };
+    }
+    // 自主选择沉默，不调用 compose/share 零错误完成
+    return { value: [sdk.assistantText('')], inputUnits: 100, outputUnits: 10 };
+  });
+  assert.equal(resSilent.outcome, 'silent');
+  assert.equal(reqsSilent.length, 2);
+  assert.ok(seenMomentCtxCalls.some(x => x.personaId === 'a' && x.contentRef === 'initiative' && x.sessionId === null));
+
+  // 验证 EO-01 多轮前缀与 EO-02 finalOnly 收尾提示
+  const marker = ',"turnNotice":';
+  assert.equal(
+    reqsSilent[0].systemPrompt.slice(0, reqsSilent[0].systemPrompt.indexOf(marker)),
+    reqsSilent[1].systemPrompt.slice(0, reqsSilent[1].systemPrompt.indexOf(marker)),
+  );
+  assert.deepEqual(reqsSilent[1].tools, []);
+  assert.match(reqsSilent[1].messages.at(-1).payload.text, /^【本轮收尾提示】本轮无可用工具/);
+
+  // 验证生活随想语义线索成功在 memoryCues.personaCognitions.facts 中浮现对应近况认知
+  const snapA = JSON.parse(reqsSilent[0].systemPrompt.split('\n').at(-1));
+  assert.ok(snapA.memoryCues.personaCognitions.facts.some(f => f.subject === '生活随想'));
+
+  // 2) 对照角色 b 的 initiative 轮：验证 static rules prefix before profile 与 a 完全一致
+  const { res: resB, reqs: reqsB } = await runLive('b', 'init-b', 'initiative', initResolve, () => ({
+    value: [sdk.assistantText('嗯')],
+    inputUnits: 100,
+    outputUnits: 10,
+  }));
+  assert.equal(resB.outcome, 'completed');
+  const idxA = reqsSilent[0].systemPrompt.indexOf('PROFILE_MOMENT_A');
+  const idxB = reqsB[0].systemPrompt.indexOf('PROFILE_MOMENT_B');
+  assert.ok(idxA > 300);
+  assert.equal(idxA, idxB);
+  assert.equal(reqsSilent[0].systemPrompt.slice(0, idxA), reqsB[0].systemPrompt.slice(0, idxB));
+
+  // 3) 私聊轮（sessionId 非空）：绝不触发 momentContext
+  const callsBeforeChat = seenMomentCtxCalls.length;
+  const privRoute = {
+    channelPluginId: 'ema-town', accountRef: 'local', ownerId: 'owner',
+    scope: 'private', senderRef: 'owner', externalConversationRef: 'priv-a',
+    audienceRef: 'a', bindingVersion: 1,
+  };
+  const { res: resChat } = await runLive(
+    'a',
+    'priv-chat-1',
+    'letter:1',
+    () => ({
+      text: '在吗',
+      scope: 'private',
+      background: false,
+      thinking: 'low',
+      prior: [],
+      identity: { displayName: 'a' },
+      isChatV4: true,
+      bionicMemory: true,
+    }),
+    () => ({ value: [sdk.assistantText('在的')], inputUnits: 80, outputUnits: 10 }),
+    privRoute,
+  );
+  assert.equal(resChat.outcome, 'completed');
+  assert.equal(seenMomentCtxCalls.length, callsBeforeChat);
+
+  // 4) 定时提醒轮（plan-due）：绝不触发 momentContext
+  const { res: resSchedule } = await runLive('a', 'mk-intent', 'initiative', initResolve, (req, idx) => {
+    const snap = JSON.parse(req.systemPrompt.split('\n').at(-1));
+    if (idx === 0) {
+      return {
+        value: [sdk.toolCall({ name: 'rememberIntent', arguments: JSON.stringify({ operation: 'create', text: '提醒我整理笔记' }), toolCallId: 'mk-int-1' })],
+        inputUnits: 80,
+        outputUnits: 20,
+      };
+    }
+    if (idx === 1) {
+      const intentRef = JSON.parse(req.messages.at(-1).payload.output).intentRef;
+      const worldSec = snap.scene.observedAt;
+      return {
+        value: [sdk.toolCall({
+          name: 'changePlan',
+          arguments: JSON.stringify({
+            operation: 'add',
+            planRef: snap.plan.planRef,
+            goalRef: intentRef,
+            timeWindow: { startAt: worldSec + 10, endAt: worldSec + 20, timeZone: 'UTC' },
+          }),
+          toolCallId: 'mk-plan-1',
+        })],
+        inputUnits: 80,
+        outputUnits: 20,
+      };
+    }
+    return { value: [sdk.assistantText('记下了')], inputUnits: 80, outputUnits: 10 };
+  });
+  assert.equal(resSchedule.outcome, 'completed');
+  const dueSec = 12;
+  core.advance(dueSec);
+  core.drain();
+  const advRes = core.advance(dueSec);
+  assert.equal(advRes.reminders, 1);
+
+  const callsBeforeReminder = seenMomentCtxCalls.length;
+  const remRes = await core.run('a', {
+    sdk,
+    resolve: () => ({
+      text: '你曾安排的提醒到期了，可查看自己的计划。',
+      scope: 'private',
+      background: true,
+      thinking: 'low',
+      prior: [],
+      identity: { displayName: 'a' },
+      isChatV4: true,
+      bionicMemory: true,
+    }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      return { value: [sdk.assistantText('')], inputUnits: 80, outputUnits: 10 };
+    },
+  });
+  assert.equal(remRes.outcome, 'silent');
+  assert.equal(seenMomentCtxCalls.length, callsBeforeReminder);
 });

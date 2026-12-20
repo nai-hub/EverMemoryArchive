@@ -98,6 +98,7 @@
       </section>
       <section id="world" hidden>
         <div class="section-head row"><div><h1><i class="glyph crystal" aria-hidden="true"></i>小镇漫游</h1><p id="world-time"></p></div><button id="build" class="primary"><svg><use href="#i-add"/></svg>管理小镇</button></div>
+        <div id="world-eco" class="world-eco" aria-label="小镇生态概况"></div>
         <section id="kitchen-supply" class="panel" aria-label="小厨房补给">
           <div><h2>小厨房 · 地面物资</h2>
             <p id="kitchen-stock"></p>
@@ -296,8 +297,9 @@
             <label>名称<input id="building-name" maxlength="32" required></label></div>
           <label><span id="target-label"></span><select id="target" required></select></label>
           <div class="fields" id="template-fields" hidden>
-            <label>物品模板<select id="item-template"></select></label>
+            <label>物品模板<select id="item-template" aria-describedby="template-hint"></select></label>
             <label id="capacity-field">容量<input id="capacity" type="number" min="1" step="1"></label>
+            <small id="template-hint" class="template-hint"></small>
           </div>
           <label id="region-field">所在区域（可选）<input id="region" maxlength="20"></label>
           <label id="pages-field">书页 · 每行一页，共 1–20 页，每页最多 500 字<textarea id="pages" rows="5"></textarea></label>

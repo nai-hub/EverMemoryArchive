@@ -1,44 +1,289 @@
 {
   "places": [
-    {"id":"study","temperature":"mild","name":"海边小屋 · 书房","neighbors":["terrace","kitchen","bedroom"]},
-    {"id":"bedroom","temperature":"mild","name":"阁楼卧室","neighbors":["study"]},
-    {"id":"kitchen","temperature":"hot","name":"小厨房","neighbors":["study","terrace"]},
-    {"id":"terrace","temperature":"cold","name":"海景露台","neighbors":["study","kitchen","beach"]},
-    {"id":"beach","temperature":"cold","name":"潮池海岸","neighbors":["terrace","square"]},
-    {"id":"square","temperature":"mild","name":"灯塔广场","neighbors":["beach"]}
+    {
+      "id": "study",
+      "temperature": "mild",
+      "name": "海边小屋 · 书房",
+      "neighbors": [
+        "terrace",
+        "kitchen",
+        "bedroom"
+      ]
+    },
+    {
+      "id": "bedroom",
+      "temperature": "mild",
+      "name": "阁楼卧室",
+      "neighbors": [
+        "study"
+      ]
+    },
+    {
+      "id": "kitchen",
+      "temperature": "hot",
+      "name": "小厨房",
+      "neighbors": [
+        "study",
+        "terrace"
+      ]
+    },
+    {
+      "id": "terrace",
+      "temperature": "cold",
+      "name": "海景露台",
+      "neighbors": [
+        "study",
+        "kitchen",
+        "beach"
+      ]
+    },
+    {
+      "id": "beach",
+      "temperature": "cold",
+      "name": "潮池海岸",
+      "neighbors": [
+        "terrace",
+        "square"
+      ]
+    },
+    {
+      "id": "square",
+      "temperature": "mild",
+      "name": "灯塔广场",
+      "neighbors": [
+        "beach"
+      ]
+    }
   ],
   "objects": [
-    {"id":"casement","rule":1,"name":"朝海的窗","shape":"panel","placeId":"kitchen","fixed":true,"transparent":true},
-    {"id":"cupboard","rule":1,"name":"木柜","shape":"storage","placeId":"kitchen","fixed":true,"capacity":4},
-    {"id":"jug","rule":1,"name":"玻璃水壶","shape":"vessel","placeId":"kitchen","capacity":4,"water":2},
-    {"id":"cup-blue","rule":1,"name":"蓝杯","shape":"vessel","inside":"cupboard","capacity":1},
-    {"id":"cup-white","rule":1,"name":"白杯","shape":"vessel","placeId":"kitchen","capacity":1}
+    {
+      "id": "casement",
+      "rule": 1,
+      "name": "朝海的窗",
+      "shape": "panel",
+      "placeId": "kitchen",
+      "fixed": true,
+      "transparent": true
+    },
+    {
+      "id": "cupboard",
+      "rule": 1,
+      "name": "木柜",
+      "shape": "storage",
+      "placeId": "kitchen",
+      "fixed": true,
+      "capacity": 4
+    },
+    {
+      "id": "jug",
+      "rule": 1,
+      "name": "玻璃水壶",
+      "shape": "vessel",
+      "placeId": "kitchen",
+      "capacity": 4,
+      "water": 2
+    },
+    {
+      "id": "cup-blue",
+      "rule": 1,
+      "name": "蓝杯",
+      "shape": "vessel",
+      "inside": "cupboard",
+      "capacity": 1
+    },
+    {
+      "id": "cup-white",
+      "rule": 1,
+      "name": "白杯",
+      "shape": "vessel",
+      "placeId": "kitchen",
+      "capacity": 1
+    }
   ],
   "sights": [
-    {"id":"sea","name":"海面","placeId":"terrace","via":[{"placeId":"kitchen","objectId":"casement"}]}
+    {
+      "id": "sea",
+      "name": "海面",
+      "placeId": "terrace",
+      "via": [
+        {
+          "placeId": "kitchen",
+          "objectId": "casement"
+        }
+      ]
+    }
   ],
   "facilities": [
-    {"id":"terrace-bench","name":"露台长椅","placeId":"terrace","template":"seat","capacity":1,"affordances":["sit"]}
+    {
+      "id": "terrace-bench",
+      "name": "露台长椅",
+      "placeId": "terrace",
+      "template": "seat",
+      "capacity": 1,
+      "affordances": [
+        "sit"
+      ]
+    },
+    {
+      "id": "attic-bed-1",
+      "name": "松木单人床（靠窗）",
+      "placeId": "bedroom",
+      "template": "bed",
+      "capacity": 1,
+      "affordances": [
+        "lie_down",
+        "get_up"
+      ]
+    },
+    {
+      "id": "attic-bed-2",
+      "name": "松木单人床（中铺）",
+      "placeId": "bedroom",
+      "template": "bed",
+      "capacity": 1,
+      "affordances": [
+        "lie_down",
+        "get_up"
+      ]
+    },
+    {
+      "id": "attic-bed-3",
+      "name": "松木单人床（里侧）",
+      "placeId": "bedroom",
+      "template": "bed",
+      "capacity": 1,
+      "affordances": [
+        "lie_down",
+        "get_up"
+      ]
+    },
+    {
+      "id": "bedside-lamp",
+      "name": "暖光台灯",
+      "placeId": "bedroom",
+      "template": "lamp",
+      "capacity": 1,
+      "affordances": [
+        "switch_on",
+        "switch_off"
+      ],
+      "state": {
+        "lit": true
+      }
+    },
+    {
+      "id": "study-desk",
+      "name": "临窗书桌",
+      "placeId": "study",
+      "template": "desk",
+      "capacity": 1,
+      "affordances": [
+        "sit",
+        "stand"
+      ]
+    },
+    {
+      "id": "study-shelf",
+      "name": "公共书架",
+      "placeId": "study",
+      "template": "shelf",
+      "capacity": 8,
+      "affordances": []
+    },
+    {
+      "id": "kitchen-stove",
+      "name": "海盐小灶台",
+      "placeId": "kitchen",
+      "template": "cookware",
+      "capacity": 1,
+      "affordances": []
+    },
+    {
+      "id": "tea-kettle",
+      "name": "陶土茶壶",
+      "placeId": "kitchen",
+      "template": "cookware",
+      "capacity": 1,
+      "affordances": []
+    },
+    {
+      "id": "square-board",
+      "name": "灯塔公告留言板",
+      "placeId": "square",
+      "template": "noteboard",
+      "capacity": 16,
+      "affordances": []
+    }
   ],
   "items": [
-    {"id":"pool","placeId":"study","name":"《潮池手记》","kind":"book","pages":[
-      "退潮后，礁石之间留下一个个小水洼。把脸凑近水面，先看到的是一小片天空。",
-      "等倒影散开，一枚贝壳忽然迈着细腿走了。寄居蟹背着自己的家，沿石缝慢慢爬。",
-      "岸边的水位又升了起来。两片小小的海连成一片，贝壳也消失在波纹里。",
-      "第二天，我带了一只空螺壳来。沙上印着两行浅浅的点，一直通往岩缝。",
-      "新壳还在，旧壳却不见了。我在本子上把‘搬走’划掉，改成了‘没有看见’。"
-    ]},
-    {"id":"glass","placeId":"study","name":"一壶凉水","kind":"water","portions":6},
-    {"id":"bread","placeId":"study","name":"奶油面包","kind":"food","portions":4},
-    {"id":"rice","placeId":"kitchen","name":"蟹肉饭团","kind":"food","portions":40},
-    {"id":"apple","placeId":"kitchen","name":"一筐苹果","kind":"food","portions":32},
-    {"id":"water","placeId":"kitchen","name":"饮水桶","kind":"water","portions":96},
-    {"id":"plant","placeId":"terrace","name":"薄荷盆栽"},
-    {"id":"shell","placeId":"beach","name":"浅粉色扇贝壳"},
-    {"id":"wind","placeId":"square","name":"《灯塔守夜人》","kind":"book","pages":[
-      "每晚点灯之前，守夜人都要把窗玻璃擦一遍。今天的盐霜格外厚。",
-      "远处亮起了两点渔火。他照例把风向写在值班簿上。东南风，海面平缓。",
-      "天亮时，最早进港的小船顺路送来一袋橘子，纸袋上画着一座亮灯的塔。"
-    ]}
+    {
+      "id": "pool",
+      "placeId": "study",
+      "name": "《潮池手记》",
+      "kind": "book",
+      "pages": [
+        "退潮后，礁石之间留下一个个小水洼。把脸凑近水面，先看到的是一小片天空。",
+        "等倒影散开，一枚贝壳忽然迈着细腿走了。寄居蟹背着自己的家，沿石缝慢慢爬。",
+        "岸边的水位又升了起来。两片小小的海连成一片，贝壳也消失在波纹里。",
+        "第二天，我带了一只空螺壳来。沙上印着两行浅浅的点，一直通往岩缝。",
+        "新壳还在，旧壳却不见了。我在本子上把‘搬走’划掉，改成了‘没有看见’。"
+      ]
+    },
+    {
+      "id": "glass",
+      "placeId": "study",
+      "name": "一壶凉水",
+      "kind": "water",
+      "portions": 6
+    },
+    {
+      "id": "bread",
+      "placeId": "study",
+      "name": "奶油面包",
+      "kind": "food",
+      "portions": 4
+    },
+    {
+      "id": "rice",
+      "placeId": "kitchen",
+      "name": "蟹肉饭团",
+      "kind": "food",
+      "portions": 40
+    },
+    {
+      "id": "apple",
+      "placeId": "kitchen",
+      "name": "一筐苹果",
+      "kind": "food",
+      "portions": 32
+    },
+    {
+      "id": "water",
+      "placeId": "kitchen",
+      "name": "饮水桶",
+      "kind": "water",
+      "portions": 96
+    },
+    {
+      "id": "plant",
+      "placeId": "terrace",
+      "name": "薄荷盆栽"
+    },
+    {
+      "id": "shell",
+      "placeId": "beach",
+      "name": "浅粉色扇贝壳"
+    },
+    {
+      "id": "wind",
+      "placeId": "square",
+      "name": "《灯塔守夜人》",
+      "kind": "book",
+      "pages": [
+        "每晚点灯之前，守夜人都要把窗玻璃擦一遍。今天的盐霜格外厚。",
+        "远处亮起了两点渔火。他照例把风向写在值班簿上。东南风，海面平缓。",
+        "天亮时，最早进港的小船顺路送来一袋橘子，纸袋上画着一座亮灯的塔。"
+      ]
+    }
   ]
 }

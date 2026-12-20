@@ -68,19 +68,19 @@ async function start(sdk,qqAccess,signal) {
       const now=Date.now();
       if (Number.isSafeInteger(expires) && expires>now && expires<=now+300000 && /^[a-f0-9]{64}$/.test(approval)) return {approval,cutover};
     }
-    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058'),chat=approved('seaside-r11-chat'),memory=approved('seaside-r12-memory');
+    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058'),chat=approved('seaside-r11-chat'),memory=approved('seaside-r12-memory'),living=approved('seaside-r13-living');
     if ([upgrade,exact,online].filter(Boolean).length>1 || (online && !Number.isSafeInteger(online.cutover))) throw Error('INVALID_UPGRADE');
     const config={...archive,bodyRule:2,catalogVersion:bionicCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
       cards:characterCards(sdk,avatar,root),models,refreshModels,connections,companion:{plugin,access},
       adapters:{bilibili:companionBilibili({folder,worldInstanceId,connections})},
       generate:request=>generatePenguin({...options,...request})};
     try {
-      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover,chatApproval:chat?.approval,memoryApproval:memory?.approval});
+      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover,chatApproval:chat?.approval,memoryApproval:memory?.approval,livingApproval:living?.approval});
     } catch (error) {
       // A natural turn may have started during live handoff. Never refresh the
       // approval on its behalf. Reopen unchanged only for a stale/idle fence.
-      if (!(online || chat || memory) || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
-      console.warn(memory ? 'R12 memory upgrade not applied: new operator review required' : chat ? 'R11 chat upgrade not applied: new operator review required' : 'M2/M3 not applied: new operator review required');
+      if (!(online || chat || memory || living) || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
+      console.warn(living ? 'R13 living upgrade not applied: new operator review required' : memory ? 'R12 memory upgrade not applied: new operator review required' : chat ? 'R11 chat upgrade not applied: new operator review required' : 'M2/M3 not applied: new operator review required');
       api=openTown(config);
     }
     qq.attach(api);
