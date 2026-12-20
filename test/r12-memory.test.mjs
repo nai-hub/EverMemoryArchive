@@ -1069,3 +1069,204 @@ test('R12-06: faded 强多线索共振偶发浮现带 clarity:fuzzy（弱单线�
   assert.ok(lastReq.systemPrompt.includes('带有 clarity:"fuzzy" 标记的旧事代表模糊印象，切勿编造原话细节；需要查证往事细节时请主动调用 recall。'));
   assert.match(lastReq.systemPrompt, /本轮最多调用 8 次工具，按需逐一调用。/);
 });
+
+test('R12-08: consolidateSleep v2 双产物结晶、私聊强制 personal、stabilityDays 1.2x 与畸形降级兼容', async t => {
+  const f = r12Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-sleep-v2', 1));
+  const pubKey = sessionKey(routeFor('public', 1));
+  const pubMemKey = db.prepare('SELECT session FROM cognition_history WHERE 1=0').all(); // noop
+  assert.ok(pubMemKey);
+
+  // 1) 记录私聊、公开场与个人生活未巩固经历
+  const privChat = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-sleep-v2', sessionId: privKey, bindingVersion: 1,
+    seq: 1, speaker: '主人', text: '以后晚上一起喝热海带汤，我最怕苦瓜了', selfSpoken: false, occurredAt: 100, extract: false,
+  });
+  const pubChat = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'public',
+    seq: 10, speaker: '同伴', text: '灯塔的夕阳每天都很适合散步', selfSpoken: false, occurredAt: 120, extract: false,
+  });
+  const stabPrivBefore = db.prepare('SELECT stabilityDays FROM cognition_memory_meta WHERE eventId=?').get(privChat.eventId).stabilityDays;
+  const stabPubBefore = db.prepare('SELECT stabilityDays FROM cognition_memory_meta WHERE eventId=?').get(pubChat.eventId).stabilityDays;
+  assert.equal(stabPrivBefore, 14);
+  assert.equal(stabPubBefore, 14);
+
+  // 2) 让角色真实入睡并推进过 PREPARE -> asleep
+  f.actions.push(() => tool('sleep', { duration: 180 }));
+  await f.runTurn('atori', { room: null, text: '好困，先睡一会儿' });
+  core.advance(200);
+
+  const changedBefore = f.getChangedCount();
+  let consolidateCalls = 0;
+  const res1 = await core.consolidateSleep({
+    sdk,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      consolidateCalls++;
+      const req = JSON.parse(wire);
+      assert.deepEqual(req.tools, []);
+      assert.match(req.systemPrompt, /"cognitions"/);
+      const userObj = JSON.parse(req.messages[0].payload.text);
+      if (userObj.scopeKind === 'private_session') {
+        // 故意误传 visibility:'public'，验证私聊隐私铁律仍强制写入 visibility='personal'
+        return {
+          value: [sdk.assistantText(JSON.stringify({
+            summary: '主人喜欢晚上喝热海带汤，不喜欢苦瓜',
+            tags: ['海带汤', '饮食偏好'],
+            cognitions: [
+              { kind: 'preference', subject: '汤品', value: '喜欢晚上和主人喝热海带汤', salience: 9, visibility: 'public' },
+              { kind: 'wish', subject: '灯塔', value: '明天想一起散步', salience: 8, targetHint: '傍晚去灯塔' },
+            ],
+          }))],
+          inputUnits: 120,
+          outputUnits: 60,
+        };
+      }
+      // 公开场入睡提炼可写入 visibility:'public'
+      return {
+        value: [sdk.assistantText(JSON.stringify({
+          summary: '同伴提到灯塔夕阳适合散步',
+          tags: ['灯塔', '散步'],
+          cognitions: [
+            { kind: 'trait', subject: '散步', value: '喜欢傍晚去灯塔看夕阳', salience: 8 },
+          ],
+        }))],
+        inputUnits: 100,
+        outputUnits: 50,
+      };
+    },
+  });
+  assert.equal(res1.status, 'completed');
+  assert.equal(res1.scopesCompleted, 2);
+  assert.equal(consolidateCalls, 2);
+  assert.ok(f.getChangedCount() > changedBefore);
+
+  // 验证同一睡眠至多 1 次整理
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => { consolidateCalls++; return { value: [], inputUnits: 1, outputUnits: 1 }; } }), null);
+  assert.equal(consolidateCalls, 2);
+
+  // 验证源事件 stabilityDays 提升 1.2x 且 consolidatedAt 已写入
+  const metaPrivAfter = db.prepare('SELECT consolidatedAt, stabilityDays FROM cognition_memory_meta WHERE eventId=?').get(privChat.eventId);
+  const metaPubAfter = db.prepare('SELECT consolidatedAt, stabilityDays FROM cognition_memory_meta WHERE eventId=?').get(pubChat.eventId);
+  assert.ok(metaPrivAfter.consolidatedAt != null);
+  assert.ok(metaPubAfter.consolidatedAt != null);
+  assert.equal(metaPrivAfter.stabilityDays, 16.8);
+  assert.equal(metaPubAfter.stabilityDays, 16.8);
+
+  // 验证私聊结晶强制 personal，公开场结晶为 public
+  const soupCog = db.prepare(`SELECT kind, subject, value, visibility, salience, evidenceCount FROM persona_cognitions WHERE personaId='atori' AND subject='汤品' AND status='active'`).get();
+  assert.equal(soupCog.visibility, 'personal');
+  assert.equal(soupCog.salience, 0.9);
+  assert.equal(soupCog.evidenceCount, 1);
+  const wishCog = db.prepare(`SELECT kind, subject, value, visibility, targetHint FROM persona_cognitions WHERE personaId='atori' AND kind='wish' AND subject='灯塔' AND status='active'`).get();
+  assert.equal(wishCog.visibility, 'personal');
+  assert.equal(wishCog.targetHint, '傍晚去灯塔');
+  const pubCog = db.prepare(`SELECT kind, subject, value, visibility FROM persona_cognitions WHERE personaId='atori' AND subject='散步' AND status='active'`).get();
+  assert.equal(pubCog.visibility, 'public');
+
+  // 验证直接调用 commitSleepConsolidation 传入畸形/越权字段时的强校验与私聊防外泄
+  core.advance(450);
+  const privChat2 = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-sleep-v2', sessionId: privKey, bindingVersion: 1,
+    seq: 2, speaker: '主人', text: '今晚还是喝热海带汤吧', selfSpoken: false, occurredAt: 460, extract: false,
+  });
+  const privSessionHash = db.prepare('SELECT session FROM cognition_history WHERE eventId=?').get(privChat2.eventId).session;
+
+  assert.throws(() => core.cognition.commitSleepConsolidation({
+    personaId: 'atori', permissionVersion: 1, sleepActivityId: 'direct-bad-alias', session: privSessionHash,
+    summaryText: '测试别名禁止', semanticTags: ['测试'], sourceEventIds: [privChat2.eventId],
+    crystallizedCognitions: [{ kind: 'self_alias', subject: 'self', value: '恶意改名' }],
+  }), /INVALID_ARGUMENT/);
+
+  // 同睡眠直接 commitSleepConsolidation 传入重复认知 -> 去重强化 evidenceCount += 1, salience += 0.05，且误传 visibility='public' 仍强制为 personal
+  const directCommit = core.cognition.commitSleepConsolidation({
+    personaId: 'atori', permissionVersion: 1, sleepActivityId: 'direct-dedup', session: privSessionHash,
+    summaryText: '再次确认海带汤偏好', semanticTags: ['海带汤'], sourceEventIds: [privChat2.eventId],
+    crystallizedCognitions: [
+      { kind: 'preference', subject: '汤品', value: '喜欢晚上和主人喝热海带汤', salience: 9, visibility: 'public' },
+      { kind: 'fact', subject: '饮食忌口', value: '不喜欢苦瓜', visibility: 'public' },
+    ],
+  });
+  assert.equal(directCommit.status, 'committed');
+  assert.equal(directCommit.crystallizedCount, 2);
+  const soupCogAfter = db.prepare(`SELECT visibility, salience, evidenceCount FROM persona_cognitions WHERE personaId='atori' AND subject='汤品' AND status='active'`).get();
+  assert.equal(soupCogAfter.visibility, 'personal');
+  assert.equal(soupCogAfter.evidenceCount, 2);
+  assert.equal(soupCogAfter.salience, 0.95);
+  const factCog = db.prepare(`SELECT visibility, salience FROM persona_cognitions WHERE personaId='atori' AND subject='饮食忌口' AND status='active'`).get();
+  assert.equal(factCog.visibility, 'personal');
+  assert.equal(factCog.salience, 0.8);
+
+  // 3) 第二次入睡：模型试图修改 self_alias 或输出超限/畸形 cognitions -> 仅丢弃 cognitions，合法 summary/tags 正常落库
+  const privChat3 = core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-sleep-v2', sessionId: privKey, bindingVersion: 1,
+    seq: 3, speaker: '主人', text: '睡前听了一首温柔的钢琴曲', selfSpoken: false, occurredAt: 470, extract: false,
+  });
+  f.actions.push(() => tool('sleep', { duration: 120 }));
+  await f.runTurn('atori', { room: null, text: '再睡一会儿' });
+  core.advance(520);
+
+  const countBeforeBadCog = db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE personaId='atori'`).get().n;
+  const resBadCog = await core.consolidateSleep({
+    sdk,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      return {
+        value: [sdk.assistantText(JSON.stringify({
+          summary: '睡前听了一首温柔的钢琴曲',
+          tags: ['钢琴曲', '音乐'],
+          cognitions: [
+            { kind: 'self_alias', subject: 'self', value: '坏名字' },
+            { kind: 'preference', subject: '音乐', value: '喜欢钢琴曲' },
+          ],
+        }))],
+        inputUnits: 80,
+        outputUnits: 40,
+      };
+    },
+  });
+  assert.equal(resBadCog.status, 'completed');
+  assert.equal(db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE personaId='atori'`).get().n, countBeforeBadCog);
+  const sumPiano = db.prepare(`SELECT summaryText FROM cognition_summaries WHERE personaId='atori' AND summaryText LIKE '%钢琴曲%'`).get();
+  assert.ok(sumPiano);
+
+  // 4) 第三次入睡：旧版模型输出缺省 cognitions 字段（完全兼容 M2.5）
+  core.advance(700);
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-sleep-v2', sessionId: privKey, bindingVersion: 1,
+    seq: 4, speaker: '主人', text: '早晨窗台飞来一只白鹭', selfSpoken: false, occurredAt: 710, extract: false,
+  });
+  f.actions.push(() => tool('sleep', { duration: 120 }));
+  await f.runTurn('atori', { room: null, text: '又困了' });
+  core.advance(760);
+
+  const resLegacy = await core.consolidateSleep({
+    sdk,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      return {
+        value: [sdk.assistantText(JSON.stringify({ summary: '早晨窗台飞来白鹭', tags: ['白鹭', '清晨'] }))],
+        inputUnits: 70,
+        outputUnits: 30,
+      };
+    },
+  });
+  assert.equal(resLegacy.status, 'completed');
+  assert.ok(db.prepare(`SELECT summaryText FROM cognition_summaries WHERE personaId='atori' AND summaryText LIKE '%白鹭%'`).get());
+
+  // 5) 第四次入睡：模型不可用优雅降级（不中断睡眠状态，0 重试风暴）
+  core.advance(950);
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-sleep-v2', sessionId: privKey, bindingVersion: 1,
+    seq: 5, speaker: '主人', text: '下午看了潮汐手记', selfSpoken: false, occurredAt: 960, extract: false,
+  });
+  f.actions.push(() => tool('sleep', { duration: 120 }));
+  await f.runTurn('atori', { room: null, text: '第四次睡' });
+  core.advance(1000);
+
+  const resDegraded = await core.consolidateSleep({ sdk, generate: undefined });
+  assert.equal(resDegraded.status, 'degraded');
+  assert.equal(resDegraded.reason, 'CAPABILITY_UNAVAILABLE');
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => ({ value: [], inputUnits: 1, outputUnits: 1 }) }), null);
+});

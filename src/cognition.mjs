@@ -19,6 +19,7 @@ const WORD_RUN = /[\p{L}\p{N}_-]+/gu;
 export const COGNITION_KINDS = Object.freeze(['self_alias','owner_alias','relation_fact','preference','habit','growth_trait','trait','fact','boundary','relationship_note','wish']);
 export const COGNITION_STATUSES = Object.freeze(['active','superseded','retracted','forgotten']);
 const REMEMBER_KINDS = Object.freeze(['self_alias','owner_alias','preference','trait','fact','boundary','relationship_note','wish']);
+const SLEEP_COGNITION_KINDS = Object.freeze(['preference','trait','fact','boundary','relationship_note','wish']);
 const COGNITION_VISIBILITIES = Object.freeze(['personal','public']);
 
 function publicRoute(bindingVersion) {
@@ -954,7 +955,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         WHEN importance >= 0.45 THEN 7.0
         ELSE 2.0
       END
-      WHERE stabilityDays = 7.0 AND importance <> 0.5;`);
+      WHERE stabilityDays = 7.0 AND (importance < 0.45 OR importance >= 0.65);`);
     db.exec('CREATE INDEX IF NOT EXISTS cognition_meta_fts ON cognition_memory_meta(worldInstanceId, ftsIndexed)');
     if (!db.prepare("SELECT 1 FROM pragma_table_info('cognition_summaries') WHERE name='ftsIndexed'").get()) {
       db.exec('ALTER TABLE cognition_summaries ADD COLUMN ftsIndexed INTEGER NOT NULL DEFAULT 0');
@@ -1118,12 +1119,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         AND m.reachability IN ('vivid','faded')
         AND (
           (m.reachability='vivid' AND (
-            (? - max(h.occurredAt, coalesce(m.lastRecalledWorldAt, 0))) >= 79000 * max(1.0, CASE WHEN m.stabilityDays IS NULL OR m.stabilityDays <= 0 THEN 2.0 ELSE m.stabilityDays END)
+            (? - max(h.occurredAt, coalesce(m.lastRecalledWorldAt, 0))) >= 79000 * max(CASE WHEN m.consolidatedAt IS NOT NULL AND m.importance >= 0.85 THEN 45.0 ELSE 1.0 END, CASE WHEN m.stabilityDays IS NULL OR m.stabilityDays <= 0 THEN 2.0 ELSE m.stabilityDays END)
             OR (m.importance < 0.45 AND m.recallCount = 0 AND (? - h.version) >= 80)
           ))
           OR
           (m.reachability='faded' AND (
-            (? - max(h.occurredAt, coalesce(m.lastRecalledWorldAt, 0))) >= 183000 * max(1.0, CASE WHEN m.stabilityDays IS NULL OR m.stabilityDays <= 0 THEN 2.0 ELSE m.stabilityDays END)
+            (? - max(h.occurredAt, coalesce(m.lastRecalledWorldAt, 0))) >= 183000 * max(CASE WHEN m.consolidatedAt IS NOT NULL AND m.importance >= 0.85 THEN 45.0 ELSE 1.0 END, CASE WHEN m.stabilityDays IS NULL OR m.stabilityDays <= 0 THEN 2.0 ELSE m.stabilityDays END)
             OR (m.importance < 0.45 AND m.recallCount = 0 AND (? - h.version) >= 300)
           ))
         )
@@ -2786,7 +2787,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         wmScopes.push({ key: '', lifeOnly: false });
       } else if (currentKey !== null) {
         wmScopes.push({ key: currentKey, lifeOnly: false });
-        wmScopes.push({ key: '', lifeOnly: true });
+        if (c.privateLifeRecall !== false) wmScopes.push({ key: '', lifeOnly: true });
       }
       const wmSeen = new Set();
       const wmCandidates = [];
@@ -2939,13 +2940,61 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         limit: policy.emerge,
       });
 
-      return {
+      const result = {
         selfCognitions,
         personaCognitions,
         workingMemory,
         relevantMemories: finalRelevant.map(h => h.fragment),
         recentLife,
       };
+      if (opts.isInitiative === true) {
+        const unreadTargets = new Set();
+        if (Array.isArray(opts.unreadSenders)) {
+          for (const s of opts.unreadSenders) {
+            if (typeof s === 'string' && s.trim()) {
+              const ns = normalize(s.trim());
+              unreadTargets.add(ns);
+              if (ns === '来信人' || ns === '主人' || ns === 'user') unreadTargets.add('owner');
+            }
+          }
+        }
+        const matchesUnread = row => {
+          if (!unreadTargets.size) return false;
+          const ns = normalize(row.subject);
+          if (unreadTargets.has(ns)) return true;
+          for (const t of unreadTargets) {
+            if (ns.includes(t) || t.includes(ns)) return true;
+          }
+          return false;
+        };
+        const pendingSocialThreads = allCognitions
+          .filter(r => relKinds.has(r.kind))
+          .map(r => ({ row: r, hasUnread: matchesUnread(r) }))
+          .sort((a, b) => (Number(b.hasUnread) - Number(a.hasUnread)) || (b.row.salience - a.row.salience) || (b.row.evidenceCount - a.row.evidenceCount) || (b.row.updatedAt - a.row.updatedAt))
+          .slice(0, 4)
+          .map(({ row, hasUnread }) => ({
+            subject: row.subject,
+            value: row.value,
+            ...(hasUnread && { unread: true }),
+          }));
+        result.personalDrivers = {
+          preferencesAndTraits: preferencesAndTraits.map(item => ({
+            kind: item.kind,
+            subject: item.subject,
+            value: item.value,
+            salience: item.salience,
+          })),
+          activeWishes: wishes.map(item => ({
+            ...(item.cognitionRef && { cognitionRef: item.cognitionRef }),
+            subject: item.subject,
+            value: item.value,
+            ...(item.targetHint && { targetHint: item.targetHint }),
+            salience: item.salience,
+          })),
+          pendingSocialThreads,
+        };
+      }
+      return result;
     });
   }
 
@@ -3194,7 +3243,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     });
   }
 
-  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, summaryText, semanticTags, sourceEventIds, at }) {
+  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, summaryText, semanticTags, sourceEventIds, crystallizedCognitions = [], at }) {
     if (!id(personaId) || !time(permissionVersion) || !permissionVersion || !id(sleepActivityId) || typeof targetSession !== 'string') {
       throw Error('INVALID_ARGUMENT');
     }
@@ -3203,6 +3252,31 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     if (!text(summaryText, 1024) || containsToolProtocol(summaryText)) throw Error('INVALID_ARGUMENT');
     if (!Array.isArray(semanticTags) || semanticTags.length > 16) throw Error('INVALID_ARGUMENT');
     if (!Array.isArray(sourceEventIds) || !sourceEventIds.length || sourceEventIds.length > 24) throw Error('INVALID_ARGUMENT');
+    if (!Array.isArray(crystallizedCognitions) || crystallizedCognitions.length > 3) throw Error('INVALID_ARGUMENT');
+    const cleanCognitions = [];
+    const allowedSleepKeys = new Set(['kind', 'subject', 'value', 'salience', 'targetHint', 'visibility']);
+    for (const entry of crystallizedCognitions) {
+      if (!object(entry) || Object.keys(entry).some(k => !allowedSleepKeys.has(k))) throw Error('INVALID_ARGUMENT');
+      if (!SLEEP_COGNITION_KINDS.includes(entry.kind)) throw Error('INVALID_ARGUMENT');
+      if (!text(entry.subject, 64) || containsToolProtocol(entry.subject)) throw Error('INVALID_ARGUMENT');
+      if (!text(entry.value, 200) || containsToolProtocol(entry.value)) throw Error('INVALID_ARGUMENT');
+      if (entry.salience !== undefined && (!Number.isSafeInteger(entry.salience) || entry.salience < 1 || entry.salience > 10)) {
+        throw Error('INVALID_ARGUMENT');
+      }
+      if (entry.targetHint !== undefined && (entry.kind !== 'wish' || !text(entry.targetHint, 128) || containsToolProtocol(entry.targetHint))) {
+        throw Error('INVALID_ARGUMENT');
+      }
+      if (entry.visibility !== undefined && !COGNITION_VISIBILITIES.includes(entry.visibility)) {
+        throw Error('INVALID_ARGUMENT');
+      }
+      cleanCognitions.push({
+        kind: entry.kind,
+        subject: entry.subject.trim(),
+        value: entry.value.trim(),
+        salience: Number(((entry.salience ?? 8) / 10).toFixed(4)),
+        targetHint: entry.targetHint !== undefined ? entry.targetHint.trim() : null,
+      });
+    }
     const cleanSummary = summaryText.trim();
     const cleanTags = [];
     const tagSeen = new Set();
@@ -3221,7 +3295,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const ts = at !== undefined ? at : now();
     if (!time(ts)) throw Error('INVALID_ARGUMENT');
 
-    return write(() => {
+    const pubKey = publicMemoryKey(permissionVersion);
+    const forcedVisibility = targetSession === pubKey ? 'public' : 'personal';
+    const cogSourceSession = targetSession === pubKey ? 'public' : (targetSession || null);
+    const cogSourceEvent = cleanEventIds[0] ?? null;
+
+    const committed = write(() => {
       // Strictly verify EVERY sourceEventId belongs to (worldInstanceId, personaId, permissionVersion, targetSession)
       const checkStmt = db.prepare(`SELECT source, projection FROM cognition_history
         WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=? AND eventId=?`);
@@ -3236,7 +3315,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         .get(worldInstanceId, personaId, sleepActivityId, targetSession);
       if (existing) {
         if (existing.summaryText === cleanSummary && existing.semanticTags === tagsJson && existing.sourceEventIds === eventsJson) {
-          return { status: 'deduplicated', summaryId: existing.summaryId, session: targetSession, sourceCount: cleanEventIds.length };
+          return { status: 'deduplicated', summaryId: existing.summaryId, session: targetSession, sourceCount: cleanEventIds.length, crystallizedCount: 0 };
         }
         throw Error('CONFLICT');
       }
@@ -3253,15 +3332,58 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
 
       const insMeta = db.prepare(`INSERT OR IGNORE INTO cognition_memory_meta(
         worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt
-      ) VALUES(?,?,?,0.5,0,NULL,'vivid',?,0,7.0,NULL)`);
-      const updMeta = db.prepare(`UPDATE cognition_memory_meta SET consolidatedAt=coalesce(consolidatedAt, ?)
+      ) VALUES(?,?,?,0.5,0,NULL,'vivid',?,0,8.4,NULL)`);
+      const updMeta = db.prepare(`UPDATE cognition_memory_meta
+        SET consolidatedAt=coalesce(consolidatedAt, ?),
+            stabilityDays=min(365.0, round(coalesce(stabilityDays, 7.0) * 1.2, 4))
         WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
       for (const eid of cleanEventIds) {
-        insMeta.run(worldInstanceId, personaId, eid, ts);
-        updMeta.run(ts, worldInstanceId, personaId, eid);
+        const res = updMeta.run(ts, worldInstanceId, personaId, eid);
+        if (res.changes === 0) insMeta.run(worldInstanceId, personaId, eid, ts);
       }
-      return { status: 'committed', summaryId, session: targetSession, sourceCount: cleanEventIds.length };
+
+      let crystallizedCount = 0;
+      if (cleanCognitions.length > 0 && hasTable('persona_cognitions')) {
+        const findSame = db.prepare(`SELECT cognitionId, value, salience, evidenceCount
+          FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? AND subject=?`);
+        const updSame = db.prepare(`UPDATE persona_cognitions
+          SET evidenceCount=?, salience=?, lastReinforcedAt=?, updatedAt=? WHERE cognitionId=?`);
+        const insCog = db.prepare(`INSERT INTO persona_cognitions(
+          cognitionId,personaId,kind,subject,value,confidence,visibility,
+          sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint
+        ) VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,NULL,?)`);
+        for (const item of cleanCognitions) {
+          const normVal = normalize(item.value);
+          const match = findSame.all(personaId, item.kind, item.subject).find(r => normalize(r.value.trim()) === normVal);
+          if (match) {
+            const nextCount = (match.evidenceCount ?? 1) + 1;
+            const nextSalience = Number(Math.min(1.0, Math.max(match.salience ?? 0.8, item.salience) + 0.05).toFixed(4));
+            updSame.run(nextCount, nextSalience, ts, ts, match.cognitionId);
+          } else {
+            insCog.run(randomUUID(), personaId, item.kind, item.subject, item.value, 1.0, forcedVisibility,
+              cogSourceEvent, cogSourceSession, ts, ts, item.salience, 1, ts, item.targetHint);
+          }
+          crystallizedCount++;
+        }
+        const activeCount = db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE personaId=? AND status='active'`).get(personaId).n;
+        if (activeCount > 96) {
+          const overflow = activeCount - 96;
+          const toForget = db.prepare(`SELECT cognitionId FROM persona_cognitions
+            WHERE personaId=? AND status='active' AND kind NOT IN ('self_alias','owner_alias')
+            ORDER BY salience ASC, coalesce(lastReinforcedAt, updatedAt, createdAt) ASC, updatedAt ASC, rowid ASC
+            LIMIT ?`).all(personaId, overflow);
+          const updForget = db.prepare(`UPDATE persona_cognitions SET status='forgotten', updatedAt=? WHERE cognitionId=?`);
+          for (const row of toForget) updForget.run(ts, row.cognitionId);
+        }
+      }
+
+      return { status: 'committed', summaryId, session: targetSession, sourceCount: cleanEventIds.length, crystallizedCount };
     });
+
+    if (committed.status === 'committed' && committed.crystallizedCount > 0) {
+      onCognitionChanged?.({ personaId });
+    }
+    return committed;
   }
 
   function finishSleepJob({ personaId, sleepActivityId, permissionVersion, status, reason = null, scopesTotal = 0, scopesCompleted = 0 }) {
