@@ -526,3 +526,168 @@ test('M2: openCore exposes cognition, MindSnapshot context/prompt (chatInbox+mem
     visible: { speaker: '路人', text: '越权' },
   })), /MISSING_SCOPE/);
 });
+
+test('M2.5 R11-15 & R11-16: consolidateSleep runs via I04 once per real asleep stage, isolates scopes, and degrades cleanly on failure/budget', async t => {
+  const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
+  const root = mkdtempSync(join(tmpdir(), 'ema-core-sleep-'));
+  const file = join(root, 'core-sleep.sqlite');
+  let ms = 1_700_000_100_000;
+  let worldTick = 100;
+  let denyBudget = false;
+  const modelPref = { id: 'deepseek/deepseek-v4-flash', provider: 'deepseek', modelId: 'deepseek-v4-flash', contextWindow: 1000000, inputPrice: 142857, outputPrice: 285714, thinking: ['low'] };
+  const core = openCore({
+    file,
+    projectId: 'p-sleep',
+    worldInstanceId: 'w-sleep',
+    clock: () => ms++,
+    policy: penguinPolicy,
+    personalInChat: true,
+    selectModel: () => modelPref,
+    spendingLimits: () => ({ sharedAttempts: 60, sharedBudget: 1000000, taskBudget: 450000 }),
+    admit: () => !denyBudget,
+  });
+  t.after(() => { core.close(); rmSync(root, { recursive: true, force: true }); });
+
+  core.register({ personaId: 'a', profile: '测试角色', tools: [...sceneTownTools], catalogVersion: sceneCatalogVersion });
+  core.seed({
+    places: [{ id: 'r1', name: '卧室', neighbors: [] }],
+    actors: [{ personaId: 'a', placeId: 'r1' }],
+    items: [],
+  });
+
+  // Record private & public unconsolidated chat memories
+  core.cognition.rememberChat({
+    personaId: 'a', permissionVersion: 1, room: 'priv-1', sessionId: 'priv-1', bindingVersion: 1,
+    seq: 1, speaker: '主人', text: '今天偷偷准备了草莓甜点', selfSpoken: false, occurredAt: 50,
+  });
+  core.cognition.rememberChat({
+    personaId: 'a', permissionVersion: 1, room: 'public',
+    seq: 10, speaker: '路人', text: '广场今天风很大', selfSpoken: false, occurredAt: 60,
+  });
+
+  // 1) Not sleeping yet -> consolidateSleep returns null with 0 model calls
+  let calls = 0;
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => { calls++; return { value: [], inputUnits: 10, outputUnits: 10 }; } }), null);
+  assert.equal(calls, 0);
+
+  // 2) Start real sleep activity -> preparing stage still returns null
+  const wake0 = core.signal({ personaId: 'a', sourceId: 'sleep-start', contentRef: 'initiative', deadline: ms + 60000 });
+  const ack0 = core.consume(wake0);
+  core.confirm(ack0);
+  await core.run('a', {
+    sdk,
+    expectedTurn: ack0.turnId,
+    resolve: () => ({ text: '去睡觉', background: true, thinking: 'low', prior: [], identity: { displayName: 'a' }, isChatV4: true }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      if (!req.messages.some(m => m.payload.type === 'tool_call_output')) {
+        return { value: [sdk.toolCall({ name: 'sleep', arguments: JSON.stringify({ duration: 120 }), toolCallId: 'c-sleep' })], inputUnits: 100, outputUnits: 30 };
+      }
+      return { value: [sdk.assistantText('')], inputUnits: 100, outputUnits: 10 };
+    },
+  });
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => { calls++; return { value: [], inputUnits: 10, outputUnits: 10 }; } }), null);
+  assert.equal(calls, 0);
+
+  // 3) Advance past PREPARE (30s) -> stage='asleep' -> consolidateSleep runs once per scope (tools=[])
+  core.advance(140);
+  const prompts = [];
+  const res1 = await core.consolidateSleep({
+    sdk,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      calls++;
+      const req = JSON.parse(wire);
+      prompts.push(req);
+      assert.deepEqual(req.tools, []);
+      const userObj = JSON.parse(req.messages[0].payload.text);
+      if (userObj.scopeKind === 'private_session') {
+        assert.doesNotMatch(JSON.stringify(userObj), /广场今天风很大/);
+        return { value: [sdk.assistantText(JSON.stringify({ summary: '主人提到藏了草莓甜点', tags: ['蛋糕', '点心'] }))], inputUnits: 100, outputUnits: 40 };
+      }
+      assert.doesNotMatch(JSON.stringify(userObj), /草莓甜点/);
+      return { value: [sdk.assistantText(JSON.stringify({ summary: '广场起风了', tags: ['大风', '天气'] }))], inputUnits: 100, outputUnits: 30 };
+    },
+  });
+  assert.equal(res1.status, 'completed');
+  assert.equal(res1.scopesCompleted, 2);
+  assert.equal(calls, 2);
+  assert.equal(prompts.length, 2);
+
+  // Second call during same sleepActivityId -> returns null (at most once per sleep!)
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => { calls++; return { value: [], inputUnits: 10, outputUnits: 10 }; } }), null);
+  assert.equal(calls, 2);
+
+  // 4) Add new private chat & wake up, then start a second sleep to test budget denial -> degraded, no retry, sleep uninterrupted
+  core.advance(300); // finish first sleep
+  core.cognition.rememberChat({
+    personaId: 'a', permissionVersion: 1, room: 'priv-1', sessionId: 'priv-1', bindingVersion: 1,
+    seq: 2, speaker: '主人', text: '又买了蓝莓派', selfSpoken: false, occurredAt: 310,
+  });
+  const wake1 = core.signal({ personaId: 'a', sourceId: 'sleep-start-2', contentRef: 'initiative', deadline: ms + 60000 });
+  const ack1 = core.consume(wake1);
+  core.confirm(ack1);
+  await core.run('a', {
+    sdk,
+    expectedTurn: ack1.turnId,
+    resolve: () => ({ text: '再睡', background: true, thinking: 'low', prior: [], identity: { displayName: 'a' }, isChatV4: true }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      if (!req.messages.some(m => m.payload.type === 'tool_call_output')) {
+        return { value: [sdk.toolCall({ name: 'sleep', arguments: JSON.stringify({ duration: 120 }), toolCallId: 'c-sleep-2' })], inputUnits: 100, outputUnits: 30 };
+      }
+      return { value: [sdk.assistantText('')], inputUnits: 100, outputUnits: 10 };
+    },
+  });
+  core.advance(350);
+
+  denyBudget = true;
+  const resDegraded = await core.consolidateSleep({
+    sdk,
+    generate: async () => { calls++; return { value: [], inputUnits: 10, outputUnits: 10 }; },
+  });
+  assert.equal(resDegraded.status, 'degraded');
+  assert.equal(resDegraded.reason, 'local-budget');
+  assert.equal(calls, 2);
+  // Sleep activity remains active & asleep, and no infinite retry happens
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => { calls++; return { value: [], inputUnits: 10, outputUnits: 10 }; } }), null);
+  assert.equal(calls, 2);
+  assert.equal(core.life({ personaId: 'a', worldInstanceId: 'w-sleep', turnId: 't-check', permissionVersion: 1, runtimeGeneration: 1, leaseId: 'l', expiresAt: ms + 9999, rootEventId: 'r', projectId: 'p-sleep', schemaVersion: 1, subjectKind: 'persona', subjectId: 'a' }).activity.stage, 'asleep');
+
+  // 5) Third sleep: test unknown meter failure after permit -> NEEDS_ATTENTION, no retry
+  denyBudget = false;
+  core.advance(550);
+  core.cognition.rememberChat({
+    personaId: 'a', permissionVersion: 1, room: 'priv-1', sessionId: 'priv-1', bindingVersion: 1,
+    seq: 3, speaker: '主人', text: '晚上吃热汤面', selfSpoken: false, occurredAt: 560,
+  });
+  const wake2 = core.signal({ personaId: 'a', sourceId: 'sleep-start-3', contentRef: 'initiative', deadline: ms + 60000 });
+  const ack2 = core.consume(wake2);
+  core.confirm(ack2);
+  await core.run('a', {
+    sdk,
+    expectedTurn: ack2.turnId,
+    resolve: () => ({ text: '睡三', background: true, thinking: 'low', prior: [], identity: { displayName: 'a' }, isChatV4: true }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      if (!req.messages.some(m => m.payload.type === 'tool_call_output')) {
+        return { value: [sdk.toolCall({ name: 'sleep', arguments: JSON.stringify({ duration: 120 }), toolCallId: 'c-sleep-3' })], inputUnits: 100, outputUnits: 30 };
+      }
+      return { value: [sdk.assistantText('')], inputUnits: 100, outputUnits: 10 };
+    },
+  });
+  core.advance(600);
+  const resAttn = await core.consolidateSleep({
+    sdk,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      throw Error('post-permit-transport-loss');
+    },
+  });
+  assert.equal(resAttn.status, 'NEEDS_ATTENTION');
+  assert.equal(resAttn.reason, 'unknown');
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => ({ value: [], inputUnits: 10, outputUnits: 10 }) }), null);
+});

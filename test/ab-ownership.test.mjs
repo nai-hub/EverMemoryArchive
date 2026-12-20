@@ -9,7 +9,7 @@ import {setup,settings,tool,sdk,data,result} from './ab-fixture.mjs';
 const writers={
   cleanup:'cleanup_failures',
   'town-upgrade':'town_feature_upgrades',
-  cognition:'cognition_successors cognition_continuity life_habit_controls cognition_history intent_scope intentions persona_cognitions relationship_evidence',
+  cognition:'cognition_successors cognition_continuity life_habit_controls cognition_history cognition_memory_meta cognition_sleep_jobs cognition_summaries cognition_fts cognition_fts_config cognition_fts_content cognition_fts_data cognition_fts_docsize cognition_fts_idx intent_scope intentions memory_associations persona_cognitions relationship_evidence',
   core:'native_calls social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
   delivery:'delivery_claim delivery_filter experiences fact_scope facts inbox outbox',
   gate:'gate_attempt gate_control gate_handoff gate_model',

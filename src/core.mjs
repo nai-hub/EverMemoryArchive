@@ -657,6 +657,218 @@ export function openCore(options) {
       effectOf: worldAgent.effectOf,
       publicContext: worldAgent.publicContext,
     });
+    function parseSleepConsolidationJson(rawText, events) {
+      if (typeof rawText !== 'string' || !rawText.trim() || containsToolProtocol(rawText)) return null;
+      let candidate = rawText.trim();
+      const fenced = candidate.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+      if (fenced) candidate = fenced[1].trim();
+      let obj;
+      try { obj = JSON.parse(candidate); } catch { return null; }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+      if (typeof obj.summary !== 'string' || !obj.summary.trim() || obj.summary.trim().length > 512 ||
+          !obj.summary.isWellFormed() || obj.summary.includes('\0') || containsToolProtocol(obj.summary)) return null;
+      if (!Array.isArray(obj.tags) || obj.tags.length > 12 ||
+          !obj.tags.every(t => typeof t === 'string' && t.trim().length > 0 && t.trim().length <= 32 &&
+            t.isWellFormed() && !t.includes('\0') && !containsToolProtocol(t))) return null;
+      const allowedIds = new Set(events.map(e => e.eventId));
+      let sourceEventIds;
+      if (obj.sourceEventIds !== undefined) {
+        if (!Array.isArray(obj.sourceEventIds) || !obj.sourceEventIds.length || obj.sourceEventIds.length > 24) return null;
+        if (!obj.sourceEventIds.every(eid => typeof eid === 'string' && allowedIds.has(eid))) return null;
+        sourceEventIds = [...new Set(obj.sourceEventIds)];
+      } else {
+        sourceEventIds = events.map(e => e.eventId);
+      }
+      return {
+        summary: obj.summary.trim(),
+        tags: [...new Set(obj.tags.map(t => t.trim()))],
+        sourceEventIds,
+      };
+    }
+
+    async function consolidateSleep({ sdk, generate, allowPersona = () => true } = {}) {
+      if (db.isTransaction) throw Error('OUTSIDE_TRANSACTION_REQUIRED');
+      const pending = memory.pendingSleepConsolidation(allowPersona);
+      if (!pending.length) return null;
+      const candidate = pending.find(row =>
+        !db.prepare("SELECT 1 FROM turns WHERE personaId=? AND state='running'").get(row.personaId));
+      if (!candidate) return null;
+
+      const { personaId, sleepActivityId, permissionVersion } = candidate;
+      const plan = memory.sleepConsolidationPlan(personaId, sleepActivityId);
+      if (!plan || !plan.scopes.length) {
+        memory.finishSleepJob({
+          personaId, sleepActivityId, permissionVersion,
+          status: 'completed', reason: 'no_unconsolidated_events', scopesTotal: 0, scopesCompleted: 0,
+        });
+        return { personaId, sleepActivityId, status: 'completed', reason: 'no_unconsolidated_events', scopesTotal: 0, scopesCompleted: 0 };
+      }
+
+      if ((sdk !== undefined && sdk?.buildInfo?.()?.commit !== '548102bc9f69bc0e6e525324a0e2e3f0f932c905') ||
+          typeof generate !== 'function') {
+        memory.finishSleepJob({
+          personaId, sleepActivityId, permissionVersion: plan.permissionVersion,
+          status: 'degraded', reason: 'CAPABILITY_UNAVAILABLE', scopesTotal: plan.scopes.length, scopesCompleted: 0,
+        });
+        return {
+          personaId, sleepActivityId, status: 'degraded', reason: 'CAPABILITY_UNAVAILABLE',
+          scopesTotal: plan.scopes.length, scopesCompleted: 0,
+        };
+      }
+
+      const naturalRoot = digest(['sleep-consolidate', sleepActivityId]);
+      const sourceId = `sleep-consolidate:${sleepActivityId}`;
+      let wakeId, turnId, c;
+      try {
+        wakeId = actors.signal({ personaId, sourceId, contentRef: 'initiative', deadline: now() + 60000 });
+        if (!wakeId) {
+          memory.finishSleepJob({
+            personaId, sleepActivityId, permissionVersion: plan.permissionVersion,
+            status: 'degraded', reason: 'SIGNAL_FAILED', scopesTotal: plan.scopes.length, scopesCompleted: 0,
+          });
+          return { personaId, sleepActivityId, status: 'degraded', reason: 'SIGNAL_FAILED', scopesTotal: plan.scopes.length, scopesCompleted: 0 };
+        }
+        turnId = incoming(wakeId);
+        c = actors.claim(personaId, turnId);
+      } catch (err) {
+        const reason = err?.message ?? 'TURN_INIT_FAILED';
+        memory.finishSleepJob({
+          personaId, sleepActivityId, permissionVersion: plan.permissionVersion,
+          status: 'degraded', reason, scopesTotal: plan.scopes.length, scopesCompleted: 0,
+        });
+        return { personaId, sleepActivityId, status: 'degraded', reason, scopesTotal: plan.scopes.length, scopesCompleted: 0 };
+      }
+      if (!c) return null;
+
+      let scopesCompleted = 0;
+      let finalStatus = 'completed';
+      let finalReason = null;
+      let hadInvalidOutput = false;
+
+      try {
+        memory.finishSleepJob({
+          personaId, sleepActivityId, permissionVersion: plan.permissionVersion,
+          status: 'running', reason: null, scopesTotal: plan.scopes.length, scopesCompleted: 0,
+        });
+        const systemPrompt = [
+          '你是角色入睡后的只读记忆整理器。只整理当前单个隐私作用域内的真实经历，绝不混入或推断其他会话内容。',
+          '禁止输出任何工具调用、工具协议标记或额外解释正文。',
+          '仅输出一段紧凑 JSON：{"summary":"简明阶段摘要(<=240字)","tags":["同义词或概念标签1","标签2"]}',
+        ].join('\n');
+
+        for (let i = 0; i < plan.scopes.length; i++) {
+          const scope = plan.scopes[i];
+          const selectedModel = typeof options.selectModel === 'function' ? options.selectModel(c) : undefined;
+          const thinking = selectedModel?.thinking?.[0] ?? 'low';
+          const userPrompt = JSON.stringify({
+            consolidationKey: naturalRoot,
+            scopeKind: scope.scopeKind,
+            events: scope.events,
+          });
+          const userMsg = sdk?.userText
+            ? sdk.userText(userPrompt)
+            : { type: 'model_msg', payload: { type: 'text', role: 'user', text: userPrompt } };
+          const wire = JSON.stringify({
+            systemPrompt,
+            tools: [],
+            messages: [userMsg],
+            thinking,
+            sessionId: c.turnId,
+          });
+
+          const res = await gate.run(
+            gateCtx(c),
+            { kind: 'text', key: `sleep-consolidate:${sleepActivityId}:${i}`, round: i + 1, wire },
+            async request => {
+              if (request.signal.aborted || now() >= request.submitBefore) {
+                throw Object.assign(Error('STALE'), { unsent: true });
+              }
+              const out = await generate(request);
+              if (!live && out && typeof out === 'object' && 'inputUnits' in out) {
+                const { inputUnits: _drop, ...rest } = out;
+                return rest;
+              }
+              return out;
+            },
+          );
+
+          if (!res.ok) {
+            finalReason = res.reason ?? 'unknown';
+            if (['unknown', 'storage', 'meter-violation'].includes(res.reason)) {
+              finalStatus = 'NEEDS_ATTENTION';
+            } else {
+              finalStatus = 'degraded';
+            }
+            break;
+          }
+
+          const records = Array.isArray(res.value) ? res.value : [res.value];
+          const validRecords = records.length > 0 && records.every(r =>
+            r?.payload?.role === 'assistant' && r?.payload?.type === 'text' && typeof r.payload.text === 'string');
+          const rawText = validRecords ? records.map(r => r.payload.text).join('') : '';
+          const parsed = validRecords ? parseSleepConsolidationJson(rawText, scope.events) : null;
+          if (!parsed) {
+            hadInvalidOutput = true;
+            finalReason ??= 'INVALID_OUTPUT';
+            continue;
+          }
+
+          memory.commitSleepConsolidation({
+            personaId,
+            permissionVersion: plan.permissionVersion,
+            sleepActivityId,
+            session: scope.session,
+            summaryText: parsed.summary,
+            semanticTags: parsed.tags,
+            sourceEventIds: parsed.sourceEventIds,
+            at: now(),
+          });
+          scopesCompleted++;
+        }
+
+        if (finalStatus !== 'NEEDS_ATTENTION') {
+          finalStatus = (finalStatus === 'completed' && scopesCompleted === plan.scopes.length && !hadInvalidOutput)
+            ? 'completed' : 'degraded';
+        }
+      } catch (err) {
+        finalStatus = 'NEEDS_ATTENTION';
+        finalReason = err?.message ?? 'CONSOLIDATION_ERROR';
+      } finally {
+        try {
+          memory.finishSleepJob({
+            personaId,
+            sleepActivityId,
+            permissionVersion: plan.permissionVersion,
+            status: finalStatus === 'completed' || finalStatus === 'NEEDS_ATTENTION' ? finalStatus : 'degraded',
+            reason: finalReason,
+            scopesTotal: plan.scopes.length,
+            scopesCompleted,
+          });
+        } catch {}
+        const turnOutcome = finalStatus === 'NEEDS_ATTENTION'
+          ? 'NEEDS_ATTENTION'
+          : finalStatus === 'completed'
+            ? 'completed'
+            : String(finalReason ?? '').includes('budget')
+              ? 'BUDGET_DENIED'
+              : ['disabled', 'CAPABILITY_UNAVAILABLE'].includes(finalReason)
+                ? 'CAPABILITY_UNAVAILABLE'
+                : 'failed';
+        actors.finish(c, turnOutcome);
+      }
+
+      return {
+        personaId,
+        sleepActivityId,
+        turnId: c.turnId,
+        rootEventId: naturalRoot,
+        status: finalStatus,
+        reason: finalReason,
+        scopesTotal: plan.scopes.length,
+        scopesCompleted,
+      };
+    }
+
     return Object.freeze({
       scopeOf: subjectScopeOf,
       context: c => context(c),
@@ -665,7 +877,15 @@ export function openCore(options) {
         extract: memory.extractAndRecord,
         list: memory.cognitions,
         rememberChat: memory.rememberChat,
+        recall: memory.recall,
+        emerge: memory.emerge,
+        rebuildIndex: memory.rebuildIndex,
+        pendingSleepConsolidation: memory.pendingSleepConsolidation,
+        sleepConsolidationPlan: memory.sleepConsolidationPlan,
+        commitSleepConsolidation: memory.commitSleepConsolidation,
+        finishSleepJob: memory.finishSleepJob,
       }),
+      consolidateSleep,
       incoming,received,
       life: c => worldAgent.backlogged() ? {status:'pending'} : body.snapshot(c),
       recover: gate.recover,

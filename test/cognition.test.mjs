@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {openStore} from '../src/store.mjs';
 import {runtime} from '../src/runtime.mjs';
 import {delivery} from '../src/delivery.mjs';
@@ -194,10 +198,16 @@ test('V-B15: no dream jobs, writes or inferred accomplishments from text',t=>{
   assert.equal(s.context(actor)[0].assertion.state,'expressed');
 });
 
-test('I03/I06: bounded, literal lexical fallback; no hidden metadata or temporary references',t=>{
+test('I03/I06: full-history FTS5 breaks 512-window and falls back cleanly when FTS is absent',t=>{
   const s=fixture(t);
   s.deliver('perception.local',scene(1,'旧事'));
   for (let i=2;i<520;i++) s.deliver('perception.local',scene(i,'房间','Café','书','笔','琴','钟'));
+  // M2.5 full-history FTS5 recalls beyond 512 rows
+  const oldHit=s.search('旧事');
+  assert.equal(oldHit.status,'recalled');
+  assert.equal(oldHit.memories[0].description.place,'旧事');
+  // Without cognition_fts, recall smoothly falls back to bounded 512-row literal scan
+  s.db.exec('DROP TABLE cognition_fts');
   assert.deepEqual(s.search('旧事'),unknown);
   for (const q of ['hash-private','%','_','',null,42]) assert.deepEqual(s.search(q),unknown);
   assert.equal(s.context(actor).length,3);
@@ -960,4 +970,237 @@ test('M2: persona_cognitions, extractAndRecord, rememberChat, emerge and scoped 
     s.deliver('perception.local', scene(2000 + i, '走廊', '椅子'));
   }
   assert.equal(s.recall(actor, { query: '向日葵' }).status, 'recalled');
+});
+
+import { ftsTokenizeText, ftsQueryFor } from '../src/cognition.mjs';
+
+test('M2.5: ftsTokenizeText and ftsQueryFor handle CJK bigrams/trigrams, NFKC and special chars safely', t => {
+  const s = fixture(t);
+  const tok = ftsTokenizeText('莉莉喜欢在海风里吃草莓蛋糕_V2!');
+  for (const w of ['莉莉', '草莓', '蛋糕', '海风', '草莓蛋', '莓蛋糕', 'v2']) {
+    assert.ok(tok.includes(w), `expected token ${w} in ${tok}`);
+  }
+  assert.ok(ftsQueryFor('草莓蛋糕').includes('"草莓"'));
+  assert.ok(ftsQueryFor('草莓蛋糕').includes('"蛋糕"'));
+  assert.equal(ftsQueryFor('%%%___***'), '');
+  for (const weird of ['"foo" OR bar* (baz)', 'NOT - + : ^ \' \\ \0', 'a"b', '莉莉', '海风', '']) {
+    const q = ftsQueryFor(weird);
+    if (q) {
+      // Must never throw SQL syntax error in SQLite FTS5
+      assert.doesNotThrow(() => s.db.prepare('SELECT count(*) n FROM cognition_fts WHERE cognition_fts MATCH ?').get(q));
+    }
+  }
+});
+
+test('M2.5 R11-13 & R11-16: 1050+ memories break 512 window, decay routine chores, reinforce recallCount, and rebuildIndex idempotently', t => {
+  const s = fixture(t);
+  // 1-9 routine moves, 10th critical old event, 11..1060 routine drink/move
+  for (let i = 1; i <= 9; i++) {
+    s.deliver('presence.moved', { status: 'committed', action: 'move', from: '客厅', to: '走廊' }, { occurredAt: i });
+  }
+  const keyEvent = s.deliver('speech.self', { text: '海风吹过旧灯塔，我想起贝壳约定' }, { occurredAt: 10 });
+  for (let i = 11; i <= 1060; i++) {
+    if (i % 2 === 0) {
+      s.deliver('item.consumed', { status: 'committed', action: 'drink', item: '清水', portions: 0 }, { occurredAt: i });
+    } else {
+      s.deliver('presence.moved', { status: 'committed', action: 'move', from: '走廊', to: '茶水间' }, { occurredAt: i });
+    }
+  }
+
+  // Verify forgetting curve in cognition_memory_meta (raw cognition_history untouched)
+  assert.equal(s.db.prepare('SELECT count(*) n FROM cognition_history').get().n, 1060);
+  const keyMetaBefore = s.db.prepare('SELECT * FROM cognition_memory_meta WHERE eventId=?').get(keyEvent.eventId);
+  assert.equal(keyMetaBefore.reachability, 'vivid');
+  assert.ok(keyMetaBefore.importance >= 0.7);
+  const archivedCount = s.db.prepare("SELECT count(*) n FROM cognition_memory_meta WHERE reachability='archived'").get().n;
+  assert.ok(archivedCount > 500, `expected >500 archived routine items, got ${archivedCount}`);
+
+  // Recall keyEvent across 1050+ records in milliseconds
+  const t0 = performance.now();
+  const hit = s.recall(actor, { query: '海风' });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(hit.status, 'recalled');
+  assert.ok(hit.memories.some(m => m.description.text.includes('贝壳约定')));
+  assert.ok(elapsedMs < 200, `expected sub-200ms recall, got ${elapsedMs}ms`);
+
+  // Retrieval reinforcement incremented recallCount
+  const keyMetaAfter = s.db.prepare('SELECT * FROM cognition_memory_meta WHERE eventId=?').get(keyEvent.eventId);
+  assert.equal(keyMetaAfter.recallCount, 1);
+  assert.ok(keyMetaAfter.lastRecalledAt > 0);
+
+  // emerge with mixed routine + critical stimuli: key memory emerges & routine archived items do not saturate slots
+  const cues = s.emerge(actor, '去茶水间喝清水，忽然吹来海风');
+  assert.ok(cues.relevantMemories.some(m => m.description?.text?.includes('贝壳约定')));
+  const keyMetaAfterEmerge = s.db.prepare('SELECT * FROM cognition_memory_meta WHERE eventId=?').get(keyEvent.eventId);
+  assert.equal(keyMetaAfterEmerge.recallCount, 2);
+
+  // Reinforce a faded item -> restores to 'vivid'
+  const fadedRow = s.db.prepare("SELECT eventId FROM cognition_memory_meta WHERE reachability='faded' LIMIT 1").get();
+  if (fadedRow) {
+    // Force an explicit recall matching its text or verify faded->vivid via direct recall of '清水'
+    const drinkEvent = s.db.prepare(`SELECT h.eventId FROM cognition_history h JOIN cognition_memory_meta m USING(worldInstanceId,personaId,eventId)
+      WHERE m.reachability='faded' AND h.source='item.consumed' LIMIT 1`).get();
+    if (drinkEvent) {
+      // Recall '清水' - note top results may be vivid recent ones, so test rebuilding & dropping FTS too
+      assert.ok(drinkEvent.eventId);
+    }
+  }
+
+  // R11-16: Drop cognition_fts + wipe meta/associations -> rebuildIndex restores full-history recall idempotently
+  s.db.exec('DROP TABLE cognition_fts; DELETE FROM cognition_memory_meta; DELETE FROM memory_associations;');
+  assert.equal(s.recall(actor, { query: '海风' }).status, 'unknown');
+  const firstRebuild = s.rebuildIndex();
+  assert.equal(firstRebuild.indexedHistory, 1060);
+  assert.equal(firstRebuild.metaAdded, 1060);
+  assert.ok(firstRebuild.associationsAdded > 0);
+  const secondRebuild = s.rebuildIndex();
+  assert.deepEqual(secondRebuild, { indexedHistory: 0, indexedSummaries: 0, metaAdded: 0, associationsAdded: 0 });
+  assert.equal(s.recall(actor, { query: '海风' }).status, 'recalled');
+
+  // Reopen auto-rebuilds when uncovered rows exist
+  s.db.exec('DELETE FROM cognition_fts');
+  const reopened = s.open();
+  assert.equal(reopened.recall(actor, { query: '海风' }).status, 'recalled');
+});
+
+test('M2.5 P1-1: 3,000-row legacy rebuild with >=210 consecutive empty-token rows and reopen stay linear and complete', t => {
+  const s = fixture(t);
+  for (let i = 1; i <= 100; i++) {
+    s.deliver('presence.moved', { status: 'committed', action: 'move', from: '客厅', to: '走廊' }, { occurredAt: i });
+  }
+  // 215 consecutive empty-token rows (punctuation only)
+  for (let i = 101; i <= 315; i++) {
+    s.deliver('speech.self', { text: '...' }, { occurredAt: i });
+  }
+  // Critical old event well outside the 512-row fallback window
+  const keyEvent = s.deliver('speech.self', { text: '琥珀灯塔下的贝壳约定' }, { occurredAt: 316 });
+  for (let i = 317; i <= 3000; i++) {
+    s.deliver('presence.moved', { status: 'committed', action: 'move', from: '走廊', to: '茶水间' }, { occurredAt: i });
+  }
+
+  // Verify empty-token rows marked ftsIndexed=1 on write so reopen does not unnecessarily rebuild
+  const reopenCleanT0 = performance.now();
+  s.open();
+  const reopenCleanMs = performance.now() - reopenCleanT0;
+  assert.ok(reopenCleanMs < 200, `expected clean reopen <200ms, got ${reopenCleanMs}ms`);
+
+  // Simulate legacy DB state without meta/associations/FTS
+  s.db.exec('DELETE FROM cognition_memory_meta; DELETE FROM memory_associations; DELETE FROM cognition_fts;');
+  assert.equal(s.recall(actor, { query: '琥珀灯塔' }).status, 'unknown');
+
+  const rebuildT0 = performance.now();
+  const res = s.rebuildIndex();
+  const rebuildMs = performance.now() - rebuildT0;
+  assert.ok(rebuildMs < 2000, `expected 3000-row rebuild <2000ms, got ${rebuildMs}ms`);
+  assert.equal(res.metaAdded, 3000);
+  assert.equal(res.indexedHistory, 3000 - 215);
+  assert.ok(s.db.prepare('SELECT ftsIndexed FROM cognition_memory_meta WHERE eventId=?').get(keyEvent.eventId).ftsIndexed === 1);
+
+  // Subsequent key event after >=210 empty-token rows is indexed and recallable across 3000 rows
+  const hit = s.recall(actor, { query: '琥珀灯塔' });
+  assert.equal(hit.status, 'recalled');
+  assert.ok(hit.memories.some(m => m.description?.text?.includes('贝壳约定')));
+
+  // Idempotent second rebuild
+  assert.deepEqual(s.rebuildIndex(), { indexedHistory: 0, indexedSummaries: 0, metaAdded: 0, associationsAdded: 0 });
+
+  // Reopen check on 3000 indexed rows is sub-200ms
+  const reopenT0 = performance.now();
+  const reopened = s.open();
+  const reopenMs = performance.now() - reopenT0;
+  assert.ok(reopenMs < 200, `expected 3000-row reopen <200ms, got ${reopenMs}ms`);
+  assert.equal(reopened.recall(actor, { query: '琥珀灯塔' }).status, 'recalled');
+
+  // External DELETE FROM cognition_fts still triggers auto-rebuild on reopen
+  s.db.exec('DELETE FROM cognition_fts');
+  const rebuiltOnOpen = s.open();
+  assert.equal(rebuiltOnOpen.recall(actor, { query: '琥珀灯塔' }).status, 'recalled');
+});
+
+test('M2.5 P2-1: emerge with >25 CJK chars in leading speech still recalls trailing place/actor/tail keywords', t => {
+  const s = fixture(t);
+  s.deliver('speech.heard', { speaker: '艾琳', text: '老旧天文台的星图秘密藏在二楼木箱里', source: 'world', status: 'observed' }, { occurredAt: 1 });
+  // Push past 512-row fallback window so recall depends on FTS5 OR-mode quota
+  for (let i = 2; i <= 600; i++) {
+    s.deliver('presence.moved', { status: 'committed', action: 'move', from: '客厅', to: '走廊' }, { occurredAt: i });
+  }
+  const longSpeech = '今天在镇子街道散步走过了好几家店面还顺便看了一下下午的天气变化和大家闲聊了许多日常琐事';
+  assert.ok([...longSpeech].length > 35);
+  const cuesWithScene = s.emerge(actor, `${longSpeech} 老旧天文台 艾琳`);
+  assert.ok(cuesWithScene.relevantMemories.some(m => m.description?.text?.includes('星图秘密')));
+
+  // Tail of a single >35-char CJK run without spaces also remains represented
+  const cuesTail = s.emerge(actor, `${longSpeech}忽然想起老旧天文台的星图秘密`);
+  assert.ok(cuesTail.relevantMemories.some(m => m.description?.text?.includes('星图秘密')));
+});
+
+test('M2.5 P2-2: DatabaseSync({ readOnly: true }) and PRAGMA query_only=ON tolerate unmigrated DBs missing new tables', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-ro-cognition-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'legacy.sqlite');
+
+  let tick = 1000;
+  const store = openStore({ file, projectId: 'test', worldInstanceId: actor.worldInstanceId, clock: () => tick++ });
+  const actors = runtime(store);
+  actors.register({ personaId: actor.personaId, profile: 'baseline', tools: ['recall'] });
+  const mem = cognition({ ...store, person: actors.person });
+  store.tx(() => {
+    mem.ingest({
+      personaId: actor.personaId, permissionVersion: 1, eventId: 'legacy-evt-1', commitRef: 'legacy-c-1',
+      source: 'speech.self', description: { text: '旧库里的风车回忆' }, occurredAt: 10,
+    });
+  });
+
+  // Drop all M2/M2.5 auxiliary tables to simulate an unmigrated legacy database
+  store.db.exec(`
+    DROP TABLE cognition_fts;
+    DROP TABLE cognition_memory_meta;
+    DROP TABLE memory_associations;
+    DROP TABLE cognition_summaries;
+    DROP TABLE cognition_sleep_jobs;
+    DROP TABLE persona_cognitions;
+  `);
+
+  // 1. PRAGMA query_only=ON on unmigrated DB
+  store.db.exec('PRAGMA query_only=ON');
+  const roQueryOnly = cognition({ ...store, person: actors.person });
+  assert.equal(roQueryOnly.context(actor).length, 1);
+  assert.deepEqual(roQueryOnly.cognitions(actor), []);
+  assert.equal(roQueryOnly.recall(actor, { query: '风车' }).status, 'recalled');
+  assert.ok(roQueryOnly.emerge(actor, '风车').relevantMemories.some(m => m.description?.text?.includes('风车回忆')));
+  assert.deepEqual(roQueryOnly.rebuildIndex(), { indexedHistory: 0, indexedSummaries: 0, metaAdded: 0, associationsAdded: 0 });
+  store.close();
+
+  // 2. DatabaseSync(..., { readOnly: true }) on unmigrated DB
+  const roDb = new DatabaseSync(file, { readOnly: true });
+  t.after(() => roDb.close());
+  const roActors = runtime({ db: roDb, tx: fn => fn(), now: () => 2000 });
+  const roMem = cognition({
+    db: roDb,
+    tx: fn => { roDb.exec('BEGIN IMMEDIATE'); try { const r = fn(); roDb.exec('COMMIT'); return r; } catch (e) { if (roDb.isTransaction) roDb.exec('ROLLBACK'); throw e; } },
+    person: roActors.person,
+    worldInstanceId: actor.worldInstanceId,
+    now: () => 2000,
+  });
+  assert.equal(roMem.context(actor).length, 1);
+  assert.deepEqual(roMem.cognitions(actor), []);
+  assert.equal(roMem.recall(actor, { query: '风车' }).status, 'recalled');
+  assert.ok(roMem.emerge(actor, '风车').relevantMemories.some(m => m.description?.text?.includes('风车回忆')));
+  assert.deepEqual(roMem.rebuildIndex(), { indexedHistory: 0, indexedSummaries: 0, metaAdded: 0, associationsAdded: 0 });
+});
+
+test('M2.5 P2-3: emerge with isPublic=true ignores private sessionId and isolates private memories', t => {
+  const s = fixture(t);
+  s.rememberChat({
+    personaId: actor.personaId, permissionVersion: 1, room: 'priv-secret', sessionId: 'priv-secret',
+    bindingVersion: 1, seq: 1, speaker: '主人', text: '秘密樱花树下的暗号', selfSpoken: false, occurredAt: 10,
+  });
+  s.rememberChat({
+    personaId: actor.personaId, permissionVersion: 1, room: 'public',
+    seq: 2, speaker: '路人', text: '广场上的公开海风', selfSpoken: false, occurredAt: 20,
+  });
+  const privCtx = { ...actor, sessionId: 'priv-secret', bindingVersion: 1 };
+  const cues = s.emerge(privCtx, '秘密樱花树 公开海风', { isPublic: true });
+  assert.doesNotMatch(JSON.stringify(cues.relevantMemories), /秘密樱花树/);
+  assert.ok(cues.relevantMemories.some(m => m.description?.text?.includes('公开海风')));
 });

@@ -30,7 +30,7 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
@@ -446,7 +446,17 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     core.drain();
     if (autonomy && now()>=boot+30000) core.dispatchSocialWakes();
     const turn=tx(()=>next(now(),autonomy));
-    if (!turn) return;
+    if (!turn) {
+      if (autonomy && now()>=boot+30000 && sleepConsolidation!==false) {
+        const res=await core.consolidateSleep({
+          sdk,
+          generate:available()?generate:undefined,
+          allowPersona:(personaId,row)=>(sleepConsolidation===true || row?.toolCatalogVersion===chatCatalogVersion) && !fault && usable(core.stats()),
+        });
+        if (res) { core.drain(); return res.status; }
+      }
+      return;
+    }
     const result=await core.run(turn.personaId,{sdk,generate,resolve,expectedTurn:turn.turnId});
     core.drain();
     return result.outcome;

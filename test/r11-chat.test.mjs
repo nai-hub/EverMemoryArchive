@@ -667,3 +667,169 @@ test('P2-3 · sendChat without replyToSeq yields feedback.reply === delivered in
   assert.equal(hist.messages.length, 2);
   assert.deepEqual(hist.messages[0].feedback, {read: true, reply: 'delivered', actions: []});
 });
+
+test('M2.5 E2E · openTown(ema-tools/4) sleep consolidation runs once via I04, isolates scopes, and recalls semantic tags', async t => {
+  const f = setup(t, { bodyRule: 2, catalogVersion: chatCatalogVersion });
+  const sAtori = (await f.add('atori')).people[0].session;
+
+  // Advance past boot + 30s so autonomy and consolidation windows are active
+  f.wait(35);
+
+  // 1) Private DM experience (readChat + sendChat)
+  await f.say(sAtori, '我今天偷偷藏了草莓甜点');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('sendChat', { room: sAtori, text: '哇，我帮你保密！' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  // 2) Public room experience
+  f.wait(10);
+  await f.say('public', '海边今天风真大呀', 'atori');
+  f.reply.push(
+    () => tool('readRoom', { limit: 10 }),
+    () => tool('sendChat', { room: 'public', text: '是呀，海风很舒服' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  // 3) Put persona to sleep (starts in preparing stage)
+  f.wait(10);
+  await f.say(sAtori, '晚安，去休息吧');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('sleep', { duration: 3600 }),
+    () => tool('sendChat', { room: sAtori, text: '晚安，我去睡觉啦' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  const sleepAct = f.one(`SELECT * FROM mat_activities WHERE personaId='atori' AND action='sleep' AND status='active'`);
+  assert.equal(sleepAct.stage, 'preparing');
+
+  // Still preparing -> no consolidation job yet
+  f.wait(10);
+  await f.pulse(true);
+  assert.equal(count(f, 'cognition_sleep_jobs'), 0);
+
+  // 4) Advance past PREPARE (30s) -> stage becomes asleep -> consolidation runs once per scope via I04
+  f.wait(25);
+  const seenPrompts = [];
+  const handleScope = input => {
+    assert.deepEqual(input.tools, []);
+    const payload = JSON.parse(input.messages[0].payload.text);
+    seenPrompts.push(payload);
+    if (payload.scopeKind === 'private_session') {
+      assert.equal(JSON.stringify(payload.events).includes('海风'), false);
+      assert.ok(JSON.stringify(payload.events).includes('草莓甜点'));
+      return sdk.assistantText(JSON.stringify({
+        summary: '主人私下提到藏了草莓甜点',
+        tags: ['蛋糕', '点心', '惊喜'],
+      }));
+    }
+    assert.equal(payload.scopeKind, 'public');
+    assert.equal(JSON.stringify(payload.events).includes('草莓甜点'), false);
+    return sdk.assistantText(JSON.stringify({
+      summary: '在公共房间聊到海边微风',
+      tags: ['海风', '散步'],
+    }));
+  };
+  f.reply.push(handleScope, handleScope);
+  assert.equal(await f.pulse(true), 'completed');
+  assert.equal(seenPrompts.length, 2);
+
+  const job = f.one(`SELECT * FROM cognition_sleep_jobs WHERE personaId='atori' AND sleepActivityId=?`, sleepAct.activityId);
+  assert.equal(job.status, 'completed');
+  assert.equal(job.scopesTotal, 2);
+  assert.equal(job.scopesCompleted, 2);
+  assert.equal(count(f, `cognition_summaries WHERE personaId='atori'`), 2);
+
+  // 5) Subsequent pulses while still asleep must NOT re-trigger consolidation
+  const requestsBefore = f.requests.length;
+  f.wait(120);
+  await f.pulse(true);
+  assert.equal(f.requests.length, requestsBefore);
+
+  // 6) Wake up after sleep completes -> recall semantic synonym '蛋糕' works in DM, zero leak in public
+  f.wait(3600);
+  await f.pulse(false);
+  assert.equal(f.one(`SELECT status FROM mat_activities WHERE activityId=?`, sleepAct.activityId).status, 'completed');
+
+  f.wait(6);
+  await f.say(sAtori, '还记得我藏了什么吗');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('recall', { query: '蛋糕' }),
+    () => tool('sendChat', { room: sAtori, text: '当然记得，草莓甜点！' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  const privateRecall = result(f.requests.at(-2));
+  assert.equal(privateRecall.status, 'recalled');
+  assert.ok(privateRecall.memories.some(m => JSON.stringify(m).includes('草莓甜点')));
+
+  f.wait(10);
+  await f.say('public', '今天有什么点心吗', 'atori');
+  f.reply.push(
+    () => tool('readRoom', { limit: 10 }),
+    () => tool('recall', { query: '蛋糕' }),
+    () => tool('sendChat', { room: 'public', text: '不太清楚呢' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  const publicRecall = result(f.requests.at(-2));
+  assert.equal(publicRecall.status, 'unknown');
+  assert.equal(publicRecall.memories.length, 0);
+});
+
+test('M2.5 E2E · openTown sleep consolidation degrades cleanly on malformed output without interrupting sleep', async t => {
+  const f = setup(t, { bodyRule: 2, catalogVersion: chatCatalogVersion });
+  const sAtori = (await f.add('atori')).people[0].session;
+  f.wait(35);
+
+  await f.say(sAtori, '晚上喝了温热牛奶');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('sleep', { duration: 600 }),
+    () => tool('sendChat', { room: sAtori, text: '晚安，睡了' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  // Advance into asleep stage and return non-JSON output during sleep consolidation
+  f.wait(35);
+  f.reply.push(() => sdk.assistantText('这不是合法JSON'));
+  assert.equal(await f.pulse(true), 'degraded');
+
+  const actDuringSleep = f.one(`SELECT * FROM mat_activities WHERE personaId='atori' AND action='sleep'`);
+  assert.equal(actDuringSleep.status, 'active');
+  assert.equal(actDuringSleep.stage, 'asleep');
+  const job = f.one(`SELECT * FROM cognition_sleep_jobs WHERE personaId='atori' AND sleepActivityId=?`, actDuringSleep.activityId);
+  assert.equal(job.status, 'degraded');
+  assert.equal(job.reason, 'INVALID_OUTPUT');
+
+  // Does not retry during the same sleep
+  const reqCount = f.requests.length;
+  f.wait(60);
+  await f.pulse(true);
+  assert.equal(f.requests.length, reqCount);
+
+  // Sleep finishes normally and deterministic FTS5 recall still works after waking up
+  f.wait(600);
+  await f.pulse(false);
+  assert.equal(f.one(`SELECT status FROM mat_activities WHERE activityId=?`, actDuringSleep.activityId).status, 'completed');
+
+  f.wait(6);
+  await f.say(sAtori, '睡前喝了什么');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('recall', { query: '温热牛奶' }),
+    () => tool('sendChat', { room: sAtori, text: '温热牛奶！' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  const recalled = result(f.requests.at(-2));
+  assert.equal(recalled.status, 'recalled');
+  assert.ok(recalled.memories.some(m => JSON.stringify(m).includes('温热牛奶')));
+});

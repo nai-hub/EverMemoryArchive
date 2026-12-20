@@ -387,3 +387,173 @@ test('R11-05 (P2-2): 公开聊天室 rememberChat 仅在目标受众匹配或显
   assert.ok(recallOut.memories.some(m => m.source === 'message.received' && m.description?.text === '以后叫你大壮'));
   assert.equal(recallOut.memories.some(m => m.source === 'persona_cognitions'), false);
 });
+
+test('R11-13: 1,000+ 连续经历突破 512 窗口毫秒级召回第 10 条旧事、遗忘降权且提取强化 recallCount 递增', async t => {
+  const f = r11Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-1000', 1));
+
+  // 通过 core.cognition.rememberChat 在单个事务中批量写入 1,030 条连续经历（第 10 条为关键旧事）
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (let i = 1; i <= 9; i++) {
+      core.cognition.rememberChat({
+        personaId: 'atori', permissionVersion: 1, room: 'priv-1000',
+        sessionId: privKey, bindingVersion: 1,
+        seq: i, speaker: '主人', text: `第${i}次散步经过走廊`, selfSpoken: false, occurredAt: i, extract: false,
+      });
+    }
+    core.cognition.rememberChat({
+      personaId: 'atori', permissionVersion: 1, room: 'priv-1000',
+      sessionId: privKey, bindingVersion: 1,
+      seq: 10, speaker: '主人', text: '旧事约定：一起在灯塔下埋了蓝色玻璃珠', selfSpoken: false, occurredAt: 10,
+    });
+    for (let i = 11; i <= 1030; i++) {
+      core.cognition.rememberChat({
+        personaId: 'atori', permissionVersion: 1, room: 'priv-1000',
+        sessionId: privKey, bindingVersion: 1,
+        seq: i, speaker: '主人', text: i % 2 === 0 ? '喝了一口清水' : '在走廊来回走动', selfSpoken: false, occurredAt: i,
+        extract: false,
+      });
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+
+  // 在原生轮次中以 '玻璃珠' 触发 emerge 与 recall
+  f.actions.push(() => tool('recall', { query: '玻璃珠' }));
+  const t0 = performance.now();
+  const res = await f.runTurn('atori', { room: 'priv-1000', text: '还记得灯塔和玻璃珠吗？喝口清水吧' });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(res.outcome, 'completed');
+  assert.ok(elapsedMs < 2000, `expected fast turn with 1000+ history, got ${elapsedMs}ms`);
+
+  const snap = snapOf(f.requests[0]);
+  assert.ok(snap.memoryCues.relevantMemories.some(m => m.description?.text?.includes('蓝色玻璃珠')));
+  const recallOut = toolOut(f.requests[1]);
+  assert.equal(recallOut.status, 'recalled');
+  assert.ok(recallOut.memories.some(m => m.description?.text?.includes('蓝色玻璃珠')));
+
+  const meta = db.prepare(`SELECT m.recallCount, m.reachability FROM cognition_memory_meta m
+    JOIN cognition_history h USING(worldInstanceId,personaId,eventId)
+    WHERE h.personaId='atori' AND json_extract(h.projection,'$.description.text') LIKE '%蓝色玻璃珠%'`).get();
+  assert.ok(meta.recallCount >= 2, `expected recallCount >= 2 after emerge+recall, got ${meta.recallCount}`);
+  assert.equal(meta.reachability, 'vivid');
+});
+
+test('R11-14: 1-hop memory_associations 同场事件顺藤摸瓜 + 私聊关联边绝不跨越到公开聊天室', async t => {
+  const f = r11Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-assoc-A', 1));
+
+  // 在同一私聊作用域与同时窗内发生事件 A(含词 "风筝") 与事件 B(含词 "贝壳" 无 "风筝")
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-assoc-A', sessionId: privKey, bindingVersion: 1,
+    seq: 1, speaker: '主人', text: '海边广场放起了风筝', selfSpoken: false, occurredAt: 500,
+  });
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-assoc-A', sessionId: privKey, bindingVersion: 1,
+    seq: 2, speaker: '主人', text: '顺手捡了一枚发光贝壳', selfSpoken: false, occurredAt: 560,
+  });
+  // 在公开聊天室发生同时窗事件 C
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'public',
+    seq: 100, speaker: '路人', text: '海边广场放起了风筝真好看', selfSpoken: false, occurredAt: 520,
+  });
+
+  // 确认 memory_associations 中没有任何私聊 <-> 公开跨作用域边
+  const crossEdges = db.prepare(`SELECT count(*) n FROM memory_associations a
+    JOIN cognition_history h1 ON h1.worldInstanceId=a.worldInstanceId AND h1.personaId=a.personaId AND h1.eventId=a.fromEventId
+    JOIN cognition_history h2 ON h2.worldInstanceId=a.worldInstanceId AND h2.personaId=a.personaId AND h2.eventId=a.toEventId
+    WHERE h1.session != h2.session`).get().n;
+  assert.equal(crossEdges, 0);
+
+  // 1) 在原私聊以 "风筝" 触发 emerge 与 recall -> 顺藤摸瓜带出 "发光贝壳"
+  f.actions.push(() => tool('recall', { query: '风筝' }));
+  await f.runTurn('atori', { room: 'priv-assoc-A', text: '提起风筝就想到什么' });
+  const privSnap = snapOf(f.requests[0]);
+  assert.ok(privSnap.memoryCues.relevantMemories.some(m => m.description?.text?.includes('发光贝壳')));
+  const privRecall = toolOut(f.requests[1]);
+  assert.equal(privRecall.status, 'recalled');
+  assert.ok(privRecall.associatedMemories?.some(m => m.description?.text?.includes('发光贝壳')));
+
+  // 2) 在公开聊天室以 "风筝" 触发 emerge 与 recall -> 绝不带出私聊 "发光贝壳"
+  f.actions.push(() => tool('recall', { query: '风筝' }));
+  await f.runTurn('atori', { room: 'public', text: '风筝真好看', scope: 'public' });
+  const pubSnap = snapOf(f.requests[2]);
+  assert.doesNotMatch(JSON.stringify(pubSnap), /发光贝壳/);
+  const pubRecall = toolOut(f.requests[3]);
+  assert.doesNotMatch(JSON.stringify(pubRecall), /发光贝壳/);
+});
+
+test('R11-15 & R11-16: 真实入睡语义整理支持同义词跨会话召回且公开零泄露 + 无模型退化与 FTS 重建', async t => {
+  const f = r11Fixture(t);
+  const { db, core } = f;
+  const privKey = sessionKey(routeFor('priv-dessert', 1));
+
+  core.cognition.rememberChat({
+    personaId: 'atori', permissionVersion: 1, room: 'priv-dessert', sessionId: privKey, bindingVersion: 1,
+    seq: 1, speaker: '主人', text: '今天在私聊偷偷准备了草莓甜点', selfSpoken: false, occurredAt: 100,
+  });
+
+  // 角色进入真实 sleep 并推进过 PREPARE -> stage='asleep'
+  f.actions.push(() => tool('sleep', { duration: 120 }));
+  await f.runTurn('atori', { room: null, text: '困了去睡觉' });
+  // 非睡眠/preparing 期间不触发整理
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => ({ value: [], inputUnits: 1, outputUnits: 1 }) }), null);
+
+  core.advance(50); // past PREPARE (30s) -> stage='asleep'
+  let consolidateCalls = 0;
+  const consRes = await core.consolidateSleep({
+    sdk,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      consolidateCalls++;
+      const req = JSON.parse(wire);
+      assert.deepEqual(req.tools, []);
+      return {
+        value: [sdk.assistantText(JSON.stringify({ summary: '主人在私聊里提到偷偷准备了草莓甜点', tags: ['蛋糕', '点心', '甜食'] }))],
+        inputUnits: 120,
+        outputUnits: 40,
+      };
+    },
+  });
+  assert.equal(consRes.status, 'completed');
+  assert.equal(consolidateCalls, 1);
+
+  // 同一次睡眠至多触发 1 次
+  assert.equal(await core.consolidateSleep({ sdk, generate: async () => { consolidateCalls++; return { value: [], inputUnits: 1, outputUnits: 1 }; } }), null);
+  assert.equal(consolidateCalls, 1);
+
+  // 醒来后用户用近义词 "蛋糕" / "点心" 在原私聊中询问 -> emerge 与 recall 均命中语义摘要
+  core.advance(200);
+  f.actions.push(() => tool('recall', { query: '蛋糕' }));
+  await f.runTurn('atori', { room: 'priv-dessert', text: '想吃点心或蛋糕了' });
+  const wakeSnap = snapOf(f.requests.at(-2));
+  assert.ok(wakeSnap.memoryCues.relevantMemories.some(m => m.source === 'cognition_summaries' && m.description?.tags?.includes('蛋糕')));
+  const wakeRecall = toolOut(f.requests.at(-1));
+  assert.equal(wakeRecall.status, 'recalled');
+  assert.ok(wakeRecall.memories.some(m => m.source === 'cognition_summaries' && m.description?.tags?.includes('点心')));
+
+  // 公开聊天室查 "蛋糕" / "点心" / "草莓甜点" -> 零泄露
+  f.actions.push(() => [tool('recall', { query: '蛋糕' }), tool('recall', { query: '点心' })]);
+  await f.runTurn('atori', { room: 'public', text: '大家想吃蛋糕还是点心', scope: 'public' });
+  const pubSnap = snapOf(f.requests.at(-2));
+  assert.doesNotMatch(JSON.stringify(pubSnap), /草莓甜点|偷偷准备/);
+  const pubRecalls = toolOuts(f.requests.at(-1));
+  assert.equal(pubRecalls[0].status, 'unknown');
+  assert.equal(pubRecalls[1].status, 'unknown');
+
+  // R11-16: 删除派生 cognition_fts 后调用 rebuildIndex 幂等恢复全量检索（含摘要同义词标签与历史流水）
+  db.exec('DROP TABLE cognition_fts');
+  const rec = core.cognition.rebuildIndex();
+  assert.ok(rec.indexedHistory >= 1);
+  assert.ok(rec.indexedSummaries >= 1);
+  assert.deepEqual(core.cognition.rebuildIndex(), { indexedHistory: 0, indexedSummaries: 0, metaAdded: 0, associationsAdded: 0 });
+
+  f.actions.push(() => tool('recall', { query: '点心' }));
+  await f.runTurn('atori', { room: 'priv-dessert', text: '再来确认下点心' });
+  assert.equal(toolOut(f.requests.at(-1)).status, 'recalled');
+});

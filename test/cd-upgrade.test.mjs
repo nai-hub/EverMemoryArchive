@@ -318,3 +318,64 @@ test('R11-12b · full applyChatUpgrade({authorizeTools: true}) via openTown chat
   assert.equal(await f.pulse(false), 'completed');
   assert.equal(result(f.requests.at(-2)).status, 'unknown');
 });
+
+test('M2.5 upgrade · restart backfills FTS5 & memory metadata on legacy cognition_history without losing privacy', async t => {
+  const f = setup(t, { bodyRule: 2, catalogVersion: chatCatalogVersion });
+  await f.add('reader');
+  await f.add('other');
+  const r1 = f.one("SELECT session FROM town_people WHERE id='reader'").session;
+  const r2 = f.one("SELECT session FROM town_people WHERE id='other'").session;
+
+  await f.say(r1, '旧版私密记忆：蓝鲸港湾');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('sendChat', { room: r1, text: '记下蓝鲸港湾了' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  // Simulate pre-M2.5 database state (no metadata, associations, or FTS entries)
+  f.db.exec(`
+    DELETE FROM cognition_memory_meta;
+    DELETE FROM memory_associations;
+    DELETE FROM cognition_fts;
+  `);
+  assert.equal(f.one(`SELECT count(*) n FROM cognition_memory_meta`).n, 0);
+  assert.equal(f.one(`SELECT count(*) n FROM cognition_fts`).n, 0);
+
+  // Restart triggers idempotent rebuildIndex()
+  await f.restart();
+  const histCount = f.one(`SELECT count(*) n FROM cognition_history`).n;
+  assert.ok(histCount >= 2);
+  assert.equal(f.one(`SELECT count(*) n FROM cognition_memory_meta`).n, histCount);
+  assert.ok(f.one(`SELECT count(*) n FROM cognition_fts`).n >= 2);
+
+  // Second restart is idempotent
+  const ftsCount = f.one(`SELECT count(*) n FROM cognition_fts`).n;
+  await f.restart();
+  assert.equal(f.one(`SELECT count(*) n FROM cognition_memory_meta`).n, histCount);
+  assert.equal(f.one(`SELECT count(*) n FROM cognition_fts`).n, ftsCount);
+
+  // Reader recalls via FTS5; other cannot
+  f.wait(6);
+  await f.say(r1, '还记得港湾吗');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('recall', { query: '蓝鲸港湾' }),
+    () => tool('sendChat', { room: r1, text: '记得' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(result(f.requests.at(-2)).status, 'recalled');
+
+  f.wait(6);
+  await f.say(r2, '检查隐私隔离');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('recall', { query: '蓝鲸港湾' }),
+    () => tool('sendChat', { room: r2, text: '不知道' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(result(f.requests.at(-2)).status, 'unknown');
+});
