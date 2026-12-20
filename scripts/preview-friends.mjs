@@ -9,7 +9,7 @@ export const sourcePreview=process.env.EMA_TOWN_SOURCE==='1';
 const repo=join(import.meta.dirname,'..');
 const folder=sourcePreview ? join(repo,'plugin/workbenches/ema-friends') :
   join(readFileSync(join(repo,'dist/friends-build.txt'),'utf8').trim(),'package/workbenches/ema-friends');
-const lib=join(folder,sourcePreview?'lib':'lib-v0514');
+const lib=join(folder,sourcePreview?'lib':'lib-v0516');
 const engine=sourcePreview?join(repo,'src'):join(lib,'engine');
 import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));

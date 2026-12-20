@@ -13,6 +13,7 @@ import {legacyCallLimits,penguinCallLimits} from '../src/gate.mjs';
 import {openStore} from '../src/store.mjs';
 import {runtime} from '../src/runtime.mjs';
 import {townChannels} from '../src/town-channels.mjs';
+import {chatCatalogVersion, bionicCatalogVersion} from '../src/tool-catalog.mjs';
 import card from '../plugin/workbenches/ema-friends/lib/atori.json' with {type:'json'};
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
@@ -775,4 +776,110 @@ test('M3 · state preserves people[0] schema, exposes chatThreads to owner only,
   f.db.exec('DROP TABLE IF EXISTS persona_cognitions; DROP TABLE IF EXISTS cognition_summaries;');
   const legacyLike = await f.state();
   assert.equal(legacyLike.growthVersion, gvBefore);
+});
+
+test('R12-13 · public room multi-@ wakes all mentioned roles with P07 isolation, preserves sleeping 2nd @mention, supports legacy mentions=NULL rows, and rejects mentions in DM', async t => {
+  const f = setup(t, { catalogVersion: bionicCatalogVersion, bodyRule: 2, sleepConsolidation: false });
+  const aaSession = (await f.add('aa')).people[0].session;
+  const bbSession = (await f.add('bb')).people[1].session;
+  await f.add('cc');
+
+  // Put bb into real sleep via DM tool call
+  await f.say(bbSession, '先睡一会儿');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('sleep', { duration: 180 }),
+    () => tool('sendChat', { room: bbSession, text: '晚安。' }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(), 'completed');
+  const reqsBeforePub = f.requests.length;
+
+  // 1) Validation checks: DM rejects non-empty mentions/mention; public rejects invalid/conflicting/extra fields
+  await f.send('message', { room: aaSession, text: '私聊禁止@', mentions: ['aa'] }, 400);
+  await f.send('message', { room: aaSession, text: '私聊禁止单@', mention: 'aa' }, 400);
+  // Also verify mentions: [] in DM is allowed after main flow or consume it first
+  await f.send('message', { room: aaSession, text: '私聊空数组允许', mentions: [] }, 200);
+  f.reply.push(() => tool('declineReply', {}));
+  assert.equal(await f.pulse(), 'silent');
+  const reqsAfterDm = f.requests.length;
+  await f.send('message', { room: 'public', text: '不存在', mentions: ['ghost'] }, 400);
+  await f.send('message', { room: 'public', text: '非数组', mentions: 'aa' }, 400);
+  await f.send('message', { room: 'public', text: '冲突', mention: 'bb', mentions: ['aa'] }, 400);
+  await f.send('message', { room: 'public', text: '多余字段', mentions: ['aa'], extra: 1 }, 400);
+
+  // 2) Public message with mentions: ['aa', 'bb', 'aa'] (deduplicated)
+  f.wait(10);
+  const res = await f.send('message', { room: 'public', text: '两位早安呀', mentions: ['aa', 'bb', 'aa'] });
+  const pubMsg = res.messages.find(m => m.room === 'public' && m.text === '两位早安呀');
+  assert.ok(pubMsg);
+  assert.equal(pubMsg.mention, 'aa');
+  assert.deepEqual(pubMsg.mentions, ['aa', 'bb']);
+
+  // chatThreads: aa and bb have pending mention; cc does NOT; town_inputs created only for aa and bb (0 for cc)
+  const pubThreads = res.chatThreads.filter(x => x.room === 'public');
+  assert.equal(pubThreads.find(x => x.personaId === 'aa').hasPendingMention, true);
+  assert.equal(pubThreads.find(x => x.personaId === 'bb').hasPendingMention, true);
+  assert.equal(pubThreads.find(x => x.personaId === 'cc').hasPendingMention, false);
+  assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE seq=? AND persona='aa'", pubMsg.seq).n, 1);
+  assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE seq=? AND persona='bb'", pubMsg.seq).n, 1);
+  assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE seq=? AND persona='cc'", pubMsg.seq).n, 0);
+
+  // 3) Wake aa: receives identity.mentioned=true & identity.mentions=['aa','bb']; sendChat with mentions=['bb','cc']
+  f.reply.push(
+    () => tool('readRoom', { limit: 5 }),
+    () => tool('sendChat', { room: 'public', text: '收到啦！', mentions: ['bb', 'cc'] }),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(), 'completed');
+  const aaReq = f.requests.slice(reqsAfterDm).find(r => data(r).identity?.displayName === 'aa');
+  assert.ok(aaReq);
+  assert.equal(data(aaReq).identity.mentioned, true);
+  assert.deepEqual(data(aaReq).identity.mentions, ['aa', 'bb']);
+
+  // 4) Advance past 90s while bb is still sleeping (< 180s sleep) -> bb's 2nd-@mention input must NOT expire!
+  f.wait(100);
+  f.reply.push(() => tool('declineReply', {}));
+  assert.equal(await f.pulse(), 'silent'); // wakes cc from aa's sendChat mentions:['bb','cc']
+  assert.equal(f.one("SELECT status FROM town_inputs WHERE seq=? AND persona='bb'", pubMsg.seq).status, 'pending');
+  const histAfterAa = await f.call('history', { room: 'public', before: 0 });
+  const aaSent = histAfterAa.messages.find(m => m.sender === 'aa');
+  assert.ok(aaSent);
+  assert.equal(aaSent.mention, 'bb');
+  assert.deepEqual(aaSent.mentions, ['bb', 'cc']);
+  assert.equal(f.one("SELECT status FROM town_inputs WHERE seq=? AND persona='bb'", aaSent.seq).status, 'pending');
+
+  // 5) Advance past sleep duration (PREPARE 30s + 180s = 210s; 10 + 100 + 110 = 220s) -> bb wakes and receives pending @mention
+  f.wait(110);
+  f.reply.push(() => tool('declineReply', {}));
+  assert.equal(await f.pulse(), 'silent');
+  const bbReq = f.requests.slice(reqsAfterDm).find(r => data(r).identity?.displayName === 'bb');
+  assert.ok(bbReq);
+  assert.equal(data(bbReq).identity.mentioned, true);
+  assert.deepEqual(data(bbReq).identity.mentions, ['aa', 'bb']);
+
+  // 6) Verify unmentioned bystander dd gets 0 town_inputs & 0 model calls on multi-@ post
+  await f.add('dd');
+  await f.send('message', { room: 'public', text: '再点名两位', mention: 'aa', mentions: ['aa', 'bb'] });
+  assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE persona='dd'").n, 0);
+  const ddReqsBefore = f.requests.length;
+  f.wait(20);
+  f.reply.push(() => tool('declineReply', {}));
+  await f.pulse();
+  assert.equal(f.requests.slice(ddReqsBefore).some(r => data(r).identity?.displayName === 'dd'), false);
+
+  // 7) Legacy mentions=NULL row compatibility in history & export
+  const clockNow = f.one('SELECT tick FROM world_clock').tick;
+  f.db.prepare(`INSERT INTO town_messages(room,at,sender,text,mention,mentions,receipt) VALUES('public',?,NULL,'存量单@消息','cc',NULL,?)`)
+    .run(clockNow + 10, randomUUID());
+  const pubHist = await f.call('history', { room: 'public', before: 0 });
+  const legacyMsg = pubHist.messages.find(m => m.text === '存量单@消息');
+  assert.equal(legacyMsg.mention, 'cc');
+  assert.deepEqual(legacyMsg.mentions, ['cc']);
+
+  const exported = await f.call('export', { version: (await f.state()).version });
+  const expMulti = exported.messages.find(m => m.text === '两位早安呀');
+  const expLegacy = exported.messages.find(m => m.text === '存量单@消息');
+  assert.deepEqual(expMulti.mentions, ['aa', 'bb']);
+  assert.deepEqual(expLegacy.mentions, ['cc']);
 });

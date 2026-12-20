@@ -2551,7 +2551,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     return recorded;
   }
 
-  function rememberOneChat({ personaId, permissionVersion, room, sessionId, bindingVersion, seq, speaker, text: rawText, selfSpoken = false, occurredAt, sourceEventId = null, extract, mention, sender }) {
+  function rememberOneChat({ personaId, permissionVersion, room, sessionId, bindingVersion, seq, speaker, text: rawText, selfSpoken = false, occurredAt, sourceEventId = null, extract, mention, mentions, sender }) {
     if (!id(personaId)) throw Error('INVALID_ARGUMENT');
     if (extract !== undefined && typeof extract !== 'boolean') throw Error('INVALID_ARGUMENT');
     const p = person(personaId);
@@ -2599,10 +2599,16 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const params = binding({ personaId, permissionVersion: pv }, historySessionKey);
     const fingerprint = digest([...params, eventId, commitRef, source, ts, description]);
 
+    const hasMentionsArg = Array.isArray(mentions) && mentions.length > 0;
+    const mentionMatches = hasMentionsArg
+      ? mentions.includes(personaId)
+      : (Array.isArray(mentions) && mentions.length === 0 && mention === undefined)
+        ? false
+        : (mention === undefined || mention === personaId);
     const shouldExtract = selfSpoken !== true && extract !== false && (
       room !== 'public' ||
       extract === true ||
-      ((mention === undefined || mention === personaId) && (sender === undefined || sender == null))
+      (mentionMatches && (sender === undefined || sender == null))
     );
 
     return write(() => {
@@ -2644,10 +2650,13 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       for (const entry of input.entries) {
         if (!entry || typeof entry.text !== 'string' || !entry.text.trim()) continue;
         if (entry.extract !== undefined && typeof entry.extract !== 'boolean') throw Error('INVALID_ARGUMENT');
+        const entryMentioned = Array.isArray(entry.mentions) && entry.mentions.length > 0
+          ? entry.mentions.includes(input.personaId)
+          : entry.mention === input.personaId;
         const entryExtract = input.extract === false || entry.extract === false
           ? false
           : input.room === 'public'
-            ? (entry.extract === true || (entry.sender == null && entry.mention === input.personaId))
+            ? (entry.extract === true || (entry.sender == null && entryMentioned))
             : true;
         results.push(rememberOneChat({
           personaId: input.personaId,
@@ -2661,6 +2670,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           sourceEventId: entry.seq !== undefined ? `msg:${entry.seq}` : null,
           extract: entryExtract,
           mention: entry.mention,
+          mentions: entry.mentions,
           sender: entry.sender,
         }));
       }
@@ -3377,12 +3387,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       }
 
+      if (crystallizedCount > 0) {
+        onCognitionChanged?.({ personaId });
+      }
       return { status: 'committed', summaryId, session: targetSession, sourceCount: cleanEventIds.length, crystallizedCount };
     });
 
-    if (committed.status === 'committed' && committed.crystallizedCount > 0) {
-      onCognitionChanged?.({ personaId });
-    }
     return committed;
   }
 

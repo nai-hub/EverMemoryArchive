@@ -164,6 +164,49 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
     WHERE personaId=$id AND permissionVersion=$pv AND session IN ('', $pubKey)`;
   const sources={memory:[exchanges,moments],relations:[exchanges,sessions],growth:[moments,earliest('private'),earliest('public')]};
 
+  function groupedCognitionsFor(personaId) {
+    const grouped = {
+      aliases: [],
+      preferences: [],
+      traits: [],
+      boundaries: [],
+      relationships: [],
+      wishes: [],
+    };
+    if (!hasTable('persona_cognitions')) return grouped;
+    const cols = new Set(all(`PRAGMA table_info('persona_cognitions')`).map(r => r.name));
+    const hasSalience = cols.has('salience');
+    const rows = hasSalience
+      ? all(`SELECT kind, subject, value, salience, visibility, updatedAt
+          FROM persona_cognitions
+          WHERE personaId = ? AND status = 'active'
+          ORDER BY coalesce(salience, 0.8) DESC, updatedAt DESC, rowid DESC`, personaId)
+      : all(`SELECT kind, subject, value, confidence, visibility, updatedAt
+          FROM persona_cognitions
+          WHERE personaId = ? AND status = 'active'
+          ORDER BY updatedAt DESC, rowid DESC`, personaId);
+    for (const r of rows) {
+      if (typeof r.subject !== 'string' || typeof r.value !== 'string') continue;
+      if (containsToolProtocol(r.subject) || containsToolProtocol(r.value)) continue;
+      const defaultSalience = ['self_alias', 'owner_alias'].includes(r.kind) ? 0.95 : 0.8;
+      const item = {
+        kind: r.kind,
+        subject: r.subject,
+        value: r.value,
+        salience: hasSalience && typeof r.salience === 'number' ? r.salience : defaultSalience,
+        visibility: r.visibility === 'public' ? 'public' : 'personal',
+        updatedAt: r.updatedAt,
+      };
+      if (r.kind === 'self_alias' || r.kind === 'owner_alias') grouped.aliases.push(item);
+      else if (r.kind === 'preference') grouped.preferences.push(item);
+      else if (r.kind === 'growth_trait' || r.kind === 'habit' || r.kind === 'trait') grouped.traits.push(item);
+      else if (r.kind === 'boundary') grouped.boundaries.push(item);
+      else if (r.kind === 'relation_fact' || r.kind === 'relationship_note') grouped.relationships.push(item);
+      else if (r.kind === 'wish') grouped.wishes.push(item);
+    }
+    return grouped;
+  }
+
   function growth({id,tab,before}) {
     requireThat(db.isTransaction && active(),'FORBIDDEN');
     requireThat(validId(id) && (tab==='profile' || kinds.includes(tab)) && Number.isSafeInteger(before) && before>=0);
@@ -222,7 +265,12 @@ export function townGrowth({db,now,active,changed,onNoteSaved}) {
       ...(rank===4 && {status:progress[state]??'本人自述'}),...(room && {room}),...(seq && {seq})}));
     const more=rows.length>pageSize;
     requireThat(active(),'FORBIDDEN');
-    return {items,more,next:more?before+items.length:0};
+    return {
+      items,
+      more,
+      next:more?before+items.length:0,
+      ...(tab==='profile' && {groupedCognitions:groupedCognitionsFor(id)}),
+    };
   }
   function searchNotes(personaId, permissionVersion, runtimeGeneration, query, {publicOnly=false}={}) {
     if ((typeof active === 'function' && !active()) || !validId(personaId) ||

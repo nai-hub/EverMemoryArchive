@@ -338,6 +338,12 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "第十二阶段具体实现路径：DDL 迁移、remember/ema-tools/5、连续保持度遗忘、三层浮现、双层人格、睡眠结晶与 R12 用例"
+    },
+    {
+      "path": "docs/project/rebuild/额外优化记录.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "跨阶段通用专项优化台账（EO-01 Prompt Prefix Caching 优化等）"
     }
   ]
 }

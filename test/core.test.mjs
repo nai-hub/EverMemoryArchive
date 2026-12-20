@@ -391,8 +391,8 @@ test('G04 I08 W17 out-of-order 22,20,21,21 with restart, frozen audience and pro
 
 import { homedir } from 'node:os';
 import { sessionKey } from '../src/runtime.mjs';
-import { penguinPolicy } from '../src/gate.mjs';
-import { sceneTownTools, sceneCatalogVersion } from '../src/tool-catalog.mjs';
+import { penguinPolicy, createPenguinPolicy } from '../src/gate.mjs';
+import { sceneTownTools, sceneCatalogVersion, bionicTownTools, bionicCatalogVersion } from '../src/tool-catalog.mjs';
 
 test('M2: openCore exposes cognition, MindSnapshot context/prompt (chatInbox+memoryCues), onActivityCommitted and delivery publicRoom', async t => {
   const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
@@ -690,4 +690,198 @@ test('M2.5 R11-15 & R11-16: consolidateSleep runs via I04 once per real asleep s
   assert.equal(resAttn.status, 'NEEDS_ATTENTION');
   assert.equal(resAttn.reason, 'unknown');
   assert.equal(await core.consolidateSleep({ sdk, generate: async () => ({ value: [], inputUnits: 10, outputUnits: 10 }) }), null);
+});
+
+test('Prefix Caching: static rules precede profile, turnNotice sits at end of sorted snapshot JSON, and finalOnly gates hold', async t => {
+  const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
+  const root = mkdtempSync(join(tmpdir(), 'ema-core-prefix-'));
+  let ms = 1_700_000_200_000;
+
+  // Part 1: isChatV4 + isBionicMemory cross-persona shared prefix + multi-round continuation + finalOnly
+  const core1 = openCore({
+    file: join(root, 'prefix-bionic.sqlite'),
+    projectId: 'p-prefix',
+    worldInstanceId: 'w-prefix',
+    clock: () => ms++,
+    policy: createPenguinPolicy({ toolCalls: 2, turnAttempts: 3, rootAttempts: 6 }),
+  });
+  t.after(() => { core1.close(); rmSync(root, { recursive: true, force: true }); });
+
+  core1.register({ personaId: 'a', profile: 'PROFILE_ALPHA_UNIQUE', tools: [...bionicTownTools], catalogVersion: bionicCatalogVersion });
+  core1.register({ personaId: 'b', profile: 'PROFILE_BETA_UNIQUE', tools: [...bionicTownTools], catalogVersion: bionicCatalogVersion });
+  core1.seed({
+    places: [{ id: 'r1', name: '客厅', neighbors: ['r2'] }, { id: 'r2', name: '书房', neighbors: ['r1'] }],
+    actors: [{ personaId: 'a', placeId: 'r1' }, { personaId: 'b', placeId: 'r1' }],
+    items: [],
+  });
+
+  const runLive = async (core, personaId, sourceId, contentRef, resolveFn, genFn) => {
+    const wake = core.signal({ personaId, sourceId, contentRef, deadline: ms + 60000 });
+    const ack = core.consume(wake);
+    core.confirm(ack);
+    const reqs = [];
+    const res = await core.run(personaId, {
+      sdk,
+      expectedTurn: ack.turnId,
+      resolve: resolveFn,
+      generate: async ({ wire, permit }) => {
+        permit(Buffer.byteLength(wire));
+        const req = JSON.parse(wire);
+        reqs.push(req);
+        return genFn(req, reqs.length - 1);
+      },
+    });
+    return { res, reqs };
+  };
+
+  // Initiative turn on persona a: triggers personalDrivers + 2 tool calls -> finalOnly on round 2
+  const initResolve = () => ({
+    text: 'initiative',
+    scope: 'public',
+    background: false,
+    thinking: 'low',
+    prior: [],
+    identity: { displayName: '角色' },
+    isChatV4: true,
+    bionicMemory: true,
+  });
+  const { res: resA, reqs: reqsA } = await runLive(core1, 'a', 'init-a', 'initiative', initResolve, (req, idx) => {
+    if (idx === 0) {
+      return {
+        value: [
+          sdk.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'c-obs-1' }),
+          sdk.toolCall({ name: 'viewPlan', arguments: '{}', toolCallId: 'c-plan-1' }),
+        ],
+        inputUnits: 120,
+        outputUnits: 40,
+      };
+    }
+    return { value: [sdk.assistantText('看好了')], inputUnits: 120, outputUnits: 20 };
+  });
+  assert.equal(resA.outcome, 'completed');
+  assert.equal(reqsA.length, 2);
+
+  // Initiative turn on persona b: distinct profile -> identical static rule prefix before profile
+  const { res: resB, reqs: reqsB } = await runLive(core1, 'b', 'init-b', 'initiative', initResolve, () => ({
+    value: [sdk.assistantText('知道了')],
+    inputUnits: 100,
+    outputUnits: 15,
+  }));
+  assert.equal(resB.outcome, 'completed');
+
+  const idxA = reqsA[0].systemPrompt.indexOf('PROFILE_ALPHA_UNIQUE');
+  const idxB = reqsB[0].systemPrompt.indexOf('PROFILE_BETA_UNIQUE');
+  assert.ok(idxA > 300);
+  assert.equal(idxA, idxB);
+  assert.equal(reqsA[0].systemPrompt.slice(0, idxA), reqsB[0].systemPrompt.slice(0, idxB));
+  assert.match(reqsA[0].systemPrompt.slice(0, idxA), /本轮最多调用 2 次工具，按需逐一调用。/);
+  assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('clarity:"fuzzy"'));
+
+  // Multi-round byte-for-byte prefix consistency before ,"turnNotice":
+  const marker = ',"turnNotice":';
+  const cut0 = reqsA[0].systemPrompt.indexOf(marker);
+  const cut1 = reqsA[1].systemPrompt.indexOf(marker);
+  assert.ok(cut0 > idxA);
+  assert.equal(cut0, cut1);
+  assert.equal(reqsA[0].systemPrompt.slice(0, cut0), reqsA[1].systemPrompt.slice(0, cut1));
+  assert.ok(reqsA[0].systemPrompt.slice(0, cut0).includes('PROFILE_ALPHA_UNIQUE'));
+
+  // Valid single-line JSON + required fields + key ordering (low-freq -> high-freq)
+  const snap0 = JSON.parse(reqsA[0].systemPrompt.split('\n').at(-1));
+  const snap1 = JSON.parse(reqsA[1].systemPrompt.split('\n').at(-1));
+  for (const snap of [snap0, snap1]) {
+    for (const k of ['memoryCues', 'plan', 'scene', 'localTime', 'turnNotice']) {
+      assert.ok(Object.hasOwn(snap, k));
+    }
+  }
+  assert.equal(snap0.turnNotice, '本轮还可调用 2 次工具。');
+  assert.match(snap1.turnNotice, /本轮无可用工具.*不要模拟调用/);
+  assert.deepEqual(
+    Object.keys(snap0),
+    ['memoryCues', 'plan', 'prior', 'identity', 'chatInbox', 'memories', 'life', 'scene', 'localTime', 'turnNotice'],
+  );
+  assert.deepEqual(
+    Object.keys(snap0.memoryCues),
+    ['personaCognitions', 'selfCognitions', 'personalDrivers', 'workingMemory', 'relevantMemories'],
+  );
+
+  // finalOnly safety gate: tools=[] on round 2 & FINAL_TOOL_REQUEST interception if tool_call is emitted
+  assert.ok(reqsA[0].tools.length > 0);
+  assert.deepEqual(reqsA[1].tools, []);
+  const { res: resBlocked, reqs: reqsBlocked } = await runLive(core1, 'a', 'init-a-blocked', 'initiative', initResolve, (req, idx) => {
+    if (idx === 0) {
+      return {
+        value: [
+          sdk.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'c-obs-2' }),
+          sdk.toolCall({ name: 'viewPlan', arguments: '{}', toolCallId: 'c-plan-2' }),
+        ],
+        inputUnits: 120,
+        outputUnits: 40,
+      };
+    }
+    return {
+      value: [sdk.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'c-illegal-final' })],
+      inputUnits: 120,
+      outputUnits: 20,
+    };
+  });
+  assert.deepEqual(reqsBlocked[1].tools, []);
+  assert.equal(resBlocked.outcome, 'failed');
+  assert.equal(resBlocked.endReason, 'FINAL_TOOL_REQUEST');
+
+  // Part 2: non-isChatV4 branch (sceneCatalogVersion) also puts static rules + room notice before profile and sorts snapshot keys
+  const core2 = openCore({
+    file: join(root, 'prefix-legacy.sqlite'),
+    projectId: 'p-prefix2',
+    worldInstanceId: 'w-prefix2',
+    clock: () => ms++,
+    policy: createPenguinPolicy({ toolCalls: 2, turnAttempts: 3, rootAttempts: 6 }),
+  });
+  t.after(() => core2.close());
+  core2.register({ personaId: 'a2', profile: 'LEGACY_PROFILE_1', tools: [...sceneTownTools], catalogVersion: sceneCatalogVersion });
+  core2.register({ personaId: 'b2', profile: 'LEGACY_PROFILE_2', tools: [...sceneTownTools], catalogVersion: sceneCatalogVersion });
+  core2.seed({
+    places: [{ id: 'r1', name: '广场', neighbors: [] }],
+    actors: [{ personaId: 'a2', placeId: 'r1' }, { personaId: 'b2', placeId: 'r1' }],
+    items: [],
+  });
+
+  const pubResolve = () => ({
+    text: 'hi',
+    scope: 'public',
+    background: false,
+    thinking: 'low',
+    prior: [],
+    identity: { displayName: '角色' },
+    isChatV4: false,
+  });
+  const { res: resL1, reqs: reqsL1 } = await runLive(core2, 'a2', 'leg-a', 'letter:1', pubResolve, (_req, idx) => {
+    if (idx === 0) {
+      return { value: [sdk.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'c-leg-1' })], inputUnits: 100, outputUnits: 20 };
+    }
+    return { value: [sdk.assistantText('你好')], inputUnits: 100, outputUnits: 15 };
+  });
+  const { res: resL2, reqs: reqsL2 } = await runLive(core2, 'b2', 'leg-b', 'letter:2', pubResolve, () => ({
+    value: [sdk.assistantText('你好呀')], inputUnits: 100, outputUnits: 15,
+  }));
+  assert.equal(resL1.outcome, 'completed');
+  assert.equal(resL2.outcome, 'completed');
+  const idxL1 = reqsL1[0].systemPrompt.indexOf('LEGACY_PROFILE_1');
+  const idxL2 = reqsL2[0].systemPrompt.indexOf('LEGACY_PROFILE_2');
+  assert.ok(idxL1 > 200);
+  assert.equal(idxL1, idxL2);
+  assert.equal(reqsL1[0].systemPrompt.slice(0, idxL1), reqsL2[0].systemPrompt.slice(0, idxL2));
+  assert.ok(reqsL1[0].systemPrompt.slice(0, idxL1).includes('本世界公开聊天室'));
+  assert.equal(
+    reqsL1[0].systemPrompt.slice(0, reqsL1[0].systemPrompt.indexOf(marker)),
+    reqsL1[1].systemPrompt.slice(0, reqsL1[1].systemPrompt.indexOf(marker)),
+  );
+  const snapL0 = JSON.parse(reqsL1[0].systemPrompt.split('\n').at(-1));
+  const snapL1 = JSON.parse(reqsL1[1].systemPrompt.split('\n').at(-1));
+  assert.equal(snapL0.turnNotice, '本轮还可调用 2 次工具。');
+  assert.equal(snapL1.turnNotice, '本轮还可调用 1 次工具。');
+  assert.deepEqual(
+    Object.keys(snapL0),
+    ['plan', 'prior', 'identity', 'memories', 'life', 'scene', 'localTime', 'turnNotice'],
+  );
 });

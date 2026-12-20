@@ -8,7 +8,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {openTown} from '../src/town.mjs';
 import {validNote} from '../src/town-growth.mjs';
 import {roomMemoryKey} from '../src/town-room.mjs';
-import {chatCatalogVersion} from '../src/tool-catalog.mjs';
+import {chatCatalogVersion, bionicCatalogVersion} from '../src/tool-catalog.mjs';
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
 
 // S-DET. Local SDK transport, synthetic model records, no provider or adapters.
@@ -266,6 +266,7 @@ test('059 · old protocol replies are not republished by the growth views', asyn
 
 import { townGrowth } from '../src/town-growth.mjs';
 import { openStore } from '../src/store.mjs';
+import { cognition } from '../src/cognition.mjs';
 import { runtime, digest } from '../src/runtime.mjs';
 
 test('M2: townGrowth supports onNoteSaved, chatV4/allowAllNotebook full notebook, and searchNotes with publicOnly isolation', t => {
@@ -443,4 +444,164 @@ test('M3 · profile/growth/relations 只读投影跨场景认知与公开或个�
   const allTabs = Object.fromEntries(await Promise.all(tabs.map(async tab => [tab, await page(tab)])));
   const serialized = JSON.stringify(allTabs);
   assert.doesNotMatch(serialized, /私聊秘密摘要绝对不能泄露|秘密标签|已撤回认知|receipt|turnId|noteRef|sourceEventId|sourceSessionId|permissionVersion|thinking|sum-life|sum-pub|sum-dm|sleep-act-1|ev-secret|ev-life|ev-pub|ev-dm|cog-pref/);
+});
+
+test('R12-11 · growth(profile) 返回只读 groupedCognitions 分组，排除 superseded/forgotten/retracted 与异常协议，且私聊原文零泄露', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-growth-r12-'));
+  const file = join(dir, 'test.sqlite');
+  const actions = [];
+  let ms = Date.UTC(2026, 11, 20);
+  const api = openTown({
+    file, sdk, projectId: 'growth-r12-11', world, card: {name: '测试', summary: '测试'},
+    automatic: false, bodyRule: 2, catalogVersion: bionicCatalogVersion, sleepConsolidation: true,
+    authorized: () => true, clock: () => ms,
+    async generate({permit, wire}) {
+      assert.equal(permit(Buffer.byteLength(wire)), true);
+      const input = JSON.parse(wire);
+      const record = actions.length ? await actions.shift()(input) : sdk.assistantText('收到');
+      return {value: Array.isArray(record) ? record : [record], inputUnits: 500, outputUnits: 100};
+    },
+  });
+  const db = new DatabaseSync(file);
+  t.after(async () => { await api.close(); db.close(); rmSync(dir, {recursive: true, force: true}); });
+  const call = async (op, body) => {
+    const res = await api.handle({path: '/town/' + op, method: body ? 'POST' : 'GET', headers: {'content-type': 'application/json'}, body});
+    assert.equal(res.status, 200, op + ': ' + res.body?.error);
+    return res.body;
+  };
+  const send = async (op, data) => call(op, {...data, version: (await call('state')).version, requestId: randomUUID()});
+  const page = async (tab, id = 'aa', before = 0) => call('growth', {id, tab, before, version: (await call('state')).growthVersion});
+
+  const room = (await send('create', {name: 'aa', id: 'aa', training: '', address: '老朋友', avatar: '', profile: '海边成长'})).people[0].session;
+
+  // Empty groupedCognitions on initial profile
+  const initProfile = await page('profile');
+  assert.deepEqual(initProfile.groupedCognitions, {
+    aliases: [], preferences: [], traits: [], boundaries: [], relationships: [], wishes: [],
+  });
+
+  // Private DM: role summarizes structured cognitions via native remember(items), never leaking raw DM transcript
+  const secretDmText = '这是绝对不可泄露的私聊秘密原文_XYZ987';
+  await send('message', {room, text: secretDmText, mention: null});
+  actions.push(
+    () => tool('readChat', {}),
+    () => tool('remember', {
+      items: [
+        {operation: 'store', kind: 'self_alias', subject: 'self', value: '莉莉', salience: 9},
+        {operation: 'store', kind: 'preference', subject: '茶饮', value: '喜欢热乌龙', salience: 8},
+        {operation: 'store', kind: 'boundary', subject: '作息', value: '深夜不喝咖啡', salience: 7},
+        {operation: 'store', kind: 'wish', subject: '灯塔', value: '傍晚去看夕阳', targetHint: '傍晚', salience: 9},
+      ],
+    }),
+    () => tool('sendChat', {room, text: '记下啦'}),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await api.pulse(false), 'completed');
+
+  // Add legacy/extended active kinds + superseded/forgotten/retracted/protocol rows
+  ms += 5000;
+  const ins = db.prepare(`INSERT INTO persona_cognitions(
+    cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt
+  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  ins.run('c-owner', 'aa', 'owner_alias', 'owner', '小舟', 1.0, 'personal', 'ev-dm-1', room, 'active', ms, ms, 0.95, 1, ms);
+  ins.run('c-trait', 'aa', 'trait', '性格', '温柔细腻', 1.0, 'public', null, 'public', 'active', ms, ms, 0.85, 1, ms);
+  ins.run('c-gtrait', 'aa', 'growth_trait', '观察', '更留意潮汐', 1.0, 'public', null, 'public', 'active', ms, ms, 0.75, 1, ms);
+  ins.run('c-habit', 'aa', 'habit', '清晨', '去露台吹风', 1.0, 'personal', null, null, 'active', ms, ms, 0.70, 1, ms);
+  ins.run('c-rel1', 'aa', 'relationship_note', 'sakana', '聊得很投机', 1.0, 'public', null, 'public', 'active', ms, ms, 0.80, 1, ms);
+  ins.run('c-rel2', 'aa', 'relation_fact', 'owner', '互相信任', 1.0, 'personal', null, null, 'active', ms, ms, 0.88, 1, ms);
+  // Excluded statuses & protocol-polluted row
+  ins.run('c-sup', 'aa', 'preference', '旧饮品', '已覆盖旧偏好', 1.0, 'personal', null, null, 'superseded', ms, ms, 0.9, 1, ms);
+  ins.run('c-fgt', 'aa', 'wish', '旧念头', '已淡忘愿望', 1.0, 'personal', null, null, 'forgotten', ms, ms, 0.9, 1, ms);
+  ins.run('c-ret', 'aa', 'boundary', '旧边界', '已撤回边界', 1.0, 'personal', null, null, 'retracted', ms, ms, 0.9, 1, ms);
+  ins.run('c-proto', 'aa', 'trait', '异常', '<｜DSML｜calls>泄露', 1.0, 'public', null, null, 'active', ms, ms, 0.99, 1, ms);
+
+  const profile = await page('profile');
+  const g = profile.groupedCognitions;
+  assert.ok(g && typeof g === 'object');
+  assert.deepEqual(Object.keys(g).sort(), ['aliases', 'boundaries', 'preferences', 'relationships', 'traits', 'wishes']);
+
+  assert.deepEqual(g.aliases.map(x => [x.kind, x.value]).sort(), [['owner_alias', '小舟'], ['self_alias', '莉莉']]);
+  assert.deepEqual(g.preferences.map(x => x.value), ['喜欢热乌龙']);
+  assert.deepEqual(g.traits.map(x => x.value).sort(), ['去露台吹风', '更留意潮汐', '温柔细腻']);
+  assert.deepEqual(g.boundaries.map(x => x.value), ['深夜不喝咖啡']);
+  assert.deepEqual(g.relationships.map(x => x.value).sort(), ['互相信任', '聊得很投机']);
+  assert.deepEqual(g.wishes.map(x => x.value), ['傍晚去看夕阳']);
+
+  // Every projected entry carries strictly read-only safe fields
+  for (const list of Object.values(g)) {
+    for (const item of list) {
+      assert.deepEqual(Object.keys(item).sort(), ['kind', 'salience', 'subject', 'updatedAt', 'value', 'visibility']);
+      assert.equal(typeof item.salience, 'number');
+      assert.ok(['personal', 'public'].includes(item.visibility));
+      assert.equal(Number.isSafeInteger(item.updatedAt), true);
+    }
+  }
+
+  // Zero leak of superseded/forgotten/retracted/protocol/raw private DM/internal IDs
+  const allTabs = Object.fromEntries(await Promise.all(tabs.map(async tab => [tab, await page(tab)])));
+  const serialized = JSON.stringify(allTabs);
+  assert.doesNotMatch(serialized, /这是绝对不可泄露的私聊秘密原文_XYZ987|已覆盖旧偏好|已淡忘愿望|已撤回边界|DSML|cognitionId|cognitionRef|sourceEventId|sourceSessionId|ev-dm-1|c-owner|c-trait|c-sup|c-fgt/);
+});
+
+test('12-M3 QA P2-1 · commitSleepConsolidation 仅在 crystallizedCount > 0 时于 write 事务内触发 onCognitionChanged', t => {
+  let ms = 1_700_000_000_000;
+  const store = openStore({ file: ':memory:', projectId: 'p2-1', worldInstanceId: 'w-p2-1', clock: () => ms++ });
+  t.after(() => store.close());
+  const { db, tx, now } = store;
+  const actors = runtime(store);
+  actors.register({ personaId: 'p1', profile: 'p1', tools: ['observe'] });
+
+  let changedCount = 0;
+  let shouldThrow = false;
+  const cog = cognition({
+    db, tx,
+    person: pid => actors.person(pid),
+    worldInstanceId: 'w-p2-1',
+    now,
+    clock: () => Math.floor(ms / 1000),
+    onCognitionChanged: () => {
+      changedCount++;
+      if (shouldThrow) throw Error('abort_cb');
+    },
+  });
+
+  const ev = cog.rememberChat({
+    personaId: 'p1', permissionVersion: 1, room: 'public', seq: 1,
+    speaker: '主人', text: '今天天气真好', occurredAt: 1000, extract: false,
+  });
+  const pubSession = ev.session;
+
+  // 1) crystallizedCount === 0: does NOT invoke onCognitionChanged
+  const r0 = cog.commitSleepConsolidation({
+    personaId: 'p1', permissionVersion: 1, sleepActivityId: 'sleep-0',
+    session: pubSession, summaryText: '平淡的一天', semanticTags: ['天气'],
+    sourceEventIds: [ev.eventId], crystallizedCognitions: [],
+  });
+  assert.equal(r0.status, 'committed');
+  assert.equal(r0.crystallizedCount, 0);
+  assert.equal(changedCount, 0);
+
+  // 2) crystallizedCount > 0 with throwing callback: rolls back BOTH cognition_summaries and persona_cognitions atomically
+  shouldThrow = true;
+  assert.throws(() => cog.commitSleepConsolidation({
+    personaId: 'p1', permissionVersion: 1, sleepActivityId: 'sleep-1',
+    session: pubSession, summaryText: '应该回滚的摘要', semanticTags: ['茶'],
+    sourceEventIds: [ev.eventId],
+    crystallizedCognitions: [{ kind: 'preference', subject: '茶', value: '喜欢热茶', salience: 8 }],
+  }), /abort_cb/);
+  assert.equal(db.prepare("SELECT count(*) n FROM cognition_summaries WHERE sleepActivityId='sleep-1'").get().n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM persona_cognitions WHERE personaId='p1'").get().n, 0);
+
+  // 3) Retry succeeds and fires onCognitionChanged exactly once
+  shouldThrow = false;
+  changedCount = 0;
+  const r1 = cog.commitSleepConsolidation({
+    personaId: 'p1', permissionVersion: 1, sleepActivityId: 'sleep-1',
+    session: pubSession, summaryText: '结晶成功', semanticTags: ['茶'],
+    sourceEventIds: [ev.eventId],
+    crystallizedCognitions: [{ kind: 'preference', subject: '茶', value: '喜欢热茶', salience: 8 }],
+  });
+  assert.equal(r1.status, 'committed');
+  assert.equal(r1.crystallizedCount, 1);
+  assert.equal(changedCount, 1);
 });

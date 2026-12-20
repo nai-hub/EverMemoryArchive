@@ -53,18 +53,29 @@ async function windowReceipt(width) {
         version:0,id:'leaf',name:'小叶',address:'朋友',profile:'喜欢在海边散步。',training:'',avatar:''}});
       assert.equal(created.status(),200);
       await page.goto(app.origin+'/ui/town.html');
+      if (width < 500) await page.click('#contacts .contact:nth-child(2)');
       const send=async text=>{await page.fill('#draft',text);await page.click('#send');};
       await send('你想去厨房吗？');
       await page.locator('#messages .message:not(.mine)').filter({hasText:'到了。'}).waitFor();
       await send('能开一下窗吗？');
       const visible=page.locator('#messages .action-state').filter({hasText:'朝海的窗已打开'});
       await visible.waitFor();
+      const openChatLayer2=async()=>{
+        await page.waitForSelector('#app:not([inert]) main');
+        if (width < 500 && await page.isVisible('#contacts .contact:nth-child(2)')) {
+          await page.click('#contacts .contact:nth-child(2)');
+        }
+      };
       const verify=async()=>{
+        await openChatLayer2();
         await visible.waitFor();
-        assert.match(await page.locator('#messages .mine').last().textContent(),/已读 · 回复失败朝海的窗已打开/);
+        const mineText = await page.locator('#messages .mine').last().textContent();
+        assert.match(mineText,/回复失败朝海的窗已打开/);
+        assert.doesNotMatch(mineText,/已读 · 回复失败/);
+        assert.match(await page.locator('#messages .mine .thread-receipt').last().textContent(),/已送达 · 已读：小叶/);
         assert.equal(await page.locator('#messages .message:not(.mine)').count(),1);
         assert.equal(await visible.count(),1);
-        assert.deepEqual(sizes.slice(2),[27,27,27,27,27,0]);
+        assert.deepEqual(sizes.slice(2),[27,27,27,27,27,27,27,27,0]);
       };
       await verify();
       await page.screenshot({path:join(out,`town-window-${width}.png`)});
@@ -104,6 +115,7 @@ async function sceneReceipt(width) {
         version:0,id:'sea',name:'小海',address:'朋友',profile:'喜欢在海边散步。',training:'',avatar:''}});
       assert.equal(created.status(),200);
       await page.goto(app.origin+'/ui/town.html');
+      if (width < 500) await page.click('#contacts .contact:nth-child(2)');
       await page.fill('#draft','下午好。');
       await page.click('#send');
       // Only a fresh turn at the terrace may gain the seat's use capability.
@@ -112,8 +124,14 @@ async function sceneReceipt(width) {
       await page.click('#send');
       await page.locator('#messages .action-state').filter({hasText:'专注观察已受理'}).waitFor({timeout:15000});
       assert.equal(step,7);
-      assert.match(await page.textContent(width===390?'#mobile-world':'#glance'),/海景露台.*观察海面/);
-      await page.locator(width===390?'#mobile-world':'#to-world').press('Enter');
+      if (width === 390) {
+        await page.click('#thread-more');
+        assert.match(await page.textContent('#info-location-text'),/海景露台.*观察海面/);
+        await page.locator('#info-world').press('Enter');
+      } else {
+        assert.match(await page.textContent('#glance'),/海景露台.*观察海面/);
+        await page.locator('#to-world').press('Enter');
+      }
       assert.equal(await page.evaluate(() => document.activeElement.id),'detail');
       for (const id of ['.marker[aria-pressed=true]','#entities','#detail']) {
         assert.match(await page.textContent(id),/观察海面/);
@@ -160,7 +178,7 @@ async function exercise(page,{origin},width) {
   const click = selector => page.click(selector);
   const fill = (id,value) => page.fill('#'+id,value);
   const select = (id,value) => page.selectOption('#'+id,value);
-  const tab = id => click(`[data-view="${id}"]`);
+  const tab = async id => { if (width === 390 && id !== 'chat' && await page.isVisible('#chat-back')) await click('#chat-back'); await click(`[data-view="${id}"]`); };
   const category = id => click(`#categories [aria-controls="${id}-panel"]`);
   const flash = 'deepseek/deepseek-v4-flash', pro = 'deepseek/deepseek-v4-pro';
   const bodies = path => requests.filter(r => r.path === path).map(r => r.body);
@@ -194,7 +212,16 @@ async function exercise(page,{origin},width) {
           for (const box of document.querySelectorAll('main,#conversation')) {
             if (box.scrollHeight > box.clientHeight + 1) errors.push(box.id || 'main');
           }
-          for (const selector of ['#person','nav [data-view=chat]','#draft','#send','#scroll']) {
+          const mobileLayer2 = innerWidth <= 459 || (innerWidth <= 760 && innerHeight >= 501);
+          const selectors = mobileLayer2
+            ? ['#chat-back','#thread-more','#draft','#send','#scroll']
+            : ['nav [data-view=chat]','#draft','#send','#scroll'];
+          if (mobileLayer2) {
+            if (getComputedStyle(document.querySelector('nav')).display !== 'none') errors.push('nav-visible');
+            const titleBox = document.querySelector('#room-title').getBoundingClientRect();
+            if (titleBox.top < 0 || titleBox.bottom > innerHeight || titleBox.left < 0 || titleBox.right > innerWidth || titleBox.width < 20) errors.push('#room-title');
+          }
+          for (const selector of selectors) {
             const el = document.querySelector(selector), box = el.getBoundingClientRect();
             if (box.top < 0 || box.bottom > innerHeight || box.left < 0 || box.right > innerWidth || box.height < 32 ||
               !el.contains(document.elementFromPoint(box.x + box.width/2, box.y + box.height/2))) errors.push(selector);
@@ -247,7 +274,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -264,14 +291,14 @@ async function exercise(page,{origin},width) {
     await page.screenshot({path:join(out,`town-${name}-${width}.png`),fullPage:true});
   }
   async function entered() {
-    await page.waitForSelector('#app:not([inert]) #add');
-    assert.equal(await page.locator('#access-dialog[open],input[type=password],#pair-code,#logout').count(),0);
+    await page.waitForSelector('#app:not([inert]) main');
+    assert.equal(await page.locator('#access-dialog[open],input[type=password],#pair-code,#logout,#refresh,#person,#mention').count(),0);
     assert.doesNotMatch(await page.textContent('body'),/配对/);
     assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length),0);
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.5\.14(?!\.\d)/);
+    assert.match(sync, /版本 0\.5\.16(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -338,8 +365,31 @@ async function exercise(page,{origin},width) {
     }
   }
   async function refresh() {
-    await Promise.all([response('state'),click('#refresh')]);
-    await page.waitForSelector('#refresh:enabled');
+    await Promise.all([response('state'),page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))]);
+    await page.waitForSelector('#app:not([inert])',{state:'attached'});
+  }
+  async function clickAddPerson() {
+    if (width === 390 && await page.isVisible('#chat')) {
+      if (await page.isVisible('#chat-back')) await click('#chat-back');
+      await click('#invite');
+    } else await click('#add');
+  }
+  async function openThreadOnMobile(selector = '#contacts .contact:nth-child(2)') {
+    if (width === 390 && await page.isVisible('#contacts')) {
+      await click(selector);
+    }
+  }
+  async function selectPerson(id) {
+    if (await page.isVisible('#world')) {
+      await select('world-person', id);
+      return;
+    }
+    if (await page.isVisible('#settings')) {
+      await click(`#role-list button:has(small:text-is("${id}"))`);
+      return;
+    }
+    if (width === 390 && await page.isVisible('#chat-back')) await click('#chat-back');
+    await click(`#contacts .contact:has(small:text-is("私聊 · ${id}"))`);
   }
   await page.goto(origin+'/ui/town.html');
   await entered();
@@ -409,30 +459,56 @@ async function exercise(page,{origin},width) {
   const session = first.result.people[0].session;
   const greeting = '你好，<b>海边</b>今天有风吗？';
   await fill('draft',greeting);
-  const message = await command('#send','message',['room','text','mention']);
-  assert.equal(message.b.room,session); assert.equal(message.b.mention,null);
+  const message = await command('#send','message',['room','text','mentions']);
+  assert.equal(message.b.room,session); assert.deepEqual(message.b.mentions,[]);
   await page.waitForSelector('#messages .message:not(.mine) .bubble:text-is("收到啦。")');
   assert.equal(await page.locator('#messages b').count(),0);
   // S-DET preview routes, temporary town and synthetic SDK text. No projection mocks here.
-  assert.match(await page.textContent('#audience'),/其他角色不可见.*获准成员共享小镇账号/);
-  assert.match(await page.textContent('#messages .mine .feedback'),/^已读 · 回复已送达$/);
-  assert.equal(await page.locator('#messages .action-state,#messages .message:not(.mine) .feedback').count(),0);
+  assert.equal(await page.locator('#messages .mine .feedback,#messages .action-state,#messages .message:not(.mine) .feedback').count(),0);
+  assert.match(await page.textContent('#messages .mine .thread-receipt'),/^已送达 · 已读：林溪$/);
+  if (width === 390) {
+    assert.equal(await page.isVisible('#chat-hint'),false);
+    assert.equal(await page.isVisible('#chat-back'),true);
+    assert.equal(await page.isVisible('#thread-more'),true);
+    assert.equal(await page.isVisible('nav'),false);
+    assert.match(await page.textContent('#room-title'),/^林溪 · 单聊$/);
+    await click('#chat-back');
+    assert.equal(await page.isVisible('#conversation'),false);
+    assert.equal(await page.isVisible('#contacts'),true);
+    assert.equal(await page.isVisible('.contacts .landscape'),true);
+    assert.equal(await page.isVisible('nav'),true);
+    await screenshot('chat-layer1');
+    await click('#contacts .contact:nth-child(2)');
+    assert.equal(await page.isVisible('#conversation'),true);
+    assert.equal(await page.isVisible('nav'),false);
+  } else {
+    assert.match(await page.textContent('#audience'),/其他角色不可见.*获准成员共享小镇账号/);
+    assert.match(await page.textContent('#chat-hint'),/私聊上下文将发送给 Penguin/);
+  }
   await checkChatViewport('private');
   await screenshot('chat');
-  const jump = width === 390 ? '#mobile-world' : '#to-world';
-  const summary = width === 390 ? '#mobile-world' : '#glance';
+  const jump = width === 390 ? '#info-world' : '#to-world';
+  const summary = width === 390 ? '#info-location-text' : '#glance';
   const initialActor = message.result.world.actors.find(a => a.id === first.b.id);
   const initialPlace = message.result.world.places.find(p => p.id === initialActor?.placeId);
+  if (width === 390) await click('#thread-more');
   if (initialPlace) {
     assert.ok((await page.textContent(summary)).includes(initialPlace.name));
+    if (width === 390) {
+      assert.match(await page.textContent('#info-model'),/私聊上下文将发送给 Penguin/);
+      assert.match(await page.textContent('#info-audience'),/其他角色不可见.*获准成员共享小镇账号/);
+    }
     await click(jump);
     assert.equal(await page.textContent('#detail h2'),initialPlace.name);
     await tab('chat');
-  } else assert.ok(await page.isDisabled(jump));
+  } else {
+    assert.ok(await page.isDisabled(jump));
+    if (width === 390) await click('#close');
+  }
 
-  await click('#add');
+  await clickAddPerson();
   await fill('identifier','yu_02');
-  const card = {name:'林溪',profile:'喜欢在树荫下读书。',history:'不应导入的字段'};
+  const card = {name:'小羽',profile:'喜欢在树荫下读书。',history:'不应导入的字段'};
   await page.setInputFiles('#card-file',{name:'card.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(card))});
   await page.waitForFunction(() => document.querySelector('#profile').value==='喜欢在树荫下读书。');
   await fill('address','舟舟');
@@ -441,43 +517,61 @@ async function exercise(page,{origin},width) {
   assert.equal(second.result.people.length,2);
   assert.equal(await page.locator('#messages .bubble').count(),0);
   await fill('draft','第二位朋友的草稿');
-  await select('person','lin_01');
+  await selectPerson('lin_01');
   assert.equal(await page.inputValue('#draft'),'');
   await fill('draft','第一位朋友的草稿');
+  if (width === 390) await click('#chat-back');
   await click('#contacts .contact:first-child');
-  assert.match(await page.textContent('#audience'),/本世界所有人可见.*可见不等于已读/);
   assert.match(await page.textContent('#public-tools'),/普通发言将进入大家收件箱等待各自有空查看.*@点名 会向对方发送优先提醒.*不强迫立即回复/);
   assert.equal(await page.inputValue('#draft'),'');
-  await select('mention','yu_02');
-  await fill('draft','这里的傍晚真美。');
-  await select('person','yu_02');
+  // Test '@' above-composer multi-mention picker (keyboard + click + Escape + draft preservation)
+  await page.focus('#draft');
+  await page.keyboard.type('@');
+  await page.waitForSelector('#mention-picker:visible');
+  assert.equal(await page.locator('#mention-picker .mention-option').count(), 2);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.isVisible('#mention-picker'), false);
+  assert.equal(await page.inputValue('#draft'), '@林溪 ');
+  await page.keyboard.type('@yu');
+  await page.waitForSelector('#mention-picker [data-id="yu_02"]');
+  await click('#mention-picker [data-id="yu_02"]');
+  await page.keyboard.type('这里的傍晚真美。');
+  assert.equal(await page.inputValue('#draft'), '@林溪 @小羽 这里的傍晚真美。');
+  await selectPerson('yu_02');
   assert.equal(await page.inputValue('#draft'),'第二位朋友的草稿');
+  if (width === 390) await click('#chat-back');
   await click('#contacts .contact:first-child');
-  assert.equal(await page.inputValue('#mention'),'yu_02');
-  const shared = await command('#send','message',['room','text','mention']);
-  assert.equal(shared.b.room,'public'); assert.equal(shared.b.mention,'yu_02');
+  assert.equal(await page.inputValue('#draft'), '@林溪 @小羽 这里的傍晚真美。');
+  const shared = await command('#send','message',['room','text','mentions']);
+  assert.equal(shared.b.room,'public');
+  assert.deepEqual(shared.b.mentions,['lin_01','yu_02']);
   assert.equal((await page.textContent('#messages')).includes(greeting),false);
-  const broadcast = shared.result.messages.find(m => m.room === 'public' && m.sender === null && m.text === shared.b.text);
-  assert.ok(broadcast.attention.offered >= 0 && broadcast.attention.offered <= 2);
-  assert.match(await page.textContent('#messages .mine .attention'),/^本次即时机会 [0-2] 次 · 已读 [0-2] 人 · 已回复 [0-2] 人/);
+  assert.equal(await page.locator('#messages .attention').count(),0);
+  assert.deepEqual(await page.locator('#messages .mine').last().locator('.bubble strong').allTextContents(), ['@林溪', '@小羽']);
+  assert.match(await page.locator('#messages .mine .thread-receipt').last().textContent(), /^已送达 · (?:已读：|暂未翻阅)/);
   await fill('draft','给所有人问好');
-  assert.equal((await command('#send','message',['room','text','mention'])).b.mention,null);
+  assert.deepEqual((await command('#send','message',['room','text','mentions'])).b.mentions,[]);
   await checkChatViewport('public');
   await screenshot('public');
-  await select('person','lin_01');
+  await selectPerson('lin_01');
   assert.equal(await page.inputValue('#draft'),'第一位朋友的草稿');
   assert.ok(await page.isDisabled('#send'));
   await fill('draft','');
-  await click('#review');
+  if (width === 390) { await click('#thread-more'); await click('#info-review'); }
+  else await click('#review');
   await page.waitForSelector('#history .bubble');
   await command('#new-session','session',['id']);
   assert.equal(await page.locator('#messages .bubble').count(),0);
-  await click('#review');
+  if (width === 390) { await click('#thread-more'); await click('#info-review'); }
+  else await click('#review');
   await select('sessions',session);
   await page.waitForSelector('#history .bubble');
   assert.ok((await page.textContent('#history')).includes(greeting));
   assert.deepEqual(bodies('history').at(-1),{room:session,before:0});
-  assert.match(await page.textContent('#history .mine .feedback'),/已读 · 回复已送达/);
+  assert.equal(await page.locator('#history .mine .feedback').count(),0);
+  assert.match(await page.textContent('#history .mine .thread-receipt'),/^已送达 · 已读：林溪$/);
   await screenshot('archive');
   await click('#close');
 
@@ -637,7 +731,7 @@ async function exercise(page,{origin},width) {
   await checkStored(storedBuild,'build',lost,committed.recoveryScope);
   assert.deepEqual(bodies('receipt').slice(previousLookups),[{requestId:lost.requestId}]);
   await screenshot('build-unknown');
-  await click('#close'); await select('person','yu_02');
+  await click('#close'); await selectPerson('yu_02');
   // Selection isn't persisted with a receipt. Reopen the location explicitly.
   await click('#list-tab'); await click('#entities button:has-text("山海图书馆")'); await click('#map-tab');
   await click('#build');
@@ -650,7 +744,7 @@ async function exercise(page,{origin},width) {
   const [verified] = await Promise.all([response('receipt'),click('#check-build')]);
   const receipt = await verified.json();
   await page.waitForSelector('#sheet',{state:'hidden'});
-  assert.equal(await page.inputValue('#person'),'yu_02');
+  assert.equal(await page.inputValue('#world-person'),'yu_02');
   assert.equal(receipt.receiptId,committed.receiptId);
   assert.equal(receipt.digest,storedBuild.digest);
   assert.equal(await page.textContent('#receipt'),`回执 ${committed.receiptId}`);
@@ -659,7 +753,7 @@ async function exercise(page,{origin},width) {
   assert.equal(receipt.world.items.filter(item => item.name === lost.name).length,1);
   assert.match(await page.textContent('#detail'),/窗边的薄荷.*未浇水/);
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length),0);
-  await select('person','lin_01');
+  await selectPerson('lin_01');
   // Second client: a reused key with a different body is not a new command.
   const postBuild = data => page.request.post(base+'build',{headers:{origin},data});
   const changedKey = await postBuild({...lost,capacity:2});
@@ -745,11 +839,19 @@ async function exercise(page,{origin},width) {
       assert.equal(request.room,room);
       return route.fulfill({json:request.before ? {messages:[earlier],more:false} : {messages,more:true}});
     });
-    await tab('chat'); await refresh();
-    assert.ok(await page.isVisible(jump));
-    assert.match(await page.textContent(summary),/山海图书馆.*一起读《春日来信》/);
+    await tab('chat'); await openThreadOnMobile(); await refresh();
+    if (width === 390) {
+      await click('#thread-more');
+      assert.ok(await page.isVisible(jump));
+      assert.match(await page.textContent(summary),/山海图书馆.*一起读《春日来信》/);
+      await click('#close');
+    } else {
+      assert.ok(await page.isVisible(jump));
+      assert.match(await page.textContent(summary),/山海图书馆.*一起读《春日来信》/);
+    }
     const feedback = await page.locator('#messages .feedback').allTextContents();
-    assert.deepEqual(feedback.slice(0,9),Object.values(states).map((value,i) => `${i ? '已读' : '暂无已读记录'} · ${value}`));
+    assert.deepEqual(feedback.slice(0,4),['回复暂不可用','回复结果未知','回复受限','回复机会已过期']);
+    assert.doesNotMatch(await page.textContent('#messages'),/等待处理|正在处理|回复已送达|对方选择不回复|暂无已读记录 ·/);
     assert.deepEqual(await page.locator('#messages .action-state').allTextContents(),
       ['行动已生效','行动已受理','行动请求被拒绝','行动结果未知','窗已打开']);
     assert.match(await page.textContent('#messages [data-seq="20"] small'),/消息已发送/);
@@ -757,8 +859,8 @@ async function exercise(page,{origin},width) {
     for (const seq of [20,21]) assert.doesNotMatch(await page.textContent(`#messages [data-seq="${seq}"]`),/已确认|已读|行动/);
     assert.equal(await page.locator('#messages .message:not(.mine) .feedback').count(),0);
     const last = page.locator('#messages .message').last();
-    assert.match(await last.textContent(),/已读 · 回复失败窗已打开/);
-    assert.doesNotMatch(await last.textContent(),/暂不可用|行动已生效/);
+    assert.match(await last.textContent(),/回复失败窗已打开/);
+    assert.doesNotMatch(await last.textContent(),/暂不可用|行动已生效|已读 · 回复失败/);
     await screenshot('mock-m1-feedback');
     await click('#earlier');
     await page.waitForSelector('#messages [data-seq="9"]');
@@ -779,6 +881,7 @@ async function exercise(page,{origin},width) {
       return {seq:message.dataset.seq,offset:message.getBoundingClientRect().top-top};
     });
     const anchor = await readingAnchor();
+    if (width === 390) await click('#thread-more');
     await click(jump);
     assert.equal(await page.textContent('#detail h2'),location.name);
     assert.ok(await page.isChecked('#follow'));
@@ -800,46 +903,58 @@ async function exercise(page,{origin},width) {
     assert.ok(Math.abs(await page.locator('#scroll').evaluate(el => el.scrollTop) - position) <= 1);
     // Poll with focus intact. A message can lose a result without changing its sequence or version.
     async function poll() {
-      await page.waitForSelector('#refresh:enabled',{state:'attached'});
       await Promise.all([response('state'),page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))]);
-      await page.waitForSelector('#refresh:enabled',{state:'attached'});
+      await page.waitForSelector('#app:not([inert])',{state:'attached'});
     }
+    const readSummary = async () => {
+      if (width !== 390) return page.textContent(summary);
+      await click('#thread-more');
+      const txt = await page.textContent(summary);
+      await click('#close');
+      return txt;
+    };
     actor.activity = 'preparing';
     messages[79].feedback = {read:true,reply:'unknown',actions:[]};
     await poll();
-    assert.match(await page.textContent(summary),/准备入睡/);
+    await checkReading();
+    assert.match(await readSummary(),/准备入睡/);
     assert.match(await last.textContent(),/回复结果未知/);
     assert.doesNotMatch(await last.textContent(),/窗已打开/);
-    await checkReading();
     // Redaction must also remove the previous map, details and raw target.
     actor.activity = 'focus';
     actor.stage = 'focusing'; actor.progress = 10; actor.total = 60;
     actor.target = {name:'不应直接展示的目标'};
     await poll();
-    assert.match(await page.textContent(summary),/持续观察/);
+    assert.match(await readSummary(),/持续观察/);
+    if (width === 390) await click('#thread-more');
     await click(jump);
     assert.match(await page.textContent('#detail'),/已记录 10\/60 秒/);
     assert.doesNotMatch(await page.textContent('#app'),/不应直接展示的目标|一起读《春日来信》/);
     await tab('chat');
     actor.activity = 'mock_internal_mode';
     await poll();
-    assert.match(await page.textContent(summary),/活动中/);
-    assert.doesNotMatch(await page.textContent(summary),/mock_internal_mode/);
+    assert.match(await readSummary(),/活动中/);
+    assert.doesNotMatch(await readSummary(),/mock_internal_mode/);
     visible = false;
     await poll();
-    assert.ok(await page.isDisabled(jump));
+    if (width === 390) {
+      await click('#thread-more');
+      assert.ok(await page.isDisabled(jump));
+      assert.match(await page.textContent(summary),/暂无可见位置.*暂无可见活动/);
+      await click('#close');
+    } else {
+      assert.ok(await page.isDisabled(jump));
+      assert.match(await page.textContent(summary),/暂无可见位置.*暂无可见活动/);
+    }
     assert.match(await page.textContent('#messages [data-seq="9"]'),/更早的一封信/);
     assert.equal(await page.locator('#messages [data-seq="9"] .action-state').count(),0,'location loss withdraws earlier results');
-    assert.match(await page.textContent(summary),/暂无可见位置.*暂无可见活动/);
+    if (width === 390) await click('#chat-back');
     await click('#contacts .contact:first-child');
-    assert.equal(await page.locator('#messages .feedback').count(),1);
-    assert.equal(await page.textContent('#messages .attention'),'本次即时机会 2 次 · 已读 1 人 · 已回复 0 人 · 失败 1 次 · 尚有待处理的机会');
-    assert.doesNotMatch(await page.textContent('#messages'),/沉默|未回复|窗已打开|回复失败/);
-    publicPost.attention = {offered:0,read:0,replied:0,failed:0,pending:false};
-    await refresh();
-    assert.equal(await page.textContent('#messages .attention'),'本次即时机会 0 次 · 已读 0 人 · 已回复 0 人 · 失败 0 次');
-    await select('person',owner);
-    await click('#review');
+    assert.equal(await page.locator('#messages .feedback,#messages .attention').count(),0);
+    assert.doesNotMatch(await page.textContent('#messages'),/本次即时机会|沉默|未回复|窗已打开|回复失败/);
+    await selectPerson(owner);
+    if (width === 390) { await click('#thread-more'); await click('#info-review'); }
+    else await click('#review');
     await page.waitForSelector('#older-archive:enabled');
     await click('#older-archive');
     await page.waitForSelector('#history [data-seq="9"]');
@@ -883,7 +998,7 @@ async function exercise(page,{origin},width) {
       await route.fulfill({response:real,json:data});
     });
     await tab('chat');
-    await click('#contacts .contact:first-child');
+    if (width === 390 && await page.isVisible('#chat-back')) await click('#chat-back');
     await refresh();
     const contacts = page.locator('#contacts .contact');
     assert.match(await contacts.nth(0).textContent(), /公开聊天室.*本世界所有人可见/);
@@ -891,8 +1006,19 @@ async function exercise(page,{origin},width) {
     assert.match(await contacts.nth(1).textContent(), /林溪.*私聊 · lin_01/);
     assert.match(await contacts.nth(1).locator('.thread-badges').textContent(), /正在查看/);
     assert.match(await contacts.nth(2).locator('.thread-badges').textContent(), /@提醒中.*未读 2/);
-    assert.equal(await page.isVisible('#thread-status'), true);
-    const pubStatus = await page.textContent('#thread-status');
+    await click('#contacts .contact:first-child');
+    const getStatusText = async () => {
+      if (width !== 390) {
+        assert.equal(await page.isVisible('#thread-status'), true);
+        return page.textContent('#thread-status');
+      }
+      assert.equal(await page.isVisible('#thread-status'), false);
+      await click('#thread-more');
+      const txt = await page.textContent('#info-status');
+      await click('#close');
+      return txt;
+    };
+    const pubStatus = await getStatusText();
     assert.match(pubStatus, /正在查看 · 已读 #12/);
     assert.match(pubStatus, /@提醒中 · 未读 3/);
     const receipts = await page.locator('#messages .thread-receipt').allTextContents();
@@ -904,21 +1030,26 @@ async function exercise(page,{origin},width) {
     dynamicRead = true;
     await refresh();
     assert.equal(await page.locator('#messages .thread-receipt').nth(1).textContent(), '已送达 · 已读：林溪');
-    await select('person', 'lin_01');
-    const dmStatus = await page.textContent('#thread-status');
+    await selectPerson('lin_01');
+    const dmStatus = await getStatusText();
     assert.match(dmStatus, /正在查看（专注窗口）.*已读至 #15/);
     assert.equal(await page.locator('#messages .thread-receipt').last().textContent(), '已送达 · 已读：林溪');
-    assert.match(await page.textContent('#messages .mine .feedback'), /^已读 · 回复已送达$/);
+    assert.equal(await page.locator('#messages .mine .feedback').count(), 0);
     await checkChatViewport('m3-private');
     await screenshot('m3-private-status');
-    await select('person', 'yu_02');
-    assert.match(await page.textContent('#thread-status'), /@提醒中.*未读 2 条.*已读至 #8/);
+    await selectPerson('yu_02');
+    assert.match(await getStatusText(), /@提醒中.*未读 2 条.*已读至 #8/);
     showThreads = false;
     await refresh();
-    assert.equal(await page.isVisible('#thread-status'), false);
-    assert.equal(await page.locator('#contacts .thread-badges').count(), 0);
+    if (width === 390) {
+      await click('#chat-back');
+      assert.equal(await page.locator('#contacts .thread-badges').count(), 0);
+    } else {
+      assert.equal(await page.isVisible('#thread-status'), false);
+      assert.equal(await page.locator('#contacts .thread-badges').count(), 0);
+    }
     await page.unroute(stateRoute);
-    await select('person', 'lin_01');
+    await selectPerson('lin_01');
     await refresh();
     console.log(`M3 chatThreads and readBy verified at ${width}px`);
   }
@@ -991,7 +1122,7 @@ async function exercise(page,{origin},width) {
   await page.locator('#channels').getByRole('button',{name:'连接',exact:true}).click();
   assert.equal(await page.textContent('#sheet-title'),'QQ 私聊 · 连接');
   await click('#close');
-  await tab('chat'); await click('#review');
+  await tab('chat'); await openThreadOnMobile(); if (width === 390) { await click('#thread-more'); await click('#info-review'); } else await click('#review');
   assert.equal(await page.locator('#sessions option[value="old-group"]').count(),0);
   assert.match(await page.textContent('#sessions option[value="qq-private"]'),/QQ 私聊/);
   await page.route(base+'external',route => route.fulfill({json:{messages:[{direction:'in',at,text:'私聊回顾',feedback:{read:true,reply:'delivered',actions:[]}}],more:false}}),{times:1});
@@ -1008,7 +1139,7 @@ async function exercise(page,{origin},width) {
     assert.equal(await page.locator('#role-list .avatar').count(),2);
     await category('town'); await screenshot('town-management');
     await category('status'); await screenshot('runtime');
-    const [stateResponse] = await Promise.all([response('state'),click('#refresh')]);
+    const [stateResponse] = await Promise.all([response('state'),click('#status-refresh')]);
     const fixture = await stateResponse.json();
     const owner = fixture.people[0];
     const beforeRead = writes().length;
@@ -1020,7 +1151,7 @@ async function exercise(page,{origin},width) {
       const items = tab === 'plans' ? [] : [{at,title:id+' · '+tab,text:before ? '上一页' : '<b>合成记录</b>',source:'合成来源',status:'已记录',room:owner.session}];
       await route.fulfill({json:{items,more:!before && tab === 'memory',next:before ? 0 : 12}});
     });
-    await tab('chat'); await click('#open-growth');
+    await tab('chat'); await openThreadOnMobile(); if (width === 390) { await click('#thread-more'); await click('#info-growth'); } else await click('#open-growth');
     await page.waitForSelector('#growth-items .record');
     assert.deepEqual(bodies('growth').at(-1),{id:'lin_01',tab:'profile',before:0,version:fixture.growthVersion});
     await click('[data-tab=memory]'); await click('#more-growth');
@@ -1040,7 +1171,7 @@ async function exercise(page,{origin},width) {
     await category('channels');
     assert.equal(await page.locator('#growth-items .record').count(),0);
     await page.unroute(base+'growth');
-    await select('person','lin_01');
+    await selectPerson('lin_01');
 
     const syntheticCode = 'fixture-1234';
     const privateBot = {channel:'qq',configurable:true,configured:false,available:false,connected:false,status:'DISCONNECTED'};
@@ -1121,8 +1252,8 @@ async function exercise(page,{origin},width) {
     assert.equal(bodies('channel').at(-1).action,'check');
     assert.equal(bodies('channel').at(-1).adminCode,syntheticCode);
     assert.equal(await page.locator('.login-qr').count(),0);
-    await select('person','yu_02'); assert.equal(await page.inputValue('#adminCode'),'');
-    await select('person','lin_01'); await fill('adminCode',syntheticCode);
+    await selectPerson('yu_02'); assert.equal(await page.inputValue('#adminCode'),'');
+    await selectPerson('lin_01'); await fill('adminCode',syntheticCode);
     Object.assign(video,{connected:false,status:'EXPIRED'});
     await refresh();
     assert.ok(await page.isVisible('[data-channel=bilibili] button:text-is("解除绑定")'));
@@ -1174,14 +1305,14 @@ async function exercise(page,{origin},width) {
     await click('#ledger-prev'); await page.waitForSelector('#ledger .record');
     assert.deepEqual(bodies('ledger').at(-1),{...filters,before:0});
     await Promise.all([page.waitForRequest(base+'ledger'),select('ledger-filter','base')]);
-    await select('person','yu_02'); await page.waitForSelector('#ledger .empty');
+    await selectPerson('yu_02'); await page.waitForSelector('#ledger .empty');
     assert.deepEqual(bodies('ledger').at(-1),{id:'yu_02',kind:'all',model:'',from:'',to:'',before:0,version:fixture.version});
     const late = response('ledger'); release(); await (await late).finished();
     assert.equal(await page.locator('#ledger .record').count(),0);
     assert.doesNotMatch(await page.textContent('#ledger-model'),/archive-model/);
     assert.equal(writes().length,prior);
     await click('#ledger-panel summary');
-    await category('profile'); await select('person','lin_01');
+    await category('profile'); await selectPerson('lin_01');
     await page.unroute(base+'ledger');
   }
   await verifyPanels();
@@ -1195,11 +1326,26 @@ async function exercise(page,{origin},width) {
         relations: [{at, title:'本人关系认知', text:'主人：小舟', source:'跨场景关系认知 · 只读', status:null, room:null}],
         growth: [{at, title:'入睡记忆整理摘要', text:'今天约定了海边散步。\n标签：散步、海边', source:'入睡阶段摘要 · 只读', status:null, room:null}],
       };
-      await route.fulfill({json:{items:map[tab] || [], more:false, next:0}});
+      const groupedCognitions = tab === 'profile' ? {
+        aliases: [{kind:'self_alias', subject:'self', value:'莉莉<b>XSS</b>', salience:0.95, visibility:'personal', updatedAt:at*1000}],
+        preferences: [{kind:'preference', subject:'茶饮', value:'喜欢热乌龙', salience:0.85, visibility:'public', updatedAt:at*1000}],
+        traits: [{kind:'trait', subject:'性格', value:'温柔细腻', salience:0.8, visibility:'public', updatedAt:at*1000}],
+        boundaries: [{kind:'boundary', subject:'作息', value:'深夜不喝咖啡', salience:0.75, visibility:'personal', updatedAt:at*1000}],
+        wishes: [{kind:'wish', subject:'灯塔', value:'傍晚去看夕阳', salience:0.9, visibility:'personal', updatedAt:at*1000}],
+        relationships: [{kind:'relationship_note', subject:'yu_02', value:'聊得很投机', salience:0.82, visibility:'public', updatedAt:at*1000}],
+      } : undefined;
+      await route.fulfill({json:{items:map[tab] || [], more:false, next:0, ...(groupedCognitions && {groupedCognitions})}});
     });
     await category('growth');
     await click('[data-tab=profile]');
     await page.waitForSelector('#growth-items .record:has-text("本人稳定认知")');
+    await page.waitForSelector('#growth-cognitions details.cog-group');
+    assert.equal(await page.locator('#growth-cognitions details.cog-group').count(), 5);
+    const cogText = await page.textContent('#growth-cognitions');
+    for (const heading of ['称呼约定','喜好习惯','性格成长','人际印象','公开生活摘要']) assert.ok(cogText.includes(heading), heading);
+    assert.match(cogText, /喜欢热乌龙.*温柔细腻.*深夜不喝咖啡.*傍晚去看夕阳.*聊得很投机/s);
+    assert.match(cogText, /底线.*念头/s);
+    assert.equal(await page.locator('#growth-cognitions b').count(), 0);
     assert.match(await page.textContent('#growth-items'), /莉莉<b>XSS<\/b>.*跨场景稳定认知 · 只读/);
     assert.equal(await page.locator('#growth-items b').count(), 0);
     await click('[data-tab=growth]');
@@ -1251,10 +1397,10 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.inputValue('#lifeModel'),flash);
   await select('chatModel',pro);
   await select('thinking','high'); await page.check('#sharing');
-  await select('person','yu_02');
+  await selectPerson('yu_02');
   assert.equal(await page.isChecked('#sharing'),false);
   assert.equal(await page.inputValue('#chatModel'),flash);
-  await select('person','lin_01');
+  await selectPerson('lin_01');
   assert.equal(await page.inputValue('#thinking'),'high');
   const keys = ['id','sharing','thinking','chatModel','lifeModel'];
   await page.route(base+'settings',route => route.fulfill({status:409,json:{error:'STALE_VERSION'}}),{times:1});
@@ -1293,7 +1439,7 @@ async function exercise(page,{origin},width) {
   await download.delete();
 
   await category('models');
-  await select('person','yu_02');
+  await selectPerson('yu_02');
   await select('lifeModel',pro);
   await select('thinking','low');
   const other = await command('#save-settings','settings',keys);
@@ -1304,7 +1450,7 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.inputValue('#chatModel'),pro);
   assert.equal(await page.inputValue('#lifeModel'),flash);
   assert.equal(await page.inputValue('#thinking'),'high');
-  await select('person','yu_02'); await refresh();
+  await selectPerson('yu_02'); await refresh();
   assert.equal(await page.inputValue('#chatModel'),flash);
   assert.equal(await page.inputValue('#lifeModel'),pro);
 
@@ -1315,9 +1461,11 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.inputValue('#lifeModel'),pro);
   assert.match(await page.textContent('#life-cost'),/不可用/);
   await tab('chat');
+  await openThreadOnMobile('#contacts .contact:nth-child(3)');
   assert.ok(await page.isEnabled('#draft'));
-  await select('person','lin_01');
+  await selectPerson('lin_01');
   assert.ok(await page.isDisabled('#draft')); assert.ok(await page.isDisabled('#send'));
+  assert.equal(await page.isVisible('#chat-hint'), true);
   assert.match(await page.textContent('#chat-hint'),/聊天模型不可用/);
   await screenshot('missing-chat');
   await tab('settings');
@@ -1332,20 +1480,22 @@ async function exercise(page,{origin},width) {
   // Unavailable models retain the saved IDs when only other settings are edited.
   await page.route(stateRoute,route => overlay(route,{available:false,models:[]}));
   await checkFetches(); await page.reload(); await entered();
+  await openThreadOnMobile();
   assert.ok(await page.isDisabled('#draft'));
+  assert.equal(await page.isVisible('#chat-hint'), true);
   assert.match(await page.textContent('#chat-hint'),/Penguin 设置/);
   await tab('settings'); await category('models');
   assert.match(await page.textContent('#model-status'),/Penguin 设置/);
   for (const id of ['chatModel','lifeModel','thinking']) assert.ok(await page.isDisabled('#'+id));
   await screenshot('offline-models');
-  await select('person','yu_02');
+  await selectPerson('yu_02');
   await page.check('#sharing');
   const retained = await command('#save-settings','settings',keys);
   assert.equal(retained.b.chatModel,flash); assert.equal(retained.b.lifeModel,pro);
   assert.equal(retained.b.thinking,other.b.thinking);
   assert.equal(retained.b.sharing,true);
   await page.unroute(stateRoute); await refresh();
-  await select('person','lin_01');
+  await selectPerson('lin_01');
 
   await tab('chat');
   // Simulate the I04 projections independently of provider pricing and the current UTC bucket.
@@ -1406,9 +1556,10 @@ async function exercise(page,{origin},width) {
   }
   await verifyCosts(structuredClone(retained.result));
   await checkHostDefense();
+  await openThreadOnMobile();
   await fill('draft','断线草稿');
   await page.route(stateRoute,route => route.abort(),{times:1});
-  await click('#refresh');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await page.waitForSelector('#notice:visible');
   assert.ok(await page.isDisabled('#send'));
   await screenshot('disconnected');
@@ -1417,6 +1568,7 @@ async function exercise(page,{origin},width) {
   await page.route(stateRoute,route => overlay(route,{available:false,unknown:1}));
   await refresh();
   assert.ok(await page.isDisabled('#draft'));
+  if (width === 390) await click('#chat-back');
   await click('#contacts .contact:first-child');
   assert.ok(await page.isEnabled('#draft'));
   await page.unroute(stateRoute);
@@ -1435,17 +1587,17 @@ async function exercise(page,{origin},width) {
     assert.equal(r.status(),200);
     await entered();
     assert.equal(await page.inputValue('#draft'),'');
-    assert.equal(await page.inputValue('#person'),'lin_01');
+    assert.equal(await page.getAttribute('#contacts .contact:nth-child(2)','aria-pressed'),'true');
   }
   await page.route(stateRoute,route => route.fulfill({status:401,body:''}),{times:1});
-  await click('#refresh');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await retryAfter(401);
   await tab('settings'); await category('models');
   assert.equal(await page.locator('#categories [aria-controls="usage-panel"],#budget-form').count(),0);
   assert.equal(await page.isChecked('#sharing'),true);
   await tab('world');
   await page.waitForSelector('.marker:has-text("木屋")');
-  await tab('chat');await click('#review');await page.waitForSelector('#archive:visible');
+  await tab('chat');await openThreadOnMobile();if (width === 390) { await click('#thread-more'); await click('#info-review'); } else await click('#review');await page.waitForSelector('#archive:visible');
   await page.route(stateRoute,route=>route.fulfill({status:403,json:{error:'FORBIDDEN'}}),{times:1});
   await retryAfter(403);
 
@@ -1455,6 +1607,7 @@ async function exercise(page,{origin},width) {
   await retryAfter(403);
 
   // Simulate a bfcache restore. The cached view must be empty before revalidation.
+  await openThreadOnMobile();
   await fill('draft','离开前的草稿');
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));
   await cleared();
@@ -1510,13 +1663,13 @@ async function exercise(page,{origin},width) {
   assert.deepEqual(bodies('receipt').slice(readCount),[{requestId:lost.requestId}]);
 
   // A template alone is sufficient, including the avatar. Reuse suggests a free identifier.
-  await click('#add'); await chooseCard('aoi_rei');
+  await clickAddPerson(); await chooseCard('aoi_rei');
   const preset = await command('#save-person','create',[...creation,'templateRef']);
   assert.match(preset.b.templateRef,/^[a-f0-9]{64}$/);
   assert.equal(preset.b.id,'aoi_rei');
   assert.match(preset.b.avatar,/^data:image\/png;base64,/);
   assert.ok(preset.b.name && preset.b.address && preset.b.profile);
-  await click('#add'); await chooseCard('aoi_rei');
+  await clickAddPerson(); await chooseCard('aoi_rei');
   assert.notEqual(await page.inputValue('#identifier'),'aoi_rei');
   assert.ok(await page.locator('#persona').evaluate(form => form.checkValidity()));
   await click('#close');

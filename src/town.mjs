@@ -142,16 +142,18 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           for (const entry of event.entries??[]) {
             if (!entry.text) continue;
             const self=entry.sender===event.personaId;
-            const extract=isBionic?false:(event.room==='public'?(entry.sender==null && entry.mention===event.personaId):true);
+            const mentioned=Array.isArray(entry.mentions)?entry.mentions.includes(event.personaId):entry.mention===event.personaId;
+            const extract=isBionic?false:(event.room==='public'?(entry.sender==null && mentioned):true);
             core.cognition.rememberChat({personaId:event.personaId,permissionVersion:p.permissionVersion,room:event.room,seq:entry.seq,
               speaker:entry.sender?(identity.person(entry.sender)?.name??entry.sender):'来信人',text:entry.text,selfSpoken:self,
-              occurredAt:entry.at,mention:entry.mention,sender:entry.sender,extract});
+              occurredAt:entry.at,mention:entry.mention,mentions:entry.mentions,sender:entry.sender,extract});
           }
         } else if (event.kind==='seen') {
           if (!core.cognition.extract) return;
           const p=one('SELECT toolCatalogVersion FROM people WHERE personaId=? AND enabled=1',event.personaId);
           if (p?.toolCatalogVersion===bionicCatalogVersion) return;
-          const allowExtract=event.room!=='public' || (event.sender==null && event.mention===event.personaId);
+          const mentioned=Array.isArray(event.mentions)?event.mentions.includes(event.personaId):event.mention===event.personaId;
+          const allowExtract=event.room!=='public' || (event.sender==null && mentioned);
           if (!allowExtract) return;
           core.cognition.extract({personaId:event.personaId,
             speaker:event.sender?(identity.person(event.sender)?.name??event.sender):'来信人',
@@ -240,7 +242,8 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         path==='create' && exact(b,['version','requestId',...commands.create,'templateRef']) ||
         path==='settings' && observeOnly && (exact(b,['version','requestId','id','thinking','sharing']) ||
           exact(b,['version','requestId','id','thinking','sharing','chatModel','lifeModel'])) ||
-        path==='settings' && exact(b,['version','requestId',...commands.settings,'chatModel','lifeModel'])));
+        path==='settings' && exact(b,['version','requestId',...commands.settings,'chatModel','lifeModel']) ||
+        path==='message' && (exact(b,['version','requestId','room','text','mentions']) || exact(b,['version','requestId','room','text','mention','mentions']))));
     const payload=[worldInstanceId,viewer,path,b];
     const hash=proof?proof.fingerprint(payload):digest(payload),prev=one('SELECT * FROM town_commands WHERE requestId=?',b.requestId);
     if (prev) {

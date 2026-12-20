@@ -23,6 +23,8 @@
       <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
       <symbol id="i-home" viewBox="0 0 24 24"><path d="m2 11 10-8 10 8M5 9v12h5v-7h4v7h5V9"/></symbol>
       <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 22S4 15 4 10a8 8 0 1 1 16 0c0 5-8 12-8 12Z"/><circle cx="12" cy="10" r="3"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></symbol>
     </defs>
   </svg>
   <p id="loading" class="eyebrow" role="status"><i class="glyph letter" aria-hidden="true"></i>正在进入星渡小镇…</p>
@@ -45,8 +47,6 @@
         <button data-view="settings"><i class="glyph gear" aria-hidden="true"></i>设置</button>
       </nav>
       <div class="toolbar">
-        <button id="refresh" title="刷新状态" aria-label="刷新状态"><svg><use href="#i-sync"/></svg></button>
-        <select id="person" aria-label="切换关注的角色"></select>
         <button id="add" title="添加角色" aria-label="添加角色"><svg><use href="#i-add"/></svg></button>
       </div>
     </header>
@@ -73,9 +73,11 @@
           </div>
           <div id="conversation">
             <div class="thread-head">
+              <button id="chat-back" type="button" aria-label="返回消息列表"><svg><use href="#i-back"/></svg></button>
               <h2 id="room-title"></h2>
-              <div class="thread-actions"><button id="open-growth"><svg><use href="#i-flower"/></svg>成长与记忆</button>
-              <button id="review"><svg><use href="#i-clock"/></svg>回顾</button></div>
+              <div class="thread-actions"><button id="open-growth" type="button"><svg><use href="#i-flower"/></svg>成长与记忆</button>
+              <button id="review" type="button"><svg><use href="#i-clock"/></svg>回顾</button>
+              <button id="thread-more" type="button" aria-label="聊天详情与更多操作"><svg><use href="#i-more"/></svg></button></div>
               <p id="audience"></p>
               <div id="thread-status" class="thread-status" hidden></div>
               <button id="mobile-world" type="button" hidden><svg><use href="#i-pin"/></svg><span id="mobile-place"></span><span id="mobile-activity"></span></button>
@@ -85,7 +87,8 @@
               <div id="messages"></div>
             </div>
             <form id="composer" autocomplete="off">
-              <div id="public-tools" class="row"><select id="mention" aria-label="公开点名"></select><small>普通发言将进入大家收件箱等待各自有空查看；@点名 会向对方发送优先提醒，不强迫立即回复。</small></div>
+              <div id="mention-picker" class="mention-picker" role="listbox" aria-label="选择要 @ 的朋友" hidden></div>
+              <div id="public-tools" class="row"><small>输入 @ 可点名多位朋友；普通发言将进入大家收件箱等待各自有空查看；@点名 会向对方发送优先提醒，不强迫立即回复。</small></div>
               <p id="chat-hint"></p>
               <textarea id="draft" aria-label="消息正文" maxlength="500" rows="2"></textarea>
               <div class="row"><small id="length"></small><button class="primary" id="send">发送<svg><use href="#i-send"/></svg></button></div>
@@ -105,7 +108,7 @@
         </section>
         <div class="split">
           <article class="panel atlas">
-            <div class="row"><div class="switch"><button id="map-tab">地图</button><button id="list-tab">实体</button></div><label class="check"><input type="checkbox" id="follow">跟随关注角色</label></div>
+            <div class="row world-controls"><div class="switch"><button id="map-tab">地图</button><button id="list-tab">实体</button></div><div class="inline world-follow"><label class="check"><input type="checkbox" id="follow">跟随关注角色</label><select id="world-person" aria-label="切换世界视图关注的角色"></select></div></div>
             <div id="map" tabindex="0" aria-label="地点连接示意图"></div><div id="entities" hidden></div>
             <p class="map-note">仅显示公开地点有光照时可见的物品，不列出随身物品和容器内的物品。</p>
           </article>
@@ -208,6 +211,7 @@
                 <div class="row"><h2><i class="glyph sun" aria-hidden="true"></i>成长与记忆</h2><button id="refresh-growth" class="outline"><svg><use href="#i-sync"/></svg>刷新</button></div>
                 <small>这里只展示能回查的共同经历，以及朋友主动分享的记录。待办与约定由本人更新，私人笔记和内心独白不会显示。</small>
                 <div id="growth-tabs" role="group" aria-label="成长分类"></div>
+                <div id="growth-cognitions" class="stack" hidden></div>
                 <div id="growth-items"></div><p id="growth-status" role="status"></p>
                 <button id="more-growth" class="outline" hidden>加载更早记录</button>
               </article>
@@ -260,6 +264,26 @@
           </div>
           <div class="inline actions"><button id="save-only" class="outline">仅创建</button><button id="save-person" class="primary">创建并私聊</button></div>
         </form>
+        <div id="thread-info" class="stack" hidden>
+          <section id="info-location-box" class="panel inset stack">
+            <h3>当前位置与活动</h3>
+            <p id="info-location-text"></p>
+            <button id="info-world" type="button" class="outline"><svg><use href="#i-pin"/></svg>前往世界地图</button>
+          </section>
+          <section id="info-actions-box" class="inline">
+            <button id="info-growth" type="button" class="outline"><svg><use href="#i-flower"/></svg>成长与记忆</button>
+            <button id="info-review" type="button" class="outline"><svg><use href="#i-clock"/></svg>历史会话与回顾</button>
+          </section>
+          <section id="info-status-box" class="stack">
+            <h3>成员阅读态</h3>
+            <div id="info-status" class="thread-status"></div>
+          </section>
+          <section id="info-privacy-box" class="panel inset stack">
+            <h3>模型与隐私说明</h3>
+            <p id="info-model"></p>
+            <p id="info-audience"></p>
+          </section>
+        </div>
         <div id="archive" class="stack">
           <p>同一项目的获准成员共享小镇账号，可回顾与这位朋友的私聊。新会话保留原记录，朋友的生活会继续。</p>
           <div class="row"><select id="sessions" aria-label="选择会话"></select><button class="outline" id="new-session">开始新会话</button></div>

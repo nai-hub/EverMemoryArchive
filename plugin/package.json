@@ -1,6 +1,6 @@
 {
   "name": "@local/ema-friends",
-  "version": "0.5.14",
+  "version": "0.5.16",
   "description": "EMA social workbench with a shared town and independent companions",
   "private": true,
   "type": "module",

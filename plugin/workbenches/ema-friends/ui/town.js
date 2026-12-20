@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.5.14';
+const APP_VERSION = '0.5.16';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -80,18 +80,16 @@ const replies = {
 };
 const actionResults = {committed:'行动已生效', accepted:'行动已受理', rejected:'行动请求被拒绝', unknown:'行动结果未知'};
 function messageFeedback(m) {
-  if (m.sender !== null || m.external) return;
-  if (m.room === 'public') {
-    const a = m.attention;
-    if (!a || typeof a.pending !== 'boolean' || ![a.offered,a.read,a.replied,a.failed].every(n => Number.isSafeInteger(n) && n >= 0)) return;
-    return node('div','feedback attention', `本次即时机会 ${a.offered} 次 · 已读 ${a.read} 人 · 已回复 ${a.replied} 人 · 失败 ${a.failed} 次${Number.isSafeInteger(a.unknown) && a.unknown>0 ? ` · 待核对 ${a.unknown} 次` : ''}${a.pending ? ' · 尚有待处理的机会' : ''}`);
-  }
+  if (m.sender !== null || m.external || m.room === 'public') return;
   const f = m.feedback;
   if (!f || typeof f.read !== 'boolean') return;
   const reply = Object.hasOwn(replies,f.reply) ? f.reply : 'unknown';
   const caution = ['failed','unavailable','unknown','limited','expired'].includes(reply);
-  const result = node('div','feedback',node('div',caution ? 'caution' : '',`${f.read ? '已读' : '暂无已读记录'} · ${replies[reply]}`));
-  for (const action of Array.isArray(f.actions) ? f.actions : []) {
+  const actions = Array.isArray(f.actions) ? f.actions : [];
+  if (!caution && !actions.length) return;
+  const result = node('div','feedback');
+  if (caution) result.append(node('div','caution',replies[reply]));
+  for (const action of actions) {
     const status = Object.hasOwn(actionResults,action?.status) ? action.status : 'unknown';
     const detail = typeof action?.label === 'string' && action.label.trim();
     result.append(node('div','action-state' + (['rejected','unknown'].includes(status) ? ' caution' : ''),detail || actionResults[status]));
@@ -287,7 +285,8 @@ function mount(state, signal) {
     problem('核对编号已过期，结果仍未知。请先查看小镇现状，避免重复操作。');
     return true;
   }
-  let selected = state.people[0]?.id, publicChat = false, view = 'chat', spot, list = false;
+  let selected = state.people[0]?.id, publicChat = false, mobileThreadOpen = false, view = 'chat', spot, list = false;
+  const mobileChatQuery = matchMedia('(max-width:760px) and (min-height:501px), (max-width:459px)');
   let writing = false, offline = false, getting = false, epoch = 0, toastTimer;
   let modal, pendingFile = 0, crop, archiveRoom, viewing = '', oldFeed = [], feedMore, feedLoading = false;
   const settingKeys = ['chatModel','lifeModel','thinking','sharing'];
@@ -318,16 +317,23 @@ function mount(state, signal) {
     show('toast', true);
     toastTimer = setTimeout(() => show('toast', false), 3200);
   }
-  function choose(id, isPublic = false) {
+  function syncAppLayoutAttrs() {
+    $('app').dataset.view = view;
+    $('app').dataset.hasRoom = room() ? 'true' : 'false';
+    $('app').dataset.threadOpen = mobileThreadOpen && Boolean(room()) ? 'true' : 'false';
+  }
+  function choose(id, isPublic = false, openThread = false) {
     if (view === 'chat' && viewing) positions.set(viewing, readingPosition($('scroll')));
     returnFocus = undefined;
     selected = id;
     publicChat = isPublic;
+    if (openThread) mobileThreadOpen = true;
     if (view === 'feed' && $('feed-filter').value) $('feed-filter').value = id;
     render();
   }
   function navigate(next) {
     if (view === 'chat' && next !== view && viewing) positions.set(viewing, readingPosition($('scroll')));
+    if (next !== 'chat') hideMentionPicker();
     if (next !== 'world' && next !== 'chat') returnFocus = undefined;
     view = next;
     for (const b of document.querySelectorAll('nav button')) {
@@ -342,7 +348,8 @@ function mount(state, signal) {
     }
   }
   for (const b of document.querySelectorAll('nav button')) b.onclick = () => navigate(b.dataset.view);
-  on('person', 'change', () => choose($('person').value));
+  on('world-person', 'change', () => choose($('world-person').value));
+  mobileChatQuery.addEventListener('change', () => { if (!signal.aborted && view === 'chat') renderChat(); }, {signal});
   for (const id of ['to-world','mobile-world']) {
     let fromDraft = false;
     on(id,'pointerdown', () => { fromDraft = document.activeElement === $('draft'); });
@@ -356,7 +363,13 @@ function mount(state, signal) {
       if (matchMedia('(max-width:760px)').matches) $('detail').scrollIntoView({block:'start'});
     });
   }
-  click('visit-public', () => choose(selected, true));
+  click('visit-public', () => choose(selected, true, true));
+  click('chat-back', () => {
+    if (viewing) positions.set(viewing, readingPosition($('scroll')));
+    hideMentionPicker();
+    mobileThreadOpen = false;
+    render();
+  });
   const downloads = new Map();
   click('export-data', async () => {
     const trigger = $('export-data');
@@ -421,10 +434,8 @@ function mount(state, signal) {
     $('status-refresh').disabled = writing || getting;
     const unavailable = !publicChat && Boolean(modelWarning(s));
     $('draft').disabled = unavailable;
-    $('send').disabled = locked || !room() || unavailable || !$('draft').value.trim() || stale(chat) ||
-      Boolean(publicChat && chat?.mention && !person(chat.mention));
+    $('send').disabled = locked || !room() || unavailable || !$('draft').value.trim() || stale(chat);
     text('length', `${$('draft').value.length} / 500`);
-    $('refresh').disabled = writing || getting;
     const checkingStock = pendingWorld?.kind === 'restock';
     $('town-build').disabled = $('build').disabled = !state.world.places.length || checkingStock;
     $('restock').disabled = writing || restockBusy || (!checkingStock && (offline || !!pendingWorld || !place('kitchen')));
@@ -592,15 +603,19 @@ function mount(state, signal) {
     for (const key of preferences.keys()) if (!person(key)) preferences.delete(key);
     if ((modal?.owner && !person(modal.owner)) || (archiveRoom && !canReview(current(),archiveRoom))) closeSheet();
     if (!current()) selected = state.people[0]?.id;
+    if (!room()) mobileThreadOpen = false;
     if (archiveRoom && archives.get(archiveRoom)?.version !== state.version) loadHistory(archiveRoom,true,true);
     render();
   }
   function render() {
-    options('person', selected ? members() : [['','暂无角色']], selected || '');
-    $('person').disabled = !selected;
+    syncAppLayoutAttrs();
+    options('world-person', selected ? members() : [['','暂无角色']], selected || '');
+    $('world-person').disabled = !selected;
     text('sync', `工坊视图 · ${offline ? '连接中断 · ' : ''}版本 ${APP_VERSION} · ${stamp(state.world.tick)}`);
     const p = current(), s = p?.settings;
-    text('chat-hint', publicChat || !s ? '' : modelWarning(s) || `私聊上下文将发送给 Penguin · ${s.chatModel}`);
+    const warning = !publicChat && s ? modelWarning(s) : '';
+    text('chat-hint', publicChat || !s ? '' : warning || `私聊上下文将发送给 Penguin · ${s.chatModel}`);
+    $('chat-hint').classList.toggle('chat-hint-warning', Boolean(warning));
     if (view === 'chat') renderChat();
     else renderSummary();
     if (view === 'world') renderWorld();
@@ -611,6 +626,7 @@ function mount(state, signal) {
     if (view === 'settings') renderSettings();
     if (modal?.id === 'construction') updateBuild();
     if (modal?.id === 'archive') { sessionOptions(); renderMessages(archiveRoom,true); }
+    if (modal?.id === 'thread-info') renderThreadInfo();
     controls();
   }
   function openSheet(id, title, values = {}) {
@@ -639,7 +655,6 @@ function mount(state, signal) {
   }
   click('close', closeSheet);
   on('sheet', 'cancel', e => { e.preventDefault(); if (!writing) closeSheet(); });
-  click('refresh', () => refresh(true));
   const timer = setInterval(() => {
     if (!writing) expirePending();
     refresh();
@@ -686,6 +701,73 @@ function mount(state, signal) {
       node('div','paper', activity),
       node('p','', `${state.world.places.length} 处地点　${state.world.items.length} 件可见物品`));
   }
+  function buildThreadStatusPills(roomThreads) {
+    const pills = [];
+    if (publicChat) {
+      for (const t of roomThreads) {
+        const memberName = person(t.personaId)?.name || t.name || t.personaId;
+        const parts = [];
+        if (t.inFocusWindow) parts.push('正在查看');
+        if (t.hasPendingMention) parts.push('@提醒中');
+        if (Number(t.unreadCount) > 0) parts.push(`未读 ${t.unreadCount}`);
+        else if (Number(t.lastReadSeq) > 0) parts.push(`已读 #${t.lastReadSeq}`);
+        else if (!parts.length) parts.push('暂无未读');
+        const cls = t.hasPendingMention ? 'mention' : t.inFocusWindow ? 'focus' : Number(t.unreadCount) > 0 ? 'unread' : Number(t.lastReadSeq) > 0 ? 'read' : 'idle';
+        pills.push(node('span', `thread-pill ${cls}`, `${memberName}：${parts.join(' · ')}`));
+      }
+    } else if (roomThreads.length) {
+      const t = roomThreads[0];
+      if (t.inFocusWindow) pills.push(node('span', 'thread-pill focus', '正在查看（专注窗口）'));
+      if (t.hasPendingMention) pills.push(node('span', 'thread-pill mention', '@提醒中'));
+      if (Number(t.unreadCount) > 0) pills.push(node('span', 'thread-pill unread', `未读 ${t.unreadCount} 条`));
+      if (Number(t.lastReadSeq) > 0) pills.push(node('span', 'thread-pill read', `已读至 #${t.lastReadSeq}`));
+      else if (!pills.length) pills.push(node('span', 'thread-pill idle', '暂未阅读'));
+    }
+    return pills;
+  }
+  function renderThreadInfo() {
+    const p = current(), s = p?.settings, a = actor(), site = place(a?.placeId);
+    const location = site?.name || '暂无可见位置';
+    const activity = activityText(a);
+    const progress = a ? activityProgress(a) : '';
+    if (publicChat) {
+      const here = state.world.actors.map(x => `${name(x.id)}：${place(x.placeId)?.name || '未知地点'}（${activityText(x)}）`);
+      text('info-location-text', here.length ? here.join('；') : `${state.world.places.length} 处地点 · 暂无可见角色动态`);
+      $('info-world').disabled = !state.world.places.length;
+    } else {
+      text('info-location-text', `${p?.name || ''} · ${location} · ${activity}${progress ? `（${progress}）` : ''}`);
+      $('info-world').disabled = !site;
+    }
+    show('info-actions-box', !publicChat && Boolean(p));
+    const key = room();
+    const roomThreads = key && Array.isArray(state.chatThreads) ? state.chatThreads.filter(t => t.room === key) : [];
+    const pills = buildThreadStatusPills(roomThreads);
+    $('info-status').replaceChildren(...(pills.length ? pills : [node('small', '', '暂无成员阅读状态记录')]));
+    text('info-audience', publicChat ? '本世界所有人可见，新成员也可查看历史。可见不等于已读。' : '私聊对其他角色不可见。同一项目的获准成员共享小镇账号，可查看私聊。');
+    text('info-model', publicChat
+      ? '普通发言将进入大家收件箱等待各自有空查看；@点名 会向对方发送优先提醒，不强迫立即回复。'
+      : !s ? '' : modelWarning(s) || `私聊上下文将发送给 Penguin · ${s.chatModel}（思考强度：${strengthLabel(s.thinking)}）`);
+  }
+  let moreFromDraft = false;
+  on('thread-more', 'pointerdown', () => { moreFromDraft = document.activeElement === $('draft'); });
+  click('thread-more', () => {
+    if (!room()) return;
+    openSheet('thread-info', publicChat ? '公开聊天室详情' : `${current()?.name || ''} · 聊天详情`, {owner: publicChat ? undefined : selected, fromDraft: moreFromDraft});
+    renderThreadInfo();
+  });
+  click('info-world', event => {
+    const returnId = event.detail && modal?.fromDraft ? 'draft' : 'thread-more';
+    closeSheet();
+    if (!publicChat && !place(actor()?.placeId)) return;
+    returnFocus = {room: room(), id: returnId};
+    list = false;
+    if (!publicChat) $('follow').checked = true;
+    navigate('world');
+    $('detail').focus({preventScroll: true});
+    if (matchMedia('(max-width:760px)').matches) $('detail').scrollIntoView({block: 'start'});
+  });
+  click('info-growth', () => { closeSheet(); switchPanel('growth'); });
+  click('info-review', () => openHistory());
   function renderChat() {
     const p = current(), key = room();
     if (key && viewing === key && !positions.has(key) && changed('chat-layout',[actor(),publicChat,p?.name])) {
@@ -708,7 +790,7 @@ function mount(state, signal) {
       if (pubThreads.some(t => t.inFocusWindow)) pubBadges.push(['查看中', 'focus']);
       if (pubThreads.some(t => t.hasPendingMention)) pubBadges.push(['@提醒中', 'mention']);
       if (pubUnread > 0) pubBadges.push([`未读 ${pubUnread}`, 'unread']);
-      const town = button(node('span','avatar town', icon('home')), () => choose(selected, true), 'contact');
+      const town = button(node('span','avatar town', icon('home')), () => choose(selected, true, true), 'contact');
       town.append(contactMeta('公开聊天室', '本世界所有人可见', pubBadges));
       town.setAttribute('aria-pressed', publicChat);
       $('contacts').replaceChildren(town, ...state.people.map(x => {
@@ -717,7 +799,7 @@ function mount(state, signal) {
         if (t?.inFocusWindow) pBadges.push(['正在查看', 'focus']);
         if (t?.hasPendingMention) pBadges.push(['@提醒中', 'mention']);
         if (Number(t?.unreadCount) > 0) pBadges.push([`未读 ${t.unreadCount}`, 'unread']);
-        const b = button(avatar(x), () => choose(x.id), 'contact');
+        const b = button(avatar(x), () => choose(x.id, false, true), 'contact');
         b.append(contactMeta(x.name, `私聊 · ${x.id}`, pBadges));
         b.setAttribute('aria-pressed', !publicChat && x.id === selected);
         return b;
@@ -737,38 +819,18 @@ function mount(state, signal) {
     if (viewing !== key) {
       $('draft').value = draft?.text || '';
       $('composer-conflict')?.remove();
+      hideMentionPicker();
     }
-    text('room-title',publicChat ? '公开聊天室' : personLabel(p));
+    text('room-title',publicChat ? '公开聊天室' : (mobileChatQuery.matches ? `${p.name} · 单聊` : personLabel(p)));
     text('audience', publicChat ? '本世界所有人可见，新成员也可查看历史。可见不等于已读。' : '私聊对其他角色不可见。同一项目的获准成员共享小镇账号，可查看私聊。');
     const roomThreads = Array.isArray(state.chatThreads) ? state.chatThreads.filter(t => t.room === key) : [];
     if (changed('thread-status', [key, publicChat, roomThreads, state.people.map(x => [x.id, x.name])])) {
-      const pills = [];
-      if (publicChat) {
-        for (const t of roomThreads) {
-          const memberName = person(t.personaId)?.name || t.name || t.personaId;
-          const parts = [];
-          if (t.inFocusWindow) parts.push('正在查看');
-          if (t.hasPendingMention) parts.push('@提醒中');
-          if (Number(t.unreadCount) > 0) parts.push(`未读 ${t.unreadCount}`);
-          else if (Number(t.lastReadSeq) > 0) parts.push(`已读 #${t.lastReadSeq}`);
-          else if (!parts.length) parts.push('暂无未读');
-          const cls = t.hasPendingMention ? 'mention' : t.inFocusWindow ? 'focus' : Number(t.unreadCount) > 0 ? 'unread' : Number(t.lastReadSeq) > 0 ? 'read' : 'idle';
-          pills.push(node('span', `thread-pill ${cls}`, `${memberName}：${parts.join(' · ')}`));
-        }
-      } else if (roomThreads.length) {
-        const t = roomThreads[0];
-        if (t.inFocusWindow) pills.push(node('span', 'thread-pill focus', '正在查看（专注窗口）'));
-        if (t.hasPendingMention) pills.push(node('span', 'thread-pill mention', '@提醒中'));
-        if (Number(t.unreadCount) > 0) pills.push(node('span', 'thread-pill unread', `未读 ${t.unreadCount} 条`));
-        if (Number(t.lastReadSeq) > 0) pills.push(node('span', 'thread-pill read', `已读至 #${t.lastReadSeq}`));
-        else if (!pills.length) pills.push(node('span', 'thread-pill idle', '暂未阅读'));
-      }
+      const pills = buildThreadStatusPills(roomThreads);
       $('thread-status').replaceChildren(...pills);
       show('thread-status', pills.length > 0);
     }
     show('review', !publicChat); show('open-growth', !publicChat);
     show('public-tools', publicChat);
-    options('mention', [['','不点名'],...members().map(([v,t]) => [v,`@ ${t}`])], publicChat ? draft?.mention || '' : '');
     $('draft').placeholder = publicChat ? '向小镇里的大家说点什么…' : `给${p.name}写一条消息…`;
     renderMessages(key, false, viewing !== key);
     viewing = key;
@@ -779,8 +841,57 @@ function mount(state, signal) {
     const line = node('div','message' + (mine ? ' mine' : ''));
     if (!mine) line.append(avatar(person(m.sender)));
     const content = node('div','bubble');
-    if (m.room === 'public' && m.mention) content.append(node('strong','',`@${name(m.mention)} · ${m.mention} `));
-    content.append(m.text);
+    const rawText = String(m.text ?? '');
+    if (m.room === 'public') {
+      const mentionIds = Array.isArray(m.mentions) && m.mentions.length ? m.mentions : (m.mention ? [m.mention] : []);
+      const tokens = [], missing = [];
+      const tokenMatchesAt = (str, tok, idx) => {
+        const beforeOk = idx === 0 || /\s/.test(str[idx - 1]);
+        const afterCh = str.slice(idx + tok.length, idx + tok.length + 1);
+        return beforeOk && (!afterCh || /[\s,，.。!！?？:：;；、)）\]】]/.test(afterCh));
+      };
+      const hasToken = tok => {
+        let idx = rawText.indexOf(tok);
+        while (idx !== -1) {
+          if (tokenMatchesAt(rawText, tok, idx)) return true;
+          idx = rawText.indexOf(tok, idx + tok.length);
+        }
+        return false;
+      };
+      for (const id of mentionIds) {
+        const display = name(id), nameTok = `@${display}`, idTok = `@${id}`;
+        let found = false;
+        if (hasToken(nameTok)) { tokens.push(nameTok); found = true; }
+        if (id !== display && hasToken(idTok)) { tokens.push(idTok); found = true; }
+        if (!found) missing.push(nameTok);
+      }
+      for (const prefix of missing) content.append(node('strong', '', `${prefix} `));
+      if (tokens.length) {
+        const uniqueTokens = [...new Set(tokens)].sort((a, b) => b.length - a.length);
+        let pos = 0;
+        while (pos < rawText.length) {
+          let bestIdx = -1, bestTok = '';
+          for (const tok of uniqueTokens) {
+            let searchFrom = pos;
+            while (searchFrom < rawText.length) {
+              const idx = rawText.indexOf(tok, searchFrom);
+              if (idx === -1) break;
+              if (tokenMatchesAt(rawText, tok, idx)) {
+                if (bestIdx === -1 || idx < bestIdx || (idx === bestIdx && tok.length > bestTok.length)) {
+                  bestIdx = idx; bestTok = tok;
+                }
+                break;
+              }
+              searchFrom = idx + tok.length;
+            }
+          }
+          if (bestIdx === -1) { content.append(rawText.slice(pos)); break; }
+          if (bestIdx > pos) content.append(rawText.slice(pos, bestIdx));
+          content.append(node('strong', '', bestTok));
+          pos = bestIdx + bestTok.length;
+        }
+      } else content.append(rawText);
+    } else content.append(rawText);
     const feedback = messageFeedback(m);
     const legacy = String(m.status).toLowerCase();
     const messageStatus = legacy === 'confirmed' ? (mine && !m.external ? '消息已发送' : '消息已收录') :
@@ -825,26 +936,152 @@ function mount(state, signal) {
     else if (!archive && (!pos || pos.bottom)) scroll.scrollTop = scroll.scrollHeight;
     else scroll.scrollTop = pos?.top || 0;
   }
+  let mentionMatches = [], mentionIndex = 0, mentionQuery = null, mentionDismissedAt = null;
+  function hideMentionPicker() {
+    mentionMatches = []; mentionIndex = 0; mentionQuery = null;
+    show('mention-picker', false);
+    $('mention-picker').replaceChildren();
+    $('draft').removeAttribute('aria-activedescendant');
+  }
+  function activeMentionQuery(value, cursor) {
+    if (!publicChat || typeof value !== 'string') return null;
+    const pos = Number.isInteger(cursor) ? cursor : value.length;
+    const before = value.slice(0, pos);
+    const match = before.match(/(?:^|\s)@([^\s@]*)$/);
+    if (!match) return null;
+    const query = match[1];
+    return {start: pos - query.length - 1, end: pos, query};
+  }
+  function highlightMentionOption() {
+    const items = [...$('mention-picker').children];
+    items.forEach((el, idx) => el.setAttribute('aria-selected', String(idx === mentionIndex)));
+    const active = items[mentionIndex];
+    if (active) {
+      $('draft').setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({block:'nearest'});
+    } else $('draft').removeAttribute('aria-activedescendant');
+  }
+  function selectMention(p) {
+    if (!p || !mentionQuery) return;
+    const input = $('draft'), value = input.value;
+    const before = value.slice(0, mentionQuery.start), after = value.slice(mentionQuery.end);
+    const insert = after.startsWith(' ') ? `@${p.name}` : `@${p.name} `;
+    const nextValue = `${before}${insert}${after}`;
+    const nextCursor = before.length + insert.length + (after.startsWith(' ') ? 1 : 0);
+    input.value = nextValue.slice(0, 500);
+    const pos = Math.min(nextCursor, input.value.length);
+    input.focus();
+    input.setSelectionRange(pos, pos);
+    const key = room(), draft = roomDrafts.get(key) || {version:state.version};
+    draft.text = input.value;
+    draft.selectedMentions = [...(draft.selectedMentions || []), {id:p.id, name:p.name}];
+    roomDrafts.set(key, draft);
+    mentionDismissedAt = null;
+    hideMentionPicker();
+    controls();
+  }
+  function updateMentionPicker(forceReset = true) {
+    const query = activeMentionQuery($('draft').value, $('draft').selectionStart);
+    if (!query || $('draft').disabled) {
+      mentionDismissedAt = null;
+      return hideMentionPicker();
+    }
+    if (mentionDismissedAt === query.start && !forceReset) return;
+    if (forceReset) mentionDismissedAt = null;
+    const q = query.query.trim().toLowerCase();
+    const matches = state.people.filter(p => !q || p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q));
+    if (!matches.length) return hideMentionPicker();
+    mentionQuery = query;
+    mentionMatches = matches;
+    if (forceReset || mentionIndex >= matches.length) mentionIndex = 0;
+    const items = matches.map((p, idx) => {
+      const item = button(avatar(p), () => selectMention(p), 'mention-option');
+      item.id = `mention-opt-${idx}`;
+      item.dataset.id = p.id;
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', String(idx === mentionIndex));
+      item.onpointerdown = e => e.preventDefault();
+      item.append(node('span', 'mention-meta', node('strong', '', p.name), node('small', '', p.id)));
+      return item;
+    });
+    $('mention-picker').replaceChildren(...items);
+    show('mention-picker', true);
+    highlightMentionOption();
+  }
+  function resolveMentions(value, draft) {
+    if (!publicChat || typeof value !== 'string' || !value) return [];
+    const pickedQueue = [...(draft?.selectedMentions || [])];
+    const candidates = [];
+    for (const p of state.people) {
+      if (p.name) candidates.push({token:p.name, person:p, isName:true});
+      if (p.id && p.id !== p.name) candidates.push({token:p.id, person:p, isName:false});
+    }
+    candidates.sort((a, b) => b.token.length - a.token.length);
+    const ids = [], seen = new Set();
+    const boundary = /(?:$|[\s,，.。!！?？:：;；、)）\]】])/;
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] !== '@') continue;
+      if (i > 0 && !/\s/.test(value[i - 1])) continue;
+      const rest = value.slice(i + 1);
+      const hit = candidates.find(c => rest.startsWith(c.token) && boundary.test(rest.slice(c.token.length)));
+      if (!hit) continue;
+      let chosenId = hit.person.id;
+      if (hit.isName) {
+        const qIdx = pickedQueue.findIndex(item => item.name === hit.token && person(item.id));
+        if (qIdx >= 0) chosenId = pickedQueue.splice(qIdx, 1)[0].id;
+      }
+      if (!seen.has(chosenId)) { seen.add(chosenId); ids.push(chosenId); }
+      i += hit.token.length;
+    }
+    return ids;
+  }
   function editMessage() {
     const key = room(), draft = roomDrafts.get(key) || {version:state.version};
     draft.text = $('draft').value;
-    draft.mention = publicChat ? $('mention').value : null;
-    if (draft.text || draft.mention) roomDrafts.set(key, draft);
+    if (draft.text || draft.selectedMentions?.length) roomDrafts.set(key, draft);
     else roomDrafts.delete(key);
+    updateMentionPicker(true);
     controls();
   }
   on('draft', 'input', editMessage);
-  on('mention', 'change', editMessage);
+  on('draft', 'click', () => updateMentionPicker(false));
   on('draft', 'keydown', event => {
-    if (event.key === 'Enter' && !event.isComposing && !event.shiftKey) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (!$('mention-picker').hidden && mentionMatches.length) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        mentionIndex = (mentionIndex + 1) % mentionMatches.length;
+        return highlightMentionOption();
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        mentionIndex = (mentionIndex - 1 + mentionMatches.length) % mentionMatches.length;
+        return highlightMentionOption();
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        return selectMention(mentionMatches[mentionIndex]);
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        mentionDismissedAt = mentionQuery?.start ?? null;
+        return hideMentionPicker();
+      }
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       if (!$('send').disabled) $('composer').requestSubmit();
     }
   });
+  document.addEventListener('pointerdown', event => {
+    if (!$('mention-picker').hidden && !$('composer').contains(event.target)) hideMentionPicker();
+  }, {signal});
   submit('composer', () => {
     if ($('send').disabled) return;
     const key = room(), draft = roomDrafts.get(key);
-    write('message', {room:key, text:draft.text.trim(), mention:publicChat ? draft.mention || null : null}, draft, () => {
+    const mentions = publicChat ? resolveMentions(draft.text, draft) : [];
+    hideMentionPicker();
+    write('message', {room:key, text:draft.text.trim(), mentions}, draft, () => {
       roomDrafts.delete(key);
       positions.delete(key);
       viewing = '';
@@ -887,6 +1124,7 @@ function mount(state, signal) {
   }
   click('earlier', () => loadHistory(room(), false));
   function openHistory(key = current().session) {
+    mobileThreadOpen = true;
     archiveRoom = key;
     openSheet('archive', `授权回顾 · ${current().name}`, {owner:selected});
     sessionOptions();
@@ -1053,7 +1291,7 @@ function mount(state, signal) {
       closeSheet();
       selected = fields.id;
       publicChat = false;
-      if (submitter !== $('save-only')) navigate('chat');
+      if (submitter !== $('save-only')) { mobileThreadOpen = true; navigate('chat'); }
       toast('已创建角色 · ' + fields.name);
     });
   });
@@ -1413,7 +1651,7 @@ function mount(state, signal) {
   }
   for (const category of categories) category.onclick = () => switchPanel(category.getAttribute('aria-controls').slice(0,-6));
   for (const id of ['open-growth','role-growth']) click(id, () => switchPanel('growth'));
-  click('role-chat', () => { publicChat = false; navigate('chat'); });
+  click('role-chat', () => { publicChat = false; mobileThreadOpen = true; navigate('chat'); });
   click('town-build', () => $('build').click());
   click('town-map', () => { list = false; navigate('world'); });
   click('status-refresh', () => refresh(true));
@@ -1590,9 +1828,59 @@ function mount(state, signal) {
     tab.dataset.tab = id;
     $('growth-tabs').append(tab);
   }
+  const cognitionKindLabels = {
+    self_alias:'自我称呼', owner_alias:'主人称呼', preference:'偏好', trait:'性格', growth_trait:'成长',
+    habit:'习惯', boundary:'底线', wish:'念头', relationship_note:'人际印象', relation_fact:'关系认知',
+  };
+  function renderGroupedCognitions(grouped) {
+    if (!grouped || typeof grouped !== 'object') {
+      $('growth-cognitions').replaceChildren();
+      show('growth-cognitions', false);
+      return;
+    }
+    const buildCard = (item, fallbackKind) => {
+      const kindText = cognitionKindLabels[item?.kind] || fallbackKind;
+      const visText = item?.visibility === 'public' ? '公开' : '个人';
+      const subject = typeof item?.subject === 'string' && item.subject && !['self','owner'].includes(item.subject) ? `${item.subject}：` : '';
+      return node('div', 'cog-item',
+        node('div', 'cog-item-head',
+          node('strong', '', `${subject}${item?.value || ''}`),
+          node('span', 'cog-tag', `${kindText} · ${visText}`)),
+        node('small', '', item?.updatedAt ? `更新于 ${stamp(Math.floor(item.updatedAt / 1000))}` : '只读稳定认知'));
+    };
+    const groups = [
+      {title:'称呼约定', items:Array.isArray(grouped.aliases) ? grouped.aliases : [], fallback:'称呼'},
+      {title:'喜好习惯', items:Array.isArray(grouped.preferences) ? grouped.preferences : [], fallback:'偏好'},
+      {title:'性格成长', items:[
+        ...(Array.isArray(grouped.traits) ? grouped.traits : []),
+        ...(Array.isArray(grouped.boundaries) ? grouped.boundaries : []),
+        ...(Array.isArray(grouped.wishes) ? grouped.wishes : []),
+      ], fallback:'性格'},
+      {title:'人际印象', items:Array.isArray(grouped.relationships) ? grouped.relationships : [], fallback:'印象'},
+    ];
+    const sections = groups.map(g => {
+      const details = node('details', 'cog-group');
+      if (g.items.length) details.open = true;
+      details.append(node('summary', '', node('span', '', g.title), node('span', 'badge', `${g.items.length} 条 · 只读`)));
+      details.append(g.items.length
+        ? node('div', 'cog-list', ...g.items.map(it => buildCard(it, g.fallback)))
+        : node('p', 'cog-note', '暂未形成相关只读认知。'));
+      return details;
+    });
+    const summaryGroup = node('details', 'cog-group');
+    summaryGroup.open = true;
+    summaryGroup.append(
+      node('summary', '', node('span', '', '公开生活摘要'), node('span', 'badge', '只读指引')),
+      node('p', 'cog-note', '入睡记忆整理产生的公开生活摘要与阶段标签，可在上方「成长」分类分页浏览；私聊原文与内部记忆不会在此出现。')
+    );
+    sections.push(summaryGroup);
+    $('growth-cognitions').replaceChildren(...sections);
+    show('growth-cognitions', true);
+  }
   function clearGrowth() {
     if (!growth) return;
     growth = undefined;
+    renderGroupedCognitions(null);
     $('growth-items').replaceChildren(); text('growth-status',''); show('more-growth',false);
   }
   function renderGrowth() {
@@ -1612,6 +1900,7 @@ function mount(state, signal) {
       const data = await api('growth',{id,tab,before,version});
       if (signal.aborted || growth !== page) return;
       if (!Array.isArray(data.items) || (data.more && (!Number.isSafeInteger(data.next) || data.next <= 0 || data.next === before))) throw Error('growth');
+      if (tab === 'profile' && before === 0) renderGroupedCognitions(data.groupedCognitions);
       const p = current();
       const entries = data.items.map(item => {
         const entry = node('article','record',node('strong','',item.title),node('p','',item.text),
