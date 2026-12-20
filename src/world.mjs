@@ -1,5 +1,5 @@
 import {objectRules} from './object-rules.mjs';
-import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion} from './tool-catalog.mjs';
+import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion} from './tool-catalog.mjs';
 import {toolDefinition,validArgs,validV2,validV3} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
@@ -350,7 +350,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
   function trustedContext(ctx) {
     const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true;
     const policy=hasPolicyFlag && currentPolicy(person?.(ctx.personaId));
-    const lifeV3=policy ? policy.catalogVersion===sceneCatalogVersion : (ctx.lifeV3===true && !person);
+    const lifeV3=policy ? (policy.catalogVersion===sceneCatalogVersion || policy.catalogVersion===chatCatalogVersion) : (ctx.lifeV3===true && !person);
     const lifeV2=policy ? (policy.catalogVersion===lifeCatalogVersion || lifeV3) : (ctx.lifeV2===true && !person || lifeV3);
     const privateLifeRecall=lifeV2 && ctx.privateLifeRecall===true && privateLetter?.(ctx)===true;
     return Object.freeze({...ctx,lifeV2,lifeV3,originalPlan:!!policy?.original,privateLifeRecall});

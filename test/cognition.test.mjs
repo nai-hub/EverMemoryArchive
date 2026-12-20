@@ -121,7 +121,7 @@ test('D07: exact session and current authority on both reads; all misses are ali
   const hit=s.search('信件',a);
   assert.equal(hit.memories[0].assertion.state,'reportedOnly');
   assert.doesNotMatch(JSON.stringify(hit),/private/);
-  assert.deepEqual(s.tx(()=>s.context({...a,turnId:'another'})),hit.memories);
+  assert.deepEqual(s.tx(()=>s.context({...a,turnId:'another'})).map(m=>({...m,shareable:false})),hit.memories);
   assert.deepEqual(s.recall(a,{query:'信件',sessionId:a.sessionId}),unknown);
   assert.deepEqual(s.search('不存在',a),unknown);
   for (const c of [actor,b,{...a,purpose:'view'},{...a,turnId:null},{...a,personaId:other.personaId},{...a,subjectId:other.personaId},
@@ -197,7 +197,7 @@ test('V-B15: no dream jobs, writes or inferred accomplishments from text',t=>{
 test('I03/I06: bounded, literal lexical fallback; no hidden metadata or temporary references',t=>{
   const s=fixture(t);
   s.deliver('perception.local',scene(1,'旧事'));
-  for (let i=2;i<115;i++) s.deliver('perception.local',scene(i,'房间','Café','书','笔','琴','钟'));
+  for (let i=2;i<520;i++) s.deliver('perception.local',scene(i,'房间','Café','书','笔','琴','钟'));
   assert.deepEqual(s.search('旧事'),unknown);
   for (const q of ['hash-private','%','_','',null,42]) assert.deepEqual(s.search(q),unknown);
   assert.equal(s.context(actor).length,3);
@@ -347,7 +347,7 @@ test('I03 and I06 accept a read-only database and never close a caller transacti
   s.db.exec('PRAGMA query_only=ON');
   const expected=s.context(actor);
   assert.equal(expected.length,1);
-  assert.deepEqual(s.search('画笔').memories,expected);
+  assert.deepEqual(s.search('画笔').memories,expected.map(m=>({...m,shareable:false})));
   assert.deepEqual(s.search('画笔'+' '.repeat(127)),unknown);
   assert.equal(s.db.isTransaction,false);
   s.db.exec('BEGIN DEFERRED');
@@ -822,4 +822,142 @@ test('M-5: long-horizon relation decay preserves monotonic weight distinction be
   assert.ok(newer.weight > older.weight);
   assert.equal(view.dimensions.warmth.polarity, 'positive');
   assert.ok(view.dimensions.warmth.net > 0);
+});
+
+import { roomMemoryKey } from '../src/town-room.mjs';
+
+test('M2: persona_cognitions, extractAndRecord, rememberChat, emerge and scoped recall enforce privacy and 512-window', t => {
+  const s = fixture(t);
+  const privA = { ...actor, sessionId: 'priv-a', bindingVersion: 1, privateLifeRecall: true, chatV4: true };
+  const privB = { ...actor, sessionId: 'priv-b', bindingVersion: 1, privateLifeRecall: true, chatV4: true };
+  const pubRoomKey = roomMemoryKey('public', 1);
+  const pubCtx = { ...actor, sessionId: 'public-route', bindingVersion: 1, isPublicRoom: true, chatV4: true };
+
+  // 1. Idempotent recordCognition + extractAndRecord
+  const c1 = s.extractAndRecord({
+    personaId: actor.personaId,
+    speaker: 'owner',
+    text: '以后称呼你为「莉莉」，以后就叫我阿明吧',
+    sourceEventId: 'ev-alias-1',
+    sourceSessionId: 'priv-a',
+    at: 100,
+  });
+  assert.equal(c1.length, 2);
+  assert.equal(c1[0].kind, 'self_alias');
+  assert.equal(c1[0].value, '莉莉');
+  assert.equal(c1[1].kind, 'owner_alias');
+  assert.equal(c1[1].value, '阿明');
+
+  const c2 = s.extractAndRecord({
+    personaId: actor.personaId,
+    speaker: 'owner',
+    text: '从现在开始你叫莉莉',
+    sourceEventId: 'ev-alias-2',
+    sourceSessionId: 'priv-b',
+    at: 200,
+  });
+  assert.equal(c2[0].deduplicated, true);
+
+  const en = s.extractAndRecord({
+    personaId: actor.personaId,
+    speaker: 'owner',
+    text: 'Your name is now Lily',
+    sourceEventId: 'ev-alias-3',
+    sourceSessionId: 'priv-a',
+    at: 210,
+  });
+  assert.equal(en[0].value, 'Lily');
+
+  // cognitions(c) returns active rows without sourceSessionId
+  const listed = s.cognitions(actor);
+  assert.equal(listed.length, 3);
+  assert.ok(listed.every(r => !Object.hasOwn(r, 'sourceSessionId') && r.status === 'active'));
+
+  // 2. rememberChat for private & public room (public room key matches roomMemoryKey)
+  const rPriv = s.rememberChat({
+    personaId: actor.personaId,
+    permissionVersion: 1,
+    room: 'priv-a',
+    sessionId: 'priv-a',
+    bindingVersion: 1,
+    seq: 1,
+    speaker: '来信人',
+    text: '我今天偷偷藏了草莓蛋糕，以后叫你莉莉',
+    selfSpoken: false,
+    occurredAt: 300,
+  });
+  assert.equal(rPriv.status, 'remembered');
+  const rPrivDup = s.rememberChat({
+    personaId: actor.personaId,
+    permissionVersion: 1,
+    room: 'priv-a',
+    sessionId: 'priv-a',
+    bindingVersion: 1,
+    seq: 1,
+    speaker: '来信人',
+    text: '我今天偷偷藏了草莓蛋糕，以后叫你莉莉',
+    selfSpoken: false,
+    occurredAt: 300,
+  });
+  assert.equal(rPrivDup.status, 'deduplicated');
+
+  // Self-spoken reply does not trigger false owner_alias
+  s.rememberChat({
+    personaId: actor.personaId,
+    permissionVersion: 1,
+    room: 'priv-a',
+    sessionId: 'priv-a',
+    bindingVersion: 1,
+    seq: 2,
+    speaker: actor.personaId,
+    text: '好的，以后叫我莉莉就行！',
+    selfSpoken: true,
+    occurredAt: 305,
+  });
+  assert.equal(s.cognitions(actor).length, 3);
+
+  // Public room rememberChat uses roomMemoryKey('public', 1)
+  const rPub = s.rememberChat({
+    personaId: actor.personaId,
+    permissionVersion: 1,
+    room: 'public',
+    seq: 10,
+    speaker: '路人',
+    text: '莉莉今天天气不错',
+    selfSpoken: false,
+    occurredAt: 400,
+  });
+  assert.equal(rPub.session, pubRoomKey);
+
+  // Physical experience in personal life (session='')
+  s.deliver('presence.moved', { status: 'committed', action: 'move', from: '客厅', to: '厨房' });
+
+  // 3. emerge in new private session B & public room
+  const cuesB = s.emerge(privB, '莉莉你还记得草莓蛋糕吗');
+  assert.ok(cuesB.selfCognitions.some(x => x.kind === 'self_alias' && x.value === '莉莉'));
+  assert.doesNotMatch(JSON.stringify(cuesB), /sourceSessionId|偷偷藏了草莓蛋糕/);
+  assert.ok(cuesB.recentLife.some(x => x.description.to === '厨房'));
+
+  const cuesPub = s.emerge(pubCtx, '莉莉今天天气不错');
+  assert.ok(cuesPub.selfCognitions.some(x => x.kind === 'self_alias' && x.value === '莉莉'));
+  assert.doesNotMatch(JSON.stringify(cuesPub), /sourceSessionId|偷偷藏了草莓蛋糕/);
+  assert.ok(cuesPub.recentLife.some(x => x.description.to === '厨房'));
+
+  // 4. recall in public room finds cognition "莉莉" and public chat, NEVER private chat "草莓蛋糕"
+  const pubRecallLily = s.recall(pubCtx, { query: '莉莉' });
+  assert.equal(pubRecallLily.status, 'recalled');
+  assert.ok(pubRecallLily.memories.some(m => m.source === 'persona_cognitions' && m.value === '莉莉'));
+  assert.equal(s.recall(pubCtx, { query: '草莓蛋糕' }).status, 'unknown');
+  assert.equal(s.recall(privA, { query: '草莓蛋糕' }).status, 'recalled');
+  assert.equal(s.recall(privB, { query: '莉莉', scope: 'cognitions' }).memories.length, 1);
+
+  // 5. 512-row recall window: item at offset 300 is still recalled
+  for (let i = 0; i < 300; i++) {
+    s.deliver('perception.local', scene(1000 + i, '走廊', '椅子'));
+  }
+  s.deliver('perception.local', scene(500, '老旧花坛', '向日葵'));
+  for (let i = 0; i < 200; i++) {
+    s.deliver('perception.local', scene(2000 + i, '走廊', '椅子'));
+  }
+  assert.equal(s.recall(actor, { query: '向日葵' }).status, 'recalled');
 });

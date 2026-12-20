@@ -388,3 +388,141 @@ test('G04 I08 W17 out-of-order 22,20,21,21 with restart, frozen audience and pro
   assert.equal(s.db.prepare('SELECT count(*) n FROM turns').get().n,0);
   assert.equal(s.db.prepare('SELECT count(*) n FROM facts').get().n,22);
 });
+
+import { homedir } from 'node:os';
+import { sessionKey } from '../src/runtime.mjs';
+import { penguinPolicy } from '../src/gate.mjs';
+import { sceneTownTools, sceneCatalogVersion } from '../src/tool-catalog.mjs';
+
+test('M2: openCore exposes cognition, MindSnapshot context/prompt (chatInbox+memoryCues), onActivityCommitted and delivery publicRoom', async t => {
+  const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
+  const root = mkdtempSync(join(tmpdir(), 'ema-core-m2-'));
+  const file = join(root, 'core-m2.sqlite');
+  let ms = 1_700_000_000_000;
+  const committedActivities = [];
+  const notes = [
+    { noteRef: 'n1', at: 10, kind: 'memos', audience: 'self', title: '私密', text: '偷偷藏了草莓蛋糕' },
+    { noteRef: 'n2', at: 11, kind: 'memos', audience: 'owner', title: '公开', text: '喜欢海边散步' },
+  ];
+  const core = openCore({
+    file,
+    projectId: 'p-m2',
+    worldInstanceId: 'w-m2',
+    clock: () => ms++,
+    policy: penguinPolicy,
+    personalInChat: true,
+    notesLookup: (_pid, _pv, _rg, query, { publicOnly = false } = {}) =>
+      notes.filter(n => (!publicOnly || n.audience === 'owner') && (n.title.includes(query) || n.text.includes(query))),
+    chatInbox: c => [{
+      room: 'public',
+      title: '公开聊天室',
+      unreadCount: 1,
+      hasPendingMention: true,
+      mentionPreview: '莉莉今天天气不错',
+      inFocusWindow: false,
+      recentMessages: [],
+    }],
+    onActivityCommitted: (c, callName, visible) => {
+      committedActivities.push({ turnId: c.turnId, callName, status: visible.status });
+    },
+  });
+  t.after(() => { core.close(); rmSync(root, { recursive: true, force: true }); });
+
+  core.register({ personaId: 'a', profile: '测试角色', tools: [...sceneTownTools], catalogVersion: sceneCatalogVersion });
+  core.seed({
+    places: [{ id: 'r1', name: '客厅', neighbors: ['r2'] }, { id: 'r2', name: '小厨房', neighbors: ['r1'] }],
+    actors: [{ personaId: 'a', placeId: 'r1' }],
+    items: [],
+  });
+
+  // Record private chat message + alias via core.cognition
+  core.cognition.rememberChat({
+    personaId: 'a',
+    permissionVersion: 1,
+    room: 'priv-1',
+    sessionId: 'priv-1',
+    bindingVersion: 1,
+    seq: 1,
+    speaker: '主人',
+    text: '以后称呼你为莉莉，我今天偷偷藏了草莓蛋糕',
+    selfSpoken: false,
+    occurredAt: 100,
+  });
+  assert.equal(core.cognition.list({ personaId: 'a', permissionVersion: 1 }).length, 1);
+  assert.equal(core.cognition.list({ personaId: 'a', permissionVersion: 1 })[0].value, '莉莉');
+
+  // Run a live SDK turn in public room with channel.isChatV4: true
+  const pubRoute = {
+    channelPluginId: 'ema-town', accountRef: 'local', ownerId: 'owner',
+    scope: 'public', senderRef: 'owner', externalConversationRef: 'public',
+    audienceRef: 'members', bindingVersion: 1,
+  };
+  const wake = core.signal({ personaId: 'a', sourceId: 'pub-1', contentRef: 'letter:1', deadline: ms + 60000, route: pubRoute });
+  const ack = core.consume(wake);
+  core.confirm(ack);
+
+  const prompts = [];
+  let step = 0;
+  const runRes = await core.run('a', {
+    sdk,
+    expectedTurn: ack.turnId,
+    resolve: () => ({
+      text: '莉莉今天天气不错',
+      scope: 'public',
+      background: false,
+      thinking: 'low',
+      prior: [],
+      identity: { displayName: 'a', mentioned: true },
+      isChatV4: true,
+    }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      prompts.push(req.systemPrompt);
+      const snap = JSON.parse(req.systemPrompt.split('\n').at(-1));
+      if (step++ === 0) {
+        const destRef = snap.scene.destinations[0].destinationRef;
+        return { value: [sdk.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'c-obs' }),
+          sdk.toolCall({ name: 'move', arguments: JSON.stringify({ destinationRef: destRef }), toolCallId: 'c-move' })], inputUnits: 100, outputUnits: 50 };
+      }
+      return { value: [sdk.assistantText('知道啦，我听见了')], inputUnits: 100, outputUnits: 20 };
+    },
+  });
+  assert.equal(runRes.outcome, 'completed');
+
+  // Verify unified MindSnapshot systemPrompt & strict public privacy
+  assert.match(prompts[0], /chatInbox/);
+  assert.match(prompts[0], /memoryCues/);
+  assert.match(prompts[0], /readChat|readRoom/);
+  assert.match(prompts[0], /sendChat/);
+  const snap0 = JSON.parse(prompts[0].split('\n').at(-1));
+  assert.equal(snap0.chatInbox[0].hasPendingMention, true);
+  assert.ok(snap0.memoryCues.selfCognitions.some(x => x.value === '莉莉'));
+  assert.doesNotMatch(prompts[0], /草莓蛋糕|sourceSessionId/);
+
+  // onActivityCommitted fired ONLY for move (not observe)
+  assert.deepEqual(committedActivities.map(x => x.callName), ['move']);
+
+  // Verify delivery allows trusted publicRoom message.received and rejects forged private session
+  const s = fixture(t);
+  s.rt.register({ personaId: 'c', profile: 'c', tools: ['recall'] });
+  const eventsWithScope = delivery({ ...s, person: s.rt.person, scopeOf: s.rt.scopeOf });
+  const pubSession = sessionKey({
+    channelPluginId: 'ema-town', accountRef: 'local', ownerId: 'owner',
+    scope: 'public', senderRef: 'owner', externalConversationRef: 'public',
+    audienceRef: 'members', bindingVersion: 1,
+  });
+  s.tx(() => eventsWithScope.publish({
+    schemaVersion: 1, eventId: 'pub-msg-1', receiptId: 'pub-rcpt-1', type: 'message.received',
+    turnId: '', rootEventId: 'pub-root-1', personaId: 'c', worldInstanceId: 'w',
+    occurredAt: 50, publicRoom: true, sessionId: pubSession, bindingVersion: 1,
+    visible: { speaker: '路人', text: '公开消息' },
+  }));
+  assert.equal(eventsWithScope.drain(), 1);
+  assert.throws(() => s.tx(() => eventsWithScope.publish({
+    schemaVersion: 1, eventId: 'forged-priv', receiptId: 'forged-rcpt', type: 'message.received',
+    turnId: '', rootEventId: 'forged-root', personaId: 'c', worldInstanceId: 'w',
+    occurredAt: 51, publicRoom: true, sessionId: 'forged-private-session', bindingVersion: 1,
+    visible: { speaker: '路人', text: '越权' },
+  })), /MISSING_SCOPE/);
+});

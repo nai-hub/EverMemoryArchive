@@ -1,8 +1,9 @@
 import {createHash} from 'node:crypto';
 
 import {toolDefinition,lifeV2Definition,lifeV3Definition} from './life-tools.mjs';
-import {tools as conversation,idleNotebook} from './conversation-tools.mjs';
+import {tools as conversation,idleNotebook,chatTools} from './conversation-tools.mjs';
 
+export const chatCatalogVersion = 'ema-tools/4';
 export const sceneCatalogVersion = 'ema-tools/3';
 export const lifeCatalogVersion = 'ema-tools/2';
 export const toolCatalogVersion = 'ema-tools/1';
@@ -84,18 +85,47 @@ const sceneList = [
 const sceneEntries = new Map(sceneList.map(e => [e.name, e]));
 const sceneDigest = hash([sceneCatalogVersion, ...sceneEntries.values()]);
 
+// ema-tools/4: chat catalog with readChat, sendChat, and extended readRoom.
+for (const d of [chatTools.readChat, chatTools.sendChat, chatTools.readRoom]) {
+  if (!d || !boundedSchema(d.parameters)) throw Error('INVALID_TOOL_CATALOG');
+}
+const readChatEntry = freeze({
+  name: 'readChat', version: '4', subjectKind: 'persona', handler: 'conversation', definitions: [chatTools.readChat],
+  permission: 'r', costCategory: 'conversation-local', maxCostUnits: 0, timeoutMs: 5000, maxResultBytes: 65536,
+  revocation: 'permission-version-and-turn', affordance: null,
+});
+const sendChatEntry = freeze({
+  name: 'sendChat', version: '4', subjectKind: 'persona', handler: 'conversation', definitions: [chatTools.sendChat],
+  permission: 'rw', costCategory: 'conversation-local', maxCostUnits: 0, timeoutMs: 5000, maxResultBytes: 16384,
+  revocation: 'permission-version-and-turn', affordance: null,
+});
+const readRoomV4Entry = freeze({
+  name: 'readRoom', version: '4', subjectKind: 'persona', handler: 'conversation', definitions: [chatTools.readRoom],
+  permission: 'r', costCategory: 'conversation-local', maxCostUnits: 0, timeoutMs: 5000, maxResultBytes: 65536,
+  revocation: 'permission-version-and-turn', affordance: null,
+});
+const chatList = [
+  ...sceneList.filter(e => e.name !== 'readRoom'),
+  readRoomV4Entry,
+  readChatEntry,
+  sendChatEntry,
+].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+const chatEntries = new Map(chatList.map(e => [e.name, e]));
+const chatDigest = hash([chatCatalogVersion, ...chatEntries.values()]);
+
 export function toolHandler(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? sceneEntries.get(name) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry.handler:undefined;
 }
 export function toolPolicy(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? sceneEntries.get(name) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry:undefined;
 }
 export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersion) {
   if (version===toolCatalogVersion) return catalogDigests[subjectKind];
   if (subjectKind==='persona' && version===lifeCatalogVersion) return lifeDigest;
   if (subjectKind==='persona' && version===sceneCatalogVersion) return sceneDigest;
+  if (subjectKind==='persona' && version===chatCatalogVersion) return chatDigest;
 }
 
 function boundedSchema(schema,depth=0) {
@@ -119,7 +149,8 @@ export function catalogSnapshot(definitions,subjectKind='persona',catalogVersion
   if (original && (subjectKind!=='persona' || catalogVersion!==lifeCatalogVersion)) throw Error('INVALID_TOOL_CATALOG');
   const catalogDigest=original?originalLifeDigest:toolCatalogDigest(subjectKind,catalogVersion);
   if (!catalogDigest) throw Error('INVALID_TOOL_CATALOG');
-  const policy=name=>catalogVersion===sceneCatalogVersion ? sceneEntries.get(name)
+  const policy=name=>catalogVersion===chatCatalogVersion ? chatEntries.get(name)
+    : catalogVersion===sceneCatalogVersion ? sceneEntries.get(name)
     : catalogVersion===lifeCatalogVersion ? (original?originalLife:lifeEntries).get(name)
     : (() => { const e = entries.get(name); return e?.subjectKind===subjectKind ? e : undefined; })();
   if (!['persona','world_agent'].includes(subjectKind) || !Array.isArray(definitions) || definitions.length>40 ||
@@ -163,6 +194,11 @@ export function validToolSet(person,snapshot) {
 
 export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=false}={}) {
   if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>sceneTownTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length) throw Error('INVALID_POLICY');
+  if (catalogVersion===chatCatalogVersion) {
+    if (tools.some(name=>!sceneTownTools.includes(name))) throw Error('INVALID_POLICY');
+    const expanded=tools.some(name=>objectTools.includes(name));
+    return Object.freeze({tools:Object.freeze([...tools]),catalogVersion,catalogDigest:chatDigest,objectGrant:expanded});
+  }
   if (catalogVersion===sceneCatalogVersion) {
     if (tools.some(name=>!sceneTownTools.includes(name))) throw Error('INVALID_POLICY');
     const expanded=tools.some(name=>objectTools.includes(name));
@@ -198,12 +234,15 @@ const forbiddenKeys=new Set(['personaId','turnId','rootEventId','leaseId','attem
 export function trimToolResult(name,value,subjectKind='persona') {
   const policy=toolPolicy(name,subjectKind);
   if (!policy) return {status:'rejected',reasonCode:'CAPABILITY_UNAVAILABLE'};
+  const maxResultBytes=subjectKind==='persona'
+    ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0)
+    : policy.maxResultBytes;
   let nodes=0;
   const copy=(v,depth=0)=>{
     if (++nodes>1024 || depth>8) return undefined;
     if (typeof v==='string') return v.slice(0,2048);
     if (typeof v==='number' || typeof v==='boolean' || v===null) return v;
-    if (Array.isArray(v)) return v.slice(0,name==='viewPlan' && depth===1?32:16).map(item=>copy(item,depth+1)).filter(item=>item!==undefined);
+    if (Array.isArray(v)) return v.slice(0,['viewPlan','readRoom','readChat'].includes(name) && depth===1?32:16).map(item=>copy(item,depth+1)).filter(item=>item!==undefined);
     if (!v || typeof v!=='object') return undefined;
     const out={};
     for (const [key,item] of Object.entries(v).slice(0,64)) if (!forbiddenKeys.has(key)) {
@@ -212,6 +251,6 @@ export function trimToolResult(name,value,subjectKind='persona') {
     return out;
   };
   const result=copy(value)??{status:'rejected',reasonCode:'NEEDS_ATTENTION'};
-  if (Buffer.byteLength(JSON.stringify(result))<=policy.maxResultBytes) return result;
+  if (Buffer.byteLength(JSON.stringify(result))<=maxResultBytes) return result;
   return {status:'rejected',reasonCode:'NEEDS_ATTENTION'};
 }

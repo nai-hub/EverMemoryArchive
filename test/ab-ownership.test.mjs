@@ -9,7 +9,7 @@ import {setup,settings,tool,sdk,data,result} from './ab-fixture.mjs';
 const writers={
   cleanup:'cleanup_failures',
   'town-upgrade':'town_feature_upgrades',
-  cognition:'cognition_successors cognition_continuity life_habit_controls cognition_history intent_scope intentions relationship_evidence',
+  cognition:'cognition_successors cognition_continuity life_habit_controls cognition_history intent_scope intentions persona_cognitions relationship_evidence',
   core:'native_calls social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
   delivery:'delivery_claim delivery_filter experiences fact_scope facts inbox outbox',
   gate:'gate_attempt gate_control gate_handoff gate_model',
@@ -34,7 +34,7 @@ const writers={
   'town-growth':'town_notes',
   'town-identity':'town_baselines town_people town_sessions town_training',
   'town-models':'town_model_preferences',
-  'town-room':'town_action_views town_drafts town_inputs town_messages town_moments town_rate town_readings town_tools',
+  'town-room':'chat_thread_state town_action_views town_drafts town_inputs town_messages town_moments town_rate town_readings town_tools',
   'town-world':'town_public_sound',
   town:'town_commands town_revision',
   'world-agent':'environment_advance environment_effects world_agent_seed world_agent_streams world_expiry_cursor world_expiry_failures world_opportunities world_proposals world_sources',

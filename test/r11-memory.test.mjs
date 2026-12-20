@@ -1,0 +1,389 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openCore } from '../src/core.mjs';
+import { openStore } from '../src/store.mjs';
+import { sessionKey } from '../src/runtime.mjs';
+import { penguinPolicy } from '../src/gate.mjs';
+import { townGrowth, validNote, notebook } from '../src/town-growth.mjs';
+import { sceneTownTools, sceneCatalogVersion } from '../src/tool-catalog.mjs';
+
+const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
+const tool = (name, args, toolCallId = randomUUID()) => sdk.toolCall({ name, arguments: JSON.stringify(args), toolCallId });
+const snapOf = req => JSON.parse(req.systemPrompt.split('\n').at(-1));
+const toolOut = req => JSON.parse(req.messages.at(-1).payload.output);
+const toolOuts = req => req.messages.filter(m => m.payload.type === 'tool_call_output').map(m => JSON.parse(m.payload.output));
+
+const routeFor = (room, bindingVersion = 1) => ({
+  channelPluginId: 'ema-town',
+  accountRef: 'local',
+  ownerId: 'owner',
+  scope: room === 'public' ? 'public' : 'private',
+  senderRef: 'owner',
+  externalConversationRef: room,
+  audienceRef: room === 'public' ? 'members' : 'owner',
+  bindingVersion,
+});
+
+function r11Fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-r11-memory-'));
+  const file = join(dir, 'r11.sqlite');
+  let ms = Date.UTC(2026, 11, 20);
+  const store = openStore({ file, projectId: 'r11-proj', worldInstanceId: 'r11-world', clock: () => ms++ });
+  const { db, now } = store;
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS town_people(id TEXT PRIMARY KEY, name TEXT, address TEXT, trainingSource TEXT, session TEXT, at INTEGER) STRICT;
+    CREATE TABLE IF NOT EXISTS town_sessions(id TEXT PRIMARY KEY, persona TEXT, at INTEGER) STRICT;
+    CREATE TABLE IF NOT EXISTS town_messages(seq INTEGER PRIMARY KEY, room TEXT, at INTEGER, sender TEXT, text TEXT, mention TEXT, receipt TEXT, replyTo INTEGER) STRICT;
+    CREATE TABLE IF NOT EXISTS town_moments(seq INTEGER PRIMARY KEY, at INTEGER, sender TEXT, content TEXT, receipt TEXT, audience TEXT) STRICT;
+    CREATE TABLE IF NOT EXISTS town_tools(turnId TEXT, callId TEXT, receipt TEXT UNIQUE NOT NULL, result TEXT NOT NULL, PRIMARY KEY(turnId, callId)) STRICT;
+    CREATE TABLE IF NOT EXISTS town_inputs(seq INTEGER, persona TEXT, generation INTEGER, permissionVersion INTEGER, runtimeGeneration INTEGER, deadline INTEGER, turnId TEXT UNIQUE, seenAt INTEGER, status TEXT, PRIMARY KEY(seq, persona)) STRICT;
+  `);
+
+  let growth;
+  const requests = [];
+  const actions = [];
+  const pubSession = sessionKey(routeFor('public', 1));
+  const conversation = {
+    supports: name => name === 'notebook',
+    valid: (name, args) => name === 'notebook' && validNote(args),
+    definitions: () => [notebook],
+    execute: (c, call) => {
+      const receipt = randomUUID();
+      const visible = growth.execute({ ...c, allowAllNotebook: true }, call, receipt);
+      db.prepare('INSERT INTO town_tools VALUES(?,?,?,?)').run(c.turnId, call.callId, receipt, JSON.stringify(visible));
+      return { receiptId: receipt, visible };
+    },
+    lookup: (c, callId) => {
+      const row = db.prepare('SELECT result FROM town_tools WHERE turnId=? AND callId=?').get(c.turnId, callId);
+      return row ? JSON.parse(row.result) : null;
+    },
+    privateLetter: c => Boolean(c.sessionId && c.sessionId !== pubSession),
+    freezeAction: () => {},
+  };
+
+  const core = openCore({
+    store,
+    projectId: 'r11-proj',
+    worldInstanceId: 'r11-world',
+    policy: penguinPolicy,
+    personalInChat: true,
+    conversation,
+    notesLookup: (...args) => growth.searchNotes(...args),
+    chatInbox: c => [{
+      room: c.sessionId ? 'active' : 'public',
+      title: '聊天软件',
+      unreadCount: 1,
+      hasPendingMention: false,
+      inFocusWindow: true,
+      recentMessages: [],
+    }],
+  });
+
+  growth = townGrowth({
+    db,
+    now,
+    active: () => true,
+    changed: () => {},
+    onNoteSaved: (c, note) => {
+      core.cognition.extract({
+        personaId: c.personaId,
+        speaker: 'owner',
+        text: `${note.title} ${note.text}`,
+        sourceEventId: note.noteRef,
+        sourceSessionId: c.sessionId ?? null,
+        at: now(),
+      });
+    },
+  });
+
+  t.after(() => {
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const id of ['atori', 'peer']) {
+    core.register({ personaId: id, profile: `${id}-基线人格`, tools: [...sceneTownTools], catalogVersion: sceneCatalogVersion });
+    db.prepare('INSERT INTO town_people VALUES(?,?,?,?,?,?)').run(id, id === 'atori' ? '亚托莉' : '同伴', '主人', '', `${id}-priv-1`, 1);
+  }
+  core.seed({
+    places: [
+      { id: 'plaza', name: '海边广场', neighbors: ['kitchen'] },
+      { id: 'kitchen', name: '小厨房', neighbors: ['plaza'] },
+    ],
+    actors: [{ personaId: 'atori', placeId: 'plaza' }, { personaId: 'peer', placeId: 'plaza' }],
+    items: [],
+  });
+
+  async function runTurn(personaId, { room = null, text = '空闲', scope = null, isChatV4 = true } = {}) {
+    const route = room ? routeFor(room, 1) : null;
+    const wakeId = core.signal({
+      personaId,
+      sourceId: `src-${randomUUID()}`,
+      contentRef: room ? `letter:${randomUUID()}` : 'initiative',
+      deadline: ms + 60000,
+      ...(route && { route }),
+    });
+    const ack = core.consume(wakeId);
+    assert.equal(ack.outcome, 'queued');
+    core.confirm(ack);
+
+    return core.run(personaId, {
+      sdk,
+      expectedTurn: ack.turnId,
+      resolve: () => ({
+        text,
+        scope: scope ?? (room === 'public' ? 'public' : room ? 'private' : undefined),
+        background: !room,
+        thinking: 'low',
+        prior: [],
+        identity: { displayName: personaId === 'atori' ? '亚托莉' : '同伴' },
+        isChatV4,
+      }),
+      generate: async ({ wire, permit }) => {
+        permit(Buffer.byteLength(wire));
+        const req = JSON.parse(wire);
+        requests.push(req);
+        const rec = actions.length ? await actions.shift()(req) : sdk.assistantText(room ? '好的' : '');
+        return { value: Array.isArray(rec) ? rec : [rec], inputUnits: 200, outputUnits: 50 };
+      },
+    });
+  }
+
+  return { db, now, core, growth, requests, actions, runTurn };
+}
+
+test('R11-01 & R11-02: 私聊约定"以后叫你莉莉" -> 新建私聊会话记住 + 公开聊天室认出"莉莉"', async t => {
+  const f = r11Fixture(t);
+
+  f.core.cognition.rememberChat({
+    personaId: 'atori',
+    permissionVersion: 1,
+    room: 'priv-session-A',
+    sessionId: sessionKey(routeFor('priv-session-A', 1)),
+    bindingVersion: 1,
+    seq: 1,
+    speaker: '主人',
+    text: '以后称呼你为莉莉，记住哦',
+    selfSpoken: false,
+    occurredAt: 100,
+  });
+
+  // R11-01: 开启全新私聊会话 B，直接喊"莉莉"
+  f.actions.push(() => tool('recall', { query: '莉莉' }));
+  const resB = await f.runTurn('atori', { room: 'priv-session-B', text: '莉莉，今天在干嘛呀？' });
+  assert.equal(resB.outcome, 'completed');
+
+  const snapB = snapOf(f.requests[0]);
+  assert.ok(snapB.memoryCues.selfCognitions.some(c => c.kind === 'self_alias' && c.value === '莉莉'));
+  assert.doesNotMatch(f.requests[0].systemPrompt, /sourceSessionId/);
+  const recallB = toolOut(f.requests[1]);
+  assert.equal(recallB.status, 'recalled');
+  assert.ok(recallB.memories.some(m => m.source === 'persona_cognitions' && m.value === '莉莉'));
+
+  // R11-02: 转到公开聊天室，只发"莉莉今天天气不错"
+  f.core.cognition.rememberChat({
+    personaId: 'atori',
+    permissionVersion: 1,
+    room: 'public',
+    seq: 10,
+    speaker: '主人',
+    text: '莉莉今天天气不错',
+    selfSpoken: false,
+    occurredAt: 200,
+  });
+
+  f.actions.push(() => tool('recall', { query: '莉莉' }));
+  const resPub = await f.runTurn('atori', { room: 'public', text: '莉莉今天天气不错', scope: 'public' });
+  assert.equal(resPub.outcome, 'completed');
+
+  const snapPub = snapOf(f.requests[2]);
+  assert.ok(snapPub.memoryCues.selfCognitions.some(c => c.kind === 'self_alias' && c.value === '莉莉'));
+  const recallPub = toolOut(f.requests[3]);
+  assert.equal(recallPub.status, 'recalled');
+  assert.ok(recallPub.memories.some(m => m.source === 'persona_cognitions' && m.value === '莉莉'));
+});
+
+test('R11-03: 私聊"草莓蛋糕"原文与私密笔记在公开聊天室上下文、recall 与旁人视角中零泄露', async t => {
+  const f = r11Fixture(t);
+
+  f.core.cognition.rememberChat({
+    personaId: 'atori',
+    permissionVersion: 1,
+    room: 'priv-secret-A',
+    sessionId: sessionKey(routeFor('priv-secret-A', 1)),
+    bindingVersion: 1,
+    seq: 1,
+    speaker: '主人',
+    text: '我今天偷偷藏了草莓蛋糕，以后叫你莉莉',
+    selfSpoken: false,
+    occurredAt: 100,
+  });
+
+  // 通过原生 notebook 工具写入一条 audience='self' 的私密笔记包含"草莓蛋糕"
+  f.actions.push(() => tool('notebook', { operation: 'create', kind: 'memos', audience: 'self', title: '蛋糕秘藏', text: '主人偷偷藏了草莓蛋糕' }));
+  await f.runTurn('atori', { room: 'priv-secret-A', text: '记下来' });
+  assert.equal(toolOut(f.requests.at(-1)).status, 'saved');
+
+  // 1) 公开聊天室上下文、memoryCues 与 recall 中均零泄露草莓蛋糕
+  f.actions.push(() => tool('recall', { query: '草莓蛋糕' }));
+  await f.runTurn('atori', { room: 'public', text: '莉莉，有人提到蛋糕吗？', scope: 'public' });
+
+  const pubReq0 = f.requests.at(-2);
+  const pubRecallOut = toolOut(f.requests.at(-1));
+  assert.doesNotMatch(pubReq0.systemPrompt, /草莓蛋糕|偷偷藏了|sourceSessionId/);
+  assert.ok(snapOf(pubReq0).memoryCues.selfCognitions.some(c => c.value === '莉莉'));
+  assert.equal(pubRecallOut.status, 'unknown');
+  assert.deepEqual(pubRecallOut.memories, []);
+
+  // 2) 旁人（peer）视角在公开场中均零泄露
+  f.actions.push(() => [tool('recall', { query: '莉莉' }), tool('recall', { query: '草莓蛋糕' })]);
+  await f.runTurn('peer', { room: 'public', text: '大家聊聊', scope: 'public' });
+  const peerReq0 = f.requests.at(-2);
+  assert.doesNotMatch(peerReq0.systemPrompt, /草莓蛋糕|莉莉/);
+  const peerOuts = toolOuts(f.requests.at(-1));
+  assert.equal(peerOuts[0].status, 'unknown');
+  assert.equal(peerOuts[1].status, 'unknown');
+
+  // 3) 回到原私聊 A 可正常召回草莓蛋糕原文与私密笔记
+  f.actions.push(() => tool('recall', { query: '草莓蛋糕' }));
+  await f.runTurn('atori', { room: 'priv-secret-A', text: '记得吗' });
+  const privRecallOut = toolOut(f.requests.at(-1));
+  assert.equal(privRecallOut.status, 'recalled');
+  assert.ok(privRecallOut.memories.some(m => m.source === 'message.received' && m.shareable === false));
+  assert.ok(privRecallOut.memories.some(m => m.source === 'town_notes' && m.shareable === false));
+});
+
+test('R11-04: 全场景 recall 与 notebook（公开聊天室、独处生活、私聊）合法开放且受作用域保护', async t => {
+  const f = r11Fixture(t);
+
+  // 独处生活轮次：写入 owner 可分享笔记 + self 私密笔记，并调用 recall
+  f.actions.push(
+    () => [
+      tool('notebook', { operation: 'create', kind: 'plans', audience: 'owner', title: '灯塔约定', text: '明天一起看海鸥', progress: 'todo' }),
+      tool('notebook', { operation: 'create', kind: 'diary', audience: 'self', title: '小秘密', text: '其实有点害羞' }),
+    ],
+    () => tool('recall', { query: '灯塔' }),
+  );
+  const soloRes = await f.runTurn('atori', { room: null, text: '独处时间' });
+  assert.equal(soloRes.outcome, 'silent');
+  const soloNbOuts = toolOuts(f.requests[1]);
+  assert.equal(soloNbOuts[0].status, 'saved');
+  assert.equal(soloNbOuts[1].status, 'saved');
+  const soloRecallOut = toolOut(f.requests[2]);
+  assert.equal(soloRecallOut.status, 'recalled');
+  assert.ok(soloRecallOut.memories.some(m => m.source === 'town_notes' && m.shareable === true));
+
+  // 公开聊天室：合法开放 notebook 与 recall，且 recall 绝不泄露 self 笔记
+  f.actions.push(
+    () => [
+      tool('notebook', { operation: 'create', kind: 'memos', audience: 'owner', title: '群聊记事', text: '大家约好去海边广场' }),
+      tool('recall', { query: '灯塔' }),
+      tool('recall', { query: '害羞' }),
+    ],
+  );
+  const pubRes = await f.runTurn('atori', { room: 'public', text: '聊聊灯塔', scope: 'public' });
+  assert.equal(pubRes.outcome, 'completed');
+  const pubOuts = toolOuts(f.requests.at(-1));
+  assert.equal(pubOuts[0].status, 'saved');
+  assert.equal(pubOuts[1].status, 'recalled');
+  assert.ok(pubOuts[1].memories.some(m => m.source === 'town_notes' && m.title === '灯塔约定'));
+  assert.equal(pubOuts[2].status, 'unknown');
+  assert.deepEqual(pubOuts[2].memories, []);
+});
+
+test('R11-05 (P2-2): 公开聊天室 rememberChat 仅在目标受众匹配或显式 extract 时提取别名，extract:false 仅幂等写历史', async t => {
+  const f = r11Fixture(t);
+
+  // 1) 公开聊天室中对他人 @bob 的 "以后叫你大壮" 进行 rememberChat，绝不为 atori 错误提取 self_alias = "大壮"
+  const otherMentionRes = f.core.cognition.rememberChat({
+    personaId: 'atori',
+    permissionVersion: 1,
+    room: 'public',
+    seq: 11,
+    speaker: '主人',
+    mention: 'bob',
+    text: '以后叫你大壮',
+    selfSpoken: false,
+    occurredAt: 210,
+  });
+  assert.equal(otherMentionRes.status, 'remembered');
+  assert.deepEqual(otherMentionRes.extracted, []);
+  assert.equal(
+    f.core.cognition.list({ personaId: 'atori', permissionVersion: 1 }).some(c => c.kind === 'self_alias' && c.value === '大壮'),
+    false,
+  );
+
+  // 2) extract === false 时仅幂等写入 cognition_history，不调用 extractAndRecord
+  const noExtract1 = f.core.cognition.rememberChat({
+    personaId: 'atori',
+    permissionVersion: 1,
+    room: 'priv-no-extract',
+    sessionId: sessionKey(routeFor('priv-no-extract', 1)),
+    bindingVersion: 1,
+    seq: 1,
+    speaker: '主人',
+    text: '以后叫你二狗',
+    selfSpoken: false,
+    occurredAt: 215,
+    extract: false,
+  });
+  assert.equal(noExtract1.status, 'remembered');
+  assert.deepEqual(noExtract1.extracted, []);
+  const noExtract2 = f.core.cognition.rememberChat({
+    personaId: 'atori',
+    permissionVersion: 1,
+    room: 'priv-no-extract',
+    sessionId: sessionKey(routeFor('priv-no-extract', 1)),
+    bindingVersion: 1,
+    seq: 1,
+    speaker: '主人',
+    text: '以后叫你二狗',
+    selfSpoken: false,
+    occurredAt: 215,
+    extract: false,
+  });
+  assert.equal(noExtract2.status, 'deduplicated');
+  assert.deepEqual(noExtract2.extracted, []);
+  assert.equal(
+    f.core.cognition.list({ personaId: 'atori', permissionVersion: 1 }).some(c => c.kind === 'self_alias' && c.value === '二狗'),
+    false,
+  );
+
+  // 3) kind: "read" + entries 路径在公开聊天室按目标受众与 entry.extract 控制别名提取
+  const batchRes = f.core.cognition.rememberChat({
+    kind: 'read',
+    personaId: 'atori',
+    permissionVersion: 1,
+    room: 'public',
+    entries: [
+      { seq: 20, sender: null, mention: 'bob', text: '以后叫你大壮', at: 220 },
+      { seq: 21, sender: 'peer', mention: 'atori', text: '以后叫你阿猫', at: 221 },
+      { seq: 22, sender: null, mention: null, text: '以后叫你阿狗', at: 222 },
+      { seq: 23, sender: null, mention: 'atori', text: '以后叫你小星', extract: false, at: 223 },
+      { seq: 24, sender: null, mention: 'atori', text: '以后叫你莉莉', at: 224 },
+      { seq: 25, sender: null, mention: null, text: '以后叫你小米', extract: true, at: 225 },
+    ],
+  });
+  assert.equal(batchRes.status, 'remembered');
+  assert.equal(batchRes.count, 6);
+
+  const aliases = f.core.cognition.list({ personaId: 'atori', permissionVersion: 1 })
+    .filter(c => c.kind === 'self_alias')
+    .map(c => c.value);
+  assert.deepEqual(aliases.toSorted(), ['小米', '莉莉']);
+
+  // 公开轮次 memoryCues 与 recall 均不包含 persona_cognitions("大壮")，但保留公开聊天原文历史
+  f.actions.push(() => tool('recall', { query: '大壮' }));
+  const resPub = await f.runTurn('atori', { room: 'public', text: '大家在聊什么', scope: 'public' });
+  assert.equal(resPub.outcome, 'completed');
+  assert.equal(snapOf(f.requests[0]).memoryCues.selfCognitions.some(c => c.value === '大壮'), false);
+  const recallOut = toolOut(f.requests[1]);
+  assert.equal(recallOut.status, 'recalled');
+  assert.ok(recallOut.memories.some(m => m.source === 'message.received' && m.description?.text === '以后叫你大壮'));
+  assert.equal(recallOut.memories.some(m => m.source === 'persona_cognitions'), false);
+});

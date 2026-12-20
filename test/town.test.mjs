@@ -92,36 +92,38 @@ test('C01–02/M01 private session follows immutable identity, old records separ
   assert.equal(f.one('SELECT count(*) n FROM town_readings').n,3);
   assert.equal(f.one("SELECT count(*) n FROM experiences WHERE source='message.received'").n,3);
 });
-test('C03–08 T1: a named resident may stay silent and another reply. Later arrivals can read without a retroactive wake',async t=>{
+test('C03–08 T1: a named resident may stay silent without forcing bystanders. Later arrivals can read without a retroactive wake',async t=>{
   const f=setup(t);const room=(await f.add('alpha')).people[0].session;
   await f.add('beta');await f.say(room,'私聊密语');await f.pulse();
   const command={requestId:randomUUID(),version:3,room:'public',text:'小镇早安',mention:'alpha'};
   await f.send('message',command);await f.send('message',command);
-  assert.equal(f.one('SELECT count(*) n FROM town_inputs WHERE seq=3').n,2);
+  assert.equal(f.one('SELECT count(*) n FROM town_inputs WHERE seq=3').n,1);
   assert.equal(f.one('SELECT count(*) n FROM town_readings WHERE seq=3').n,0);
   f.reply.push(()=>tool('declineReply'));
   assert.equal(await f.pulse(),'silent');
   assert.equal(data(f.requests.at(-1)).identity.mentioned,true);
-  f.wait();assert.equal(await f.pulse(),'completed');
-  assert.equal(data(f.requests.at(-1)).identity.mentioned,false);
+  f.wait();assert.equal(await f.pulse(),undefined);
   assert.doesNotMatch(JSON.stringify(f.requests.slice(1)),/私聊密语/);
   const publicHistory=async()=> (await f.call('history',{room:'public',before:0})).messages;
-  assert.deepEqual((await publicHistory()).map(m=>m.sender),[null,'beta']);
+  assert.deepEqual((await publicHistory()).map(m=>m.sender),[null]);
   const late=(await f.add('late')).people.at(-1).session;
-  f.wait(100);await f.pulse();assert.equal(f.requests.length,3);
+  f.wait(100);await f.pulse();assert.equal(f.requests.length,2);
   assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE persona='late'").n,0);
   await f.say(late,'看看聊天室');f.reply.push(()=>tool('readRoom',{page:0}),i=>sdk.assistantText(result(i).entries[0].text));
   assert.equal(await f.pulse(),'completed');
   assert.equal((await f.state()).messages.at(-1).text,'小镇早安');
-  assert.equal(f.one('SELECT count(*) n FROM town_readings WHERE seq=3').n,3);
-  assert.equal((await publicHistory()).length,2);
+  assert.equal(f.one('SELECT count(*) n FROM town_readings WHERE seq=3').n,2);
+  assert.equal((await publicHistory()).length,1);
 });
 for (const bits of [0,1,3]) test(`C07 independent responses combination ${bits}`,async t=>{
-  const f=setup(t);await f.add('aa');await f.add('bb');await f.say('public','有人吗',bits===3?null:'aa');
-  for(let i=0;i<2;i++) {f.reply.push(()=>bits & 1<<i?sdk.assistantText('你好'):tool('declineReply'));await f.pulse();f.wait();}
+  const f=setup(t);await f.add('aa');await f.add('bb');
+  if (bits===3) f.db.prepare("UPDATE chat_thread_state SET focusUntilMs=? WHERE room='public'").run(f.args.clock()+120000);
+  await f.say('public','有人吗',bits===3?null:'aa');
+  const turns=bits===3?2:1;
+  for(let i=0;i<turns;i++) {f.reply.push(()=>bits & 1<<i?sdk.assistantText('你好'):tool('declineReply'));await f.pulse();f.wait();}
   const actual=(await f.state()).messages.filter(m=>m.sender).map(m=>m.sender);
   assert.deepEqual(actual,['aa','bb'].filter((_,i)=>bits&1<<i));
-  assert.equal(f.requests.length,2);await f.pulse();assert.equal(f.requests.length,2);
+  assert.equal(f.requests.length,turns);await f.pulse();assert.equal(f.requests.length,turns);
 });
 test('F01–04 native compose and separate share receipt, no plain text or private posts, no cron',async t=>{
   const f=setup(t);const {session}=(await f.add('sea')).people[0];
@@ -132,13 +134,13 @@ test('F01–04 native compose and separate share receipt, no plain text or priva
   f.reply.push(()=>tool('compose',{text:'潮水正退。',illustration:'sea'}),i=>{
     const r=result(i);return tool('share',{contentRef:r.contentRef,purpose:'moments',audienceRef:r.targets[0].audienceRef});
   });
-  await f.say('public','早');assert.equal(await f.pulse(),'completed');
+  await f.say('public','早','sea');assert.equal(await f.pulse(),'completed');
   const state=await f.state();assert.equal(state.moments[0]?.text,'潮水正退。');
   assert.equal(state.moments[0]?.image,'town-sea.svg');
   assert.equal(f.one(`SELECT count(*) n FROM native_calls c JOIN town_moments m ON c.receiptId=m.receipt WHERE c.state='returned'`).n,1);
   await f.restart();f.wait(86400);await f.pulse();assert.equal(f.requests.length,4);
   assert.equal((await f.call('feed',{before:0})).moments.length,1);
-  await f.add('newcomer');await f.say('public','你好');
+  await f.add('newcomer');await f.say('public','你好','newcomer');
   f.reply.push(()=>tool('readMoments',{page:0}));await f.pulse();
   assert.deepEqual(result(f.requests.at(-1)).entries,[]);
 });
@@ -174,21 +176,26 @@ test('T2/T4/T5/T6: role isolation, authority revocation, forbidden operations, p
   await f.send('build',{kind:'book',name:'海',pages:['潮起','潮落'],placeId:a.world.places.find(x=>x.name==='图书馆').id});
   f.authorize(false);await f.call('state',null,403);await f.pulse();assert.equal(f.requests.length,0);
 });
-test('H01 missing platforms fail closed. T2 room storms converge without a wake per post',async t=>{
+test('H01 missing platforms fail closed. T2 room storms converge with zero wakes on unmentioned posts and bounded mention wake',async t=>{
   const f=setup(t);await f.add('aa');await f.add('bb');
   for (const channel of ['qq','bilibili']) await f.send('channel',{personaId:'aa',channel,action:'connect'},503);
   for (let i=1;i<=20;i++) await f.say('public',String(i));
   const other=openTown(f.args);
   try {await Promise.all([f.pulse(),other.pulse()]);} finally {await other.close();}
-  assert.equal(f.requests.length,1);f.wait();await f.pulse();assert.equal(f.requests.length,2);
-  assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE status='COALESCED'").n,38);
-  f.wait(120);await f.restart();await f.pulse();assert.equal(f.requests.length,2);
+  assert.equal(f.requests.length,0);
+  assert.equal(f.one("SELECT unreadCount FROM chat_thread_state WHERE personaId='aa' AND room='public'").unreadCount,20);
+  assert.equal(f.one("SELECT unreadCount FROM chat_thread_state WHERE personaId='bb' AND room='public'").unreadCount,20);
+  await f.say('public','点名一下','aa');
+  const other2=openTown(f.args);
+  try {await Promise.all([f.pulse(),other2.pulse()]);} finally {await other2.close();}
+  assert.equal(f.requests.length,1);
+  f.wait(120);await f.restart();await f.pulse();assert.equal(f.requests.length,1);
 });
 test('T2 one root across room and physical followups, late revocation cannot stall or revive old mail',async t=>{
   for (const limits of [legacyCallLimits, penguinCallLimits]) {
     const f=setup(t,{callLimits:limits});
     for(const id of ['aa','bb','cc','dd']) {await f.add(id);await f.send('settings',settings(id,{leisure:1}));}
-    f.wait(35);await f.say('public','测试');
+    f.wait(35);f.db.prepare("UPDATE chat_thread_state SET focusUntilMs=? WHERE room='public'").run(f.args.clock()+120000);await f.say('public','测试');
     const rotate=f.db.prepare(`UPDATE people SET enabled=?,permissionVersion=permissionVersion+1,runtimeGeneration=runtimeGeneration+1 WHERE personaId=?`);
     rotate.run(0,'aa');rotate.run(0,'bb');rotate.run(1,'bb');
     for(let i=0;i<16;i++) {
@@ -204,14 +211,15 @@ test('T2 one root across room and physical followups, late revocation cannot sta
     assert.equal(f.one('SELECT count(*) n FROM gate_attempt').n,f.requests.length);
   }
 });
-test('C08 attention rotates without considering mentions, no automatic inference per recipient',async t=>{
+test('C08 mention targets only the named addressee without waking unmentioned bystanders',async t=>{
   const f=setup(t);for(const id of ['aa','bb','cc']) await f.add(id);
   for(let k=0;k<3;k++) {
     await f.say('public','问候'+k,'aa');
-    for(let i=0;i<3;i++) {f.reply.push(()=>tool('declineReply'));await f.pulse();f.wait();}
+    f.reply.push(()=>tool('declineReply'));await f.pulse();f.wait(16);
   }
-  assert.equal(f.requests.length,6);assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE status='NOT_OFFERED'").n,3);
-  assert.equal(new Set(f.requests.map(i=>data(i).identity.displayName)).size,3);
+  assert.equal(f.requests.length,3);assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE status='NOT_OFFERED'").n,0);
+  assert.deepEqual([...new Set(f.requests.map(i=>data(i).identity.displayName))],['aa']);
+  assert.equal(f.one("SELECT unreadCount FROM chat_thread_state WHERE personaId='bb' AND room='public'").unreadCount,3);
 });
 test('W02/S01 config fencing leaves prior memories and appointments in the same letter session',async t=>{
   const f=setup(t);const {session}=(await f.add('rain')).people[0];
@@ -337,7 +345,7 @@ test('H01–05 official QQ through town: groups disabled, private reply, immutab
   const external={id:'aa',sessionId:accepted.sessionId};
   assert.deepEqual((await f.call('external',external)).messages.map(m=>m.direction),['in','out']);
   assert.doesNotMatch(JSON.stringify(await f.state()),/外部来信/);
-  f.wait(20);await f.say('public','新消息');
+  f.wait(20);await f.say('public','新消息','aa');
   f.reply.push(()=>tool('compose',{text:'小镇风和日丽'}),i=>{
     const r=result(i);return tool('share',{contentRef:r.contentRef,purpose:'qq',audienceRef:r.targets[0].audienceRef});
   });
@@ -368,7 +376,7 @@ test('C03/T1 guest world isolation and member cursors do not disclose gaps in pr
 });
 test('T2 asymmetric leisure never creates task six after the social branch filled the root',async t=>{
   const f=setup(t);for(const who of ['aa','bb','cc']) await f.add(who);
-  await f.send('settings',settings('cc',{leisure:1}));f.wait(35);await f.say('public','问候');
+  await f.send('settings',settings('cc',{leisure:1}));f.wait(35);f.db.prepare("UPDATE chat_thread_state SET focusUntilMs=? WHERE room='public'").run(f.args.clock()+120000);await f.say('public','问候');
   for(let i=0;i<8;i++) f.reply.push(()=>tool('say',{text:'好呀'}),()=>sdk.assistantText('早'));
   const parallel=openTown(f.args);
   try {
@@ -390,10 +398,11 @@ test('T1 three distinct locations, exact private copy, later public lookup and a
   }
   assert.equal(new Set((await f.state()).world.actors.map(a=>a.placeId)).size,3);
   await f.say('public','同一句话','aa');f.reply.push(()=>tool('declineReply'));
-  assert.equal(await f.pulse(),'silent');f.wait();await f.pulse();
+  assert.equal(await f.pulse(),'silent');
+  await f.say('public','接一句','bb');f.wait(16);await f.pulse();
   const seq=f.one("SELECT seq FROM town_messages WHERE room='public' AND sender IS NULL").seq;
-  assert.equal(f.one('SELECT sender FROM town_messages WHERE replyTo=?',seq).sender,'bb');
-  assert.equal(f.one("SELECT seenAt FROM town_inputs WHERE seq=? AND persona='cc'",seq).seenAt,null);
+  assert.equal(f.one("SELECT sender FROM town_messages WHERE room='public' AND sender='bb'").sender,'bb');
+  assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE seq=? AND persona='cc'",seq).n,0);
   await f.say(sessions[0],'同一句话');await f.pulse();
   const dd=(await f.add('dd')).people.at(-1);
   for (const destination of [sessions[2],dd.session]) {
@@ -401,10 +410,10 @@ test('T1 three distinct locations, exact private copy, later public lookup and a
     assert.equal(await f.pulse(),'completed');
     const entries=result(f.requests.at(-1)).entries;
     assert.equal(entries.filter(r=>r.text==='同一句话').length,1);
-    assert.equal(entries.length,2);
+    assert.equal(entries.length,3);
   }
-  assert.equal(f.one('SELECT count(*) n FROM town_readings WHERE seq=?',seq).n,4);
-  assert.equal(f.one('SELECT count(*) n FROM town_inputs WHERE seq=?',seq).n,3);
+  assert.equal(f.one('SELECT count(*) n FROM town_readings WHERE seq=?',seq).n,3);
+  assert.equal(f.one('SELECT count(*) n FROM town_inputs WHERE seq=?',seq).n,1);
   assert.equal(f.one('SELECT count(*) n FROM social_speeches').n,0);
 });
 test('T2/C01 large room, bounded stimulus and stable history pages after restart',async t=>{
@@ -414,12 +423,12 @@ test('T2/C01 large room, bounded stimulus and stable history pages after restart
     await f.call('message',{version:n+15,requestId:randomUUID(),room:'public',mention:null,text:'第'+n+'条'});
   }
   await f.restart();for(let i=0;i<5;i++){await f.pulse();f.wait();}
-  assert.equal(f.requests.length,2);
+  assert.equal(f.requests.length,0);
   const first=await f.call('history',{room:'public',before:0});
   assert.equal(first.messages.length,80);assert.equal(first.more,true);
   const old=await f.call('history',{room:'public',before:first.messages[0].seq});
-  assert.equal(old.more,false);assert.equal(new Set([...old.messages,...first.messages].map(m=>m.seq)).size,103);
-  assert.equal(f.one("SELECT count(*) n FROM town_inputs WHERE status='NOT_OFFERED'").n,14);
+  assert.equal(old.more,false);assert.equal(new Set([...old.messages,...first.messages].map(m=>m.seq)).size,101);
+  assert.equal(f.one("SELECT count(*) n FROM chat_thread_state WHERE room='public' AND unreadCount=101").n,16);
 });
 test('T5/T6 removed actions and read projections have zero effect across midnight and restart',async t=>{
   const f=setup(t);await f.add('aa');await f.send('settings',settings('aa',{sharing:true}));
@@ -446,11 +455,14 @@ test('H03 restart requires fresh owner action and never adopts an old Bilibili p
   await control('connect',409);await control('disconnect');await f.pulse();await control('connect');await f.pulse();
   assert.equal(await status(),'PENDING');assert.equal(stub.logins(),2);
 });
-test('C05 earlier public letters do not enter newcomer context before a read',async t=>{
+test('C05 earlier public letters do not create unread storm or wake for newcomer before a read',async t=>{
   const f=setup(t);await f.add('zz');await f.say('public','往日的风');
-  await f.add('aa');await f.say('public','此刻的雨');await f.pulse();
-  assert.equal(data(f.requests[0]).identity.displayName,'aa');
-  assert.doesNotMatch(JSON.stringify(f.requests[0]),/往日的风/);
+  await f.add('aa');
+  assert.equal(f.one("SELECT lastReadSeq,unreadCount FROM chat_thread_state WHERE personaId='aa' AND room='public'").lastReadSeq,1);
+  assert.equal(f.one("SELECT unreadCount FROM chat_thread_state WHERE personaId='aa' AND room='public'").unreadCount,0);
+  await f.say('public','此刻的雨');await f.pulse();
+  assert.equal(f.requests.length,0);
+  assert.equal(f.one("SELECT unreadCount FROM chat_thread_state WHERE personaId='aa' AND room='public'").unreadCount,1);
   assert.equal(f.one('SELECT count(*) n FROM town_readings WHERE seq=1').n,0);
 });
 

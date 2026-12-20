@@ -17,7 +17,7 @@ const doubleBar=`<｜｜DSML｜｜ calls>
 </｜｜DSML｜｜ calls>`;
 const prose='谈谈 DSML 和 function_calls。<invoke name="move"><parameter>海边</parameter></invoke> {"name":"move"}';
 const count=(f,from)=>f.one(`SELECT count(*) n FROM ${from}`).n;
-const ask=async(f,room,text='在吗？')=>{await f.say(room,text);return f.pulse(false);};
+const ask=async(f,room,text='在吗？',mention=room==='public'?'reader':null)=>{await f.say(room,text,mention);return f.pulse(false);};
 
 test('R01 · recognize protocol framing, not ordinary XML, JSON, terms or unmarked calls',()=>{
   for (const s of [leaked,doubleBar,'<｜｜DSML｜｜ calls>', '</｜｜DSML｜｜ parameter>',

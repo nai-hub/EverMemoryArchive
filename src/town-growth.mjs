@@ -30,7 +30,7 @@ export function validNote(a) {
 const unavailable=()=>({status:'rejected',reasonCode:'NOT_AVAILABLE'});
 const pageSize=20;
 const reviewSize=4;
-export function townGrowth({db,now,active,changed}) {
+export function townGrowth({db,now,active,changed,onNoteSaved}) {
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   db.exec(`CREATE TABLE IF NOT EXISTS town_notes(
     noteId TEXT PRIMARY KEY, noteRef TEXT UNIQUE NOT NULL, persona TEXT NOT NULL REFERENCES town_people,
@@ -48,17 +48,26 @@ export function townGrowth({db,now,active,changed}) {
   // receipt and native_calls completion share that same write transaction.
   function execute(c,{name,callId,args:a},receipt) {
     if (name!=='notebook' || !db.isTransaction || !validNote(a) || !active()) return unavailable();
+    const fullNotebook = c.chatV4 === true || c.allowAllNotebook === true;
     const idle=!c.sessionId && c.contentRef==='initiative';
-    if (idle && (a.operation!=='create' || !idleKinds.includes(a.kind))) return unavailable();
+    if (!fullNotebook && idle && (a.operation!=='create' || !idleKinds.includes(a.kind))) return unavailable();
     const ms=now();
-    if (!one(`SELECT 1 FROM native_calls n
-      JOIN turns t USING(turnId) JOIN people p USING(personaId) JOIN stimuli s ON s.wakeId=t.wakeId LEFT JOIN town_inputs i ON i.turnId=t.turnId
-      WHERE n.turnId=? AND n.callId=? AND n.digest=? AND n.state='pending' AND n.attemptId=?
-        AND t.personaId=? AND t.state='running' AND t.leaseId=? AND t.expiresAt>?
-        AND p.enabled=1 AND p.permissionVersion=? AND p.runtimeGeneration=?
-        AND ((?=1 AND s.contentRef='initiative' AND s.confirmed=1 AND i.turnId IS NULL)
-          OR (?=0 AND i.seenAt IS NOT NULL))`,
-      c.turnId,callId,digest([name,a]),c.attemptId,c.personaId,c.leaseId,ms,c.permissionVersion,c.runtimeGeneration,+idle,+idle)) return unavailable();
+    const gateOk = fullNotebook
+      ? one(`SELECT 1 FROM native_calls n
+          JOIN turns t USING(turnId) JOIN people p USING(personaId) JOIN stimuli s ON s.wakeId=t.wakeId
+          WHERE n.turnId=? AND n.callId=? AND n.digest=? AND n.state='pending' AND n.attemptId=?
+            AND t.personaId=? AND t.state='running' AND t.leaseId=? AND t.expiresAt>?
+            AND p.enabled=1 AND p.permissionVersion=? AND p.runtimeGeneration=?`,
+          c.turnId,callId,digest([name,a]),c.attemptId,c.personaId,c.leaseId,ms,c.permissionVersion,c.runtimeGeneration)
+      : one(`SELECT 1 FROM native_calls n
+          JOIN turns t USING(turnId) JOIN people p USING(personaId) JOIN stimuli s ON s.wakeId=t.wakeId LEFT JOIN town_inputs i ON i.turnId=t.turnId
+          WHERE n.turnId=? AND n.callId=? AND n.digest=? AND n.state='pending' AND n.attemptId=?
+            AND t.personaId=? AND t.state='running' AND t.leaseId=? AND t.expiresAt>?
+            AND p.enabled=1 AND p.permissionVersion=? AND p.runtimeGeneration=?
+            AND ((?=1 AND s.contentRef='initiative' AND s.confirmed=1 AND i.turnId IS NULL)
+              OR (?=0 AND i.seenAt IS NOT NULL))`,
+          c.turnId,callId,digest([name,a]),c.attemptId,c.personaId,c.leaseId,ms,c.permissionVersion,c.runtimeGeneration,+idle,+idle);
+    if (!gateOk) return unavailable();
     const scope=[c.personaId,c.permissionVersion,c.runtimeGeneration];
     const own='persona=? AND permissionVersion=? AND runtimeGeneration=?';
     if (a.operation==='review') {
@@ -82,7 +91,11 @@ export function townGrowth({db,now,active,changed}) {
     }
     // Invalidate an open owner view on changes to its projection only.
     if (old?.audience==='owner' || a.audience==='owner') changed();
-    return {status:withdraw?'withdrawn':'saved',noteRef,at,kind:old?.kind??a.kind,audience:withdraw?'self':a.audience};
+    const savedKind = old?.kind ?? a.kind;
+    if (!withdraw) {
+      onNoteSaved?.(c, { noteRef, kind: savedKind, audience: a.audience, title: a.title, text: a.text, at });
+    }
+    return {status:withdraw?'withdrawn':'saved',noteRef,at,kind:savedKind,audience:withdraw?'self':a.audience};
   }
 
   // I11. Only the visible streams are paginated. No cursor or revision exposes
@@ -164,5 +177,37 @@ export function townGrowth({db,now,active,changed}) {
     requireThat(active(),'FORBIDDEN');
     return {items,more,next:more?before+items.length:0};
   }
-  return {execute,growth};
+  function searchNotes(personaId, permissionVersion, runtimeGeneration, query, {publicOnly=false}={}) {
+    if ((typeof active === 'function' && !active()) || !validId(personaId) ||
+        !Number.isSafeInteger(permissionVersion) || !Number.isSafeInteger(runtimeGeneration) ||
+        typeof query !== 'string' || !query.trim()) return [];
+    const norm = s => s.normalize('NFKC').toLowerCase();
+    const q = norm(query.trim());
+    const terms = q.split(/\s+/).filter(Boolean);
+    const rows = all(`SELECT noteRef,at,kind,audience,title,text,progress,dueAt FROM town_notes
+      WHERE persona=? AND permissionVersion=? AND runtimeGeneration=? AND (?=0 OR audience='owner')
+      ORDER BY at DESC,rowid DESC LIMIT 256`,
+      personaId, permissionVersion, runtimeGeneration, publicOnly ? 1 : 0);
+    const hits = [];
+    for (const r of rows) {
+      if (containsToolProtocol(r.title) || containsToolProtocol(r.text)) continue;
+      const hay = norm(`${r.title}\n${r.text}`);
+      const matched = hay.includes(q) || (terms.length > 1 && terms.every(t => hay.includes(t)));
+      if (!matched) continue;
+      hits.push({
+        noteRef: r.noteRef,
+        at: r.at,
+        kind: r.kind,
+        audience: r.audience,
+        title: r.title,
+        text: r.text,
+        ...(r.progress != null && { progress: r.progress }),
+        ...(r.dueAt != null && { dueAt: r.dueAt }),
+      });
+      if (hits.length >= 16) break;
+    }
+    return hits;
+  }
+
+  return {execute,growth,searchNotes};
 }

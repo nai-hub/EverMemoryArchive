@@ -1,18 +1,20 @@
 // Local owner only. A tool, message, API request or ordinary restart cannot
 // authorize this transition. The approved projection must still match at boot.
 import {digest,previewPolicy} from './runtime.mjs';
-import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,townTools,sceneTownTools} from './tool-catalog.mjs';
+import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,townTools,sceneTownTools} from './tool-catalog.mjs';
 import {worldLimit,seedSights} from './world.mjs';
 import {objectRules,floorCount,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
 import {enableTemperature,carryBookmark,carryActivity,activitySource,recordActivityCarry,upgradeBodyRule} from './material.mjs';
 import {carryMemories,personalIntentions,previewSoloIntentions,carrySoloIntention} from './cognition.mjs';
-import {roomMemoryKey} from './town-room.mjs';
+import {roomMemoryKey,backfillChatThreadState} from './town-room.mjs';
 
 const policy={enabled:true,tools:townTools,catalogVersion:lifeCatalogVersion};
 const scenePolicy={enabled:true,tools:sceneTownTools,catalogVersion:sceneCatalogVersion};
+const chatPolicy={enabled:true,tools:sceneTownTools,catalogVersion:chatCatalogVersion};
 const check=(ok,reason='UPGRADE_CONFLICT')=>{if (!ok) throw Error(reason);};
 const feature='seaside-life-054';
 const m2m3Feature='seaside-m2-m3';
+const chatFeature='seaside-r11-chat';
 const unsettled=[
   "turns WHERE state IN ('running','queued')", "native_calls WHERE state='pending'",
   "world_agent_calls WHERE state='pending'", "gate_attempt WHERE state IN ('possible','reserved','metered')",
@@ -238,4 +240,80 @@ export function applyM2M3Upgrade(options) {
   }
   check(!db.prepare('PRAGMA foreign_key_check').get());
   return {status:'applied',approval,at};
+}
+
+export function migrateChatThreadState(db, ms = Date.now()) {
+  return backfillChatThreadState(db, ms);
+}
+
+export function previewChatUpgrade({db, projectId, worldInstanceId, authorizeTools = false}) {
+  check(db.isTransaction && typeof authorizeTools === 'boolean' && worldInstanceId === 'seaside-town-1');
+  const one = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
+  check(store && !one(`SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'`) && one(`SELECT 1 FROM world_seed`));
+  const featureKey = authorizeTools ? chatFeature : chatFeature + '-state';
+  if (one(`SELECT 1 FROM sqlite_schema WHERE name='town_feature_upgrades'`)) {
+    const prior = one(`SELECT approval FROM town_feature_upgrades WHERE feature=?`, featureKey);
+    if (prior) return { status: 'applied', approval: prior.approval };
+  }
+  const people = all(`SELECT p.*, t.session FROM people p JOIN town_people t ON t.id=p.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
+    JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
+  check(people.length > 0 && people.length <= 16 && ['people','town_people','world_actors'].every(t => one(`SELECT count(*) n FROM ${t}`).n === people.length));
+  const actors = people.map(p => {
+    const {personaId, permissionVersion, runtimeGeneration, session} = p;
+    let preview;
+    if (authorizeTools && p.enabled && p.toolCatalogVersion !== chatCatalogVersion) {
+      check([sceneCatalogVersion, lifeCatalogVersion].includes(p.toolCatalogVersion) && currentPolicy(p));
+      preview = previewPolicy({projectId, worldInstanceId}, p, permissionVersion, chatPolicy);
+      check(preview && !preview.removed.length);
+    }
+    return { personaId, permissionVersion, runtimeGeneration, session, enabled: p.enabled, catalog: p.toolCatalogDigest,
+      ...(preview && { previewDigest: preview.previewDigest }) };
+  });
+  const maxPublic = one(`SELECT coalesce(max(seq),0) s FROM town_messages WHERE room='public'`).s;
+  const backfill = people.flatMap(p => {
+    const readPublic = one(`SELECT coalesce(max(r.seq),0) s FROM town_readings r JOIN turns t USING(turnId)
+      JOIN town_messages m USING(seq) WHERE t.personaId=? AND m.room='public'`, p.personaId).s;
+    const rows = [{ personaId: p.personaId, room: 'public', lastReadSeq: Math.max(maxPublic, readPublic) }];
+    if (p.session) {
+      const maxDm = one(`SELECT coalesce(max(seq),0) s FROM town_messages WHERE room=?`, p.session).s;
+      const readDm = one(`SELECT coalesce(max(r.seq),0) s FROM town_readings r JOIN turns t USING(turnId)
+        JOIN town_messages m USING(seq) WHERE t.personaId=? AND m.room=?`, p.personaId, p.session).s;
+      rows.push({ personaId: p.personaId, room: p.session, lastReadSeq: Math.max(maxDm, readDm) });
+    }
+    return rows;
+  });
+  const projection = { feature: featureKey, store, projectId, worldInstanceId, authorizeTools,
+    revision: one(`SELECT version FROM town_revision`).version, actors, backfill };
+  return { status: 'ready', featureKey, approval: digest(projection), actors, backfill };
+}
+
+export function applyChatUpgrade(options) {
+  const { db, approval, ms = Date.now(), core, authorizeTools = false } = options;
+  const pending = previewChatUpgrade(options);
+  if (pending.status === 'applied') {
+    check(approval === pending.approval, 'STALE_UPGRADE');
+    return { status: 'applied', approval: pending.approval };
+  }
+  check(approval === pending.approval, 'STALE_UPGRADE');
+  const at = db.prepare(`SELECT tick FROM world_clock`).get().tick;
+  db.exec(`CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+    at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT`);
+  const migration = migrateChatThreadState(db, ms);
+  if (authorizeTools) {
+    check(core);
+    for (const actor of pending.actors) {
+      if (actor.previewDigest) {
+        const { personaId, permissionVersion: v, session } = actor;
+        check(core.authorizeToolMigration(personaId, v, { ...chatPolicy, previewDigest: actor.previewDigest }));
+        carryMemories(db, actor, roomMemoryKey(session, v), roomMemoryKey(session, v + 1), roomMemoryKey('public', v), roomMemoryKey('public', v + 1));
+      }
+    }
+  }
+  check(db.prepare(`INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)`)
+    .run(pending.featureKey, approval, at, ms, pending.actors.length, 0).changes === 1);
+  check(!db.prepare(`PRAGMA foreign_key_check`).get());
+  return { status: 'applied', approval, at, ...migration };
 }

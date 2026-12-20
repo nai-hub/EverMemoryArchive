@@ -12,8 +12,9 @@ import {isChat} from './town-models.mjs';
 import {townWorld} from './town-world.mjs';
 import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
-import {lifeCatalogVersion,sceneCatalogVersion} from './tool-catalog.mjs';
-import {applyTownUpgrade,applyM2M3Upgrade} from './town-upgrade.mjs';
+import {townGrowth} from './town-growth.mjs';
+import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion} from './tool-catalog.mjs';
+import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade} from './town-upgrade.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
@@ -29,7 +30,7 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
@@ -45,7 +46,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   const tick=()=>one('SELECT tick FROM world_clock').tick;
   let closing=false,working,stopping,timer,fault=false,identity,room,channels,geography,core,admin;
-  let models,turns,cleanup;
+  let models,turns,cleanup,growth;
   const active=()=>!closing && authorized({projectId,worldInstanceId,viewer})===true;
   const usable=({blocking,quarantined})=>blocking===0 && quarantined===0;
   const available=persona=>!!sdk && typeof generate==='function' && !fault && usable(core.stats()) &&
@@ -78,15 +79,28 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       cleanup=cleanupLedger(db);
       const shared={db,tx,now,worldInstanceId,cleanup};
       const conversation=Object.fromEntries(['freezeAction','privateLetter','supports','definitions','execute','valid','lookup','browse'].map(key=>[key,(...args)=>room.port[key](...args)]));
+      const notesLookup=(c,{kind=null,limit=16}={})=>{
+        const pid=typeof c==='string'?c:c?.personaId;
+        const p=pid && one('SELECT permissionVersion,runtimeGeneration FROM people WHERE personaId=? AND enabled=1',pid);
+        if (!p) return [];
+        return all(`SELECT noteRef,kind,audience,title,text,progress,dueAt,at FROM town_notes
+          WHERE persona=? AND permissionVersion=? AND runtimeGeneration=? AND (? IS NULL OR kind=?)
+          ORDER BY at DESC,rowid DESC LIMIT ?`,pid,p.permissionVersion,p.runtimeGeneration,kind,kind,limit)
+          .filter(r=>!containsToolProtocol(r.title) && !containsToolProtocol(r.text));
+      };
       core=openCore({store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,selectModel:c=>models.select(c),
-        conversation,spendingLimits:(c,bucket)=>identity.budgets.limits(c,bucket),recordQuote:(...args)=>identity.budgets.quote(...args),admit:(...args)=>identity.admit(...args),accepted:c=>channels.owns(c.turnId)?core.received(c,channels.resolve(c).text):room.seen(c)});
+        conversation,personalInChat:true,notesLookup,chatInbox:c=>room.inboxSnapshot(c),
+        onActivityCommitted:(c,name,visible)=>{
+          if (['move','sleep','rest','read','eat','drink','focus','startJoint'].includes(name) && visible?.status!=='rejected') room.clearFocus(c.personaId);
+        },
+        spendingLimits:(c,bucket)=>identity.budgets.limits(c,bucket),recordQuote:(...args)=>identity.budgets.quote(...args),admit:(...args)=>identity.admit(...args),accepted:c=>channels.owns(c.turnId)?core.received(c,channels.resolve(c).text):room.seen(c)});
       db.exec(`CREATE TABLE IF NOT EXISTS town_commands(requestId TEXT PRIMARY KEY,digest TEXT NOT NULL,version INTEGER NOT NULL,
         kind TEXT NOT NULL,receipt TEXT UNIQUE NOT NULL,result TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS town_revision(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL) STRICT;
         INSERT OR IGNORE INTO town_revision VALUES(1,0)`);
       turns=turnControl(db,cleanup);
       geography=townWorld({...shared,bodyRule});
-      identity=townIdentity({...shared,observeOnly,callLimits:activeLimits,catalogVersion,core,geography,turns,entries,cards});
+      identity=townIdentity({...shared,observeOnly,callLimits:activeLimits,catalogVersion,core,geography,turns,entries,cards,onJoin:(personaId,at)=>room.initMember(personaId,at)});
       models=identity.models;
       if (connections) admin=channelAdmin(db,requireThat);
       if (companion?.access && viewer==='owner') {
@@ -110,7 +124,38 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         CREATE TRIGGER IF NOT EXISTS town_connection_version AFTER UPDATE OF status ON town_channel_links
         WHEN OLD.action IS NOT NULL AND NEW.action IS NULL
         BEGIN UPDATE town_revision SET version=version+1; END;`);
-      room=townRoom({...shared,clock,core,turns,geography,identity,channels,active,available,callLimits:activeLimits,changed:()=>bumpVersion()});
+      room=townRoom({...shared,clock,core,turns,geography,identity,channels,active,available,callLimits:activeLimits,changed:()=>bumpVersion(),growth:()=>growth,onChatCommitted:event=>{
+        if (!core.cognition) return;
+        if (event.kind==='send') {
+          if (!core.cognition.rememberChat) return;
+          const p=one('SELECT permissionVersion FROM people WHERE personaId=? AND enabled=1',event.sender);
+          if (!p) return;
+          core.cognition.rememberChat({personaId:event.sender,permissionVersion:p.permissionVersion,room:event.room,seq:event.seq,
+            speaker:identity.person(event.sender)?.name??event.sender,text:event.text,selfSpoken:true,occurredAt:seconds(event.at)});
+        } else if (event.kind==='read') {
+          if (!core.cognition.rememberChat) return;
+          const p=one('SELECT permissionVersion FROM people WHERE personaId=? AND enabled=1',event.personaId);
+          if (!p) return;
+          for (const entry of event.entries??[]) {
+            if (!entry.text) continue;
+            const self=entry.sender===event.personaId;
+            const extract=event.room==='public'?(entry.sender==null && entry.mention===event.personaId):true;
+            core.cognition.rememberChat({personaId:event.personaId,permissionVersion:p.permissionVersion,room:event.room,seq:entry.seq,
+              speaker:entry.sender?(identity.person(entry.sender)?.name??entry.sender):'来信人',text:entry.text,selfSpoken:self,
+              occurredAt:entry.at,mention:entry.mention,sender:entry.sender,extract});
+          }
+        } else if (event.kind==='seen') {
+          if (!core.cognition.extract) return;
+          const allowExtract=event.room!=='public' || (event.sender==null && event.mention===event.personaId);
+          if (!allowExtract) return;
+          core.cognition.extract({personaId:event.personaId,
+            speaker:event.sender?(identity.person(event.sender)?.name??event.sender):'来信人',
+            text:event.text,selfSpoken:event.sender===event.personaId,
+            sourceEventId:event.seq!==undefined?`msg:${event.seq}`:null,
+            sourceSessionId:event.room,at:event.at});
+        }
+      }});
+      growth=townGrowth({db,now,active,changed:()=>bumpVersion()});
       if (!one('SELECT 1 FROM world_seed')) {
         requireThat(!one('SELECT 1 FROM people') && !one('SELECT 1 FROM town_commands'),'NEEDS_ATTENTION');
         core.advance(worldClock ? worldClock() : seconds(now()));
@@ -118,6 +163,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       }
       if (upgradeApproval) applyTownUpgrade({db,core,world,projectId,worldInstanceId,approval:upgradeApproval,ms:boot});
       if (m2m3Approval) applyM2M3Upgrade({db,core,world,projectId,worldInstanceId,approval:m2m3Approval,cutover:m2m3Cutover,ms:boot,authorizeTools:true});
+      if (chatApproval) applyChatUpgrade({db,core,projectId,worldInstanceId,approval:chatApproval,ms:boot,authorizeTools:true});
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });
@@ -333,14 +379,20 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     requireThat(authority(c),'FORBIDDEN');
     const model=models.select(c);
     requireThat(model,'CAPABILITY_UNAVAILABLE');
+    const isChatV4=room.isChatV4(c.personaId);
     if (isChat(c)) {
       const thinking=identity.person(c.personaId).thinking;
       requireThat(model.thinking.includes(thinking),'CAPABILITY_UNAVAILABLE');
-      return {...(channels.owns(c.turnId)?channels.resolve(c):room.resolve(c)),thinking,model};
+      const ch=channels.owns(c.turnId)?channels.resolve(c):room.resolve(c);
+      const srcRoom=channels.owns(c.turnId)?null:room.source(c.turnId)?.room;
+      return {...ch,thinking,model,isChatV4,isPublicRoom:!!(c.sessionId && srcRoom==='public'),
+        inFocusWindow:srcRoom?room.inFocusWindow(c.personaId,srcRoom):false,stimuliText:ch.text??''};
     }
     const text=c.contentRef.startsWith('life-change:')?'你经历的情况发生了变化，可以考虑是否调整，也可以不处理。':c.contentRef==='plan-due'?'你曾安排的提醒到期了，可查看自己的计划。':c.contentRef.startsWith('social:')?
       '刚有你实际感知到的现场变化。是否回应由你决定。':'一段空闲时间。你可以继续生活或什么都不做。';
-    return {text,background:true,thinking:model.thinking[0],model};
+    const inbox=room.inboxSnapshot(c);
+    const stimuliText=inbox.map(x=>x.mentionPreview).filter(Boolean).join('\n') || text;
+    return {text,background:true,thinking:model.thinking[0],model,isChatV4,isPublicRoom:false,inFocusWindow:false,stimuliText};
   }
   function next(t,autonomy) {
     identity.expireTraining(t);
@@ -366,7 +418,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       AND s.confirmed=1 AND (? OR s.contentRef NOT IN ('initiative','plan-due') AND s.contentRef NOT LIKE 'social:%' AND s.contentRef NOT LIKE 'life-change:%')
       ORDER BY t.rowid LIMIT 1`,t,t,+(observeOnly && t>=boot+30000),+autonomy);
     if (queued) return queued;
-    const offered=room.offer(t);
+    const offered=room.offer(t)??room.wakePendingMentions(t);
     if (offered) return one('SELECT personaId,turnId FROM turns WHERE turnId=?',offered);
     if (retiring || !autonomy || t<boot+30000) return;
     if (observeOnly) {

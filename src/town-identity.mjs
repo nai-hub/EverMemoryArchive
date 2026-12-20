@@ -1,4 +1,4 @@
-import {townTools as tools,lifeCatalogVersion,sceneCatalogVersion,sceneTownTools} from './tool-catalog.mjs';
+import {townTools as tools,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,sceneTownTools} from './tool-catalog.mjs';
 import {digest} from './runtime.mjs';
 import {cleanupLedger} from './cleanup.mjs';
 import {turnControl} from './turn-control.mjs';
@@ -49,8 +49,8 @@ export function avatar(url) {
   return false;
 }
 
-export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCallLimits,catalogVersion=lifeCatalogVersion,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel]}) {
-  requireThat([lifeCatalogVersion,sceneCatalogVersion].includes(catalogVersion));
+export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCallLimits,catalogVersion=lifeCatalogVersion,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel],onJoin}) {
+  requireThat([lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion));
   db.exec(`CREATE TABLE IF NOT EXISTS town_people(
     id TEXT PRIMARY KEY REFERENCES people, name TEXT NOT NULL, address TEXT NOT NULL,avatar TEXT NOT NULL,
     trainingSource TEXT, session TEXT UNIQUE NOT NULL,thinking TEXT NOT NULL DEFAULT 'low',
@@ -122,7 +122,7 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       // Check the approved projection before registration. No corpus is required.
       if (draft) requireThat(draft.source===trainingSource(draft.style),'STALE_VERSION');
       const profile=[name,b.profile,draft?.style].filter(Boolean).join('\n');
-      core.register({personaId:id,profile,tools:catalogVersion===sceneCatalogVersion?sceneTownTools:tools,catalogVersion});
+      core.register({personaId:id,profile,tools:[sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion)?sceneTownTools:tools,catalogVersion});
       geography.join(id);
       write(`INSERT INTO town_people(id,name,address,avatar,trainingSource,session,nextAt) VALUES(?,?,?,?,?,?,?)`,
         id,name,address,b.avatar,draft?.source??null,randomUUID(),now()+1800000);
@@ -138,6 +138,7 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       if (thinking) write('UPDATE town_people SET thinking=? WHERE id=?',thinking,id);
       budgets.initial(id);
       session(id);
+      onJoin?.(id,now());
       write('DELETE FROM town_training WHERE id=?',id);
     } else {
       must(id);

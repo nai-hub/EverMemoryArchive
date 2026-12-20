@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {openStore} from '../src/store.mjs';
 import {runtime} from '../src/runtime.mjs';
 import {lifeDefinition,validLife} from '../src/life-tools.mjs';
-import {catalogSnapshot,hasObjectGrant,toolCatalogVersion,toolHandler,toolPolicy,townTools,trimToolResult} from '../src/tool-catalog.mjs';
+import {catalogSnapshot,configuredToolPolicy,hasObjectGrant,lifeCatalogVersion,sceneCatalogVersion,sceneTownTools,toolCatalogDigest,toolCatalogVersion,chatCatalogVersion,toolHandler,toolPolicy,townTools,trimToolResult} from '../src/tool-catalog.mjs';
+import {chatTools} from '../src/conversation-tools.mjs';
+import {lifeV3Definition} from '../src/life-tools.mjs';
 
 const legacy=['observe','inspect','move','take','put','read','eat','drink','rest','sleep','controlActivity',
   'recall','rememberIntent','viewPlan','changePlan','listen','say','invite','respond','startJoint','leaveJoint'];
@@ -142,4 +144,28 @@ test('G07 migration commits exactly one trusted preview receipt or rolls back th
   const receipts=store.db.prepare('SELECT * FROM tool_migrations').all();assert.equal(receipts.length,1);
   assert.equal(receipts[0].previewDigest,previewDigest);assert.equal(receipts[0].permissionVersion,2);
   assert.deepEqual(JSON.parse(receipts[0].previousTools),legacy);assert.deepEqual(JSON.parse(receipts[0].approvedTools),townTools);
+});
+
+test('R11 ema-tools/4 chat catalog adds readChat/sendChat/extended readRoom without mutating v1..v3 digests', () => {
+  assert.equal(chatCatalogVersion, 'ema-tools/4');
+  assert.equal(toolHandler('readChat'), 'conversation');
+  assert.equal(toolHandler('sendChat'), 'conversation');
+  assert.equal(toolPolicy('readChat').permission, 'r');
+  assert.equal(toolPolicy('sendChat').permission, 'rw');
+  assert.equal(toolPolicy('readRoom').permission, 'r');
+  const policy = configuredToolPolicy(sceneTownTools, {catalogVersion: chatCatalogVersion});
+  assert.equal(policy.catalogVersion, chatCatalogVersion);
+  assert.equal(policy.catalogDigest, toolCatalogDigest('persona', chatCatalogVersion));
+  assert.equal(policy.objectGrant, true);
+  assert.notEqual(toolCatalogDigest('persona', chatCatalogVersion), toolCatalogDigest('persona', sceneCatalogVersion));
+  assert.notEqual(toolCatalogDigest('persona', sceneCatalogVersion), toolCatalogDigest('persona', lifeCatalogVersion));
+  const snap = catalogSnapshot([
+    ...sceneTownTools.map(n => lifeV3Definition(n)),
+    chatTools.readRoom, chatTools.readChat, chatTools.sendChat,
+  ], 'persona', chatCatalogVersion);
+  assert.equal(snap.catalogVersion, chatCatalogVersion);
+  assert.ok(snap.names.includes('readChat'));
+  assert.ok(snap.names.includes('sendChat'));
+  assert.ok(snap.names.includes('readRoom'));
+  assert.throws(() => catalogSnapshot([chatTools.readChat], 'persona', sceneCatalogVersion), /INVALID_TOOL_CATALOG/);
 });

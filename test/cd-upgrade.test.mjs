@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {setup,world,tool,data,result} from './ab-fixture.mjs';
-import {previewTownUpgrade} from '../src/town-upgrade.mjs';
-import {currentPolicy,townTools,lifeCatalogVersion} from '../src/tool-catalog.mjs';
+import {setup,world,tool,data,result,sdk} from './ab-fixture.mjs';
+import {previewTownUpgrade,migrateChatThreadState,previewChatUpgrade,applyChatUpgrade} from '../src/town-upgrade.mjs';
+import {currentPolicy,townTools,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion} from '../src/tool-catalog.mjs';
 
 async function legacy(t,solo=false) {
   const original=structuredClone(world);
@@ -171,4 +171,150 @@ test('M2/M3 · second explicit grant carries same-room memory, bookmark and slee
   f.wait(600);await f.pulse(false);
   assert.equal(f.one("SELECT count(*) n FROM mat_activities WHERE status='completed'").n,2);
   assert.equal((await f.chat('other',lookup)).status,'unknown');
+});
+
+test('R11-12 · chat_thread_state backfill and previewChatUpgrade are forward-compatible and idempotent', async t => {
+  const f = setup(t);
+  const readerRoom = (await f.add('reader')).people[0].session;
+  await f.add('other');
+  await f.say('public', '存量公开消息', 'reader');
+  await f.pulse(false);
+  await f.say(readerRoom, '存量私聊');
+  await f.pulse(false);
+  // Simulate pre-M1 archive state without chat_thread_state rows
+  f.db.exec('DELETE FROM chat_thread_state');
+
+  const runMigrate = () => {
+    f.db.exec('BEGIN');
+    try {
+      const res = migrateChatThreadState(f.db, f.args.clock());
+      f.db.exec('COMMIT');
+      return res;
+    } catch (e) {
+      f.db.exec('ROLLBACK');
+      throw e;
+    }
+  };
+  const first = runMigrate();
+  assert.equal(first.inserted, 4);
+  assert.equal(first.total, 4);
+  const second = runMigrate();
+  assert.equal(second.inserted, 0);
+  assert.equal(second.total, 4);
+  const rows = f.db.prepare('SELECT * FROM chat_thread_state ORDER BY personaId, room').all();
+  assert.ok(rows.every(r => r.unreadCount === 0 && r.hasPendingMention === 0));
+  const pubRow = rows.find(r => r.personaId === 'reader' && r.room === 'public');
+  assert.ok(pubRow.lastReadSeq >= 1);
+
+  f.db.exec('BEGIN');
+  let plan;
+  try {
+    plan = previewChatUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', authorizeTools: true});
+    f.db.exec('ROLLBACK');
+  } catch (e) { f.db.exec('ROLLBACK'); throw e; }
+  assert.equal(plan.status, 'ready');
+  assert.equal(plan.actors.length, 2);
+  assert.ok(plan.actors.every(a => typeof a.previewDigest === 'string'));
+
+  f.db.exec('BEGIN');
+  try {
+    assert.throws(() => applyChatUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', approval: '0'.repeat(64)}), /STALE_UPGRADE/);
+    f.db.exec('ROLLBACK');
+  } catch (e) { f.db.exec('ROLLBACK'); throw e; }
+
+  // State-only forward upgrade commits idempotently via approval
+  f.db.exec('DELETE FROM chat_thread_state');
+  f.db.exec('BEGIN');
+  let statePlan;
+  try {
+    statePlan = previewChatUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', authorizeTools: false});
+    f.db.exec('ROLLBACK');
+  } catch (e) { f.db.exec('ROLLBACK'); throw e; }
+  f.db.exec('BEGIN');
+  try {
+    const applied1 = applyChatUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', approval: statePlan.approval, authorizeTools: false, ms: f.args.clock()});
+    assert.equal(applied1.status, 'applied');
+    const applied2 = applyChatUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', approval: statePlan.approval, authorizeTools: false, ms: f.args.clock()});
+    assert.equal(applied2.status, 'applied');
+    f.db.exec('COMMIT');
+  } catch (e) { f.db.exec('ROLLBACK'); throw e; }
+  assert.equal(f.one('SELECT count(*) n FROM chat_thread_state').n, 4);
+});
+
+test('R11-12b · full applyChatUpgrade({authorizeTools: true}) via openTown chatApproval upgrades ema-tools/3 -> ema-tools/4', async t => {
+  const f = setup(t, {bodyRule: 2, catalogVersion: sceneCatalogVersion});
+  const readerRoom = (await f.add('reader')).people[0].session;
+  await f.add('other');
+
+  await f.say('public', '海风真舒服', 'reader');
+  f.reply.push(() => sdk.assistantText('公聊收到'));
+  assert.equal(await f.pulse(false), 'completed');
+
+  f.wait(6);
+  await f.say(readerRoom, '私聊暗号：琥珀贝壳');
+  f.reply.push(
+    () => tool('notebook', {operation: 'create', kind: 'diary', title: '升级前日记', text: '旧日记正文', audience: 'self'}),
+    () => sdk.assistantText('记住琥珀贝壳啦'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(f.one('SELECT count(*) n FROM town_notes').n, 1);
+
+  const preview = (opts = {}) => {
+    f.db.exec('BEGIN');
+    try { return previewChatUpgrade({...f.args, db: f.db, worldInstanceId: 'seaside-town-1', authorizeTools: true, ...opts}); }
+    finally { f.db.exec('ROLLBACK'); }
+  };
+  const plan = preview();
+  assert.equal(plan.status, 'ready');
+  assert.equal(plan.actors.length, 2);
+  assert.ok(plan.actors.every(a => typeof a.previewDigest === 'string'));
+
+  // Stale approval fails closed
+  f.args.chatApproval = '0'.repeat(64);
+  await assert.rejects(f.restart(), /STALE_UPGRADE/);
+
+  // Apply real chatApproval and verify idempotent restarts
+  f.args.chatApproval = plan.approval;
+  await f.restart();
+  await f.restart();
+  assert.equal(preview().status, 'applied');
+  for (const person of f.db.prepare('SELECT * FROM people ORDER BY personaId').all()) {
+    assert.equal(currentPolicy(person).catalogVersion, chatCatalogVersion);
+    assert.equal(person.permissionVersion, 2);
+    assert.equal(person.runtimeGeneration, 2);
+  }
+  assert.equal(f.one('SELECT count(*) n FROM town_notes').n, 1);
+  assert.equal(f.one(`SELECT count(*) n FROM town_messages WHERE room=?`, readerRoom).n, 2);
+  assert.equal(f.one(`SELECT count(*) n FROM town_messages WHERE room='public'`).n, 2);
+
+  // Old memories remain recallable after permissionVersion bump (private isolated from other)
+  f.wait(6);
+  await f.say(readerRoom, '测试升级后工具与记忆');
+  f.reply.push(
+    i => {
+      assert.ok(i.tools.some(x => x.name === 'readChat'));
+      assert.ok(i.tools.some(x => x.name === 'sendChat'));
+      assert.ok(i.tools.find(x => x.name === 'readRoom').parameters.properties.limit);
+      return tool('readChat', {limit: 10});
+    },
+    () => tool('recall', {query: '琥珀贝壳'}),
+    () => tool('sendChat', {room: readerRoom, text: 'v4升级完成且工具立即可用'}),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  const readOut = result(f.requests.at(-3));
+  assert.equal(readOut.status, 'history');
+  assert.ok(readOut.entries.some(e => e.text === '私聊暗号：琥珀贝壳'));
+  const recallOut = result(f.requests.at(-2));
+  assert.equal(recallOut.status, 'recalled');
+  const hist = await f.call('history', {room: readerRoom, before: 0});
+  assert.equal(hist.messages.at(-2).feedback.reply, 'delivered');
+
+  // Other persona cannot recall reader's private message
+  const otherRoom = f.one(`SELECT session FROM town_people WHERE id='other'`).session;
+  f.wait(6);
+  await f.say(otherRoom, '检查隐私隔离');
+  f.reply.push(() => tool('readChat', {}), () => tool('recall', {query: '琥珀贝壳'}), () => tool('sendChat', {room: otherRoom, text: '不知道'}), () => sdk.assistantText(''));
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(result(f.requests.at(-2)).status, 'unknown');
 });

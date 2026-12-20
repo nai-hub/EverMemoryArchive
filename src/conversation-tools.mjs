@@ -38,3 +38,30 @@ export const tools={
     audienceRef:ref,contentRef:ref,purpose:{enum:['moments','qq']}}),
 };
 export {kinds,progress,idleKinds};
+
+const seq = {type:"integer",minimum:1,maximum:999999999};
+const chatLimit = {type:"integer",minimum:1,maximum:32};
+export const readChat = schema(
+  "readChat",
+  "查看当前或已授权私聊会话的消息流水。省略 room 时默认查看当前私聊会话。推进已读游标并打开专注窗口，消息是历史记录，不保证物理现场现状。",
+  {room:ref, beforeSeq:seq, limit:chatLimit},
+  [],
+);
+export const sendChat = schema(
+  "sendChat",
+  "向已授权的公开聊天室或当前私聊会话发送一条聊天消息（room 传 public 或私聊会话 ID）。可选 mention 指定公开聊天室提醒对象，可选 replyToSeq 回复指定消息序号。正文不得包含工具协议标记。",
+  {
+    room:ref,
+    text:{type:"string",minLength:1,maxLength:1024},
+    mention:ref,
+    replyToSeq:seq,
+  },
+  ["room","text"],
+);
+export const readRoomV4 = schema(
+  "readRoom",
+  "查看本世界公开聊天室的历史，包含用户及所有成员的合法发言。支持 page（0 最新）或 beforeSeq/limit 翻页，推进已读游标并打开公开聊天室专注窗口。消息是转述，不是亲历。",
+  {page, beforeSeq:seq, limit:chatLimit},
+  [],
+);
+export const chatTools = {readChat, sendChat, readRoom: readRoomV4};

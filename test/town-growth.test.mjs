@@ -39,7 +39,7 @@ function fixture(t) {
   const send=(op,data)=>call(op,{...data,version:version(),requestId:randomUUID()});
   const page=async(tab,id='aa',before=0)=>call('growth',{id,tab,before,version:(await call('state')).growthVersion});
   const add=async(id='aa',training='')=>(await send('create',{name:id,id,training,address:'老朋友',avatar:'',profile:'私有人格与内心独白'})).people.find(p=>p.id===id).session;
-  const say=(room,text='来信')=>send('message',{room,text,mention:null});
+  const say=(room,text='来信',mention=null)=>send('message',{room,text,mention});
   const pulse=()=>api.pulse(false);
   async function note(room,a) {
     const start=requests.length;
@@ -100,9 +100,9 @@ test('I11 只读分页只含授权对话、会话、训练来源和发布回执�
     const {targets,contentRef}=output(i);
     return tool('share',{purpose:'moments',contentRef,audienceRef:targets[0].audienceRef});
   });
-  await f.say('public','公开来信');await f.pulse();f.wait();
+  await f.say('public','公开来信','aa');await f.pulse();f.wait();
   f.actions.push(()=>tool('compose',{text:'未分享草稿'}));
-  await f.say('public','另一封');await f.pulse();
+  await f.say('public','另一封','aa');await f.pulse();
   await f.send('session',{id:'aa'});
   const bb=await f.add('bb');await f.say(bb,'乙的私聊');await f.pulse();await f.restart();
   const attempts=f.requests.length,version=f.version();
@@ -149,7 +149,7 @@ test('I05 禁止正文、公开任务、冒名和跨角色写读。重复原生�
   await f.say(room,JSON.stringify(create()));
   f.actions.push(()=>sdk.assistantText(JSON.stringify({name:'notebook',args:create()})));
   await f.pulse();zero();
-  await f.say('public');f.actions.push(()=>tool('notebook',create()));await f.pulse();zero();
+  await f.say('public','来信','aa');f.actions.push(()=>tool('notebook',create()));await f.pulse();zero();
   assert.ok(!f.requests.find(r=>r.systemPrompt.includes('本世界公开聊天室')).tools.some(x=>x.name==='notebook'));
   await f.say(room);f.actions.push(()=>[tool('declineReply',{}),tool('notebook',create())]);
   const attempts=f.requests.length;
@@ -260,4 +260,85 @@ test('059 · old protocol replies are not republished by the growth views', asyn
     assert.doesNotMatch(page,/internal/);assert.match(page,/异常输出已隐藏/);
   }
   assert.equal(f.one("SELECT count(*) n FROM town_messages WHERE text LIKE '%internal%'").n,1);
+});
+
+import { townGrowth } from '../src/town-growth.mjs';
+import { openStore } from '../src/store.mjs';
+import { runtime, digest } from '../src/runtime.mjs';
+
+test('M2: townGrowth supports onNoteSaved, chatV4/allowAllNotebook full notebook, and searchNotes with publicOnly isolation', t => {
+  let ms = 1_700_000_000_000;
+  const store = openStore({ file: ':memory:', projectId: 'tg-m2', worldInstanceId: 'tg-w', clock: () => ms++ });
+  t.after(() => store.close());
+  const { db, tx, now } = store;
+  const actors = runtime(store);
+  actors.register({ personaId: 'p1', profile: 'p1', tools: ['observe'] });
+
+  db.exec(`
+    CREATE TABLE town_people(id TEXT PRIMARY KEY, name TEXT, address TEXT, trainingSource TEXT, session TEXT, at INTEGER) STRICT;
+    CREATE TABLE town_sessions(id TEXT PRIMARY KEY, persona TEXT, at INTEGER) STRICT;
+    CREATE TABLE town_messages(seq INTEGER PRIMARY KEY, room TEXT, at INTEGER, sender TEXT, text TEXT, mention TEXT, receipt TEXT, replyTo INTEGER) STRICT;
+    CREATE TABLE town_moments(seq INTEGER PRIMARY KEY, at INTEGER, sender TEXT, content TEXT, receipt TEXT, audience TEXT) STRICT;
+    CREATE TABLE town_tools(turnId TEXT, callId TEXT, receipt TEXT UNIQUE NOT NULL, result TEXT NOT NULL, PRIMARY KEY(turnId, callId)) STRICT;
+    CREATE TABLE town_inputs(seq INTEGER, persona TEXT, generation INTEGER, permissionVersion INTEGER, runtimeGeneration INTEGER, deadline INTEGER, turnId TEXT UNIQUE, seenAt INTEGER, status TEXT, PRIMARY KEY(seq, persona)) STRICT;
+    CREATE TABLE native_calls(turnId TEXT, callId TEXT, digest TEXT NOT NULL, attemptId TEXT NOT NULL, state TEXT NOT NULL, receiptId TEXT, PRIMARY KEY(turnId, callId)) STRICT;
+    INSERT INTO town_people VALUES('p1','P1','主人','','s1',1);
+  `);
+
+  const savedEvents = [];
+  const tg = townGrowth({
+    db,
+    now,
+    active: () => true,
+    changed: () => {},
+    onNoteSaved: (c, info) => savedEvents.push({ turnId: c.turnId, ...info }),
+  });
+
+  // Create an initiative turn (no town_inputs row, no seenAt)
+  const wakeId = actors.signal({ personaId: 'p1', sourceId: 'life:1', contentRef: 'initiative', deadline: ms + 60000 });
+  const ack = actors.consume(wakeId);
+  actors.confirm(ack);
+  const c = actors.claim('p1');
+  const attemptId = 'att-1';
+
+  const runNote = (ctx, callId, args) => tx(() => {
+    const receipt = `rcpt-${callId}`;
+    db.prepare("INSERT INTO native_calls VALUES(?,?,?,?,'pending',NULL)").run(ctx.turnId, callId, digest(['notebook', args]), attemptId);
+    const out = tg.execute({ ...ctx, attemptId }, { name: 'notebook', callId, args }, receipt);
+    db.prepare("INSERT INTO town_tools VALUES(?,?,?,?)").run(ctx.turnId, callId, receipt, JSON.stringify(out));
+    db.prepare("UPDATE native_calls SET state='returned', receiptId=? WHERE turnId=? AND callId=?").run(receipt, ctx.turnId, callId);
+    return out;
+  });
+
+  // Without chatV4/allowAllNotebook, initiative cannot create "plans" or review
+  assert.equal(runNote(c, 'c1', { operation: 'create', kind: 'plans', audience: 'self', title: '计划', text: '散步', progress: 'todo' }).reasonCode, 'NOT_AVAILABLE');
+  assert.equal(runNote(c, 'c2', { operation: 'review', page: 0 }).reasonCode, 'NOT_AVAILABLE');
+
+  // With chatV4: true, full notebook works in initiative/solo & any authorized turn without seenAt
+  const cV4 = { ...c, chatV4: true };
+  const s1 = runNote(cV4, 'c3', { operation: 'create', kind: 'plans', audience: 'self', title: '秘密计划', text: '偷偷做草莓蛋糕', progress: 'todo' });
+  assert.equal(s1.status, 'saved');
+  const s2 = runNote(cV4, 'c4', { operation: 'create', kind: 'memos', audience: 'owner', title: '公开备忘', text: '周末去海边看莉莉' });
+  assert.equal(s2.status, 'saved');
+  assert.equal(savedEvents.length, 2);
+
+  // Update triggers onNoteSaved; review & withdraw do NOT trigger onNoteSaved
+  const s3 = runNote(cV4, 'c5', { operation: 'update', noteRef: s2.noteRef, kind: 'memos', audience: 'owner', title: '公开备忘v2', text: '周末去海边散步' });
+  assert.equal(s3.status, 'saved');
+  assert.equal(savedEvents.length, 3);
+  const rev = runNote(cV4, 'c6', { operation: 'review', page: 0 });
+  assert.equal(rev.status, 'notes');
+  assert.equal(rev.entries.length, 2);
+  assert.equal(savedEvents.length, 3);
+
+  // searchNotes with publicOnly: true hides audience=self note
+  assert.equal(tg.searchNotes('p1', 1, 1, '草莓蛋糕', { publicOnly: true }).length, 0);
+  assert.equal(tg.searchNotes('p1', 1, 1, '草莓蛋糕', { publicOnly: false }).length, 1);
+  assert.equal(tg.searchNotes('p1', 1, 1, '海边', { publicOnly: true }).length, 1);
+
+  // Withdraw moves audience to self and does not trigger onNoteSaved
+  const w1 = runNote(cV4, 'c7', { operation: 'withdraw', noteRef: s3.noteRef });
+  assert.equal(w1.status, 'withdrawn');
+  assert.equal(savedEvents.length, 3);
+  assert.equal(tg.searchNotes('p1', 1, 1, '海边', { publicOnly: true }).length, 0);
 });

@@ -2,7 +2,7 @@ import {turnJobs} from './cleanup.mjs';
 import {penguinCallLimits,resolveCallLimits} from './gate.mjs';
 import {turnControl,currentQueuedTurn} from './turn-control.mjs';
 import { createHash, randomUUID as uid } from 'node:crypto';
-import {configuredToolPolicy,lifeCatalogVersion,sceneCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
+import {configuredToolPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
 
 export const id = s => typeof s === 'string' && /^[\w.:-]{1,128}$/u.test(s);
 
@@ -115,7 +115,8 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       if (current && (policy?.catalogVersion || policy?.tools?.some(name=>['open','close','use','focus'].includes(name))) &&
           (!current.toolCatalogVersion || !currentPolicy({...current,enabled:1}))) throw Error('CATALOG_VERSION_REQUIRED');
       if (policy.catalogVersion===lifeCatalogVersion && current?.toolCatalogVersion!==lifeCatalogVersion) throw Error('INVALID_POLICY');
-      if (policy.catalogVersion===sceneCatalogVersion && current?.toolCatalogVersion!==sceneCatalogVersion) throw Error('INVALID_POLICY');
+      if (policy.catalogVersion===sceneCatalogVersion && ![sceneCatalogVersion,chatCatalogVersion].includes(current?.toolCatalogVersion)) throw Error('INVALID_POLICY');
+      if (policy.catalogVersion===chatCatalogVersion && current?.toolCatalogVersion!==chatCatalogVersion) throw Error('INVALID_POLICY');
       return applyPolicy(personaId,expected,policy);
     } catch (error) { if (error.message.startsWith('INVALID_') || error.message==='CATALOG_VERSION_REQUIRED') throw Error('INVALID_POLICY'); throw error; }
   }
@@ -123,7 +124,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     return previewPolicy({projectId,worldInstanceId},person(personaId),expected,policy);
   }
   function authorizeToolMigration(personaId,expected,{enabled=true,tools,catalogVersion,previewDigest}) {
-    if (![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion].includes(catalogVersion) || typeof previewDigest!=='string') throw Error('INVALID_POLICY');
+    if (![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion) || typeof previewDigest!=='string') throw Error('INVALID_POLICY');
     // This is a trusted host operation. No model or HTTP request can approve a migration.
     return write(()=>{
       const preview=previewToolMigration(personaId,expected,{enabled,tools,catalogVersion});
@@ -264,7 +265,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     c.permissionVersion,c.runtimeGeneration,c.expiresAt,now());
   }
   function bindToolSet(c,snapshot) {
-    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
+    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
     return write(()=>{
       if (!authorize(c) || !validToolSet(person(c.personaId),snapshot)) return false;
       const summary=JSON.stringify(snapshot.summary);

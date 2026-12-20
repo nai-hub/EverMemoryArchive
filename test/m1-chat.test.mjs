@@ -255,6 +255,7 @@ test('M1.1 rootAttempts 6 vs 12 isolation · two public recipients and due remin
     const f=setup(t,{callLimits:{...penguinCallLimits,rootAttempts}});
     await f.add('reader');
     await f.add('peer');
+    f.db.prepare("UPDATE chat_thread_state SET focusUntilMs=? WHERE room='public'").run(f.args.clock()+120000);
     await f.say('public','大家看看周围');
     f.reply.push(...Array.from({length:5},(_,k)=>()=>tool('observe',{},`r1-${k+1}`)),()=>sdk.assistantText('我是第一位。'));
     const firstOutcome=await f.pulse(false);

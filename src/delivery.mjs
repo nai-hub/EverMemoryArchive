@@ -1,5 +1,5 @@
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
-import {digest} from './runtime.mjs';
+import {digest,sessionKey} from './runtime.mjs';
 import {scheduleIndex} from './plan-schedule.mjs';
 import { randomUUID as uid } from 'node:crypto';
 
@@ -52,6 +52,16 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
   const where = 'eventId=? AND consumerId=? AND recipientRef=? AND purpose=?';
   const isPublicEnv = e => (e.type === 'environment.applied' || e.type === 'environment.expired') &&
     e.visibilityRef === 'public' && e.personaId == null;
+  const isPublicRoomSession = (sessionId, bindingVersion) =>
+    typeof sessionId === 'string' && sessionId.length > 0 &&
+    Number.isSafeInteger(bindingVersion) && bindingVersion > 0 &&
+    sessionId === sessionKey({
+      channelPluginId: 'ema-town', accountRef: 'local', ownerId: 'owner',
+      scope: 'public', senderRef: 'owner', externalConversationRef: 'public',
+      audienceRef: 'members', bindingVersion,
+    });
+  const isPublicRoomEvent = e => e.publicRoom === true && e.type === 'message.received' &&
+    e.turnId === '' && isPublicRoomSession(e.sessionId, e.bindingVersion);
   const isWorldShared = e => e.worldShared === true &&
     (['social.spoken', 'invitation.changed'].includes(e.type) ||
       (['activity.started', 'activity.ended'].includes(e.type) && e.visible?.action === 'joint'));
@@ -67,7 +77,8 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     const binding = isWorldShared(e)
       ? (scoped ? { sessionId: '', bindingVersion: 0 } : null)
       : (scoped ?? (isPublicEnv(e) && e.sessionId == null && e.bindingVersion == null
-        ? { sessionId: '', bindingVersion: 0 } : null));
+        ? { sessionId: '', bindingVersion: 0 }
+        : (isPublicRoomEvent(e) ? { sessionId: e.sessionId, bindingVersion: e.bindingVersion } : null)));
     if (!binding) throw Error('MISSING_SCOPE');
     if(db.prepare('INSERT INTO fact_scope VALUES(?,?,?)').run(e.eventId,binding.sessionId??'',binding.bindingVersion??0).changes!==1) throw Error('MISSING_SCOPE');
     for (const v of views) {
@@ -161,10 +172,12 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       const source=scopeOf?.(row.turnId);
       const envPublic=!source && ['environment.applied','environment.expired'].includes(row.kind) &&
         binding?.sessionId==='' && binding?.bindingVersion===0;
+      const roomPublic=!source && row.kind==='message.received' && row.turnId==='' &&
+        isPublicRoomSession(binding?.sessionId, binding?.bindingVersion);
       const worldShared = !!source && binding?.sessionId === '' && binding?.bindingVersion === 0 &&
         (['social.spoken', 'invitation.changed'].includes(row.kind) ||
           (['activity.started', 'activity.ended'].includes(row.kind) && JSON.parse(row.payload)?.action === 'joint'));
-      if (!binding || (scopeOf && !envPublic && !worldShared && (!source || (source.sessionId??'')!==binding.sessionId ||
+      if (!binding || (scopeOf && !envPublic && !roomPublic && !worldShared && (!source || (source.sessionId??'')!==binding.sessionId ||
           (source.bindingVersion??0)!==binding.bindingVersion))) {
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;

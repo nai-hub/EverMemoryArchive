@@ -1,16 +1,44 @@
 import {randomUUID} from 'node:crypto';
 import {sessionKey,digest,id,containsToolProtocol} from './runtime.mjs';
 import {requireThat,exact,text} from './town-identity.mjs';
-import {tools,idleNotebook} from './conversation-tools.mjs';
+import {tools,idleNotebook,chatTools} from './conversation-tools.mjs';
 import {townGrowth,validNote} from './town-growth.mjs';
 import {publicFloorObjects} from './object-rules.mjs';
-import {toolHandler} from './tool-catalog.mjs';
+import {toolHandler,currentPolicy,chatCatalogVersion} from './tool-catalog.mjs';
 import {penguinCallLimits} from './gate.mjs';
 
 const seconds=t=>Math.floor(t/1000);
+const optionalInt=(v,min,max)=>Number.isSafeInteger(v) && v>=min && v<=max;
 const valid=(name,a)=>{
   if (name==='notebook') return validNote(a);
-  if (name==='readRoom'||name==='readMoments') return exact(a,['page']) && Number.isSafeInteger(a.page) && a.page>=0 && a.page<=99999;
+  if (name==='readRoom') {
+    if (!a || Object.getPrototypeOf(a)!==Object.prototype) return false;
+    const keys=Object.keys(a);
+    if (keys.some(k=>!['page','beforeSeq','limit'].includes(k)) || new Set(keys).size!==keys.length) return false;
+    if (Object.hasOwn(a,'page') && !optionalInt(a.page,0,99999)) return false;
+    if (Object.hasOwn(a,'beforeSeq') && !optionalInt(a.beforeSeq,1,999999999)) return false;
+    if (Object.hasOwn(a,'limit') && !optionalInt(a.limit,1,32)) return false;
+    return true;
+  }
+  if (name==='readChat') {
+    if (!a || Object.getPrototypeOf(a)!==Object.prototype) return false;
+    const keys=Object.keys(a);
+    if (keys.some(k=>!['room','beforeSeq','limit'].includes(k)) || new Set(keys).size!==keys.length) return false;
+    if (Object.hasOwn(a,'room') && !id(a.room)) return false;
+    if (Object.hasOwn(a,'beforeSeq') && !optionalInt(a.beforeSeq,1,999999999)) return false;
+    if (Object.hasOwn(a,'limit') && !optionalInt(a.limit,1,32)) return false;
+    return true;
+  }
+  if (name==='sendChat') {
+    if (!a || Object.getPrototypeOf(a)!==Object.prototype) return false;
+    const keys=Object.keys(a);
+    if (!Object.hasOwn(a,'room') || !Object.hasOwn(a,'text') || keys.some(k=>!['room','text','mention','replyToSeq'].includes(k))) return false;
+    if (!id(a.room) || !text(a.text,1024) || containsToolProtocol(a.text)) return false;
+    if (Object.hasOwn(a,'mention') && !text(a.mention,128)) return false;
+    if (Object.hasOwn(a,'replyToSeq') && !optionalInt(a.replyToSeq,1,999999999)) return false;
+    return true;
+  }
+  if (name==='readMoments') return exact(a,['page']) && Number.isSafeInteger(a.page) && a.page>=0 && a.page<=99999;
   if (name==='declineReply'||name==='browseFeed') return exact(a,[]);
   if (name==='compose') return (exact(a,['text']) || exact(a,['text','illustration']) && ['sea','garden'].includes(a.illustration)) && text(a.text,256) && !containsToolProtocol(a.text);
   return name==='share' && exact(a,['audienceRef','contentRef','purpose']) && id(a.contentRef) && id(a.audienceRef) && ['moments','qq'].includes(a.purpose);
@@ -19,12 +47,49 @@ const unavailable=()=>({status:'rejected',reasonCode:'NOT_AVAILABLE'});
 const route=(room,bindingVersion)=>({channelPluginId:'ema-town',accountRef:'local',ownerId:'owner',scope:room==='public'?'public':'private',
   senderRef:'owner',externalConversationRef:room,audienceRef:room==='public'?'members':'owner',bindingVersion});
 
+export const FOCUS_WINDOW_MS = 120_000;
+
+export function backfillChatThreadState(db, ms = Date.now()) {
+  const one = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+  db.exec(`CREATE TABLE IF NOT EXISTS chat_thread_state(
+      personaId TEXT NOT NULL REFERENCES town_people(id),
+      room TEXT NOT NULL,
+      lastReadSeq INTEGER NOT NULL DEFAULT 0,
+      unreadCount INTEGER NOT NULL DEFAULT 0,
+      hasPendingMention INTEGER NOT NULL DEFAULT 0,
+      lastMentionSeq INTEGER NOT NULL DEFAULT 0,
+      focusUntilMs INTEGER NOT NULL DEFAULT 0,
+      focusTurnId TEXT,
+      updatedAt INTEGER NOT NULL,
+      PRIMARY KEY(personaId, room)) STRICT`);
+  const people = all(`SELECT id, session FROM town_people ORDER BY rowid`);
+  const maxPublic = one(`SELECT coalesce(max(seq),0) s FROM town_messages WHERE room='public'`).s;
+  let inserted = 0;
+  for (const p of people) {
+    const readPublic = one(`SELECT coalesce(max(r.seq),0) s FROM town_readings r JOIN turns t USING(turnId)
+      JOIN town_messages m USING(seq) WHERE t.personaId=? AND m.room='public'`, p.id).s;
+    inserted += run(`INSERT OR IGNORE INTO chat_thread_state(personaId,room,lastReadSeq,unreadCount,hasPendingMention,lastMentionSeq,focusUntilMs,focusTurnId,updatedAt)
+      VALUES(?, 'public', ?, 0, 0, 0, 0, NULL, ?)`, p.id, Math.max(maxPublic, readPublic), ms).changes;
+    if (p.session) {
+      const maxDm = one(`SELECT coalesce(max(seq),0) s FROM town_messages WHERE room=?`, p.session).s;
+      const readDm = one(`SELECT coalesce(max(r.seq),0) s FROM town_readings r JOIN turns t USING(turnId)
+        JOIN town_messages m USING(seq) WHERE t.personaId=? AND m.room=?`, p.id, p.session).s;
+      inserted += run(`INSERT OR IGNORE INTO chat_thread_state(personaId,room,lastReadSeq,unreadCount,hasPendingMention,lastMentionSeq,focusUntilMs,focusTurnId,updatedAt)
+        VALUES(?, ?, ?, 0, 0, 0, 0, NULL, ?)`, p.id, p.session, Math.max(maxDm, readDm), ms).changes;
+    }
+  }
+  const total = one(`SELECT count(*) n FROM chat_thread_state`).n;
+  return { inserted, total };
+}
+
 export function roomMemoryKey(room,version) {
   if (!room) throw Error('INVALID_ROOM');
   return digest([sessionKey(route(room,version)),version]);
 }
 
-export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,cleanup,identity,channels,active,available,changed,callLimits=penguinCallLimits}) {
+export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,identity,channels,active,available,changed,cleanup,growth,onChatCommitted,focusWindowMs=FOCUS_WINDOW_MS,callLimits=penguinCallLimits}) {
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   // Hide legacy role output before pagination and before building model context.
   // No migration: user messages and the original stored evidence stay untouched.
@@ -46,7 +111,20 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
       author TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,art TEXT,targets TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS town_moments(seq INTEGER PRIMARY KEY,at INTEGER NOT NULL,sender TEXT NOT NULL,
       content TEXT UNIQUE REFERENCES town_drafts,receipt TEXT UNIQUE NOT NULL, audience TEXT NOT NULL) STRICT;
-    CREATE TABLE IF NOT EXISTS town_rate(persona TEXT PRIMARY KEY,nextAt INTEGER NOT NULL) STRICT;`);
+    CREATE TABLE IF NOT EXISTS town_rate(persona TEXT PRIMARY KEY,nextAt INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS chat_thread_state(
+      personaId TEXT NOT NULL REFERENCES town_people(id),
+      room TEXT NOT NULL,
+      lastReadSeq INTEGER NOT NULL DEFAULT 0,
+      unreadCount INTEGER NOT NULL DEFAULT 0,
+      hasPendingMention INTEGER NOT NULL DEFAULT 0,
+      lastMentionSeq INTEGER NOT NULL DEFAULT 0,
+      focusUntilMs INTEGER NOT NULL DEFAULT 0,
+      focusTurnId TEXT,
+      updatedAt INTEGER NOT NULL,
+      PRIMARY KEY(personaId, room)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS chat_thread_mention ON chat_thread_state(personaId, hasPendingMention, room);`);
   // Reject a conflicting partial installation inside the host boot transaction.
   for (const [name,ddl] of [
     ['town_action_views',`CREATE TABLE town_action_views(receipt TEXT PRIMARY KEY REFERENCES world_calls(receipt_id),
@@ -57,11 +135,45 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
     if (!existing) db.exec(ddl);
     else if (existing.sql!==ddl) throw Error('UNKNOWN_ACTION_VIEW_SCHEMA');
   }
-  const archive=townGrowth({db,now,active,changed});
+  const resolveArchive=(()=>{
+    if (typeof growth==='function') return growth;
+    const g=growth??townGrowth({db,now,active,changed});
+    return ()=>g;
+  })();
   const list=()=>all(`SELECT t.id,t.version,p.permissionVersion,p.runtimeGeneration FROM town_people t JOIN people p ON p.personaId=t.id WHERE p.enabled=1 ORDER BY t.rowid`);
-  const source=turn=>one(`SELECT i.*,m.room,m.text,m.mention,m.at FROM town_inputs i JOIN town_messages m USING(seq) WHERE turnId=?`,turn);
+  const source=turn=>one(`SELECT i.*,m.room,m.sender,m.text,m.mention,m.at FROM town_inputs i JOIN town_messages m USING(seq) WHERE turnId=?`,turn);
   const sourceOk=(c,r)=>!!r && r.persona===c.personaId && r.permissionVersion===c.permissionVersion && r.runtimeGeneration===c.runtimeGeneration && r.permissionVersion===c.bindingVersion && r.generation===identity.person(c.personaId)?.version &&
     sessionKey(route(r.room,r.permissionVersion))===c.sessionId && c.contentRef===`letter:${r.seq}`;
+  const isChatV4=personaId=>currentPolicy(one('SELECT * FROM people WHERE personaId=?',personaId))?.catalogVersion===chatCatalogVersion;
+  const isSleeping=personaId=>!!one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep'",personaId);
+  const isBusy=personaId=>!!one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active'",personaId);
+  const inFocusWindow=(personaId,room,t=now())=>{
+    const row=one('SELECT focusUntilMs FROM chat_thread_state WHERE personaId=? AND room=?',personaId,room);
+    return !!row && row.focusUntilMs>t && !isBusy(personaId);
+  };
+  function clearFocus(personaId,t=now()) {
+    run('UPDATE chat_thread_state SET focusUntilMs=0,focusTurnId=NULL,updatedAt=? WHERE personaId=? AND focusUntilMs>0',t,personaId);
+  }
+  function ensureThread(personaId,room,initialReadSeq=0,t=now()) {
+    run(`INSERT OR IGNORE INTO chat_thread_state(personaId,room,lastReadSeq,unreadCount,hasPendingMention,lastMentionSeq,focusUntilMs,focusTurnId,updatedAt)
+      VALUES(?,?,?,?,0,0,0,NULL,?)`,personaId,room,initialReadSeq,0,t);
+  }
+  function initMember(personaId,at=now()) {
+    const maxSeq=one("SELECT coalesce(max(seq),0) s FROM town_messages WHERE room='public'").s;
+    ensureThread(personaId,'public',maxSeq,at);
+  }
+  function touchFocus(personaId,room,turnId,t=now()) {
+    const maxSeq=one('SELECT coalesce(max(seq),0) s FROM town_messages WHERE room=?',room).s;
+    ensureThread(personaId,room,maxSeq,t);
+    const focusUntilMs=isBusy(personaId)?0:t+focusWindowMs;
+    run('UPDATE chat_thread_state SET focusUntilMs=?,focusTurnId=?,updatedAt=? WHERE personaId=? AND room=?',
+      focusUntilMs,focusUntilMs?turnId:null,t,personaId,room);
+  }
+  function sleepDeadline(personaId,t) {
+    const sleepAct=one("SELECT due FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep' ORDER BY rowid DESC LIMIT 1",personaId);
+    const remMs=sleepAct?.due!=null?Math.max(0,(sleepAct.due-clock())*1000):0;
+    return t+remMs+600000;
+  }
   // I11 can describe only public, observable changes made during this private
   // exchange. An actor's self-only I08 payload never becomes a message.
   const actions=new Set(['open','close','move','read','sleep','rest','focus','startJoint']);
@@ -162,16 +274,26 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
     }
     if (!bySeq.size) return;
     const rows=all(`SELECT i.seq,i.turnId,
-      CASE WHEN i.status='pending' AND i.deadline<=max(?,(SELECT host_ms FROM ema_store)) THEN 'EXPIRED'
+      CASE WHEN i.status='pending' AND i.deadline<=max(?,(SELECT host_ms FROM ema_store))
+        AND NOT (EXISTS(SELECT 1 FROM mat_activities mat WHERE mat.personaId=i.persona AND mat.status='active' AND mat.action='sleep')
+          AND EXISTS(SELECT 1 FROM town_messages msg WHERE msg.seq=i.seq AND (msg.room!='public' OR msg.mention=i.persona)))
+        THEN 'EXPIRED'
+        WHEN i.status='silent' THEN 'silent'
         ELSE coalesce(t.state,i.status) END state,
-      i.seenAt IS NOT NULL AND r.seq IS NOT NULL seen,a.seq IS NOT NULL AND NOT town_protocol(a.text) answered,
-      i.status='TOOL_PROTOCOL_TEXT' OR town_protocol(a.text) blocked,
+      i.seenAt IS NOT NULL AND r.seq IS NOT NULL seen,
+      EXISTS(SELECT 1 FROM town_messages a WHERE a.sender=i.persona AND a.room=?
+        AND (a.replyTo=i.seq OR a.replyTo IS NULL)
+        AND (a.receipt=i.turnId OR EXISTS(SELECT 1 FROM town_tools tt WHERE tt.turnId=i.turnId AND tt.receipt=a.receipt))
+        AND NOT town_protocol(a.text)) answered,
+      i.status='TOOL_PROTOCOL_TEXT' OR EXISTS(SELECT 1 FROM town_messages a WHERE a.sender=i.persona AND a.room=?
+        AND (a.replyTo=i.seq OR a.replyTo IS NULL)
+        AND (a.receipt=i.turnId OR EXISTS(SELECT 1 FROM town_tools tt WHERE tt.turnId=i.turnId AND tt.receipt=a.receipt))
+        AND town_protocol(a.text)) blocked,
       EXISTS(SELECT 1 FROM town_tools d JOIN native_calls n USING(turnId,callId)
         WHERE d.turnId=i.turnId AND d.receipt=n.receiptId AND n.state='returned' AND n.digest=?
           AND json_extract(d.result,'$.status')='silent') declined
       FROM town_inputs i LEFT JOIN turns t USING(turnId) LEFT JOIN town_readings r USING(turnId,seq)
-      LEFT JOIN town_messages a ON a.replyTo=i.seq AND a.sender=i.persona AND a.receipt=i.turnId AND a.room=?
-      WHERE i.seq IN (SELECT value FROM json_each(?))`,clock(),digest(['declineReply',{}]),room,JSON.stringify([...bySeq.keys()]));
+      WHERE i.seq IN (SELECT value FROM json_each(?))`,clock(),room,room,digest(['declineReply',{}]),JSON.stringify([...bySeq.keys()]));
     for (const {seq,turnId,state,seen,answered,blocked,declined} of rows) {
       const m=bySeq.get(seq);
       const reply=blocked?'failed':answered?'delivered':state==='silent'?(declined?'declined':'silent'):
@@ -233,93 +355,214 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
     requireThat(b.mention===null || shared && recipients.some(p=>p.id===b.mention));
     const t=now();
     requireThat(one(`SELECT count(*) n FROM town_messages WHERE sender IS NULL AND at>?`,seconds(t)-60).n<30,'LIMIT');
+    const prevMaxSeq=one('SELECT coalesce(max(seq),0) s FROM town_messages WHERE room=?',b.room).s;
     const seq=run(`INSERT INTO town_messages(room,at,text,mention,receipt) VALUES(?,?,?,?,?)`,b.room,seconds(t),b.text,b.mention,b.requestId).lastInsertRowid;
-    if (shared) run(`UPDATE town_inputs SET status='COALESCED' WHERE rowid IN
-      (SELECT i.rowid FROM town_inputs i JOIN town_messages m USING(seq) WHERE m.room='public' AND i.status='pending' ORDER BY i.rowid LIMIT 32)`);
-    // A post stores one message and the eligible audience, not a model call per member.
+    // P07: update unread/mention state for all recipients; zero model calls for unmentioned public posts
+    // unless a member is actively in a non-sleeping/non-busy 'public' focusWindow.
     for (const p of recipients) {
-      run('INSERT INTO town_inputs VALUES(?,?,?,?,?,?,NULL,NULL,?)',seq,p.id,p.version,p.permissionVersion,p.runtimeGeneration,t+90000,available(p.id)?'pending':'CAPABILITY_UNAVAILABLE');
+      ensureThread(p.id,b.room,prevMaxSeq,t);
+      const isMentionOrDm=!shared || b.mention===p.id;
+      run(`UPDATE chat_thread_state SET unreadCount=unreadCount+1,
+        hasPendingMention=CASE WHEN ? THEN 1 ELSE hasPendingMention END,
+        lastMentionSeq=CASE WHEN ? THEN ? ELSE lastMentionSeq END,
+        updatedAt=? WHERE personaId=? AND room=?`,+isMentionOrDm,+isMentionOrDm,seq,t,p.id,b.room);
+      const focused=shared && inFocusWindow(p.id,'public',t);
+      if (isMentionOrDm || focused) {
+        const deadline=isMentionOrDm && isSleeping(p.id) ? sleepDeadline(p.id,t) : t+90000;
+        run('INSERT INTO town_inputs VALUES(?,?,?,?,?,?,NULL,NULL,?)',
+          seq,p.id,p.version,p.permissionVersion,p.runtimeGeneration,deadline,available(p.id)?'pending':'CAPABILITY_UNAVAILABLE');
+      }
     }
   }
   function expireInputs(t) {
+    // Sleeping recipients preserve pending DMs and @mentions across sleep.
+    run(`UPDATE town_inputs SET deadline=max(deadline,?+90000)
+      WHERE status='pending' AND deadline<=?+30000
+        AND EXISTS(SELECT 1 FROM mat_activities a WHERE a.personaId=town_inputs.persona AND a.status='active' AND a.action='sleep')
+        AND EXISTS(SELECT 1 FROM town_messages m WHERE m.seq=town_inputs.seq AND (m.room!='public' OR m.mention=town_inputs.persona))`,t,t);
     const inputs=(job,condition,params)=>cleanup(job,t,`SELECT CAST(rowid AS TEXT) source,rowid priority
       FROM town_inputs WHERE status='pending' AND ${condition}`,params,
       key=>run('UPDATE town_inputs SET status=? WHERE rowid=?',job,key));
-    inputs('EXPIRED','deadline<=?',[t]);
+    inputs('EXPIRED',`deadline<=? AND NOT (
+      EXISTS(SELECT 1 FROM mat_activities a WHERE a.personaId=town_inputs.persona AND a.status='active' AND a.action='sleep')
+      AND EXISTS(SELECT 1 FROM town_messages m WHERE m.seq=town_inputs.seq AND (m.room!='public' OR m.mention=town_inputs.persona))
+    )`,[t]);
     inputs('STALE_VERSION',`deadline>? AND NOT EXISTS(SELECT 1 FROM town_people t JOIN people p ON t.id=p.personaId
       WHERE t.id=town_inputs.persona AND p.enabled=1 AND t.version=town_inputs.generation
       AND p.permissionVersion=town_inputs.permissionVersion AND p.runtimeGeneration=town_inputs.runtimeGeneration)`,[t]);
   }
-  function offer(t) {
-    // A newer unread broadcast coalesces earlier stimuli; the archive remains intact.
-    const r=one(`SELECT i.*,m.room FROM town_inputs i JOIN town_messages m USING(seq)
-      JOIN town_people p ON p.id=i.persona AND p.version=i.generation
-      JOIN people u ON u.personaId=i.persona AND u.enabled=1 AND u.permissionVersion=i.permissionVersion AND u.runtimeGeneration=i.runtimeGeneration
-      LEFT JOIN town_rate a ON a.persona=i.persona
-      WHERE i.status='pending' AND i.deadline>? AND (m.room!='public' OR (i.seq=(SELECT max(seq) FROM town_messages WHERE room='public' AND sender IS NULL) AND coalesce(a.nextAt,0)<=? AND
-        NOT EXISTS(SELECT 1 FROM town_rate WHERE persona='*' AND nextAt>?)))
-      AND NOT EXISTS(SELECT 1 FROM turns WHERE personaId=i.persona AND state='running')
-      AND NOT EXISTS(SELECT 1 FROM mat_activities WHERE personaId=i.persona AND status='active' AND action='sleep')
-      ORDER BY m.room='public',CASE WHEN m.room='public' THEN coalesce(a.nextAt,0) ELSE i.seq END,i.seq,i.persona LIMIT 1`,t,t,t);
-    if (!r) return;
-    // Bind every recipient and all causal descendants to one I04 root before
-    // any turn can be claimed. The archive sequence is never sent to members.
-    const root=digest(['town-message',one('SELECT database_id FROM ema_store').database_id,r.seq]);
-    if (one('SELECT count(*) n FROM turns WHERE rootEventId=?',root).n>=callLimits.rootTasks) {
-      run("UPDATE town_inputs SET status='ROOT_LIMIT' WHERE seq=? AND status='pending'",r.seq);
+  function signalOffer(r,t) {
+    const dbId=one('SELECT database_id FROM ema_store').database_id;
+    let root=r.sender?one('SELECT t.rootEventId FROM town_tools d JOIN turns t USING(turnId) WHERE d.receipt=?',r.receipt)?.rootEventId:null;
+    root??=digest(['town-message',dbId,r.seq]);
+    const maxRoot=Math.min(callLimits.rootTasks,5);
+    if (one('SELECT count(*) n FROM turns WHERE rootEventId=?',root).n>=maxRoot) {
+      run("UPDATE town_inputs SET status='ROOT_LIMIT' WHERE seq=? AND persona=? AND status='pending'",r.seq,r.persona);
       return;
     }
     if (r.room==='public') {
       for (const [key,wait] of [[r.persona,15000],['*',5000]]) run('INSERT OR REPLACE INTO town_rate VALUES(?,?)',key,t+wait);
+      if (r.sender) run('INSERT OR REPLACE INTO town_rate VALUES(?,?)',`pair:${r.sender}:${r.persona}`,t+60000);
     }
+    const deadline=r.deadline>t?r.deadline:t+90000;
     const wake=core.signal({personaId:r.persona,sourceId:digest([r.seq,r.persona]),contentRef:`letter:${r.seq}`,
-      route:route(r.room,r.permissionVersion),deadline:r.deadline});
+      route:route(r.room,r.permissionVersion),deadline});
     // Do not turn a candidate notification into a memory of having read it.
     const turnId=core.incoming(wake);
-    turns.bindSource(turnId,root,r.deadline+510000);
+    turns.bindSource(turnId,root,deadline+510000);
     run("UPDATE town_inputs SET turnId=?,status='queued' WHERE seq=? AND persona=?",turnId,r.seq,r.persona);
-    // Fair attention slots are independent of mentions. Every member can
-    // still choose to read the archive. No automatic backfill of missed posts.
-    if (r.room==='public' && one('SELECT count(*) n FROM town_inputs WHERE seq=? AND turnId IS NOT NULL',r.seq).n>=callLimits.publicOffers) {
-      run("UPDATE town_inputs SET status='NOT_OFFERED' WHERE seq=? AND status='pending'",r.seq);
-    }
     return turnId;
+  }
+  function offer(t) {
+    const r=one(`SELECT i.*,m.room,m.sender,m.mention,m.receipt FROM town_inputs i JOIN town_messages m USING(seq)
+      JOIN town_people p ON p.id=i.persona AND p.version=i.generation
+      JOIN people u ON u.personaId=i.persona AND u.enabled=1 AND u.permissionVersion=i.permissionVersion AND u.runtimeGeneration=i.runtimeGeneration
+      LEFT JOIN town_rate a ON a.persona=i.persona
+      WHERE i.status='pending' AND i.deadline>?
+        AND (m.room!='public' OR (
+          (m.mention=i.persona OR EXISTS(SELECT 1 FROM chat_thread_state cs WHERE cs.personaId=i.persona AND cs.room='public' AND cs.focusUntilMs>?))
+          AND coalesce(a.nextAt,0)<=?
+          AND NOT EXISTS(SELECT 1 FROM town_rate WHERE persona='*' AND nextAt>?)
+          AND (m.sender IS NULL OR NOT EXISTS(SELECT 1 FROM town_rate WHERE persona=('pair:'||m.sender||':'||i.persona) AND nextAt>?))
+        ))
+        AND NOT EXISTS(SELECT 1 FROM turns WHERE personaId=i.persona AND state='running')
+        AND NOT EXISTS(SELECT 1 FROM mat_activities WHERE personaId=i.persona AND status='active' AND action='sleep')
+      ORDER BY m.room='public',(m.mention=i.persona) DESC,i.seq,i.persona LIMIT 1`,t,t,t,t,t);
+    if (!r) return;
+    return signalOffer(r,t);
+  }
+  function wakePendingMentions(t) {
+    const row=one(`SELECT cs.personaId persona,cs.room,m.seq,m.sender,m.receipt,p.version generation,
+        u.permissionVersion,u.runtimeGeneration
+      FROM chat_thread_state cs
+      JOIN town_messages m ON m.seq=cs.lastMentionSeq AND m.room=cs.room
+      JOIN town_people p ON p.id=cs.personaId
+      JOIN people u ON u.personaId=cs.personaId AND u.enabled=1
+      LEFT JOIN town_rate a ON a.persona=cs.personaId
+      WHERE cs.hasPendingMention=1 AND cs.lastMentionSeq>cs.lastReadSeq
+        AND (cs.room='public' OR cs.room=p.session)
+        AND NOT EXISTS(SELECT 1 FROM town_inputs i WHERE i.seq=m.seq AND i.persona=cs.personaId)
+        AND NOT EXISTS(SELECT 1 FROM turns WHERE personaId=cs.personaId AND state='running')
+        AND NOT EXISTS(SELECT 1 FROM mat_activities WHERE personaId=cs.personaId AND status='active' AND action='sleep')
+        AND (cs.room!='public' OR (
+          coalesce(a.nextAt,0)<=?
+          AND NOT EXISTS(SELECT 1 FROM town_rate WHERE persona='*' AND nextAt>?)
+          AND (m.sender IS NULL OR NOT EXISTS(SELECT 1 FROM town_rate WHERE persona=('pair:'||m.sender||':'||cs.personaId) AND nextAt>?))
+        ))
+      ORDER BY cs.room='public',m.seq,cs.personaId LIMIT 1`,t,t,t);
+    if (!row || !available(row.persona)) return;
+    const deadline=t+90000;
+    const existing=one('SELECT 1 FROM town_inputs WHERE seq=? AND persona=?',row.seq,row.persona);
+    if (existing) {
+      run("UPDATE town_inputs SET generation=?,permissionVersion=?,runtimeGeneration=?,deadline=?,turnId=NULL,seenAt=NULL,status='pending' WHERE seq=? AND persona=?",
+        row.generation,row.permissionVersion,row.runtimeGeneration,deadline,row.seq,row.persona);
+    } else {
+      run('INSERT INTO town_inputs VALUES(?,?,?,?,?,?,NULL,NULL,?)',
+        row.seq,row.persona,row.generation,row.permissionVersion,row.runtimeGeneration,deadline,'pending');
+    }
+    return signalOffer({...row,deadline},t);
   }
   function seen(c) {
     const r=source(c.turnId);
     if (!r || r.seenAt!==null) return;
     requireThat(sourceOk(c,r),'FORBIDDEN');
-    run('UPDATE town_inputs SET seenAt=? WHERE turnId=?',now(),c.turnId);
-    run('INSERT OR IGNORE INTO town_readings VALUES(?,?,?)',c.turnId,r.seq,now());
-    core.received(c,r.text);
+    const t=now();
+    run('UPDATE town_inputs SET seenAt=? WHERE turnId=?',t,c.turnId);
+    const focused=inFocusWindow(c.personaId,r.room,t);
+    if (!isChatV4(c.personaId) || focused) {
+      run('INSERT OR IGNORE INTO town_readings VALUES(?,?,?)',c.turnId,r.seq,t);
+      core.received(c,r.text);
+      if (focused) {
+        onChatCommitted?.({kind:'seen',room:r.room,seq:r.seq,sender:r.sender??null,text:r.text,mention:r.mention,personaId:c.personaId,turnId:c.turnId,at:t});
+      }
+    }
+  }
+  function commitOutgoing(room,sender,textBody,mention,receipt,replyTo,t) {
+    const prevMaxSeq=one('SELECT coalesce(max(seq),0) s FROM town_messages WHERE room=?',room).s;
+    const seq=run(`INSERT INTO town_messages(room,at,sender,text,mention,receipt,replyTo) VALUES(?,?,?,?,?,?,?)`,
+      room,seconds(t),sender,textBody,mention??null,receipt,replyTo??null).lastInsertRowid;
+    ensureThread(sender,room,prevMaxSeq,t);
+    run(`UPDATE chat_thread_state SET lastReadSeq=max(lastReadSeq,?),unreadCount=0,
+      hasPendingMention=CASE WHEN lastMentionSeq<=? THEN 0 ELSE hasPendingMention END,updatedAt=?
+      WHERE personaId=? AND room=?`,seq,seq,t,sender,room);
+    if (room==='public') {
+      for (const other of list()) if (other.id!==sender) {
+        ensureThread(other.id,'public',prevMaxSeq,t);
+        const isMentioned=mention===other.id;
+        run(`UPDATE chat_thread_state SET unreadCount=unreadCount+1,
+          hasPendingMention=CASE WHEN ? THEN 1 ELSE hasPendingMention END,
+          lastMentionSeq=CASE WHEN ? THEN ? ELSE lastMentionSeq END,
+          updatedAt=? WHERE personaId=? AND room='public'`,+isMentioned,+isMentioned,seq,t,other.id);
+      }
+    }
+    return seq;
   }
   function finish(c,result) {
     const r=source(c.turnId);
     if (!r) return;
     requireThat(sourceOk(c,r),'FORBIDDEN');
     const blocked=containsToolProtocol(result.reply);
-    requireThat(run('UPDATE town_inputs SET status=? WHERE turnId=?',blocked?'TOOL_PROTOCOL_TEXT':result.endReason??result.outcome,c.turnId).changes===1,'NEEDS_ATTENTION');
-    if (!blocked && result.outcome==='completed' && text(result.reply,8192) && r.seenAt!==null) {
-      requireThat(run('INSERT INTO town_messages(room,at,sender,text,receipt,replyTo) VALUES(?,?,?,?,?,?)',
-        r.room,seconds(now()),c.personaId,result.reply,c.turnId,r.seq).changes===1,'NEEDS_ATTENTION');
+    const t=now();
+    const v4=isChatV4(c.personaId);
+    const sentViaTool=v4 && !!one(`SELECT 1 FROM town_tools d JOIN native_calls n USING(turnId,callId)
+      WHERE d.turnId=? AND d.receipt=n.receiptId AND n.state='returned' AND json_extract(d.result,'$.status')='sent'`,c.turnId);
+    const readInTurn=v4 && !!one(`SELECT 1 FROM town_tools d WHERE d.turnId=? AND json_extract(d.result,'$.status')='history'`,c.turnId);
+    const focus=v4 ? one('SELECT focusUntilMs,focusTurnId FROM chat_thread_state WHERE personaId=? AND room=?',c.personaId,r.room) : null;
+    const priorFocus=!!focus && focus.focusUntilMs>t && focus.focusTurnId!==c.turnId && !isBusy(c.personaId);
+    const allowImplicit=!v4 || (!sentViaTool && !readInTurn && priorFocus);
+    const finalStatus=blocked?'TOOL_PROTOCOL_TEXT':(sentViaTool && result.outcome==='silent')?'completed':(v4 && !sentViaTool && !allowImplicit && result.outcome==='completed')?'silent':(result.endReason??result.outcome);
+    requireThat(run('UPDATE town_inputs SET status=? WHERE turnId=?',finalStatus,c.turnId).changes===1,'NEEDS_ATTENTION');
+    if (allowImplicit && !blocked && result.outcome==='completed' && text(result.reply,8192) && r.seenAt!==null) {
+      const seq=commitOutgoing(r.room,c.personaId,result.reply,null,c.turnId,r.seq,t);
+      if (v4) touchFocus(c.personaId,r.room,c.turnId,t);
+      onChatCommitted?.({kind:'send',room:r.room,seq,sender:c.personaId,text:result.reply,mention:null,turnId:c.turnId,at:t});
     }
   }
-  function messageView({sender,text,at,mention},room,reader) {
-    return {source:room==='public'?'publicRoom':'privateLetter',speaker:display(sender),at,
+  function messageView({seq,sender,text,at,mention},room,reader) {
+    return {...(seq!==undefined && {seq}),source:room==='public'?'publicRoom':'privateLetter',speaker:display(sender),at,
       assertion:sender===reader?'ownWords':'reportedOnly',text:text.slice(0,1000),...(mention && {to:display(mention)})};
   }
   function resolve(c) {
     const m=source(c.turnId),p=identity.must(c.personaId);
     requireThat(sourceOk(c,m),'FORBIDDEN');
-    // Previously unread public history is available through readRoom only.
-    const prior=all(`SELECT seq,at,text,sender,mention FROM town_messages m WHERE room=? AND seq<?
+    const focused=!isChatV4(p.id) || inFocusWindow(p.id,m.room,now());
+    const prior=focused?all(`SELECT seq,at,text,sender,mention FROM town_messages m WHERE room=? AND seq<?
       AND (m.sender IS NULL OR NOT town_protocol(m.text))
-      AND (m.room!='public' OR m.sender=? OR EXISTS(SELECT 1 FROM town_readings r JOIN turns t USING(turnId)
-        JOIN stimuli s USING(wakeId) WHERE r.seq=m.seq AND t.personaId=? AND s.permissionVersion=? AND s.runtimeGeneration=?))
-      ORDER BY seq DESC LIMIT 8`,m.room,m.seq,p.id,p.id,c.permissionVersion,c.runtimeGeneration)
-      .reverse().map(entry=>messageView(entry,m.room,p.id));
-    return {text:m.text,prior,background:false,thinking:p.thinking,scope:m.room==='public'?'public':'private',
+      ORDER BY seq DESC LIMIT 8`,m.room,m.seq)
+      .reverse().map(entry=>messageView(entry,m.room,p.id)):[];
+    const text=focused?m.text:(m.room==='public'?'你在公开聊天室收到了新的@提醒，请根据当前感知与忙碌程度决定是否使用 readRoom 查看。':'你的聊天软件收到了新的私聊提醒，请根据当前状态决定是否使用 readChat 查看。');
+    return {text,prior,background:false,thinking:p.thinking,scope:m.room==='public'?'public':'private',
       identity:{displayName:p.name,letterAt:m.at,...(m.room==='public'?{to:m.mention?display(m.mention):null,mentioned:m.mention===p.id}:{address:p.address})}};
+  }
+  function inboxSnapshot(c) {
+    if (!permitted(c)) return [];
+    const p=identity.person(c.personaId);
+    if (!p) return [];
+    const t=now(),busy=isBusy(c.personaId);
+    const rows=all(`SELECT room,lastReadSeq,unreadCount,hasPendingMention,lastMentionSeq,focusUntilMs,focusTurnId
+      FROM chat_thread_state WHERE personaId=? AND (room='public' OR room=?)
+      ORDER BY room!='public',updatedAt DESC`,c.personaId,p.session);
+    return rows.map(row=>{
+      const title=row.room==='public'?'公开聊天室':'私聊会话';
+      const inFocus=row.focusUntilMs>t && !busy;
+      let mentionPreview;
+      if (row.hasPendingMention && row.lastMentionSeq>0) {
+        const mm=one('SELECT sender FROM town_messages WHERE seq=? AND (sender IS NULL OR NOT town_protocol(text))',row.lastMentionSeq);
+        if (mm) mentionPreview=row.room==='public'?`${display(mm.sender)}在公开聊天室@了你`:`${display(mm.sender)}发来一条私聊消息`;
+      }
+      const recentMessages=inFocus?all(`SELECT seq,at,text,sender,mention FROM town_messages
+        WHERE room=? AND (sender IS NULL OR NOT town_protocol(text)) ORDER BY seq DESC LIMIT 8`,row.room)
+        .reverse().map(entry=>messageView(entry,row.room,c.personaId)):undefined;
+      return {
+        room:row.room,
+        title,
+        unreadCount:row.unreadCount,
+        hasPendingMention:Boolean(row.hasPendingMention),
+        ...(mentionPreview && {mentionPreview}),
+        inFocusWindow:inFocus,
+        ...(inFocus && {recentMessages}),
+      };
+    });
   }
   function permitted(c) {
     return active() && !!identity.person(c.personaId) && !!one('SELECT 1 FROM people WHERE personaId=? AND enabled=1 AND permissionVersion=? AND runtimeGeneration=?',c.personaId,c.permissionVersion,c.runtimeGeneration);
@@ -340,8 +583,42 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
     if (!permitted(c) || c.contentRef?.startsWith('life-change:')) return [];
     if (channels.owns(c.turnId)) return [tools.declineReply];
     const browse=!c.sessionId && c.contentRef!=='plan-due' && channels.view(c.personaId).some(v=>v.channel==='bilibili' && v.connected && v.browse!==false);
+    if (isChatV4(c.personaId)) {
+      return [
+        chatTools.readRoom,
+        chatTools.readChat,
+        chatTools.sendChat,
+        tools.notebook,
+        tools.readMoments,
+        ...(browse?[tools.browseFeed]:[]),
+        ...(c.sessionId?[tools.declineReply]:[]),
+        ...(destinations(c).length?[tools.compose,tools.share]:[]),
+      ];
+    }
     return [tools.readRoom,tools.readMoments,...(browse?[tools.browseFeed]:[]),...(c.sessionId?[tools.declineReply]:[]),
       ...(privateLetter(c)?[tools.notebook]:!c.sessionId && c.contentRef==='initiative'?[idleNotebook]:[]),...(destinations(c).length?[tools.compose,tools.share]:[])];
+  }
+  function readThread(c,targetRoom,args) {
+    const v4=isChatV4(c.personaId);
+    const limit=args.limit??(v4?12:6);
+    const offset=args.beforeSeq===undefined && Number.isSafeInteger(args.page)?args.page*limit:0;
+    const rows=args.beforeSeq!==undefined
+      ? all(`SELECT seq,at,text,sender,mention FROM town_messages WHERE room=? AND (sender IS NULL OR NOT town_protocol(text)) AND seq<? ORDER BY seq DESC LIMIT ?`,targetRoom,args.beforeSeq,limit)
+      : all(`SELECT seq,at,text,sender,mention FROM town_messages WHERE room=? AND (sender IS NULL OR NOT town_protocol(text)) ORDER BY seq DESC LIMIT ? OFFSET ?`,targetRoom,limit,offset);
+    const readAt=now();
+    for (const {seq} of rows) run('INSERT OR IGNORE INTO town_readings VALUES(?,?,?)',c.turnId,seq,readAt);
+    const ordered=rows.slice().reverse();
+    const maxSeq=ordered.length?ordered.at(-1).seq:0;
+    ensureThread(c.personaId,targetRoom,0,readAt);
+    const cur=one('SELECT lastReadSeq,hasPendingMention,lastMentionSeq FROM chat_thread_state WHERE personaId=? AND room=?',c.personaId,targetRoom);
+    const nextReadSeq=Math.max(cur.lastReadSeq,maxSeq);
+    const unread=one(`SELECT count(*) n FROM town_messages WHERE room=? AND seq>? AND (sender IS NULL OR NOT town_protocol(text)) AND coalesce(sender,'')!=?`,targetRoom,nextReadSeq,c.personaId).n;
+    const keepMention=cur.hasPendingMention && cur.lastMentionSeq>nextReadSeq?1:0;
+    const focusUntilMs=isBusy(c.personaId)?0:readAt+focusWindowMs;
+    run(`UPDATE chat_thread_state SET lastReadSeq=?,unreadCount=?,hasPendingMention=?,focusUntilMs=?,focusTurnId=?,updatedAt=? WHERE personaId=? AND room=?`,
+      nextReadSeq,unread,keepMention,focusUntilMs,focusUntilMs?c.turnId:null,readAt,c.personaId,targetRoom);
+    onChatCommitted?.({kind:'read',room:targetRoom,personaId:c.personaId,turnId:c.turnId,entries:ordered,at:readAt});
+    return {status:'history',room:targetRoom,readAt:seconds(readAt),entries:ordered.map(entry=>messageView(entry,targetRoom,c.personaId))};
   }
   function execute(c,{name,args,callId},external) {
     const receiptId=randomUUID();
@@ -357,7 +634,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
       if (!db.isTransaction) return null;
       db.exec('SAVEPOINT town_notebook');
       try {
-        const result=done(archive.execute(c,{name,args,callId},receiptId));
+        const result=done(resolveArchive().execute(c,{name,args,callId},receiptId));
         db.exec('RELEASE town_notebook');
         return result;
       } catch {
@@ -368,10 +645,55 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
     if (name==='browseFeed') return done(external??unavailable());
     if (name==='declineReply') return done({status:'silent'});
     if (name==='readRoom') {
-      const entries=all(`SELECT seq,at,text,sender,mention FROM town_messages WHERE room='public' AND (sender IS NULL OR NOT town_protocol(text)) ORDER BY seq DESC LIMIT 6 OFFSET ?`,args.page*6);
-      const readAt=now();
-      for (const {seq} of entries) run('INSERT OR IGNORE INTO town_readings VALUES(?,?,?)',c.turnId,seq,readAt);
-      return done({status:'history',readAt:seconds(readAt),entries:entries.reverse().map(entry=>messageView(entry,'public',c.personaId))});
+      if (!isChatV4(c.personaId) && !Number.isSafeInteger(args.page)) return done(unavailable());
+      return done(readThread(c,'public',args));
+    }
+    if (name==='readChat') {
+      const p=identity.person(c.personaId);
+      const targetRoom=args.room??p?.session;
+      if (!p || !targetRoom || targetRoom!==p.session) return done(unavailable());
+      return done(readThread(c,targetRoom,args));
+    }
+    if (name==='sendChat') {
+      if (!permitted(c) || containsToolProtocol(args.text)) return done(unavailable());
+      const p=identity.person(c.personaId);
+      const shared=args.room==='public';
+      if (!p || (!shared && args.room!==p.session)) return done(unavailable());
+      let mentionId=null;
+      if (args.mention!==undefined) {
+        if (!shared) return done(unavailable());
+        const target=list().find(x=>x.id===args.mention || identity.person(x.id)?.name===args.mention);
+        if (!target || target.id===c.personaId) return done(unavailable());
+        mentionId=target.id;
+      }
+      if (args.replyToSeq!==undefined) {
+        if (!one('SELECT 1 FROM town_messages WHERE seq=? AND room=?',args.replyToSeq,args.room)) return done(unavailable());
+        if (one('SELECT 1 FROM town_messages WHERE replyTo=? AND sender=?',args.replyToSeq,c.personaId)) return done(unavailable());
+      }
+      const t=now();
+      const seq=commitOutgoing(args.room,c.personaId,args.text,mentionId,receiptId,args.replyToSeq,t);
+      touchFocus(c.personaId,args.room,c.turnId,t);
+      if (shared && mentionId) {
+        const other=list().find(x=>x.id===mentionId);
+        if (other) {
+          const parentTurn=one('SELECT rootEventId,depth FROM turns WHERE turnId=?',c.turnId);
+          const dbId=one('SELECT database_id FROM ema_store').database_id;
+          const root=parentTurn?.rootEventId??digest(['town-message',dbId,seq]);
+          const underRoot=one('SELECT count(*) n FROM turns WHERE rootEventId=?',root).n<Math.min(callLimits.rootTasks,5);
+          const depthOk=!parentTurn || parentTurn.depth<callLimits.rootDepth;
+          const cooldownOk=(one('SELECT nextAt FROM town_rate WHERE persona=?',other.id)?.nextAt??0)<=t &&
+            (one("SELECT nextAt FROM town_rate WHERE persona='*'")?.nextAt??0)<=t &&
+            (one('SELECT nextAt FROM town_rate WHERE persona=?',`pair:${c.personaId}:${other.id}`)?.nextAt??0)<=t;
+          const sleeping=isSleeping(other.id);
+          if (underRoot && depthOk && (cooldownOk || sleeping)) {
+            const deadline=sleeping?sleepDeadline(other.id,t):t+90000;
+            run('INSERT INTO town_inputs VALUES(?,?,?,?,?,?,NULL,NULL,?)',
+              seq,other.id,other.version,other.permissionVersion,other.runtimeGeneration,deadline,available(other.id)?'pending':'CAPABILITY_UNAVAILABLE');
+          }
+        }
+      }
+      onChatCommitted?.({kind:'send',room:args.room,seq,sender:c.personaId,text:args.text,mention:mentionId,turnId:c.turnId,at:t});
+      return done({status:'sent',room:args.room,seq,at:seconds(t),...(mentionId && {mention:mentionId})});
     }
     if (name==='readMoments') {
       const entries=all(`SELECT m.at,m.sender,d.body text FROM town_moments m JOIN town_drafts d USING(content)
@@ -435,6 +757,8 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,clea
         AND n.state='returned' AND n.receiptId=r.receipt`,c.turnId,k,c.personaId,c.leaseId);
     return r?JSON.parse(r.result):null;
   }
-  return {expireInputs,message,history,feed,personalExport,source,sourceOk,offer,resolve,finish,seen,grant,growth:archive.growth,
-    port:{freezeAction,privateLetter,definitions,execute,valid,lookup,browse,supports:name=>toolHandler(name,'persona')==='conversation' && Object.hasOwn(tools,name)}};
+  return {expireInputs,message,history,feed,personalExport,source,sourceOk,offer,wakePendingMentions,resolve,finish,seen,grant,
+    initMember,inboxSnapshot,clearFocus,inFocusWindow,isChatV4,growth:(...a)=>resolveArchive().growth(...a),
+    port:{freezeAction,privateLetter,definitions,execute,valid,lookup,browse,
+      supports:name=>toolHandler(name,'persona')==='conversation' && (Object.hasOwn(tools,name) || Object.hasOwn(chatTools,name))}};
 }

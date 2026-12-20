@@ -275,7 +275,9 @@ test('G01 exhausted parent fan-out is visible at add, no replacement root',async
 test('G01 public recipients use all I04 root attempts before due (6 legacy / 12 default), no extra submission',async t=>{
   for (const limits of [legacyCallLimits, penguinCallLimits]) {
     const f=setup(t,{callLimits:limits});
-    await resident(f);await f.add('other');
+    await resident(f);const otherRoom=(await f.add('other')).people.find(p=>p.id==='other').session;
+    await f.say(otherRoom,'先看下群');f.reply.push(()=>tool('readRoom',{page:0}));await f.pulse();
+    f.requests.length=0;
     await f.say('public','test','fixture');
     f.reply.push(
       ()=>tool('rememberIntent',{operation:'create',text:'test'}),
@@ -290,7 +292,7 @@ test('G01 public recipients use all I04 root attempts before due (6 legacy / 12 
     assert.equal(submitted(f,rootEventId),limits.rootAttempts);
     f.wait(115);await f.pulse();await f.pulse();await f.restart();await f.pulse();
     assert.equal(f.requests.length,limits.rootAttempts);
-    assert.equal(count(f,'gate_handoff'),limits.rootAttempts);
+    assert.equal(count(f,'gate_handoff')-2,limits.rootAttempts);
     assert.equal(dueTurns(f),0);
     assert.equal(f.one('SELECT outcome FROM reconsider').outcome,'ROOT_LIMIT');
     assert.equal(count(f,'world_effects'),0);
