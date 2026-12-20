@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-19",
+  "updatedAt": "2026-12-20",
   "canonicalPlan": "EMA正式版/设计哲学与架构原则.md",
   "entries": [
     {
@@ -314,6 +314,18 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "第十阶段 M3 观景、建设、投影、原回执恢复与隔离升级证据"
+    },
+    {
+      "path": "docs/project/rebuild/11-聊天与记忆系统重构开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十一阶段聊天软件与记忆系统解耦重构目标、四层架构、里程碑与验收标准"
+    },
+    {
+      "path": "docs/project/rebuild/11-聊天与记忆系统重构开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十一阶段源码定位、通信域/记忆域/无状态运行时设计、前向迁移与 R11-01~12 验收指南"
     }
   ]
 }
