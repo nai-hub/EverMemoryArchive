@@ -299,7 +299,7 @@ test('R13-05b · unified water & consumable conservation, concurrency contention
   const builtPlanter = f.tx(() => {
     f.db.prepare("INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision) VALUES('p2','fixture.planter','新花盆',1,1,NULL,'[]','terrace',NULL,NULL,'{}',1)").run();
     f.db.prepare("INSERT INTO entity_fixtures(entityId,template,capacity,affordances,source) VALUES('p2','planter',1,'[\"water\"]','I11')").run();
-    f.db.prepare("INSERT INTO world_plant_states VALUES('p2',0,0,NULL,NULL,1)").run();
+    f.db.prepare("INSERT INTO world_plant_states(itemId,hydrated,waterUnits,lastWateredAt,lastSourceId,revision) VALUES('p2',0,0,NULL,NULL,1)").run();
     return true;
   });
   assert.equal(builtPlanter, true);

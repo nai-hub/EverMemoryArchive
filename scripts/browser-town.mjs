@@ -1350,6 +1350,152 @@ async function exercise(page,{origin},width) {
     await tab('settings');
     console.log(`13-M2 world environment and surface wetness verified at ${width}px`);
   }
+  // 13-M3 noteboard per-note rendering, plant growth stages and container item names across viewports.
+  {
+    let boardNotes = [
+      {
+        noteId: 'note-1',
+        authorName: '林溪',
+        text: '今晚潮池退潮早，大家记得带手电筒，还可以顺路去看看灯塔。',
+        createdAt: at - 900,
+      },
+      {
+        noteId: 'note-2',
+        authorName: '小羽<script>alert(1)</script>',
+        text: '<b>收到！</b>我带了一壶凉水和两块奶油面包，顺便附上超长无空格串aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa测试折行。',
+        createdAt: at - 120,
+      },
+    ];
+    let plantStage = 'harvestable';
+    await page.route(stateRoute, async route => {
+      const real = await route.fetch(), data = await real.json();
+      const patch = item => {
+        if (item.id === 'square-board' || item.name === '灯塔公告留言板') {
+          return { ...item, occupied: boardNotes.length, capacity: 16, notes: boardNotes };
+        }
+        if (item.id === 'plant' || item.name === '薄荷盆栽') {
+          return { ...item, template: 'planter', hydrated: true, waterUnits: 2, stage: plantStage, moisture: 760 };
+        }
+        if (item.id === 'study-shelf' || item.name === '公共书架') {
+          return {
+            ...item,
+            occupied: 2,
+            capacity: 8,
+            contents: [
+              { id: 'pool', defId: 'book.tide_notes', name: '《潮池手记》' },
+              { id: 'wind', defId: 'book.lighthouse_keeper', name: '《灯塔守夜人》' },
+            ],
+          };
+        }
+        if (item.id === 'cupboard' || item.name === '木柜') {
+          return {
+            ...item,
+            opened: true,
+            occupied: 2,
+            capacity: 4,
+            contents: [
+              { id: 'cup-blue', defId: 'vessel.cup_blue', name: '蓝杯' },
+              { id: 'cup-white', defId: 'vessel.cup_white', name: '白杯' },
+            ],
+          };
+        }
+        return item;
+      };
+      data.world.items = data.world.items.map(patch);
+      if (Array.isArray(data.world.facilities)) data.world.facilities = data.world.facilities.map(patch);
+      await route.fulfill({ response: real, json: data });
+    });
+
+    await tab('world');
+    await refresh();
+    await click('#list-tab');
+
+    // Verify noteboard summary in #entities and full per-note rendering in #detail.
+    await click('#entities button:has-text("灯塔广场")');
+    const squareEntity = page.locator('#entities .entity').filter({ hasText: '灯塔广场' });
+    const squareEntityText = await squareEntity.textContent();
+    assert.match(squareEntityText, /灯塔公告留言板（留言 2\/16 · 最新：小羽<script>alert\(1\)<\/script>「<b>收到！<\/b>我带了一壶凉水和两块…」）/);
+    assert.doesNotMatch(squareEntityText, /测试折行/);
+
+    assert.equal(await page.locator('#detail .noteboard-record').count(), 1);
+    assert.equal(await page.locator('#detail .noteboard-empty').count(), 0);
+    assert.equal(await page.locator('#detail .note-card').count(), 2);
+    assert.equal(await page.locator('#detail .note-card script, #detail .note-card b').count(), 0);
+
+    const card1 = page.locator('#detail .note-card').nth(0);
+    assert.equal(await card1.locator('.note-author').textContent(), '林溪');
+    assert.ok((await card1.locator('.note-time').textContent()).trim().length >= 4);
+    assert.equal(await card1.locator('.note-text').textContent(), '今晚潮池退潮早，大家记得带手电筒，还可以顺路去看看灯塔。');
+
+    const card2 = page.locator('#detail .note-card').nth(1);
+    assert.equal(await card2.locator('.note-author').textContent(), '小羽<script>alert(1)</script>');
+    assert.ok((await card2.locator('.note-time').textContent()).trim().length >= 4);
+    assert.equal(await card2.locator('.note-text').textContent(), '<b>收到！</b>我带了一壶凉水和两块奶油面包，顺便附上超长无空格串aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa测试折行。');
+    await screenshot('m13-m3-noteboard');
+
+    if (width === 390) {
+      const prevSize = page.viewportSize();
+      try {
+        await page.setViewportSize({ width: 320, height: 568 });
+        const narrowOverflow = await page.evaluate(() => {
+          const d = document.getElementById('detail');
+          const e = document.getElementById('entities');
+          return {
+            doc: document.documentElement.scrollWidth > innerWidth,
+            detail: d.scrollWidth > d.clientWidth + 1,
+            entities: e.scrollWidth > e.clientWidth + 1,
+          };
+        });
+        assert.deepEqual(narrowOverflow, { doc: false, detail: false, entities: false });
+      } finally {
+        await page.setViewportSize(prevSize);
+      }
+    }
+
+    // Verify plant growth stages in both #entities and #detail.
+    await click('#entities button:has-text("海景露台")');
+    const terraceEntity = page.locator('#entities .entity').filter({ hasText: '海景露台' });
+    for (const [stageCode, stageText] of [
+      ['seedling', '幼苗期'],
+      ['growing', '生长期'],
+      ['lush', '茂盛期'],
+      ['harvestable', '可采收'],
+    ]) {
+      plantStage = stageCode;
+      await refresh();
+      for (const selector of [terraceEntity, page.locator('#detail')]) {
+        assert.match(await selector.textContent(), new RegExp(`薄荷盆栽.*已浇水 · ${stageText} · 水量 2 份`));
+      }
+    }
+
+    // Verify container capacity and item names across both viewports.
+    await click('#entities button:has-text("海边小屋 · 书房")');
+    const studyEntity = page.locator('#entities .entity').filter({ hasText: '海边小屋 · 书房' });
+    for (const selector of [studyEntity, page.locator('#detail')]) {
+      assert.match(await selector.textContent(), /公共书架.*已放 2\/8 · 内含：《潮池手记》、《灯塔守夜人》/);
+    }
+    await click('#entities button:has-text("小厨房")');
+    const kitchenEntity = page.locator('#entities .entity').filter({ hasText: '小厨房' });
+    for (const selector of [kitchenEntity, page.locator('#detail')]) {
+      assert.match(await selector.textContent(), /木柜.*已打开 · 已存 2\/4 · 内含：蓝杯、白杯/);
+    }
+
+    // Verify empty noteboard state in #detail and #entities.
+    boardNotes = [];
+    await refresh();
+    await click('#entities button:has-text("灯塔广场")');
+    assert.match(await squareEntity.textContent(), /灯塔公告留言板（留言 0\/16）/);
+    assert.equal(await page.locator('#detail .note-card').count(), 0);
+    assert.equal(await page.locator('#detail .noteboard-empty').textContent(), '暂无留言');
+    await screenshot('m13-m3-noteboard-empty');
+
+    await click('#map-tab');
+    await page.unroute(stateRoute);
+    await refresh();
+    assert.equal(writes().length, reads);
+    await tab('settings');
+    console.log(`13-M3 noteboard, plant stages and containers verified at ${width}px`);
+  }
   // Exercise the sensitive flows against in-memory projections only. No platform request leaves the page.
   async function verifyPanels() {
     assert.equal(await page.locator('#categories button').count(),7);

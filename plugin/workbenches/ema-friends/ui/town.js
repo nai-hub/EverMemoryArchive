@@ -52,6 +52,7 @@ function timeOfDayLabel(seconds) {
 }
 const phaseLabels = { dawn:'清晨', day:'白昼', dusk:'傍晚', night:'夜晚' };
 const weatherLabels = { clear:'晴朗', cloudy:'多云', rain:'降雨中', post_rain:'雨后初晴' };
+const plantStages = { seedling:'幼苗期', growing:'生长期', lush:'茂盛期', harvestable:'可采收' };
 const dollars = n => Number.isFinite(n) ? `$${n.toFixed(6)}` : '金额暂未提供';
 const labels = {
   running:'处理中', no_proposal:'本次未回复', cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
@@ -1449,14 +1450,20 @@ function mount(state, signal) {
       parts.push(item.state.lit ? '已开灯' : '已关灯');
     } else if (typeof item.hydrated === 'boolean') {
       parts.push(item.hydrated ? '已浇水' : '未浇水');
+      if (typeof item.stage === 'string' && Object.hasOwn(plantStages, item.stage)) {
+        parts.push(plantStages[item.stage]);
+      }
       if (Number.isSafeInteger(item.waterUnits)) parts.push(`水量 ${item.waterUnits} 份`);
+    } else if (item.template === 'planter' && typeof item.stage === 'string' && Object.hasOwn(plantStages, item.stage)) {
+      parts.push(plantStages[item.stage]);
+    } else if (item.template === 'noteboard') {
+      const count = Number.isSafeInteger(item.occupied) ? item.occupied : (Array.isArray(item.notes) ? item.notes.length : 0);
+      parts.push(Number.isSafeInteger(item.capacity) ? `留言 ${count}/${item.capacity}` : `留言 ${count} 条`);
     } else if (Number.isSafeInteger(item.occupied) && Number.isSafeInteger(item.capacity)) {
       if (item.template === 'shelf') {
         parts.push(`已放 ${item.occupied}/${item.capacity}`);
       } else if (item.template === 'storage' || (item.kind === 'storage' && !item.template)) {
         parts.push(`已存 ${item.occupied}/${item.capacity}`);
-      } else if (item.template === 'noteboard') {
-        parts.push(`留言 ${item.occupied}/${item.capacity}`);
       } else if (!item.template || ['seat','bed','desk'].includes(item.template)) {
         parts.push(`已占用 ${item.occupied}/${item.capacity}`);
       } else {
@@ -1473,6 +1480,26 @@ function mount(state, signal) {
     if (item.surfaceState === 'wet') parts.push('表面湿润');
     else if (item.surfaceState === 'damp') parts.push('微潮');
     return parts.join(' · ');
+  }
+  function notePreview(notes) {
+    if (!Array.isArray(notes) || !notes.length) return '';
+    const latest = notes[notes.length - 1];
+    const author = typeof latest?.authorName === 'string' && latest.authorName.trim() ? latest.authorName.trim() : '';
+    const raw = typeof latest?.text === 'string' ? latest.text.replace(/\s+/g, ' ').trim() : '';
+    const snippet = raw.length > 20 ? `${raw.slice(0, 20)}…` : raw;
+    if (author && snippet) return `最新：${author}「${snippet}」`;
+    if (snippet) return `最新：「${snippet}」`;
+    return author ? `最新：${author}` : '';
+  }
+  function noteCard(entry) {
+    const author = typeof entry?.authorName === 'string' && entry.authorName.trim() ? entry.authorName.trim() : '未知角色';
+    const when = Number.isFinite(entry?.createdAt) ? stamp(entry.createdAt) : '未知时间';
+    const body = typeof entry?.text === 'string' ? entry.text : '';
+    return node('div', 'note-card',
+      node('div', 'note-head',
+        node('strong', 'note-author', author),
+        node('small', 'note-time', when)),
+      node('p', 'note-text', body));
   }
   const planStatusClasses = new Set(['active','wish','intention','scheduled','completed','blocked','cancelled','canceled','expired']);
   function planRecord(e) {
@@ -1533,7 +1560,9 @@ function mount(state, signal) {
         const content = [site.region, ...actors.filter(a => a.placeId === site.id).map(actorSummary),
           ...items.filter(i => i.placeId === site.id).map(i => {
             const stateText = itemState(i);
-            return stateText ? `${i.name}（${stateText}）` : i.name;
+            const extra = (i.template === 'noteboard' || Array.isArray(i.notes)) ? notePreview(i.notes) : '';
+            const summary = [stateText, extra].filter(Boolean).join(' · ');
+            return summary ? `${i.name}（${summary}）` : i.name;
           })].filter(Boolean);
         group.append(node('p','',content.join(' · ') || '暂无可见人物和物品'));
         entities.push(group);
@@ -1560,8 +1589,16 @@ function mount(state, signal) {
         const kindLabel = i.template && Object.hasOwn(labels,i.template)
           ? label(i.template)
           : (Object.hasOwn(labels,i.kind) ? label(i.kind) : '物品');
-        return node('div','inline record',tile(i),i.name,
-          node('small','',[kindLabel,itemState(i)].filter(Boolean).join(' · ')));
+        const head = node('div', 'inline item-head', tile(i), node('span', 'item-name', i.name),
+          node('small', '', [kindLabel, itemState(i)].filter(Boolean).join(' · ')));
+        if (i.template === 'noteboard' || Array.isArray(i.notes)) {
+          const notes = Array.isArray(i.notes) ? i.notes : [];
+          const notesBox = node('div', 'noteboard-notes',
+            ...(notes.length ? notes.map(noteCard) : [node('p', 'noteboard-empty', '暂无留言')]));
+          return node('div', 'record noteboard-record', head, notesBox);
+        }
+        return node('div', 'inline record', tile(i), node('span', 'item-name', i.name),
+          node('small', '', [kindLabel, itemState(i)].filter(Boolean).join(' · ')));
       });
       detail.append(node('h3','','在这里的朋友'), ...visitors.length ? visitors : [empty('暂无可见角色')],
         node('h3','','物品'), ...objects.length ? objects : [empty('暂无可见物品')]);

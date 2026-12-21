@@ -248,3 +248,28 @@ export function validV5(name, args) {
   if (name === 'recall') return conforms(args, v5Extended.get('recall'));
   return validV3(name, args);
 }
+
+// ema-tools/6: ecology catalog extending use with 0..3 inputRefs and optional declarative text.
+const v6Extended = new Map([
+  ['use', object({
+    targetRef: ref,
+    affordanceRef: ref,
+    inputRefs: {type: 'array', items: ref, minItems: 0, maxItems: 3},
+    text: {...text, maxLength: 160},
+  }, ['targetRef', 'affordanceRef'])],
+]);
+const v6Help = {
+  use: 'Use one visible declared affordance, with up to 3 authorized input references or optional text when the affordance accepts text.',
+};
+export function lifeV6Definition(name) {
+  if (v6Extended.has(name)) return {name, description: v6Help[name], parameters: structuredClone(v6Extended.get(name))};
+  return lifeV5Definition(name);
+}
+export function validV6(name, args) {
+  if (name === 'use') {
+    if (!conforms(args, v6Extended.get('use'))) return false;
+    if ('text' in args && !args.text.trim()) return false;
+    return true;
+  }
+  return validV5(name, args);
+}

@@ -414,6 +414,48 @@ output = 0.28
     assert.equal((await state()).version,after.version);
     console.log('0.5.18 online --ecology · seaside-r13-ecology · solar/weather/wetness/world_sources · idempotent reopen');
   }
+  async function rehearseCraftUpgrade(before) {
+    const lib=join(target,'lib-v0518');
+    const {service}=await currentService();
+    const {previewCraftUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
+    const {toolCatalogDigest}=await import(join(lib,'engine/tool-catalog.mjs'));
+    const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r13-craft.json');
+    assertWriterHeld();
+    const preview=()=>inspect(folder,db=>previewCraftUpgrade({db,projectId,worldInstanceId}));
+    const plan=preview();
+    assert.equal(plan.status,'ready');
+    assert.equal(plan.actors.length,1);
+    assert.equal(plan.actors[0].personaId,'sea');
+    assert.ok(plan.items.some(i=>i.id==='cookbook'));
+    await api.close();
+    const stage=JSON.parse(execFileSync(process.execPath,['--import',offline,join(repo,'scripts/upgrade-friends.mjs'),'--craft','--stage',plan.approval],{encoding:'utf8'}));
+    assert.equal(stage.status,'staged');
+    assert.equal(stage.catalog,'ema-tools/6');
+    assert.equal(existsSync(request),true);
+    verifyNewBackups(1,before.version);
+    api=await service(host);assertWriterHeld();
+    const after=await state();
+    checkContinuity(after,{...before,version:after.version});
+    assert.equal(after.fault,false);
+    const actor=inspect(folder,db=>db.prepare('SELECT permissionVersion,runtimeGeneration,toolCatalogVersion,toolCatalogDigest,tools FROM people WHERE personaId=?').get('sea'));
+    assert.equal(actor.toolCatalogVersion,'ema-tools/6');
+    assert.equal(actor.toolCatalogDigest,toolCatalogDigest('persona','ema-tools/6'));
+    assert.equal(inspect(folder,db=>db.prepare("SELECT defId FROM world_entities WHERE id='cookbook'").get()?.defId),'book.seaside_cookbook');
+    assert.equal(inspect(folder,db=>db.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='kitchen-stove'").get()?.affordances),'["cook","discard"]');
+    assert.equal(inspect(folder,db=>db.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='tea-kettle'").get()?.affordances),'["brew","discard"]');
+    assert.equal(inspect(folder,db=>db.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='study-shelf'").get()?.affordances),'["leave_note"]');
+    assert.equal(inspect(folder,db=>db.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='square-board'").get()?.affordances),'["post_note"]');
+    assert.equal(inspect(folder,db=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_notes'").get()),true);
+    assert.equal(inspect(folder,db=>db.prepare("SELECT stage FROM world_plant_states WHERE itemId='plant'").get()?.stage),'seedling');
+    assert.equal(inspect(folder,db=>db.prepare('PRAGMA foreign_key_check').get()),undefined);
+    assert.deepEqual(preview(),{status:'applied',approval:plan.approval});
+    await api.close();
+    await withMaintenance(folder,()=>{});
+    verifyNewBackups(1,after.version);
+    api=await service(host);assertWriterHeld();
+    assert.equal((await state()).version,after.version);
+    console.log('0.5.18 online --craft · ema-tools/5 → ema-tools/6 · cookbook/ingredients/world_notes/plant · idempotent reopen');
+  }
   async function post(op,version,fields) {
     const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
       body:{requestId:randomUUID(),version,...fields}});
@@ -588,7 +630,7 @@ output = 0.28
     else assert.deepEqual(after.people,expected.people);
     assert.equal(after.version,expected.version);assert.equal(after.people[0].usage.attempts,0);
     assert.equal(existsSync(join(folder,'solo.sqlite')),false);
-    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); await rehearseEntitiesUpgrade(await state()); await rehearseEcologyUpgrade(await state()); }
+    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); await rehearseEntitiesUpgrade(await state()); await rehearseEcologyUpgrade(await state()); await rehearseCraftUpgrade(await state()); }
     const adminCode=randomUUID();
     const platforms=[{channel:'qq',appId:'1001234',appSecret:'fixture-hidden',privateIds:['peer_one'],shareTarget:'',sandbox:true},
       {channel:'bilibili',remember:false,browse:false}];

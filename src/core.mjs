@@ -2,7 +2,7 @@ import {personalGoals} from './personal-goals.mjs';
 import {lifeOpportunities} from './life-opportunities.mjs';
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
 import {randomUUID} from 'node:crypto';
-import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,validV2,validV3,validV5,validArgs,argumentsOf} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,validV2,validV3,validV5,validV6,validArgs,argumentsOf} from './life-tools.mjs';
 import {planning} from './planning.mjs';
 import {material} from './material.mjs';
 import {cognition} from './cognition.mjs';
@@ -14,7 +14,7 @@ import {delivery} from './delivery.mjs';
 import {createSocial} from './social.mjs';
 import {createWorldAgent} from './world-agent.mjs';
 import {isEnvironmentEnabled} from './environment-rules.mjs';
-import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
+import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
 const activityCommitTools = new Set(['move','sleep','rest','read','eat','drink','focus','startJoint','take','put','open','close','use','controlActivity','leaveJoint']);
 
 // One trusted project/world per consistency domain. No public SQL or tool dispatch API.
@@ -309,7 +309,7 @@ export function openCore(options) {
         const internal=handler && handler!=='conversation';
         const listed=toolSet.names.includes(name);
         const state = listed && !actors.toolSetAllows(c,toolSet,name) ? 'FORBIDDEN' : listed && (communication || internal) &&
-          (communication ? port.valid(name,args) : c.bionicMemory ? validV5(name,args) : c.lifeV3 ? validV3(name,args) : c.lifeV2 && !(name==='viewPlan' && c.originalPlan) ? validV2(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
+          (communication ? port.valid(name,args) : c.ecologyV6 ? validV6(name,args) : c.bionicMemory ? validV5(name,args) : c.lifeV3 ? validV3(name,args) : c.lifeV2 && !(name==='viewPlan' && c.originalPlan) ? validV2(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
         if(db.prepare('INSERT INTO native_calls VALUES(?,?,?,?,?,NULL)').run(c.turnId,callId,fingerprint,c.attemptId,state).changes!==1)
           throw Error('INCOMPLETE_NATIVE_CALL');
         // Channel receipts are local to the channel. Never look them up in
@@ -440,12 +440,13 @@ export function openCore(options) {
         const p = actors.person(c.personaId);
         const policy=currentPolicy(p);
         if(!policy) throw Error('CAPABILITY_UNAVAILABLE');
-        const isBionicMemory = c.bionicMemory === true || policy.catalogVersion === bionicCatalogVersion;
+        const isEcologyV6 = c.ecologyV6 === true || policy.catalogVersion === ecologyCatalogVersion;
+        const isBionicMemory = c.bionicMemory === true || isEcologyV6 || policy.catalogVersion === bionicCatalogVersion;
         const isChatV4 = c.chatV4 === true || isBionicMemory || policy.catalogVersion === chatCatalogVersion;
         const isLifeV3 = c.lifeV3 === true || isChatV4 || policy.catalogVersion === sceneCatalogVersion;
         const isLifeV2 = c.lifeV2 === true || isLifeV3 || policy.catalogVersion === lifeCatalogVersion;
-        const ctx = (isChatV4 && !c.chatV4) || (isBionicMemory && !c.bionicMemory)
-          ? Object.freeze({...c, lifeV2: isLifeV2, lifeV3: isLifeV3, chatV4: isChatV4, bionicMemory: isBionicMemory})
+        const ctx = (isChatV4 && !c.chatV4) || (isBionicMemory && !c.bionicMemory) || (isEcologyV6 && !c.ecologyV6)
+          ? Object.freeze({...c, lifeV2: isLifeV2, lifeV3: isLifeV3, chatV4: isChatV4, bionicMemory: isBionicMemory, ecologyV6: isEcologyV6})
           : c;
         const {scene,visibleUses,plan} = world.context(ctx);
         if (scene.status !== 'observed') throw Error('CAPABILITY_UNAVAILABLE');
@@ -462,7 +463,7 @@ export function openCore(options) {
         if(extra.some(({name})=>toolHandler(name)!=='conversation' || !port.supports(name) ||
             typeof port.valid!=='function' || typeof port.execute!=='function' || (name==='browseFeed' && typeof port.browse!=='function')))
           throw Error('CAPABILITY_UNAVAILABLE');
-        const definition=name=>isBionicMemory?lifeV5Definition(name):isLifeV3?lifeV3Definition(name):isLifeV2 && !(policy.original && name==='viewPlan')?lifeV2Definition(name):toolDefinition(name);
+        const definition=name=>isEcologyV6?lifeV6Definition(name):isBionicMemory?lifeV5Definition(name):isLifeV3?lifeV3Definition(name):isLifeV2 && !(policy.original && name==='viewPlan')?lifeV2Definition(name):toolDefinition(name);
         const toolSet=catalogSnapshot([...configured.map(definition),...extra],'persona',policy.catalogVersion??undefined,policy.original);
         if (!actors.bindToolSet(ctx,toolSet)) throw Error('FORBIDDEN');
         const life=body.snapshot(ctx);
@@ -516,8 +517,10 @@ export function openCore(options) {
       let c=claimed, result, offered=[];
       try {
         const policyAtClaim=currentPolicy(actors.person(personaId));
-        if (policyAtClaim?.catalogVersion===bionicCatalogVersion) {
-          c=Object.freeze({...claimed,lifeV2:true,lifeV3:true,chatV4:true,bionicMemory:true,originalPlan:false,privateLifeRecall:options.conversation?.privateLetter?.(claimed)===true});
+        if (policyAtClaim?.catalogVersion===ecologyCatalogVersion) {
+          c=Object.freeze({...claimed,lifeV2:true,lifeV3:true,chatV4:true,bionicMemory:true,ecologyV6:true,originalPlan:false,privateLifeRecall:options.conversation?.privateLetter?.(claimed)===true});
+        } else if (policyAtClaim?.catalogVersion===bionicCatalogVersion) {
+          c=Object.freeze({...claimed,lifeV2:true,lifeV3:true,chatV4:true,bionicMemory:true,ecologyV6:false,originalPlan:false,privateLifeRecall:options.conversation?.privateLetter?.(claimed)===true});
         } else if (policyAtClaim?.catalogVersion===chatCatalogVersion) {
           c=Object.freeze({...claimed,lifeV2:true,lifeV3:true,chatV4:true,bionicMemory:false,originalPlan:false,privateLifeRecall:options.conversation?.privateLetter?.(claimed)===true});
         } else if (policyAtClaim?.catalogVersion===sceneCatalogVersion) {
@@ -1114,7 +1117,7 @@ export function openCore(options) {
       dispatchSocialWakes,
       validLifeWake:opportunities.authorized,
       dispatchLifeWake:eligible=>opportunities.dispatch(actors,(p,o)=>
-        [lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion].includes(currentPolicy(p)?.catalogVersion) && eligible(o),rootAvailable,p=>body.sleeping(p)),
+        [lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion].includes(currentPolicy(p)?.catalogVersion) && eligible(o),rootAvailable,p=>body.sleeping(p)),
       social: socialPort,
       worldAgent: worldAgentPort,
       relations,

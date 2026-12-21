@@ -10,7 +10,7 @@ const repo=resolve(import.meta.dirname,'..');
 const lib=resolve(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'));
 const workbench='workbenches/ema-friends';
 const engine=[
-  'item-catalog','environment-rules','town-upgrade','object-rules','conversation-tools','tool-catalog','body-dimensions','cognition','cleanup','core','delivery','gate','life-tools','life-opportunities','personal-goals','plan-routes','material','penguin','penguin-worker','planning',
+  'item-catalog','craft-recipes','environment-rules','town-upgrade','object-rules','conversation-tools','tool-catalog','body-dimensions','cognition','cleanup','core','delivery','gate','life-tools','life-opportunities','personal-goals','plan-routes','material','penguin','penguin-worker','planning',
   'runtime','turn-control','social-directory','world-management','plan-schedule','social','stages','store','town','town-models','town-budget','town-admin','town-connections','town-growth','town-maintenance','town-archive','town-bilibili','town-channels','town-identity',
   'town-qq','town-room','town-training','town-world','world','world-agent',
 ];

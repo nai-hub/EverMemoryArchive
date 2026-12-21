@@ -22,6 +22,17 @@ const FIXTURE_TEMPLATES = Object.freeze([
 const VALID_TEMPLATES = new Set(FIXTURE_TEMPLATES.map(t => t.id));
 const VALID_CONSUMABLE_KINDS = new Set(['food', 'water', 'ingredient']);
 
+const dishDef = (defId, defaultName, kind, salienceTier = 1) => ({
+  defId,
+  category: kind,
+  defaultName,
+  fixed: false,
+  salienceTier,
+  traits: ['consumable'],
+  consumable: { kind, stackable: true },
+  defaultTags: kind === 'water' ? ['dish', 'prepared', 'beverage', 'non_cookable'] : ['dish', 'prepared', 'non_cookable'],
+});
+
 const RAW_DEFS = [
   // Seaside objects
   {
@@ -53,7 +64,7 @@ const RAW_DEFS = [
     traits: ['vessel', 'consumable'],
     vessel: { defaultCapacity: 4 },
     consumable: { kind: 'water', stackable: true },
-    defaultTags: ['vessel', 'glass', 'water', 'non_cookable'],
+    defaultTags: ['vessel', 'water', 'liquid', 'potable'],
   },
   {
     defId: 'vessel.cup_blue',
@@ -64,7 +75,7 @@ const RAW_DEFS = [
     traits: ['vessel', 'consumable'],
     vessel: { defaultCapacity: 1 },
     consumable: { kind: 'water', stackable: true },
-    defaultTags: ['vessel', 'ceramic', 'water', 'non_cookable'],
+    defaultTags: ['vessel', 'water', 'liquid', 'potable'],
   },
   {
     defId: 'vessel.cup_white',
@@ -75,7 +86,7 @@ const RAW_DEFS = [
     traits: ['vessel', 'consumable'],
     vessel: { defaultCapacity: 1 },
     consumable: { kind: 'water', stackable: true },
-    defaultTags: ['vessel', 'ceramic', 'water', 'non_cookable'],
+    defaultTags: ['vessel', 'water', 'liquid', 'potable'],
   },
 
   // Seaside facilities
@@ -127,7 +138,7 @@ const RAW_DEFS = [
     salienceTier: 1,
     traits: ['container', 'fixture'],
     container: { shape: 'storage', defaultCapacity: 8, opened: true, alwaysOpen: true, transparent: false, acceptTags: ['book'] },
-    fixture: { template: 'shelf', defaultCapacity: 8, affordances: [] },
+    fixture: { template: 'shelf', defaultCapacity: 8, affordances: ['leave_note'] },
     defaultTags: ['furniture', 'wood', 'shelf', 'non_cookable'],
   },
   {
@@ -137,7 +148,7 @@ const RAW_DEFS = [
     fixed: true,
     salienceTier: 1,
     traits: ['fixture'],
-    fixture: { template: 'cookware', defaultCapacity: 1, affordances: [] },
+    fixture: { template: 'cookware', defaultCapacity: 1, affordances: ['cook', 'discard'] },
     defaultTags: ['furniture', 'cookware', 'non_cookable'],
   },
   {
@@ -147,7 +158,7 @@ const RAW_DEFS = [
     fixed: true,
     salienceTier: 1,
     traits: ['fixture'],
-    fixture: { template: 'cookware', defaultCapacity: 1, affordances: [] },
+    fixture: { template: 'cookware', defaultCapacity: 1, affordances: ['brew', 'discard'] },
     defaultTags: ['furniture', 'cookware', 'non_cookable'],
   },
   {
@@ -157,7 +168,7 @@ const RAW_DEFS = [
     fixed: true,
     salienceTier: 1,
     traits: ['fixture'],
-    fixture: { template: 'noteboard', defaultCapacity: 16, affordances: [] },
+    fixture: { template: 'noteboard', defaultCapacity: 16, affordances: ['post_note'] },
     defaultTags: ['furniture', 'noteboard', 'non_cookable'],
   },
 
@@ -176,6 +187,16 @@ const RAW_DEFS = [
     defId: 'book.lighthouse_keeper',
     category: 'book',
     defaultName: '《灯塔守夜人》',
+    fixed: false,
+    salienceTier: 1,
+    traits: ['readable'],
+    readable: { kind: 'book' },
+    defaultTags: ['book', 'paper', 'non_cookable'],
+  },
+  {
+    defId: 'book.seaside_cookbook',
+    category: 'book',
+    defaultName: '《海边小厨实用食谱》',
     fixed: false,
     salienceTier: 1,
     traits: ['readable'],
@@ -210,7 +231,7 @@ const RAW_DEFS = [
     salienceTier: 1,
     traits: ['consumable'],
     consumable: { kind: 'food', stackable: true },
-    defaultTags: ['food', 'bread', 'baked', 'sweet'],
+    defaultTags: ['edible', 'grain', 'bread', 'baked', 'sweet'],
   },
   {
     defId: 'food.crab_onigiri',
@@ -220,7 +241,7 @@ const RAW_DEFS = [
     salienceTier: 1,
     traits: ['consumable'],
     consumable: { kind: 'food', stackable: true },
-    defaultTags: ['food', 'rice', 'savory', 'seafood'],
+    defaultTags: ['edible', 'grain', 'rice', 'staple', 'savory'],
   },
   {
     defId: 'food.apple_basket',
@@ -230,7 +251,7 @@ const RAW_DEFS = [
     salienceTier: 1,
     traits: ['consumable'],
     consumable: { kind: 'food', stackable: true },
-    defaultTags: ['food', 'fruit', 'sweet', 'fresh'],
+    defaultTags: ['edible', 'fruit', 'culinary_fruit', 'apple', 'sweet'],
   },
   {
     defId: 'herb.mint_plant',
@@ -242,6 +263,16 @@ const RAW_DEFS = [
     defaultTags: ['plant', 'herb', 'non_cookable'],
   },
   {
+    defId: 'herb.fresh_mint_leaf',
+    category: 'ingredient',
+    defaultName: '新鲜薄荷叶',
+    fixed: false,
+    salienceTier: 2,
+    traits: ['consumable'],
+    consumable: { kind: 'ingredient', stackable: true },
+    defaultTags: ['edible', 'herb', 'mint', 'aromatic'],
+  },
+  {
     defId: 'ingredient.seaweed',
     category: 'ingredient',
     defaultName: '海藻',
@@ -249,7 +280,7 @@ const RAW_DEFS = [
     salienceTier: 2,
     traits: ['consumable'],
     consumable: { kind: 'ingredient', stackable: true },
-    defaultTags: ['ingredient', 'seafood', 'seaweed', 'herb'],
+    defaultTags: ['edible', 'seafood', 'seaweed', 'vegetable', 'savory'],
   },
   {
     defId: 'ingredient.dried_fish',
@@ -259,7 +290,7 @@ const RAW_DEFS = [
     salienceTier: 2,
     traits: ['consumable'],
     consumable: { kind: 'ingredient', stackable: true },
-    defaultTags: ['ingredient', 'seafood', 'fish', 'savory', 'dried'],
+    defaultTags: ['edible', 'seafood', 'fish', 'savory'],
   },
   {
     defId: 'loot.pink_shell',
@@ -268,7 +299,7 @@ const RAW_DEFS = [
     fixed: false,
     salienceTier: 3,
     traits: [],
-    defaultTags: ['shell', 'hard', 'inedible', 'loot'],
+    defaultTags: ['hard_inedible', 'shell', 'loot'],
   },
   {
     defId: 'loot.drift_bottle',
@@ -279,6 +310,21 @@ const RAW_DEFS = [
     traits: [],
     defaultTags: ['glass', 'bottle', 'loot', 'non_cookable'],
   },
+
+  // 13 Seaside Cooking Synthesis outputs
+  dishDef('dish.hot_mint_tea', '热薄荷茶', 'water', 1),
+  dishDef('dish.seafood_grilled_riceball', '海鲜烤饭团', 'food', 1),
+  dishDef('dish.baked_apple', '香甜烤苹果', 'food', 1),
+  dishDef('dish.fruit_herb_tea', '花果草本热茶', 'water', 1),
+  dishDef('dish.warm_fruit_tea', '温热果茶', 'water', 1),
+  dishDef('dish.herbal_infusion', '清香草本热饮', 'water', 1),
+  dishDef('dish.simmered_fruit', '慢炖水果拼盘', 'food', 1),
+  dishDef('dish.seafood_dish', '海味小炒', 'food', 1),
+  dishDef('dish.fruit_baked_pastry', '果香烘烤点心', 'food', 1),
+  dishDef('dish.toasted_grain_plate', '热烤主食拼盘', 'food', 1),
+  dishDef('dish.dubious_rock_hard', '硬邦邦的奇怪锅物', 'food', 2),
+  dishDef('dish.dubious_kettle_clash', '奇怪的浑浊热汤', 'water', 2),
+  dishDef('dish.dubious_mishmash', '可疑的黑暗料理', 'food', 2),
 
   // Generic fallbacks
   {
@@ -349,7 +395,7 @@ const RAW_DEFS = [
     traits: ['vessel', 'consumable'],
     vessel: { defaultCapacity: 1 },
     consumable: { kind: 'water', stackable: true },
-    defaultTags: ['vessel', 'water', 'non_cookable'],
+    defaultTags: ['vessel', 'water', 'liquid', 'potable'],
   },
   {
     defId: 'object.solid',
@@ -417,7 +463,7 @@ const RAW_DEFS = [
     fixed: true,
     salienceTier: 1,
     traits: ['fixture'],
-    fixture: { template: 'cookware', defaultCapacity: 1, affordances: [] },
+    fixture: { template: 'cookware', defaultCapacity: 1, affordances: ['cook', 'discard'] },
     defaultTags: ['furniture', 'cookware', 'non_cookable'],
   },
   {
@@ -428,7 +474,7 @@ const RAW_DEFS = [
     salienceTier: 1,
     traits: ['container', 'fixture'],
     container: { shape: 'storage', defaultCapacity: 8, opened: true, alwaysOpen: true, transparent: false, acceptTags: ['book'] },
-    fixture: { template: 'shelf', defaultCapacity: 8, affordances: [] },
+    fixture: { template: 'shelf', defaultCapacity: 8, affordances: ['leave_note'] },
     defaultTags: ['furniture', 'shelf', 'non_cookable'],
   },
   {
@@ -438,7 +484,7 @@ const RAW_DEFS = [
     fixed: true,
     salienceTier: 1,
     traits: ['fixture'],
-    fixture: { template: 'noteboard', defaultCapacity: 16, affordances: [] },
+    fixture: { template: 'noteboard', defaultCapacity: 16, affordances: ['post_note'] },
     defaultTags: ['furniture', 'noteboard', 'non_cookable'],
   },
 ];
@@ -502,6 +548,7 @@ const SEASIDE_ID_MAP = Object.freeze({
   'square-board': 'fixture.noteboard.square',
   pool: 'book.tide_notes',
   wind: 'book.lighthouse_keeper',
+  cookbook: 'book.seaside_cookbook',
   glass: 'water.cool_pitcher',
   water: 'water.bucket',
   bread: 'food.butter_bread',

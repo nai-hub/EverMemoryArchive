@@ -102,7 +102,7 @@ export function weatherAt(db, at) {
   return 'clear';
 }
 
-function isPlaceSheltered(db, placeId) {
+export function isPlaceSheltered(db, placeId) {
   if (hasTable(db, 'world_place_environment')) {
     const row = db.prepare('SELECT sheltered FROM world_place_environment WHERE placeId=?').get(placeId);
     if (row) return Boolean(row.sheltered);

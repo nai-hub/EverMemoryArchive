@@ -13,8 +13,8 @@ import {townWorld} from './town-world.mjs';
 import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
-import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
-import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade} from './town-upgrade.mjs';
+import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion} from './tool-catalog.mjs';
+import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade,applyCraftUpgrade} from './town-upgrade.mjs';
 import {isEnvironmentEnabled,ensureEnvironmentTables} from './environment-rules.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
@@ -31,7 +31,7 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
@@ -141,7 +141,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           if (!core.cognition.rememberChat) return;
           const p=one('SELECT permissionVersion,toolCatalogVersion FROM people WHERE personaId=? AND enabled=1',event.sender);
           if (!p) return;
-          const isBionic=p.toolCatalogVersion===bionicCatalogVersion;
+          const isBionic=[bionicCatalogVersion,ecologyCatalogVersion].includes(p.toolCatalogVersion);
           core.cognition.rememberChat({personaId:event.sender,permissionVersion:p.permissionVersion,room:event.room,seq:event.seq,
             speaker:identity.person(event.sender)?.name??event.sender,text:event.text,selfSpoken:true,occurredAt:seconds(event.at),
             ...(isBionic && {extract:false})});
@@ -149,7 +149,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           if (!core.cognition.rememberChat) return;
           const p=one('SELECT permissionVersion,toolCatalogVersion FROM people WHERE personaId=? AND enabled=1',event.personaId);
           if (!p) return;
-          const isBionic=p.toolCatalogVersion===bionicCatalogVersion;
+          const isBionic=[bionicCatalogVersion,ecologyCatalogVersion].includes(p.toolCatalogVersion);
           for (const entry of event.entries??[]) {
             if (!entry.text) continue;
             const self=entry.sender===event.personaId;
@@ -162,7 +162,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         } else if (event.kind==='seen') {
           if (!core.cognition.extract) return;
           const p=one('SELECT toolCatalogVersion FROM people WHERE personaId=? AND enabled=1',event.personaId);
-          if (p?.toolCatalogVersion===bionicCatalogVersion) return;
+          if ([bionicCatalogVersion,ecologyCatalogVersion].includes(p?.toolCatalogVersion)) return;
           const mentioned=Array.isArray(event.mentions)?event.mentions.includes(event.personaId):event.mention===event.personaId;
           const allowExtract=event.room!=='public' || (event.sender==null && mentioned);
           if (!allowExtract) return;
@@ -186,6 +186,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (livingApproval) applyLivingUpgrade({db,world,projectId,worldInstanceId,approval:livingApproval,ms:boot});
       if (entitiesApproval) applyEntitiesUpgrade({db,world,projectId,worldInstanceId,approval:entitiesApproval,ms:boot});
       if (ecologyApproval) applyEcologyUpgrade({db,core,world,projectId,worldInstanceId,approval:ecologyApproval,ms:boot});
+      if (craftApproval) applyCraftUpgrade({db,core,projectId,worldInstanceId,approval:craftApproval,ms:boot});
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });
@@ -409,7 +410,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     const model=models.select(c);
     requireThat(model,'CAPABILITY_UNAVAILABLE');
     const isChatV4=room.isChatV4(c.personaId);
-    const bionicMemory=one('SELECT toolCatalogVersion FROM people WHERE personaId=?',c.personaId)?.toolCatalogVersion===bionicCatalogVersion;
+    const bionicMemory=[bionicCatalogVersion,ecologyCatalogVersion].includes(one('SELECT toolCatalogVersion FROM people WHERE personaId=?',c.personaId)?.toolCatalogVersion);
     if (isChat(c)) {
       const thinking=identity.person(c.personaId).thinking;
       requireThat(model.thinking.includes(thinking),'CAPABILITY_UNAVAILABLE');
@@ -534,7 +535,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         const res=await core.consolidateSleep({
           sdk,
           generate:available()?generate:undefined,
-          allowPersona:(personaId,row)=>(sleepConsolidation===true || [chatCatalogVersion,bionicCatalogVersion].includes(row?.toolCatalogVersion)) && !fault && usable(core.stats()),
+          allowPersona:(personaId,row)=>(sleepConsolidation===true || [chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion].includes(row?.toolCatalogVersion)) && !fault && usable(core.stats()),
         });
         if (res) { core.drain(); return res.status; }
       }

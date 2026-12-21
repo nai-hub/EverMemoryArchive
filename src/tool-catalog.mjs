@@ -1,8 +1,9 @@
 import {createHash} from 'node:crypto';
 
-import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition} from './life-tools.mjs';
 import {tools as conversation,idleNotebook,chatTools} from './conversation-tools.mjs';
 
+export const ecologyCatalogVersion = 'ema-tools/6';
 export const bionicCatalogVersion = 'ema-tools/5';
 export const chatCatalogVersion = 'ema-tools/4';
 export const sceneCatalogVersion = 'ema-tools/3';
@@ -15,6 +16,7 @@ const objectTools = ['open','close','use'];
 export const townTools = Object.freeze([...legacyTownTools,...objectTools]);
 export const sceneTownTools = Object.freeze([...townTools,'focus']);
 export const bionicTownTools = Object.freeze([...sceneTownTools,'remember']);
+export const ecologyTownTools = bionicTownTools;
 
 const groups = Object.freeze({
   scene: ['observe','inspect','move','take','put'],
@@ -148,12 +150,27 @@ const bionicList = [
 const bionicEntries = new Map(bionicList.map(e => [e.name, e]));
 const bionicDigest = hash([bionicCatalogVersion, ...bionicEntries.values()]);
 
+// ema-tools/6: ecology catalog extending use(inputRefs 0..3, optional text <= 160).
+const useV6Def = lifeV6Definition('use');
+if (!useV6Def || !boundedSchema(useV6Def.parameters)) throw Error('INVALID_TOOL_CATALOG');
+const useV6Entry = freeze({
+  ...bionicEntries.get('use'),
+  version: '6',
+  definitions: [useV6Def],
+});
+const ecologyList = [
+  ...bionicList.filter(e => e.name !== 'use'),
+  useV6Entry,
+].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+const ecologyEntries = new Map(ecologyList.map(e => [e.name, e]));
+const ecologyDigest = hash([ecologyCatalogVersion, ...ecologyEntries.values()]);
+
 export function toolHandler(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name)) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry.handler:undefined;
 }
 export function toolPolicy(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name)) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry:undefined;
 }
 export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersion) {
@@ -162,6 +179,7 @@ export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersi
   if (subjectKind==='persona' && version===sceneCatalogVersion) return sceneDigest;
   if (subjectKind==='persona' && version===chatCatalogVersion) return chatDigest;
   if (subjectKind==='persona' && version===bionicCatalogVersion) return bionicDigest;
+  if (subjectKind==='persona' && version===ecologyCatalogVersion) return ecologyDigest;
 }
 
 function boundedSchema(schema,depth=0) {
@@ -185,7 +203,8 @@ export function catalogSnapshot(definitions,subjectKind='persona',catalogVersion
   if (original && (subjectKind!=='persona' || catalogVersion!==lifeCatalogVersion)) throw Error('INVALID_TOOL_CATALOG');
   const catalogDigest=original?originalLifeDigest:toolCatalogDigest(subjectKind,catalogVersion);
   if (!catalogDigest) throw Error('INVALID_TOOL_CATALOG');
-  const policy=name=>catalogVersion===bionicCatalogVersion ? bionicEntries.get(name)
+  const policy=name=>catalogVersion===ecologyCatalogVersion ? ecologyEntries.get(name)
+    : catalogVersion===bionicCatalogVersion ? bionicEntries.get(name)
     : catalogVersion===chatCatalogVersion ? chatEntries.get(name)
     : catalogVersion===sceneCatalogVersion ? sceneEntries.get(name)
     : catalogVersion===lifeCatalogVersion ? (original?originalLife:lifeEntries).get(name)
@@ -230,7 +249,12 @@ export function validToolSet(person,snapshot) {
 }
 
 export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=false}={}) {
-  if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>bionicTownTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length) throw Error('INVALID_POLICY');
+  if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>ecologyTownTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length) throw Error('INVALID_POLICY');
+  if (catalogVersion===ecologyCatalogVersion) {
+    if (tools.some(name=>!ecologyTownTools.includes(name))) throw Error('INVALID_POLICY');
+    const expanded=tools.some(name=>objectTools.includes(name));
+    return Object.freeze({tools:Object.freeze([...tools]),catalogVersion,catalogDigest:ecologyDigest,objectGrant:expanded});
+  }
   if (catalogVersion===bionicCatalogVersion) {
     if (tools.some(name=>!bionicTownTools.includes(name))) throw Error('INVALID_POLICY');
     const expanded=tools.some(name=>objectTools.includes(name));
@@ -277,7 +301,7 @@ export function trimToolResult(name,value,subjectKind='persona') {
   const policy=toolPolicy(name,subjectKind);
   if (!policy) return {status:'rejected',reasonCode:'CAPABILITY_UNAVAILABLE'};
   const maxResultBytes=subjectKind==='persona'
-    ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0,bionicEntries.get(name)?.maxResultBytes??0)
+    ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0,bionicEntries.get(name)?.maxResultBytes??0,ecologyEntries.get(name)?.maxResultBytes??0)
     : policy.maxResultBytes;
   let nodes=0;
   const copy=(v,depth=0)=>{

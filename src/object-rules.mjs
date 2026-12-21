@@ -1,7 +1,8 @@
 // Unified entity + traits rule engine (world_entities + entity_* capability tables).
 import { randomUUID } from 'node:crypto';
 import { digest, id } from './runtime.mjs';
-import { isEnvironmentEnabled, evaluatePlaceEnvironment, evaluateEntityWetness, settleEntitySurface } from './environment-rules.mjs';
+import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, evaluatePlaceEnvironment, evaluateEntityWetness, settleEntitySurface } from './environment-rules.mjs';
+import { evaluateCraft } from './craft-recipes.mjs';
 import { objectGrants } from './tool-catalog.mjs';
 import {
   resolveDefId, getDef, isValidFixtureTemplate, defaultTagsFor,
@@ -15,6 +16,9 @@ const FACILITY_AFFORDANCES = {
   bed: ['lie_down', 'get_up'],
   lamp: ['switch_on', 'switch_off'],
   desk: ['sit', 'stand'],
+  cookware: ['cook', 'discard'],
+  shelf: ['leave_note'],
+  noteboard: ['post_note'],
 };
 const defaultAffordances = t => FACILITY_AFFORDANCES[t] ?? [];
 const defaultState = (t, s) => JSON.stringify(s ?? (t === 'lamp' ? { lit: true } : {}));
@@ -134,8 +138,24 @@ function createUnifiedSchema(db) {
       waterUnits INTEGER NOT NULL DEFAULT 0 CHECK(waterUnits >= 0),
       lastWateredAt INTEGER,
       lastSourceId TEXT,
-      revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0)
+      revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+      stage TEXT NOT NULL DEFAULT 'seedling' CHECK(stage IN ('seedling','growing','lush','harvestable')),
+      moisture INTEGER NOT NULL DEFAULT 300 CHECK(moisture BETWEEN 0 AND 1000),
+      growthPoints INTEGER NOT NULL DEFAULT 0 CHECK(growthPoints >= 0),
+      lastEvaluatedAt INTEGER,
+      harvestedCount INTEGER NOT NULL DEFAULT 0
     ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS world_notes(
+      noteId TEXT PRIMARY KEY,
+      targetType TEXT NOT NULL CHECK(targetType IN ('place','entity')),
+      targetId TEXT NOT NULL,
+      authorId TEXT NOT NULL REFERENCES world_actors,
+      text TEXT NOT NULL,
+      createdAt INTEGER NOT NULL,
+      receiptId TEXT UNIQUE NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS world_notes_target ON world_notes(targetType, targetId, createdAt);
   `);
   if (hasTable(db, 'people')) {
     db.exec(`
@@ -372,15 +392,165 @@ function migrateLegacyTablesToEntities(db) {
   if (db.prepare('PRAGMA foreign_key_check').get()) throw Error('OBJECT_FENCE');
 }
 
+function ensurePlantLifecycleColumns(db) {
+  if (!hasTable(db, 'world_plant_states')) return;
+  const cols = new Set(db.prepare('PRAGMA table_info(world_plant_states)').all().map(r => r.name));
+  if (!cols.has('stage')) db.exec("ALTER TABLE world_plant_states ADD COLUMN stage TEXT NOT NULL DEFAULT 'seedling' CHECK(stage IN ('seedling','growing','lush','harvestable'))");
+  if (!cols.has('moisture')) db.exec('ALTER TABLE world_plant_states ADD COLUMN moisture INTEGER NOT NULL DEFAULT 300 CHECK(moisture BETWEEN 0 AND 1000)');
+  if (!cols.has('growthPoints')) db.exec('ALTER TABLE world_plant_states ADD COLUMN growthPoints INTEGER NOT NULL DEFAULT 0 CHECK(growthPoints >= 0)');
+  if (!cols.has('lastEvaluatedAt')) db.exec('ALTER TABLE world_plant_states ADD COLUMN lastEvaluatedAt INTEGER');
+  if (!cols.has('harvestedCount')) db.exec('ALTER TABLE world_plant_states ADD COLUMN harvestedCount INTEGER NOT NULL DEFAULT 0');
+}
+
+export function stageForGrowth(growthPoints) {
+  if (growthPoints >= 1800) return 'harvestable';
+  if (growthPoints >= 900) return 'lush';
+  if (growthPoints >= 300) return 'growing';
+  return 'seedling';
+}
+
+export function evaluatePlantState(db, itemId, at) {
+  if (!hasTable(db, 'world_plant_states') || !hasTable(db, 'world_entities')) return null;
+  const ps = db.prepare('SELECT * FROM world_plant_states WHERE itemId=?').get(itemId);
+  if (!ps) return null;
+  const e = db.prepare('SELECT id, placeId, holderId, parentId FROM world_entities WHERE id=?').get(itemId);
+  if (!e) return null;
+
+  let moisture = ps.moisture ?? 300;
+  let growthPoints = ps.growthPoints ?? 0;
+  let t0 = ps.lastEvaluatedAt;
+  const envEnabled = isEnvironmentEnabled(db);
+  const hasSpans = hasTable(db, 'world_weather_spans');
+  let rained = false;
+
+  if (t0 == null) {
+    if (ps.lastWateredAt != null && ps.lastWateredAt < at) {
+      t0 = ps.lastWateredAt;
+      if (ps.hydrated && moisture < 500) moisture = Math.min(1000, moisture + 300);
+    } else if (envEnabled && hasSpans) {
+      const minStart = db.prepare('SELECT min(startAt) m FROM world_weather_spans WHERE startAt < ?').get(at)?.m;
+      t0 = minStart ?? at;
+    } else {
+      t0 = at;
+    }
+  }
+
+  if (t0 < at) {
+    const exposed = e.placeId != null && e.holderId == null && e.parentId == null && !isPlaceSheltered(db, e.placeId);
+    const spans = envEnabled && hasSpans
+      ? db.prepare('SELECT kind, startAt, endAt FROM world_weather_spans WHERE endAt > ? AND startAt < ?').all(t0, at)
+      : [];
+    const sheltered = e.placeId ? isPlaceSheltered(db, e.placeId) : true;
+    const staticLit = e.placeId && hasTable(db, 'mat_lights')
+      ? Boolean(db.prepare('SELECT lit FROM mat_lights WHERE place=?').get(e.placeId)?.lit ?? 1)
+      : false;
+    let anyLampLit = false;
+    if (envEnabled && sheltered && e.placeId && hasTable(db, 'entity_fixtures')) {
+      for (const lamp of db.prepare("SELECT e.state FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.placeId=? AND ef.template='lamp' AND e.rule=1").all(e.placeId)) {
+        try {
+          const parsed = lamp.state ? JSON.parse(lamp.state) : {};
+          if (parsed.lit !== false) { anyLampLit = true; break; }
+        } catch { /* ignore */ }
+      }
+    }
+    const blackout = e.placeId && hasTable(db, 'mat_blackouts')
+      ? !!db.prepare('SELECT 1 FROM mat_blackouts WHERE place=?').get(e.placeId)
+      : false;
+
+    const cuts = new Set([t0, at]);
+    for (const sp of spans) {
+      if (sp.startAt > t0 && sp.startAt < at) cuts.add(sp.startAt);
+      if (sp.endAt > t0 && sp.endAt < at) cuts.add(sp.endAt);
+    }
+    const startDate = new Date(t0 * 1000);
+    startDate.setHours(0, 0, 0, 0);
+    const endMs = at * 1000;
+    for (let cursor = new Date(startDate); cursor.getTime() < endMs; cursor.setDate(cursor.getDate() + 1)) {
+      for (const [hh, mm] of [[5, 30], [19, 30]]) {
+        const bd = new Date(cursor);
+        bd.setHours(hh, mm, 0, 0);
+        const ts = Math.floor(bd.getTime() / 1000);
+        if (ts > t0 && ts < at) cuts.add(ts);
+      }
+    }
+    const sortedCuts = [...cuts].sort((a, b) => a - b);
+
+    for (let i = 0; i < sortedCuts.length - 1; i++) {
+      const a = sortedCuts[i];
+      const b = sortedCuts[i + 1];
+      if (a >= b) continue;
+      const hours = (b - a) / 3600;
+      const isRain = envEnabled && exposed && spans.some(s => s.kind === 'rain' && s.startAt <= a && s.endAt >= b);
+      if (isRain) rained = true;
+      const netRate = (isRain ? 250 : 0) - 25;
+      let m1;
+      let hoursAbove200 = 0;
+      if (netRate >= 0) {
+        m1 = Math.min(1000, moisture + netRate * hours);
+        if (moisture >= 200) hoursAbove200 = hours;
+        else if (m1 >= 200) hoursAbove200 = Math.max(0, hours - (200 - moisture) / netRate);
+      } else {
+        m1 = Math.max(0, moisture + netRate * hours);
+        if (moisture >= 200) hoursAbove200 = Math.min(hours, (moisture - 200) / (-netRate));
+      }
+
+      const lit = e.placeId != null && e.holderId == null && e.parentId == null && (
+        !envEnabled
+          ? staticLit
+          : (sheltered ? ((solarCycle(a).naturalLit || anyLampLit) && !blackout) : (solarCycle(a).naturalLit && !blackout))
+      );
+
+      if (lit && hoursAbove200 > 0) {
+        growthPoints += 180 * hoursAbove200;
+      }
+      moisture = m1;
+    }
+  }
+
+  const finalMoisture = Math.min(1000, Math.max(0, Math.round(moisture)));
+  const finalGrowth = Math.max(0, Math.round(growthPoints));
+  const stage = stageForGrowth(finalGrowth);
+  const hydrated = Boolean(ps.hydrated || rained) && finalMoisture >= 200;
+  return {
+    stage,
+    moisture: finalMoisture,
+    growthPoints: finalGrowth,
+    hydrated,
+    waterUnits: ps.waterUnits ?? 0,
+    harvestedCount: ps.harvestedCount ?? 0,
+    lastEvaluatedAt: at,
+    revision: ps.revision,
+  };
+}
+
+export function readEntityNotes(db, targetId, { includeAuthorId = false, limit = 16 } = {}) {
+  if (!hasTable(db, 'world_notes')) return [];
+  const hasSocial = hasTable(db, 'social_actors');
+  const rows = hasSocial
+    ? db.prepare(`SELECT n.noteId, n.authorId, coalesce(d.displayName, n.authorId) AS authorName, n.text, n.createdAt
+        FROM world_notes n LEFT JOIN social_actors d ON d.personaId=n.authorId
+        WHERE n.targetType='entity' AND n.targetId=?
+        ORDER BY n.createdAt ASC, n.rowid ASC LIMIT ?`).all(targetId, limit)
+    : db.prepare(`SELECT n.noteId, n.authorId, n.authorId AS authorName, n.text, n.createdAt
+        FROM world_notes n
+        WHERE n.targetType='entity' AND n.targetId=?
+        ORDER BY n.createdAt ASC, n.rowid ASC LIMIT ?`).all(targetId, limit);
+  return rows.map(r => includeAuthorId
+    ? { noteId: r.noteId, authorId: r.authorId, authorName: r.authorName, text: r.text, createdAt: r.createdAt }
+    : { noteId: r.noteId, authorName: r.authorName, text: r.text, createdAt: r.createdAt });
+}
+
 export function ensureEntityTables(db) {
   const hasEntities = hasTable(db, 'world_entities');
   const hasLegacy = ['world_items', 'world_objects', 'world_facilities', 'mat_items']
     .some(name => hasTable(db, name));
   if (!hasEntities && hasLegacy) {
     migrateLegacyTablesToEntities(db);
+    ensurePlantLifecycleColumns(db);
     return;
   }
   createUnifiedSchema(db);
+  ensurePlantLifecycleColumns(db);
 }
 
 export const ensureObjectTables = ensureEntityTables;
@@ -545,30 +715,34 @@ export function seedFacilities(db, facilities = [], idempotent = false, limit = 
         .run(f.id, capacity, '["book"]'));
     }
     if (f.template === 'planter') {
-      db.prepare('INSERT OR IGNORE INTO world_plant_states VALUES(?,0,0,NULL,NULL,1)').run(f.id);
+      db.prepare('INSERT OR IGNORE INTO world_plant_states(itemId,hydrated,waterUnits,lastWateredAt,lastSourceId,revision) VALUES(?,0,0,NULL,NULL,1)').run(f.id);
     }
   }
 }
 
-export function seedPlantStates(db, items = [], idempotent = false) {
+export function seedPlantStates(db, items = [], idempotent = false, at = null) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
   if (!Array.isArray(items)) return;
   for (const item of items) {
     if (item && (item.id === 'plant' || item.template === 'planter' || item.defId === 'herb.mint_plant' || item.defId === 'fixture.planter')) {
-      if (idempotent) db.prepare('INSERT OR IGNORE INTO world_plant_states VALUES(?,0,0,NULL,NULL,1)').run(item.id);
-      else ensure(db.prepare('INSERT INTO world_plant_states VALUES(?,0,0,NULL,NULL,1)').run(item.id));
+      if (idempotent) {
+        db.prepare('INSERT OR IGNORE INTO world_plant_states(itemId,hydrated,waterUnits,lastWateredAt,lastSourceId,revision,lastEvaluatedAt) VALUES(?,0,0,NULL,NULL,1,?)').run(item.id, at);
+      } else {
+        ensure(db.prepare('INSERT INTO world_plant_states(itemId,hydrated,waterUnits,lastWateredAt,lastSourceId,revision,lastEvaluatedAt) VALUES(?,0,0,NULL,NULL,1,?)').run(item.id, at));
+      }
     }
   }
 }
 
-export function buildFacility(db, { id: facId, defId: givenDefId, name, placeId, template, capacity = 1, source = 'I11', limit = 64 }) {
+export function buildFacility(db, { id: facId, defId: givenDefId, name, placeId, template, capacity = 1, source = 'I11', limit = 64, at = null }) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
   valid(id(facId) && isValidFixtureTemplate(template) && Number.isSafeInteger(capacity) && capacity >= 1 && capacity <= 16);
   if (floorCount(db, placeId) >= limit) throw Error('NOT_AVAILABLE');
   const defId = resolveDefId({ defId: givenDefId, template, name });
-  const affordances = defaultAffordances(template);
+  const def = getDef(defId);
+  const affordances = def?.fixture?.affordances ? [...def.fixture.affordances] : defaultAffordances(template);
   const state = defaultState(template);
   ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
     VALUES(?,?,?,1,1,NULL,'[]',?,NULL,NULL,?,1)`).run(facId, defId, name, placeId, state));
@@ -578,7 +752,55 @@ export function buildFacility(db, { id: facId, defId: givenDefId, name, placeId,
     ensure(db.prepare('INSERT INTO entity_containers(entityId,capacity,opened,transparent,acceptTags) VALUES(?,?,1,0,?)')
       .run(facId, capacity, '["book"]'));
   }
-  if (template === 'planter') ensure(db.prepare('INSERT INTO world_plant_states VALUES(?,0,0,NULL,NULL,1)').run(facId));
+  if (template === 'planter') {
+    ensure(db.prepare('INSERT INTO world_plant_states(itemId,hydrated,waterUnits,lastWateredAt,lastSourceId,revision,lastEvaluatedAt) VALUES(?,0,0,NULL,NULL,1,?)').run(facId, at));
+  }
+}
+
+export function seedCraftResources(db, { facilities = [], items = [], at, limit = 64 } = {}) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  ensureEntityTables(db);
+  if (hasTable(db, 'world_plant_states')) {
+    db.prepare('UPDATE world_plant_states SET lastEvaluatedAt=coalesce(lastWateredAt,?) WHERE lastEvaluatedAt IS NULL').run(at);
+  }
+  for (const f of facilities) {
+    const row = db.prepare('SELECT e.revision, ef.affordances FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.id=?').get(f.id);
+    const nextAff = JSON.stringify(f.affordances);
+    if (row && row.affordances !== nextAff) {
+      ensure(db.prepare('UPDATE entity_fixtures SET affordances=? WHERE entityId=?').run(nextAff, f.id));
+      ensure(db.prepare('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?').run(f.id, row.revision));
+    }
+  }
+  for (const item of items) {
+    if (db.prepare('SELECT 1 FROM world_entities WHERE id=?').get(item.id)) continue;
+    let parentId = item.parentId ?? null;
+    let placeId = parentId ? null : (item.placeId ?? null);
+    if (parentId) {
+      const cap = db.prepare('SELECT capacity FROM entity_containers WHERE entityId=?').get(parentId)?.capacity ?? 0;
+      const used = db.prepare('SELECT count(*) n FROM world_entities WHERE parentId=?').get(parentId).n;
+      if (used >= cap) {
+        parentId = null;
+        placeId = item.placeId ?? 'kitchen';
+      }
+    }
+    if (placeId) valid(floorCount(db, placeId) < limit);
+    ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+      VALUES(?,?,?,1,0,NULL,'[]',?,NULL,?,'{}',1)`).run(item.id, item.defId, item.name, placeId, parentId));
+    if (item.kind === 'book') {
+      const pages = item.pages ?? [];
+      ensure(db.prepare('INSERT INTO entity_readables(entityId,rule,total,contentRevision) VALUES(?,?,?,1)').run(item.id, RULE, pages.length));
+      const ins = db.prepare('INSERT INTO mat_pages VALUES(?,?,?,?,?)');
+      for (let i = 0; i < pages.length; i++) ins.run(item.id, 1, i + 1, pages[i], digest(pages[i]));
+    } else {
+      const portions = item.portions ?? 1;
+      const tags = JSON.stringify(defaultTagsFor(item.defId));
+      ensure(db.prepare('INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,?,?,?,?,?)')
+        .run(item.id, item.kind, RULE, portions, portions, tags));
+      ensure(db.prepare('INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,?,?,?,?)')
+        .run(item.id, `env:craft_seed:${item.id}`, RULE, at, digest({ id: item.id, defId: item.defId, at }), portions));
+    }
+    if (placeId && isEnvironmentEnabled(db)) settleEntitySurface(db, item.id, at);
+  }
 }
 
 export function buildObject(db, { id: objId, defId: givenDefId, name, placeId, shape, capacity = 0, transparent = false, fixed = false, at, source = 'I11', limit = 64 }) {
@@ -605,8 +827,10 @@ function shapeOfEntity(row) {
   if (row.containerCapacity != null) {
     return (row.containerCapacity === 0 && row.acceptTags === '[]') ? 'panel' : 'storage';
   }
-  if (row.originSourceEvent != null || getDef(row.defId)?.category === 'vessel') return 'vessel';
-  return getDef(row.defId)?.category === 'solid' ? 'solid' : null;
+  const cat = getDef(row.defId)?.category;
+  if (cat === 'vessel') return 'vessel';
+  if (cat === 'solid') return 'solid';
+  return null;
 }
 
 function objectEvidence(db) {
@@ -617,7 +841,7 @@ function objectEvidence(db) {
   function supported(e) {
     if (e.rule !== RULE) return false;
     const origin = originById.get(e.id);
-    const isVessel = e.consumableKind === 'water' && (origin != null || getDef(e.defId)?.category === 'vessel');
+    const isVessel = e.consumableKind === 'water' && getDef(e.defId)?.category === 'vessel';
     if (!origin && !isVessel) return true;
     if (!origin || origin.rule !== RULE || !validOriginEvent(db, e.id, origin.sourceEvent)) return false;
     if (!isVessel) {
@@ -658,12 +882,13 @@ export function publicFacilities(db) {
       arr.push(row.displayName);
     }
   }
+  const atTick = hasTable(db, 'world_clock') ? (db.prepare('SELECT tick FROM world_clock').get()?.tick ?? null) : null;
   return db.prepare(`SELECT e.id,e.defId,e.name,e.placeId,e.owner,e.users,e.state,
       ef.template,ef.capacity,ef.affordances,
       ec.capacity AS containerCapacity,ec.opened,ec.acceptTags,
       p.name AS placeName,b.texture,
       (SELECT count(*) FROM entity_occupancy o WHERE o.entityId=e.id) AS occCount,
-      ps.hydrated,ps.waterUnits
+      ps.hydrated,ps.waterUnits,ps.lastEvaluatedAt,ps.lastWateredAt
     FROM world_entities e
     JOIN entity_fixtures ef ON ef.entityId=e.id
     JOIN town_public_places p ON p.id=e.placeId AND p.lit=1
@@ -675,6 +900,10 @@ export function publicFacilities(db) {
     .map(r => {
       const isContainer = r.containerCapacity != null && !(r.containerCapacity === 0 && r.acceptTags === '[]');
       const proj = isContainer ? containerProjection(db, r.id) : null;
+      const notes = r.template === 'noteboard' ? readEntityNotes(db, r.id, { limit: r.capacity }) : null;
+      const plantEval = r.hydrated !== null ? evaluatePlantState(db, r.id, atTick ?? r.lastEvaluatedAt ?? r.lastWateredAt ?? 0) : null;
+      const affordances = JSON.parse(r.affordances);
+      if (plantEval?.stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
       return {
         id: r.id,
         defId: r.defId,
@@ -683,13 +912,14 @@ export function publicFacilities(db) {
         kind: 'facility',
         template: r.template,
         capacity: r.capacity,
-        occupied: proj ? proj.occupied : r.occCount,
-        affordances: JSON.parse(r.affordances),
+        occupied: notes ? notes.length : proj ? proj.occupied : r.occCount,
+        affordances,
         state: r.state ? JSON.parse(r.state) : {},
         occupants: occByFac.get(r.id) ?? [],
         texture: !!r.texture,
         ...(proj && { contents: proj.contents }),
-        ...(r.hydrated !== null && { hydrated: !!r.hydrated, waterUnits: r.waterUnits }),
+        ...(notes && { notes }),
+        ...(plantEval && { hydrated: plantEval.hydrated, waterUnits: plantEval.waterUnits, stage: plantEval.stage, moisture: plantEval.moisture }),
       };
     });
 }
@@ -700,12 +930,13 @@ export function publicFacilities(db) {
 export function publicFloorEntities(db) {
   if (!hasTable(db, 'world_entities')) return [];
   const { units, supported } = objectEvidence(db);
+  const atTick = hasTable(db, 'world_clock') ? (db.prepare('SELECT tick FROM world_clock').get()?.tick ?? null) : null;
   return db.prepare(`SELECT e.id,e.defId,e.name,e.placeId,e.rule,e.fixed,
       ec.capacity AS containerCapacity,ec.opened,ec.transparent,ec.acceptTags,
       cm.kind AS consumableKind,cm.total AS consumableTotal,cm.portions AS consumablePortions,
       rd.total AS readableTotal,
       orig.sourceEvent AS originSourceEvent,
-      ps.hydrated,ps.waterUnits,
+      ps.hydrated,ps.waterUnits,ps.lastEvaluatedAt,ps.lastWateredAt,
       b.texture
     FROM world_entities e
     JOIN town_public_places p ON p.id=e.placeId AND p.lit=1
@@ -746,10 +977,18 @@ export function publicFloorEntities(db) {
         return { id: r.id, defId: r.defId, name: r.name, placeId: r.placeId, kind: 'solid', texture: !!r.texture };
       }
       const kind = r.readableTotal ? 'book' : (r.consumableKind ?? 'item');
+      const plantEval = r.hydrated !== null ? evaluatePlantState(db, r.id, atTick ?? r.lastEvaluatedAt ?? r.lastWateredAt ?? 0) : null;
       return {
         id: r.id, defId: r.defId, name: r.name, placeId: r.placeId, kind,
         ...(r.consumablePortions > 0 && { portions: r.consumablePortions }),
-        ...(r.hydrated !== null && { template: 'planter', hydrated: !!r.hydrated, waterUnits: r.waterUnits, uses: ['water'] }),
+        ...(plantEval && {
+          template: 'planter',
+          hydrated: plantEval.hydrated,
+          waterUnits: plantEval.waterUnits,
+          stage: plantEval.stage,
+          moisture: plantEval.moisture,
+          uses: plantEval.stage === 'harvestable' ? ['water', 'harvest'] : ['water'],
+        }),
         texture: !!r.texture,
       };
     });
@@ -892,7 +1131,7 @@ export function objectRules(db, clock, body, limit) {
       o.unsupported = !supported(o);
       o.busy = !!get('SELECT 1 FROM entity_transient_occupancy WHERE entityId=? AND untilMs>?', o.id, ms);
       o.shape = shapeOfEntity(o);
-      o.isObject = o.originSourceEvent != null || o.containerCapacity != null;
+      o.isObject = o.shape !== null;
       o.isVessel = o.shape === 'vessel';
     }
 
@@ -908,15 +1147,31 @@ export function objectRules(db, clock, body, limit) {
         if (o.placeId !== s.actor.place) continue;
         const facPermitted = permitted(o, who);
         const isShelf = o.facTemplate === 'shelf';
-        const occupied = isShelf ? slots(o.id) : get('SELECT count(*) n FROM entity_occupancy WHERE entityId=?', o.id).n;
+        const isNoteboard = o.facTemplate === 'noteboard';
+        const boardNotes = isNoteboard ? readEntityNotes(db, o.id, { limit: o.facCapacity }).map(({ authorName, text, createdAt }) => ({ authorName, text, createdAt })) : null;
+        const shelfNotes = isShelf && hasTable(db, 'world_notes')
+          ? (hasTable(db, 'social_actors')
+            ? db.prepare(`SELECT e.name AS book, coalesce(d.displayName, n.authorId) AS authorName, n.text, n.createdAt
+                FROM world_notes n JOIN world_entities e ON e.id=n.targetId
+                LEFT JOIN social_actors d ON d.personaId=n.authorId
+                WHERE n.targetType='entity' AND e.parentId=?
+                ORDER BY n.createdAt ASC, n.rowid ASC LIMIT 16`).all(o.id)
+            : db.prepare(`SELECT e.name AS book, n.authorId AS authorName, n.text, n.createdAt
+                FROM world_notes n JOIN world_entities e ON e.id=n.targetId
+                WHERE n.targetType='entity' AND e.parentId=?
+                ORDER BY n.createdAt ASC, n.rowid ASC LIMIT 16`).all(o.id))
+          : null;
+        const occupied = isNoteboard
+          ? boardNotes.length
+          : isShelf ? slots(o.id) : get('SELECT count(*) n FROM entity_occupancy WHERE entityId=?', o.id).n;
         const selfSeated = anySeated === o.id;
         const affordances = JSON.parse(o.facAffordances);
         const parsedState = o.state ? JSON.parse(o.state) : {};
         const facilityRef = s.ref('facility', o.id, o.revision);
         const uses = [];
-        let affordance, affordanceRef, hydrated, waterUnits, destinationRef;
+        let affordance, affordanceRef, affordanceOptions, hydrated, waterUnits, stage, moisture, destinationRef;
         const occupants = [];
-        if (!isShelf) {
+        if (!isShelf && !isNoteboard) {
           for (const occ of db.prepare('SELECT personaId FROM entity_occupancy WHERE entityId=? ORDER BY since,personaId').all(o.id)) {
             const peer = peerById.get(occ.personaId);
             if (peer) {
@@ -926,12 +1181,22 @@ export function objectRules(db, clock, body, limit) {
           }
         }
         if (o.facTemplate === 'planter') {
-          hydrated = !!o.plantHydrated;
-          waterUnits = o.plantWaterUnits ?? 0;
+          const pe = evaluatePlantState(db, o.id, clock());
+          hydrated = pe ? pe.hydrated : !!o.plantHydrated;
+          waterUnits = pe ? pe.waterUnits : (o.plantWaterUnits ?? 0);
+          stage = pe?.stage ?? 'seedling';
+          moisture = pe?.moisture;
+          if (stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
           if (facPermitted && grants?.has('use')) {
             uses.push('use');
             affordance = 'water';
             affordanceRef = s.ref('water', facilityRef, o.plantRevision ?? 1);
+            affordanceOptions = [
+              { affordance: 'water', affordanceRef, minInputs: 1, maxInputs: 1 },
+              ...(stage === 'harvestable'
+                ? [{ affordance: 'harvest', affordanceRef: s.ref('harvest', facilityRef, o.plantRevision ?? 1), minInputs: 0, maxInputs: 0 }]
+                : []),
+            ];
           }
         } else if (facPermitted && OCCUPIABLE_TEMPLATES.has(o.facTemplate) && grants?.has('use')) {
           const enterOp = o.facTemplate === 'bed' ? 'lie_down' : 'sit';
@@ -946,12 +1211,34 @@ export function objectRules(db, clock, body, limit) {
           uses.push('use');
           affordance = isLit ? 'switch_off' : 'switch_on';
           affordanceRef = s.ref(affordance, facilityRef);
+        } else if (facPermitted && grants?.has('use') && s.viewer.ecologyV6 && o.facTemplate === 'cookware' && affordances.length) {
+          uses.push('use');
+          affordanceOptions = affordances.map(aff => ({
+            affordance: aff,
+            affordanceRef: s.ref(aff, facilityRef),
+            ...(aff === 'cook' ? { minInputs: 1, maxInputs: 3 } : aff === 'brew' ? { minInputs: 2, maxInputs: 3 } : { minInputs: 1, maxInputs: 1 }),
+          }));
+          affordance = affordanceOptions[0].affordance;
+          affordanceRef = affordanceOptions[0].affordanceRef;
+        } else if (facPermitted && grants?.has('use') && s.viewer.ecologyV6 && isShelf && affordances.includes('leave_note')) {
+          uses.push('use');
+          affordance = 'leave_note';
+          affordanceRef = s.ref('leave_note', facilityRef);
+          affordanceOptions = [{ affordance: 'leave_note', affordanceRef, acceptsText: true, minInputs: 1, maxInputs: 1 }];
+        } else if (facPermitted && grants?.has('use') && s.viewer.ecologyV6 && isNoteboard && affordances.includes('post_note')) {
+          if (occupied < o.facCapacity) {
+            uses.push('use');
+            affordance = 'post_note';
+            affordanceRef = s.ref('post_note', facilityRef);
+            affordanceOptions = [{ affordance: 'post_note', affordanceRef, acceptsText: true, minInputs: 0, maxInputs: 0 }];
+          }
         }
         if (o.containerCapacity != null && grants?.has('put') && o.opened && usable(o, who) && slots(o.id) < o.containerCapacity) {
           uses.push('put');
           destinationRef = s.ref('storage', facilityRef);
         }
         const surfaceState = envEnabled ? evaluateEntityWetness(db, o, envAt).surfaceState : 'dry';
+        const facNotes = boardNotes?.length ? boardNotes : (shelfNotes?.length ? shelfNotes : undefined);
         facs.push({
           ...o,
           template: o.facTemplate,
@@ -967,7 +1254,11 @@ export function objectRules(db, clock, body, limit) {
           ...(destinationRef && { destinationRef }),
           ...(occupants.length && { occupants }),
           ...(affordance && { affordance, affordanceRef }),
+          ...(affordanceOptions?.length && { affordanceOptions }),
           ...(hydrated !== undefined && { hydrated, waterUnits }),
+          ...(stage && { stage }),
+          ...(moisture !== undefined && { moisture }),
+          ...(facNotes && { notes: facNotes }),
           ...(surfaceState !== 'dry' && { surface: surfaceState }),
         });
         continue;
@@ -987,18 +1278,44 @@ export function objectRules(db, clock, body, limit) {
       const allowed = usable(o, who);
 
       if (!o.isObject) {
-        const plantInfo = o.plantRevision != null ? {
-          uses: (allowed && grants?.has('use')) ? ['use'] : [],
-          ...(allowed && grants?.has('use') && { affordance: 'water', affordanceRef: s.ref('water', itemRef, o.plantRevision) }),
-          hydrated: !!o.plantHydrated,
-          waterUnits: o.plantWaterUnits ?? 0,
-        } : undefined;
+        let plantInfo;
+        if (o.plantRevision != null) {
+          const pe = evaluatePlantState(db, o.id, clock());
+          const plantHydrated = pe ? pe.hydrated : !!o.plantHydrated;
+          const plantWaterUnits = pe ? pe.waterUnits : (o.plantWaterUnits ?? 0);
+          const plantStage = pe?.stage ?? 'seedling';
+          const canUsePlant = allowed && grants?.has('use');
+          const waterRef = s.ref('water', itemRef, o.plantRevision);
+          const harvestRef = s.ref('harvest', itemRef, o.plantRevision);
+          plantInfo = {
+            uses: canUsePlant ? ['use'] : [],
+            ...(canUsePlant && {
+              affordance: 'water',
+              affordanceRef: waterRef,
+              affordances: plantStage === 'harvestable' ? ['water', 'harvest'] : ['water'],
+              affordanceOptions: [
+                { affordance: 'water', affordanceRef: waterRef, minInputs: 1, maxInputs: 1 },
+                ...(plantStage === 'harvestable' ? [{ affordance: 'harvest', affordanceRef: harvestRef, minInputs: 0, maxInputs: 0 }] : []),
+              ],
+            }),
+            hydrated: plantHydrated,
+            waterUnits: plantWaterUnits,
+            stage: plantStage,
+          };
+        }
         let info = plantInfo;
+        const itemNotes = o.readableTotal != null
+          ? readEntityNotes(db, o.id).map(({ authorName, text, createdAt }) => ({ authorName, text, createdAt }))
+          : [];
         if (o.parentId) {
           const baseInfo = info ?? body?.describe(s.viewer, o.id) ?? {};
           info = { ...baseInfo, inside: chain[1].name };
         } else if (!allowed) {
           info = { uses: [] };
+        }
+        if (itemNotes.length && allowed) {
+          const baseInfo = info ?? body?.describe(s.viewer, o.id) ?? {};
+          info = { ...baseInfo, notes: itemNotes };
         }
         const surfaceState = envEnabled ? evaluateEntityWetness(db, o, envAt).surfaceState : 'dry';
         if (surfaceState !== 'dry') {
@@ -1102,8 +1419,37 @@ export function objectRules(db, clock, body, limit) {
           return { rejected: 'TARGET_OCCUPIED' };
         }
       }
+      const validNoteText = v => typeof v === 'string' && v.trim().length > 0 && v.length <= 160 && !v.includes('\0') && v.isWellFormed();
       if (fac) {
         const inputs = args.inputRefs ?? [];
+        if (fac.template === 'noteboard') {
+          if (!s.viewer.ecologyV6 || !fac.uses.includes('use') || fac.affordanceRef !== args.affordanceRef) {
+            if (args.text !== undefined && (!s.viewer.ecologyV6 || args.affordanceRef !== s.ref('post_note', fac.facilityRef) || !JSON.parse(fac.facAffordances).includes('post_note'))) {
+              return { rejected: 'INVALID_ARGUMENT' };
+            }
+            if (fac.occupied >= fac.capacity && args.affordanceRef === s.ref('post_note', fac.facilityRef) && s.viewer.ecologyV6) {
+              if (!validNoteText(args.text) || inputs.length !== 0) return { rejected: 'INVALID_ARGUMENT' };
+              return { rejected: 'CONTAINER_FULL' };
+            }
+            return { rejected: 'INCOMPATIBLE' };
+          }
+          if (inputs.length !== 0 || !validNoteText(args.text)) return { rejected: 'INVALID_ARGUMENT' };
+          if (fac.occupied >= fac.capacity) return { rejected: 'CONTAINER_FULL' };
+          return { object: true, kind: 'post_note', fac, text: args.text.trim() };
+        }
+        if (fac.template === 'shelf') {
+          if (!s.viewer.ecologyV6 || !fac.uses.includes('use') || fac.affordanceRef !== args.affordanceRef) {
+            if (args.text !== undefined) return { rejected: 'INVALID_ARGUMENT' };
+            return { rejected: 'INCOMPATIBLE' };
+          }
+          if (inputs.length !== 1 || !validNoteText(args.text)) return { rejected: 'INVALID_ARGUMENT' };
+          const book = list.find(i => i.itemRef === inputs[0]);
+          if (!book) return null;
+          if (book.busy) return { rejected: 'TARGET_OCCUPIED' };
+          if (book.readableTotal == null) return { rejected: 'INCOMPATIBLE' };
+          return { object: true, kind: 'leave_note', fac, book, text: args.text.trim() };
+        }
+        if (args.text !== undefined) return { rejected: 'INVALID_ARGUMENT' };
         if (OCCUPIABLE_TEMPLATES.has(fac.template)) {
           if (inputs.length > 1 || (inputs.length === 1 && inputs[0] !== fac.facilityRef)) return { rejected: 'INCOMPATIBLE' };
           if (fac.uses.includes('use') && fac.affordanceRef === args.affordanceRef) {
@@ -1126,24 +1472,111 @@ export function objectRules(db, clock, body, limit) {
           return { object: true, kind: 'lamp', fac, op: fac.affordance };
         }
         if (fac.template === 'planter') {
-          if (!fac.uses.includes('use') || fac.affordanceRef !== args.affordanceRef) return { rejected: 'INCOMPATIBLE' };
+          if (!fac.uses.includes('use')) return { rejected: 'INCOMPATIBLE' };
+          const opt = fac.affordanceOptions?.find(o => o.affordanceRef === args.affordanceRef);
+          if (!opt && fac.affordanceRef !== args.affordanceRef) return { rejected: 'INCOMPATIBLE' };
+          const op = opt?.affordance ?? 'water';
+          if (op === 'harvest') {
+            if (inputs.length !== 0) return { rejected: 'INCOMPATIBLE' };
+            if (evaluatePlantState(db, fac.id, clock())?.stage !== 'harvestable') return { rejected: 'INCOMPATIBLE' };
+            if (s.handFull && s.floorFull) return { rejected: 'CONTAINER_FULL' };
+            return { object: true, kind: 'harvest', plant: fac, isFacility: true };
+          }
           if (inputs.length !== 1) return { rejected: 'INCOMPATIBLE' };
           const other = resolveWaterSource(s, inputs[0]);
           if (other?.rejected) return { rejected: other.rejected };
           if (!other) return null;
           return { object: true, kind: 'plant', plant: fac, isFacility: true, other };
         }
+        if (fac.template === 'cookware') {
+          if (!s.viewer.ecologyV6 || !fac.uses.includes('use')) return { rejected: 'INCOMPATIBLE' };
+          const opt = fac.affordanceOptions?.find(o => o.affordanceRef === args.affordanceRef);
+          if (!opt) return { rejected: 'INCOMPATIBLE' };
+          if (opt.affordance === 'discard') {
+            if (inputs.length !== 1) return { rejected: 'INVALID_ARGUMENT' };
+            const targetItem = list.find(i => i.itemRef === inputs[0]);
+            if (!targetItem) return null;
+            if (targetItem.busy) return { rejected: 'TARGET_OCCUPIED' };
+            if (targetItem.fixed || targetItem.readableTotal != null || targetItem.containerCapacity != null) {
+              return { rejected: 'INCOMPATIBLE' };
+            }
+            if (targetItem.holderId !== who && targetItem.owner && targetItem.owner !== who) {
+              return { rejected: 'INCOMPATIBLE' };
+            }
+            if (targetItem.isVessel) {
+              if (!targetItem.info?.portions) return { rejected: 'INSUFFICIENT_QUANTITY' };
+              return { object: true, kind: 'discard', fac, targetItem };
+            }
+            if (!['food', 'water', 'ingredient'].includes(targetItem.consumableKind) || !(targetItem.consumablePortions > 0)) {
+              return { rejected: 'INCOMPATIBLE' };
+            }
+            return { object: true, kind: 'discard', fac, targetItem };
+          }
+          if (inputs.length === 0 || inputs.length > 3) return { rejected: 'INVALID_ARGUMENT' };
+          const resolvedInputs = [];
+          for (const ref of inputs) {
+            const targetItem = list.find(i => i.itemRef === ref);
+            if (!targetItem) return null;
+            if (targetItem.busy) return { rejected: 'TARGET_OCCUPIED' };
+            let availablePortions = 1;
+            if (targetItem.isVessel) {
+              availablePortions = targetItem.info?.portions ?? 0;
+              if (availablePortions > 0) {
+                const unit = get('SELECT batch FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', targetItem.id);
+                const source = unit && get(`SELECT e.rule,o.sourceEvent FROM world_entities e
+                  JOIN entity_origins o ON o.entityId=e.id WHERE e.id=?`, unit.batch);
+                if (!source || source.rule !== RULE || !validOriginEvent(db, unit.batch, source.sourceEvent)) return null;
+              }
+            } else if (targetItem.consumableKind != null) {
+              availablePortions = targetItem.consumablePortions ?? 0;
+            }
+            resolvedInputs.push({
+              ...targetItem,
+              tags: tagsOf(targetItem),
+              availablePortions,
+            });
+          }
+          const craftResult = evaluateCraft({
+            applianceId: fac.id,
+            applianceDefId: fac.defId,
+            affordance: opt.affordance,
+            items: resolvedInputs,
+          });
+          if (!craftResult.ok) return { rejected: craftResult.reasonCode };
+          const countsById = new Map();
+          for (const it of resolvedInputs) countsById.set(it.id, (countsById.get(it.id) ?? 0) + 1);
+          let freedHand = false;
+          for (const it of resolvedInputs) {
+            if (it.holderId === who && !it.isVessel && it.availablePortions === countsById.get(it.id)) freedHand = true;
+          }
+          if (s.handFull && !freedHand && s.floorFull) return { rejected: 'CONTAINER_FULL' };
+          return { object: true, kind: 'craft', fac, op: opt.affordance, inputItems: resolvedInputs, craftResult };
+        }
         return { rejected: 'INCOMPATIBLE' };
       }
       const item = list.find(i => !i.isObject && i.itemRef === args.targetRef && i.info?.affordance === 'water');
       if (item) {
-        if (!item.info.uses.includes('use') || item.info.affordanceRef !== args.affordanceRef) return { rejected: 'INCOMPATIBLE' };
+        if (args.text !== undefined) return { rejected: 'INVALID_ARGUMENT' };
+        if (!item.info.uses.includes('use')) return { rejected: 'INCOMPATIBLE' };
+        const opt = item.info.affordanceOptions?.find(o => o.affordanceRef === args.affordanceRef);
+        if (!opt && item.info.affordanceRef !== args.affordanceRef) return { rejected: 'INCOMPATIBLE' };
         const inputs = args.inputRefs ?? [];
+        const op = opt?.affordance ?? 'water';
+        if (op === 'harvest') {
+          if (inputs.length !== 0) return { rejected: 'INCOMPATIBLE' };
+          if (evaluatePlantState(db, item.id, clock())?.stage !== 'harvestable') return { rejected: 'INCOMPATIBLE' };
+          if (s.handFull && s.floorFull) return { rejected: 'CONTAINER_FULL' };
+          return { object: true, kind: 'harvest', plant: item, isFacility: false };
+        }
         if (inputs.length !== 1) return { rejected: 'INCOMPATIBLE' };
         const other = resolveWaterSource(s, inputs[0]);
         if (other?.rejected) return { rejected: other.rejected };
         if (!other) return null;
         return { object: true, kind: 'plant', plant: item, isFacility: false, other };
+      }
+      if (args.text !== undefined) {
+        const anyItem = list.find(i => i.itemRef === args.targetRef);
+        if (anyItem) return { rejected: 'INVALID_ARGUMENT' };
       }
       if (!args.inputRefs || args.inputRefs.length !== 1) return null;
     }
@@ -1317,17 +1750,218 @@ export function objectRules(db, clock, body, limit) {
       }
       const ps = get('SELECT * FROM world_plant_states WHERE itemId=?', plant.id);
       if (!ps) throw Error('RESOURCE_FENCE');
-      ensure(run(`UPDATE world_plant_states SET hydrated=1,waterUnits=waterUnits+1,lastWateredAt=?,lastSourceId=?,revision=revision+1
-        WHERE itemId=? AND revision=?`, at, other.id, plant.id, ps.revision));
+      const evaluated = evaluatePlantState(db, plant.id, at);
+      const nextMoisture = Math.min(1000, (evaluated?.moisture ?? ps.moisture ?? 300) + 300);
+      const nextGrowth = evaluated?.growthPoints ?? ps.growthPoints ?? 0;
+      const nextStage = stageForGrowth(nextGrowth);
+      ensure(run(`UPDATE world_plant_states SET hydrated=1,waterUnits=waterUnits+1,moisture=?,growthPoints=?,stage=?,lastWateredAt=?,lastEvaluatedAt=?,lastSourceId=?,revision=revision+1
+        WHERE itemId=? AND revision=?`, nextMoisture, nextGrowth, nextStage, at, at, other.id, plant.id, ps.revision));
       ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', plant.id, plant.revision));
       const waterUnits = ps.waterUnits + 1;
       return {
         type: 'object.changed',
-        visible: { status: 'committed', action: 'use', affordance: 'water', item: plant.name, place: s.actor.name, hydrated: true, waterUnits, source: other.name },
+        visible: { status: 'committed', action: 'use', affordance: 'water', item: plant.name, place: s.actor.name, hydrated: true, waterUnits, stage: nextStage, source: other.name },
         objectRef: plant.id,
         beforeRevision: ps.revision,
         afterRevision: ps.revision + 1,
-        changes: { rule: RULE, water: waterChange, plant: { id: plant.id, hydrated: true, waterUnits } },
+        changes: { rule: RULE, water: waterChange, plant: { id: plant.id, hydrated: true, waterUnits, stage: nextStage, moisture: nextMoisture } },
+      };
+    }
+    if (target.kind === 'harvest') {
+      const { plant } = target;
+      const at = clock();
+      const ps = get('SELECT * FROM world_plant_states WHERE itemId=?', plant.id);
+      if (!ps) throw Error('RESOURCE_FENCE');
+      const evaluated = evaluatePlantState(db, plant.id, at);
+      if (!evaluated || evaluated.stage !== 'harvestable') throw Error('RESOURCE_FENCE');
+      const nextGrowth = Math.max(300, evaluated.growthPoints - 1500);
+      const nextStage = stageForGrowth(nextGrowth);
+      const nextMoisture = evaluated.moisture;
+      const nextHydrated = nextMoisture >= 200 ? 1 : 0;
+      ensure(run(`UPDATE world_plant_states SET hydrated=?,moisture=?,growthPoints=?,stage=?,lastEvaluatedAt=?,harvestedCount=harvestedCount+1,revision=revision+1
+        WHERE itemId=? AND revision=?`, nextHydrated, nextMoisture, nextGrowth, nextStage, at, plant.id, ps.revision));
+      ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', plant.id, plant.revision));
+      const useHand = handCount(db, c.personaId) < limit;
+      if (!useHand && floorCount(db, s.actor.place) >= limit) throw Error('RESOURCE_FENCE');
+      const leafId = randomUUID();
+      const leafTags = JSON.stringify(defaultTagsFor('herb.fresh_mint_leaf'));
+      ensure(run(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+        VALUES(?, 'herb.fresh_mint_leaf', '新鲜薄荷叶', 1, 0, NULL, '[]', ?, ?, NULL, '{}', 1)`,
+        leafId, useHand ? null : s.actor.place, useHand ? c.personaId : null));
+      ensure(run(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,'ingredient',1,2,2,?)`, leafId, leafTags));
+      ensure(run(`INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,1,?,?,2)`,
+        leafId, `env:harvest:${leafId}`, at, digest({ defId: 'herb.fresh_mint_leaf', leafId, plantId: plant.id, at })));
+      if (isEnvironmentEnabled(db)) settleEntitySurface(db, leafId, at);
+      const itemRef = s.ref('entity', [[leafId, 1]], null);
+      return {
+        type: 'object.changed',
+        visible: {
+          status: 'committed',
+          action: 'use',
+          affordance: 'harvest',
+          item: plant.name,
+          place: s.actor.name,
+          stage: nextStage,
+          harvested: { name: '新鲜薄荷叶', portions: 2, itemRef },
+        },
+        objectRef: plant.id,
+        beforeRevision: ps.revision,
+        afterRevision: ps.revision + 1,
+        changes: { rule: RULE, plant: { id: plant.id, stage: nextStage, harvestedId: leafId, portions: 2 } },
+      };
+    }
+    if (target.kind === 'post_note') {
+      const { fac, text: noteText } = target;
+      const at = clock();
+      const noteCount = get("SELECT count(*) n FROM world_notes WHERE targetType='entity' AND targetId=?", fac.id).n;
+      if (noteCount >= fac.capacity) throw Error('RESOURCE_FENCE');
+      const noteId = randomUUID();
+      ensure(run(`INSERT INTO world_notes(noteId,targetType,targetId,authorId,text,createdAt,receiptId)
+        VALUES(?, 'entity', ?, ?, ?, ?, ?)`, noteId, fac.id, c.personaId, noteText, at, receiptId));
+      ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision));
+      return {
+        type: 'object.changed',
+        visible: { status: 'committed', action: 'use', affordance: 'post_note', item: fac.name, place: s.actor.name, text: noteText, occupied: noteCount + 1, capacity: fac.capacity },
+        objectRef: fac.id,
+        beforeRevision: fac.revision,
+        afterRevision: fac.revision + 1,
+        changes: { rule: RULE, note: { noteId, targetType: 'entity', targetId: fac.id } },
+      };
+    }
+    if (target.kind === 'leave_note') {
+      const { fac, book, text: noteText } = target;
+      const at = clock();
+      const noteId = randomUUID();
+      ensure(run(`INSERT INTO world_notes(noteId,targetType,targetId,authorId,text,createdAt,receiptId)
+        VALUES(?, 'entity', ?, ?, ?, ?, ?)`, noteId, book.id, c.personaId, noteText, at, receiptId));
+      ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision));
+      return {
+        type: 'object.changed',
+        visible: { status: 'committed', action: 'use', affordance: 'leave_note', item: fac.name, book: book.name, place: s.actor.name, text: noteText },
+        objectRef: fac.id,
+        beforeRevision: fac.revision,
+        afterRevision: fac.revision + 1,
+        changes: { rule: RULE, note: { noteId, targetType: 'entity', targetId: book.id, shelfId: fac.id } },
+      };
+    }
+    if (target.kind === 'discard') {
+      const { fac, targetItem } = target;
+      const at = clock();
+      for (const row of targetItem.chain) {
+        ensure(run(`INSERT INTO entity_transient_occupancy VALUES(?,?,?,?)
+          ON CONFLICT(entityId) DO UPDATE SET personaId=excluded.personaId,receiptId=excluded.receiptId,untilMs=excluded.untilMs
+          WHERE entity_transient_occupancy.untilMs<=?`, row.id, c.personaId, receiptId, c.expiresAt, ms));
+      }
+      if (targetItem.isVessel) {
+        const portionRows = db.prepare('SELECT batch,ordinal,revision FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal').all(targetItem.id);
+        for (let idx = 0; idx < portionRows.length; idx++) {
+          const unit = portionRows[idx];
+          ensure(run(`UPDATE entity_portions SET vesselId=NULL,consumedBy=?,revision=revision+1
+            WHERE batch=? AND ordinal=? AND revision=? AND vesselId=? AND consumedBy IS NULL`,
+            idx === 0 ? receiptId : `${receiptId}:${idx}`, unit.batch, unit.ordinal, unit.revision, targetItem.id));
+        }
+        ensure(run('UPDATE entity_consumables SET portions=0 WHERE entityId=?', targetItem.id));
+      } else {
+        ensure(run('UPDATE entity_consumables SET portions=0 WHERE entityId=? AND portions>0', targetItem.id));
+        ensure(run('UPDATE world_entities SET placeId=NULL,holderId=NULL,parentId=NULL WHERE id=? AND revision=? AND fixed=0',
+          targetItem.id, targetItem.revision));
+      }
+      for (const row of targetItem.chain) {
+        ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=? AND rule=?', row.id, row.revision, RULE));
+        ensure(run('DELETE FROM entity_transient_occupancy WHERE entityId=? AND receiptId=?', row.id, receiptId));
+      }
+      ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision));
+      body?.reconcileFocus?.(s.actor.place, at);
+      return {
+        type: 'object.changed',
+        visible: { status: 'committed', action: 'use', affordance: 'discard', item: fac.name, discarded: targetItem.name, place: s.actor.name },
+        objectRef: fac.id,
+        beforeRevision: fac.revision,
+        afterRevision: fac.revision + 1,
+        changes: { rule: RULE, discarded: { id: targetItem.id, name: targetItem.name } },
+      };
+    }
+    if (target.kind === 'craft') {
+      const { fac, op, inputItems, craftResult } = target;
+      const at = clock();
+      const involved = new Map();
+      const countsById = new Map();
+      const uniqueItems = new Map();
+      for (const item of inputItems) {
+        countsById.set(item.id, (countsById.get(item.id) ?? 0) + 1);
+        uniqueItems.set(item.id, item);
+        for (const row of item.chain) involved.set(row.id, row);
+      }
+      for (const row of involved.values()) {
+        ensure(run(`INSERT INTO entity_transient_occupancy VALUES(?,?,?,?)
+          ON CONFLICT(entityId) DO UPDATE SET personaId=excluded.personaId,receiptId=excluded.receiptId,untilMs=excluded.untilMs
+          WHERE entity_transient_occupancy.untilMs<=?`, row.id, c.personaId, receiptId, c.expiresAt, ms));
+      }
+      const consumed = [];
+      for (const [itemId, item] of uniqueItems.entries()) {
+        const count = countsById.get(itemId);
+        if (item.isVessel) {
+          const portionRows = db.prepare('SELECT batch,ordinal,revision FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT ?')
+            .all(itemId, count);
+          if (portionRows.length < count) throw Error('RESOURCE_FENCE');
+          for (let idx = 0; idx < portionRows.length; idx++) {
+            const unit = portionRows[idx];
+            ensure(run(`UPDATE entity_portions SET vesselId=NULL,consumedBy=?,revision=revision+1
+              WHERE batch=? AND ordinal=? AND revision=? AND vesselId=? AND consumedBy IS NULL`,
+              idx === 0 ? receiptId : `${receiptId}:${idx}`, unit.batch, unit.ordinal, unit.revision, itemId));
+          }
+          ensure(run('UPDATE entity_consumables SET portions=portions-? WHERE entityId=? AND portions>=?', count, itemId, count));
+        } else if (item.consumableKind != null) {
+          ensure(run('UPDATE entity_consumables SET portions=portions-? WHERE entityId=? AND portions=? AND portions>=?',
+            count, itemId, item.consumablePortions, count));
+          if (item.consumablePortions === count) {
+            ensure(run('UPDATE world_entities SET placeId=NULL,holderId=NULL,parentId=NULL WHERE id=? AND revision=? AND fixed=0',
+              itemId, item.revision));
+          }
+        } else {
+          if (count !== 1) throw Error('RESOURCE_FENCE');
+          ensure(run('UPDATE world_entities SET placeId=NULL,holderId=NULL,parentId=NULL WHERE id=? AND revision=? AND fixed=0',
+            itemId, item.revision));
+        }
+        consumed.push({ id: itemId, name: item.name, count });
+      }
+      for (const row of involved.values()) {
+        ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=? AND rule=?', row.id, row.revision, RULE));
+        ensure(run('DELETE FROM entity_transient_occupancy WHERE entityId=? AND receiptId=?', row.id, receiptId));
+      }
+      ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision));
+
+      const useHand = handCount(db, c.personaId) < limit;
+      if (!useHand && floorCount(db, s.actor.place) >= limit) throw Error('RESOURCE_FENCE');
+      const out = craftResult.output;
+      const outId = randomUUID();
+      const outTags = JSON.stringify(defaultTagsFor(out.defId));
+      ensure(run(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+        VALUES(?,?,?,1,0,NULL,'[]',?,?,NULL,'{}',1)`,
+        outId, out.defId, out.name, useHand ? null : s.actor.place, useHand ? c.personaId : null));
+      ensure(run(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags,recovery,quality,flavor,sensation,temperatureDelta)
+        VALUES(?,?,1,?,?,?,?,?,?,?,?)`,
+        outId, out.kind, out.portions, out.portions, outTags, out.recovery, out.quality, out.flavor, out.sensation, out.temperatureDelta ?? 0));
+      ensure(run(`INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,1,?,?,?)`,
+        outId, `env:craft:${outId}`, at, digest({ defId: out.defId, outId, facId: fac.id, at }), out.portions));
+      if (isEnvironmentEnabled(db)) settleEntitySurface(db, outId, at);
+      body?.reconcileFocus?.(s.actor.place, at);
+      const outRef = s.ref('entity', [[outId, 1]], null);
+      return {
+        type: 'object.changed',
+        visible: {
+          status: 'committed',
+          action: 'use',
+          affordance: op,
+          item: fac.name,
+          place: s.actor.name,
+          output: { name: out.name, kind: out.kind, portions: out.portions, quality: out.quality, itemRef: outRef },
+          feedback: out.feedback,
+        },
+        objectRef: fac.id,
+        beforeRevision: fac.revision,
+        afterRevision: fac.revision + 1,
+        changes: { rule: RULE, craft: { recipeId: craftResult.recipeId, tier: craftResult.tier, outputId: outId, consumed } },
       };
     }
 

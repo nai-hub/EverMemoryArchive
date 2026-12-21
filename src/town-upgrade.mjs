@@ -1,9 +1,10 @@
 // Local owner only. A tool, message, API request or ordinary restart cannot
 // authorize this transition. The approved projection must still match at boot.
 import {digest,previewPolicy} from './runtime.mjs';
-import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,townTools,sceneTownTools,bionicTownTools} from './tool-catalog.mjs';
+import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,townTools,sceneTownTools,bionicTownTools,ecologyTownTools} from './tool-catalog.mjs';
 import {worldLimit,seedSights} from './world.mjs';
-import {objectRules,floorCount,ensureEntityTables,ensureObjectTables,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
+import {objectRules,floorCount,ensureEntityTables,ensureObjectTables,ensureTransparentObjects,seedFacilities,seedPlantStates,seedCraftResources} from './object-rules.mjs';
+import {SEASIDE_COOKBOOK_PAGES} from './craft-recipes.mjs';
 import {resolveDefId} from './item-catalog.mjs';
 import {enableTemperature,carryBookmark,carryActivity,activitySource,recordActivityCarry,upgradeBodyRule,syncEnvironmentLights} from './material.mjs';
 import {ensureEnvironmentTables,enableEnvironment,seedPlaceEnvironment} from './environment-rules.mjs';
@@ -15,6 +16,7 @@ const policy={enabled:true,tools:townTools,catalogVersion:lifeCatalogVersion};
 const scenePolicy={enabled:true,tools:sceneTownTools,catalogVersion:sceneCatalogVersion};
 const chatPolicy={enabled:true,tools:sceneTownTools,catalogVersion:chatCatalogVersion};
 const bionicPolicy={enabled:true,tools:bionicTownTools,catalogVersion:bionicCatalogVersion};
+const ecologyPolicy={enabled:true,tools:ecologyTownTools,catalogVersion:ecologyCatalogVersion};
 const check=(ok,reason='UPGRADE_CONFLICT')=>{if (!ok) throw Error(reason);};
 const feature='seaside-life-054';
 const m2m3Feature='seaside-m2-m3';
@@ -23,6 +25,7 @@ const memoryFeature='seaside-r12-memory';
 const livingFeature='seaside-r13-living';
 const entitiesFeature='seaside-r13-entities';
 const ecologyFeature='seaside-r13-ecology';
+const craftFeature='seaside-r13-craft';
 const hasTbl=(db,n)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(n);
 const m2m3FacilityTemplates=new Set(['seat','planter','vessel','storage','panel']);
 const unsettled=[
@@ -644,4 +647,130 @@ export function applyEcologyUpgrade(options) {
   check(!db.prepare(`PRAGMA foreign_key_check`).get());
   check(db.prepare(`PRAGMA integrity_check`).get().integrity_check === 'ok');
   return { status: 'applied', approval, at, places: pending.places.length, sources: pending.sources.length };
+}
+
+
+export function previewCraftUpgrade({db, projectId, worldInstanceId}) {
+  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  const one = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
+  check(store && !one(`SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'`) && one(`SELECT 1 FROM world_seed`));
+  check(hasTbl(db, 'world_entities'), 'ENTITIES_UPGRADE_REQUIRED');
+  check(hasTbl(db, 'town_environment_config') && one(`SELECT enabled FROM town_environment_config WHERE singleton=1`)?.enabled === 1, 'ECOLOGY_UPGRADE_REQUIRED');
+  const featureKey = craftFeature;
+  if (one(`SELECT 1 FROM sqlite_schema WHERE name='town_feature_upgrades'`)) {
+    const prior = one(`SELECT approval FROM town_feature_upgrades WHERE feature=?`, featureKey);
+    if (prior) return { status: 'applied', approval: prior.approval };
+  }
+  const people = all(`SELECT p.*, t.session FROM people p JOIN town_people t ON t.id=p.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
+    JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
+  check(people.length > 0 && people.length <= 16 && ['people','town_people','world_actors'].every(t => one(`SELECT count(*) n FROM ${t}`).n === people.length));
+
+  const actors = people.map(p => {
+    const { personaId, permissionVersion, runtimeGeneration, session } = p;
+    let preview;
+    if (p.enabled && p.toolCatalogVersion !== ecologyCatalogVersion) {
+      check(p.toolCatalogVersion === bionicCatalogVersion && currentPolicy(p));
+      preview = previewPolicy({ projectId, worldInstanceId }, p, permissionVersion, ecologyPolicy);
+      check(preview && !preview.removed.length);
+    }
+    return {
+      personaId, permissionVersion, runtimeGeneration, session, enabled: p.enabled, catalog: p.toolCatalogDigest,
+      ...(preview && { previewDigest: preview.previewDigest }),
+    };
+  });
+
+  const migratingIds = new Set(actors.filter(a => a.previewDigest).map(a => a.personaId));
+  const bookmarks = migratingIds.size
+    ? all(`SELECT activityId,personaId,permissionVersion,runtimeGeneration,revision,itemId,contentRevision,progress
+        FROM mat_activities WHERE status='paused' AND action='read' ORDER BY activityId`)
+        .filter(b => migratingIds.has(b.personaId))
+    : [];
+  for (const b of bookmarks) {
+    const act = actors.find(p => p.personaId === b.personaId);
+    check(act && act.permissionVersion === b.permissionVersion && act.runtimeGeneration === b.runtimeGeneration);
+    check(one(`SELECT 1 FROM mat_activities a JOIN mat_cursors USING(personaId,itemId,contentRevision,progress)
+      WHERE a.activityId=? AND a.action='read' AND a.lease IS NULL AND a.due IS NULL`, b.activityId));
+  }
+
+
+  const targetAffordances = [
+    { id: 'kitchen-stove', affordances: ['cook', 'discard'] },
+    { id: 'tea-kettle', affordances: ['brew', 'discard'] },
+    { id: 'study-shelf', affordances: ['leave_note'] },
+    { id: 'square-board', affordances: ['post_note'] },
+  ];
+  const facilities = targetAffordances.filter(t => !!one(`SELECT 1 FROM entity_fixtures WHERE entityId=?`, t.id));
+
+  const items = [];
+  const hasKitchen = !!one(`SELECT 1 FROM world_places WHERE id='kitchen'`);
+  if (hasKitchen && !one(`SELECT 1 FROM world_entities WHERE id='cookbook'`)) {
+    check(floorCount(db, 'kitchen') < worldLimit);
+    items.push({ id: 'cookbook', defId: 'book.seaside_cookbook', name: '《海边小厨实用食谱》', kind: 'book', placeId: 'kitchen', pages: SEASIDE_COOKBOOK_PAGES });
+  }
+  const hasCupboard = hasKitchen && !!one(`SELECT 1 FROM world_entities e JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id='cupboard' AND e.placeId='kitchen'`);
+  const cupboardCap = hasCupboard ? one(`SELECT capacity FROM entity_containers WHERE entityId='cupboard'`).capacity : 0;
+  let cupboardUsed = hasCupboard ? one(`SELECT count(*) n FROM world_entities WHERE parentId='cupboard'`).n : 0;
+  let kitchenFloorUsed = hasKitchen ? floorCount(db, 'kitchen') + items.filter(i => i.placeId === 'kitchen').length : worldLimit;
+  for (const ing of [
+    { id: 'dried-fish', defId: 'ingredient.dried_fish', name: '鱼干', kind: 'ingredient', portions: 2 },
+    { id: 'seaweed', defId: 'ingredient.seaweed', name: '海藻', kind: 'ingredient', portions: 2 },
+  ]) {
+    if (one(`SELECT 1 FROM world_entities WHERE id=?`, ing.id)) continue;
+    if (hasCupboard && cupboardUsed < cupboardCap) {
+      cupboardUsed++;
+      items.push({ ...ing, parentId: 'cupboard' });
+    } else if (hasKitchen && kitchenFloorUsed < worldLimit) {
+      kitchenFloorUsed++;
+      items.push({ ...ing, placeId: 'kitchen' });
+    }
+  }
+
+  const projection = {
+    feature: featureKey,
+    store,
+    projectId,
+    worldInstanceId,
+    revision: one(`SELECT version FROM town_revision`).version,
+    actors,
+    bookmarks,
+    facilities,
+    items: items.map(({ id, defId, name, kind, placeId, parentId, portions }) => ({
+      id, defId, name, kind, placeId: placeId ?? null, parentId: parentId ?? null, portions: portions ?? null,
+    })),
+  };
+  return { status: 'ready', featureKey, approval: digest(projection), actors, bookmarks, facilities, items };
+}
+
+export function applyCraftUpgrade(options) {
+  const { db, approval, ms = Date.now(), core } = options;
+  const pending = previewCraftUpgrade(options);
+  if (pending.status === 'applied') {
+    check(approval === pending.approval, 'STALE_UPGRADE');
+    return { status: 'applied', approval: pending.approval };
+  }
+  check(approval === pending.approval, 'STALE_UPGRADE');
+  const at = db.prepare(`SELECT tick FROM world_clock`).get().tick;
+  db.exec(`CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+    at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT`);
+  ensureEntityTables(db);
+  seedCraftResources(db, { facilities: pending.facilities, items: pending.items, at, limit: worldLimit });
+  if (pending.actors.some(a => a.previewDigest)) {
+    check(core);
+    for (const actor of pending.actors) {
+      if (actor.previewDigest) {
+        const { personaId, permissionVersion: v, session } = actor;
+        check(core.authorizeToolMigration(personaId, v, { ...ecologyPolicy, previewDigest: actor.previewDigest }));
+        carryMemories(db, actor, roomMemoryKey(session, v), roomMemoryKey(session, v + 1), roomMemoryKey('public', v), roomMemoryKey('public', v + 1));
+        for (const b of pending.bookmarks.filter(b => b.personaId === personaId)) carryBookmark(db, b);
+      }
+    }
+  }
+  check(db.prepare(`INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)`)
+    .run(pending.featureKey, approval, at, ms, pending.actors.length, pending.bookmarks.length).changes === 1);
+  check(!db.prepare(`PRAGMA foreign_key_check`).get());
+  check(db.prepare(`PRAGMA integrity_check`).get().integrity_check === 'ok');
+  return { status: 'applied', approval, at, actors: pending.actors.filter(a => a.previewDigest).length, items: pending.items.length, facilities: pending.facilities.length };
 }

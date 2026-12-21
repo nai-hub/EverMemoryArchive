@@ -1,6 +1,6 @@
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
-import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion } from './tool-catalog.mjs';
+import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion } from './tool-catalog.mjs';
 import {
   applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions,
   applyBodyElapsed, validBodyRule, bodyLevel, bodyRules, BODY_MAX, BODY_SCALE,
@@ -8,7 +8,7 @@ import {
 import {
   ensureEntityTables, acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById, OCCUPIABLE_TEMPLATES,
 } from './object-rules.mjs';
-import { resolveDefId, defaultTagsFor } from './item-catalog.mjs';
+import { resolveDefId, defaultTagsFor, getDef } from './item-catalog.mjs';
 import { isEnvironmentEnabled, evaluatePlaceEnvironment } from './environment-rules.mjs';
 
 export { bodyRules };
@@ -156,7 +156,7 @@ export function activitySource(db, a) {
 // only the changed coordinates and a commitment to both sides of the cut.
 function carryProof(db, row, source, upgrade) {
   const p = db.prepare('SELECT * FROM people WHERE personaId=?').get(row.personaId);
-  if (!source || ![sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
+  if (!source || ![sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
       p.permissionVersion !== row.permissionVersion || p.runtimeGeneration !== row.runtimeGeneration) return null;
   const migration = db.prepare(`SELECT * FROM tool_migrations WHERE personaId=? AND permissionVersion=? AND source='host'`)
     .get(row.personaId, row.permissionVersion);
@@ -563,12 +563,13 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     }
     return null;
   }
+  const isVesselDef = defId => getDef(defId)?.category === 'vessel';
   function available(itemId) {
-    return !!get(`SELECT 1 FROM world_entities e
-      LEFT JOIN entity_consumables c ON c.entityId=e.id
-      LEFT JOIN entity_origins o ON o.entityId=e.id
-      WHERE e.id=? AND (e.placeId IS NOT NULL OR e.holderId IS NOT NULL OR e.parentId IS NOT NULL)
-        AND (c.entityId IS NULL OR o.entityId IS NOT NULL OR c.portions>0)`, itemId);
+    const row = get(`SELECT e.defId,e.placeId,e.holderId,e.parentId,c.entityId AS hasCons,c.portions
+      FROM world_entities e LEFT JOIN entity_consumables c ON c.entityId=e.id WHERE e.id=?`, itemId);
+    if (!row || (row.placeId == null && row.holderId == null && row.parentId == null)) return false;
+    if (row.hasCons != null && !isVesselDef(row.defId) && row.portions <= 0) return false;
+    return true;
   }
   function local(p, itemId) {
     const e = reachableEntity(p, itemId);
@@ -578,17 +579,22 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       const cur = get('SELECT progress,contentRevision FROM mat_cursors WHERE itemId=? AND personaId=?', itemId, p.id);
       if (cur && cur.contentRevision !== rd.contentRevision) return;
       return {
-        itemId: e.id, kind: 'book', rule: rd.rule, total: rd.total, portions: 0, contentRevision: rd.contentRevision,
+        itemId: e.id, defId: e.defId, kind: 'book', rule: rd.rule, total: rd.total, portions: 0, contentRevision: rd.contentRevision,
         name: e.name, revision: e.revision, place: e.placeId, holder: e.holderId, parentId: e.parentId,
         progress: cur?.progress ?? 0,
       };
     }
     const cm = get('SELECT * FROM entity_consumables WHERE entityId=? AND rule=? AND portions>0', itemId, RULE);
-    if (cm && !get('SELECT 1 FROM entity_origins WHERE entityId=?', itemId)) {
+    if (cm && !isVesselDef(e.defId)) {
       return {
-        itemId: e.id, kind: cm.kind, rule: cm.rule, total: cm.total, portions: cm.portions, contentRevision: null,
+        itemId: e.id, defId: e.defId, kind: cm.kind, rule: cm.rule, total: cm.total, portions: cm.portions, contentRevision: null,
         name: e.name, revision: e.revision, place: e.placeId, holder: e.holderId, parentId: e.parentId,
         progress: 0,
+        recovery: cm.recovery ?? null,
+        quality: cm.quality ?? null,
+        flavor: cm.flavor ?? null,
+        sensation: cm.sensation ?? null,
+        temperatureDelta: cm.temperatureDelta ?? null,
       };
     }
   }
@@ -790,14 +796,27 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (result === false || typeof result?.then === 'function') throw Error('PUBLICATION_FAILED');
     return { visible, ...meta, eventIds: [eventId], evidenceIds: evidenceId ? [evidenceId] : [] };
   }
-  function changeBody(id, start, end, action, { onBed = false } = {}) {
+  function changeBody(id, start, end, action, { onBed = false, recoveryOverride = null } = {}) {
     const b = body(id);
     if (!validBodyRule(b?.rule)) throw Error('BODY_RULE_FENCE');
     const sub = b.rule === 2 ? ruleState(id) : null;
     if (b.rule === 2 && sub?.rule !== 2) throw Error('BODY_RULE_FENCE');
     const bodyAction = action === 'focus' ? undefined : action;
     const first = applyBodyElapsed(b, sub, start);
-    const second = applyBodyElapsed(first.body, first.sub, end, bodyAction);
+    const useOverride = Number.isSafeInteger(recoveryOverride) && recoveryOverride >= 0 && (bodyAction === 'eat' || bodyAction === 'drink');
+    const second = applyBodyElapsed(first.body, first.sub, end, useOverride ? undefined : bodyAction);
+    if (useOverride) {
+      const dim = bodyAction === 'eat' ? 'hunger' : 'thirst';
+      if (b.rule === 1) {
+        second.body[dim] = Math.max(0, Math.min(BODY_MAX, second.body[dim] - recoveryOverride));
+      } else {
+        const subKey = bodyAction === 'eat' ? 'hungerSub' : 'thirstSub';
+        const total = Math.max(0, Math.min(BODY_MAX * BODY_SCALE,
+          second.body[dim] * BODY_SCALE + second.sub[subKey] - recoveryOverride * BODY_SCALE));
+        second.body[dim] = Math.floor(total / BODY_SCALE);
+        second.sub[subKey] = total % BODY_SCALE;
+      }
+    }
     if (onBed && bodyAction === 'sleep' && end > start) {
       if (b.rule === 1) {
         const dt = Math.min(BODY_MAX, Math.max(0, end - start));
@@ -871,10 +890,67 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         WHERE id=? AND revision=? AND fixed=0 AND EXISTS(SELECT 1 FROM entity_consumables WHERE entityId=? AND portions=0)`,
       itemId, revision + 1, itemId).changes) throw Error('DEPLETION_FENCE');
     if (portions===1) reconcileFocus(actor(c.personaId).place,at);
-    const effect = changeBody(c.personaId, at, at, call.name);
-    const visible = { status: 'committed', action: call.name, item: item.name, portions: portions - 1, body: bodySignals(c.personaId, body(c.personaId)) };
+    const effect = changeBody(c.personaId, at, at, call.name, { recoveryOverride: item.recovery });
+
+    const hasSensory = item.flavor != null || item.sensation != null || item.quality != null;
+    const extraVisible = {};
+    if (hasSensory) {
+      let parsedFlavor;
+      if (typeof item.flavor === 'string') {
+        try { parsedFlavor = JSON.parse(item.flavor); } catch { parsedFlavor = [item.flavor]; }
+      }
+      if (Array.isArray(parsedFlavor) && parsedFlavor.length) extraVisible.flavor = parsedFlavor;
+      if (item.sensation) extraVisible.sensation = item.sensation;
+      if (item.quality) extraVisible.quality = item.quality;
+
+      const recent = db.prepare(`SELECT json_extract(fact, '$.visible.item') AS itemName,
+          json_extract(fact, '$.effect.defId') AS defId
+        FROM mat_effects
+        WHERE json_extract(fact, '$.personaId')=? AND json_extract(fact, '$.type')='item.consumed'
+        ORDER BY rowid DESC LIMIT 3`).all(c.personaId);
+      if (recent.length >= 2 && recent.slice(0, 2).every(r => (item.defId && r.defId === item.defId) || r.itemName === item.name)) {
+        extraVisible.monotonous = true;
+        extraVisible.tasteNote = '连续几顿都是相似的味道，嘴里略有些发腻';
+      } else if (recent.length >= 1 && recent[0].itemName !== item.name && (!item.defId || recent[0].defId !== item.defId)) {
+        extraVisible.tasteNote = '换了不同风味的吃食，口感新鲜了许多';
+      }
+
+      if (item.temperatureDelta > 0) {
+        const pActor = get('SELECT id,place,revision FROM world_actors WHERE id=?', c.personaId);
+        const envInfo = isEnvironmentEnabled(db) && pActor ? evaluatePlaceEnvironment(db, pActor.place, at) : null;
+        const tState = temperatureState(c.personaId, at);
+        const pTemp = tState?.environment?.temperature ?? (pActor ? placeTemperature(pActor.place)?.temperature : null);
+        const isColdOrRain = (tState?.value ?? 0) < 0 || pTemp === 'cold' || envInfo?.weather === 'rain';
+        if (isColdOrRain) {
+          if (tState?.environment && tState.d?.status === 'ready') {
+            if (at > tState.d.at) {
+              if (run(`INSERT INTO mat_body_place_history(personaId,actorRevision,place,fromAt,untilAt,temperature,rule,ordinal)
+                VALUES(?,?,?,?,?,?,?,?)`, c.personaId, tState.p.revision, tState.p.place, tState.d.at, at,
+                tState.environment.temperature, tState.environment.rule, tState.r.expectedHistory + 1).changes !== 1) {
+                throw Error('BODY_HISTORY_FENCE');
+              }
+              if (run(`UPDATE mat_body_dimension_registry SET expectedHistory=expectedHistory+1 WHERE personaId=? AND expectedHistory=?`,
+                c.personaId, tState.r.expectedHistory).changes !== 1) {
+                throw Error('BODY_HISTORY_FENCE');
+              }
+            }
+            const nextTemp = tState.value < 600
+              ? Math.min(600, Math.min(temperatureRange.max, Math.max(temperatureRange.min, tState.value + item.temperatureDelta)))
+              : tState.value;
+            if (run(`UPDATE mat_body_dimensions SET revision=revision+1,at=?,value=?,place=?,actorRevision=?,pending=0,status='ready'
+              WHERE personaId=? AND revision=? AND rule=? AND status='ready'`,
+              at, nextTemp, tState.p.place, tState.p.revision, c.personaId, tState.d.revision, temperatureRule).changes !== 1) {
+              throw Error('BODY_DIMENSION_FENCE');
+            }
+          }
+          extraVisible.warmth = 'warming';
+        }
+      }
+    }
+
+    const visible = { status: 'committed', action: call.name, item: item.name, portions: portions - 1, body: bodySignals(c.personaId, body(c.personaId)), ...extraVisible };
     return emit(c, receiptId, 'item.consumed', at, visible,
-      { beforeRevision: revision, afterRevision: revision + 1 }, { ...effect, itemId, amount: 1, unit: 'portion',
+      { beforeRevision: revision, afterRevision: revision + 1 }, { ...effect, itemId, ...(item.defId && { defId: item.defId }), amount: 1, unit: 'portion',
         place: item.place, holder: item.holder });
   }
 
