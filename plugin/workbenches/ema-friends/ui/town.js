@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.2';
+const APP_VERSION = '0.6.3';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };

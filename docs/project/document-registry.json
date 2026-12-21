@@ -386,6 +386,30 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "第十四阶段 14-M2 实现路径：compactCognitionForPrompt / compactMemoryForPrompt、工作记忆折叠规则、焦点与背景词分离门控、浅线索截断与 R14-09~14 用例"
+    },
+    {
+      "path": "docs/project/rebuild/14-M3-世界拓扑区域观景与夜间可见性开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段 14-M3「世界拓扑、客观区域观景与夜间可见性修复」规划（夜间无灯角色地图可见性、多地点拓扑连通、客观区域防冒充与真实观景窗口绑定）与 R14-15~20 验收准则"
+    },
+    {
+      "path": "docs/project/rebuild/14-M3-世界拓扑区域观景与夜间可见性开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段 14-M3 实现路径：publicActors 修复、build connectIds 与 POST /town/connect、world_regions/world_place_regions/world_place_sights 与 panel 绑景、UI 交互与 R14-15~20 用例"
+    },
+    {
+      "path": "docs/project/rebuild/14-M4-标准食材目录与双厨具生活食谱库开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段 14-M4「标准食材目录与双厨具生活食谱库」规划（炒锅/水锅二分、标准食材目录选择取代自由勾选标签、去 RPG 全量生活食谱库整合）与 R14-21~26 验收准则"
+    },
+    {
+      "path": "docs/project/rebuild/14-M4-标准食材目录与双厨具生活食谱库开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段 14-M4 实现路径：cookware_pan/cookware_pot 双模板与茶馆前向兼容、28 种标准食材目录、botwSimplified 去 RPG 化与 unique_slots 引擎、UI 标准食材选择器与 R14-21~26 用例"
     }
   ]
 }

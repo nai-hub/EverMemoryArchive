@@ -345,18 +345,36 @@ test('R14-01: ema-tools/6 eliminates duplicate selfCognitions & top-level memori
   assert.equal(Object.hasOwn(snap4.memoryCues, 'recentLife'), true);
   assert.ok(snap4.memoryCues.recentLife.length > 0);
 
-  // ③ personaCognitions（完整 5 组）/ workingMemory（8 条）/ relevantMemories（12 条）100% 完整保留
+  // ③ 未传 promptCompact 的直接 emerge(cues6) 仍保持 R12 完整内部契约；真实 prompt(snap6) 启用 14-M2 紧凑投影
+  assert.equal(cues6.workingMemory.length, 8);
+  assert.equal(cues6.relevantMemories.length, 12);
+  assert.deepEqual(
+    stripEphemeralRefs(cues6.personaCognitions),
+    stripEphemeralRefs(cues4.personaCognitions),
+  );
+  assert.deepEqual(cues6.workingMemory, cues4.workingMemory);
+  assert.deepEqual(cues6.relevantMemories, cues4.relevantMemories);
+
   for (const group of ['aliases', 'preferencesAndTraits', 'relationships', 'wishes', 'facts']) {
     assert.ok(snap6.memoryCues.personaCognitions[group].length >= 2, `expected ${group} >= 2`);
+    for (const item of snap6.memoryCues.personaCognitions[group]) {
+      assert.equal(Object.hasOwn(item, 'cognitionId'), false);
+      assert.equal(Object.hasOwn(item, 'salience'), false);
+      assert.ok(typeof item.cognitionRef === 'string' && item.cognitionRef.length > 0);
+    }
   }
   assert.equal(snap6.memoryCues.workingMemory.length, 8);
-  assert.equal(snap6.memoryCues.relevantMemories.length, 12);
-  assert.deepEqual(
-    stripEphemeralRefs(snap6.memoryCues.personaCognitions),
-    stripEphemeralRefs(snap4.memoryCues.personaCognitions),
-  );
-  assert.deepEqual(snap6.memoryCues.workingMemory, snap4.memoryCues.workingMemory);
-  assert.deepEqual(snap6.memoryCues.relevantMemories, snap4.memoryCues.relevantMemories);
+  assert.ok(snap6.memoryCues.relevantMemories.length >= 6 && snap6.memoryCues.relevantMemories.length <= 8);
+  for (const wm of snap6.memoryCues.workingMemory) {
+    assert.ok(typeof wm.when === 'string' && typeof wm.what === 'string');
+    assert.equal(Object.hasOwn(wm, 'learnedAt'), false);
+    assert.equal(Object.hasOwn(wm, 'source'), false);
+  }
+  for (const rm of snap6.memoryCues.relevantMemories) {
+    assert.ok(typeof rm.when === 'string' && typeof rm.what === 'string');
+    assert.equal(Object.hasOwn(rm, 'learnedAt'), false);
+    assert.equal(Object.hasOwn(rm, 'source'), false);
+  }
 
   // ④ 实测字节缩减比例断言与输出
   const promptBytes6 = Buffer.byteLength(prompt6, 'utf8');

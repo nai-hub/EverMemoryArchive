@@ -676,6 +676,305 @@ function fragment(row,query) {
     description,assertion:row.assertion};
 }
 
+export function coarseWhenLabel(occurredAtSec, refSec) {
+  if (!Number.isFinite(occurredAtSec) || !Number.isFinite(refSec) || refSec <= 0) return '近期';
+  const diff = Math.max(0, refSec - occurredAtSec);
+  if (diff < 3600) return '1小时内';
+  if (diff < 21600) return `${Math.floor(diff / 3600)}小时前`;
+  if (diff < 172800) {
+    const dNow = new Date(refSec * 1000);
+    const dOcc = new Date(occurredAtSec * 1000);
+    return dNow.toDateString() === dOcc.toDateString() ? '今天早些时候' : '昨天';
+  }
+  return `${Math.floor(diff / 86400)}天前`;
+}
+
+export function summarizeMemoryWhat(frag) {
+  const d = frag?.description ?? {};
+  switch (frag?.source) {
+    case 'message.received':
+    case 'speech.heard':
+      return `${d.speaker ?? '对方'}说：${d.text ?? ''}`;
+    case 'speech.self':
+      return `${d.hypothesis ? '猜想：' : '曾说：'}${d.text ?? ''}`;
+    case 'social.spoken':
+      if (d.action === 'say' || d.status === 'committed') {
+        return `在${d.place ?? '某处'}${d.target ? `对${d.target}` : ''}说：${d.text ?? ''}`;
+      }
+      return d.muffled
+        ? `隐约听到${d.speaker ?? '同伴'}在${d.place ?? '附近'}说话`
+        : `听到${d.speaker ?? '同伴'}${d.directed ? '对你说' : '说'}：${d.text ?? ''}`;
+    case 'presence.moved':
+      return d.foldedPath
+        ? `移动路线：${d.foldedPath}`
+        : `从${d.fromName ?? d.from ?? '他处'}来到${d.toName ?? d.to ?? '此处'}`;
+    case 'activity.started':
+    case 'activity.progressed':
+    case 'activity.paused':
+    case 'activity.ended': {
+      if (d.action === 'joint') {
+        const st = frag.source === 'activity.started' ? '参与共同活动' : `共同活动${d.status === 'completed' ? '完成' : '结束'}`;
+        return `${st}${d.goal ? `「${d.goal}」` : ''}${d.place ? `（${d.place}）` : ''}`;
+      }
+      const stageLabel = frag.source === 'activity.ended'
+        ? (d.status === 'completed' ? '完成' : (d.status ?? '结束'))
+        : frag.source === 'activity.paused'
+          ? '暂停'
+          : frag.source === 'activity.started'
+            ? '开始'
+            : '进行中';
+      const targetName = d.name ?? d.topic ?? (typeof d.stage === 'string' && d.stage !== d.status ? d.stage : '');
+      const prog = (d.progress !== undefined && d.total !== undefined) ? ` ${d.progress}/${d.total}` : '';
+      const reason = d.reasonCode ? `(${d.reasonCode})` : '';
+      const pageText = (d.action === 'read' && typeof d.text === 'string' && d.text.trim()) ? `：${d.text.trim()}` : '';
+      return `${d.action ?? '活动'}${stageLabel}${targetName ? `（${targetName}）` : ''}${prog}${reason}${pageText}`;
+    }
+    case 'item.consumed':
+      return `${d.action === 'drink' ? '饮用' : '食用'}了${d.item ?? '食物'}${d.portions && d.portions > 1 ? `×${d.portions}` : ''}`;
+    case 'item.transferred':
+      return `${d.action === 'take' ? '拿取' : '放下'}了${d.item ?? '物品'}${d.place ? `（${d.place}）` : ''}`;
+    case 'object.changed':
+      return `${d.action ?? '操作'}了${d.item ?? '物件'}${d.place ? `（${d.place}）` : ''}`;
+    case 'perception.local': {
+      if (d.status === 'observed') {
+        if (d.visibility === 'limited') return `在${d.place ?? '某处'}视线受限`;
+        const parts = [];
+        if (Array.isArray(d.items) && d.items.length) parts.push(`物品[${d.items.slice(0, 4).join('、')}]`);
+        if (Array.isArray(d.actors) && d.actors.length) parts.push(`同伴[${d.actors.slice(0, 4).map(a => a?.name).filter(Boolean).join('、')}]`);
+        return `在${d.place ?? '某处'}看到${parts.length ? parts.join(' ') : '周围情形'}`;
+      }
+      if (d.kind === 'actor') return `查看了${d.name ?? '同伴'}（${d.posture ?? ''}${d.place ? `·${d.place}` : ''}）`;
+      if (d.kind === 'item') return `查看了${d.name ?? '物品'}（${d.held ? '手持' : '未持有'}）`;
+      if (d.kind === 'place') return `查看了地点${d.name ?? ''}`;
+      return `在${d.place ?? '某处'}观察周围`;
+    }
+    case 'intent.changed':
+      return `想法${d.operation ?? '变更'}${d.text ? `：${d.text}` : ''}`;
+    case 'plan.changed':
+      return `日程${d.status ?? ''}${d.goal ? `：${d.goal}` : d.operation ? `(${d.operation})` : ''}`;
+    case 'invitation.changed':
+      return `邀请[${d.state ?? d.status ?? ''}]：${d.goal ?? ''}${d.text ? `（${d.text}）` : ''}`;
+    case 'environment.applied':
+    case 'environment.expired':
+      return `环境变化[${d.kind ?? ''}·${d.status ?? ''}]（${d.place ?? ''}）`;
+    case 'cognition_summaries':
+      return d.summary ?? '';
+    case 'town_notes':
+      return `[${d.kind ?? '笔记'}] ${d.title ? `${d.title}：` : ''}${d.text ?? ''}`;
+    default: {
+      if (typeof d.text === 'string' && d.text.trim()) return d.text.trim();
+      return JSON.stringify(d);
+    }
+  }
+}
+
+export function compactCognitionForPrompt(item) {
+  return {
+    ...(item.cognitionRef && { cognitionRef: item.cognitionRef }),
+    kind: item.kind,
+    subject: item.subject,
+    value: item.value,
+    ...(item.targetHint && { targetHint: item.targetHint }),
+    ...(item.visibility === 'public' && { vis: 'public' }),
+  };
+}
+
+export function compactMemoryForPrompt(frag, refSec, { clipLong = false } = {}) {
+  const rawWhat = summarizeMemoryWhat(frag);
+  let clippedWhat = rawWhat;
+  let hasMore = false;
+  if (clipLong) {
+    const chars = Array.from(rawWhat);
+    if (chars.length > 60) {
+      clippedWhat = chars.slice(0, 58).join('') + '…';
+      hasMore = true;
+    }
+  }
+  return {
+    when: coarseWhenLabel(frag.occurredAt, refSec),
+    what: clippedWhat,
+    ...(frag.clarity && { clarity: frag.clarity }),
+    ...(frag.assertion?.state === 'reportedOnly' && { from: '转述' }),
+    ...(frag.shareable === false && { priv: true }),
+    ...(frag.preference && { pref: frag.preference.state }),
+    ...(hasMore && { hasMore: true }),
+  };
+}
+
+export function foldWorkingMemoryCandidates(wmCandidates) {
+  if (!Array.isArray(wmCandidates) || wmCandidates.length <= 1) return wmCandidates ?? [];
+  const asc = [...wmCandidates].sort((a, b) =>
+    ((a.fragment?.occurredAt ?? 0) - (b.fragment?.occurredAt ?? 0)) ||
+    ((a.fragment?.version ?? 0) - (b.fragment?.version ?? 0))
+  );
+
+  // Rule 2: Absorb older activity.progressed for the same activity when a newer ended/paused/higher-progress event exists
+  const seqByAction = new Map();
+  const groupKeys = asc.map(h => {
+    const frag = h.fragment;
+    if (!frag?.source?.startsWith('activity.')) return null;
+    const d = frag.description ?? {};
+    if (d.activityId) return `id:${d.activityId}`;
+    if (d.itemId && d.action) return `item:${d.itemId}:${d.action}`;
+    if (d.name && d.action) return `name:${d.name}:${d.action}`;
+    const act = d.action ?? 'activity';
+    const baseKey = `${act}:${d.total ?? ''}`;
+    let seq = seqByAction.get(baseKey) ?? 0;
+    if (frag.source === 'activity.started') {
+      seq += 1;
+      seqByAction.set(baseKey, seq);
+    }
+    const assigned = `${baseKey}:${seq}`;
+    if (frag.source === 'activity.ended') {
+      seqByAction.set(baseKey, seq + 1);
+    }
+    return assigned;
+  });
+
+  const latestTerminalOrProg = new Map();
+  for (let i = 0; i < asc.length; i++) {
+    const gk = groupKeys[i];
+    if (!gk) continue;
+    const frag = asc[i].fragment;
+    const d = frag.description ?? {};
+    const isEnded = frag.source === 'activity.ended';
+    const isPaused = frag.source === 'activity.paused';
+    const isProg = frag.source === 'activity.progressed';
+    if (!isEnded && !isPaused && !isProg) continue;
+    const prev = latestTerminalOrProg.get(gk);
+    if (!prev || isEnded || (!prev.isEnded && (isPaused || ((d.progress ?? 0) >= prev.progress && i >= prev.idx)))) {
+      latestTerminalOrProg.set(gk, { idx: i, isEnded, progress: d.progress ?? 0 });
+    }
+  }
+
+  const afterActivityFold = [];
+  for (let i = 0; i < asc.length; i++) {
+    const h = asc[i];
+    const gk = groupKeys[i];
+    if (gk && h.fragment.source === 'activity.progressed') {
+      const winner = latestTerminalOrProg.get(gk);
+      if (winner && winner.idx > i) continue;
+    }
+    afterActivityFold.push(h);
+  }
+
+  // Rule 1: Fold consecutive presence.moved hops (gap <= 300s, no high-value interrupting event)
+  const afterMoveFold = [];
+  let moveChain = [];
+  const flushMoves = () => {
+    if (!moveChain.length) return;
+    if (moveChain.length === 1) {
+      afterMoveFold.push(moveChain[0]);
+    } else {
+      const places = [];
+      const firstD = moveChain[0].fragment.description ?? {};
+      const startPlace = firstD.fromName ?? firstD.from;
+      if (startPlace) places.push(startPlace);
+      for (const hop of moveChain) {
+        const hd = hop.fragment.description ?? {};
+        const toPlace = hd.toName ?? hd.to;
+        if (toPlace && places.at(-1) !== toPlace) places.push(toPlace);
+      }
+      const last = moveChain.at(-1);
+      const lastD = last.fragment.description ?? {};
+      const foldedPath = places.length <= 4 ? places.join(' → ') : `${places[0]} → … → ${places.at(-1)}`;
+      afterMoveFold.push({
+        ...last,
+        fragment: {
+          ...last.fragment,
+          description: {
+            ...lastD,
+            from: firstD.from ?? lastD.from,
+            to: lastD.to,
+            foldedPath,
+          },
+        },
+      });
+    }
+    moveChain = [];
+  };
+
+  for (const h of afterActivityFold) {
+    const src = h.fragment?.source;
+    if (src === 'presence.moved') {
+      if (!moveChain.length) {
+        moveChain.push(h);
+      } else {
+        const prevOcc = moveChain.at(-1).fragment?.occurredAt ?? 0;
+        const curOcc = h.fragment?.occurredAt ?? 0;
+        if ((curOcc - prevOcc) <= 300) {
+          moveChain.push(h);
+        } else {
+          flushMoves();
+          moveChain.push(h);
+        }
+      }
+    } else if (src === 'perception.local') {
+      // perception.local does not interrupt a move chain, just emit after or keep order if no chain
+      if (!moveChain.length) {
+        afterMoveFold.push(h);
+      } else {
+        // Keep perception.local placed before next chain break, without breaking consecutive moves if next move is within 300s
+        afterMoveFold.push(h);
+      }
+    } else {
+      flushMoves();
+      afterMoveFold.push(h);
+    }
+  }
+  flushMoves();
+
+  // Sort newest-first before Rule 3 priority trimming
+  const desc = [...afterMoveFold].sort((a, b) =>
+    ((b.fragment?.occurredAt ?? 0) - (a.fragment?.occurredAt ?? 0)) ||
+    ((b.fragment?.version ?? 0) - (a.fragment?.version ?? 0))
+  );
+  if (desc.length <= 8) return desc;
+
+  // Rule 3: When > 8 candidates, demote unlinked perception.local & duplicate open/close object.changed
+  const seenOpenCloseItems = new Set();
+  const tiered = desc.map((h, idx) => {
+    const src = h.fragment?.source;
+    const d = h.fragment?.description ?? {};
+    let tier = 3;
+    if (src === 'perception.local') {
+      const hasActors = (Array.isArray(d.actors) && d.actors.length > 0) || d.kind === 'actor';
+      tier = hasActors ? 2 : 1;
+    } else if (src === 'object.changed' && (d.action === 'open' || d.action === 'close')) {
+      const itemKey = d.item ?? '';
+      if (seenOpenCloseItems.has(itemKey)) tier = 1;
+      else {
+        seenOpenCloseItems.add(itemKey);
+        tier = 2;
+      }
+    } else if (src === 'activity.started' || src === 'activity.progressed') {
+      tier = 2;
+    }
+    return { h, idx, tier };
+  });
+
+  // Sort by tier DESC, then recency (idx ASC), take top 8, then restore chronological DESC order
+  const kept = tiered
+    .sort((a, b) => (b.tier - a.tier) || (a.idx - b.idx))
+    .slice(0, 8)
+    .sort((a, b) => a.idx - b.idx)
+    .map(x => x.h);
+  return kept;
+}
+
+const GREETING_NOISE_RE = /(?:^|[\s，。！？,.!?~～…、·]+)(?:你好|您好|早安|早上好|早呀|早啊|早|午安|中午好|下午好|晚上好|晚安|嗨|哈喽|在吗|在不在|忙吗|吃了吗|睡了吗|谢谢|感谢|辛苦了|加油|嗯|哦|啊|呀|哈|好|好呀|好的|好哒|好哦|没关系|没事|再见|拜拜|一段空闲时间|你的聊天软件收到了新的私聊提醒，请根据当前状态决定是否使用\s*readChat\s*查看|你在公开聊天室收到了新的@提醒，请根据当前感知与忙碌程度决定是否使用\s*readRoom\s*查看|你曾安排的提醒到期了，可查看自己的计划|你曾安排的提醒到期了|hi|hello|hey|good\s+morning|good\s+afternoon|good\s+evening|good\s+night|bye|ok|okay|thanks|thank\s+you)(?:[呀啊呢嘛啦哦吧哈哒]*)(?=$|[\s，。！？,.!?~～…、·]+)/giu;
+
+function stripGreetingNoise(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  let cleaned = raw;
+  for (let i = 0; i < 4; i++) {
+    const next = cleaned.replace(GREETING_NOISE_RE, ' ');
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  return cleaned.replace(/[\s，。！？,.!?~～…、·]+/gu, ' ').trim();
+}
+
 const REL_DIMENSIONS = ['trust', 'familiarity', 'warmth', 'caution'];
 const REL_POLARITIES = ['positive', 'neutral', 'negative', 'uncertain'];
 const DEFAULT_DECAY = Object.freeze({ version: 1, halfLifeSec: 7 * 86400, minWeight: 0.05 });
@@ -2718,6 +3017,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   function emerge(c, stimuliText = '', opts = {}) {
     const emptyPersonaCognitions = () => ({ aliases: [], preferencesAndTraits: [], relationships: [], wishes: [], facts: [] });
     const includeLegacy = opts.bionicMemory !== true;
+    const promptCompact = opts.promptCompact === true;
+    const focusGated = promptCompact || opts.focalText !== undefined;
     if (!readable(c, 'context')) {
       return includeLegacy
         ? { selfCognitions: [], personaCognitions: emptyPersonaCognitions(), workingMemory: [], relevantMemories: [], recentLife: [] }
@@ -2725,23 +3026,30 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     }
     const pub = isPublicContext(c, opts);
     const tokens = tokenizeStimuli(stimuliText);
+    const effectiveFocalRaw = opts.focalText !== undefined ? opts.focalText : stimuliText;
+    const strippedFocal = focusGated ? stripGreetingNoise(effectiveFocalRaw) : effectiveFocalRaw;
+    const focalTokens = focusGated ? tokenizeStimuli(strippedFocal) : tokens;
+    const cogTokens = focusGated ? focalTokens : tokens;
     return withReadTx(() => {
       const allCognitions = selectActiveCognitions(c.personaId, {
         orderBy: 'salience DESC, evidenceCount DESC, updatedAt DESC, rowid DESC',
         limit: 128,
       });
-      const toCognitionItem = row => sanitizeCognition(row, c);
+      const toCognitionItem = row => {
+        const san = sanitizeCognition(row, c);
+        return promptCompact ? compactCognitionForPrompt(san) : san;
+      };
       const aliases = allCognitions
         .filter(r => r.kind === 'self_alias' || r.kind === 'owner_alias')
         .slice(0, 6)
         .map(toCognitionItem);
 
       const prefKinds = new Set(['preference', 'trait', 'growth_trait', 'boundary', 'habit']);
-      const preferencesAndTraits = allCognitions
+      const rawPreferencesAndTraits = allCognitions
         .filter(r => prefKinds.has(r.kind))
         .sort((a, b) => (b.salience - a.salience) || (b.evidenceCount - a.evidenceCount) || (b.updatedAt - a.updatedAt))
-        .slice(0, 6)
-        .map(toCognitionItem);
+        .slice(0, 6);
+      const preferencesAndTraits = rawPreferencesAndTraits.map(toCognitionItem);
 
       const relKinds = new Set(['relationship_note', 'relation_fact']);
       const presentTargets = new Set(['owner', '主人']);
@@ -2759,20 +3067,20 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           for (const target of presentTargets) {
             if (ns.includes(target) || target.includes(ns)) return true;
           }
-          return tokens.length > 0 && tokens.some(t => nv.includes(t) || ns.includes(t));
+          return cogTokens.length > 0 && cogTokens.some(t => nv.includes(t) || ns.includes(t));
         })
         .sort((a, b) => (b.salience - a.salience) || (b.evidenceCount - a.evidenceCount) || (b.updatedAt - a.updatedAt))
         .slice(0, 4)
         .map(toCognitionItem);
 
-      const wishes = allCognitions
+      const rawWishes = allCognitions
         .filter(r => r.kind === 'wish')
         .sort((a, b) => (b.salience - a.salience) || (b.updatedAt - a.updatedAt))
-        .slice(0, 4)
-        .map(toCognitionItem);
+        .slice(0, 4);
+      const wishes = rawWishes.map(toCognitionItem);
 
       const facts = allCognitions
-        .filter(r => r.kind === 'fact' && tokens.length > 0 && tokens.some(t => normalize(r.value).includes(t) || normalize(r.subject).includes(t)))
+        .filter(r => r.kind === 'fact' && cogTokens.length > 0 && cogTokens.some(t => normalize(r.value).includes(t) || normalize(r.subject).includes(t)))
         .sort((a, b) => (b.salience - a.salience) || (b.updatedAt - a.updatedAt))
         .slice(0, 4)
         .map(toCognitionItem);
@@ -2806,7 +3114,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         if (c.privateLifeRecall !== false) wmScopes.push({ key: '', lifeOnly: true });
       }
       const wmSeen = new Set();
-      const wmCandidates = [];
+      let wmCandidates = [];
       for (const { key, lifeOnly } of wmScopes) {
         const rows = readScope(c, key, '', 'emerge', lifeOnly, {
           window: 16,
@@ -2822,8 +3130,14 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           wmCandidates.push(h);
         }
       }
-      wmCandidates.sort((a, b) => ((b.fragment.occurredAt ?? 0) - (a.fragment.occurredAt ?? 0)) || ((b.fragment.version ?? 0) - (a.fragment.version ?? 0)));
-      const workingMemory = wmCandidates.slice(0, 8).map(h => h.fragment);
+      if (promptCompact) {
+        wmCandidates = foldWorkingMemoryCandidates(wmCandidates);
+      } else {
+        wmCandidates.sort((a, b) => ((b.fragment.occurredAt ?? 0) - (a.fragment.occurredAt ?? 0)) || ((b.fragment.version ?? 0) - (a.fragment.version ?? 0)));
+      }
+      const workingMemory = wmCandidates.slice(0, 8).map(h =>
+        promptCompact ? compactMemoryForPrompt(h.fragment, refSec, { clipLong: false }) : h.fragment
+      );
 
       const emergeScopes = [];
       if (pub) {
@@ -2841,17 +3155,21 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       }
       const authorizedScopes = authorizedScopesFor(c, 'context', { explicitScopes: emergeScopes });
 
+      const maxRelevant = promptCompact ? 8 : 12;
+      const maxVividPlusSummary = promptCompact ? 6 : 12;
+      const maxVivid = promptCompact ? 6 : 8;
+      const maxSummary = 4;
       const seenEvents = new Set();
       let vividCount = 0;
       let fadedCount = 0;
       let summaryCount = 0;
-      const pushEmergeHit = (h, { isAssociation = false } = {}) => {
+      const pushEmergeHit = (h, { isAssociation = false, activeTokens = focalTokens } = {}) => {
         const k = h.eventId ?? `${h.fragment.scope}:${h.fragment.version}:${h.fragment.occurredAt}`;
         if (seenEvents.has(k)) return;
         if (h.kind === 'history') {
           if (h.reachability === 'archived') return;
           if (h.reachability === 'faded') {
-            if (tokens.length < 2) return;
+            if (activeTokens.length < 2) return;
             if (!isAssociation && !((h.bm25Rel ?? 0) >= 1.5 || (h.stimuliMatchScore ?? 0) >= 2 || (h.importance ?? 0.5) >= 0.78)) {
               return;
             }
@@ -2859,11 +3177,11 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             fadedCount++;
             h = { ...h, fragment: { ...h.fragment, clarity: 'fuzzy' } };
           } else {
-            if (vividCount >= 8) return;
+            if (vividCount >= maxVivid || (vividCount + summaryCount) >= maxVividPlusSummary) return;
             vividCount++;
           }
         } else if (h.kind === 'summary') {
-          if (summaryCount >= 4) return;
+          if (summaryCount >= maxSummary || (vividCount + summaryCount) >= maxVividPlusSummary) return;
           summaryCount++;
           h = { ...h, fragment: { ...h.fragment, clarity: 'summary' } };
         }
@@ -2871,14 +3189,109 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         relevantHits.push(h);
       };
 
-      if (tokens.length > 0) {
+      const runTokenSearch = (searchText, searchTokens, { maxAdd = maxRelevant, allowFaded = true } = {}) => {
+        if (!searchTokens.length) return;
+        const startLen = relevantHits.length;
+        const ftsQuery = !isSingleCharQuery(searchText) ? ftsQueryFor(searchText, { mode: 'or' }) : '';
+        if (ftsQuery && hasFtsTable()) {
+          const ftsHits = ftsSearchScopes({
+            c, scopes: authorizedScopes, ftsQuery, query: '', stimuliTokens: searchTokens,
+            limit: maxRelevant, withShareable: true, pub, excludeArchived: true,
+          });
+          for (const h of ftsHits) {
+            if (relevantHits.length - startLen >= maxAdd) break;
+            pushEmergeHit(h, { activeTokens: allowFaded ? searchTokens : [] });
+          }
+        }
+
+        if (relevantHits.length === startLen) {
+          for (const { key, lifeOnly } of emergeScopes) {
+            const hits = readScope(c, key, '', 'emerge', lifeOnly, {
+              window: policy.recallWindow,
+              limit: maxRelevant,
+              tokens: searchTokens,
+              withShareable: true,
+              withMeta: true,
+              excludeArchived: true,
+            });
+            for (const h of hits) {
+              if (relevantHits.length - startLen >= maxAdd) break;
+              pushEmergeHit(h, { activeTokens: allowFaded ? searchTokens : [] });
+            }
+          }
+          for (const h of scanSummariesInScopes({ c, scopes: authorizedScopes, query: '', stimuliTokens: searchTokens, limit: 4, pub })) {
+            if (relevantHits.length - startLen >= maxAdd) break;
+            pushEmergeHit(h, { activeTokens: searchTokens });
+          }
+        }
+      };
+
+      if (focusGated) {
+        if (focalTokens.length > 0) {
+          runTokenSearch(strippedFocal, focalTokens, { maxAdd: maxRelevant });
+        }
+        // Only during initiative turns with insufficient focal hits, supplement up to 3 items from scene.place.name
+        if (opts.isInitiative === true && relevantHits.length < 3) {
+          const placeText = typeof opts.placeName === 'string' ? opts.placeName.trim() : '';
+          const placeTokens = placeText ? tokenizeStimuli(placeText) : [];
+          if (placeTokens.length > 0) {
+            runTokenSearch(placeText, placeTokens, { maxAdd: 3 - relevantHits.length, allowFaded: false });
+          }
+        }
+
+        // 1-hop memory_associations diffusion (strictly within authorizedScopes)
+        if (relevantHits.length > 0 && relevantHits.length < maxRelevant) {
+          const assoc = expandAssociations({
+            c, primaryHits: relevantHits, scopes: authorizedScopes, query: '',
+            withShareable: true, limit: Math.min(4, maxRelevant - relevantHits.length), pub, excludeArchived: true,
+          });
+          for (const h of assoc) pushEmergeHit(h, { isAssociation: true, activeTokens: focalTokens });
+        }
+
+        if (focalTokens.length > 0 && typeof notesLookup === 'function') {
+          const matchedNotes = new Map();
+          const noteQueries = !(notesLookup.length > 0 && notesLookup.length <= 2)
+            ? [normalize(strippedFocal).slice(0, 128), ...focalTokens.slice(0, 6)]
+            : [normalize(strippedFocal).slice(0, 128)];
+          for (const nq of noteQueries) {
+            if (!nq) continue;
+            for (const note of lookupNotes(c, nq, focalTokens, pub)) {
+              const nk = `${note.kind}:${note.title}:${note.at}`;
+              if (!matchedNotes.has(nk)) {
+                matchedNotes.set(nk, {
+                  fragment: {
+                    source: 'town_notes',
+                    category: 'note',
+                    kind: note.kind,
+                    audience: note.audience,
+                    shareable: note.audience === 'owner',
+                    occurredAt: note.at,
+                    description: { kind: note.kind, title: note.title, text: note.text, ...(note.progress && { progress: note.progress }) },
+                    assertion: { state: 'selfReported' },
+                  },
+                  kind: 'note',
+                });
+              }
+            }
+          }
+          const noteLimit = promptCompact ? 2 : 4;
+          for (const nh of [...matchedNotes.values()].slice(0, noteLimit)) {
+            if (relevantHits.length >= maxRelevant) {
+              const replaceIdx = relevantHits.findLastIndex(x => x.kind === 'history' && x.reachability !== 'faded');
+              if (replaceIdx >= 0) relevantHits.splice(replaceIdx, 1, nh);
+            } else {
+              relevantHits.push(nh);
+            }
+          }
+        }
+      } else if (tokens.length > 0) {
         const ftsQuery = !isSingleCharQuery(stimuliText) ? ftsQueryFor(stimuliText, { mode: 'or' }) : '';
         if (ftsQuery && hasFtsTable()) {
           const ftsHits = ftsSearchScopes({
             c, scopes: authorizedScopes, ftsQuery, query: '', stimuliTokens: tokens,
             limit: policy.emerge, withShareable: true, pub, excludeArchived: true,
           });
-          for (const h of ftsHits) pushEmergeHit(h);
+          for (const h of ftsHits) pushEmergeHit(h, { activeTokens: tokens });
         }
 
         if (relevantHits.length === 0) {
@@ -2891,10 +3304,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
               withMeta: true,
               excludeArchived: true,
             });
-            for (const h of hits) pushEmergeHit(h);
+            for (const h of hits) pushEmergeHit(h, { activeTokens: tokens });
           }
           for (const h of scanSummariesInScopes({ c, scopes: authorizedScopes, query: '', stimuliTokens: tokens, limit: 4, pub })) {
-            pushEmergeHit(h);
+            pushEmergeHit(h, { activeTokens: tokens });
           }
         }
 
@@ -2904,7 +3317,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             c, primaryHits: relevantHits, scopes: authorizedScopes, query: '',
             withShareable: true, limit: Math.min(4, 12 - relevantHits.length), pub, excludeArchived: true,
           });
-          for (const h of assoc) pushEmergeHit(h, { isAssociation: true });
+          for (const h of assoc) pushEmergeHit(h, { isAssociation: true, activeTokens: tokens });
         }
 
         if (typeof notesLookup === 'function') {
@@ -2944,10 +3357,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           withMeta: true,
           excludeArchived: true,
         });
-        for (const h of hits) pushEmergeHit(h);
+        for (const h of hits) pushEmergeHit(h, { activeTokens: tokens });
       }
 
-      const finalRelevant = relevantHits.slice(0, 12);
+      const finalRelevant = relevantHits.slice(0, maxRelevant);
       const reinforceIds = finalRelevant.filter(h => h.kind === 'history' && h.eventId).map(h => h.eventId);
       reinforceEvents(c.personaId, reinforceIds, 'emerge');
 
@@ -2955,7 +3368,9 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         ...(includeLegacy && { selfCognitions }),
         personaCognitions,
         workingMemory,
-        relevantMemories: finalRelevant.map(h => h.fragment),
+        relevantMemories: finalRelevant.map(h =>
+          promptCompact ? compactMemoryForPrompt(h.fragment, refSec, { clipLong: true }) : h.fragment
+        ),
         ...(includeLegacy && {
           recentLife: readScope(c, '', '', 'emerge', true, {
             window: policy.emerge,
@@ -2994,18 +3409,18 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             ...(hasUnread && { unread: true }),
           }));
         result.personalDrivers = {
-          preferencesAndTraits: preferencesAndTraits.map(item => ({
+          preferencesAndTraits: rawPreferencesAndTraits.map(item => ({
             kind: item.kind,
             subject: item.subject,
             value: item.value,
-            salience: item.salience,
+            ...(promptCompact ? {} : { salience: item.salience }),
           })),
           activeWishes: wishes.map(item => ({
             ...(item.cognitionRef && { cognitionRef: item.cognitionRef }),
             subject: item.subject,
             value: item.value,
             ...(item.targetHint && { targetHint: item.targetHint }),
-            salience: item.salience,
+            ...(promptCompact ? {} : { salience: item.salience }),
           })),
           pendingSocialThreads,
         };

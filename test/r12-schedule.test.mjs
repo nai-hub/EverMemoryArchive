@@ -233,7 +233,7 @@ test('R12-09 E2E: openTown(ema-tools/5) 空闲自主回合 -> personalDrivers + 
       assert.ok(pd.pendingSocialThreads.some(s => s.subject === '主人'));
 
       // 验证 buildStimuliText 将时段（傍晚）+ 活跃 wish 注入，唤醒了昨天傍晚关于海景露台的记忆
-      assert.ok(snap.memoryCues.relevantMemories.some(m => JSON.stringify(m.description).includes('海景露台')));
+      assert.ok(snap.memoryCues.relevantMemories.some(m => (m.what ?? JSON.stringify(m.description ?? '')).includes('海景露台')));
 
       // 验证自主生活指引与工具引导语并存
       assert.ok(req.systemPrompt.includes('当你自主生活或安排日程（changePlan / rememberIntent）时，请优先结合自己的性格与喜好（personaCognitions）、活跃念头（activeWishes）、未履约约定与物理路线做真实选择'));

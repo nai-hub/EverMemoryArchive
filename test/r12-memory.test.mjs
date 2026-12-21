@@ -1056,10 +1056,10 @@ test('R12-06: faded 强多线索共振偶发浮现带 clarity:fuzzy（弱单线�
   const wm = snap.memoryCues.workingMemory;
   assert.ok(Array.isArray(wm) && wm.length >= 2);
   // 超 48h 旧经历已退出 L1 workingMemory
-  assert.equal(wm.some(m => JSON.stringify(m.description).includes('阳台风铃')), false);
-  // 48h 内经历存在于 workingMemory
-  assert.ok(wm.some(m => JSON.stringify(m.description).includes('热乌龙茶')));
-  assert.ok(wm.some(m => m.source === 'presence.moved'));
+  assert.equal(wm.some(m => (m.what ?? JSON.stringify(m.description ?? '')).includes('阳台风铃')), false);
+  // 48h 内经历存在于 workingMemory（14-M2 紧凑投影保留 what/when）
+  assert.ok(wm.some(m => (m.what ?? JSON.stringify(m.description ?? '')).includes('热乌龙茶')));
+  assert.ok(wm.some(m => m.source === 'presence.moved' || (m.what ?? '').includes('来到')));
 
   // bionicMemory 不再向 snapshotJson 注入顶层 memories 与重复 selfCognitions
   assert.equal(Object.hasOwn(snap, 'memories'), false);
