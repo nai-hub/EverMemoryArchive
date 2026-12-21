@@ -38,6 +38,7 @@ const writers={
   'town-world':'town_public_sound',
   town:'town_commands town_revision',
   'world-agent':'environment_advance environment_effects world_agent_seed world_agent_streams world_expiry_cursor world_expiry_failures world_opportunities world_proposals world_sources',
+  'environment-rules':'town_environment_config world_place_environment world_weather_spans world_surface_states',
   'world-management':'town_arrivals town_builds world_actors world_edges world_entities world_places',
   'object-rules':'world_entities entity_containers entity_fixtures entity_occupancy entity_transient_occupancy entity_consumables entity_readables entity_origins entity_portions world_plant_states world_sight_vias mat_pages mat_cursors mat_activities mat_focus_targets mat_choices mat_grants mat_activity_carries',
   world:'world_sights world_sight_vias world_observations world_stage_grants world_actors world_calls world_edges world_effects world_entities world_places world_seed',

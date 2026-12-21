@@ -70,7 +70,7 @@ test('UX06 · 24h controlled comparison: rule, environment, then independently r
           if (plan.intentions.some(i => i.text === '傍晚去露台' && i.readyForReconsider)) ready++;
           for (const [action,key] of [['eat','hunger'],['drink','thirst']]) {
             if (life.body[key] !== 'high') continue;
-            const item = scene.items.find(i => i.uses?.includes(action) && i.portions > 0);
+            const item = scene.items.find(i => i.uses?.includes(action) && i.portions > 0 && (action !== 'drink' || i.name === '饮水桶')) ?? scene.items.find(i => i.uses?.includes(action) && i.portions > 0);
             if (item) meals.push(tool(action, { itemRef: item.itemRef }));
           }
           if (meals.length === 2) both++;

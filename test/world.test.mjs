@@ -127,7 +127,7 @@ test('take, move one edge, put here: location XOR holder, self-only evidence and
   assert.equal(dropped.visible.status, 'committed');
   assert.equal(w.dispatch(a, { ...drop, args: { destinationRef: drop.args.destinationRef, itemRef: drop.args.itemRef } }).replayed, true);
   assert.deepEqual(w.snapshot(a).inventory, []);
-  assert.deepEqual(w.snapshot(a).items.map(i => i.name), ['杯子', '地图']);
+  assert.deepEqual(w.snapshot(a).items.map(i => i.name), ['地图', '杯子']);
   assert.equal(w.snapshot(b).place.name, '大厅');
   assert.deepEqual(w.lookup(a, 'o').visible, start); // historical observation, not a fresh scan
   const events = w.events();
@@ -412,7 +412,7 @@ test('EO-02 · move scene respects facilities, container/ownership isolation, da
   const mPeer = world.dispatch(ctxA, move('m-peer', hallView.destinations.find(d => d.name === '会客厅')));
   assert.equal(mPeer.visible.status, 'committed');
   assert.equal(mPeer.visible.scene.place.name, '会客厅');
-  assert.deepEqual(mPeer.visible.scene.items.map(i => i.name), ['大厅指南', '上锁木箱']);
+  assert.deepEqual(mPeer.visible.scene.items.map(i => i.name), ['上锁木箱', '大厅指南']);
   assert.deepEqual(mPeer.visible.scene.facilities.map(f => f.name), ['会客厅长椅']);
   assert.doesNotMatch(JSON.stringify(mPeer.visible.scene), /箱内密信|乙随身私物/);
   assert.equal(mPeer.visible.scene.actors.length, 1);

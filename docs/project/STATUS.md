@@ -13,8 +13,8 @@
 **第十三阶段「动态世界生态与工坊体验（活着的海边小镇）」`13-M1` 已随 `0.5.18` 上线；经架构评审确认路线 A，新增前置里程碑 `13-M1.5`（统一物品与实体系统重构），后续 `13-M1.5` / `13-M2` / `13-M3` 全部实施验收完成后统一发布 `0.6.0` 新版（不再沿用 `0.5.x` 小版本号）。** [第十三阶段开发计划](rebuild/13-动态世界生态与工坊体验开发计划.md) · [开发指南](rebuild/13-动态世界生态与工坊体验开发指南.md) · [L2 工具契约](../../EMA正式版/docs/contracts/具身工具接口契约.md)
 
 - **13-M1（起居补全与沉睡管线激活，已上线 `0.5.18`）**：补齐 `bed/lamp/desk/cookware/shelf/noteboard` 模板与现网卧室（3 张床）/书房/厨房/广场设施，修复跨 `permissionVersion` 可见计划与活跃意愿投影，增加闲暇分享线索，升级世界 Tab UI。
-- **13-M1.5（统一物品与实体系统重构，规划待实施）**：将 `world_items` / `world_objects` / `world_facilities` 收敛为统一 `world_entities`（`placeId/holderId/parentId` 放置树）+ 组合式能力副表（Container/Fixture/Consumable/Readable/Growable）与 `src/item-catalog.mjs` `defId` 静态目录，统一水/食份量守恒、解除 `MAX = 48` 全局行数死限、实现容器内容不占地格与世界 UI 公共容器内部物品名称展示，保持 `ema-tools/5` 不变与存量 ID 零变更前向迁移。
-- **13-M2（会呼吸的自然环境）**：新增 `src/environment-rules.mjs` 昼夜/天气/基于统一 `entityId` 的湿润干燥确定性求值（UI 与 `observe` 读写同源、稳态静默保 `EO-01` 缓存），将 `world-agent` 改造为零模型调用的固定随机事件生成算法（可重放 PRNG 产生随机天气与固定公共范围随机物品并走内核裁决），并升级 `observe()` Layer 1 人类注意力优先级分层分页（空间骨架置顶、离散物理显著度排序、`pages[].summary` 轮廓提示）。
+- **13-M1.5（统一物品与实体系统重构，已完成隔离验收 · 随 `0.6.0` 上线）**：将 `world_items` / `world_objects` / `world_facilities` 收敛为统一 `world_entities`（`placeId/holderId/parentId` 放置树）+ 组合式能力副表（Container/Fixture/Consumable/Readable/Growable）与 `src/item-catalog.mjs` `defId` 静态目录，统一水/食份量守恒、解除 `MAX = 48` 全局行数死限、实现容器内容不占地格与世界 UI 公共容器内部物品名称展示，保持 `ema-tools/5` 不变与存量 ID 零变更前向迁移。
+- **13-M2（会呼吸的自然环境，已完成隔离验收 · 随 `0.6.0` 上线）**：新增 `src/environment-rules.mjs` 昼夜/天气/基于统一 `entityId` 的湿润干燥确定性求值（UI 与 `observe` 读写同源、稳态静默保 `EO-01` 缓存），将 `world-agent` 改造为零模型调用的固定随机事件生成算法（可重放 PRNG 产生随机天气与固定公共范围随机物品并走内核裁决），并升级 `observe()` Layer 1 人类注意力优先级分层分页（空间骨架置顶、离散物理显著度排序、`pages[].summary` 轮廓提示）。
 - **13-M3（生长、双轨烹饪与社区留痕）**：薄荷生长采收、`ema-tools/6` 扩展 `use`（`0..3` 输入材料与声明式留言 `text`）、基于统一 `defId` 的实体食谱书阅读 × 自由实验四层合成引擎、反功利中立风味与吃腻反馈（对接 `remember`/睡眠偏好闭环）、厨余 `discard`、基于统一容器 `parentId` 的公共书架/木柜收纳与世界 UI 容器物品名称及公告留言板分条留言具体内容展示。
 
 ## 第十二阶段交付与跨阶段专项优化上线 · 2026-12-20

@@ -44,7 +44,7 @@ test('059 · two synthetic days of meals, idle decisions, night sleep and restar
         turns++;
         const {life,scene}=data(i);
         for(const [name,key] of [['eat','hunger'],['drink','thirst']]) if(life.body[key]==='high') {
-          const food=scene.items.find(v=>v.uses?.includes(name)&&v.portions>0);
+          const food=scene.items.find(v=>v.uses?.includes(name)&&v.portions>0&&(name!=='drink'||v.name==='饮水桶'))??scene.items.find(v=>v.uses?.includes(name)&&v.portions>0);
           assert.ok(food);choices.push(tool(name,{itemRef:food.itemRef}));meals++;
         }
         if (tick%86400===22*3600) {choices.push(tool('sleep',{duration:8*3600-30}));sleeps++;}

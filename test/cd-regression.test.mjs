@@ -133,7 +133,7 @@ test('G12 plan result persistence on simulated zero rows', async (t) => {
 
 test('G17 alternatives on a page never observed', async (t) => {
     const seed = structuredClone(world);
-    seed.items = [{ id: 'a', name: 'visible', placeId: 'study', kind: 'book', pages: ['1'] }, ...Array.from({ length: 15 }, (_, j) => ({ id: `b${j}`, name: `stone${j}`, placeId: 'study' })), { id: 'z', name: 'unseen-study', placeId: 'study', kind: 'book', pages: ['2'] }];
+    seed.items = [{ id: 'a', name: 'visible', placeId: 'study', kind: 'book', pages: ['1'] }, ...Array.from({ length: 15 }, (_, j) => ({ id: `b${j}`, name: `meal${String(j).padStart(2, '0')}`, placeId: 'study', kind: 'food', portions: 1 })), { id: 'z', name: 'z-unseen-study', placeId: 'study', kind: 'book', pages: ['2'] }];
     const f = await make(t, seed);
     const r = await f.do('read', d => ({ itemRef: d.scene.items.find(x => x.name === 'visible').itemRef, choice: 'voluntary' }));
     assert.equal(r.ans.status, 'accepted');
@@ -162,7 +162,7 @@ test('G12 transactional cancellation, then reopen', async (t) => {
 
 test('G17 unavailable to actor on two separate first pages', async (t) => {
     const seed = structuredClone(world);
-    seed.items = ['study', 'terrace'].flatMap((placeId, j) => [{ id: 'a' + j, name: 'visible', placeId, kind: 'book', pages: ['1'] }, ...Array.from({ length: 15 }, (_, i) => ({ id: `b${j}-${i}`, name: `stone${i}`, placeId })), { id: 'z' + j, name: `unseen-${j}`, placeId, kind: 'book', pages: ['2'] }]);
+    seed.items = ['study', 'terrace'].flatMap((placeId, j) => [{ id: 'a' + j, name: 'visible', placeId, kind: 'book', pages: ['1'] }, ...Array.from({ length: 15 }, (_, i) => ({ id: `b${j}-${i}`, name: `meal${String(i).padStart(2, '0')}`, placeId, kind: 'food', portions: 1 })), { id: 'z' + j, name: `z-unseen-${j}`, placeId, kind: 'book', pages: ['2'] }]);
     const f = await make(t, seed);
     for (let i = 0; i < 2; i++) {
         const r = await f.do('read', d => ({ itemRef: d.scene.items.find(x => x.name === 'visible').itemRef, choice: 'voluntary' }));
@@ -173,7 +173,12 @@ test('G17 unavailable to actor on two separate first pages', async (t) => {
         if (!i) {
             f.wait(6);
             await f.say((await f.state()).people[0].session, 'walk');
-            f.reply.push(x => tool('observe', { areaRef: data(x).scene.nextAreaRef }), x => tool('move', { destinationRef: result(x).destinations.find(x => x.name.includes('露台')).destinationRef }));
+            let terraceRef;
+            f.reply.push(x => {
+                const s = data(x).scene;
+                terraceRef = s.destinations.find(d => d.name.includes('露台')).destinationRef;
+                return tool('observe', { areaRef: s.nextAreaRef });
+            }, () => tool('move', { destinationRef: terraceRef }));
             assert.equal(await f.pulse(false), 'completed');
             assert.equal(f.one('select place from world_actors').place, 'terrace');
         }
@@ -217,7 +222,7 @@ test('G17 openTown · constrained reading after 31 days without a new positive c
 test('G17 previously displayed second page counts as a genuine alternative in the same turn',async t=>{
   const seed=structuredClone(world);
   seed.items=[{id:'a',name:'first',placeId:'study',kind:'book',pages:['A']},
-    ...Array.from({length:15},(_,n)=>({id:`b${n}`,name:`stone${n}`,placeId:'study'})),
+    ...Array.from({length:15},(_,n)=>({id:`b${n}`,name:`meal${String(n).padStart(2, '0')}`,placeId:'study',kind:'food',portions:1})),
     {id:'z',name:'second',placeId:'study',kind:'book',pages:['B']}];
   const f=await make(t,seed);
   await f.say((await f.state()).people[0].session,'choose');

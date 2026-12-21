@@ -50,7 +50,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     CREATE TABLE IF NOT EXISTS delivery_filter(commitRef TEXT PRIMARY KEY REFERENCES inbox(commitRef),reason TEXT NOT NULL) STRICT`);
   const key = d => [d.eventId,d.consumerId,d.recipientRef,d.purpose];
   const where = 'eventId=? AND consumerId=? AND recipientRef=? AND purpose=?';
-  const isPublicEnv = e => (e.type === 'environment.applied' || e.type === 'environment.expired') &&
+  const isPublicEnv = e => ['environment.applied', 'environment.expired', 'object.changed'].includes(e.type) &&
     e.visibilityRef === 'public' && e.personaId == null;
   const isPublicRoomSession = (sessionId, bindingVersion) =>
     typeof sessionId === 'string' && sessionId.length > 0 &&
@@ -170,7 +170,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
         return {...ack,commitRef};
       }
       const source=scopeOf?.(row.turnId);
-      const envPublic=!source && ['environment.applied','environment.expired'].includes(row.kind) &&
+      const envPublic=!source && ['environment.applied','environment.expired','object.changed'].includes(row.kind) &&
         binding?.sessionId==='' && binding?.bindingVersion===0;
       const roomPublic=!source && row.kind==='message.received' && row.turnId==='' &&
         isPublicRoomSession(binding?.sessionId, binding?.bindingVersion);

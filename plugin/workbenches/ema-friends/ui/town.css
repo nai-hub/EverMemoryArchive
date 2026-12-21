@@ -193,6 +193,10 @@ footer span:last-child { text-align:right; max-width:48%; text-overflow:ellipsis
 #world-eco { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:14px; }
 .eco-pill { display:inline-flex; align-items:center; max-width:100%; padding:5px 11px; border-radius:999px; border:1px solid #45527a; background:#242d50; color:#d4defd; font-size:13px; font-weight:500; font-variant-numeric:tabular-nums; line-height:1.35; overflow-wrap:anywhere; }
 .eco-pill.tod { background:#242d50; border-color:#5a6791; color:var(--gold); }
+.eco-pill.weather { background:#1d354f; border-color:#5280b5; color:#dceeff; }
+.eco-pill.weather.weather-rain { background:#1c3152; border-color:#6894cc; color:#e3f1ff; }
+.eco-pill.weather.weather-post_rain { background:#184546; border-color:#4fa69d; color:#dcfff7; }
+.eco-pill.weather.weather-cloudy { background:#27314e; border-color:#6a78a1; color:#e4ebff; }
 .eco-pill.lit { background:#1f334d; border-color:#4b74a8; color:#d8ecff; }
 .eco-pill.actors { background:#184745; border-color:#4da89b; color:#d9fff5; }
 .eco-pill.facs { background:#242d50; border-color:#45527a; color:#d4defd; }

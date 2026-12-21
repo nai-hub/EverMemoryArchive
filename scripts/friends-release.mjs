@@ -121,7 +121,7 @@ function candidate(sdk,bundle) {
   const files=inventory(join(bundle,'workbenches',name));
   const pkg=JSON.parse(files['package.json']);
   check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.20.8' &&
-    [...cards,...['life-opportunities','personal-goals','plan-routes','body-dimensions','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management'].map(k=>`lib-v0518/engine/${k}.mjs`),
+    [...cards,...['life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management'].map(k=>`lib-v0518/engine/${k}.mjs`),
       ...['budget','growth','admin','connections','upgrade'].map(k=>`lib-v0518/engine/town-${k}.mjs`),'index.ts','lib-v0518/service.mjs','lib-v0518/local.mjs','lib-v0518/engine/town-maintenance.mjs','lib-v0518/engine/town-archive.mjs',
       'lib-v0518/engine/town.mjs','lib-v0518/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
     'Incompatible workbench package');
@@ -177,7 +177,7 @@ async function migratedTown(folder) {
        'life_opportunities','life_dispatch','commitments','world_objects','town_baselines','turn_tool_sets','mat_body_dimension_registry','town_action_views',
        'mat_body_rule_state','mat_focus_targets','world_facilities','facility_occupancy','world_plant_states',
        'world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs','cognition_fts',
-       'world_entities','entity_containers','entity_fixtures','entity_occupancy','entity_transient_occupancy','entity_consumables','entity_readables','entity_origins','entity_portions') LIMIT 1`).get();
+       'world_entities','entity_containers','entity_fixtures','entity_occupancy','entity_transient_occupancy','entity_consumables','entity_readables','entity_origins','entity_portions','town_environment_config','world_place_environment','world_weather_spans','world_surface_states') LIMIT 1`).get();
   } finally {db.close();}
 }
 

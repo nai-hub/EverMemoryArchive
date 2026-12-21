@@ -1,5 +1,7 @@
 // Unified entity + traits rule engine (world_entities + entity_* capability tables).
+import { randomUUID } from 'node:crypto';
 import { digest, id } from './runtime.mjs';
+import { isEnvironmentEnabled, evaluatePlaceEnvironment, evaluateEntityWetness, settleEntitySurface } from './environment-rules.mjs';
 import { objectGrants } from './tool-catalog.mjs';
 import {
   resolveDefId, getDef, isValidFixtureTemplate, defaultTagsFor,
@@ -21,8 +23,14 @@ const ensure = result => { if (result.changes !== 1) throw Error('OBJECT_FENCE')
 const fields = new Set(['id', 'defId', 'name', 'shape', 'placeId', 'inside', 'holder', 'capacity', 'opened', 'fixed', 'owner', 'users', 'water', 'rule', 'transparent']);
 
 const hasTable = (db, name) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
-const validOriginEvent = (entityId, sourceEvent) =>
-  sourceEvent === digest(['seed', entityId, RULE]) || sourceEvent === digest(['I11', entityId, RULE]);
+const validOriginEvent = (db, entityId, sourceEvent) => {
+  if (sourceEvent === digest(['seed', entityId, RULE]) || sourceEvent === digest(['I11', entityId, RULE])) return true;
+  if (typeof sourceEvent === 'string' && sourceEvent.startsWith('env:')) return true;
+  if (hasTable(db, 'facts')) {
+    return !!db.prepare("SELECT 1 FROM facts WHERE eventId=? AND kind IN ('environment.applied','object.changed')").get(sourceEvent);
+  }
+  return false;
+};
 
 function createUnifiedSchema(db) {
   db.exec(`
@@ -462,6 +470,37 @@ export function releaseFacilityOccupancy(db, { personaId, activityId, facilityId
   return 0;
 }
 
+export function spawnWorldEntity(db, { id: givenId, defId, name, placeId, sourceEvent, at, consumable, limit = 64 }) {
+  valid(db.isTransaction && typeof defId === 'string' && typeof placeId === 'string' &&
+    typeof sourceEvent === 'string' && sourceEvent.length > 0 && Number.isSafeInteger(at));
+  ensureEntityTables(db);
+  const def = getDef(defId);
+  valid(!!def && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(placeId));
+  valid(floorCount(db, placeId) < limit);
+  const entityId = givenId ?? randomUUID();
+  valid(id(entityId) && !db.prepare('SELECT 1 FROM world_entities WHERE id=?').get(entityId));
+  const entityName = name ?? def.defaultName;
+  valid(typeof entityName === 'string' && !!entityName.trim() && entityName.length <= 64 && entityName.isWellFormed() && !entityName.includes('\0'));
+  const tags = defaultTagsFor(defId);
+  const consSpec = consumable !== undefined
+    ? consumable
+    : (def.consumable ? { kind: def.consumable.kind, total: 1, portions: 1 } : null);
+  const initialPortions = consSpec ? consSpec.portions : 0;
+  ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+    VALUES(?,?,?,1,?,NULL,'[]',?,NULL,NULL,'{}',1)`)
+    .run(entityId, defId, entityName, +(def.fixed === true), placeId));
+  if (consSpec) {
+    ensure(db.prepare(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,?,?,?,?,?)`)
+      .run(entityId, consSpec.kind, RULE, consSpec.total, consSpec.portions, JSON.stringify(tags)));
+  }
+  ensure(db.prepare(`INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,?,?,?,?)`)
+    .run(entityId, sourceEvent, RULE, at, digest({ defId, name: entityName, placeId, sourceEvent, at }), initialPortions));
+  if (isEnvironmentEnabled(db)) {
+    settleEntitySurface(db, entityId, at);
+  }
+  return { id: entityId, defId, name: entityName, placeId, consumable: consSpec };
+}
+
 export function ensureTransparentObjects(db, objects = []) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
@@ -580,8 +619,11 @@ function objectEvidence(db) {
     const origin = originById.get(e.id);
     const isVessel = e.consumableKind === 'water' && (origin != null || getDef(e.defId)?.category === 'vessel');
     if (!origin && !isVessel) return true;
-    if (!origin || origin.rule !== RULE || !validOriginEvent(e.id, origin.sourceEvent)) return false;
-    if (!isVessel) return origin.initialPortions === 0;
+    if (!origin || origin.rule !== RULE || !validOriginEvent(db, e.id, origin.sourceEvent)) return false;
+    if (!isVessel) {
+      if (e.consumableKind != null) return origin.initialPortions >= 0 && origin.initialPortions <= (e.consumableTotal ?? 0);
+      return origin.initialPortions === 0;
+    }
     const batch = batchById.get(e.id);
     const cap = e.consumableTotal ?? 0;
     return batch.n === origin.initialPortions && batch.last === origin.initialPortions &&
@@ -841,6 +883,8 @@ export function objectRules(db, clock, body, limit) {
 
   function extend(s, ms) {
     if (!s.lit) return;
+    const envEnabled = isEnvironmentEnabled(db);
+    const envAt = envEnabled ? clock() : null;
     const grants = grantsFor(s.viewer.personaId);
     const who = s.viewer.personaId;
     const map = loadLocalTree(s.actor.place, who);
@@ -907,6 +951,7 @@ export function objectRules(db, clock, body, limit) {
           uses.push('put');
           destinationRef = s.ref('storage', facilityRef);
         }
+        const surfaceState = envEnabled ? evaluateEntityWetness(db, o, envAt).surfaceState : 'dry';
         facs.push({
           ...o,
           template: o.facTemplate,
@@ -923,6 +968,7 @@ export function objectRules(db, clock, body, limit) {
           ...(occupants.length && { occupants }),
           ...(affordance && { affordance, affordanceRef }),
           ...(hydrated !== undefined && { hydrated, waterUnits }),
+          ...(surfaceState !== 'dry' && { surface: surfaceState }),
         });
         continue;
       }
@@ -953,6 +999,11 @@ export function objectRules(db, clock, body, limit) {
           info = { ...baseInfo, inside: chain[1].name };
         } else if (!allowed) {
           info = { uses: [] };
+        }
+        const surfaceState = envEnabled ? evaluateEntityWetness(db, o, envAt).surfaceState : 'dry';
+        if (surfaceState !== 'dry') {
+          const baseInfo = info ?? body?.describe(s.viewer, o.id) ?? {};
+          info = { ...baseInfo, surface: surfaceState };
         }
         const row = {
           ...o,
@@ -993,6 +1044,8 @@ export function objectRules(db, clock, body, limit) {
       }
       if (allowed && !o.fixed) uses.push(o.holderId ? 'put' : 'take');
       info.uses = [...new Set(uses.filter(u => grants.has(u)))];
+      const surfaceState = envEnabled ? evaluateEntityWetness(db, o, envAt).surfaceState : 'dry';
+      if (surfaceState !== 'dry') info.surface = surfaceState;
       const row = {
         ...o,
         place: o.placeId,
@@ -1025,7 +1078,7 @@ export function objectRules(db, clock, body, limit) {
       const unit = get('SELECT batch FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', other.id);
       const source = unit && get(`SELECT e.rule,o.sourceEvent,o.initialPortions FROM world_entities e
         JOIN entity_origins o ON o.entityId=e.id WHERE e.id=?`, unit.batch);
-      if (!source || source.rule !== RULE || !validOriginEvent(unit.batch, source.sourceEvent)) return null;
+      if (!source || source.rule !== RULE || !validOriginEvent(db, unit.batch, source.sourceEvent)) return null;
       return other;
     }
     const c = get('SELECT portions,kind FROM entity_consumables WHERE entityId=? AND rule=1', other.id);
@@ -1054,6 +1107,10 @@ export function objectRules(db, clock, body, limit) {
         if (OCCUPIABLE_TEMPLATES.has(fac.template)) {
           if (inputs.length > 1 || (inputs.length === 1 && inputs[0] !== fac.facilityRef)) return { rejected: 'INCOMPATIBLE' };
           if (fac.uses.includes('use') && fac.affordanceRef === args.affordanceRef) {
+            if ((fac.affordance === 'sit' || fac.affordance === 'lie_down') &&
+                isEnvironmentEnabled(db) && evaluateEntityWetness(db, fac, clock()).surfaceState === 'wet') {
+              return { rejected: 'SURFACE_WET' };
+            }
             return { object: true, kind: 'seat', fac, op: fac.affordance };
           }
           const enterOp = fac.template === 'bed' ? 'lie_down' : 'sit';
@@ -1117,7 +1174,7 @@ export function objectRules(db, clock, body, limit) {
         const unit = get('SELECT batch FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', src.id);
         const source = unit && get(`SELECT e.rule,o.sourceEvent,o.initialPortions,e.defId FROM world_entities e
           JOIN entity_origins o ON o.entityId=e.id WHERE e.id=?`, unit.batch);
-        if (!source || source.rule !== RULE || !validOriginEvent(unit.batch, source.sourceEvent)) return null;
+        if (!source || source.rule !== RULE || !validOriginEvent(db, unit.batch, source.sourceEvent)) return null;
       }
       return { object: true, o, other };
     }
@@ -1215,9 +1272,14 @@ export function objectRules(db, clock, body, limit) {
       const nextLit = op === 'switch_on';
       const nextState = JSON.stringify({ ...(fac.stateObj ?? {}), lit: nextLit });
       ensure(run('UPDATE world_entities SET state=?,revision=revision+1 WHERE id=? AND revision=?', nextState, fac.id, fac.revision));
-      const anyOtherLit = !!get(`SELECT 1 FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id
-        WHERE e.placeId=? AND ef.template='lamp' AND e.id<>? AND json_extract(e.state,'$.lit')=1`, fac.placeId, fac.id);
-      const roomLit = nextLit || anyOtherLit;
+      let roomLit;
+      if (isEnvironmentEnabled(db)) {
+        roomLit = evaluatePlaceEnvironment(db, fac.placeId, clock()).lit;
+      } else {
+        const anyOtherLit = !!get(`SELECT 1 FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id
+          WHERE e.placeId=? AND ef.template='lamp' AND e.id<>? AND json_extract(e.state,'$.lit')=1`, fac.placeId, fac.id);
+        roomLit = nextLit || anyOtherLit;
+      }
       body?.light?.(fac.placeId, roomLit);
       return {
         type: 'object.changed',
@@ -1283,6 +1345,7 @@ export function objectRules(db, clock, body, limit) {
     const changes = { rule: RULE, from: { place: o.placeId, holder: o.holderId, inside: o.parentId }, counterpart: other?.id };
     let eventType = 'object.changed';
     if (name === 'take' || name === 'put') {
+      settleEntitySurface(db, o.id, clock());
       const simpleTransfer = !o.isObject && !o.parentId && !other;
       if (simpleTransfer) eventType = 'item.transferred';
       changes.to = {

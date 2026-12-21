@@ -5,7 +5,9 @@ import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,
 import {worldLimit,seedSights} from './world.mjs';
 import {objectRules,floorCount,ensureEntityTables,ensureObjectTables,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
 import {resolveDefId} from './item-catalog.mjs';
-import {enableTemperature,carryBookmark,carryActivity,activitySource,recordActivityCarry,upgradeBodyRule} from './material.mjs';
+import {enableTemperature,carryBookmark,carryActivity,activitySource,recordActivityCarry,upgradeBodyRule,syncEnvironmentLights} from './material.mjs';
+import {ensureEnvironmentTables,enableEnvironment,seedPlaceEnvironment} from './environment-rules.mjs';
+import {ensureWorldSources} from './world-agent.mjs';
 import {carryMemories,personalIntentions,previewSoloIntentions,carrySoloIntention} from './cognition.mjs';
 import {roomMemoryKey,backfillChatThreadState} from './town-room.mjs';
 
@@ -20,6 +22,7 @@ const chatFeature='seaside-r11-chat';
 const memoryFeature='seaside-r12-memory';
 const livingFeature='seaside-r13-living';
 const entitiesFeature='seaside-r13-entities';
+const ecologyFeature='seaside-r13-ecology';
 const hasTbl=(db,n)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(n);
 const m2m3FacilityTemplates=new Set(['seat','planter','vessel','storage','panel']);
 const unsettled=[
@@ -553,4 +556,92 @@ export function applyEntitiesUpgrade(options) {
   check(!db.prepare(`PRAGMA foreign_key_check`).get());
   check(db.prepare(`PRAGMA integrity_check`).get().integrity_check === 'ok');
   return { status: 'applied', approval, at, entities: pending.entities.length, depleted: pending.depletedCount };
+}
+
+const DEFAULT_ECOLOGY_SOURCES = Object.freeze([
+  Object.freeze({
+    sourceId: 'seaside-weather-front',
+    kind: 'weather_front',
+    allowedKinds: ['clear', 'cloudy', 'rain'],
+    scopePlaceId: null,
+    validFrom: 0,
+    validUntil: 4102444800,
+    allowSpawn: false,
+  }),
+  Object.freeze({
+    sourceId: 'seaside-beach-tide',
+    kind: 'tide',
+    allowedKinds: ['tide_drop', 'spawn_item'],
+    scopePlaceId: 'beach',
+    validFrom: 0,
+    validUntil: 4102444800,
+    allowSpawn: true,
+  }),
+]);
+
+export function previewEcologyUpgrade({db, projectId, worldInstanceId}) {
+  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  const one = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
+  check(store && !one(`SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'`) && one(`SELECT 1 FROM world_seed`) && hasTbl(db, 'world_entities'));
+  const featureKey = ecologyFeature;
+  if (one(`SELECT 1 FROM sqlite_schema WHERE name='town_feature_upgrades'`)) {
+    const prior = one(`SELECT approval FROM town_feature_upgrades WHERE feature=?`, featureKey);
+    if (prior) return { status: 'applied', approval: prior.approval };
+  }
+  const people = all(`SELECT p.personaId FROM people p JOIN town_people t ON t.id=p.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
+    JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
+  check(people.length > 0 && people.length <= 16 && ['people','town_people','world_actors'].every(t => one(`SELECT count(*) n FROM ${t}`).n === people.length));
+
+  const existingEnv = hasTbl(db, 'world_place_environment')
+    ? new Map(all(`SELECT placeId, sheltered FROM world_place_environment`).map(r => [r.placeId, r.sheltered]))
+    : new Map();
+  const placeRows = all(`SELECT p.id, b.kind FROM world_places p
+    LEFT JOIN town_builds b ON b.objectId=p.id AND b.kind IN ('place','house','facility')
+    ORDER BY p.id`);
+  const places = placeRows.map(r => ({
+    id: r.id,
+    sheltered: existingEnv.has(r.id)
+      ? existingEnv.get(r.id)
+      : ['terrace', 'beach', 'square'].includes(r.id)
+        ? 0
+        : ['study', 'bedroom', 'kitchen'].includes(r.id)
+          ? 1
+          : r.kind === 'place' ? 0 : 1,
+  }));
+  const sources = DEFAULT_ECOLOGY_SOURCES;
+  const projection = { feature: featureKey, store, projectId, worldInstanceId, actorsCount: people.length, places, sources };
+  return {
+    status: 'ready',
+    featureKey,
+    approval: digest(projection),
+    places,
+    sources,
+    actorsCount: people.length,
+  };
+}
+
+export function applyEcologyUpgrade(options) {
+  const { db, approval, ms = Date.now() } = options;
+  const pending = previewEcologyUpgrade(options);
+  if (pending.status === 'applied') {
+    check(approval === pending.approval, 'STALE_UPGRADE');
+    return { status: 'applied', approval: pending.approval };
+  }
+  check(approval === pending.approval, 'STALE_UPGRADE');
+  const at = db.prepare(`SELECT tick FROM world_clock`).get().tick;
+  db.exec(`CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+    at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT`);
+  ensureEnvironmentTables(db);
+  seedPlaceEnvironment(db, pending.places, { overwrite: true });
+  enableEnvironment(db, at);
+  ensureWorldSources(db, pending.sources);
+  syncEnvironmentLights(db, at);
+  check(db.prepare(`INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)`)
+    .run(pending.featureKey, approval, at, ms, pending.actorsCount, 0).changes === 1);
+  check(!db.prepare(`PRAGMA foreign_key_check`).get());
+  check(db.prepare(`PRAGMA integrity_check`).get().integrity_check === 'ok');
+  return { status: 'applied', approval, at, places: pending.places.length, sources: pending.sources.length };
 }

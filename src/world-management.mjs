@@ -6,6 +6,7 @@ import { floorCount, buildFacility, buildObject } from './object-rules.mjs';
 import { resolveDefId, isValidFixtureTemplate, getDef } from './item-catalog.mjs';
 import { worldLimit, worldText } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
+import { isEnvironmentEnabled, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
 
 // P03/P05/P09 · I11. One store per world. The caller owns the authenticated
 // manager, global config revision and transaction. No persona call or I10
@@ -15,7 +16,7 @@ const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'item']);
 const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'shelf', 'noteboard']);
 const isTemplate = t => isValidFixtureTemplate(t);
-const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity']);
+const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity', 'sheltered']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const invalid = () => { throw Error('INVALID_ARGUMENT'); };
 
@@ -26,11 +27,12 @@ function validate(command) {
     if (!fields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
   }
   const has = key => Object.hasOwn(command, key);
-  const { requestId, version, kind, name, placeId, pages, region, texture, template, capacity } = command;
+  const { requestId, version, kind, name, placeId, pages, region, texture, template, capacity, sheltered } = command;
   const supply = kind === 'food' || kind === 'water';
   if (!required.every(has) || ![requestId, name, placeId].every(worldText) ||
       !Number.isSafeInteger(version) || version < 0 || !(places.has(kind) || items.has(kind)) ||
       (has('texture') && typeof texture !== 'boolean') ||
+      (has('sheltered') && (!places.has(kind) || typeof sheltered !== 'boolean')) ||
       (has('region') && (!places.has(kind) || !worldText(region) || [...region].length > 20)) ||
       has('pages') !== (kind === 'book') || (has('portions') && !supply) ||
       (has('template') && (kind !== 'item' || !isTemplate(template))) ||
@@ -127,6 +129,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       directory.addPlace(id);
       const environment=get('SELECT temperature FROM mat_place_temperatures WHERE place=?',placeId);
       appendMaterial(db, at, { places: [{ id,...environment }] });
+      seedPlaceEnvironment(db, [{ id, kind, ...(Object.hasOwn(command, 'sheltered') && { sheltered: command.sheltered }) }]);
     } else if (material.template) {
       if (floorCount(db, placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
       if (facilityTemplates.has(material.template)) {
@@ -135,11 +138,13 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
         buildObject(db, { id, name, placeId, shape: material.template, capacity: material.capacity,
           transparent: material.template === 'panel', fixed: material.template !== 'vessel', at, source: 'I11', limit: worldLimit });
       }
+      if (isEnvironmentEnabled(db)) settleEntitySurface(db, id, at);
     } else {
       if (floorCount(db,placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
       const defId = resolveDefId({ kind, name });
       run("INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision) VALUES(?,?,?,1,0,NULL,'[]',?,NULL,NULL,'{}',1)", id, defId, name, placeId);
       appendMaterial(db, at, { items: [{ id, defId, ...material }] });
+      if (isEnvironmentEnabled(db)) settleEntitySurface(db, id, at);
     }
     run(`INSERT INTO town_builds(requestId,payloadDigest,version,receiptId,eventId,at,source,
       objectId,kind,name,placeId,region,texture,portions,template,capacity,ruleVersion) VALUES(?,?,?,?,?,?,'I11',?,?,?,?,?,?,?,?,?,1)`,

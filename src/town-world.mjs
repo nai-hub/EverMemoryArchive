@@ -3,6 +3,7 @@ import { activityCarries } from './material.mjs';
 import { publicFloorEntities, publicFacilities } from './object-rules.mjs';
 import { fixtureTemplatesList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
+import { isEnvironmentEnabled, solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness } from './environment-rules.mjs';
 const places = new Set(['place','house','facility']);
 
 const facilityTemplates = fixtureTemplatesList();
@@ -234,11 +235,13 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     const at = tick();
     member(personaId);
     if (!get('SELECT 1 FROM world_actors WHERE id=?', personaId)) throw Error('FORBIDDEN');
+    const envEnabled = isEnvironmentEnabled(db);
     const map = new Map();
     for (const p of all(`SELECT p.id,p.name,p.lit,b.kind,b.region,b.texture FROM town_public_places p
       LEFT JOIN town_builds b ON b.objectId=p.id AND b.kind IN ('place','house','facility') ORDER BY p.id`)) {
+      const light = envEnabled ? evaluatePlaceEnvironment(db, p.id, at).lit : !!p.lit;
       map.set(p.id, { id: p.id, name: p.name, neighbors: [], kind: p.kind ?? 'place',
-        ...(p.region && { region: p.region }), texture: !!p.texture, light: !!p.lit });
+        ...(p.region && { region: p.region }), texture: !!p.texture, light });
     }
     for (const { src, dst } of all(`SELECT src,dst FROM world_edges
       JOIN town_public_places a ON a.id=src JOIN town_public_places b ON b.id=dst ORDER BY src,dst`)) {
@@ -246,6 +249,16 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     }
     const floor = publicFloorEntities(db);
     const facilities = publicFacilities(db);
+    if (envEnabled) {
+      for (const item of floor) {
+        const { surfaceState } = evaluateEntityWetness(db, { id: item.id, placeId: item.placeId, holderId: null, parentId: null }, at);
+        if (surfaceState !== 'dry') item.surfaceState = surfaceState;
+      }
+      for (const fac of facilities) {
+        const { surfaceState } = evaluateEntityWetness(db, { id: fac.id, placeId: fac.placeId, holderId: null, parentId: null }, at);
+        if (surfaceState !== 'dry') fac.surfaceState = surfaceState;
+      }
+    }
     for (const { affordances, ...rest } of facilities) {
       floor.push({ ...rest, uses: affordances });
     }
@@ -259,6 +272,15 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     const out = {
       tick: at, places: [...map.values()], items: floor, actors, events: events(),
       plans: allPlans ? actors.flatMap(({id})=>plans(id, true, actors).map(r=>({...r,personaId:id}))) : actors.some(a => a.id === personaId) ? plans(personaId, false) : [],
+      ...(envEnabled && {
+        environment: {
+          enabled: true,
+          tick: at,
+          phase: solarCycle(at).phase,
+          lightLevel: solarCycle(at).lightLevel,
+          weather: weatherAt(db, at),
+        },
+      }),
     };
     if (hasRev || facilities.length) {
       out.facilities = facilities;

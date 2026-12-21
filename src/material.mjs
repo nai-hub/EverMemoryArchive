@@ -9,6 +9,7 @@ import {
   ensureEntityTables, acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById, OCCUPIABLE_TEMPLATES,
 } from './object-rules.mjs';
 import { resolveDefId, defaultTagsFor } from './item-catalog.mjs';
+import { isEnvironmentEnabled, evaluatePlaceEnvironment } from './environment-rules.mjs';
 
 export { bodyRules };
 
@@ -38,6 +39,23 @@ function defaultBodyRule(db) {
 
 // Same rule and initial state for seed and later I11 additions. This only
 // inserts new rows in the caller's world transaction, never replaces a body.
+export function syncEnvironmentLights(db, tick, onDarken) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  if (!isEnvironmentEnabled(db)) return 0;
+  const rows = db.prepare('SELECT place, lit, revision FROM mat_lights ORDER BY place').all();
+  let changed = 0;
+  for (const row of rows) {
+    const env = evaluatePlaceEnvironment(db, row.place, tick);
+    const nextLit = env.lit ? 1 : 0;
+    if (row.lit !== nextLit) {
+      if (nextLit === 0 && onDarken) onDarken(row.place, tick);
+      db.prepare('UPDATE mat_lights SET lit=?, revision=revision+1 WHERE place=?').run(nextLit, row.place);
+      changed++;
+    }
+  }
+  return changed;
+}
+
 export function validMaterialItem({ kind, portions, pages, contentRevision = 1 }) {
   if (!actions.has(kind)) return true;
   if (kind !== 'book') return bounded(portions, 1000);
@@ -1076,6 +1094,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
 
   function advance(at = time(), environmentPending = () => false) {
     const ready = () => time() === at && !environmentPending();
+    if (isEnvironmentEnabled(db)) {
+      write(() => {
+        if (ready()) syncLights(at);
+      });
+    }
     // First settle any active focus activities whose target/occlusion/authority broke before `due`.
     const brokenFocus = db.prepare(`SELECT * FROM mat_activities WHERE action='focus' AND status='active' AND due>?
       ORDER BY rowid LIMIT ?`).all(at, BATCH);
@@ -1206,7 +1229,23 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       if (later) return;
       restore = cut.revision === (previous?.revision ?? 1) + 1;
     }
+    if (isEnvironmentEnabled(db)) {
+      restore = evaluatePlaceEnvironment(db, place, at).lit;
+    }
     environment(place, restore ? 'on' : 'off', `env:expire:${effectId}`, at);
+  }
+  function syncLights(atTick = time()) {
+    return write(() => syncEnvironmentLights(db, atTick, (place, at) => {
+      const environmentEventId = uid();
+      const rows = db.prepare(`SELECT * FROM mat_activities WHERE place=? AND action IN ('read','focus') AND status='active'
+        ORDER BY rowid LIMIT ?`).all(place, BATCH + 1);
+      if (rows.length > BATCH) throw Error('ENVIRONMENT_LIMIT');
+      for (const a of rows) settle(a, Math.max(a.since, at), {
+        reason: 'TOO_DARK',
+        environmentEventId,
+        ...(a.action === 'focus' && { cancel: true }),
+      });
+    }));
   }
   function light(place, lit, sourceId, atTick) {
     if (typeof lit !== 'boolean') throw TypeError('invalid light');
@@ -1218,7 +1257,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const a=latest(c.personaId);
     return a?.status==='active' && a.action==='sleep';
   }
-  return { backlogged, contentVersion, vision, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout,
+  return { backlogged, contentVersion, vision, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout, syncEnvironmentLights: syncLights,
     beforeMove, canDrink, drinkPortion, consumeWaterPortion, reconcileFocus,
     noise: (place, sourceId, atTick) => environment(place, 'noise', sourceId, atTick) };
 }

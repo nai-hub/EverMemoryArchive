@@ -14,7 +14,8 @@ import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
 import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
-import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade} from './town-upgrade.mjs';
+import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade} from './town-upgrade.mjs';
+import {isEnvironmentEnabled,ensureEnvironmentTables} from './environment-rules.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
@@ -30,7 +31,7 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
@@ -184,6 +185,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (memoryApproval) applyMemoryUpgrade({db,core,projectId,worldInstanceId,approval:memoryApproval,ms:boot,authorizeTools:true});
       if (livingApproval) applyLivingUpgrade({db,world,projectId,worldInstanceId,approval:livingApproval,ms:boot});
       if (entitiesApproval) applyEntitiesUpgrade({db,world,projectId,worldInstanceId,approval:entitiesApproval,ms:boot});
+      if (ecologyApproval) applyEcologyUpgrade({db,core,world,projectId,worldInstanceId,approval:ecologyApproval,ms:boot});
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });
@@ -464,6 +466,55 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     identity.deferIdle(who.id,who.nextAt,t+1800000);
     return {personaId:who.id,turnId:core.incoming(wake)};
   }
+  async function stepEcology() {
+    const t=tick();
+    const bucket=Math.floor(t/14400);
+    const bucketStart=bucket*14400;
+    const bucketEnd=bucketStart+14400;
+    const opp=tx(()=>{
+      ensureEnvironmentTables(db);
+      const hasMeta=hasTable('world_place_meta');
+      const isPublicPlace=placeId=>!!one(hasMeta
+        ? `SELECT 1 FROM world_places p LEFT JOIN world_place_meta m ON m.placeId=p.id
+           WHERE p.id=? AND coalesce(m.isPrivate,0)=0`
+        : `SELECT 1 FROM world_places WHERE id=?`,placeId);
+      const hasValidSource=(placeId,allowedKinds,requireSpawn)=>{
+        const srcs=all(`SELECT allowedKinds,allowSpawn FROM world_sources
+          WHERE validFrom<=? AND validUntil>? AND (scopePlaceId IS NULL OR scopePlaceId=?)`,
+          t,t,placeId);
+        return srcs.some(s=>{
+          if (requireSpawn && !s.allowSpawn) return false;
+          let kinds=[];
+          try { kinds=JSON.parse(s.allowedKinds); } catch { kinds=[]; }
+          return allowedKinds.some(k=>kinds.includes(k));
+        });
+      };
+      for (const cand of [
+        {naturalKey:`auto:weather:${bucket}`,reasonClass:'ambient',scopePlaceId:'square',allowedKinds:['clear','cloudy','rain'],requireSpawn:false},
+        {naturalKey:`auto:tide:${bucket}`,reasonClass:'ambient',scopePlaceId:'beach',allowedKinds:['tide_drop','spawn_item'],requireSpawn:true},
+      ]) {
+        if (one('SELECT 1 FROM world_opportunities WHERE naturalKey=?',cand.naturalKey)) continue;
+        if (!isPublicPlace(cand.scopePlaceId)) continue;
+        if (!hasValidSource(cand.scopePlaceId,cand.allowedKinds,cand.requireSpawn)) continue;
+        core.worldAgent.createOpportunity({
+          naturalKey:cand.naturalKey,
+          reasonClass:cand.reasonClass,
+          scopePlaceId:cand.scopePlaceId,
+          allowedKinds:cand.allowedKinds,
+          submitWindow:{startAt:bucketStart,endAt:bucketEnd,timeZone:'UTC'},
+          effectiveWindow:{startAt:bucketStart,endAt:bucketEnd,timeZone:'UTC'},
+        });
+      }
+      return one(`SELECT opportunityId FROM world_opportunities
+        WHERE state='pending' AND submitStart<=? AND submitEnd>?
+        ORDER BY submitStart,opportunityId LIMIT 1`,t,t);
+    });
+    if (!opp) return;
+    await core.runWorldAgent(opp.opportunityId);
+    if (!active()) return;
+    if (core.worldAgent.backlogged()) core.advance(t);
+    core.drain();
+  }
   async function work(autonomy) {
     if (!active() || viewer!=='owner') return;
     core.recover();
@@ -472,6 +523,10 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     if (!active()) return;
     if (core.advance(worldClock ? worldClock() : Math.max(tick(),seconds(now()))).pending) return;
     core.drain();
+    if (autonomy && core.worldAgent.isEnabled() && isEnvironmentEnabled(db) && !core.worldAgent.backlogged()) {
+      await stepEcology();
+      if (!active() || core.worldAgent.backlogged()) return;
+    }
     if (autonomy && now()>=boot+30000) core.dispatchSocialWakes();
     const turn=tx(()=>next(now(),autonomy));
     if (!turn) {

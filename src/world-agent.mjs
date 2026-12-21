@@ -1,5 +1,8 @@
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
+import { SPAWN_POOL } from './item-catalog.mjs';
+import { isEnvironmentEnabled, weatherAt, applyWeatherSpan } from './environment-rules.mjs';
+import { spawnWorldEntity } from './object-rules.mjs';
 
 const LIMIT = 64;
 const BATCH = 32;
@@ -7,9 +10,38 @@ const MAX_ATTEMPTS = 3;
 const LEASE_MS = 30_000;
 const FORBIDDEN_KINDS = new Set(['plan', 'intent', 'relationship', 'force_meet', 'appointment', 'persona_action']);
 const RECOVERY_KINDS = new Set(['restore_light', 'revert_effect', 'natural_decay']);
+const WEATHER_KINDS = new Set(['clear', 'cloudy', 'rain']);
+const SPAWN_KINDS = new Set(['tide_drop', 'spawn_item']);
+const DAILY_SPAWN_LIMIT = 2;
+const OUTDOOR_DEFAULT_PLACES = new Set(['terrace', 'beach', 'square']);
 const text = v => typeof v === 'string' && v.length <= 256 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
 
-export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish, body, enabled = false, person, scopeOf }) {
+export function ensureWorldSources(db, sources = []) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  db.exec(`CREATE TABLE IF NOT EXISTS world_sources (
+    sourceId TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    allowedKinds TEXT NOT NULL,
+    scopePlaceId TEXT REFERENCES world_places,
+    validFrom INTEGER NOT NULL,
+    validUntil INTEGER NOT NULL,
+    allowSpawn INTEGER NOT NULL DEFAULT 0 CHECK(allowSpawn IN (0,1)),
+    CHECK(validFrom < validUntil)
+  ) STRICT;`);
+  for (const src of sources) {
+    const { sourceId, kind, allowedKinds, scopePlaceId = null, validFrom, validUntil, allowSpawn = false } = src ?? {};
+    if (!text(sourceId) || !text(kind) || !Array.isArray(allowedKinds) || !allowedKinds.length || !allowedKinds.every(text) ||
+        (scopePlaceId !== null && !text(scopePlaceId)) || !Number.isSafeInteger(validFrom) || !Number.isSafeInteger(validUntil) ||
+        validFrom >= validUntil || typeof allowSpawn !== 'boolean') {
+      throw new TypeError('invalid world source');
+    }
+    db.prepare('INSERT OR IGNORE INTO world_sources VALUES(?,?,?,?,?,?,?)').run(
+      sourceId, kind, JSON.stringify([...new Set(allowedKinds)]), scopePlaceId, validFrom, validUntil, +allowSpawn
+    );
+  }
+}
+
+export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish, body, spawnEntity, enabled = false, person, scopeOf }) {
   if (!text(worldInstanceId) || ![tx, clock, now, publish].every(fn => typeof fn === 'function')) {
     throw new TypeError('world-agent dependencies');
   }
@@ -19,7 +51,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
   function writing() {
     if (!db.isTransaction) throw new Error('world-agent requires a transaction');
   }
-  const write = fn => tx(() => { writing(); return fn(); });
+  const write = fn => db.isTransaction ? (writing(), fn()) : tx(() => { writing(); return fn(); });
   const read = fn => {
     if (db.isTransaction) return fn();
     db.exec('BEGIN DEFERRED');
@@ -130,7 +162,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
     ) STRICT;
   `));
 
-  const isEnabled = () => Boolean(enabled);
+  const isEnabled = () => Boolean(enabled) || isEnvironmentEnabled(db);
   const hasTable = name => !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", name);
 
   function insertSource(src) {
@@ -367,7 +399,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
     const srcKinds = JSON.parse(source.allowedKinds);
     if (!oppKinds.includes(args.kind) || !srcKinds.includes(args.kind)) return { rejected: 'INVALID_ARGUMENT' };
 
-    if ((args.kind.startsWith('spawn_') || args.kind.includes('item') || args.kind.includes('place')) && !source.allowSpawn) {
+    if ((args.kind === 'tide_drop' || args.kind.startsWith('spawn_') || args.kind.includes('item') || args.kind.includes('place')) && !source.allowSpawn) {
       return { rejected: 'CAPABILITY_UNAVAILABLE' };
     }
 
@@ -382,6 +414,24 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
       scopePlace.id, args.kind, w.endAt, w.startAt);
     if (overlap) return { rejected: 'CONFLICT' };
 
+    if (WEATHER_KINDS.has(args.kind)) {
+      const weatherOverlap = get(`SELECT 1 FROM environment_effects
+        WHERE kind IN ('clear','cloudy','rain') AND state IN ('scheduled','active') AND startAt<? AND endAt>?`,
+        w.endAt, w.startAt);
+      if (weatherOverlap) return { rejected: 'CONFLICT' };
+    }
+
+    if (SPAWN_KINDS.has(args.kind)) {
+      const currentFloor = get('SELECT count(*) n FROM world_entities WHERE placeId=?', scopePlace.id).n;
+      if (currentFloor >= LIMIT) return { rejected: 'CONFLICT' };
+      const dayStart = Math.floor(at / 86400) * 86400;
+      const dayEnd = dayStart + 86400;
+      const dailySpawns = get(`SELECT count(*) n FROM world_proposals
+        WHERE scopePlaceId=? AND kind IN ('tide_drop','spawn_item') AND status='accepted' AND committedAt>=? AND committedAt<?`,
+        scopePlace.id, dayStart, dayEnd).n;
+      if (dailySpawns >= DAILY_SPAWN_LIMIT) return { rejected: 'CONFLICT' };
+    }
+
     return { opp, source, scopePlace, recoveryKind };
   }
 
@@ -390,12 +440,12 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
       ON CONFLICT(streamId) DO UPDATE SET seq=seq+1 RETURNING seq`, streamId).seq;
   }
 
-  function audienceViews(placeId, visible) {
+  function audienceViews(placeId, visible, purpose = 'memory') {
     const actors = all('SELECT id FROM world_actors WHERE place=? ORDER BY id LIMIT ?', placeId, LIMIT);
     const views = [];
     for (const a of actors) {
       if (person && !person(a.id)?.enabled) continue;
-      views.push({ recipientRef: a.id, purpose: 'memory', visible });
+      views.push({ recipientRef: a.id, purpose, visible });
     }
     return views;
   }
@@ -469,12 +519,83 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
     return { visible, proposalId, effectId, eventIds: [emitted.eventId], evidenceIds: [emitted.evidenceId] };
   }
 
-  function applyPhysical(eff, active, atTick) {
-    if (!body) return;
+  function pickSpawnPoolItem(eff) {
+    const keyRow = get('SELECT ref_key FROM world_agent_seed WHERE singleton=1');
+    if (!keyRow) return SPAWN_POOL[0];
+    const buf = createHmac('sha256', keyRow.ref_key)
+      .update(JSON.stringify([worldInstanceId, 'spawn', eff.proposalId, eff.effectId]))
+      .digest();
+    const u = buf.readUInt32BE(0) / 0x100000000;
+    const total = SPAWN_POOL.reduce((n, item) => n + item.weight, 0);
+    let r = u * total;
+    for (const item of SPAWN_POOL) {
+      r -= item.weight;
+      if (r < 0) return item;
+    }
+    return SPAWN_POOL.at(-1);
+  }
+
+  function applyPhysical(eff, active, atTick, appliedEventId = null) {
     if (eff.kind === 'blackout') {
-      body.blackout(eff.scopePlaceId, eff.effectId, active, atTick);
+      body?.blackout(eff.scopePlaceId, eff.effectId, active, atTick);
     } else if (active && eff.kind === 'noise') {
-      body.noise(eff.scopePlaceId, `env:apply:${eff.effectId}`, atTick);
+      body?.noise(eff.scopePlaceId, `env:apply:${eff.effectId}`, atTick);
+    } else if (WEATHER_KINDS.has(eff.kind)) {
+      applyWeatherSpan(db, {
+        effectId: eff.effectId,
+        kind: eff.kind,
+        startAt: eff.startAt,
+        endAt: eff.endAt,
+        active,
+        at: atTick,
+      });
+    } else if (active && SPAWN_KINDS.has(eff.kind)) {
+      const floor = get('SELECT count(*) n FROM world_entities WHERE placeId=?', eff.scopePlaceId).n;
+      if (floor >= LIMIT) return;
+      const chosen = pickSpawnPoolItem(eff);
+      const spawnFn = spawnEntity ?? (opts => spawnWorldEntity(db, { ...opts, limit: LIMIT }));
+      const spawned = spawnFn({
+        defId: chosen.defId,
+        name: chosen.name,
+        placeId: eff.scopePlaceId,
+        sourceEvent: appliedEventId ?? `env:apply:${eff.effectId}`,
+        at: atTick,
+        consumable: chosen.consumable,
+      });
+      if (spawned?.id) {
+        const objEventId = uid();
+        const objReceiptId = uid();
+        const objStreamId = digest([worldInstanceId, 'object.changed', spawned.id]);
+        const objSeq = nextSeq(objStreamId);
+        const objVisible = {
+          status: 'committed',
+          action: eff.kind,
+          item: spawned.name,
+          defId: spawned.defId,
+          place: eff.placeName,
+          ...(appliedEventId && { sourceEvent: appliedEventId }),
+        };
+        const objViews = audienceViews(eff.scopePlaceId, objVisible, 'view');
+        const res = publish({
+          schemaVersion: 1,
+          eventId: objEventId,
+          receiptId: objReceiptId,
+          worldInstanceId,
+          turnId: eff.turnId,
+          rootEventId: eff.rootEventId,
+          type: 'object.changed',
+          occurredAt: atTick,
+          visible: objVisible,
+          permissionVersion: 1,
+          streamId: objStreamId,
+          seq: objSeq,
+          revision: 1,
+          visibilityRef: 'public',
+          evidenceId: uid(),
+        }, objViews);
+        if (typeof res?.then === 'function') Promise.resolve(res).catch(() => {});
+        if (res === false || typeof res?.then === 'function') throw new Error('world requires synchronous publication');
+      }
     }
   }
 
@@ -622,7 +743,6 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
         FROM environment_effects e JOIN world_proposals p USING(proposalId) JOIN world_places pl ON pl.id=e.scopePlaceId
         WHERE e.effectId=? AND e.state=?`, edge.effectId, active ? 'scheduled' : 'active');
       if (!eff) throw Error('NEEDS_ATTENTION');
-      applyPhysical(eff, active, edge.at);
       const visible = {
         status: active ? 'active' : 'ended',
         kind: eff.kind,
@@ -632,8 +752,15 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
         ruleVersion: eff.ruleVersion,
       };
       const ctx = { turnId: eff.turnId, rootEventId: eff.rootEventId, permissionVersion: 1 };
-      const emitted = emitEnv(ctx, uid(), active ? 'environment.applied' : 'environment.expired',
-        eff.effectId, eff.scopePlaceId, visible, edge.at);
+      let emitted;
+      if (active && SPAWN_KINDS.has(eff.kind)) {
+        emitted = emitEnv(ctx, uid(), 'environment.applied', eff.effectId, eff.scopePlaceId, visible, edge.at);
+        applyPhysical(eff, active, edge.at, emitted.eventId);
+      } else {
+        applyPhysical(eff, active, edge.at);
+        emitted = emitEnv(ctx, uid(), active ? 'environment.applied' : 'environment.expired',
+          eff.effectId, eff.scopePlaceId, visible, edge.at);
+      }
       const result = run(active
         ? "UPDATE environment_effects SET state='active',appliedEventId=?,appliedEvidenceId=? WHERE effectId=? AND state='scheduled'"
         : "UPDATE environment_effects SET state='ended',expiredEventId=?,expiredEvidenceId=? WHERE effectId=? AND state='active'",
@@ -643,6 +770,163 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
       else expired++;
     }
     return { activated, expired, ...(edges.length > BATCH && { pending: true }) };
+  }
+
+  function runDeterministic(opportunityId, opts = {}) {
+    if (!isEnabled()) return { outcome: 'CAPABILITY_UNAVAILABLE', proposed: false };
+    if (backlogged()) return { outcome: 'idle', pending: true, proposed: false };
+    const {
+      turnId = uid(),
+      rootEventId = opportunityId,
+      leaseId,
+      permissionVersion = 1,
+      runtimeGeneration = 1,
+      expiresAt,
+    } = opts;
+    let opp = get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
+    if (!opp || opp.state === 'resolved') return { outcome: 'idle', proposed: false };
+    if (opp.state === 'pending' || (opp.state === 'leased' && opp.leaseUntilMs <= now())) {
+      opp = leaseOpportunity(opportunityId, { leaseId: leaseId ?? uid() });
+      if (!opp) return { outcome: 'idle', proposed: false };
+    } else if (leaseId && opp.leaseId !== leaseId) {
+      return { outcome: 'FORBIDDEN', proposed: false };
+    }
+    const c = Object.freeze({
+      schemaVersion: 1,
+      worldInstanceId,
+      subjectKind: 'world_agent',
+      subjectId: 'world_agent',
+      runtimeGeneration,
+      permissionVersion,
+      leaseId: opp.leaseId,
+      expiresAt: expiresAt ?? opp.leaseUntilMs,
+      turnId,
+      rootEventId,
+    });
+    const pub = publicContext(opportunityId, c);
+    if (!pub) {
+      resolveNoProposal(opp.opportunityId, opp.leaseId);
+      return { outcome: 'no_proposal', proposed: false, turnId, choice: 'no_proposal' };
+    }
+
+    return write(() => {
+      const currentOpp = get('SELECT * FROM world_opportunities WHERE opportunityId=?', opportunityId);
+      if (!currentOpp || currentOpp.state === 'resolved') return { outcome: 'idle', proposed: false };
+      const keyRow = get('SELECT ref_key FROM world_agent_seed WHERE singleton=1');
+      if (!keyRow) throw new Error('NOT_AVAILABLE');
+      const prngBuf = createHmac('sha256', keyRow.ref_key)
+        .update(JSON.stringify([worldInstanceId, currentOpp.opportunityId, currentOpp.naturalKey, currentOpp.attempts]))
+        .digest();
+      const rand = idx => prngBuf.readUInt32BE((idx % 8) * 4) / 0x100000000;
+
+      const at = clock();
+      const oppKinds = JSON.parse(currentOpp.allowedKinds);
+      const sources = all('SELECT * FROM world_sources WHERE validUntil>? ORDER BY sourceId LIMIT ?', at, LIMIT);
+
+      const curWeather = weatherAt(db, at);
+      const weatherOptions = [];
+      for (const k of ['clear', 'cloudy', 'rain']) {
+        if (k === curWeather || !oppKinds.includes(k)) continue;
+        for (const src of sources) {
+          if (src.scopePlaceId && src.scopePlaceId !== currentOpp.scopePlaceId) continue;
+          const srcKinds = JSON.parse(src.allowedKinds);
+          if (!srcKinds.includes(k)) continue;
+          const wStart = Math.max(at, currentOpp.effectiveStart, src.validFrom);
+          const wMaxEnd = Math.min(currentOpp.effectiveEnd, src.validUntil);
+          if (wStart >= wMaxEnd) continue;
+          const maxDur = wMaxEnd - wStart;
+          const maxSteps = Math.min(16, Math.floor(maxDur / 900));
+          const dur = maxSteps >= 2
+            ? (2 + Math.floor(rand(2) * (maxSteps - 1))) * 900
+            : maxDur;
+          const wEnd = wStart + dur;
+          const conflict = get(`SELECT 1 FROM environment_effects
+            WHERE kind IN ('clear','cloudy','rain') AND state IN ('scheduled','active') AND startAt<? AND endAt>?`,
+            wEnd, wStart);
+          if (!conflict) {
+            weatherOptions.push({ kind: k, source: src, startAt: wStart, endAt: wEnd });
+            break;
+          }
+        }
+      }
+
+      const tideOptions = [];
+      const pe = hasTable('world_place_environment')
+        ? get('SELECT sheltered FROM world_place_environment WHERE placeId=?', currentOpp.scopePlaceId)
+        : null;
+      const sheltered = pe ? Boolean(pe.sheltered) : !OUTDOOR_DEFAULT_PLACES.has(currentOpp.scopePlaceId);
+      if (!sheltered && !isPrivatePlace(currentOpp.scopePlaceId)) {
+        const floor = get('SELECT count(*) n FROM world_entities WHERE placeId=?', currentOpp.scopePlaceId).n;
+        const dayStart = Math.floor(at / 86400) * 86400;
+        const dayEnd = dayStart + 86400;
+        const dailySpawns = get(`SELECT count(*) n FROM world_proposals
+          WHERE scopePlaceId=? AND kind IN ('tide_drop','spawn_item') AND status='accepted' AND committedAt>=? AND committedAt<?`,
+          currentOpp.scopePlaceId, dayStart, dayEnd).n;
+        if (floor < LIMIT && dailySpawns < DAILY_SPAWN_LIMIT) {
+          for (const k of ['tide_drop', 'spawn_item']) {
+            if (!oppKinds.includes(k)) continue;
+            for (const src of sources) {
+              if (!src.allowSpawn || (src.scopePlaceId && src.scopePlaceId !== currentOpp.scopePlaceId)) continue;
+              const srcKinds = JSON.parse(src.allowedKinds);
+              if (!srcKinds.includes(k)) continue;
+              const wStart = Math.max(at, currentOpp.effectiveStart, src.validFrom);
+              const wEnd = Math.min(currentOpp.effectiveEnd, src.validUntil);
+              if (wStart >= wEnd) continue;
+              const conflict = get(`SELECT 1 FROM environment_effects
+                WHERE scopePlaceId=? AND kind=? AND state IN ('scheduled','active') AND startAt<? AND endAt>?`,
+                currentOpp.scopePlaceId, k, wEnd, wStart);
+              if (!conflict) {
+                tideOptions.push({ kind: k, source: src, startAt: wStart, endAt: wEnd });
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      const candidates = [{ type: 'no_proposal', weight: 45 }];
+      if (weatherOptions.length) candidates.push({ type: 'weather', weight: 35 });
+      if (tideOptions.length) candidates.push({ type: 'tide_drop', weight: 20 });
+      const totalWeight = candidates.reduce((sum, item) => sum + item.weight, 0);
+      let roll = rand(0) * totalWeight;
+      let selected = candidates[0];
+      for (const cand of candidates) {
+        roll -= cand.weight;
+        if (roll < 0) {
+          selected = cand;
+          break;
+        }
+      }
+
+      if (selected.type === 'no_proposal') {
+        resolveNoProposal(currentOpp.opportunityId, currentOpp.leaseId);
+        return { outcome: 'no_proposal', proposed: false, turnId, choice: 'no_proposal' };
+      }
+
+      const pool = selected.type === 'weather' ? weatherOptions : tideOptions;
+      const chosen = pool[Math.floor(rand(1) * pool.length)];
+      const ref = refMaker(ctxBinding(c));
+      const callObj = {
+        callId: `det:${currentOpp.opportunityId}:${currentOpp.attempts}`,
+        name: 'proposeEvent',
+        args: {
+          opportunityRef: ref('opportunity', currentOpp.opportunityId),
+          kind: chosen.kind,
+          sourceRef: ref('source', chosen.source.sourceId),
+          scopeRef: ref('scope', currentOpp.scopePlaceId),
+          effectiveWindow: { startAt: chosen.startAt, endAt: chosen.endAt, timeZone: 'UTC' },
+          recoveryRef: ref('recovery', 'revert_effect'),
+        },
+      };
+      const target = resolve(c, callObj);
+      if (target?.rejected) {
+        resolveNoProposal(currentOpp.opportunityId, currentOpp.leaseId);
+        return { outcome: 'no_proposal', proposed: false, rejected: target.rejected, turnId, choice: 'no_proposal' };
+      }
+      const receiptId = uid();
+      const domain = apply(c, callObj, target, receiptId);
+      return { outcome: 'proposed', proposed: true, turnId, choice: selected.type, kind: chosen.kind, ...domain };
+    });
   }
 
   return {
@@ -655,6 +939,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
     publicContext,
     resolve,
     apply,
+    runDeterministic,
     advance,
     withAdvance,
     backlogged,

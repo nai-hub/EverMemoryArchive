@@ -1,5 +1,6 @@
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
-import {resolveDefId} from './item-catalog.mjs';
+import {resolveDefId, salienceTierOf, getDef} from './item-catalog.mjs';
+import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
 import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
 import {toolDefinition,lifeV5Definition,validArgs,validV2,validV3,validV5} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
@@ -150,6 +151,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     ) STRICT;
   `);
     ensureSightTables(db);
+    ensureEnvironmentTables(db);
   });
 
   const objects=write(()=>objectRules(db,clock,body,LIMIT));
@@ -244,6 +246,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       s.invitations = social.visibleInvitations(c, s);
       s.jointActivities = social.visibleJointActivities(c, s);
     }
+    if (isEnvironmentEnabled(db)) s.env = evaluatePlaceEnvironment(db, actor.place, clock());
     objects.extend(s,now());
     s.canFocus=vision.lit && !(social && db.prepare(`SELECT 1 FROM social_actor_state WHERE personaId=? AND (occluded<>0 OR isolatedZone IS NOT NULL)`).get(c.personaId));
     if (s.canFocus) {
@@ -277,26 +280,96 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     return {name,posture,...(wakefulness && {wakefulness}),...(using && {using}),...(ambiguous && {ambiguous:true})};
   }
 
+  const CATEGORY_LABELS = Object.freeze({
+    book: '书籍',
+    food: '食物',
+    water: '饮水',
+    storage: '容器',
+    vessel: '器皿',
+    plant: '植物',
+    ingredient: '原料',
+    panel: '建筑设施',
+    solid: '物件',
+    item: '杂物',
+  });
+
+  function pageItemCategories(items, itemDefs) {
+    const labels = [];
+    const seen = new Set();
+    for (const entry of items) {
+      const defId = itemDefs.get(entry.itemRef);
+      const cat = getDef(defId)?.category ?? 'item';
+      const label = CATEGORY_LABELS[cat] ?? '物件';
+      if (!seen.has(label)) {
+        seen.add(label);
+        labels.push(label);
+      }
+      if (labels.length >= 3) break;
+    }
+    return labels;
+  }
+
+  function pageSummary(page, index, itemDefs) {
+    const itemCount = page.items?.length ?? 0;
+    const skeletonCount =
+      (page.destinations?.length ?? 0) +
+      (page.actors?.length ?? 0) +
+      (page.inventory?.length ?? 0) +
+      (page.facilities?.length ?? 0) +
+      (page.sights?.length ?? 0) +
+      (page.invitations?.length ?? 0) +
+      (page.jointActivities?.length ?? 0);
+    if (index === 0) {
+      if (itemCount > 0) return `空间骨架与主要物品（${skeletonCount + itemCount}项）`;
+      return `空间骨架与环境（${skeletonCount}项）`;
+    }
+    if (skeletonCount === 0 && itemCount > 0) {
+      const cats = pageItemCategories(page.items, itemDefs).join('/');
+      return `其余散落物品（${itemCount}件：${cats || '物件'}）`;
+    }
+    const parts = [];
+    if (page.destinations?.length) parts.push(`${page.destinations.length}个出口`);
+    if (page.actors?.length) parts.push(`${page.actors.length}位同伴`);
+    if (page.inventory?.length) parts.push(`${page.inventory.length}件手持物`);
+    if (page.facilities?.length) parts.push(`${page.facilities.length}项设施`);
+    if (itemCount > 0) {
+      const cats = pageItemCategories(page.items, itemDefs).join('/');
+      parts.push(`${itemCount}件物品（${cats || '物件'}）`);
+    }
+    return `其余分页内容（${parts.join('、') || '空'}）`;
+  }
+
   function observe(s, observedAt, areaRef) {
     const visibleItem = ({ name, itemRef, id, info }) => ({ name, itemRef, ...(info??body?.describe(s.viewer,id)) });
+    const sortedItems = [...s.items].sort((a, b) => {
+      const ta = salienceTierOf(a.defId);
+      const tb = salienceTierOf(b.defId);
+      if (ta !== tb) return ta - tb;
+      if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+      if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+      return 0;
+    });
     const lists = {
-      items: s.items.map(visibleItem), inventory: s.inventory.map(visibleItem),
       destinations: s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef })),
     };
-    if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
-      name, sightRef, focusable, sound, ...(via && { via }),
-    }));
-    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, hydrated, waterUnits, occupants, stateObj, destinationRef }) => ({
+    if (s.actors?.length) lists.actors = s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef}));
+    lists.inventory = s.inventory.map(visibleItem);
+    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, hydrated, waterUnits, occupants, stateObj, destinationRef, surface }) => ({
       name, facilityRef, template, capacity, occupied, affordances,
       ...(destinationRef && { destinationRef }),
       ...(uses?.length && { uses }), ...(affordance && { affordance, affordanceRef }),
       ...(occupants?.length && { occupants }),
       ...(stateObj && Object.keys(stateObj).length && { state: stateObj }),
       ...(hydrated !== undefined && { hydrated, waterUnits }),
+      ...(surface && { surface }),
     }));
-    if (s.actors?.length) lists.actors = s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef}));
+    if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
+      name, sightRef, focusable, sound, ...(via && { via }),
+    }));
     if (s.invitations?.length) lists.invitations = s.invitations.map(({ invitationId, proposerId, recipientId, ...pub }) => pub);
     if (s.jointActivities?.length) lists.jointActivities = s.jointActivities.map(({ activityId, ...pub }) => pub);
+    const itemDefs = new Map(sortedItems.map(i => [i.itemRef, i.defId]));
+    lists.items = sortedItems.map(visibleItem);
     const empty=()=>({items:[],inventory:[],destinations:[]});
     const pages=[empty()];
     let bytes=0;
@@ -310,8 +383,14 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const cursor=i=>pages.length>1?s.ref('page',binding,i):s.ref('area');
     const n=areaRef===undefined?0:pages.findIndex((_,i)=>cursor(i)===areaRef);
     if(n<0) return null;
-    const view={...(!s.lit && {visibility:'limited'}),place:s.here,areaRef:cursor(n),...pages[n],
-      ...(pages.length>1 && {partial:true,pages:pages.map((_,i)=>({areaRef:cursor(i)}))}),...(n+1<pages.length && {nextAreaRef:cursor(n+1)})};
+    const envFields = {};
+    if (s.env?.enabled) {
+      if (s.env.weather !== 'clear') envFields.weather = s.env.weather;
+      if (s.env.lightLevel === 'dim') envFields.lightLevel = s.env.lightLevel;
+      if (s.env.rainAudible) envFields.rainAudible = true;
+    }
+    const view={...(!s.lit && {visibility:'limited'}),...envFields,place:s.here,areaRef:cursor(n),...pages[n],
+      ...(pages.length>1 && {partial:true,pages:pages.map((p,i)=>({areaRef:cursor(i),summary:pageSummary(p,i,itemDefs)}))}),...(n+1<pages.length && {nextAreaRef:cursor(n+1)})};
     return { status:'observed',source:'world',scope:'local',observedAt,version:digest(view),...view };
   }
 
@@ -455,7 +534,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           ...(fac.uses?.length && { uses: fac.uses }), ...(fac.affordance && { affordance: fac.affordance, affordanceRef: fac.affordanceRef }),
           ...(fac.occupants?.length && { occupants: fac.occupants }),
           ...(fac.stateObj && Object.keys(fac.stateObj).length && { state: fac.stateObj }),
-          ...(fac.hydrated !== undefined && { hydrated: fac.hydrated, waterUnits: fac.waterUnits }) };
+          ...(fac.hydrated !== undefined && { hydrated: fac.hydrated, waterUnits: fac.waterUnits }),
+          ...(fac.surface && { surface: fac.surface }) };
         const place = ref === s.here.destinationRef ? s : exit(ref);
         if (place) return { kind:'place', name:place.name };
         const local=observe(s,clock());

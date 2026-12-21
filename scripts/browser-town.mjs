@@ -727,6 +727,8 @@ async function exercise(page,{origin},width) {
   assert.match(worldEco,/时段 · (?:清晨|上午|中午|下午|傍晚|夜晚|深夜)/);
   assert.match(worldEco,/有光照地点 \d+\/\d+/);
   assert.match(worldEco,/可用设施 \d+ 处/);
+  assert.equal(await page.locator('#world-eco .eco-pill.weather').count(),0);
+  assert.doesNotMatch(await page.textContent('#entities'),/湿润|微潮/);
   // Verify seeded 13-M1 facilities in bedroom (bed + lamp).
   await click('#list-tab');
   await click('#entities button:has-text("阁楼卧室")');
@@ -1277,6 +1279,76 @@ async function exercise(page,{origin},width) {
     assert.equal(writes().length,reads);
     await tab('settings');
     console.log(`13-M1 world eco, bed/lamp, occupants/using and plans verified at ${width}px`);
+  }
+  // 13-M2 world environment (phase/weather) and entity surface wetness projections.
+  {
+    let envState = {enabled:true, tick:at, phase:'dusk', lightLevel:'dim', weather:'rain'};
+    let squareBoardSurface = 'wet';
+    await page.route(stateRoute, async route => {
+      const real = await route.fetch(), data = await real.json();
+      data.world.environment = {...envState};
+      data.world.items = data.world.items.map(item => {
+        if (item.name === '灯塔公告留言板' && squareBoardSurface !== 'dry') {
+          return {...item, surfaceState:squareBoardSurface};
+        }
+        return item;
+      });
+      await route.fulfill({response:real, json:data});
+    });
+    await tab('world');
+    await refresh();
+    await click('#list-tab');
+    await click('#entities button:has-text("灯塔广场")');
+    assert.match(await page.textContent('#world-time'),/傍晚 · 降雨中/);
+    assert.equal(await page.textContent('#world-eco .eco-pill.tod'),'时段 · 傍晚');
+    assert.equal(await page.textContent('#world-eco .eco-pill.weather'),'天气 · 降雨中');
+    for (const selector of ['#entities','#detail']) {
+      const visible = await page.textContent(selector);
+      assert.match(visible,/灯塔公告留言板.*留言 0\/16 · 表面湿润/);
+      assert.doesNotMatch(visible,/微潮/);
+    }
+    const kitchenWet = await page.locator('#entities .entity').filter({hasText:'小厨房'}).textContent();
+    const studyWet = await page.locator('#entities .entity').filter({hasText:'海边小屋 · 书房'}).textContent();
+    assert.doesNotMatch(kitchenWet,/湿润|微潮/);
+    assert.doesNotMatch(studyWet,/湿润|微潮/);
+    await screenshot('m13-m2-rain');
+
+    envState = {enabled:true, tick:at+1800, phase:'night', lightLevel:'dark', weather:'post_rain'};
+    squareBoardSurface = 'damp';
+    await refresh();
+    assert.match(await page.textContent('#world-time'),/夜晚 · 雨后初晴/);
+    assert.equal(await page.textContent('#world-eco .eco-pill.tod'),'时段 · 夜晚');
+    assert.equal(await page.textContent('#world-eco .eco-pill.weather'),'天气 · 雨后初晴');
+    for (const selector of ['#entities','#detail']) {
+      const visible = await page.textContent(selector);
+      assert.match(visible,/灯塔公告留言板.*留言 0\/16 · 微潮/);
+      assert.doesNotMatch(visible,/表面湿润/);
+    }
+    await screenshot('m13-m2-post-rain');
+
+    envState = {enabled:true, tick:at+3600, phase:'day', lightLevel:'bright', weather:'cloudy'};
+    squareBoardSurface = 'dry';
+    await refresh();
+    assert.match(await page.textContent('#world-time'),/白昼 · 多云/);
+    assert.equal(await page.textContent('#world-eco .eco-pill.tod'),'时段 · 白昼');
+    assert.equal(await page.textContent('#world-eco .eco-pill.weather'),'天气 · 多云');
+    for (const selector of ['#entities','#detail']) {
+      assert.doesNotMatch(await page.textContent(selector),/湿润|微潮/);
+    }
+
+    envState = {enabled:true, tick:at+7200, phase:'dawn', lightLevel:'dim', weather:'clear'};
+    await refresh();
+    assert.match(await page.textContent('#world-time'),/清晨 · 晴朗/);
+    assert.equal(await page.textContent('#world-eco .eco-pill.tod'),'时段 · 清晨');
+    assert.equal(await page.textContent('#world-eco .eco-pill.weather'),'天气 · 晴朗');
+
+    await click('#map-tab');
+    await page.unroute(stateRoute);
+    await refresh();
+    assert.equal(await page.locator('#world-eco .eco-pill.weather').count(),0);
+    assert.equal(writes().length,reads);
+    await tab('settings');
+    console.log(`13-M2 world environment and surface wetness verified at ${width}px`);
   }
   // Exercise the sensitive flows against in-memory projections only. No platform request leaves the page.
   async function verifyPanels() {

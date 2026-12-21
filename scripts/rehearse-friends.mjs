@@ -374,6 +374,46 @@ output = 0.28
     assert.equal((await state()).version,after.version);
     console.log('0.5.18 online --entities · seaside-r13-entities · world_entities + traits · idempotent reopen');
   }
+  async function rehearseEcologyUpgrade(before) {
+    const lib=join(target,'lib-v0518');
+    const {service}=await currentService();
+    const {previewEcologyUpgrade,applyEcologyUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
+    const {openStore}=await import(join(lib,'engine/store.mjs'));
+    const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r13-ecology.json');
+    assertWriterHeld();
+    const preview=()=>inspect(folder,db=>previewEcologyUpgrade({db,projectId,worldInstanceId}));
+    const plan=preview();
+    assert.equal(plan.status,'ready');
+    assert.ok(plan.places.length>=6 && plan.sources.length>=2);
+    await api.close();
+    const stage=JSON.parse(execFileSync(process.execPath,['--import',offline,join(repo,'scripts/upgrade-friends.mjs'),'--ecology','--stage',plan.approval],{encoding:'utf8'}));
+    assert.equal(stage.status,'staged');
+    assert.equal(stage.catalog,'ema-tools/5');
+    assert.equal(existsSync(request),true);
+    verifyNewBackups(1,before.version);
+    await withMaintenance(folder,()=>{
+      const store=openStore({file:join(folder,'town.sqlite'),projectId,worldInstanceId});
+      try {
+        store.tx(db=>applyEcologyUpgrade({db,projectId,worldInstanceId,approval:plan.approval}));
+      } finally {store.close();}
+    });
+    api=await service(host);assertWriterHeld();
+    const after=await state();
+    checkContinuity(after,{...before,version:after.version});
+    assert.equal(after.fault,false);
+    assert.equal(after.world.environment?.enabled,true);
+    assert.equal(inspect(folder,db=>db.prepare("SELECT sheltered FROM world_place_environment WHERE placeId='terrace'").get().sheltered),0);
+    assert.equal(inspect(folder,db=>db.prepare("SELECT sheltered FROM world_place_environment WHERE placeId='study'").get().sheltered),1);
+    assert.equal(inspect(folder,db=>db.prepare("SELECT allowSpawn FROM world_sources WHERE sourceId='seaside-beach-tide'").get().allowSpawn),1);
+    assert.equal(inspect(folder,db=>db.prepare('PRAGMA foreign_key_check').get()),undefined);
+    assert.deepEqual(preview(),{status:'applied',approval:plan.approval});
+    await api.close();
+    await withMaintenance(folder,()=>{});
+    verifyNewBackups(1,after.version);
+    api=await service(host);assertWriterHeld();
+    assert.equal((await state()).version,after.version);
+    console.log('0.5.18 online --ecology · seaside-r13-ecology · solar/weather/wetness/world_sources · idempotent reopen');
+  }
   async function post(op,version,fields) {
     const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
       body:{requestId:randomUUID(),version,...fields}});
@@ -548,7 +588,7 @@ output = 0.28
     else assert.deepEqual(after.people,expected.people);
     assert.equal(after.version,expected.version);assert.equal(after.people[0].usage.attempts,0);
     assert.equal(existsSync(join(folder,'solo.sqlite')),false);
-    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); await rehearseEntitiesUpgrade(await state()); }
+    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); await rehearseEntitiesUpgrade(await state()); await rehearseEcologyUpgrade(await state()); }
     const adminCode=randomUUID();
     const platforms=[{channel:'qq',appId:'1001234',appSecret:'fixture-hidden',privateIds:['peer_one'],shareTarget:'',sandbox:true},
       {channel:'bilibili',remember:false,browse:false}];

@@ -50,6 +50,8 @@ function timeOfDayLabel(seconds) {
   if (h >= 20) return '夜晚';
   return '深夜';
 }
+const phaseLabels = { dawn:'清晨', day:'白昼', dusk:'傍晚', night:'夜晚' };
+const weatherLabels = { clear:'晴朗', cloudy:'多云', rain:'降雨中', post_rain:'雨后初晴' };
 const dollars = n => Number.isFinite(n) ? `$${n.toFixed(6)}` : '金额暂未提供';
 const labels = {
   running:'处理中', no_proposal:'本次未回复', cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
@@ -1468,6 +1470,8 @@ function mount(state, signal) {
     if (Array.isArray(item.occupants) && item.occupants.length) {
       parts.push(`占用：${item.occupants.join('、')}`);
     }
+    if (item.surfaceState === 'wet') parts.push('表面湿润');
+    else if (item.surfaceState === 'damp') parts.push('微潮');
     return parts.join(' · ');
   }
   const planStatusClasses = new Set(['active','wish','intention','scheduled','completed','blocked','cancelled','canceled','expired']);
@@ -1481,7 +1485,10 @@ function mount(state, signal) {
       node('p','',e.text));
   }
   function renderWorld() {
-    const {tick,places,actors,items,events,plans} = state.world;
+    const {tick,places,actors,items,events,plans,environment} = state.world;
+    const env = environment?.enabled ? environment : null;
+    const envTick = Number.isFinite(env?.tick) ? env.tick : tick;
+    const envKey = env ? [true, env.phase ?? null, env.lightLevel ?? null, env.weather ?? null] : null;
     const kitchen = place('kitchen');
     const stock = {food:0,water:0};
     for (const item of items) {
@@ -1494,14 +1501,17 @@ function mount(state, signal) {
     if ($('follow').checked) spot = followed?.id;
     else if (!place(spot)) spot = places[0]?.id;
     const p = place(spot);
-    const tod = timeOfDayLabel(tick);
+    const tod = env && Object.hasOwn(phaseLabels, env.phase) ? phaseLabels[env.phase] : timeOfDayLabel(envTick);
+    const weather = env && Object.hasOwn(weatherLabels, env.weather) ? weatherLabels[env.weather] : '';
     const litCount = places.filter(site => site.light === true).length;
     const facilitiesList = Array.isArray(state.world.facilities)
       ? state.world.facilities
       : items.filter(i => i.kind === 'facility');
-    text('world-time', `世界视图 · ${stamp(tick)}（${tod}） · ${places.length} 处地点`);
+    const envSummary = weather ? `${tod} · ${weather}` : tod;
+    text('world-time', `世界视图 · ${stamp(envTick)}（${envSummary}） · ${places.length} 处地点`);
     $('world-eco').replaceChildren(
       node('span','eco-pill tod',`时段 · ${tod}`),
+      ...(weather ? [node('span',`eco-pill weather weather-${env.weather}`,`天气 · ${weather}`)] : []),
       node('span','eco-pill lit',`有光照地点 ${litCount}/${places.length}`),
       node('span','eco-pill actors',`活跃在场 ${actors.length} 人`),
       node('span','eco-pill facs',`可用设施 ${facilitiesList.length} 处`),
@@ -1511,7 +1521,7 @@ function mount(state, signal) {
       show(id === 'map' ? 'map' : 'entities', visible);
       $(id+'-tab').setAttribute('aria-pressed',visible);
     }
-    if (changed('world',[places, actors, items, members()])) {
+    if (changed('world',[places, actors, items, members(), envKey])) {
       if (places.length) mapGraph(places);
       else $('map').replaceChildren(empty('还没有可见地点。'));
       const entities = [];
@@ -1538,7 +1548,7 @@ function mount(state, signal) {
       }
     });
     if (!p) { fingerprints.delete('detail'); $('detail').replaceChildren(empty($('follow').checked ? '暂无可见位置' : '选择一个地点查看详情。')); }
-    else if (changed('detail',[p,actors,items,places,members()])) {
+    else if (changed('detail',[p,actors,items,places,members(),envKey])) {
       const detail = $('detail');
       detail.replaceChildren(node('small','eyebrow',[p.region,label(p.kind || 'place'),typeof p.light === 'boolean' && (p.light ? '有光照' : '无光照')].filter(Boolean).join(' · ')),
         node('h2','inline',tile(p),p.name));

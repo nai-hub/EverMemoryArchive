@@ -60,7 +60,7 @@ function fixture(bundle,version='0.5.18') {
   const lib=legacy?'lib':'lib-v0518';
   const engines=version==='0.2.0'?['cognition','core','delivery','gate','life-tools','material','penguin',
     'penguin-worker','planning','runtime','solo','stages','store','world']:['town','store'];
-  if (!legacy) engines.push('town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
+  if (!legacy) engines.push('town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
   const ui=version==='0.2.0'?['app.js','icon.svg','index.html','style.css','window.svg']:['town.html','town.js','town.css'];
   put(join(code,'index.ts'),`import './${lib}/service.mjs';`);
   for (const file of ['service.mjs','local.mjs','atori.json','seaside.json']) put(join(code,lib,file),version);
@@ -204,7 +204,7 @@ if (process.argv[2]!=='isolated') {
         // the old life and conversation tables are absent.
         for (const table of ['mat_body_rule_state','mat_focus_targets','world_facilities','facility_occupancy',
           'world_plant_states','world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs',
-          'world_entities','entity_containers','entity_fixtures','entity_occupancy','entity_transient_occupancy','entity_consumables','entity_readables','entity_origins','entity_portions']) {
+          'world_entities','entity_containers','entity_fixtures','entity_occupancy','entity_transient_occupancy','entity_consumables','entity_readables','entity_origins','entity_portions','town_environment_config','world_place_environment','world_weather_spans','world_surface_states']) {
           db.exec(`CREATE TABLE ${table}(id TEXT)`);
           assert.equal((await run({rollback:true})).rollbackBlocked,true,table);
           db.exec(`ALTER TABLE ${table} RENAME TO fixture_${table}`);

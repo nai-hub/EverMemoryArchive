@@ -13,6 +13,7 @@ import {createGate,penguinPolicy,callLimitsOf,isPenguinPolicy} from './gate.mjs'
 import {delivery} from './delivery.mjs';
 import {createSocial} from './social.mjs';
 import {createWorldAgent} from './world-agent.mjs';
+import {isEnvironmentEnabled} from './environment-rules.mjs';
 import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
 const activityCommitTools = new Set(['move','sleep','rest','read','eat','drink','focus','startJoint','take','put','open','close','use','controlActivity','leaveJoint']);
 
@@ -573,10 +574,17 @@ export function openCore(options) {
       return {turnId:c.turnId,...result};
     }
     async function runWorldAgent(opportunityId, host) {
-      if (!worldAgent.isEnabled() || !validHost(host) || !id(opportunityId)) {
+      if ((!worldAgent.isEnabled() && !isEnvironmentEnabled(db)) || !id(opportunityId)) {
         return { outcome: 'CAPABILITY_UNAVAILABLE' };
       }
       if (worldAgent.backlogged()) return {outcome:'idle',pending:true};
+      const deterministic = !host || host.mode === 'deterministic' || (!host.sdk && !host.generate && !host.synthetic);
+      if (deterministic) {
+        return worldAgent.runDeterministic(opportunityId);
+      }
+      if (!validHost(host)) {
+        return { outcome: 'CAPABILITY_UNAVAILABLE' };
+      }
       const leaseId = randomUUID();
       const leaseUntilMs = now() + 30000;
       const opp = worldAgent.leaseOpportunity(opportunityId, { leaseId, leaseUntilMs });
@@ -629,7 +637,9 @@ export function openCore(options) {
       const environment=worldAgent.withAdvance(tick,()=>tx(()=>{
         if (tick<clock()) throw Error('WORLD_TIME_ROLLBACK');
         db.prepare('UPDATE world_clock SET tick=?').run(tick);
-        return worldAgent.advance(tick);
+        const env=worldAgent.advance(tick);
+        body.syncEnvironmentLights?.(tick);
+        return env;
       }));
       if (environment.pending) return {activities:0,appointments:[],reminders:0,environment,jointCompleted:0,pending:true};
       const activities=body.advance(tick,worldAgent.backlogged);
@@ -802,6 +812,7 @@ export function openCore(options) {
     });
     const worldAgentPort = Object.freeze({
       isEnabled: worldAgent.isEnabled,
+      backlogged: worldAgent.backlogged,
       registerSource: worldAgent.registerSource,
       createOpportunity: worldAgent.createOpportunity,
       opportunityOf: worldAgent.opportunityOf,
