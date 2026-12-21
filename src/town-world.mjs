@@ -4,12 +4,13 @@ import { publicFloorEntities, publicFacilities } from './object-rules.mjs';
 import { fixtureTemplatesList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness } from './environment-rules.mjs';
+import { WORLD_REGIONS, regionInfo, sightCatalogList } from './world-regions.mjs';
 const places = new Set(['place','house','facility']);
 
 const facilityTemplates = fixtureTemplatesList();
 
 export function townWorld({ db, worldInstanceId, bodyRule }) {
-  const { join, build, reviseBook, bookPages, restock, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
+  const { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   db.exec(`
@@ -99,7 +100,15 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
         WHERE h.eventId=sp.eventId AND h.listenerId!=sp.speakerId AND h.listenerPlace=p.id AND h.muffled=0
         AND l.enabled=1 AND l.permissionVersion=h.permissionVersion)
       ORDER BY f.seq DESC LIMIT 32`).map(({at,name})=>({at,text:`现场交流 · ${name} 有人说话`}));
-    return [...builds, ...environment, ...scene].sort((a, b) => b.at - a.at).slice(0, 32);
+    const hasConns = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_place_connections'");
+    const connections = hasConns ? all(`SELECT c.at, a.name AS fromName, b.name AS toName
+      FROM town_place_connections c
+      JOIN town_public_places a ON a.id=c.fromPlaceId
+      JOIN town_public_places b ON b.id=c.toPlaceId
+      ORDER BY c.rowid DESC LIMIT 32`).map(({ at, fromName, toName }) => ({
+        at, text: `小镇建设 · ${fromName} 与 ${toName} 连通新道路`,
+      })) : [];
+    return [...builds, ...connections, ...environment, ...scene].sort((a, b) => b.at - a.at).slice(0, 32);
   }
 
   function currentJoint(id, placeId, jointId, at = tick()) {
@@ -128,13 +137,19 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
   function publicFocusTarget(placeId, ft) {
     if (!ft) return null;
     if (ft.targetKind === 'sight') {
-      const s = get('SELECT id,name,placeId FROM world_sights WHERE id=?', ft.targetId);
+      const s = get('SELECT id,name,placeId,direct FROM world_sights WHERE id=?', ft.targetId);
       if (!s) return null;
       if (ft.viaObjectId) {
         const o = get("SELECT 1 FROM world_entities e JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id=? AND e.placeId=? AND e.rule=1 AND e.owner IS NULL AND e.users='[]' AND e.parentId IS NULL AND (ec.transparent=1 OR ec.opened=1)",
           ft.viaObjectId, placeId);
         if (!o) return null;
-      } else if (s.placeId !== placeId) return null;
+        if (!get('SELECT 1 FROM world_sight_vias WHERE sightId=? AND placeId=? AND objectId=?', s.id, placeId, ft.viaObjectId)) return null;
+      } else if (!(s.placeId === placeId && s.direct === 1)) {
+        const hasPlaceSights = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_place_sights'");
+        if (!hasPlaceSights || !get('SELECT 1 FROM world_place_sights WHERE sightId=? AND placeId=?', s.id, placeId)) {
+          return null;
+        }
+      }
       return { kind: 'sight', name: s.name };
     }
     if (ft.targetKind === 'facility') {
@@ -188,7 +203,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       (SELECT j.activityId FROM joint_participants j WHERE m.activityId IS NULL AND j.personaId=a.id
         AND j.state='active' AND j.leftAt IS NULL AND j.permissionVersion=u.permissionVersion
         AND j.runtimeGeneration=u.runtimeGeneration LIMIT 1) AS jointId
-      FROM world_actors a JOIN town_public_places p ON p.id=a.place AND p.lit=1
+      FROM world_actors a JOIN town_public_places p ON p.id=a.place
       JOIN mat_lights l ON l.place=a.place JOIN people u ON u.personaId=a.id AND u.enabled=1
       JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.isolatedZone IS NULL
       LEFT JOIN mat_activities m ON m.personaId=a.id AND m.status='active' AND m.place=a.place
@@ -276,20 +291,76 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     if (!get('SELECT 1 FROM world_actors WHERE id=?', personaId)) throw Error('FORBIDDEN');
     const envEnabled = isEnvironmentEnabled(db);
     const hasRev = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_revision'");
+    const hasPlaceRegions = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_place_regions'");
+    const hasSightsTable = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_sights'");
+    const hasPlaceSights = hasSightsTable && !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_place_sights'");
+    const hasSightVias = hasSightsTable && !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_sight_vias'");
+    const hasConnsTable = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_place_connections'");
+
+    const placeRegionMap = new Map();
+    let hasExplicitRegion = false;
+    if (hasPlaceRegions) {
+      for (const r of all('SELECT placeId, regionId, source FROM world_place_regions')) {
+        placeRegionMap.set(r.placeId, r.regionId);
+        if (r.source === 'I11') hasExplicitRegion = true;
+      }
+    }
+    const placeSightsMap = new Map();
+    let hasExtraSights = false;
+    if (hasSightsTable) {
+      for (const r of all('SELECT placeId, id, name FROM world_sights WHERE direct=1 ORDER BY id')) {
+        if (!placeSightsMap.has(r.placeId)) placeSightsMap.set(r.placeId, new Map());
+        placeSightsMap.get(r.placeId).set(r.id, r.name);
+      }
+    }
+    if (hasPlaceSights) {
+      for (const r of all('SELECT ps.placeId, s.id, s.name FROM world_place_sights ps JOIN world_sights s ON s.id=ps.sightId ORDER BY s.id')) {
+        hasExtraSights = true;
+        if (!placeSightsMap.has(r.placeId)) placeSightsMap.set(r.placeId, new Map());
+        placeSightsMap.get(r.placeId).set(r.id, r.name);
+      }
+    }
+    const viaSightsMap = new Map();
+    if (hasSightVias) {
+      for (const r of all(`SELECT v.objectId, s.name FROM world_sight_vias v
+        JOIN world_sights s ON s.id=v.sightId
+        JOIN town_public_places p ON p.id=v.placeId
+        ORDER BY v.objectId, s.id`)) {
+        if (!viaSightsMap.has(r.objectId)) viaSightsMap.set(r.objectId, []);
+        viaSightsMap.get(r.objectId).push(r.name);
+      }
+    }
+    const hasConns = hasConnsTable && !!get('SELECT 1 FROM town_place_connections LIMIT 1');
+    const floor = publicFloorEntities(db);
+    const facilities = publicFacilities(db);
+    const exposeRegions = hasRev || facilities.length > 0 || hasExplicitRegion || hasExtraSights || hasConns;
+
     const map = new Map();
     for (const p of all(`SELECT p.id,p.name,p.lit,b.kind,b.region,b.texture,b.sheltered FROM town_public_places p
       LEFT JOIN town_builds b ON b.objectId=p.id AND b.kind IN ('place','house','facility') ORDER BY p.id`)) {
       const light = envEnabled ? evaluatePlaceEnvironment(db, p.id, at).lit : !!p.lit;
+      const regionId = placeRegionMap.get(p.id) ?? 'town';
+      const sights = placeSightsMap.has(p.id) ? [...placeSightsMap.get(p.id).values()] : [];
       map.set(p.id, { id: p.id, name: p.name, neighbors: [], kind: p.kind ?? 'place',
         ...(p.region && { region: p.region }), texture: !!p.texture, light,
-        ...((hasRev || envEnabled || p.sheltered !== null) && { sheltered: isPlaceSheltered(db, p.id) }) });
+        ...((hasRev || envEnabled || p.sheltered !== null) && { sheltered: isPlaceSheltered(db, p.id) }),
+        ...(exposeRegions && {
+          regionId,
+          regionName: regionInfo(regionId)?.name ?? '镇内街区',
+          sights,
+        }) });
     }
     for (const { src, dst } of all(`SELECT src,dst FROM world_edges
       JOIN town_public_places a ON a.id=src JOIN town_public_places b ON b.id=dst ORDER BY src,dst`)) {
       map.get(src).neighbors.push(dst);
     }
-    const floor = publicFloorEntities(db);
-    const facilities = publicFacilities(db);
+    for (const item of floor) {
+      if (item.kind === 'panel') {
+        const sights = viaSightsMap.get(item.id);
+        if (sights?.length) item.sights = sights;
+        else if (hasRev || facilities.length) item.sights = [];
+      }
+    }
     if (envEnabled) {
       for (const item of floor) {
         const { surfaceState } = evaluateEntityWetness(db, { id: item.id, placeId: item.placeId, holderId: null, parentId: null }, at);
@@ -310,6 +381,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     const version = hasRev ? (get('SELECT version FROM town_revision')?.version ?? 0) : 0;
     const generatedAt = get('SELECT host_ms FROM ema_store WHERE singleton=1')?.host_ms ?? at;
     const watermark = { seq, version, tick: at, generatedAt, complete: true };
+    const sightCatalog = sightCatalogList();
     const out = {
       tick: at, places: [...map.values()], items: floor, actors, events: events(),
       plans: allPlans ? actors.flatMap(({id})=>plans(id, true, actors).map(r=>({...r,personaId:id}))) : actors.some(a => a.id === personaId) ? plans(personaId, false) : [],
@@ -328,15 +400,19 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       out.templates = facilityTemplates;
       out.books = books;
       out.watermark = watermark;
+      out.regions = WORLD_REGIONS;
+      out.sightCatalog = sightCatalog;
     } else {
       Object.defineProperties(out, {
         facilities: { value: facilities, enumerable: false },
         templates: { value: facilityTemplates, enumerable: false },
         books: { value: books, enumerable: false },
         watermark: { value: watermark, enumerable: false },
+        regions: { value: WORLD_REGIONS, enumerable: false },
+        sightCatalog: { value: sightCatalog, enumerable: false },
       });
     }
     return out;
   }
-  return { join, build, reviseBook, bookPages, restock, displayName, view, currentJoint };
+  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, displayName, view, currentJoint };
 }

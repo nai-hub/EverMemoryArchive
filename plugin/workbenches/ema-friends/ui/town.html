@@ -98,7 +98,7 @@
         </div>
       </section>
       <section id="world" hidden>
-        <div class="section-head row"><div><h1><i class="glyph crystal" aria-hidden="true"></i>小镇漫游</h1><p id="world-time"></p></div><button id="build" class="primary"><svg><use href="#i-add"/></svg>管理小镇</button></div>
+        <div class="section-head row"><div><h1><i class="glyph crystal" aria-hidden="true"></i>小镇漫游</h1><p id="world-time"></p></div><div class="inline world-head-actions"><button id="connect-places" type="button" class="outline"><svg><use href="#i-map"/></svg>连通道路</button><button id="build" class="primary"><svg><use href="#i-add"/></svg>管理小镇</button></div></div>
         <div id="world-eco" class="world-eco" aria-label="小镇生态概况"></div>
         <section id="kitchen-supply" class="panel" aria-label="小厨房补给">
           <div><h2>小厨房 · 地面物资</h2>
@@ -303,8 +303,10 @@
           <div id="place-fields" class="stack" hidden>
             <div class="fields">
               <label id="place-kind-field">地点类型<select id="place-kind"><option value="place">地点</option><option value="facility">公共设施</option><option value="house">住宅</option></select></label>
-              <label id="region-field">所在区域（可选）<input id="region" maxlength="20" placeholder="例如 中心街、沿海"></label>
+              <label id="region-id-field">客观区域<select id="region-id"></select></label>
             </div>
+            <small id="region-id-hint" class="field-hint"></small>
+            <label id="region-field">补充地段描述（可选）<input id="region" maxlength="20" placeholder="例如 东侧渔港、中心街"></label>
             <div id="sheltered-field" class="stack-sm">
               <span class="field-label">遮雨属性</span>
               <div id="sheltered-options" class="segmented" role="radiogroup" aria-label="遮雨属性">
@@ -313,10 +315,19 @@
               </div>
               <small id="sheltered-hint" class="field-hint"></small>
             </div>
+            <div id="place-sight-field" class="stack-sm" hidden>
+              <label>直面景观（可选 · 户外露天）<select id="place-sight-select"></select></label>
+              <small id="place-sight-hint" class="field-hint"></small>
+            </div>
           </div>
           <div class="fields">
             <label>名称<input id="building-name" maxlength="32" required></label>
             <label><span id="target-label">放置地点</span><select id="target" required></select></label>
+          </div>
+          <div id="place-extra-field" class="stack-sm" hidden>
+            <span class="field-label">同时连通更多地点（多选拓扑 · 可选）</span>
+            <div id="place-extra-neighbors" class="extra-neighbors" role="group" aria-label="同时连通更多地点"></div>
+            <small id="place-extra-hint" class="field-hint"></small>
           </div>
           <div id="parent-field" class="stack-sm" hidden>
             <label>放入容器（可选）<select id="parent-container"></select></label>
@@ -329,6 +340,10 @@
               <small id="template-hint" class="template-hint"></small>
             </div>
             <label id="capacity-field">容量<input id="capacity" type="number" min="1" step="1"></label>
+            <div id="panel-sight-field" class="stack-sm" hidden>
+              <label>窗外可见景观（可选）<select id="panel-sight"></select></label>
+              <small id="panel-sight-hint" class="field-hint"></small>
+            </div>
           </div>
           <div id="consumable-fields" class="stack" hidden>
             <div class="stack-sm">
@@ -421,6 +436,27 @@
             <button id="confirm-revise-book" class="primary">保存书籍修订</button>
           </div>
           <button type="button" id="revise-reload" class="outline" hidden>重新读取书页</button>
+        </form>
+        <form id="place-connect" class="stack" autocomplete="off" hidden>
+          <p>在两处已有公开地点之间补修双向通行道路，形成多通路小镇拓扑。</p>
+          <div class="fields">
+            <label>起点地点<select id="connect-from" required></select></label>
+            <label>终点地点<select id="connect-to" required></select></label>
+          </div>
+          <p id="connect-status" class="field-hint" role="status"></p>
+          <button id="confirm-connect" class="primary">确认连通</button>
+        </form>
+        <form id="sight-config" class="stack" autocomplete="off" hidden>
+          <p id="sight-config-meta" class="paper"></p>
+          <div id="sight-region-field" class="stack-sm" hidden>
+            <label>客观区域<select id="sight-region"></select></label>
+            <small id="sight-region-hint" class="field-hint"></small>
+          </div>
+          <div id="sight-select-field" class="stack-sm">
+            <label><span id="sight-select-label">绑定景观</span><select id="sight-select"></select></label>
+            <small id="sight-select-hint" class="field-hint"></small>
+          </div>
+          <button id="confirm-sight-config" class="primary">保存视野设置</button>
         </form>
         <div id="build-recovery" class="stack" hidden>
           <p class="warning" role="status" id="recovery-note"></p>

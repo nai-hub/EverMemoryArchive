@@ -196,7 +196,7 @@ function restoreRecovery(state) {
     const navigation = performance.getEntriesByType('navigation')[0]?.type;
     if (raw.length <= 512 && ['reload','back_forward'].includes(navigation)) {
       const saved = JSON.parse(raw);
-      if (saved && Object.keys(saved).length === 6 && ['build','restock','book'].includes(saved.kind) &&
+      if (saved && Object.keys(saved).length === 6 && ['build','restock','book','connect','place-sight'].includes(saved.kind) &&
           typeof saved.requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved.requestId) &&
           hex64(saved.digest) && Number.isSafeInteger(saved.version) && saved.version >= 0 && currentRecovery(saved,state)) return saved;
     }
@@ -279,6 +279,23 @@ function mount(state, signal) {
   const api = (path, body) => request(signal, path, body);
   const person = id => state.people.find(p => p.id === id);
   const place = id => state.world.places.find(p => p.id === id);
+  const FALLBACK_REGIONS = {
+    coastal: { id: 'coastal', name: '沿海带', description: '临海海岸与海景坡面，可直面或开窗望见海面与灯塔。', availableSights: ['sea', 'lighthouse'] },
+    town: { id: 'town', name: '镇内街区', description: '小镇内部街道与建筑群，不直面海岸，可观街景与远方灯塔。', availableSights: ['town_view', 'lighthouse'] },
+    hillside: { id: 'hillside', name: '山坡高地', description: '背山面镇的坡地与林间高处，可远眺镇景、灯塔与海平线。', availableSights: ['lighthouse', 'town_view', 'sea'] },
+  };
+  const FALLBACK_SIGHTS = [
+    { id: 'sea', name: '海面', allowedRegions: ['coastal', 'hillside'], focusable: true },
+    { id: 'lighthouse', name: '灯塔远景', allowedRegions: ['coastal', 'town', 'hillside'], focusable: true },
+    { id: 'town_view', name: '小镇街景', allowedRegions: ['town', 'hillside'], focusable: true },
+  ];
+  const worldRegions = () => state.world.regions && typeof state.world.regions === 'object' ? state.world.regions : FALLBACK_REGIONS;
+  const sightCatalog = () => Array.isArray(state.world.sightCatalog) && state.world.sightCatalog.length ? state.world.sightCatalog : FALLBACK_SIGHTS;
+  const placeRegionId = site => (site?.regionId && Object.hasOwn(worldRegions(), site.regionId)) ? site.regionId : 'town';
+  const placeRegionName = site => site?.regionName || worldRegions()[placeRegionId(site)]?.name || '镇内街区';
+  const sightsForRegion = regionId => sightCatalog().filter(item => Array.isArray(item.allowedRegions) && item.allowedRegions.includes(regionId));
+  const sightIdByName = sightName => sightCatalog().find(item => item.name === sightName)?.id || '';
+  const formatSiteName = site => site ? (site.light === false ? `${site.name}（当前无光照）` : site.name) : '暂无可见位置';
   const actor = () => state.world.actors.find(a => a.id === selected);
   const current = () => person(selected);
   const qqPrivateSessions = p => (p?.external || []).filter(s => s.scope === 'private');
@@ -464,6 +481,7 @@ function mount(state, signal) {
     text('length', `${$('draft').value.length} / 500`);
     const checkingStock = pendingWorld?.kind === 'restock';
     $('town-build').disabled = $('build').disabled = !state.world.places.length || checkingStock;
+    $('connect-places').disabled = state.world.places.length < 2 || checkingStock;
     $('restock').disabled = writing || restockBusy || (!checkingStock && (offline || !!pendingWorld || !place('kitchen')));
     text('restock',restockBusy ? '正在补给…' : checkingStock ? '核对补给回执' : '一键补给');
     $('app').inert = writing;
@@ -478,6 +496,8 @@ function mount(state, signal) {
       guard(modal.id, modal, modal.id === 'persona' && modal.edit ? `当前资料为 ${personLabel(current())}，称呼 ${current().address}。` : '');
       for (const b of $(modal.id).querySelectorAll('button:not([type=button]), #train, #cancel-training, #new-session')) b.disabled = blocked;
       if (modal.id === 'book-revise' && !modal.reviseLoaded) $('confirm-revise-book').disabled = true;
+      if (modal.id === 'place-connect') syncConnectModalState(blocked);
+      if (modal.id === 'sight-config') syncSightConfigState(blocked);
       $('identifier').readOnly = Boolean(modal.edit || modal.training);
       for (const b of $('cards').querySelectorAll('button')) b.disabled = Boolean(pendingFile || modal.training);
       if (modal.training && modal.corpus !== $('corpus').value.trim()) {
@@ -516,7 +536,7 @@ function mount(state, signal) {
   }
   async function write(path, fields, draft, done) {
     if (writing || offline || signal.aborted || stale(draft)) return;
-    const worldCommand = path === 'build' || path === 'restock' || path === 'book';
+    const worldCommand = ['build','restock','book','connect','place-sight'].includes(path);
     if (worldCommand && pendingWorld) return;
     let pending;
     epoch++;
@@ -652,6 +672,8 @@ function mount(state, signal) {
     if (!activePanel('channels')) clearChannels();
     if (view === 'settings') renderSettings();
     if (modal?.id === 'construction') updateBuild();
+    if (modal?.id === 'place-connect') updateConnectModal();
+    if (modal?.id === 'sight-config') updateSightConfigModal();
     if (modal?.id === 'archive') { sessionOptions(); renderMessages(archiveRoom,true); }
     if (modal?.id === 'thread-info') renderThreadInfo();
     controls();
@@ -716,7 +738,7 @@ function mount(state, signal) {
   function renderSummary() {
     const p = current();
     const a = actor(), site = place(a?.placeId), activity = activityText(a);
-    const location = site?.name || '暂无可见位置';
+    const location = formatSiteName(site);
     $('to-world').disabled = $('mobile-world').disabled = !site;
     text('mobile-place',location);
     text('mobile-activity',activity);
@@ -754,11 +776,11 @@ function mount(state, signal) {
   }
   function renderThreadInfo() {
     const p = current(), s = p?.settings, a = actor(), site = place(a?.placeId);
-    const location = site?.name || '暂无可见位置';
+    const location = formatSiteName(site);
     const activity = activityText(a);
     const progress = a ? activityProgress(a) : '';
     if (publicChat) {
-      const here = state.world.actors.map(x => `${name(x.id)}：${place(x.placeId)?.name || '未知地点'}（${activityText(x)}）`);
+      const here = state.world.actors.map(x => `${name(x.id)}：${place(x.placeId) ? formatSiteName(place(x.placeId)) : '未知地点'}（${activityText(x)}）`);
       text('info-location-text', here.length ? here.join('；') : `${state.world.places.length} 处地点 · 暂无可见角色动态`);
       $('info-world').disabled = !state.world.places.length;
     } else {
@@ -1446,6 +1468,7 @@ function mount(state, signal) {
     const parts = [];
     if (typeof item.opened === 'boolean') parts.push(item.opened ? '已打开' : '已关闭');
     if (item.transparent === true) parts.push('透明');
+    if (item.kind === 'panel' && Array.isArray(item.sights) && item.sights.length) parts.push(`可见：${item.sights.join('、')}`);
     if (item.portions != null) parts.push(item.capacity != null
       ? `水量 ${item.portions}/${item.capacity} 份` : `${item.portions} 份`);
     if (item.state && typeof item.state.lit === 'boolean') {
@@ -1561,8 +1584,11 @@ function mount(state, signal) {
         const title = button(tile(site), () => locate(site.id));
         title.append(site.name);
         group.append(title);
+        const rName = placeRegionName(site);
+        const lightText = site.light === false ? '当前无光照' : null;
+        const sightText = Array.isArray(site.sights) && site.sights.length ? `直面：${site.sights.join('、')}` : null;
         const shelterText = typeof site.sheltered === 'boolean' ? (site.sheltered ? '室内避雨' : '户外露天') : null;
-        const content = [site.region, shelterText, ...actors.filter(a => a.placeId === site.id).map(actorSummary),
+        const content = [rName, site.region, lightText, shelterText, sightText, ...actors.filter(a => a.placeId === site.id).map(actorSummary),
           ...items.filter(i => i.placeId === site.id).map(i => {
             const stateText = itemState(i);
             const bookMeta = booksById.get(i.id);
@@ -1586,14 +1612,25 @@ function mount(state, signal) {
     if (!p) { fingerprints.delete('detail'); $('detail').replaceChildren(empty($('follow').checked ? '暂无可见位置' : '选择一个地点查看详情。')); }
     else if (changed('detail',[p,actors,items,places,worldBooks,members(),envKey])) {
       const detail = $('detail');
-      const eyebrow = node('small','eyebrow',[p.region,label(p.kind || 'place'),typeof p.light === 'boolean' && (p.light ? '有光照' : '无光照')].filter(Boolean).join(' · '));
+      const rId = placeRegionId(p);
+      const rName = placeRegionName(p);
+      const eyebrow = node('small','eyebrow',[p.region,label(p.kind || 'place'),typeof p.light === 'boolean' && (p.light ? '有光照' : '当前无光照')].filter(Boolean).join(' · '));
       const metaRow = node('div','place-meta-row',eyebrow);
+      metaRow.append(node('span',`place-region region-${rId}`,rName));
       if (typeof p.sheltered === 'boolean') {
         metaRow.append(node('span',`place-shelter ${p.sheltered ? 'indoor' : 'outdoor'}`,p.sheltered ? '室内避雨' : '户外露天'));
       }
+      if (p.light === false) {
+        metaRow.append(node('span','place-light dark','当前无光照'));
+      }
+      if (Array.isArray(p.sights) && p.sights.length) {
+        metaRow.append(node('span','place-sight-badge',`直面：${p.sights.join('、')}`));
+      }
+      const placeSightBtn = button('调整区域与景观', () => openSightConfig(p), 'outline place-sight-btn');
+      placeSightBtn.id = 'edit-place-sight';
       detail.replaceChildren(metaRow, node('h2','inline',tile(p),p.name));
       const links = p.neighbors.map(place).filter(Boolean).map(q => button(q.name,() => locate(q.id),'outline'));
-      detail.append(node('div','inline',...links.length ? links : ['暂无可见连接']));
+      detail.append(node('div','inline',...links.length ? links : ['暂无可见连接'], placeSightBtn));
       const visitors = actors.filter(a => a.placeId === spot).map(a => node('div','inline record',avatar(person(a.id)),
         node('div','',name(a.id),node('small','',actorActivityDetail(a)),node('small','activity-progress',activityProgress(a)))));
       const renderedBookIds = new Set();
@@ -1602,12 +1639,19 @@ function mount(state, signal) {
         b.dataset.reviseBook = book.id;
         return b;
       };
+      const makeSightBtn = panelItem => {
+        const b = button('设定视野', () => openSightConfig(p, panelItem), 'outline sight-config-btn');
+        b.dataset.panelSight = panelItem.id;
+        return b;
+      };
       const objects = items.filter(i => i.placeId === spot).map(i => {
         const kindLabel = i.template && Object.hasOwn(labels,i.template)
           ? label(i.template)
           : (Object.hasOwn(labels,i.kind) ? label(i.kind) : '物品');
         const bookMeta = booksById.get(i.id);
-        const headSummary = [kindLabel, bookMeta?.pagesCount ? `${bookMeta.pagesCount} 页 · 修订 v${bookMeta.contentRevision ?? 1}` : '', itemState(i)].filter(Boolean).join(' · ');
+        const isPanel = i.kind === 'panel';
+        const panelSightMissing = isPanel && (!Array.isArray(i.sights) || !i.sights.length);
+        const headSummary = [kindLabel, bookMeta?.pagesCount ? `${bookMeta.pagesCount} 页 · 修订 v${bookMeta.contentRevision ?? 1}` : '', itemState(i), panelSightMissing ? '暂未绑定窗外景观' : ''].filter(Boolean).join(' · ');
         const headMain = node('div', 'item-head-main', tile(i), node('span', 'item-name', i.name), node('small', '', headSummary));
         const head = node('div', 'inline item-head', headMain);
         if (i.template === 'noteboard' || Array.isArray(i.notes)) {
@@ -1651,6 +1695,10 @@ function mount(state, signal) {
           }
           return node('div', 'record container-record', head, box);
         }
+        if (isPanel && i.transparent !== false) {
+          head.append(makeSightBtn(i));
+          return node('div', 'record panel-record', head);
+        }
         return node('div', 'inline record', tile(i), node('span', 'item-name', i.name),
           node('small', '', [kindLabel, itemState(i)].filter(Boolean).join(' · ')));
       });
@@ -1682,7 +1730,7 @@ function mount(state, signal) {
   }
   function validWorldResult(data,pending,version) {
     if (typeof data.receiptId !== 'string' || !data.receiptId || !Number.isSafeInteger(version) || version > data.version) return false;
-    if (pending.kind === 'build' || pending.kind === 'book') return version > pending.version;
+    if (['build','book','connect','place-sight'].includes(pending.kind)) return version > pending.version;
     const {food,water} = data.restocked || {};
     return Number.isSafeInteger(food) && food >= 0 && food <= 72 && Number.isSafeInteger(water) && water >= 0 && water <= 96 &&
       (version > pending.version || version === pending.version && food === 0 && water === 0);
@@ -1705,11 +1753,12 @@ function mount(state, signal) {
   });
   function recoverWorld() {
     const supply = pendingWorld.kind === 'restock';
-    const isBook = pendingWorld.kind === 'book';
-    const operation = supply ? '补给' : isBook ? '书籍修订' : '建设';
+    const operationMap = { restock: '补给', book: '书籍修订', connect: '连通道路', 'place-sight': '视野与区域设置', build: '建设' };
+    const operation = operationMap[pendingWorld.kind] || '建设';
+    const abandonText = supply ? '放弃核对，查看库存' : pendingWorld.kind === 'build' ? '放弃核对，另建新项目' : '放弃核对，返回世界';
     if (supply) text('restock-result','补给结果未知，请核对原回执。');
     text('recovery-note',`${operation}结果未知。请核对原回执，不要重复${operation}。`);
-    text('new-build',supply ? '放弃核对，查看库存' : isBook ? '放弃核对，返回世界' : '放弃核对，另建新项目');
+    text('new-build',abandonText);
     openSheet('build-recovery',`核对${operation}结果`);
   }
   async function checkWorld() {
@@ -1735,7 +1784,14 @@ function mount(state, signal) {
       apply(data);
       text('receipt',`回执 ${data.receiptId}`);
       if (pending.kind === 'restock') restockResult(data);
-      toast(pending.kind === 'restock' ? '已核对补给回执。' : pending.kind === 'book' ? '已核对原回执，书籍修订已提交。' : '已核对原回执，建设已提交。');
+      const toastMap = {
+        restock: '已核对补给回执。',
+        book: '已核对原回执，书籍修订已提交。',
+        connect: '已核对原回执，道路已连通。',
+        'place-sight': '已核对原回执，视野与区域设置已保存。',
+        build: '已核对原回执，建设已提交。',
+      };
+      toast(toastMap[pending.kind] || '已核对原回执，建设已提交。');
     } catch (e) {
       if (!signal.aborted && pendingWorld === pending) problem(`${failure(e)} 操作结果仍未知。`);
     } finally {
@@ -1801,6 +1857,10 @@ function mount(state, signal) {
     pages: [''],
     sheltered: true,
     shelteredTouched: false,
+    regionId: 'town',
+    connectIds: [],
+    placeSightId: '',
+    panelSightId: '',
   };
 
   function splitTextToPages(rawText, targetChars = 800, maxPages = 50) {
@@ -2017,8 +2077,10 @@ function mount(state, signal) {
     const templates = state.world.templates || [];
     if (mode === 'place') {
       const kind = $('place-kind').value;
-      const b = { kind, placeId, name, texture, sheltered: Boolean(buildDraft.sheltered) };
+      const b = { kind, placeId, name, texture, sheltered: Boolean(buildDraft.sheltered), regionId: buildDraft.regionId || 'town' };
       if ($('region').value.trim()) b.region = $('region').value.trim();
+      if (buildDraft.connectIds.length) b.connectIds = [...buildDraft.connectIds];
+      if (!buildDraft.sheltered && buildDraft.placeSightId) b.sightId = buildDraft.placeSightId;
       return { b, isPlace: true, template: null, mode };
     }
     if (mode === 'book') {
@@ -2032,6 +2094,7 @@ function mount(state, signal) {
       if (template) {
         b.template = template.id;
         if (template.maxCapacity > 0) b.capacity = $('capacity').valueAsNumber;
+        if (template.id === 'panel' && buildDraft.panelSightId) b.sightId = buildDraft.panelSightId;
       } else if (parentId) {
         b.parentId = parentId;
       }
@@ -2056,19 +2119,70 @@ function mount(state, signal) {
     const { b, isPlace, template } = building();
     const targetName = place(b.placeId)?.name || '请选择地点';
     const containerItem = b.parentId ? state.world.items.find(i => i.id === b.parentId) : null;
-    const locSummary = isPlace ? `连接 ${targetName}` : containerItem ? `放入 ${targetName} · ${containerItem.name}` : `放在 ${targetName}`;
+    const extraCount = isPlace && Array.isArray(b.connectIds) ? b.connectIds.length : 0;
+    const locSummary = isPlace
+      ? (extraCount ? `连接 ${targetName} 等 ${extraCount + 1} 处` : `连接 ${targetName}`)
+      : containerItem ? `放入 ${targetName} · ${containerItem.name}` : `放在 ${targetName}`;
     const tagSummary = Array.isArray(b.tags) && b.tags.length ? `标签：${b.tags.map(t => CULINARY_TAG_LABELS[t] || t).join('、')}` : '';
+    const regionLabel = isPlace && b.regionId ? worldRegions()[b.regionId]?.name : '';
+    const sightName = b.sightId ? (sightCatalog().find(x => x.id === b.sightId)?.name || b.sightId) : '';
     const detail = [
+      regionLabel,
       b.region,
       template?.name || label(b.kind),
       b.name || '未命名',
       isPlace && (b.sheltered ? '室内避雨' : '户外露天'),
+      sightName && `景观：${sightName}`,
       b.capacity && `容量 ${b.capacity}`,
       b.pages && `${b.pages.length} 页`,
       b.portions && `${b.portions} 份`,
       tagSummary,
     ].filter(Boolean);
     $('build-preview').replaceChildren(tile(b), node('div','',detail.join(' · '),node('small','',locSummary)));
+  }
+
+  function renderExtraNeighbors(targetId) {
+    const candidates = state.world.places.filter(site => site.id !== targetId);
+    const validSet = new Set(candidates.map(site => site.id));
+    buildDraft.connectIds = buildDraft.connectIds.filter(id => validSet.has(id));
+    const box = $('place-extra-neighbors');
+    if (changed('extra-neighbors-opts', [targetId, candidates.map(site => [site.id, site.name, placeRegionId(site)])])) {
+      if (!candidates.length) {
+        box.replaceChildren(empty('当前没有其他可连通地点。'));
+      } else {
+        const items = candidates.map(site => {
+          const cb = node('input');
+          cb.type = 'checkbox';
+          cb.value = site.id;
+          cb.onchange = () => {
+            if (cb.checked) {
+              if (!buildDraft.connectIds.includes(site.id)) {
+                if (buildDraft.connectIds.length >= 16) {
+                  cb.checked = false;
+                  return problem('额外连通地点最多选择 16 处。');
+                }
+                buildDraft.connectIds.push(site.id);
+              }
+            } else {
+              buildDraft.connectIds = buildDraft.connectIds.filter(id => id !== site.id);
+            }
+            problem('');
+            updateBuild();
+          };
+          return node('label', 'check extra-neighbor-item', cb, `${site.name}（${placeRegionName(site)}）`);
+        });
+        box.replaceChildren(...items);
+      }
+    }
+    for (const cb of box.querySelectorAll('input[type=checkbox]')) {
+      cb.checked = buildDraft.connectIds.includes(cb.value);
+      cb.disabled = buildDraft.mode !== 'place' || (!cb.checked && buildDraft.connectIds.length >= 16);
+    }
+    text('place-extra-hint', !candidates.length
+      ? '暂无其他公开地点可额外连通。'
+      : buildDraft.connectIds.length
+        ? `已额外连通 ${buildDraft.connectIds.length} 处地点（连同主连接共 ${buildDraft.connectIds.length + 1} 条双向道路）。`
+        : '可选同时连接多个公开地点，形成环形或多通路小镇拓扑（最多 16 个）。');
   }
 
   function updateBuild() {
@@ -2078,18 +2192,43 @@ function mount(state, signal) {
     }
     $('building-name').placeholder = modeNamePlaceholders[mode] || '';
     const currentTarget = $('target').value || spot || state.world.places[0]?.id || '';
-    options('target', state.world.places.map(p => [p.id, [p.region, p.name].filter(Boolean).join(' / ')]), currentTarget);
+    options('target', state.world.places.map(p => [p.id, [placeRegionName(p), p.name].filter(Boolean).join(' / ')]), currentTarget);
     text('target-label', mode === 'place' ? '与哪个地点相连' : '放置地点');
 
     show('place-presets', mode === 'place');
     show('place-fields', mode === 'place');
+    show('place-extra-field', mode === 'place');
     $('place-kind').disabled = mode !== 'place';
+    $('region-id').disabled = mode !== 'place';
     $('region').disabled = mode !== 'place';
+    if (mode === 'place') {
+      renderExtraNeighbors($('target').value);
+      const connectedIds = [$('target').value, ...buildDraft.connectIds].filter(Boolean);
+      const hasCoastalNeighbor = connectedIds.some(id => placeRegionId(place(id)) === 'coastal');
+      if (!hasCoastalNeighbor && buildDraft.regionId === 'coastal') buildDraft.regionId = 'town';
+      if (!Object.hasOwn(worldRegions(), buildDraft.regionId)) buildDraft.regionId = 'town';
+      options('region-id', Object.values(worldRegions()).map(r => [r.id, r.name]), buildDraft.regionId);
+      for (const opt of $('region-id').options) opt.disabled = opt.value === 'coastal' && !hasCoastalNeighbor;
+      text('region-id-hint', !hasCoastalNeighbor
+        ? '需先连接至少一处沿海地点才可设为沿海带'
+        : (worldRegions()[buildDraft.regionId]?.description || ''));
+    }
     $('shelter-indoor').setAttribute('aria-checked', buildDraft.sheltered ? 'true' : 'false');
     $('shelter-outdoor').setAttribute('aria-checked', !buildDraft.sheltered ? 'true' : 'false');
     text('sheltered-hint', buildDraft.sheltered
       ? '室内避雨：屋顶可遮挡雨水，可用灯具控制室内明暗。'
       : '户外露天：随昼夜太阳自然变化明暗，雨天会打湿地面与长椅。');
+    const showPlaceSight = mode === 'place' && !buildDraft.sheltered;
+    show('place-sight-field', showPlaceSight);
+    $('place-sight-select').disabled = !showPlaceSight;
+    if (showPlaceSight) {
+      const allowedSights = sightsForRegion(buildDraft.regionId);
+      if (buildDraft.placeSightId && !allowedSights.some(item => item.id === buildDraft.placeSightId)) {
+        buildDraft.placeSightId = '';
+      }
+      options('place-sight-select', [['', '不绑定直面景观'], ...allowedSights.map(item => [item.id, item.name])], buildDraft.placeSightId);
+      text('place-sight-hint', `当前区域「${worldRegions()[buildDraft.regionId]?.name || '镇内街区'}」可选景观：${allowedSights.map(item => item.name).join('、')}。`);
+    }
 
     show('pages-field', mode === 'book');
     if (mode === 'book') updateBookSummary();
@@ -2106,8 +2245,21 @@ function mount(state, signal) {
       $('capacity').max = activeTpl.maxCapacity;
       if (!$('capacity').value) $('capacity').value = activeTpl.defaultCapacity;
     }
+    const showPanelSight = mode === 'fixture' && activeTpl?.id === 'panel';
+    show('panel-sight-field', showPanelSight);
+    $('panel-sight').disabled = !showPanelSight;
     if (mode === 'fixture') {
       text('template-hint', templateHints[activeTpl?.id ?? ''] || `${activeTpl.name} · 不可移动摆设，放置后由朋友们自行决定是否前往或使用。`);
+      if (showPanelSight) {
+        const targetPlace = place($('target').value);
+        const targetRegion = placeRegionId(targetPlace);
+        const allowedPanelSights = sightsForRegion(targetRegion);
+        if (buildDraft.panelSightId && !allowedPanelSights.some(item => item.id === buildDraft.panelSightId)) {
+          buildDraft.panelSightId = '';
+        }
+        options('panel-sight', [['', '暂不绑定窗外景观'], ...allowedPanelSights.map(item => [item.id, item.name])], buildDraft.panelSightId);
+        text('panel-sight-hint', `放置地点「${targetPlace?.name || '当前地点'}」位于${placeRegionName(targetPlace)}，可绑定：${allowedPanelSights.map(item => item.name).join('、')}。`);
+      }
     }
 
     show('consumable-fields', mode === 'consumable');
@@ -2170,6 +2322,10 @@ function mount(state, signal) {
     buildDraft.pages = [''];
     buildDraft.sheltered = true;
     buildDraft.shelteredTouched = false;
+    buildDraft.regionId = 'town';
+    buildDraft.connectIds = [];
+    buildDraft.placeSightId = '';
+    buildDraft.panelSightId = '';
     $('capacity').value = (state.world.templates || []).find(t => t.id === buildDraft.fixtureTemplate)?.defaultCapacity || 1;
     $('vessel-capacity').value = 1;
     $('portions').value = 1;
@@ -2183,7 +2339,7 @@ function mount(state, signal) {
     if (pendingWorld) return recoverWorld();
     resetConstructionDraft('book');
     openSheet('construction', '管理小镇');
-    options('target', state.world.places.map(p => [p.id, [p.region, p.name].filter(Boolean).join(' / ')]), spot || state.world.places[0]?.id || '');
+    options('target', state.world.places.map(p => [p.id, [placeRegionName(p), p.name].filter(Boolean).join(' / ')]), spot || state.world.places[0]?.id || '');
     updateBuild();
   });
 
@@ -2207,8 +2363,26 @@ function mount(state, signal) {
     if (!buildDraft.shelteredTouched) buildDraft.sheltered = $('place-kind').value !== 'place';
     updateBuild();
   });
+  on('region-id', 'change', () => {
+    buildDraft.regionId = $('region-id').value;
+    problem('');
+    updateBuild();
+  });
+  on('place-sight-select', 'change', () => {
+    buildDraft.placeSightId = $('place-sight-select').value;
+    problem('');
+    updateBuildPreviewOnly();
+  });
+  on('panel-sight', 'change', () => {
+    buildDraft.panelSightId = $('panel-sight').value;
+    problem('');
+    updateBuildPreviewOnly();
+  });
   on('construction', 'input', event => {
-    if (event.target.closest('.book-pages-list, #paste-split-box')) return;
+    if (event.target.closest('.book-pages-list, #paste-split-box, #place-extra-neighbors')) return;
+    if (event.target.id === 'region-id') buildDraft.regionId = $('region-id').value;
+    if (event.target.id === 'place-sight-select') buildDraft.placeSightId = $('place-sight-select').value;
+    if (event.target.id === 'panel-sight') buildDraft.panelSightId = $('panel-sight').value;
     updateBuild();
   });
   document.querySelectorAll('#place-presets button').forEach((btn, i) => btn.onclick = () => {
@@ -2216,9 +2390,173 @@ function mount(state, signal) {
     $('place-kind').value = ['facility', 'facility', 'place', 'house'][i];
     $('building-name').value = btn.textContent;
     $('region').value = ['中心街', '中心街', '沿海', '山麓'][i];
+    buildDraft.regionId = ['town', 'town', 'coastal', 'hillside'][i];
     buildDraft.sheltered = [true, true, false, true][i];
     buildDraft.shelteredTouched = false;
+    buildDraft.placeSightId = '';
     updateBuild();
+  });
+
+  function syncConnectModalState(blocked) {
+    if (!modal || modal.id !== 'place-connect') return;
+    const from = place($('connect-from').value);
+    const to = place($('connect-to').value);
+    const same = !from || !to || from.id === to.id;
+    const already = !same && from.neighbors.includes(to.id);
+    const full = !same && (from.neighbors.length >= 64 || to.neighbors.length >= 64);
+    text('connect-status', same
+      ? '请选择两处不同的公开地点。'
+      : already
+        ? `「${from.name}」与「${to.name}」已经连通道路，无需重复修路。`
+        : full
+          ? '其中一处地点的连接道路已达 64 条上限。'
+          : `将在「${from.name}」与「${to.name}」之间新建一条双向道路。`);
+    $('confirm-connect').disabled = Boolean(blocked || same || already || full);
+  }
+  function updateConnectModal() {
+    if (!modal || modal.id !== 'place-connect') return;
+    const entries = state.world.places.map(site => [site.id, [placeRegionName(site), site.name].filter(Boolean).join(' / ')]);
+    const fromVal = place(modal.connectFrom)?.id || entries[0]?.[0] || '';
+    const toVal = place(modal.connectTo)?.id || entries.find(([id]) => id !== fromVal)?.[0] || fromVal;
+    modal.connectFrom = fromVal;
+    modal.connectTo = toVal;
+    options('connect-from', entries, fromVal);
+    options('connect-to', entries, toVal);
+    syncConnectModalState(writing || offline || stale(modal) || Boolean(pendingFile));
+  }
+  click('connect-places', () => {
+    if (pendingWorld) return recoverWorld();
+    if (state.world.places.length < 2) return problem('至少需要两处公开地点才可连通道路。');
+    const fromId = spot || state.world.places[0]?.id || '';
+    const fromSite = place(fromId);
+    const toId = state.world.places.find(site => site.id !== fromId && !fromSite?.neighbors.includes(site.id))?.id
+      || state.world.places.find(site => site.id !== fromId)?.id || fromId;
+    openSheet('place-connect', '连通道路', { connectFrom: fromId, connectTo: toId });
+    updateConnectModal();
+  });
+  for (const id of ['connect-from', 'connect-to']) {
+    on(id, 'change', () => {
+      if (modal?.id !== 'place-connect') return;
+      modal.connectFrom = $('connect-from').value;
+      modal.connectTo = $('connect-to').value;
+      problem('');
+      controls();
+    });
+  }
+  submit('place-connect', () => {
+    if (pendingWorld || modal?.id !== 'place-connect') return;
+    const from = place($('connect-from').value);
+    const to = place($('connect-to').value);
+    if (!from || !to || from.id === to.id) return problem('请选择两处不同的公开地点。');
+    if (from.neighbors.includes(to.id)) return problem('这两处地点已经连通道路。');
+    write('connect', { fromPlaceId: from.id, toPlaceId: to.id }, modal, () => {
+      closeSheet();
+      toast(`已连通道路 · ${from.name} ↔ ${to.name}`);
+    });
+  });
+
+  function syncSightConfigState(blocked) {
+    if (!modal || modal.id !== 'sight-config') return;
+    const site = place(modal.placeId);
+    const item = modal.objectId ? state.world.items.find(i => i.id === modal.objectId && i.placeId === modal.placeId) : null;
+    const invalidTarget = !site || (modal.objectId && !item);
+    let panelConflict = false;
+    if (site && !modal.objectId) {
+      const targetRegion = modal.regionId || placeRegionId(site);
+      const allowedIds = new Set(sightsForRegion(targetRegion).map(s => s.id));
+      panelConflict = state.world.items.some(i => i.placeId === site.id && i.kind === 'panel' && Array.isArray(i.sights) &&
+        i.sights.some(sn => { const sid = sightIdByName(sn); return sid && !allowedIds.has(sid); }));
+    }
+    $('confirm-sight-config').disabled = Boolean(blocked || invalidTarget || panelConflict);
+  }
+  function updateSightConfigModal() {
+    if (!modal || modal.id !== 'sight-config') return;
+    const site = place(modal.placeId);
+    if (!site) return syncSightConfigState(true);
+    if (modal.objectId) {
+      const item = state.world.items.find(i => i.id === modal.objectId && i.placeId === site.id);
+      text('sight-config-meta', `${site.name}（${placeRegionName(site)}） · 窗户：${item?.name || modal.objectName}`);
+      show('sight-region-field', false);
+      $('sight-region').disabled = true;
+      show('sight-select-field', true);
+      $('sight-select').disabled = false;
+      text('sight-select-label', '窗外可见景观（可选）');
+      const allowed = sightsForRegion(placeRegionId(site));
+      if (modal.sightId && !allowed.some(s => s.id === modal.sightId)) modal.sightId = '';
+      options('sight-select', [['', '清空 / 暂不绑定窗外景观'], ...allowed.map(s => [s.id, s.name])], modal.sightId || '');
+      text('sight-select-hint', `当前地点位于${placeRegionName(site)}，可绑定：${allowed.map(s => s.name).join('、')}。`);
+    } else {
+      text('sight-config-meta', `${site.name} · ${site.sheltered === false ? '户外露天' : '室内避雨'} · 当前区域：${placeRegionName(site)}`);
+      show('sight-region-field', true);
+      $('sight-region').disabled = false;
+      const neighborCoastal = site.neighbors.some(nid => placeRegionId(place(nid)) === 'coastal');
+      if (!neighborCoastal && modal.regionId === 'coastal') modal.regionId = 'town';
+      if (!Object.hasOwn(worldRegions(), modal.regionId)) modal.regionId = placeRegionId(site);
+      options('sight-region', Object.values(worldRegions()).map(r => [r.id, r.name]), modal.regionId);
+      for (const opt of $('sight-region').options) opt.disabled = opt.value === 'coastal' && !neighborCoastal;
+      const allowedIds = new Set(sightsForRegion(modal.regionId).map(s => s.id));
+      const conflictingPanels = state.world.items.filter(i => i.placeId === site.id && i.kind === 'panel' && Array.isArray(i.sights) &&
+        i.sights.some(sn => { const sid = sightIdByName(sn); return sid && !allowedIds.has(sid); }));
+      text('sight-region-hint', !neighborCoastal
+        ? '需先连接至少一处沿海地点才可设为沿海带'
+        : conflictingPanels.length
+          ? `窗户「${conflictingPanels.map(i => i.name).join('、')}」当前绑定的景观与「${worldRegions()[modal.regionId]?.name}」不兼容，请先调整或清空窗户视野。`
+          : (worldRegions()[modal.regionId]?.description || ''));
+      const outdoor = site.sheltered === false;
+      show('sight-select-field', outdoor);
+      $('sight-select').disabled = !outdoor;
+      if (outdoor) {
+        text('sight-select-label', '直面景观（可选 · 户外露天）');
+        const allowed = sightsForRegion(modal.regionId);
+        if (modal.sightId && !allowed.some(s => s.id === modal.sightId)) modal.sightId = '';
+        options('sight-select', [['', '清空 / 不绑定直面景观'], ...allowed.map(s => [s.id, s.name])], modal.sightId || '');
+        text('sight-select-hint', `「${worldRegions()[modal.regionId]?.name || '镇内街区'}」可选景观：${allowed.map(s => s.name).join('、')}。`);
+      }
+    }
+    syncSightConfigState(writing || offline || stale(modal) || Boolean(pendingFile));
+  }
+  function openSightConfig(site, item = null) {
+    if (pendingWorld) return recoverWorld();
+    if (item) {
+      openSheet('sight-config', `设定视野 · ${item.name}`, {
+        placeId: site.id,
+        objectId: item.id,
+        objectName: item.name,
+        sightId: sightIdByName(item.sights?.[0]) || '',
+      });
+    } else {
+      openSheet('sight-config', `调整区域与景观 · ${site.name}`, {
+        placeId: site.id,
+        objectId: null,
+        regionId: placeRegionId(site),
+        sightId: sightIdByName(site.sights?.[0]) || '',
+      });
+    }
+    updateSightConfigModal();
+  }
+  on('sight-region', 'change', () => {
+    if (modal?.id !== 'sight-config') return;
+    modal.regionId = $('sight-region').value;
+    problem('');
+    updateSightConfigModal();
+    controls();
+  });
+  on('sight-select', 'change', () => {
+    if (modal?.id !== 'sight-config') return;
+    modal.sightId = $('sight-select').value;
+    problem('');
+  });
+  submit('sight-config', () => {
+    if (pendingWorld || modal?.id !== 'sight-config') return;
+    const site = place(modal.placeId);
+    if (!site) return problem('目标地点不存在。');
+    const fields = modal.objectId
+      ? { placeId: site.id, objectId: modal.objectId, sightId: $('sight-select').value || null }
+      : { placeId: site.id, regionId: $('sight-region').value, ...(site.sheltered === false && { sightId: $('sight-select').value || null }) };
+    write('place-sight', fields, modal, () => {
+      closeSheet();
+      toast('视野与区域设置已保存');
+    });
   });
 
   click('add-book-page', () => {
@@ -2579,7 +2917,7 @@ function mount(state, signal) {
     const a = actor();
     $('identity').replaceChildren(avatar(p),node('div','',node('h2','',p.name),
       node('small','',`${selected} · 称你为${p.address}${p.styleRef ? ' · 创建语料版本 '+p.styleRef : ''}`),
-      node('small','',`${place(a?.placeId)?.name || '暂无可见位置'} · ${activityText(a)}`)));
+      node('small','',`${formatSiteName(place(a?.placeId))} · ${activityText(a)}`)));
     renderCosts(p);
     if (panel === 'growth') renderGrowth();
     if (panel === 'channels') renderChannels(p);

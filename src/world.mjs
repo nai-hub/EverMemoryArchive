@@ -1,6 +1,7 @@
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
 import {resolveDefId, salienceTierOf, getDef} from './item-catalog.mjs';
 import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
+import {sightInfo, defaultRegionForPlace, defaultAnchorPlaceForSight, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
 import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion} from './tool-catalog.mjs';
 import {toolDefinition,lifeV5Definition,lifeV6Definition,validArgs,validV2,validV3,validV5,validV6} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
@@ -17,12 +18,18 @@ const version = n => Number.isSafeInteger(n) && n >= 0;
 const rejected = reasonCode => ({ receiptId: null, visible: { status: 'rejected', reasonCode } });
 
 export function ensureSightTables(db) {
+  const has = name => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+  const hasDirect = () => db.prepare('PRAGMA table_info(world_sights)').all().some(r => r.name === 'direct');
+  if (has('world_sights') && has('world_sight_vias') && has('world_place_regions') && has('world_place_sights') && hasDirect()) {
+    return;
+  }
   ensureEntityTables(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS world_sights (
       id TEXT PRIMARY KEY, name TEXT NOT NULL,
       placeId TEXT NOT NULL REFERENCES world_places,
-      focusable INTEGER NOT NULL DEFAULT 1 CHECK(focusable IN (0, 1))
+      focusable INTEGER NOT NULL DEFAULT 1 CHECK(focusable IN (0, 1)),
+      direct INTEGER NOT NULL DEFAULT 1 CHECK(direct IN (0, 1))
     ) STRICT;
     CREATE TABLE IF NOT EXISTS world_sight_vias (
       sightId TEXT NOT NULL REFERENCES world_sights,
@@ -30,7 +37,88 @@ export function ensureSightTables(db) {
       objectId TEXT NOT NULL REFERENCES world_entities(id),
       PRIMARY KEY(sightId, placeId, objectId)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_place_regions (
+      placeId TEXT PRIMARY KEY REFERENCES world_places,
+      regionId TEXT NOT NULL CHECK(regionId IN ('coastal','town','hillside')),
+      source TEXT NOT NULL DEFAULT 'seed'
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS world_place_sights (
+      sightId TEXT NOT NULL REFERENCES world_sights,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      PRIMARY KEY(sightId, placeId)
+    ) STRICT;
   `);
+  if (!hasDirect()) {
+    db.exec('ALTER TABLE world_sights ADD COLUMN direct INTEGER NOT NULL DEFAULT 1 CHECK(direct IN (0, 1))');
+  }
+}
+
+export function ensureDefaultPlaceRegions(db) {
+  if (!db.isTransaction) throw new Error('world requires a transaction');
+  ensureSightTables(db);
+  const hasMeta = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_place_meta'").get();
+  const hasBuilds = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_builds'").get();
+  const places = db.prepare(hasMeta
+    ? `SELECT p.id, p.name FROM world_places p
+       LEFT JOIN world_place_meta m ON m.placeId=p.id
+       WHERE m.placeId IS NULL OR (m.isPrivate=0 AND m.isolatedZone IS NULL)
+       ORDER BY p.rowid ASC`
+    : 'SELECT id, name FROM world_places ORDER BY rowid ASC').all();
+  if (!places.length) return;
+  const ins = db.prepare('INSERT OR IGNORE INTO world_place_regions(placeId, regionId, source) VALUES(?,?,?)');
+  for (const p of places) {
+    const seedRegion = defaultRegionForPlace(p.id);
+    if (seedRegion) ins.run(p.id, seedRegion, 'seed');
+  }
+  const existing = new Map(db.prepare('SELECT placeId, regionId FROM world_place_regions').all().map(r => [r.placeId, r.regionId]));
+  const pending = places.filter(p => !existing.has(p.id));
+  if (!pending.length) return;
+  const buildStmt = hasBuilds
+    ? db.prepare("SELECT region FROM town_builds WHERE objectId=? AND kind IN ('place','house','facility') LIMIT 1")
+    : null;
+  const edgeStmt = db.prepare('SELECT dst FROM world_edges WHERE src=?');
+  const remaining = [...pending];
+  let progressed = true;
+  while (remaining.length && progressed) {
+    progressed = false;
+    for (let i = 0; i < remaining.length; ) {
+      const p = remaining[i];
+      const buildRow = buildStmt?.get(p.id);
+      const neighborRegions = edgeStmt.all(p.id).map(r => existing.get(r.dst)).filter(Boolean);
+      const coastalNeighbor = neighborRegions.includes('coastal');
+      const coastalHint = isCoastalRegionHint(buildRow?.region) || isCoastalRegionHint(p.name);
+      if (coastalNeighbor && coastalHint) {
+        ins.run(p.id, 'coastal', 'migration');
+        existing.set(p.id, 'coastal');
+        remaining.splice(i, 1);
+        progressed = true;
+        continue;
+      }
+      i++;
+    }
+  }
+  for (const p of remaining) {
+    const buildRow = buildStmt?.get(p.id);
+    const inferred = isHillsideRegionHint(buildRow?.region) || isHillsideRegionHint(p.name) ? 'hillside' : 'town';
+    ins.run(p.id, inferred, 'migration');
+    existing.set(p.id, inferred);
+  }
+}
+
+export function ensureCatalogSight(db, sightId, fallbackPlaceId = null) {
+  if (!db.isTransaction) throw new Error('world requires a transaction');
+  ensureSightTables(db);
+  const existing = db.prepare('SELECT id, name, placeId, focusable, direct FROM world_sights WHERE id=?').get(sightId);
+  if (existing) return existing;
+  const def = sightInfo(sightId);
+  if (!def) throw Error('INVALID_ARGUMENT');
+  const preferred = defaultAnchorPlaceForSight(sightId);
+  const placeExists = id => !!id && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(id);
+  const anchor = placeExists(preferred) ? preferred : (placeExists(fallbackPlaceId) ? fallbackPlaceId : null);
+  if (!anchor) throw Error('NOT_AVAILABLE');
+  db.prepare('INSERT OR IGNORE INTO world_sights(id, name, placeId, focusable, direct) VALUES(?,?,?,?,0)')
+    .run(def.id, def.name, anchor, +def.focusable);
+  return db.prepare('SELECT id, name, placeId, focusable, direct FROM world_sights WHERE id=?').get(sightId);
 }
 
 export function seedSights(db, sights = [], idempotent = false) {
@@ -45,11 +133,13 @@ export function seedSights(db, sights = [], idempotent = false) {
     const focusable = sight.focusable ?? true;
     if (typeof focusable !== 'boolean') throw new TypeError('invalid sight focusable');
     if (idempotent) {
-      db.prepare('INSERT OR IGNORE INTO world_sights VALUES(?,?,?,?)').run(sight.id, sight.name, sight.placeId, +focusable);
+      db.prepare('INSERT OR IGNORE INTO world_sights(id, name, placeId, focusable, direct) VALUES(?,?,?,?,1)')
+        .run(sight.id, sight.name, sight.placeId, +focusable);
       if (!db.prepare('SELECT 1 FROM world_sights WHERE id=? AND name=? AND placeId=? AND focusable=?')
         .get(sight.id, sight.name, sight.placeId, +focusable)) throw Error('SIGHT_CONFLICT');
     } else {
-      db.prepare('INSERT INTO world_sights VALUES(?,?,?,?)').run(sight.id, sight.name, sight.placeId, +focusable);
+      db.prepare('INSERT INTO world_sights(id, name, placeId, focusable, direct) VALUES(?,?,?,?,1)')
+        .run(sight.id, sight.name, sight.placeId, +focusable);
     }
     for (const via of sight.via ?? []) {
       if (!via || typeof via !== 'object' ||
@@ -196,6 +286,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       objects.seedPlantStates(items, false, clock());
       if (sights?.length) seedSights(db, sights, false);
       social?.seed({places,actors});
+      ensureDefaultPlaceRegions(db);
       worldAgent?.seed({places,sources});
       return true;
     });
@@ -250,8 +341,20 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     objects.extend(s,now());
     s.canFocus=vision.lit && !(social && db.prepare(`SELECT 1 FROM social_actor_state WHERE personaId=? AND (occluded<>0 OR isolatedZone IS NOT NULL)`).get(c.personaId));
     if (s.canFocus) {
-      const directSights = db.prepare('SELECT id,name,focusable FROM world_sights WHERE placeId=? ORDER BY id LIMIT ?')
-        .all(actor.place, LIMIT)
+      const directMap = new Map();
+      for (const row of db.prepare('SELECT id,name,focusable FROM world_sights WHERE placeId=? AND direct=1 ORDER BY id LIMIT ?')
+        .all(actor.place, LIMIT)) {
+        directMap.set(row.id, row);
+      }
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_place_sights'").get()) {
+        for (const row of db.prepare(`SELECT s.id,s.name,s.focusable FROM world_place_sights ps
+          JOIN world_sights s ON s.id=ps.sightId WHERE ps.placeId=? ORDER BY s.id LIMIT ?`).all(actor.place, LIMIT)) {
+          if (!directMap.has(row.id)) directMap.set(row.id, row);
+        }
+      }
+      const directSights = [...directMap.values()]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .slice(0, LIMIT)
         .map(({ id, name, focusable }) => ({
           id, name, focusable: !!focusable, sound: 'clear', sightRef: ref('sight', id, 'direct'),
         }));

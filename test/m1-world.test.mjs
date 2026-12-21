@@ -85,7 +85,7 @@ test('UX08 · only actual current participation has a public posture, with indep
   ]) assert.deepEqual(f.fault(sql), [joint('aa'), plain('cc')], sql);
   assert.equal(f.fault("UPDATE world_actors SET place='kitchen' WHERE id='bb'")[1].activity, undefined);
   assert.deepEqual(f.fault("UPDATE world_place_meta SET isPrivate=1 WHERE placeId='study'"), []);
-  assert.deepEqual(f.fault("UPDATE mat_lights SET lit=0 WHERE place='study'"), []);
+  assert.deepEqual(f.fault("UPDATE mat_lights SET lit=0 WHERE place='study'"), [joint('aa'), joint('bb'), plain('cc')]);
   await f.act('bb', 'leaveJoint', ({ scene }) => ({ activityRef: scene.jointActivities[0].activityRef }));
   assert.deepEqual((await f.view()).actors, [joint('aa'), plain('bb'), plain('cc')]);
   await f.advance(400);

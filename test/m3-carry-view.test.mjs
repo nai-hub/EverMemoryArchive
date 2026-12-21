@@ -92,8 +92,9 @@ test('R03 · exact approval does not bypass visibility, current authority, grant
   f.clock(1010); f.approve(); await f.restart();
   assert.deepEqual(await f.actors(), [{ ...plain('aa'), activity: 'rest' }]);
   for (const sql of ['UPDATE social_actor_state SET occluded=1', "UPDATE social_actor_state SET isolatedZone='secret'",
-    "UPDATE world_place_meta SET isPrivate=1 WHERE placeId='study'", "UPDATE mat_lights SET lit=0 WHERE place='study'"])
+    "UPDATE world_place_meta SET isPrivate=1 WHERE placeId='study'"])
     assert.deepEqual(f.fault(sql), [], sql);
+  assert.deepEqual(f.fault("UPDATE mat_lights SET lit=0 WHERE place='study'"), [{ ...plain('aa'), activity: 'rest' }]);
   for (const sql of [
     'UPDATE people SET permissionVersion=3', 'UPDATE people SET runtimeGeneration=3', "UPDATE people SET tools='[]'",
     "UPDATE tool_migrations SET previewDigest='x'", "UPDATE tool_migrations SET source='other'", 'DELETE FROM tool_migrations',

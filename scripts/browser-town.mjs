@@ -279,7 +279,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields,#construction,#book-revise,#build-modes,#fixture-grid,#culinary-tags,#book-pages-list,#revise-pages-list,#consumable-kinds,#sheltered-options')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields,#construction,#book-revise,#place-connect,#sight-config,#place-extra-neighbors,#place-sight-field,#panel-sight-field,.world-head-actions,.place-meta-row,#build-modes,#fixture-grid,#culinary-tags,#book-pages-list,#revise-pages-list,#consumable-kinds,#sheltered-options')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -683,23 +683,30 @@ async function exercise(page,{origin},width) {
   await fill('building-name','山海图书馆');
   await page.check('#texture');
   await screenshot('build');
-  const library = await command('#confirm-build','build',[...buildKeys,'region','sheltered']);
+  const library = await command('#confirm-build','build',[...buildKeys,'region','regionId','sheltered']);
   assert.equal(library.b.texture,true);
   assert.equal(library.b.sheltered,true);
+  assert.equal(library.b.regionId,'town');
   const location = library.result.world.places.find(p => p.name==='山海图书馆');
   assert.ok(location?.neighbors.includes(library.b.placeId));
   assert.equal(location?.sheltered,true);
+  assert.equal(location?.regionId,'town');
 
   // Build outdoor place (sheltered: false) via 海边公园 preset & house (sheltered: true)
+  // Verify coastal preset automatically falls back to 'town' when connected only to non-coastal 山海图书馆.
   await click('#build');
   await click('#mode-place');
   await click('#place-presets button:nth-of-type(3)');
   assert.equal(await page.getAttribute('#shelter-outdoor','aria-checked'),'true');
   await select('target',location.id);
+  assert.equal(await page.locator('#region-id option[value="coastal"]').evaluate(o => o.disabled),true);
+  assert.equal(await page.inputValue('#region-id'),'town');
+  assert.match(await page.textContent('#region-id-hint'),/需先连接至少一处沿海地点才可设为沿海带/);
   await fill('building-name','南坡');
-  const outdoorPlace = await command('#confirm-build','build',[...buildKeys,'region','sheltered']);
+  const outdoorPlace = await command('#confirm-build','build',[...buildKeys,'region','regionId','sheltered']);
   assert.equal(outdoorPlace.b.kind,'place');
   assert.equal(outdoorPlace.b.sheltered,false);
+  assert.equal(outdoorPlace.b.regionId,'town');
 
   await click('#build');
   await click('#mode-place');
@@ -707,9 +714,10 @@ async function exercise(page,{origin},width) {
   assert.equal(await page.getAttribute('#shelter-indoor','aria-checked'),'true');
   await select('target',location.id);
   await fill('building-name','木屋');
-  const woodHouse = await command('#confirm-build','build',[...buildKeys,'sheltered']);
+  const woodHouse = await command('#confirm-build','build',[...buildKeys,'regionId','sheltered']);
   assert.equal(woodHouse.b.kind,'house');
   assert.equal(woodHouse.b.sheltered,true);
+  assert.equal(woodHouse.b.regionId,'town');
 
   // Verify sheltered badges in #detail and #entities
   await click('.marker:has-text("山海图书馆")');
@@ -1019,6 +1027,122 @@ async function exercise(page,{origin},width) {
   assert.match(await page.textContent('#entities'),/另一把座椅/);
   assert.doesNotMatch(await page.textContent('#entities'),/旧草稿/);
   console.log(`M3 templates, original receipt and conflict verified at ${width}px`);
+
+  // 14-M3-B/C: Multi-neighbor topology, #connect-places modal, objective region constraints,
+  // panel sight binding at build time, #sight-config modal & receipt recovery.
+  {
+    await click('#build');
+    await click('#mode-place');
+    await select('target','beach');
+    // Main target 'beach' must be excluded from #place-extra-neighbors.
+    assert.equal(await page.locator('#place-extra-neighbors input[value="beach"]').count(),0);
+    await page.locator('#place-extra-neighbors input[value="terrace"]').check();
+    assert.equal(await page.locator('#region-id option[value="coastal"]').evaluate(o => o.disabled),false);
+    await select('region-id','coastal');
+    await click('#shelter-outdoor');
+    await select('place-sight-select','sea');
+    await fill('building-name','潮汐观景台');
+    await screenshot('m14-build-place');
+    const coastalViewpoint = await command('#confirm-build','build',[...buildKeys,'regionId','sheltered','connectIds','sightId']);
+    assert.deepEqual(coastalViewpoint.b.connectIds,['terrace']);
+    assert.equal(coastalViewpoint.b.regionId,'coastal');
+    assert.equal(coastalViewpoint.b.sightId,'sea');
+    const viewpointPlace = coastalViewpoint.result.world.places.find(p => p.name === '潮汐观景台');
+    assert.ok(viewpointPlace?.neighbors.includes('beach'));
+    assert.ok(viewpointPlace?.neighbors.includes('terrace'));
+    assert.equal(viewpointPlace?.regionId,'coastal');
+    assert.deepEqual(viewpointPlace?.sights,['海面']);
+    assert.match(await page.textContent('#detail'),/沿海带.*直面：海面/s);
+
+    // Non-coastal town place cannot select 'sea' for panel sight.
+    await prepare('panel','街景百叶窗');
+    assert.equal(await page.locator('#panel-sight option[value="sea"]').count(),0);
+    await select('panel-sight','town_view');
+    const townPanel = await command('#confirm-build','build',[...buildKeys,'template','sightId']);
+    assert.equal(townPanel.b.sightId,'town_view');
+    assert.match(await page.textContent('#detail'),/街景百叶窗.*可见：小镇街景/);
+
+    // Coastal house + panel bound to 'sea' at build time.
+    await click('#build');
+    await click('#mode-place');
+    await select('place-kind','house');
+    await select('target','beach');
+    await select('region-id','coastal');
+    await fill('building-name','海风茶室');
+    const teaHouseRes = await command('#confirm-build','build',[...buildKeys,'regionId','sheltered']);
+    const teaHouse = teaHouseRes.result.world.places.find(p => p.name === '海风茶室');
+    await click('#build');
+    await click('#mode-fixture');
+    await select('target',teaHouse.id);
+    await page.locator('#fixture-grid [data-template="panel"]').click();
+    assert.ok((await page.locator('#panel-sight option[value="sea"]').count()) === 1);
+    await select('panel-sight','sea');
+    await fill('building-name','靠海观景落地窗');
+    const seaPanel = await command('#confirm-build','build',[...buildKeys,'template','sightId']);
+    assert.equal(seaPanel.b.sightId,'sea');
+    assert.match(await page.textContent('#detail'),/靠海观景落地窗.*可见：海面/);
+
+    // Existing panel without bound sight ('临海玻璃窗' at 山海图书馆) -> bind via #sight-config modal.
+    await click('#list-tab');
+    await click('#entities button:has-text("山海图书馆")');
+    await click('#map-tab');
+    assert.match(await page.textContent('#detail'),/临海玻璃窗.*暂未绑定窗外景观/);
+    await page.locator('#detail .record').filter({hasText:'临海玻璃窗'}).locator('.sight-config-btn').click();
+    await page.waitForSelector('#sight-config:visible');
+    assert.equal(await page.locator('#sight-select option[value="sea"]').count(),0);
+    await select('sight-select','lighthouse');
+    await screenshot('m14-sight-config');
+    const panelConfigured = await command('#confirm-sight-config','place-sight',['placeId','objectId','sightId']);
+    assert.equal(panelConfigured.b.sightId,'lighthouse');
+    assert.match(await page.textContent('#detail'),/临海玻璃窗.*可见：灯塔远景/);
+
+    // Adjust place region & direct sight via #edit-place-sight on 南坡.
+    await click('.marker:has-text("南坡")');
+    await click('#edit-place-sight');
+    await page.waitForSelector('#sight-config:visible');
+    assert.equal(await page.locator('#sight-region option[value="coastal"]').evaluate(o => o.disabled),true);
+    await select('sight-region','hillside');
+    await select('sight-select','lighthouse');
+    const placeConfigured = await command('#confirm-sight-config','place-sight',['placeId','regionId','sightId']);
+    assert.equal(placeConfigured.b.regionId,'hillside');
+    assert.equal(placeConfigured.b.sightId,'lighthouse');
+    assert.match(await page.textContent('#detail'),/山坡高地.*直面：灯塔远景/s);
+
+    // Road connection modal #connect-places -> #place-connect (+ transport loss recovery check).
+    await click('#connect-places');
+    await page.waitForSelector('#place-connect:visible');
+    await select('connect-from',teaHouse.id);
+    await select('connect-to','beach');
+    assert.match(await page.textContent('#connect-status'),/已经连通道路/);
+    assert.equal(await page.isDisabled('#confirm-connect'),true);
+    await select('connect-to',location.id);
+    assert.equal(await page.isDisabled('#confirm-connect'),false);
+    await screenshot('m14-place-connect');
+
+    // Simulate transport loss after commit on /town/connect and verify worldCommand receipt recovery.
+    let committedConnect, storedConnect;
+    await page.route(base+'connect',async route => {
+      storedConnect = await stored();
+      const r = await route.fetch();
+      assert.equal(r.status(),200);
+      committedConnect = await r.json();
+      await route.abort();
+    },{times:1});
+    const connectLost = page.waitForEvent('requestfailed',r => r.url() === base+'connect');
+    await click('#confirm-connect');
+    await connectLost;
+    await page.waitForSelector('#check-build:enabled');
+    assert.match(await page.textContent('#build-recovery'),/连通道路结果未知/);
+    const lostConnect = bodies('connect').at(-1);
+    await checkStored(storedConnect,'connect',lostConnect,committedConnect.recoveryScope);
+    await click('#check-build');
+    await page.waitForSelector('#sheet',{state:'hidden'});
+    assert.equal(await page.textContent('#receipt'),`回执 ${committedConnect.receiptId}`);
+    const afterConnState = await (await page.request.get(base+'state')).json();
+    assert.ok(afterConnState.world.places.find(p => p.id === teaHouse.id)?.neighbors.includes(location.id));
+    assert.match(await page.textContent('#events'),/连通新道路/);
+    console.log(`14-M3 topology, region constraints, sights and connect recovery verified at ${width}px`);
+  }
 
   // Separate projection fixtures exercise older content without asking anyone to publish.
   const reads = writes().length;
@@ -1681,6 +1805,35 @@ async function exercise(page,{origin},width) {
     assert.equal(writes().length, reads);
     await tab('settings');
     console.log(`13-M3 noteboard, plant stages and containers verified at ${width}px`);
+  }
+  // 14-M3-A: Unlit public place must retain actor location and mark（当前无光照）instead of 暂无可见位置.
+  {
+    await page.route(stateRoute, async route => {
+      const real = await route.fetch(), data = await real.json();
+      data.world.places = data.world.places.map(site => site.id === 'terrace' ? {...site, light:false} : site);
+      data.world.actors = [{id:'lin_01', placeId:'terrace', activity:'focus', activityLabel:'观察海面'}];
+      await route.fulfill({response:real, json:data});
+    });
+    await tab('chat');
+    await refresh();
+    await openThreadOnMobile();
+    if (width === 390) await click('#thread-more');
+    const darkSummary = await page.textContent(summary);
+    assert.match(darkSummary,/海景露台（当前无光照）/);
+    assert.doesNotMatch(darkSummary,/暂无可见位置/);
+    if (width === 390) await click('#close');
+    await tab('world');
+    await click('.marker:has-text("海景露台")');
+    const darkDetail = await page.textContent('#detail');
+    assert.match(darkDetail,/当前无光照/);
+    assert.match(darkDetail,/林溪.*观察海面/s);
+    assert.doesNotMatch(darkDetail,/暂无可见角色/);
+    await screenshot('m14-dark-public-place');
+    await page.unroute(stateRoute);
+    await refresh();
+    assert.equal(writes().length, reads);
+    await tab('settings');
+    console.log(`14-M3-A dark public place visibility verified at ${width}px`);
   }
   // Exercise the sensitive flows against in-memory projections only. No platform request leaves the page.
   async function verifyPanels() {

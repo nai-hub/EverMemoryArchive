@@ -4,9 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { digest, id as validId } from './runtime.mjs';
 import { floorCount, buildFacility, buildObject, reviseReadableEntity } from './object-rules.mjs';
 import { resolveDefId, isValidFixtureTemplate, defaultTagsFor, expandCulinaryTags } from './item-catalog.mjs';
-import { worldLimit, worldText } from './world.mjs';
+import { worldLimit, worldText, ensureSightTables, ensureDefaultPlaceRegions, ensureCatalogSight } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
-import { isEnvironmentEnabled, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
+import { isEnvironmentEnabled, isPlaceSheltered, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
+import { regionInfo, sightInfo, canPlaceUseRegion, canObserveSightInRegion, isCoastalRegionHint, isHillsideRegionHint } from './world-regions.mjs';
 
 // P03/P05/P09 · I11. One store per world. The caller owns the authenticated
 // manager, global config revision and transaction. No persona call or I10
@@ -16,12 +17,17 @@ const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'ingredient', 'item']);
 const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'shelf', 'noteboard']);
 const isTemplate = t => isValidFixtureTemplate(t);
-const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity', 'sheltered', 'parentId', 'tags']);
+const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity', 'sheltered', 'parentId', 'tags', 'connectIds', 'regionId', 'sightId']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const bookFields = new Set(['requestId', 'version', 'entityId', 'mode', 'pages']);
 const bookRequired = ['requestId', 'version', 'entityId', 'mode', 'pages'];
+const connectFields = new Set(['requestId', 'version', 'fromPlaceId', 'toPlaceId']);
+const connectRequired = ['requestId', 'version', 'fromPlaceId', 'toPlaceId'];
+const placeSightFields = new Set(['requestId', 'version', 'placeId', 'regionId', 'objectId', 'sightId']);
+const placeSightRequired = ['requestId', 'version', 'placeId'];
 const invalid = () => { throw Error('INVALID_ARGUMENT'); };
 const pageText = v => typeof v === 'string' && v.length <= 1000 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
+const pureArray = v => Array.isArray(v) && Object.getPrototypeOf(v) === Array.prototype && Reflect.ownKeys(v).length === v.length + 1;
 
 function validate(command) {
   if (!command || typeof command !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(command))) invalid();
@@ -30,15 +36,21 @@ function validate(command) {
     if (!fields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
   }
   const has = key => Object.hasOwn(command, key);
-  const { requestId, version, kind, name, placeId, pages, region, texture, template, capacity, sheltered, parentId, tags } = command;
+  const { requestId, version, kind, name, placeId, pages, region, texture, template, capacity, sheltered, parentId, tags, connectIds, regionId, sightId } = command;
   const supply = kind === 'food' || kind === 'water' || kind === 'ingredient';
   const culinary = kind === 'food' || kind === 'ingredient';
   const portable = !places.has(kind) && (!has('template') || template === 'vessel');
+  const isPlaceBuild = places.has(kind);
+  const isPanelBuild = kind === 'item' && template === 'panel';
+  const placeSheltered = has('sheltered') ? sheltered : (kind !== 'place');
   if (!required.every(has) || ![requestId, name, placeId].every(worldText) ||
-      !Number.isSafeInteger(version) || version < 0 || !(places.has(kind) || items.has(kind)) ||
+      !Number.isSafeInteger(version) || version < 0 || !(isPlaceBuild || items.has(kind)) ||
       (has('texture') && typeof texture !== 'boolean') ||
-      (has('sheltered') && (!places.has(kind) || typeof sheltered !== 'boolean')) ||
-      (has('region') && (!places.has(kind) || !worldText(region) || [...region].length > 20)) ||
+      (has('sheltered') && (!isPlaceBuild || typeof sheltered !== 'boolean')) ||
+      (has('region') && (!isPlaceBuild || !worldText(region) || [...region].length > 20)) ||
+      (has('connectIds') && (!isPlaceBuild || !pureArray(connectIds) || connectIds.length > 16 || !connectIds.every(worldText))) ||
+      (has('regionId') && (!isPlaceBuild || !regionInfo(regionId))) ||
+      (has('sightId') && (!(isPlaceBuild || isPanelBuild) || !sightInfo(sightId) || (isPlaceBuild && placeSheltered))) ||
       has('pages') !== (kind === 'book') || (has('portions') && !supply) ||
       (has('template') && (kind !== 'item' || !isTemplate(template))) ||
       (has('capacity') && (!has('template') || template === 'panel' || !Number.isSafeInteger(capacity) || capacity < 1 || capacity > 16)) ||
@@ -48,8 +60,7 @@ function validate(command) {
   }
   const portions = has('portions') ? command.portions : supply ? 1 : undefined;
   if (!validMaterialItem({ kind, pages, portions })) invalid();
-  if (kind === 'book' && (Object.getPrototypeOf(pages) !== Array.prototype ||
-      Reflect.ownKeys(pages).length !== pages.length + 1)) invalid();
+  if (kind === 'book' && !pureArray(pages)) invalid();
   const expandedTags = has('tags') ? expandCulinaryTags(tags) : undefined;
   const resolvedCapacity = has('template')
     ? (has('capacity') ? capacity : template === 'storage' ? 4 : template === 'panel' ? 0 : 1)
@@ -62,6 +73,9 @@ function validate(command) {
     capacity: resolvedCapacity,
     ...(expandedTags && { tags: expandedTags }),
     parentId: has('parentId') ? parentId : null,
+    connectIds: has('connectIds') ? connectIds : null,
+    regionId: has('regionId') ? regionId : null,
+    sightId: has('sightId') ? sightId : null,
   };
 }
 
@@ -75,15 +89,46 @@ function validateBookRevision(command) {
   const { requestId, version, entityId, mode, pages } = command;
   if (!bookRequired.every(has) || ![requestId, entityId].every(worldText) ||
       !Number.isSafeInteger(version) || version < 0 || !['append', 'replace'].includes(mode) ||
-      !Array.isArray(pages) || Object.getPrototypeOf(pages) !== Array.prototype ||
-      Reflect.ownKeys(pages).length !== pages.length + 1 ||
-      pages.length < 1 || pages.length > 50 || !pages.every(pageText)) {
+      !pureArray(pages) || pages.length < 1 || pages.length > 50 || !pages.every(pageText)) {
     invalid();
   }
 }
 
+function validateConnect(command) {
+  if (!command || typeof command !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(command))) invalid();
+  for (const key of Reflect.ownKeys(command)) {
+    const d = Object.getOwnPropertyDescriptor(command, key);
+    if (!connectFields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
+  }
+  const has = key => Object.hasOwn(command, key);
+  const { requestId, version, fromPlaceId, toPlaceId } = command;
+  if (!connectRequired.every(has) || ![requestId, fromPlaceId, toPlaceId].every(worldText) ||
+      !Number.isSafeInteger(version) || version < 0 || fromPlaceId === toPlaceId) {
+    invalid();
+  }
+}
+
+function validatePlaceSight(command) {
+  if (!command || typeof command !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(command))) invalid();
+  for (const key of Reflect.ownKeys(command)) {
+    const d = Object.getOwnPropertyDescriptor(command, key);
+    if (!placeSightFields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
+  }
+  const has = key => Object.hasOwn(command, key);
+  const { requestId, version, placeId, regionId, objectId, sightId } = command;
+  if (!placeSightRequired.every(has) || ![requestId, placeId].every(worldText) ||
+      !Number.isSafeInteger(version) || version < 0) {
+    invalid();
+  }
+  if (!has('regionId') && !has('sightId')) invalid();
+  if (has('regionId') && !regionInfo(regionId)) invalid();
+  if (has('objectId') && (!worldText(objectId) || !has('sightId'))) invalid();
+  if (has('sightId') && sightId !== null && !sightInfo(sightId)) invalid();
+}
+
 export function worldManagement({ db, worldInstanceId, bodyRule }) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
   const directory = socialDirectory(db);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   if (get('SELECT world_instance_id FROM ema_store WHERE singleton=1')?.world_instance_id !== worldInstanceId) {
@@ -112,10 +157,33 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       toContentRevision INTEGER NOT NULL,
       pageCount INTEGER NOT NULL,
       at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS town_place_connections(
+      requestId TEXT PRIMARY KEY,
+      payloadDigest TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      receiptId TEXT UNIQUE NOT NULL,
+      eventId TEXT UNIQUE NOT NULL,
+      fromPlaceId TEXT NOT NULL REFERENCES world_places,
+      toPlaceId TEXT NOT NULL REFERENCES world_places,
+      at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS town_place_sight_configs(
+      requestId TEXT PRIMARY KEY,
+      payloadDigest TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      receiptId TEXT UNIQUE NOT NULL,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      regionId TEXT NOT NULL,
+      objectId TEXT,
+      sightId TEXT,
+      at INTEGER NOT NULL) STRICT;
     CREATE VIEW IF NOT EXISTS town_public_places AS
       SELECT p.id,p.name,l.lit FROM world_places p JOIN world_place_meta m ON m.placeId=p.id
       JOIN mat_lights l ON l.place=p.id WHERE m.isPrivate=0 AND m.isolatedZone IS NULL;
   `);
+  ensureSightTables(db);
+  if (db.isTransaction && get('SELECT 1 FROM world_places LIMIT 1')) {
+    ensureDefaultPlaceRegions(db);
+  }
   const buildCols = new Set(db.prepare('PRAGMA table_info(town_builds)').all().map(r => r.name));
   if (!buildCols.has('template')) db.exec('ALTER TABLE town_builds ADD COLUMN template TEXT');
   if (!buildCols.has('capacity')) db.exec('ALTER TABLE town_builds ADD COLUMN capacity INTEGER');
@@ -187,6 +255,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
   function build(command) {
     const at = tick();
     const material = validate(command);
+    ensureDefaultPlaceRegions(db);
     const { requestId, version, kind, name, placeId, region, texture } = command;
     const payload = digest(command);
     const prior = get('SELECT payloadDigest,receiptId,objectId FROM town_builds WHERE requestId=?', requestId);
@@ -229,21 +298,62 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
 
     const id = randomUUID(), receiptId = randomUUID(), eventId = randomUUID();
     if (places.has(kind)) {
-      if (get('SELECT count(*) n FROM world_places').n >= worldLimit ||
-          get('SELECT count(*) n FROM world_edges WHERE src=?', placeId).n >= worldLimit) throw Error('NOT_AVAILABLE');
+      const extraIds = material.connectIds ?? [];
+      const targets = [placeId, ...new Set(extraIds.filter(x => x !== placeId))];
+      if (!targets.every(t => get('SELECT 1 FROM town_public_places WHERE id=?', t))) throw Error('NOT_AVAILABLE');
+      if (get('SELECT count(*) n FROM world_places').n >= worldLimit || targets.length > worldLimit ||
+          targets.some(t => get('SELECT count(*) n FROM world_edges WHERE src=?', t).n >= worldLimit)) {
+        throw Error('NOT_AVAILABLE');
+      }
+      const neighborRegionIds = targets.map(t => get('SELECT regionId FROM world_place_regions WHERE placeId=?', t)?.regionId ?? 'town');
+      let resolvedRegionId;
+      if (material.regionId !== null) {
+        if (!canPlaceUseRegion(material.regionId, neighborRegionIds)) invalid();
+        resolvedRegionId = material.regionId;
+      } else if (neighborRegionIds.includes('coastal') && (isCoastalRegionHint(region) || isCoastalRegionHint(name))) {
+        resolvedRegionId = 'coastal';
+      } else if (isHillsideRegionHint(region) || isHillsideRegionHint(name)) {
+        resolvedRegionId = 'hillside';
+      } else {
+        resolvedRegionId = 'town';
+      }
+      if (material.sightId !== null && !canObserveSightInRegion(material.sightId, resolvedRegionId)) invalid();
+
       run('INSERT INTO world_places VALUES(?,?)', id, name);
-      run('INSERT INTO world_edges VALUES(?,?),(?,?)', placeId, id, id, placeId);
+      for (const t of targets) {
+        run('INSERT INTO world_edges VALUES(?,?),(?,?)', t, id, id, t);
+      }
+      for (const t of targets) {
+        if (t === placeId) continue;
+        run(`INSERT INTO town_place_connections(requestId,payloadDigest,version,receiptId,eventId,fromPlaceId,toPlaceId,at)
+          VALUES(?,?,?,?,?,?,?,?)`,
+          digest(['build-connect', requestId, id, t]), payload, version, randomUUID(), randomUUID(), id, t, at);
+      }
+      run('INSERT INTO world_place_regions(placeId, regionId, source) VALUES(?,?,?)',
+        id, resolvedRegionId, material.regionId !== null ? 'I11' : 'I11-default');
+      if (material.sightId !== null) {
+        ensureCatalogSight(db, material.sightId, id);
+        run('INSERT OR IGNORE INTO world_place_sights(sightId, placeId) VALUES(?,?)', material.sightId, id);
+      }
       directory.addPlace(id);
       const environment = get('SELECT temperature FROM mat_place_temperatures WHERE place=?', placeId);
       appendMaterial(db, at, { places: [{ id, ...environment }] });
       seedPlaceEnvironment(db, [{ id, kind, ...(Object.hasOwn(command, 'sheltered') && { sheltered: command.sheltered }) }]);
     } else if (material.template) {
       if (!targetParentId && floorCount(db, placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
+      if (material.template === 'panel' && material.sightId !== null) {
+        const placeRegionId = get('SELECT regionId FROM world_place_regions WHERE placeId=?', placeId)?.regionId ?? 'town';
+        if (!canObserveSightInRegion(material.sightId, placeRegionId)) invalid();
+      }
       if (facilityTemplates.has(material.template)) {
         buildFacility(db, { id, name, placeId, template: material.template, capacity: material.capacity, source: 'I11', limit: worldLimit, at });
       } else {
         buildObject(db, { id, name, placeId: targetPlaceId, parentId: targetParentId, shape: material.template, capacity: material.capacity,
           transparent: material.template === 'panel', fixed: material.template !== 'vessel', at, source: 'I11', limit: worldLimit });
+      }
+      if (material.template === 'panel' && material.sightId !== null) {
+        ensureCatalogSight(db, material.sightId, placeId);
+        run('INSERT OR IGNORE INTO world_sight_vias(sightId, placeId, objectId) VALUES(?,?,?)', material.sightId, placeId, id);
       }
       if (!targetParentId && isEnvironmentEnabled(db)) settleEntitySurface(db, id, at);
     } else {
@@ -263,6 +373,128 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       Object.hasOwn(command, 'sheltered') ? +command.sheltered : null);
     publishConstruction(db, worldInstanceId, eventId);
     return { receiptId, id };
+  }
+
+  function connectPlaces(command) {
+    const at = tick();
+    validateConnect(command);
+    ensureDefaultPlaceRegions(db);
+    const { requestId, version, fromPlaceId, toPlaceId } = command;
+    const payload = digest(command);
+    const prior = get('SELECT payloadDigest,receiptId,fromPlaceId,toPlaceId FROM town_place_connections WHERE requestId=?', requestId);
+    if (prior) {
+      if (prior.payloadDigest !== payload) throw Error('CONFLICT');
+      site(prior.fromPlaceId);
+      site(prior.toPlaceId);
+      return { receiptId: prior.receiptId, fromPlaceId: prior.fromPlaceId, toPlaceId: prior.toPlaceId };
+    }
+    site(fromPlaceId);
+    site(toPlaceId);
+    const needForward = !get('SELECT 1 FROM world_edges WHERE src=? AND dst=?', fromPlaceId, toPlaceId);
+    const needBackward = !get('SELECT 1 FROM world_edges WHERE src=? AND dst=?', toPlaceId, fromPlaceId);
+    if (!needForward && !needBackward) throw Error('CONFLICT');
+    if (needForward && get('SELECT count(*) n FROM world_edges WHERE src=?', fromPlaceId).n >= worldLimit) {
+      throw Error('NOT_AVAILABLE');
+    }
+    if (needBackward && get('SELECT count(*) n FROM world_edges WHERE src=?', toPlaceId).n >= worldLimit) {
+      throw Error('NOT_AVAILABLE');
+    }
+    run('INSERT OR IGNORE INTO world_edges VALUES(?,?),(?,?)', fromPlaceId, toPlaceId, toPlaceId, fromPlaceId);
+    const receiptId = randomUUID(), eventId = randomUUID();
+    run(`INSERT INTO town_place_connections(requestId,payloadDigest,version,receiptId,eventId,fromPlaceId,toPlaceId,at)
+      VALUES(?,?,?,?,?,?,?,?)`,
+      requestId, payload, version, receiptId, eventId, fromPlaceId, toPlaceId, at);
+    publishConstruction(db, worldInstanceId, eventId);
+    return { receiptId, fromPlaceId, toPlaceId };
+  }
+
+  function configurePlaceSight(command) {
+    const at = tick();
+    validatePlaceSight(command);
+    ensureDefaultPlaceRegions(db);
+    const has = key => Object.hasOwn(command, key);
+    const { requestId, version, placeId } = command;
+    const payload = digest(command);
+    const prior = get('SELECT payloadDigest,receiptId,placeId,regionId,objectId,sightId FROM town_place_sight_configs WHERE requestId=?', requestId);
+    if (prior) {
+      if (prior.payloadDigest !== payload) throw Error('CONFLICT');
+      site(prior.placeId);
+      return {
+        receiptId: prior.receiptId,
+        placeId: prior.placeId,
+        regionId: prior.regionId,
+        ...(prior.objectId !== null && { objectId: prior.objectId }),
+        ...((prior.sightId !== null || has('sightId')) && { sightId: prior.sightId }),
+      };
+    }
+    site(placeId);
+    let obj = null;
+    if (has('objectId')) {
+      obj = get(`SELECT e.id,e.defId,e.rule,e.owner,e.users,e.placeId,e.parentId,e.holderId,
+          ec.opened,ec.transparent,ec.capacity,ec.acceptTags
+        FROM world_entities e LEFT JOIN entity_containers ec ON ec.entityId=e.id
+        WHERE e.id=?`, command.objectId);
+      if (!obj || obj.rule !== 1 || obj.owner !== null || obj.users !== '[]' || obj.holderId !== null || obj.parentId !== null || obj.placeId !== placeId) {
+        throw Error('NOT_AVAILABLE');
+      }
+      if ((obj.defId !== 'object.panel' && !(obj.acceptTags === '[]' && obj.capacity === 0)) || obj.transparent !== 1) {
+        invalid();
+      }
+    }
+    if (has('sightId') && command.sightId === null) {
+      if (obj) {
+        run('DELETE FROM world_sight_vias WHERE placeId=? AND objectId=?', placeId, obj.id);
+      } else {
+        run('DELETE FROM world_place_sights WHERE placeId=?', placeId);
+        run('UPDATE world_sights SET direct=0 WHERE placeId=? AND direct=1', placeId);
+      }
+    }
+    const currentRegionId = get('SELECT regionId FROM world_place_regions WHERE placeId=?', placeId)?.regionId ?? 'town';
+    let effectiveRegionId = currentRegionId;
+    if (has('regionId')) {
+      const neighborRegionIds = all(`SELECT coalesce(r.regionId, 'town') AS regionId
+        FROM world_edges e JOIN town_public_places p ON p.id=e.dst
+        LEFT JOIN world_place_regions r ON r.placeId=e.dst WHERE e.src=?`, placeId).map(r => r.regionId);
+      if (!canPlaceUseRegion(command.regionId, neighborRegionIds)) invalid();
+      for (const row of all('SELECT sightId FROM world_place_sights WHERE placeId=?', placeId)) {
+        if (!canObserveSightInRegion(row.sightId, command.regionId)) invalid();
+      }
+      for (const row of all('SELECT id AS sightId FROM world_sights WHERE placeId=? AND direct=1', placeId)) {
+        if (!canObserveSightInRegion(row.sightId, command.regionId)) invalid();
+      }
+      for (const row of all('SELECT sightId FROM world_sight_vias WHERE placeId=?', placeId)) {
+        if (!canObserveSightInRegion(row.sightId, command.regionId)) invalid();
+      }
+      effectiveRegionId = command.regionId;
+    }
+    if (has('sightId') && command.sightId !== null) {
+      if (!obj && isPlaceSheltered(db, placeId)) invalid();
+      if (!canObserveSightInRegion(command.sightId, effectiveRegionId)) invalid();
+      ensureCatalogSight(db, command.sightId, placeId);
+      if (obj) {
+        run('DELETE FROM world_sight_vias WHERE placeId=? AND objectId=? AND sightId<>?', placeId, obj.id, command.sightId);
+        run('INSERT OR IGNORE INTO world_sight_vias(sightId, placeId, objectId) VALUES(?,?,?)', command.sightId, placeId, obj.id);
+      } else {
+        run('INSERT OR IGNORE INTO world_place_sights(sightId, placeId) VALUES(?,?)', command.sightId, placeId);
+      }
+    }
+    if (has('regionId')) {
+      run(`INSERT INTO world_place_regions(placeId, regionId, source) VALUES(?,?,?)
+        ON CONFLICT(placeId) DO UPDATE SET regionId=excluded.regionId, source=excluded.source`,
+        placeId, effectiveRegionId, 'I11');
+    }
+    const receiptId = randomUUID();
+    run(`INSERT INTO town_place_sight_configs(requestId,payloadDigest,version,receiptId,placeId,regionId,objectId,sightId,at)
+      VALUES(?,?,?,?,?,?,?,?,?)`,
+      requestId, payload, version, receiptId, placeId, effectiveRegionId, obj ? obj.id : null,
+      has('sightId') ? command.sightId : null, at);
+    return {
+      receiptId,
+      placeId,
+      regionId: effectiveRegionId,
+      ...(obj && { objectId: obj.id }),
+      ...(has('sightId') && { sightId: command.sightId }),
+    };
   }
 
   function reviseBook(command) {
@@ -319,5 +551,5 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     }
     return restocked;
   }
-  return { join, build, reviseBook, bookPages, restock, displayName: directory.displayName, tick, member };
+  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, displayName: directory.displayName, tick, member };
 }

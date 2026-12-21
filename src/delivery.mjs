@@ -4,8 +4,12 @@ import {scheduleIndex} from './plan-schedule.mjs';
 import { randomUUID as uid } from 'node:crypto';
 
 function construction(db,world,eventId) {
-  const b=db.prepare(`SELECT requestId,payloadDigest,version,receiptId,at FROM town_builds JOIN ema_store
+  let b=db.prepare(`SELECT requestId,payloadDigest,version,receiptId,at FROM town_builds JOIN ema_store
     WHERE singleton=1 AND world_instance_id=? AND source='I11' AND eventId=?`).get(world,eventId);
+  if (!b && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_place_connections'").get()) {
+    b=db.prepare(`SELECT requestId,payloadDigest,version,receiptId,at FROM town_place_connections JOIN ema_store
+      WHERE singleton=1 AND world_instance_id=? AND eventId=?`).get(world,eventId);
+  }
   if (!b) throw Error('INVALID_MANAGEMENT_SOURCE');
   return {...b,root:digest(['I11',world,b.requestId,b.version,b.payloadDigest])};
 }

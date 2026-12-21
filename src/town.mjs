@@ -20,7 +20,7 @@ import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
   profile:['id','name','address','avatar'],session:['id'],message:['room','text','mention'],
-  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],book:['entityId','mode','pages'],restock:[]};
+  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],connect:['fromPlaceId','toPlaceId'],'place-sight':[],book:['entityId','mode','pages'],restock:[]};
 const allowQQGroups=false;
 const seconds=t=>Math.floor(t/1000);
 const reply=(status,body)=>({status,headers:{'cache-control':'no-store, private'},body});
@@ -272,7 +272,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
   function mutate(path,b,proof) {
     requireThat(viewer==='owner','FORBIDDEN');
     requireThat(b && Object.getPrototypeOf(b)===Object.prototype && typeof b.requestId==='string' && /^[\w-]{8,64}$/.test(b.requestId) &&
-      Number.isSafeInteger(b.version) && b.version>=0 && (path==='build'||path==='connection' && b.remove===false ||exact(b,['version','requestId',...commands[path]]) ||
+      Number.isSafeInteger(b.version) && b.version>=0 && (path==='build'||path==='place-sight'||path==='connection' && b.remove===false ||exact(b,['version','requestId',...commands[path]]) ||
         path==='create' && exact(b,['version','requestId',...commands.create,'templateRef']) ||
         path==='settings' && observeOnly && (exact(b,['version','requestId','id','thinking','sharing']) ||
           exact(b,['version','requestId','id','thinking','sharing','chatModel','lifeModel'])) ||
@@ -303,6 +303,20 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         requireThat(text(b.name,32) && (b.pages===undefined || Array.isArray(b.pages) && b.pages.length>=1 && b.pages.length<=50 && b.pages.every(x=>text(x,1000))) &&
           (b.portions===undefined || b.portions<=100) && !!one('SELECT 1 FROM town_people'));
         receiptId=geography.build(b).receiptId;break;
+      case 'connect': {
+        requireThat(!!one('SELECT 1 FROM town_people'));
+        const conn=geography.connectPlaces(b);
+        receiptId=conn.receiptId;
+        result={fromPlaceId:conn.fromPlaceId,toPlaceId:conn.toPlaceId};
+        break;
+      }
+      case 'place-sight': {
+        requireThat(!!one('SELECT 1 FROM town_people'));
+        const ps=geography.configurePlaceSight(b);
+        receiptId=ps.receiptId;
+        result={placeId:ps.placeId,regionId:ps.regionId,...(ps.objectId && {objectId:ps.objectId}),...(Object.hasOwn(ps,'sightId') && {sightId:ps.sightId})};
+        break;
+      }
       case 'book': {
         requireThat(Array.isArray(b.pages) && b.pages.length>=1 && b.pages.length<=50 && b.pages.every(x=>text(x,1000)) &&
           ['append','replace'].includes(b.mode) && !!one('SELECT 1 FROM town_people'));

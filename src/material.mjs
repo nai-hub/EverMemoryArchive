@@ -671,7 +671,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (viewerState && (viewerState.occluded || viewerState.isolatedZone != null)) return { ok: false, reason: 'OCCLUDED' };
     if (!ft) return { ok: false, reason: 'TARGET_REMOVED' };
     if (ft.targetKind === 'sight') {
-      if (!get('SELECT 1 FROM world_sights WHERE id=?', ft.targetId)) return { ok: false, reason: 'TARGET_REMOVED' };
+      const sightRow = get('SELECT placeId, direct FROM world_sights WHERE id=?', ft.targetId);
+      if (!sightRow) return { ok: false, reason: 'TARGET_REMOVED' };
       if (ft.viaObjectId) {
         if (!get('SELECT 1 FROM world_sight_vias WHERE sightId=? AND placeId=? AND objectId=?', ft.targetId, a.place, ft.viaObjectId)) {
           return { ok: false, reason: 'TARGET_REMOVED' };
@@ -682,6 +683,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         if (!o.transparent && !o.opened) return { ok: false, reason: 'OCCLUDED' };
         if (o.owner && o.owner !== a.personaId && !JSON.parse(o.users).includes(a.personaId)) return { ok: false, reason: 'OCCLUDED' };
         if (get('SELECT 1 FROM entity_transient_occupancy WHERE entityId=? AND untilMs>?', o.id, now())) return { ok: false, reason: 'OCCLUDED' };
+      } else if (!(sightRow.placeId === a.place && sightRow.direct === 1)) {
+        const hasPlaceSights = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_place_sights'");
+        if (!hasPlaceSights || !get('SELECT 1 FROM world_place_sights WHERE sightId=? AND placeId=?', ft.targetId, a.place)) {
+          return { ok: false, reason: 'TARGET_REMOVED' };
+        }
       }
       return { ok: true };
     }
