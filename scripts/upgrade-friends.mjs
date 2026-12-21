@@ -1,13 +1,14 @@
 // Preview only unless the operator supplies the precise reviewed digest.
 // The live database is always read-only here. Only the next sole writer can apply.
-import {DatabaseSync} from 'node:sqlite';
+import {backup as sqliteBackup, DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
-import {writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {chmodSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {folder,projectId,localArchive} from '../plugin/workbenches/ema-friends/lib/local.mjs';
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
-import {previewTownUpgrade,previewM2M3Upgrade,previewChatUpgrade,previewMemoryUpgrade,previewLivingUpgrade,previewEntitiesUpgrade,previewEcologyUpgrade,previewCraftUpgrade,cutoverSeconds} from '../src/town-upgrade.mjs';
+import {previewTownUpgrade,previewM2M3Upgrade,previewChatUpgrade,previewMemoryUpgrade,previewLivingUpgrade,previewEntitiesUpgrade,applyEntitiesUpgrade,previewEcologyUpgrade,applyEcologyUpgrade,previewCraftUpgrade,cutoverSeconds} from '../src/town-upgrade.mjs';
 import {protectTown,recoverTown} from '../src/town-archive.mjs';
-import {privateFile} from '../src/town-maintenance.mjs';
+import {exists,privateDir,privateFile} from '../src/town-maintenance.mjs';
 const args=process.argv.slice(2);
 const craft=args[0]==='--craft';
 const ecology=!craft && args[0]==='--ecology';
@@ -27,16 +28,55 @@ if (scene && args[0]==='--cutover') {
 if (args.length && (args.length!==2 || args[0]!=='--stage' || !/^[a-f0-9]{64}$/.test(args[1]))) throw Error('USAGE');
 const {file}=localArchive();
 const scope={projectId,worldInstanceId:'seaside-town-1'};
-function inspect() {
+const hasTable=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+function approved(feature) {
+  const request=join(folder,feature+'.json');
+  if (!exists(request)) return;
+  if (privateFile(request).size>512) throw Error('INVALID_UPGRADE');
+  const {approval,expires}=JSON.parse(readFileSync(request,'utf8'));
+  const now=Date.now();
+  if (Number.isSafeInteger(expires) && expires>now && expires<=now+300000 && /^[a-f0-9]{64}$/.test(approval)) return approval;
+}
+async function inspect() {
   privateFile(file);
   const db=new DatabaseSync(file,{readOnly:true});
+  let tempDir;
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
     if (cutover==='now') cutover=db.prepare('SELECT tick FROM world_clock').get().tick;
+    if (ecology || craft) {
+      const hasEntities=hasTable(db,'world_entities');
+      const hasEcology=hasTable(db,'town_environment_config') && db.prepare('SELECT enabled FROM town_environment_config WHERE singleton=1').get()?.enabled===1;
+      const entitiesApproval=hasEntities?null:approved('seaside-r13-entities');
+      const ecologyApproval=(craft && !hasEcology)?approved('seaside-r13-ecology'):null;
+      if ((!hasEntities && entitiesApproval) || (craft && hasEntities && !hasEcology && ecologyApproval)) {
+        tempDir=mkdtempSync(join(tmpdir(),'ema-upgrade-preview-'));
+        chmodSync(tempDir,0o700);
+        privateDir(tempDir);
+        const copyPath=join(tempDir,'town.sqlite');
+        await sqliteBackup(db,copyPath);
+        const copyDb=new DatabaseSync(copyPath);
+        try {
+          copyDb.exec('PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE');
+          if (!hasEntities) applyEntitiesUpgrade({db:copyDb,...scope,approval:entitiesApproval});
+          if (craft && !hasEcology && ecologyApproval) applyEcologyUpgrade({db:copyDb,...scope,approval:ecologyApproval});
+          return craft?previewCraftUpgrade({db:copyDb,...scope,world}):previewEcologyUpgrade({db:copyDb,...scope,world});
+        } finally {
+          if (copyDb.isOpen) {
+            if (copyDb.isTransaction) try {copyDb.exec('ROLLBACK');} catch {}
+            copyDb.close();
+          }
+        }
+      }
+    }
     return craft?previewCraftUpgrade({db,...scope,world}):ecology?previewEcologyUpgrade({db,...scope,world}):entities?previewEntitiesUpgrade({db,...scope,world}):living?previewLivingUpgrade({db,...scope,world}):memory?previewMemoryUpgrade({db,...scope,authorizeTools:true}):chat?previewChatUpgrade({db,...scope,authorizeTools:true}):scene?previewM2M3Upgrade({db,...scope,world,authorizeTools:true,cutover}):previewTownUpgrade({db,...scope,world});
-  } finally {db.close();}
+  } finally {
+    try {db.close();} finally {
+      if (tempDir) rmSync(tempDir,{recursive:true,force:true});
+    }
+  }
 }
-const plan=inspect();
+const plan=await inspect();
 const {status,approval}=plan;
 if (status==='applied') console.log(JSON.stringify({status,approval}));
 else {
@@ -59,7 +99,7 @@ else {
   else {
     if (approval!==args[1]) throw Error('STALE_UPGRADE');
     const backup=await protectTown({folder,...scope});
-    if (recoverTown({folder,...scope,name:backup.name}).status!=='verified' || inspect().approval!==approval) throw Error('STALE_UPGRADE');
+    if (recoverTown({folder,...scope,name:backup.name}).status!=='verified' || (await inspect()).approval!==approval) throw Error('STALE_UPGRADE');
     writeFileSync(join(folder,craft?'seaside-r13-craft.json':ecology?'seaside-r13-ecology.json':entities?'seaside-r13-entities.json':living?'seaside-r13-living.json':memory?'seaside-r12-memory.json':chat?'seaside-r11-chat.json':scene?(cutover===undefined?'seaside-m2-m3.json':'seaside-m2-m3-058.json'):'seaside-life-054.json'),JSON.stringify({approval,cutover,expires:Date.now()+300000}),{flag:'wx',mode:0o600,flush:true});
     console.log(JSON.stringify({...summary,status:'staged',backup:backup.name}));
   }

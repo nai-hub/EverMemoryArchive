@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -316,9 +316,18 @@ test('R13-12a · deterministic tag synthesis: physical reject (0 waste), duplica
     f.act(ca, 'use', { targetRef: kettle.facilityRef, affordanceRef: brewOpt.affordanceRef, inputRefs: [cookbook.itemRef, waterBucket.itemRef] }).visible,
     { status: 'rejected', reasonCode: 'INCOMPATIBLE' }
   );
-  // Water-only in kettle -> INCOMPATIBLE
+  // Non-water [apple] in kettle -> INCOMPATIBLE (zero waste)
   assert.deepEqual(
-    f.act(ca, 'use', { targetRef: kettle.facilityRef, affordanceRef: brewOpt.affordanceRef, inputRefs: [waterBucket.itemRef, jug.itemRef] }).visible,
+    f.act(ca, 'use', { targetRef: kettle.facilityRef, affordanceRef: brewOpt.affordanceRef, inputRefs: [apple.itemRef] }).visible,
+    { status: 'rejected', reasonCode: 'INCOMPATIBLE' }
+  );
+  // Water-only on kitchen-stove -> INCOMPATIBLE (never falls into dubious_mishmash)
+  assert.deepEqual(
+    f.act(ca, 'use', { targetRef: stove.facilityRef, affordanceRef: cookOpt.affordanceRef, inputRefs: [waterBucket.itemRef] }).visible,
+    { status: 'rejected', reasonCode: 'INCOMPATIBLE' }
+  );
+  assert.deepEqual(
+    f.act(ca, 'use', { targetRef: stove.facilityRef, affordanceRef: cookOpt.affordanceRef, inputRefs: [waterBucket.itemRef, jug.itemRef] }).visible,
     { status: 'rejected', reasonCode: 'INCOMPATIBLE' }
   );
   // Empty inputs -> INVALID_ARGUMENT
@@ -1131,4 +1140,363 @@ test('R13-16 · --entities -> --ecology -> --craft serial upgrade via CLI & open
   } finally {
     raw2.close();
   }
+});
+
+test('R13-17 · chained CLI --entities -> --ecology -> --craft staging from 0.5.18 (with seaside-r13-living) and single-boot atomic openTown landing', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ema-r13-craft-chained-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const penguinHome = join(home, '.penguin/data');
+  const projectId = 'default_project';
+  const agentId = 'ema_leader';
+  const worldInstanceId = 'seaside-town-1';
+  const scopeHash = createHash('sha256').update(JSON.stringify([penguinHome, projectId, agentId])).digest('hex').slice(0, 24);
+  const folder = join(home, '.local/share/ema-friends', scopeHash);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const file = join(folder, 'town.sqlite');
+  const env = { ...process.env, HOME: home, PENGUIN_HOME: penguinHome };
+
+  let worldSec = localTick(2026, 6, 1, 10, 0);
+  let hostMs = worldSec * 1000;
+  const headers = { 'content-type': 'application/json' };
+
+  // Boot a real town to seed core/social/cognition/room tables, then convert to 0.5.18 legacy schema with seaside-r13-living applied
+  let api = openTown({
+    file, projectId, worldInstanceId, world: seaside, card, sdk,
+    automatic: false, bodyRule: 2, catalogVersion: bionicCatalogVersion,
+    clock: () => hostMs, worldClock: () => worldSec, authorized: () => true,
+  });
+  const st0 = (await api.handle({ method: 'GET', path: '/town/state' })).body;
+  await api.handle({
+    method: 'POST', path: '/town/create', headers,
+    body: { requestId: randomUUID(), version: st0.version, id: 'aa', name: '甲', address: '朋友', profile: '海边少女', training: '', avatar: '' },
+  });
+  await api.close();
+
+  const raw = new DatabaseSync(file);
+  raw.exec('BEGIN IMMEDIATE');
+  try {
+    const ents = raw.prepare('SELECT * FROM world_entities ORDER BY rowid').all();
+    const conts = new Map(raw.prepare('SELECT * FROM entity_containers').all().map(r => [r.entityId, r]));
+    const facs = new Map(raw.prepare('SELECT * FROM entity_fixtures').all().map(r => [r.entityId, r]));
+    const cons = new Map(raw.prepare('SELECT * FROM entity_consumables').all().map(r => [r.entityId, r]));
+    const reads = new Map(raw.prepare('SELECT * FROM entity_readables').all().map(r => [r.entityId, r]));
+    const origs = new Map(raw.prepare('SELECT * FROM entity_origins').all().map(r => [r.entityId, r]));
+    const ports = raw.prepare('SELECT * FROM entity_portions ORDER BY rowid').all();
+    const pages = raw.prepare('SELECT * FROM mat_pages ORDER BY rowid').all();
+    const plants = raw.prepare('SELECT * FROM world_plant_states ORDER BY rowid').all();
+    const vias = raw.prepare('SELECT * FROM world_sight_vias ORDER BY rowid').all();
+
+    raw.exec(`
+      DROP TRIGGER IF EXISTS entity_revoke;
+      DROP TABLE IF EXISTS world_notes;
+      DROP TABLE IF EXISTS world_surface_states;
+      DROP TABLE IF EXISTS world_weather_spans;
+      DROP TABLE IF EXISTS world_place_environment;
+      DROP TABLE IF EXISTS town_environment_config;
+      DROP TABLE world_sight_vias;
+      DROP TABLE world_plant_states;
+      DROP TABLE mat_activities;
+      DROP TABLE mat_cursors;
+      DROP TABLE mat_pages;
+      DROP TABLE entity_portions;
+      DROP TABLE entity_origins;
+      DROP TABLE entity_readables;
+      DROP TABLE entity_consumables;
+      DROP TABLE entity_transient_occupancy;
+      DROP TABLE entity_occupancy;
+      DROP TABLE entity_fixtures;
+      DROP TABLE entity_containers;
+      DROP TABLE world_entities;
+
+      CREATE TABLE world_items (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, place TEXT REFERENCES world_places,
+        holder TEXT REFERENCES world_actors, revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+        CHECK((place IS NULL) <> (holder IS NULL))
+      ) STRICT;
+      CREATE INDEX world_floor ON world_items(place,id);
+      CREATE INDEX world_inventory ON world_items(holder,id);
+
+      CREATE TABLE world_objects(
+        id TEXT PRIMARY KEY,name TEXT NOT NULL,rule INTEGER NOT NULL,shape TEXT NOT NULL CHECK(shape IN ('panel','storage','vessel','solid')),
+        place TEXT REFERENCES world_places,holder TEXT REFERENCES world_actors,inside TEXT REFERENCES world_objects DEFERRABLE INITIALLY DEFERRED,
+        fixed INTEGER NOT NULL,owner TEXT REFERENCES world_actors,users TEXT NOT NULL,capacity INTEGER NOT NULL CHECK(capacity BETWEEN 0 AND 16),
+        opened INTEGER NOT NULL CHECK(opened IN (0,1)),revision INTEGER NOT NULL CHECK(revision>0),
+        transparent INTEGER NOT NULL DEFAULT 0 CHECK(transparent IN (0,1)),
+        CHECK((place IS NOT NULL)+(holder IS NOT NULL)+(inside IS NOT NULL)=1),CHECK(inside IS NOT id)) STRICT;
+      CREATE INDEX objects_inside ON world_objects(inside);
+      CREATE TABLE object_origins(id TEXT PRIMARY KEY REFERENCES world_objects,sourceEvent TEXT UNIQUE NOT NULL,
+        rule INTEGER NOT NULL,at INTEGER NOT NULL,definitionDigest TEXT NOT NULL,initialWater INTEGER NOT NULL CHECK(initialWater BETWEEN 0 AND 16)) STRICT;
+      CREATE TABLE object_portions(batch TEXT REFERENCES object_origins,ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 16),
+        vessel TEXT REFERENCES world_objects,consumedBy TEXT UNIQUE,revision INTEGER NOT NULL CHECK(revision>0),
+        CHECK((vessel IS NULL)<>(consumedBy IS NULL)),PRIMARY KEY(batch,ordinal)) STRICT;
+      CREATE INDEX portions_in ON object_portions(vessel,batch,ordinal);
+      CREATE TABLE object_occupancy(id TEXT PRIMARY KEY REFERENCES world_objects,personaId TEXT NOT NULL,
+        receiptId TEXT NOT NULL,untilMs INTEGER NOT NULL) STRICT;
+
+      CREATE TABLE world_facilities(
+        id TEXT PRIMARY KEY,name TEXT NOT NULL,placeId TEXT NOT NULL REFERENCES world_places,
+        template TEXT NOT NULL CHECK(template IN ('seat','planter','vessel','storage','panel','bed','lamp','desk','cookware','shelf','noteboard')),
+        capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 16),affordances TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT '{}',
+        rule INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL DEFAULT 'seed',
+        revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)) STRICT;
+      CREATE TABLE facility_occupancy(
+        facilityId TEXT NOT NULL REFERENCES world_facilities,personaId TEXT NOT NULL REFERENCES world_actors,
+        receiptId TEXT NOT NULL,activityId TEXT,since INTEGER NOT NULL,
+        PRIMARY KEY(facilityId,personaId)) STRICT;
+      CREATE TRIGGER facility_revoke AFTER UPDATE OF enabled,permissionVersion,runtimeGeneration ON people
+      WHEN NEW.enabled=0 OR NEW.permissionVersion<>OLD.permissionVersion OR NEW.runtimeGeneration<>OLD.runtimeGeneration
+      BEGIN DELETE FROM facility_occupancy WHERE personaId=OLD.personaId; END;
+
+      CREATE TABLE world_plant_states(
+        itemId TEXT PRIMARY KEY,hydrated INTEGER NOT NULL DEFAULT 0 CHECK(hydrated IN (0,1)),
+        waterUnits INTEGER NOT NULL DEFAULT 0 CHECK(waterUnits>=0),lastWateredAt INTEGER,lastSourceId TEXT,
+        revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)) STRICT;
+      CREATE TABLE world_sight_vias (
+        sightId TEXT NOT NULL REFERENCES world_sights, placeId TEXT NOT NULL REFERENCES world_places,
+        objectId TEXT NOT NULL REFERENCES world_objects, PRIMARY KEY(sightId, placeId, objectId)
+      ) STRICT;
+
+      CREATE TABLE mat_items(itemId TEXT PRIMARY KEY, kind TEXT NOT NULL,
+        rule INTEGER NOT NULL, total INTEGER NOT NULL, portions INTEGER NOT NULL CHECK(portions BETWEEN 0 AND total),
+        contentRevision INTEGER,
+        liveItemId TEXT AS (CASE WHEN kind='book' OR portions>0 THEN itemId END) REFERENCES world_items(id)) STRICT;
+      CREATE INDEX mat_live ON mat_items(liveItemId);
+      CREATE TABLE mat_pages(itemId TEXT REFERENCES mat_items, contentRevision INTEGER,
+        page INTEGER, body TEXT NOT NULL, checksum TEXT NOT NULL, PRIMARY KEY(itemId,contentRevision,page)) STRICT;
+      CREATE TABLE mat_cursors(personaId TEXT REFERENCES world_actors, itemId TEXT REFERENCES mat_items,
+        contentRevision INTEGER NOT NULL, progress INTEGER NOT NULL, PRIMARY KEY(personaId,itemId)) STRICT;
+      CREATE TABLE mat_activities(activityId TEXT PRIMARY KEY, personaId TEXT NOT NULL REFERENCES world_actors,
+        action TEXT NOT NULL, itemId TEXT REFERENCES mat_items, contentRevision INTEGER, rule INTEGER NOT NULL,
+        permissionVersion INTEGER NOT NULL, runtimeGeneration INTEGER NOT NULL,
+        status TEXT NOT NULL, stage TEXT NOT NULL, reasonCode TEXT, revision INTEGER NOT NULL,
+        generation INTEGER NOT NULL, progress INTEGER NOT NULL, total INTEGER NOT NULL,
+        place TEXT NOT NULL, actorRevision INTEGER NOT NULL, lightRevision INTEGER NOT NULL, itemRevision INTEGER,
+        since INTEGER NOT NULL, due INTEGER, attempts INTEGER NOT NULL DEFAULT 0, lease TEXT, untilMs INTEGER NOT NULL DEFAULT 0) STRICT;
+      CREATE INDEX mat_due ON mat_activities(due,activityId) WHERE status='active';
+      CREATE INDEX mat_here ON mat_activities(place,action,status);
+      CREATE INDEX mat_person ON mat_activities(personaId);
+      CREATE UNIQUE INDEX mat_reading ON mat_activities(personaId) WHERE action='read' AND status IN ('active','paused');
+      CREATE UNIQUE INDEX mat_open ON mat_activities(personaId) WHERE status='active' OR (status='paused' AND action!='read');
+
+      CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+        at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT;
+    `);
+
+    for (const e of ents) {
+      const f = facs.get(e.id);
+      const o = origs.get(e.id);
+      const c = conts.get(e.id);
+      if (f) {
+        const legacyAffordances = ['study-shelf', 'kitchen-stove', 'tea-kettle', 'square-board'].includes(e.id) ? '[]' : f.affordances;
+        raw.prepare('INSERT INTO world_facilities VALUES(?,?,?,?,?,?,?,?,?,?)')
+          .run(e.id, e.name, e.placeId, f.template, f.capacity, legacyAffordances, e.state, e.rule, f.source, e.revision);
+      } else if (o) {
+        const shape = c ? (c.capacity === 0 && c.acceptTags === '[]' ? 'panel' : 'storage') : 'vessel';
+        raw.prepare('INSERT INTO world_objects VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+          .run(e.id, e.name, e.rule, shape, e.placeId, e.holderId, e.parentId, e.fixed, e.owner, e.users,
+            c ? c.capacity : (cons.get(e.id)?.total ?? 0), c ? c.opened : 0, e.revision, c ? c.transparent : 0);
+        raw.prepare('INSERT INTO object_origins VALUES(?,?,?,?,?,?)')
+          .run(o.entityId, o.sourceEvent, o.rule, o.at, o.definitionDigest, o.initialPortions);
+      } else {
+        raw.prepare('INSERT INTO world_items VALUES(?,?,?,?,?)').run(e.id, e.name, e.placeId, e.holderId, e.revision);
+        const r = reads.get(e.id);
+        const cm = cons.get(e.id);
+        if (r) raw.prepare('INSERT INTO mat_items(itemId,kind,rule,total,portions,contentRevision) VALUES(?,?,?,?,0,?)').run(e.id, 'book', r.rule, r.total, r.contentRevision);
+        else if (cm) raw.prepare('INSERT INTO mat_items(itemId,kind,rule,total,portions,contentRevision) VALUES(?,?,?,?,?,NULL)').run(e.id, cm.kind, cm.rule, cm.total, cm.portions);
+      }
+    }
+    for (const p of ports) raw.prepare('INSERT INTO object_portions VALUES(?,?,?,?,?)').run(p.batch, p.ordinal, p.vesselId, p.consumedBy, p.revision);
+    for (const p of pages) raw.prepare('INSERT INTO mat_pages VALUES(?,?,?,?,?)').run(p.itemId, p.contentRevision, p.page, p.body, p.checksum);
+    for (const p of plants) raw.prepare('INSERT INTO world_plant_states VALUES(?,?,?,?,?,?)').run(p.itemId, p.hydrated, p.waterUnits, p.lastWateredAt, p.lastSourceId, p.revision);
+    for (const v of vias) raw.prepare('INSERT INTO world_sight_vias VALUES(?,?,?)').run(v.sightId, v.placeId, v.objectId);
+    raw.prepare('INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)')
+      .run('seaside-r13-living', 'a'.repeat(64), worldSec, hostMs, 1, 0);
+    raw.exec('COMMIT');
+  } catch (e) {
+    if (raw.isTransaction) raw.exec('ROLLBACK');
+    throw e;
+  } finally {
+    raw.close();
+  }
+
+  const runCli = (...cliArgs) => execFileSync(process.execPath, [join(repo, 'scripts/upgrade-friends.mjs'), ...cliArgs], { env, encoding: 'utf8', stdio: 'pipe' });
+
+  // Without staged entities approval, both --ecology and --craft must fail
+  assert.throws(() => runCli('--ecology'));
+  assert.throws(() => runCli('--craft'), /ENTITIES_UPGRADE_REQUIRED/);
+
+  const entRequest = join(folder, 'seaside-r13-entities.json');
+  writeFileSync(entRequest, JSON.stringify({ approval: 'c'.repeat(64), expires: Date.now() - 1000 }), { flag: 'wx', mode: 0o600 });
+  assert.throws(() => runCli('--ecology'));
+  assert.throws(() => runCli('--craft'), /ENTITIES_UPGRADE_REQUIRED/);
+  rmSync(entRequest);
+
+  // 1) Stage --entities
+  const entPreview = JSON.parse(runCli('--entities'));
+  assert.equal(entPreview.status, 'preview');
+  assert.equal(entPreview.needsMigration, true);
+  const entStage = JSON.parse(runCli('--entities', '--stage', entPreview.approval));
+  assert.equal(entStage.status, 'staged');
+
+  // Without staged ecology approval (or with expired ecology approval), --craft must fail with ECOLOGY_UPGRADE_REQUIRED
+  assert.throws(() => runCli('--craft'), /ECOLOGY_UPGRADE_REQUIRED/);
+  const ecoRequest = join(folder, 'seaside-r13-ecology.json');
+  writeFileSync(ecoRequest, JSON.stringify({ approval: 'b'.repeat(64), expires: Date.now() - 1000 }), { flag: 'wx', mode: 0o600 });
+  assert.throws(() => runCli('--craft'), /ECOLOGY_UPGRADE_REQUIRED/);
+  rmSync(ecoRequest);
+
+  // 2) Stage --ecology (chained read-only preview over staged entities approval)
+  const ecoPreview = JSON.parse(runCli('--ecology'));
+  assert.equal(ecoPreview.status, 'preview');
+  assert.equal(ecoPreview.catalog, 'ema-tools/5');
+  const ecoStage = JSON.parse(runCli('--ecology', '--stage', ecoPreview.approval));
+  assert.equal(ecoStage.status, 'staged');
+
+  // 3) Stage --craft (chained read-only preview over staged entities + ecology approvals)
+  const craftPreview = JSON.parse(runCli('--craft'));
+  assert.equal(craftPreview.status, 'preview');
+  assert.equal(craftPreview.catalog, 'ema-tools/6');
+  assert.ok(craftPreview.items.includes('cookbook'));
+  const craftStage = JSON.parse(runCli('--craft', '--stage', craftPreview.approval));
+  assert.equal(craftStage.status, 'staged');
+
+  // Live DB must remain untouched before openTown
+  const preCheck = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(preCheck.prepare("SELECT 1 FROM sqlite_schema WHERE name='world_entities'").get(), undefined);
+    assert.equal(preCheck.prepare("SELECT 1 FROM sqlite_schema WHERE name='town_environment_config'").get(), undefined);
+  } finally {
+    preCheck.close();
+  }
+
+  // 4) Single atomic openTown landing of all 3 staged approvals
+  api = openTown({
+    file, projectId, worldInstanceId, world: seaside, card, sdk,
+    automatic: false, bodyRule: 2, catalogVersion: ecologyCatalogVersion,
+    entitiesApproval: entPreview.approval,
+    ecologyApproval: ecoPreview.approval,
+    craftApproval: craftPreview.approval,
+    clock: () => hostMs, worldClock: () => worldSec, authorized: () => true,
+  });
+  const stAfter = (await api.handle({ method: 'GET', path: '/town/state' })).body;
+  assert.equal(stAfter.fault, false);
+  assert.equal(stAfter.world.environment?.enabled, true);
+  assert.equal(stAfter.shared.attempts, 0);
+  await api.close();
+
+  // Verify DB state, integrity, FK & CLI applied checks
+  const postCheck = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(postCheck.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    assert.equal(postCheck.prepare('PRAGMA foreign_key_check').get(), undefined);
+    assert.equal(postCheck.prepare('SELECT count(*) n FROM gate_attempt').get().n, 0);
+    assert.equal(postCheck.prepare("SELECT toolCatalogVersion FROM people WHERE personaId='aa'").get().toolCatalogVersion, ecologyCatalogVersion);
+    assert.equal(postCheck.prepare("SELECT defId FROM world_entities WHERE id='cookbook'").get().defId, 'book.seaside_cookbook');
+    assert.equal(postCheck.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='kitchen-stove'").get().affordances, '["cook","discard"]');
+    assert.equal(postCheck.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='tea-kettle'").get().affordances, '["brew","discard"]');
+    assert.equal(postCheck.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='study-shelf'").get().affordances, '["leave_note"]');
+    assert.equal(postCheck.prepare("SELECT affordances FROM entity_fixtures WHERE entityId='square-board'").get().affordances, '["post_note"]');
+  } finally {
+    postCheck.close();
+  }
+
+  assert.deepEqual(JSON.parse(runCli('--entities')), { status: 'applied', approval: entPreview.approval });
+  assert.deepEqual(JSON.parse(runCli('--ecology')), { status: 'applied', approval: ecoPreview.approval });
+  assert.deepEqual(JSON.parse(runCli('--craft')), { status: 'applied', approval: craftPreview.approval });
+});
+
+test('EO-03 · tea-kettle pure water brew -> 温热白开水 (1-input & multi-input, cold warmth, refilled vessel brew)', t => {
+  const startTick = localTick(2026, 6, 1, 10, 0);
+  const f = craftFixture(t, { tick: startTick });
+  const ca = f.ctx('pa', 1);
+
+  f.moveTo(ca, '露台');
+  f.moveTo(ca, '小厨房');
+  // Apply rain so drinking 温热白开水 outdoors on terrace triggers cold/rain warmth recovery
+  f.tx(() => applyWeatherSpan(f.db, {
+    effectId: 'rain-eo03',
+    sourceId: 'seaside-weather-front',
+    kind: 'rain',
+    startAt: startTick - 600,
+    endAt: startTick + 3600,
+    active: true,
+    at: startTick,
+  }));
+
+  // Seed a 1-portion 补给饮用水 via restock()
+  assert.equal(f.act(ca, 'drink', { itemRef: f.obs(ca).items.find(i => i.name === '饮水桶').itemRef }).visible.portions, 95);
+  f.tx(() => assert.deepEqual(f.tw.restock({ requestId: 'r-eo03', version: 1 }), { food: 0, water: 1 }));
+
+  // 1) Single-input 补给饮用水 in 陶土茶壶 -> 温热白开水
+  const o1 = f.obs(ca);
+  const kettle1 = o1.facilities.find(x => x.name === '陶土茶壶');
+  const brewOpt1 = kettle1.affordanceOptions.find(o => o.affordance === 'brew');
+  assert.equal(brewOpt1.minInputs, 1);
+  const supply1 = o1.items.find(i => i.name === '补给饮用水');
+  const warmRes1 = f.act(ca, 'use', { targetRef: kettle1.facilityRef, affordanceRef: brewOpt1.affordanceRef, inputRefs: [supply1.itemRef] });
+  assert.equal(warmRes1.visible.status, 'committed');
+  assert.equal(warmRes1.visible.output.name, '温热白开水');
+  assert.equal(warmRes1.visible.output.kind, 'water');
+  assert.equal(warmRes1.visible.output.quality, 'normal');
+  assert.equal(warmRes1.visible.output.portions, 1);
+  const warmEntity = f.one("SELECT id, defId FROM world_entities WHERE defId='dish.warm_water'");
+  assert.equal(warmEntity.defId, 'dish.warm_water');
+
+  // Drinking 温热白开水 on rainy terrace gives warming effect & raises temperature dimension
+  f.moveTo(ca, '露台');
+  const tempBefore = f.one("SELECT value FROM mat_body_dimensions WHERE personaId='pa' AND kind='temperature'").value;
+  f.setTick(startTick + 30);
+  const drinkWarm = f.act(ca, 'drink', { itemRef: f.obs(ca).inventory.find(i => i.name === '温热白开水').itemRef });
+  assert.equal(drinkWarm.visible.status, 'committed');
+  assert.equal(drinkWarm.visible.warmth, 'warming');
+  const tempAfter = f.one("SELECT value FROM mat_body_dimensions WHERE personaId='pa' AND kind='temperature'").value;
+  assert.ok(tempAfter > tempBefore);
+  f.moveTo(ca, '小厨房');
+
+  // 2) Multi-input pure water [waterBucket, jug] in 陶土茶壶 -> 温热白开水
+  const o2 = f.obs(ca);
+  const kettle2 = o2.facilities.find(x => x.name === '陶土茶壶');
+  const brewOpt2 = kettle2.affordanceOptions.find(o => o.affordance === 'brew');
+  const water2 = o2.items.find(i => i.name === '饮水桶');
+  const jug2 = o2.items.find(i => i.name === '玻璃水壶');
+  const warmRes2 = f.act(ca, 'use', { targetRef: kettle2.facilityRef, affordanceRef: brewOpt2.affordanceRef, inputRefs: [water2.itemRef, jug2.itemRef] });
+  assert.equal(warmRes2.visible.status, 'committed');
+  assert.equal(warmRes2.visible.output.name, '温热白开水');
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='jug'").portions, 1);
+
+  // 3) Drain 玻璃水壶 to 0, refill from 饮水桶, then brew 温热白开水 from refilled 玻璃水壶
+  const o3 = f.obs(ca);
+  const kettle3 = o3.facilities.find(x => x.name === '陶土茶壶');
+  const brewOpt3 = kettle3.affordanceOptions.find(o => o.affordance === 'brew');
+  const jug3 = o3.items.find(i => i.name === '玻璃水壶');
+  assert.equal(f.act(ca, 'use', { targetRef: kettle3.facilityRef, affordanceRef: brewOpt3.affordanceRef, inputRefs: [jug3.itemRef] }).visible.output.name, '温热白开水');
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='jug'").portions, 0);
+
+  const o4 = f.obs(ca);
+  const jug4 = o4.items.find(i => i.name === '玻璃水壶');
+  const water4 = o4.items.find(i => i.name === '饮水桶');
+  assert.equal(f.act(ca, 'use', { targetRef: jug4.itemRef, affordanceRef: jug4.affordanceRef, inputRefs: [water4.itemRef] }).visible.portions, 1);
+
+  const o5 = f.obs(ca);
+  const kettle5 = o5.facilities.find(x => x.name === '陶土茶壶');
+  const brewOpt5 = kettle5.affordanceOptions.find(o => o.affordance === 'brew');
+  const jug5 = o5.items.find(i => i.name === '玻璃水壶');
+  const warmRes5 = f.act(ca, 'use', { targetRef: kettle5.facilityRef, affordanceRef: brewOpt5.affordanceRef, inputRefs: [jug5.itemRef] });
+  assert.equal(warmRes5.visible.status, 'committed');
+  assert.equal(warmRes5.visible.output.name, '温热白开水');
+
+  // 4) Direct evaluateCraft unit checks for pure water vs stove vs no-water kettle
+  assert.equal(evaluateCraft({
+    applianceId: 'tea-kettle', affordance: 'brew',
+    items: [{ id: 'w1', defId: 'water.bucket', name: '饮水桶', availablePortions: 1 }],
+  }).recipeId, 'warm_boiled_water');
+  assert.deepEqual(evaluateCraft({
+    applianceId: 'tea-kettle', affordance: 'brew',
+    items: [{ id: 'a1', defId: 'food.apple_basket', name: '一筐苹果', availablePortions: 1 }],
+  }), { ok: false, reasonCode: 'INCOMPATIBLE' });
+  assert.deepEqual(evaluateCraft({
+    applianceId: 'kitchen-stove', affordance: 'cook',
+    items: [{ id: 'w1', defId: 'water.bucket', name: '饮水桶', availablePortions: 1 }],
+  }), { ok: false, reasonCode: 'INCOMPATIBLE' });
 });

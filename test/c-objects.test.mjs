@@ -315,3 +315,176 @@ test('W01/G10 public map excludes restricted, dark, invalid and unsupported plac
   assert.deepEqual((await kitchen()).sort(),[...world.items,...world.facilities].filter(i=>i.placeId==='kitchen').map(i=>i.name).sort());
   assert.equal(f.requests.length,0);
 });
+
+test('EO-03 · depleted vessels refill from matWater sources (ground, held, depletion, CONTAINER_FULL, dish reject) keeping entity_origins/entity_portions/restock conservation',async t=>{
+  const f=setup(t),p=(await f.add('reader')).people[0];
+  const ask=async fn=>{
+    let answer;await f.say(p.session,'test');
+    f.reply.push(i=>fn(data(i).scene),i=>{answer=result(i);return sdk.assistantText('OK');});
+    assert.equal(await f.pulse(),'completed');assert.ok(answer);return answer;
+  };
+  const find=(scene,name)=>[...scene.items,...scene.inventory].find(i=>i.name===name);
+
+  // Restock creates 补给饮用水 (no entity_origins row) when water < 96
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='water'").portions,96);
+  // Drink 5 portions from 一壶凉水 (study, 6 -> 1) and take it into inventory
+  for (let n=5;n>=1;n--) assert.equal((await ask(s=>tool('drink',{itemRef:find(s,'一壶凉水').itemRef}))).portions,n);
+  assert.equal((await ask(s=>tool('take',{itemRef:find(s,'一壶凉水').itemRef}))).status,'committed');
+  // Move to kitchen and open cupboard
+  assert.equal((await ask(s=>tool('move',{destinationRef:s.destinations.find(d=>d.name==='小厨房').destinationRef}))).status,'committed');
+  assert.equal((await ask(s=>tool('open',{targetRef:find(s,'木柜').itemRef}))).opened,true);
+
+  // Consume 1 portion of 饮水桶 so restock produces a 1-portion 补给饮用水, then restock
+  assert.equal((await ask(s=>tool('drink',{itemRef:find(s,'饮水桶').itemRef}))).portions,95);
+  const restock1=await f.send('restock',{});
+  assert.deepEqual(restock1.restocked,{food:0,water:1});
+  const supplyRow=f.one("SELECT e.id FROM world_entities e LEFT JOIN entity_origins o ON o.entityId=e.id WHERE e.name='补给饮用水' AND o.entityId IS NULL");
+  assert.ok(supplyRow);
+
+  // Deplete 玻璃水壶 (2 -> 0) by pouring into 白杯 and 蓝杯 and drinking both
+  assert.equal((await ask(s=>{const v=find(s,'白杯');return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[find(s,'玻璃水壶').itemRef]});})).portions,1);
+  assert.equal((await ask(s=>tool('drink',{itemRef:find(s,'白杯').itemRef}))).portions,0);
+  assert.equal((await ask(s=>{const v=find(s,'蓝杯');return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[find(s,'玻璃水壶').itemRef]});})).portions,1);
+  assert.equal((await ask(s=>tool('drink',{itemRef:find(s,'蓝杯').itemRef}))).portions,0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='jug'").portions,0);
+
+  // 1) Refill depleted 玻璃水壶 from ground 补给饮用水 (last drop depletes 补给饮用水 & clears it from scene)
+  const fillJug=await ask(s=>{
+    const v=find(s,'玻璃水壶'),src=find(s,'补给饮用水');
+    assert.match(v.affordance,/water source or vessel/);
+    return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[src.itemRef]});
+  });
+  assert.equal(fillJug.status,'committed');
+  assert.equal(fillJug.portion,1);
+  assert.equal(fillJug.portions,1);
+  assert.equal(f.one("SELECT placeId,holderId,parentId FROM world_entities WHERE id=?",supplyRow.id).placeId,null);
+  assert.equal(f.one("SELECT count(*) n FROM entity_origins WHERE entityId=?",supplyRow.id).n,0);
+
+  // restock() accounting remains accurate (95 in 饮水桶 => restocks 1)
+  const restock2=await f.send('restock',{});
+  assert.deepEqual(restock2.restocked,{food:0,water:1});
+
+  // 2) Refill depleted 白杯 from HELD 一壶凉水 (last drop clears 一壶凉水 from hand & scene)
+  const fillCupFromHeld=await ask(s=>{
+    const v=find(s,'白杯'),src=find(s,'一壶凉水');
+    assert.ok(s.inventory.some(i=>i.name==='一壶凉水'));
+    return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[src.itemRef]});
+  });
+  assert.equal(fillCupFromHeld.status,'committed');
+  assert.equal(fillCupFromHeld.portions,1);
+  assert.equal(f.one("SELECT placeId,holderId,parentId FROM world_entities WHERE id='glass'").holderId,null);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='glass'").portions,0);
+
+  // 3) Full vessel (白杯 capacity=1, portions=1) rejects refill with CONTAINER_FULL without wasting source water
+  const fullReject=await ask(s=>{
+    const v=find(s,'白杯'),src=find(s,'饮水桶');
+    return tool('use',{targetRef:v.itemRef,affordanceRef:'stale-or-fill',inputRefs:[src.itemRef]});
+  });
+  assert.deepEqual(fullReject,{status:'rejected',reasonCode:'CONTAINER_FULL'});
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='water'").portions,95);
+
+  // 4) Refill 玻璃水壶 from ground 饮水桶, pour to 蓝杯, and drink both 白杯 and 蓝杯
+  const fillJugBucket=await ask(s=>{
+    const v=find(s,'玻璃水壶'),src=find(s,'饮水桶');
+    return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[src.itemRef]});
+  });
+  assert.equal(fillJugBucket.status,'committed');
+  assert.equal(fillJugBucket.portions,2);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='water'").portions,94);
+  assert.equal((await ask(s=>{
+    const v=find(s,'蓝杯');
+    return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[find(s,'玻璃水壶').itemRef]});
+  })).portions,1);
+  assert.equal((await ask(s=>tool('drink',{itemRef:find(s,'蓝杯').itemRef}))).portions,0);
+  assert.equal((await ask(s=>tool('drink',{itemRef:find(s,'白杯').itemRef}))).portions,0);
+
+  // 5) Flavored/quality dish.* water (e.g. 热薄荷茶 / 温热白开水) is rejected with INCOMPATIBLE
+  f.db.exec(`
+    INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+    VALUES('tea-dish','dish.hot_mint_tea','热薄荷茶',1,0,NULL,'[]','kitchen',NULL,NULL,'{}',1);
+    INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags,recovery,quality,flavor,sensation,temperatureDelta)
+    VALUES('tea-dish','water',1,2,2,'["dish","prepared","beverage","non_cookable"]',1500,'fine','["cool_mint"]','温热',240);
+    INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions)
+    VALUES('tea-dish','env:craft:tea-dish',1,1000,'d1',2);
+  `);
+  const dishReject=await ask(s=>{
+    const v=find(s,'白杯'),src=find(s,'热薄荷茶');
+    return tool('use',{targetRef:v.itemRef,affordanceRef:v.affordanceRef,inputRefs:[src.itemRef]});
+  });
+  assert.deepEqual(dishReject,{status:'rejected',reasonCode:'INCOMPATIBLE'});
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='tea-dish'").portions,2);
+
+  // 6) Verify entity_origins.initialPortions === remaining + spent & supported() keeps all vessels visible
+  const originRows=f.db.prepare(`SELECT o.entityId,o.initialPortions,count(p.vesselId) remaining,count(p.consumedBy) spent
+    FROM entity_origins o LEFT JOIN entity_portions p ON p.batch=o.entityId
+    WHERE o.entityId IN ('jug','cup-white','cup-blue') GROUP BY o.entityId ORDER BY o.entityId`).all();
+  assert.equal(originRows.length,3);
+  for (const r of originRows) assert.equal(r.initialPortions,r.remaining+r.spent);
+  const stateItems=(await f.state()).world.items.filter(i=>i.placeId==='kitchen');
+  assert.equal(stateItems.find(i=>i.id==='jug')?.portions,1);
+  assert.equal(stateItems.find(i=>i.id==='cup-white')?.portions,0);
+  assert.equal((await ask(s=>{const b=find(s,'蓝杯');assert.equal(b.portions,0);return tool('observe',{});})).items.some(i=>i.name==='玻璃水壶'),true);
+});
+
+test('EO-03 · matWater inside open container refills outside & co-located vessels, increments ancestor revision once, clears locks, and rolls back on ancestor occupancy',t=>{
+  const custom=structuredClone(seed);
+  custom.items=[{id:'bucket',placeId:'desk',name:'水桶',kind:'water',portions:3}];
+  custom.objects=[
+    {rule:1,shape:'vessel',placeId:'desk',name:'壶',id:'jug',capacity:3,water:0},
+    {rule:1,shape:'vessel',inside:'storage',name:'杯',id:'cup',capacity:1,water:0},
+    {rule:1,shape:'vessel',placeId:'desk',name:'小杯',id:'small',capacity:1,water:0},
+    {rule:1,shape:'storage',placeId:'desk',name:'柜',id:'storage',capacity:4,opened:true},
+  ];
+  const f=fixture(t,custom),{c}=f;
+  // Move 水桶 into opened 柜
+  committed(f.call('take',{itemRef:f.items()['水桶'].itemRef}));
+  committed(f.call('put',{itemRef:f.items()['水桶'].itemRef,destinationRef:f.items()['柜'].destinationRef}));
+
+  const revBefore1=f.one("SELECT revision FROM world_entities WHERE id='storage'").revision;
+  // 1) Refill outside 小杯 from 水桶 inside 柜
+  const outRes=f.world.dispatch(c,f.pour(c,'小杯','水桶'));
+  committed(outRes);
+  assert.equal(outRes.visible.portions,1);
+  assert.equal(f.one("SELECT revision FROM world_entities WHERE id='storage'").revision,revBefore1+1);
+  assert.equal(f.one("SELECT count(*) n FROM entity_transient_occupancy").n,0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='bucket'").portions,2);
+
+  // 2) Refill co-located 杯 (also inside 柜) from 水桶 (inside 柜); 柜 revision increments once (not twice)
+  const revBefore2=f.one("SELECT revision FROM world_entities WHERE id='storage'").revision;
+  const inRes=f.world.dispatch(c,f.pour(c,'杯','水桶'));
+  committed(inRes);
+  assert.equal(inRes.visible.portions,1);
+  assert.equal(f.one("SELECT revision FROM world_entities WHERE id='storage'").revision,revBefore2+1);
+  assert.equal(f.one("SELECT count(*) n FROM entity_transient_occupancy").n,0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='bucket'").portions,1);
+
+  // Conservation check on entity_origins / entity_portions
+  for (const r of f.db.prepare(`SELECT o.entityId,o.initialPortions,count(p.vesselId) remaining,count(p.consumedBy) spent
+    FROM entity_origins o LEFT JOIN entity_portions p ON p.batch=o.entityId
+    WHERE o.entityId IN ('small','cup') GROUP BY o.entityId`).all()) {
+    assert.equal(r.initialPortions,r.remaining+r.spent);
+  }
+
+  // 3) Unexpired occupancy on ancestor container 柜 intercepts refill without partial water deduction
+  const staleCmd=f.pour(c,'壶','水桶');
+  f.db.exec("INSERT INTO entity_transient_occupancy VALUES('storage','other','busy',5000)");
+  rejected(f.world.dispatch(c,staleCmd));
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='bucket'").portions,1);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='jug'").portions,0);
+  f.db.exec("DELETE FROM entity_transient_occupancy WHERE receiptId='busy'");
+
+  // 4) Commit-time OBJECT_FENCE on ancestor container 柜 after consumeWaterPortion rolls back water atomically
+  const snap=()=>['world_entities','entity_consumables','entity_origins','entity_portions','entity_transient_occupancy','world_calls','world_effects','facts']
+    .map(k=>f.db.prepare('SELECT * FROM '+k+' ORDER BY rowid').all());
+  const raceCmd=f.pour(c,'壶','水桶');
+  const before=snap();
+  f.db.exec(`CREATE TRIGGER race_storage AFTER UPDATE OF revision ON world_entities WHEN NEW.id='bucket' BEGIN
+    INSERT INTO entity_transient_occupancy VALUES('storage','other','race',5000);
+  END`);
+  assert.throws(()=>f.world.dispatch(c,raceCmd),/OBJECT_FENCE/);
+  assert.deepEqual(snap(),before);
+  f.db.exec('DROP TRIGGER race_storage');
+  committed(f.world.dispatch(c,raceCmd));
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='jug'").portions,1);
+  assert.equal(f.one("SELECT count(*) n FROM world_entities WHERE id='bucket' AND placeId IS NULL AND holderId IS NULL AND parentId IS NULL").n,1);
+});

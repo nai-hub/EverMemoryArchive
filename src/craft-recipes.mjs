@@ -308,6 +308,32 @@ const RECIPES = Object.freeze([
     },
   },
   {
+    priority: 260,
+    tier: 'category',
+    id: 'warm_boiled_water',
+    defId: 'dish.warm_water',
+    name: '温热白开水',
+    appliances: ['tea-kettle'],
+    affordances: ['brew'],
+    formula: {
+      rule: 'subset_tags',
+      requireAll: ['water'],
+      allowedTags: ['water', 'liquid', 'potable'],
+      minInputs: 1,
+      maxInputs: 3,
+    },
+    output: {
+      kind: 'water',
+      portions: 1,
+      recovery: 1200,
+      temperatureDelta: 160,
+      quality: 'normal',
+      flavor: JSON.stringify(['clean', 'warm', 'mild']),
+      sensation: '温度刚刚好的清澈白开水，喝下去喉咙和胃里都很舒坦。',
+      feedback: '茶壶里冒出细密的热气，烧好了一壶温热白开水。',
+    },
+  },
+  {
     priority: 999,
     tier: 'dubious',
     id: 'dubious_mishmash',
@@ -401,12 +427,13 @@ export function evaluateCraft({ applianceId, applianceDefId, affordance, items }
   }
 
   const allTags = new Set(mats.flatMap(m => m.tags));
-  if (appliance === 'tea-kettle') {
-    const hasWater = mats.some(m => m.tags.includes('water'));
-    const hasNonWater = mats.some(m => !m.tags.includes('water'));
-    if (!hasWater || !hasNonWater) {
-      return { ok: false, reasonCode: 'INCOMPATIBLE' };
-    }
+  const hasWater = mats.some(m => m.tags.includes('water'));
+  const hasNonWater = mats.some(m => !m.tags.includes('water'));
+  if (appliance === 'tea-kettle' && !hasWater) {
+    return { ok: false, reasonCode: 'INCOMPATIBLE' };
+  }
+  if (appliance === 'kitchen-stove' && hasWater && !hasNonWater) {
+    return { ok: false, reasonCode: 'INCOMPATIBLE' };
   }
 
   const uniqueMap = new Map();

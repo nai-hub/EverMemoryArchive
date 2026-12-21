@@ -1216,7 +1216,7 @@ export function objectRules(db, clock, body, limit) {
           affordanceOptions = affordances.map(aff => ({
             affordance: aff,
             affordanceRef: s.ref(aff, facilityRef),
-            ...(aff === 'cook' ? { minInputs: 1, maxInputs: 3 } : aff === 'brew' ? { minInputs: 2, maxInputs: 3 } : { minInputs: 1, maxInputs: 1 }),
+            ...((aff === 'cook' || aff === 'brew') ? { minInputs: 1, maxInputs: 3 } : { minInputs: 1, maxInputs: 1 }),
           }));
           affordance = affordanceOptions[0].affordance;
           affordanceRef = affordanceOptions[0].affordanceRef;
@@ -1355,7 +1355,7 @@ export function objectRules(db, clock, body, limit) {
         if (info.portions) uses.push('drink');
         if (grants.has('use') && info.portions < info.capacity) {
           uses.push('use');
-          info.affordance = 'fill one portion of water from input vessel';
+          info.affordance = 'fill one portion of water from input water source or vessel';
           info.affordanceRef = s.ref('fill', itemRef);
         }
       }
@@ -1598,11 +1598,20 @@ export function objectRules(db, clock, body, limit) {
         if (o.info.affordanceRef !== args.affordanceRef) return { rejected: 'INCOMPATIBLE' };
         const input = list.find(i => i.itemRef === args.inputRefs[0]);
         if (!input) return null;
-        if (!input.isVessel || input.id === o.id) return { rejected: 'INCOMPATIBLE' };
-        if (!input.info.portions) return { rejected: 'INSUFFICIENT_QUANTITY' };
-        other = input;
+        if (input.busy) return { rejected: 'TARGET_OCCUPIED' };
+        if (!usable(input, who)) return null;
+        if (input.isVessel) {
+          if (input.id === o.id) return { rejected: 'INCOMPATIBLE' };
+          if (!input.info.portions) return { rejected: 'INSUFFICIENT_QUANTITY' };
+          other = input;
+        } else {
+          const c = get('SELECT portions,kind,quality FROM entity_consumables WHERE entityId=? AND rule=1', input.id);
+          if (!c || c.kind !== 'water' || c.quality != null) return { rejected: 'INCOMPATIBLE' };
+          if (c.portions <= 0) return { rejected: 'INSUFFICIENT_QUANTITY' };
+          other = { ...input, matWater: true, portions: c.portions };
+        }
       }
-      if (name === 'use' || name === 'drink') {
+      if ((name === 'use' && !other?.matWater) || name === 'drink') {
         const src = other ?? o;
         const unit = get('SELECT batch FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', src.id);
         const source = unit && get(`SELECT e.rule,o.sourceEvent,o.initialPortions,e.defId FROM world_entities e
@@ -1966,7 +1975,18 @@ export function objectRules(db, clock, body, limit) {
     }
 
     const { o, other } = target;
-    const involved = new Map([...o.chain, ...(other?.chain ?? [])].map(v => [v.id, v]));
+    const involved = new Map([
+      ...o.chain,
+      ...(other ? (other.matWater ? other.chain.slice(1) : other.chain) : []),
+    ].map(v => [v.id, v]));
+    // Consume matWater before locking involved ancestor containers so body.reachableEntity()
+    // does not self-block on entity_transient_occupancy; any subsequent lockChain failure rolls back atomically.
+    let matWaterChange;
+    if (name === 'use' && other?.matWater) {
+      if (!body?.consumeWaterPortion) throw Error('NOT_AVAILABLE');
+      if (units(o.id) >= o.capacity) throw Error('RESOURCE_FENCE');
+      matWaterChange = body.consumeWaterPortion(c, other.id, clock());
+    }
     const lockChain = o.isObject || other != null;
     if (lockChain) {
       for (const row of involved.values()) {
@@ -1994,25 +2014,38 @@ export function objectRules(db, clock, body, limit) {
       ensure(run('UPDATE entity_containers SET opened=? WHERE entityId=? AND opened=?', +(name === 'open'), o.id, o.opened));
       visible.opened = name === 'open';
     } else if (name === 'use' || name === 'drink') {
-      const source = other ?? o;
-      const unit = get('SELECT batch,ordinal,revision FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', source.id);
-      if (!unit || (other && units(o.id) >= o.capacity)) throw Error('RESOURCE_FENCE');
-      ensure(run(`UPDATE entity_portions SET vesselId=?,consumedBy=?,revision=revision+1
-        WHERE batch=? AND ordinal=? AND revision=? AND vesselId=? AND consumedBy IS NULL`,
-        other ? o.id : null, other ? null : receiptId, unit.batch, unit.ordinal, unit.revision, source.id));
-      ensure(run('UPDATE entity_consumables SET portions=portions-1 WHERE entityId=? AND portions>0', source.id));
-      if (other) ensure(run('UPDATE entity_consumables SET portions=portions+1 WHERE entityId=? AND portions<total', o.id));
-      changes.water = { ...unit, from: source.id, to: other ? o.id : null, unit: 'portion' };
-      visible.portion = 1;
-      visible.portions = units(o.id);
-      if (!other) {
-        const result = body.drinkPortion(c, clock());
-        visible.body = result.body;
-        changes.body = result.effect;
+      if (other?.matWater) {
+        const waterChange = matWaterChange;
+        ensure(run('UPDATE entity_origins SET initialPortions=initialPortions+1 WHERE entityId=? AND rule=?', o.id, RULE));
+        const origin = get('SELECT initialPortions FROM entity_origins WHERE entityId=? AND rule=?', o.id, RULE);
+        if (!origin) throw Error('RESOURCE_FENCE');
+        const newOrdinal = origin.initialPortions;
+        ensure(run('INSERT INTO entity_portions(batch,ordinal,vesselId,consumedBy,revision) VALUES(?,?,?,NULL,1)', o.id, newOrdinal, o.id));
+        ensure(run('UPDATE entity_consumables SET portions=portions+1 WHERE entityId=? AND portions<total', o.id));
+        changes.water = { ...waterChange, batch: o.id, ordinal: newOrdinal, to: o.id, unit: 'portion' };
+        visible.portion = 1;
+        visible.portions = units(o.id);
+      } else {
+        const source = other ?? o;
+        const unit = get('SELECT batch,ordinal,revision FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', source.id);
+        if (!unit || (other && units(o.id) >= o.capacity)) throw Error('RESOURCE_FENCE');
+        ensure(run(`UPDATE entity_portions SET vesselId=?,consumedBy=?,revision=revision+1
+          WHERE batch=? AND ordinal=? AND revision=? AND vesselId=? AND consumedBy IS NULL`,
+          other ? o.id : null, other ? null : receiptId, unit.batch, unit.ordinal, unit.revision, source.id));
+        ensure(run('UPDATE entity_consumables SET portions=portions-1 WHERE entityId=? AND portions>0', source.id));
+        if (other) ensure(run('UPDATE entity_consumables SET portions=portions+1 WHERE entityId=? AND portions<total', o.id));
+        changes.water = { ...unit, from: source.id, to: other ? o.id : null, unit: 'portion' };
+        visible.portion = 1;
+        visible.portions = units(o.id);
+        if (!other) {
+          const result = body.drinkPortion(c, clock());
+          visible.body = result.body;
+          changes.body = result.effect;
+        }
       }
     } else throw Error('INVALID_OPERATION');
 
-    changes.versions = [];
+    changes.versions = other?.matWater ? [[other.id, other.revision, other.revision + 1]] : [];
     for (const row of involved.values()) {
       ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=? AND rule=?', row.id, row.revision, RULE));
       changes.versions.push([row.id, row.revision, row.revision + 1]);

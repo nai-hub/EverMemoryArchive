@@ -311,13 +311,14 @@ const RAW_DEFS = [
     defaultTags: ['glass', 'bottle', 'loot', 'non_cookable'],
   },
 
-  // 13 Seaside Cooking Synthesis outputs
+  // 14 Seaside Cooking Synthesis outputs
   dishDef('dish.hot_mint_tea', '热薄荷茶', 'water', 1),
   dishDef('dish.seafood_grilled_riceball', '海鲜烤饭团', 'food', 1),
   dishDef('dish.baked_apple', '香甜烤苹果', 'food', 1),
   dishDef('dish.fruit_herb_tea', '花果草本热茶', 'water', 1),
   dishDef('dish.warm_fruit_tea', '温热果茶', 'water', 1),
   dishDef('dish.herbal_infusion', '清香草本热饮', 'water', 1),
+  dishDef('dish.warm_water', '温热白开水', 'water', 1),
   dishDef('dish.simmered_fruit', '慢炖水果拼盘', 'food', 1),
   dishDef('dish.seafood_dish', '海味小炒', 'food', 1),
   dishDef('dish.fruit_baked_pastry', '果香烘烤点心', 'food', 1),
