@@ -803,15 +803,26 @@ export function seedCraftResources(db, { facilities = [], items = [], at, limit 
   }
 }
 
-export function buildObject(db, { id: objId, defId: givenDefId, name, placeId, shape, capacity = 0, transparent = false, fixed = false, at, source = 'I11', limit = 64 }) {
+export function buildObject(db, { id: objId, defId: givenDefId, name, placeId, parentId = null, shape, capacity = 0, transparent = false, fixed = false, at, source = 'I11', limit = 64 }) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
-  if (floorCount(db, placeId) >= limit) throw Error('NOT_AVAILABLE');
+  if (parentId != null) {
+    valid(!fixed && placeId == null);
+    const parent = db.prepare(`SELECT e.id,e.rule,e.owner,e.users,ec.capacity,ec.acceptTags
+      FROM world_entities e JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id=?`).get(parentId);
+    valid(!!parent && parent.rule === 1 && parent.owner === null && parent.users === '[]' &&
+      !(parent.capacity === 0 && parent.acceptTags === '[]') && parent.capacity > 0);
+    if (db.prepare('SELECT count(*) n FROM world_entities WHERE parentId=?').get(parentId).n >= parent.capacity) {
+      throw Error('CONTAINER_FULL');
+    }
+  } else {
+    if (floorCount(db, placeId) >= limit) throw Error('NOT_AVAILABLE');
+  }
   const bin = shape === 'vessel' || shape === 'storage';
   valid(id(objId) && ['panel', 'storage', 'vessel', 'solid'].includes(shape) && (bin ? capacity > 0 && capacity <= 64 : capacity === 0));
   const defId = resolveDefId({ defId: givenDefId, shape, name });
   ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
-    VALUES(?,?,?,1,?,NULL,'[]',?,NULL,NULL,'{}',1)`).run(objId, defId, name, +fixed, placeId));
+    VALUES(?,?,?,1,?,NULL,'[]',?,NULL,?,'{}',1)`).run(objId, defId, name, +fixed, placeId ?? null, parentId ?? null));
   if (shape === 'panel' || shape === 'storage') {
     ensure(db.prepare('INSERT INTO entity_containers(entityId,capacity,opened,transparent,acceptTags) VALUES(?,?,0,?,?)')
       .run(objId, capacity, +!!(transparent && shape === 'panel'), shape === 'panel' ? '[]' : null));
@@ -821,6 +832,67 @@ export function buildObject(db, { id: objId, defId: givenDefId, name, placeId, s
   }
   ensure(db.prepare('INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,?,?,?,0)')
     .run(objId, digest([source, objId, RULE]), RULE, at, digest({ id: objId, name, shape, placeId, capacity, transparent, source })));
+}
+
+
+export function reviseReadableEntity(db, { entityId, mode, pages }) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  ensureEntityTables(db);
+  const book = db.prepare(`SELECT e.id,e.defId,e.name,e.rule,e.owner,e.users,e.placeId,e.holderId,e.parentId,e.revision,
+      rd.rule AS readableRule,rd.total,rd.contentRevision
+    FROM world_entities e JOIN entity_readables rd ON rd.entityId=e.id
+    WHERE e.id=?`).get(entityId);
+  if (!book || book.rule !== 1 || book.readableRule !== 1 || book.owner !== null || book.users !== '[]') {
+    throw Error('NOT_AVAILABLE');
+  }
+  const oldRev = book.contentRevision;
+  const oldPages = db.prepare('SELECT body FROM mat_pages WHERE itemId=? AND contentRevision=? ORDER BY page ASC')
+    .all(entityId, oldRev).map(r => r.body);
+  if (oldPages.length !== book.total) throw Error('NEEDS_ATTENTION');
+  const finalPages = mode === 'append' ? [...oldPages, ...pages] : [...pages];
+  if (finalPages.length < 1 || finalPages.length > 50) throw Error('INVALID_ARGUMENT');
+  const newRev = oldRev + 1;
+  const newEntityRevision = book.revision + 1;
+
+  ensure(db.prepare('UPDATE world_entities SET revision=? WHERE id=? AND revision=? AND rule=1')
+    .run(newEntityRevision, entityId, book.revision));
+  ensure(db.prepare('UPDATE entity_readables SET total=?,contentRevision=? WHERE entityId=? AND contentRevision=? AND rule=1')
+    .run(finalPages.length, newRev, entityId, oldRev));
+  const insertPage = db.prepare('INSERT INTO mat_pages(itemId,contentRevision,page,body,checksum) VALUES(?,?,?,?,?)');
+  for (let i = 0; i < finalPages.length; i++) {
+    insertPage.run(entityId, newRev, i + 1, finalPages[i], digest(finalPages[i]));
+  }
+
+  const openReads = db.prepare(`SELECT activityId,status FROM mat_activities
+    WHERE itemId=? AND action='read' AND status IN ('active','paused')`).all(entityId);
+  for (const act of openReads) {
+    if (act.status === 'active') {
+      db.prepare('DELETE FROM entity_occupancy WHERE activityId=?').run(act.activityId);
+    }
+  }
+  if (mode === 'append') {
+    db.prepare(`UPDATE mat_activities SET status='paused',stage='paused',
+        reasonCode=coalesce(reasonCode,'REVISED'),contentRevision=?,total=?,itemRevision=?,
+        due=NULL,lease=NULL,untilMs=0,revision=revision+1
+      WHERE itemId=? AND action='read' AND status IN ('active','paused')`)
+      .run(newRev, finalPages.length, newEntityRevision, entityId);
+    db.prepare('UPDATE mat_cursors SET contentRevision=? WHERE itemId=?').run(newRev, entityId);
+  } else {
+    db.prepare(`UPDATE mat_activities SET status='cancelled',stage='cancelled',
+        reasonCode='REVISED',due=NULL,lease=NULL,untilMs=0,revision=revision+1
+      WHERE itemId=? AND action='read' AND status IN ('active','paused')`)
+      .run(entityId);
+    db.prepare('UPDATE mat_cursors SET contentRevision=?,progress=0 WHERE itemId=?').run(newRev, entityId);
+  }
+
+  return {
+    id: entityId,
+    name: book.name,
+    fromContentRevision: oldRev,
+    toContentRevision: newRev,
+    pageCount: finalPages.length,
+    pages: finalPages,
+  };
 }
 
 function shapeOfEntity(row) {
@@ -1110,6 +1182,14 @@ export function objectRules(db, clock, body, limit) {
       } catch { /* ignore malformed */ }
     }
     return base;
+  };
+  const craftTagsOf = o => {
+    const tags = tagsOf(o);
+    if ((o.defId === 'ingredient.custom' || o.defId === 'food.custom') &&
+        tags.some(t => !['edible', 'ingredient', 'food'].includes(t))) {
+      return tags.filter(t => t !== 'ingredient' && t !== 'food');
+    }
+    return tags;
   };
   const acceptsItem = (container, item) => {
     if (container.acceptTags === null || container.acceptTags === undefined) return true;
@@ -1532,7 +1612,7 @@ export function objectRules(db, clock, body, limit) {
             }
             resolvedInputs.push({
               ...targetItem,
-              tags: tagsOf(targetItem),
+              tags: craftTagsOf(targetItem),
               availablePortions,
             });
           }

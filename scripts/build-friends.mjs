@@ -17,7 +17,7 @@ const engine=[
 const assets=[
   'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json','lib/local.mjs','lib/service.mjs',
   'ui/town-glyphs.png','ui/town-scene.png','ui/town-overworld.webp','ui/town-sources.txt',
-  'ui/town.html','ui/town.js','ui/town.css','ui/town-garden.svg','ui/town-sea.svg','ui/icon.svg',
+  'ui/town.html','ui/town.js','ui/town.css','ui/town-garden.svg','ui/town-sea.svg','ui/icon.svg','ui/icon.webp',
 ];
 const companion={
   'qqbot.mjs':'83da858e710fa05603a3f0ca3c41a0e8375c135ff0e7342b3b1cdca28b8d1069',
@@ -105,13 +105,13 @@ try {
     hashes[name]=sha256(data);
   }
   include('package.json',read(repo,'plugin/package.json'));
-  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v061/')}`,read(repo,`plugin/${workbench}/${name}`));
+  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v062/')}`,read(repo,`plugin/${workbench}/${name}`));
   include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
-  for (const name of engine) include(`${workbench}/lib-v061/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
+  for (const name of engine) include(`${workbench}/lib-v062/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
   for (const [name,digest] of Object.entries(companion)) {
     const data=read(repo,`vendor/companion/${name}`);
     assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);
-    include(`${workbench}/lib-v061/vendor/companion/${name}`,data);
+    include(`${workbench}/lib-v062/vendor/companion/${name}`,data);
   }
 
   // Only the compiler sees node_modules. Only its interface manifest ships.
@@ -123,7 +123,7 @@ try {
   include('ifaces.json',read(compiler,'ifaces.json'));
   const wk=join(bundle,workbench);
   run(['--check',join(wk,'ui/town.js')]);
-  run(['--input-type=module','-e',"await import('./lib-v061/engine/town-bilibili.mjs')"],wk);
+  run(['--input-type=module','-e',"await import('./lib-v062/engine/town-bilibili.mjs')"],wk);
   write(tmp,'check-friends.mjs',read(repo,'scripts/check-friends.mjs'));
   run(['--allow-worker',join(tmp,'check-friends.mjs'),lib,bundle]);
 

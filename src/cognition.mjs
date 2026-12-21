@@ -2717,8 +2717,11 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
 
   function emerge(c, stimuliText = '', opts = {}) {
     const emptyPersonaCognitions = () => ({ aliases: [], preferencesAndTraits: [], relationships: [], wishes: [], facts: [] });
+    const includeLegacy = opts.bionicMemory !== true;
     if (!readable(c, 'context')) {
-      return { selfCognitions: [], personaCognitions: emptyPersonaCognitions(), workingMemory: [], relevantMemories: [], recentLife: [] };
+      return includeLegacy
+        ? { selfCognitions: [], personaCognitions: emptyPersonaCognitions(), workingMemory: [], relevantMemories: [], recentLife: [] }
+        : { personaCognitions: emptyPersonaCognitions(), workingMemory: [], relevantMemories: [] };
     }
     const pub = isPublicContext(c, opts);
     const tokens = tokenizeStimuli(stimuliText);
@@ -2774,14 +2777,17 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         .slice(0, 4)
         .map(toCognitionItem);
 
-      const selfCognitions = [];
-      const seenCogIds = new Set();
-      for (const item of [...aliases, ...preferencesAndTraits, ...relationships, ...wishes, ...facts]) {
-        if (seenCogIds.has(item.cognitionId)) continue;
-        seenCogIds.add(item.cognitionId);
-        selfCognitions.push(item);
-      }
       const personaCognitions = { aliases, preferencesAndTraits, relationships, wishes, facts };
+      let selfCognitions;
+      if (includeLegacy) {
+        selfCognitions = [];
+        const seenCogIds = new Set();
+        for (const item of [...aliases, ...preferencesAndTraits, ...relationships, ...wishes, ...facts]) {
+          if (seenCogIds.has(item.cognitionId)) continue;
+          seenCogIds.add(item.cognitionId);
+          selfCognitions.push(item);
+        }
+      }
 
       const relevantHits = [];
       const currentKey = session(c);
@@ -2945,17 +2951,17 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const reinforceIds = finalRelevant.filter(h => h.kind === 'history' && h.eventId).map(h => h.eventId);
       reinforceEvents(c.personaId, reinforceIds, 'emerge');
 
-      const recentLife = readScope(c, '', '', 'emerge', true, {
-        window: policy.emerge,
-        limit: policy.emerge,
-      });
-
       const result = {
-        selfCognitions,
+        ...(includeLegacy && { selfCognitions }),
         personaCognitions,
         workingMemory,
         relevantMemories: finalRelevant.map(h => h.fragment),
-        recentLife,
+        ...(includeLegacy && {
+          recentLife: readScope(c, '', '', 'emerge', true, {
+            window: policy.emerge,
+            limit: policy.emerge,
+          }),
+        }),
       };
       if (opts.isInitiative === true) {
         const unreadTargets = new Set();

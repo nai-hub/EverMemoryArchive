@@ -805,12 +805,14 @@ test('Prefix Caching: static rules precede profile, turnNotice sits at end of so
   assert.ok(sdk.groupHistoryToUniMessages(reqsA[1].messages).length > 1);
   assert.deepEqual(
     Object.keys(snap0),
-    ['memoryCues', 'plan', 'prior', 'identity', 'chatInbox', 'memories', 'life', 'scene', 'localTime', 'turnNotice'],
+    ['memoryCues', 'plan', 'prior', 'identity', 'chatInbox', 'life', 'scene', 'localTime', 'turnNotice'],
   );
   assert.deepEqual(
     Object.keys(snap0.memoryCues),
-    ['personaCognitions', 'selfCognitions', 'personalDrivers', 'workingMemory', 'relevantMemories'],
+    ['personaCognitions', 'personalDrivers', 'workingMemory', 'relevantMemories'],
   );
+  assert.equal(Object.hasOwn(snap0, 'memories'), false);
+  assert.equal(Object.hasOwn(snap0.memoryCues, 'selfCognitions'), false);
 
   // finalOnly safety gate: tools=[] on round 2 & FINAL_TOOL_REQUEST interception if tool_call is emitted
   assert.ok(reqsA[0].tools.length > 0);

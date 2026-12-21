@@ -49,7 +49,7 @@ export function avatar(url) {
   return false;
 }
 
-export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCallLimits,catalogVersion=lifeCatalogVersion,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel],onJoin}) {
+export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCallLimits,catalogVersion=lifeCatalogVersion,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel],onJoin,initialNextAt}) {
   requireThat([lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion));
   db.exec(`CREATE TABLE IF NOT EXISTS town_people(
     id TEXT PRIMARY KEY REFERENCES people, name TEXT NOT NULL, address TEXT NOT NULL,avatar TEXT NOT NULL,
@@ -90,6 +90,10 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
   function deferIdle(id,previous,next) {
     requireThat(write('UPDATE town_people SET nextAt=? WHERE id=? AND nextAt=?',next,id,previous).changes===1,'STALE_VERSION');
   }
+  function pushNextAt(id,floorNextAt) {
+    if (!Number.isSafeInteger(floorNextAt)) return;
+    write('UPDATE town_people SET nextAt=max(nextAt,?) WHERE id=?',floorNextAt,id);
+  }
   function train({id,corpus}) {
     requireThat(validId(id));
     requireThat(!person(id),'CONFLICT');
@@ -124,8 +128,11 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       const profile=[name,b.profile,draft?.style].filter(Boolean).join('\n');
       core.register({personaId:id,profile,tools:[bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion)?bionicTownTools:[sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion)?sceneTownTools:tools,catalogVersion});
       geography.join(id);
+      const t0=now();
+      const firstNextAt=Number.isSafeInteger(b.initialNextAt)?b.initialNextAt
+        :typeof initialNextAt==='function'?initialNextAt(id,t0):t0+1800000;
       write(`INSERT INTO town_people(id,name,address,avatar,trainingSource,session,nextAt) VALUES(?,?,?,?,?,?,?)`,
-        id,name,address,b.avatar,draft?.source??null,randomUUID(),now()+1800000);
+        id,name,address,b.avatar,draft?.source??null,randomUUID(),firstNextAt);
       // Lock the approved input, not a reference to a mutable installed card.
       const initial={name,profile:b.profile};
       const source=template ? (template.source==='内置'?'bundled':'plugin') : 'owner';
@@ -166,5 +173,5 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
     if (!observeOnly) Object.assign(settings,budgets.fields(p),{budget:budget/1e6,leisure:leisure/1e6,limit});
     return {id,name,address,avatar,session,sessions,baseline,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings,usage};
   }
-  return {expireTraining,deferIdle,models,person,must,train,training,session,save,configure,budgets,admit:budgets.admit,view};
+  return {expireTraining,deferIdle,pushNextAt,models,person,must,train,training,session,save,configure,budgets,admit:budgets.admit,view};
 }

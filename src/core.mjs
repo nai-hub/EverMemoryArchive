@@ -424,16 +424,6 @@ export function openCore(options) {
       }));
     }
 
-    function memoryEventKey(m) {
-      if (!m || typeof m !== 'object') return '';
-      if (m.eventId) return String(m.eventId);
-      return `${m.source ?? ''}:${m.occurredAt ?? ''}:${JSON.stringify(m.description ?? null)}`;
-    }
-    function dedupeMemoriesByWorkingMemory(memories, workingMemory) {
-      if (!Array.isArray(memories) || !Array.isArray(workingMemory) || !workingMemory.length) return memories;
-      const wmKeys = new Set(workingMemory.map(memoryEventKey).filter(Boolean));
-      return memories.filter(m => !wmKeys.has(memoryEventKey(m)));
-    }
     function context(c, channel) {
       return tx(() => {
         if (!actors.authorize(c)) throw Error('FORBIDDEN');
@@ -441,7 +431,7 @@ export function openCore(options) {
         const policy=currentPolicy(p);
         if(!policy) throw Error('CAPABILITY_UNAVAILABLE');
         const isEcologyV6 = c.ecologyV6 === true || policy.catalogVersion === ecologyCatalogVersion;
-        const isBionicMemory = c.bionicMemory === true || isEcologyV6 || policy.catalogVersion === bionicCatalogVersion;
+        const isBionicMemory = c.bionicMemory === true || isEcologyV6 || policy.catalogVersion === bionicCatalogVersion || channel?.bionicMemory === true;
         const isChatV4 = c.chatV4 === true || isBionicMemory || policy.catalogVersion === chatCatalogVersion;
         const isLifeV3 = c.lifeV3 === true || isChatV4 || policy.catalogVersion === sceneCatalogVersion;
         const isLifeV2 = c.lifeV2 === true || isLifeV3 || policy.catalogVersion === lifeCatalogVersion;
@@ -453,8 +443,8 @@ export function openCore(options) {
         const pub = isPublicRoomCtx(ctx, channel);
         // The owner's private conversation can draw on the actor's own physical
         // experiences. Never merge other letters, intentions or inner accounts.
-        const rawMemories=memory.context(ctx);
-        if (options.personalInChat && ctx.sessionId && !ctx.parentTaskRef && (!pub || isChatV4)) {
+        const rawMemories = isBionicMemory ? [] : memory.context(ctx);
+        if (!isBionicMemory && options.personalInChat && ctx.sessionId && !ctx.parentTaskRef && (!pub || isChatV4)) {
           const {sessionId,bindingVersion,...personal}=ctx;
           rawMemories.push(...memory.context(personal).filter(m=>['activity','action','direct'].includes(m.category)));
         }
@@ -493,10 +483,9 @@ export function openCore(options) {
           presentActors: scene.actors?.map(a => a.name) ?? [],
           isInitiative: isInit,
           unreadSenders,
+          bionicMemory: isBionicMemory,
         });
-        const memories = isBionicMemory
-          ? dedupeMemoriesByWorkingMemory(rawMemories, memoryCues.workingMemory)
-          : rawMemories;
+        const memories = isBionicMemory ? [] : rawMemories;
         return {profile:p.profile,scene,memories,life,plan,chatInbox,memoryCues,
           tools:toolSet.definitions,toolSet,inputRef:ctx.contentRef};
       });
@@ -552,14 +541,16 @@ export function openCore(options) {
               ...(momentContext && { momentContext }),
             });
             const unreadSenders = extractUnreadSenders(view.chatInbox);
+            const isBionicMemory = c.bionicMemory === true || channel.bionicMemory === true;
             view.memoryCues = memory.emerge(c, stimuliText, {
               isPublic: pub,
               presentActors: view.scene.actors?.map(a => a.name) ?? [],
               isInitiative: isInit,
               unreadSenders,
+              bionicMemory: isBionicMemory,
             });
-            if (c.bionicMemory || channel.bionicMemory) {
-              view.memories = dedupeMemoriesByWorkingMemory(view.memories, view.memoryCues.workingMemory);
+            if (isBionicMemory) {
+              view.memories = [];
             }
           }
           result=await session(host,c,view,gate,handle,now,live,channel,gateCtx,remainingCalls,limits,policy);
@@ -1157,7 +1148,6 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
           memoryCues: isBionicMemory
             ? {
                 personaCognitions: input.memoryCues?.personaCognitions ?? { aliases: [], preferencesAndTraits: [], relationships: [], wishes: [], facts: [] },
-                selfCognitions: input.memoryCues?.selfCognitions ?? [],
                 ...(input.memoryCues?.personalDrivers && { personalDrivers: input.memoryCues.personalDrivers }),
                 workingMemory: input.memoryCues?.workingMemory ?? [],
                 relevantMemories: input.memoryCues?.relevantMemories ?? [],
@@ -1167,7 +1157,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
           prior: channel?.prior,
           identity: channel?.identity,
           chatInbox: input.chatInbox ?? [],
-          memories: input.memories,
+          ...(isBionicMemory ? {} : { memories: input.memories }),
           life: input.life,
           scene: input.scene,
           localTime: new Date(input.scene.observedAt * 1000).toString(),
@@ -1192,7 +1182,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
     '现场以 scene.observedAt 和本轮更新的观察为准。present 仅表示在场，preparing 是准备入睡，asleep 是已睡，awake 是已醒。世界时间是 Unix 秒，日程窗口用 UTC 秒。',
     '外部聊天收件箱（chatInbox）展示各频道未读计数与 @ 提醒：打开查看请调用 readChat 或 readRoom，发送或回复请调用 sendChat。只有当某会话处于 inFocusWindow 为 true 时，才授权你在本轮低延迟直接答复该会话；除此之外，普通思考正文不会外发给任何人。',
     isBionicMemory
-      ? '大脑记忆线索（memoryCues）包含你的分层自我认知（personaCognitions 与 selfCognitions）、近期工作记忆（workingMemory）和情境联想（relevantMemories）。私聊原文属于私密记忆，绝对不得在公开聊天室复述或泄露给他人。'
+      ? '大脑记忆线索（memoryCues）包含你的分层自我认知（personaCognitions）、近期工作记忆（workingMemory）和情境联想（relevantMemories）。私聊原文属于私密记忆，绝对不得在公开聊天室复述或泄露给他人。'
       : '大脑记忆线索（memoryCues）包含你的稳定称呼与自我认知（selfCognitions）、情境联想（relevantMemories）和近期生活经历（recentLife）。私聊原文属于私密记忆，绝对不得在公开聊天室复述或泄露给他人。',
     ...(isBionicMemory ? [
       '当对话或经历中出现值得记住的要点（例如新昵称、喜好习惯、重要事实、相处边界、对某人的印象，或你萌生想做的念头 wish），请自主总结并用 remember 工具写入大脑；看法改变时用 remember(operation="revise") 覆盖旧认知，淡忘时用 forget，不必靠死记原话。',

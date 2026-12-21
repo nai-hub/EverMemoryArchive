@@ -322,10 +322,11 @@ test('R12-02: remember(revise) 置旧条 superseded + supersedesId 链与 rememb
   const afterForgetRow = f.db.prepare(`SELECT status FROM persona_cognitions WHERE cognitionId=?`).get(newRow.cognitionId);
   assert.equal(afterForgetRow.status, 'forgotten');
 
-  // Turn 4: 不再出现在 personaView / selfCognitions 中
+  // Turn 4: 不再出现在 personaCognitions 中，且 bionicMemory 不再注入冗余 selfCognitions
   await f.runTurn('atori', { room: 'priv-rev', text: '你好' });
   const snap4 = snapOf(f.requests.at(-1));
-  assert.equal(snap4.memoryCues.selfCognitions.some(c => c.subject === '咖啡'), false);
+  assert.equal(Object.hasOwn(snap4.memoryCues, 'selfCognitions'), false);
+  assert.equal(snap4.memoryCues.personaCognitions.preferencesAndTraits.some(c => c.subject === '咖啡'), false);
 });
 
 test('R12-03: cognitionRef 防伪造/跨轮/跨角色拒斥、私聊禁止标 public、协议注入与别名约束拒斥', async t => {
@@ -1060,12 +1061,9 @@ test('R12-06: faded 强多线索共振偶发浮现带 clarity:fuzzy（弱单线�
   assert.ok(wm.some(m => JSON.stringify(m.description).includes('热乌龙茶')));
   assert.ok(wm.some(m => m.source === 'presence.moved'));
 
-  // view.memories 与 memoryCues.workingMemory 零重复事件占位
-  const keyOf = m => m.eventId ?? `${m.source}:${m.occurredAt}:${JSON.stringify(m.description)}`;
-  const wmKeys = new Set(wm.map(keyOf));
-  for (const m of snap.memories) {
-    assert.equal(wmKeys.has(keyOf(m)), false, `duplicate event between memories and workingMemory: ${keyOf(m)}`);
-  }
+  // bionicMemory 不再向 snapshotJson 注入顶层 memories 与重复 selfCognitions
+  assert.equal(Object.hasOwn(snap, 'memories'), false);
+  assert.equal(Object.hasOwn(snap.memoryCues, 'selfCognitions'), false);
 
   // bionic memoryCues 不重复塞入 recentLife
   assert.equal(Object.hasOwn(snap.memoryCues, 'recentLife'), false);

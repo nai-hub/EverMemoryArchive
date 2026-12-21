@@ -342,7 +342,7 @@ test('R13-03 · town-world plans() retains cross-permissionVersion history, proj
   assert.equal(setRes.status, 200);
 
   // 1) Schedule a move plan + wishes in an initiative turn (non-chat scope)
-  ms += 1900000;
+  ms += 2800000;
   const startAt = Math.floor(ms / 1000) + 120;
   replies.push(
     i => {
@@ -536,7 +536,7 @@ test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integri
     method: 'POST', path: '/town/settings', headers,
     body: { requestId: randomUUID(), version: st2.version, id: 'aa', thinking: 'high', sharing: true },
   });
-  ms += 1900000;
+  ms += 2800000;
   const outcome = await api.pulse(true);
   assert.equal(outcome, 'silent');
   assert.ok(requests.length >= 1);

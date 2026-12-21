@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.1';
+const APP_VERSION = '0.6.2';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -56,7 +56,7 @@ const plantStages = { seedling:'幼苗期', growing:'生长期', lush:'茂盛期
 const dollars = n => Number.isFinite(n) ? `$${n.toFixed(6)}` : '金额暂未提供';
 const labels = {
   running:'处理中', no_proposal:'本次未回复', cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
-  place:'地点', facility:'公共设施', house:'住宅', book:'书籍', food:'食物', water:'饮水', item:'物品',
+  place:'地点', facility:'公共设施', house:'住宅', book:'书籍', food:'食物', water:'饮水', ingredient:'烹饪食材', item:'物品',
   panel:'开合装置', storage:'收纳容器', vessel:'盛水容器', solid:'物品',
   seat:'座位设施', planter:'植物盆栽', bed:'床铺', lamp:'灯具', desk:'书桌', cookware:'厨具', shelf:'书架', noteboard:'留言板',
   reserved:'已预留', settled:'已结算', unknown:'待核对', accepted:'已受理', confirmed:'已确认', sleep:'睡眠', rest:'休息', metered:'已计量', expired:'已过期', checking:'检测中', needs_attention:'需人工核对', delivery_unknown:'投递结果未知', sending:'发送中', coalesced:'已合并',
@@ -165,6 +165,7 @@ function failure(error) {
   if (error.status === 422 && error.code === 'CHANNEL_PASSWORD') return '渠道管理密码错误，请重新输入。';
   if (/ADMIN|PASSWORD/.test(error.code)) return '渠道管理密码未通过验证，请检查密码和首次设置状态。';
   if (/CHANNEL|CONNECTION|OPENID|SECRET/.test(error.code)) return '渠道操作未完成，请核对平台配置、授权范围和绑定状态。';
+  if (error.code === 'CONTAINER_FULL') return '目标容器已满，请换其他容器或直接放在地点中';
   if (error.conflict) return '内容已变化，请核对最新状态和草稿后重新确认。';
   if (error.status === 429) return '请求频繁，请稍后再试。';
   if (/BUDGET|LIMIT|QUOTA/.test(error.code)) return '请求未完成，请稍后再试。';
@@ -195,7 +196,7 @@ function restoreRecovery(state) {
     const navigation = performance.getEntriesByType('navigation')[0]?.type;
     if (raw.length <= 512 && ['reload','back_forward'].includes(navigation)) {
       const saved = JSON.parse(raw);
-      if (saved && Object.keys(saved).length === 6 && ['build','restock'].includes(saved.kind) &&
+      if (saved && Object.keys(saved).length === 6 && ['build','restock','book'].includes(saved.kind) &&
           typeof saved.requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved.requestId) &&
           hex64(saved.digest) && Number.isSafeInteger(saved.version) && saved.version >= 0 && currentRecovery(saved,state)) return saved;
     }
@@ -476,6 +477,7 @@ function mount(state, signal) {
       const blocked = locked || stale(modal) || Boolean(pendingFile);
       guard(modal.id, modal, modal.id === 'persona' && modal.edit ? `当前资料为 ${personLabel(current())}，称呼 ${current().address}。` : '');
       for (const b of $(modal.id).querySelectorAll('button:not([type=button]), #train, #cancel-training, #new-session')) b.disabled = blocked;
+      if (modal.id === 'book-revise' && !modal.reviseLoaded) $('confirm-revise-book').disabled = true;
       $('identifier').readOnly = Boolean(modal.edit || modal.training);
       for (const b of $('cards').querySelectorAll('button')) b.disabled = Boolean(pendingFile || modal.training);
       if (modal.training && modal.corpus !== $('corpus').value.trim()) {
@@ -514,7 +516,7 @@ function mount(state, signal) {
   }
   async function write(path, fields, draft, done) {
     if (writing || offline || signal.aborted || stale(draft)) return;
-    const worldCommand = path === 'build' || path === 'restock';
+    const worldCommand = path === 'build' || path === 'restock' || path === 'book';
     if (worldCommand && pendingWorld) return;
     let pending;
     epoch++;
@@ -564,7 +566,7 @@ function mount(state, signal) {
         clearPending();
       }
       if (path === 'restock') text('restock-result',e.conflict ? '小镇已更新，本次未补给。请核对库存后再操作。' : failure(e));
-      if (reload) {
+      if (reload && e.code !== 'CONTAINER_FULL') {
         draft.uncertain = true;
         offline = true;
         getting = false;
@@ -1548,7 +1550,9 @@ function mount(state, signal) {
       show(id === 'map' ? 'map' : 'entities', visible);
       $(id+'-tab').setAttribute('aria-pressed',visible);
     }
-    if (changed('world',[places, actors, items, members(), envKey])) {
+    const worldBooks = Array.isArray(state.world.books) ? state.world.books : [];
+    const booksById = new Map(worldBooks.map(b => [b.id, b]));
+    if (changed('world',[places, actors, items, worldBooks, members(), envKey])) {
       if (places.length) mapGraph(places);
       else $('map').replaceChildren(empty('还没有可见地点。'));
       const entities = [];
@@ -1557,11 +1561,14 @@ function mount(state, signal) {
         const title = button(tile(site), () => locate(site.id));
         title.append(site.name);
         group.append(title);
-        const content = [site.region, ...actors.filter(a => a.placeId === site.id).map(actorSummary),
+        const shelterText = typeof site.sheltered === 'boolean' ? (site.sheltered ? '室内避雨' : '户外露天') : null;
+        const content = [site.region, shelterText, ...actors.filter(a => a.placeId === site.id).map(actorSummary),
           ...items.filter(i => i.placeId === site.id).map(i => {
             const stateText = itemState(i);
+            const bookMeta = booksById.get(i.id);
+            const bookText = bookMeta && Number.isSafeInteger(bookMeta.pagesCount) ? `${bookMeta.pagesCount} 页` : '';
             const extra = (i.template === 'noteboard' || Array.isArray(i.notes)) ? notePreview(i.notes) : '';
-            const summary = [stateText, extra].filter(Boolean).join(' · ');
+            const summary = [bookText, stateText, extra].filter(Boolean).join(' · ');
             return summary ? `${i.name}（${summary}）` : i.name;
           })].filter(Boolean);
         group.append(node('p','',content.join(' · ') || '暂无可见人物和物品'));
@@ -1577,29 +1584,85 @@ function mount(state, signal) {
       }
     });
     if (!p) { fingerprints.delete('detail'); $('detail').replaceChildren(empty($('follow').checked ? '暂无可见位置' : '选择一个地点查看详情。')); }
-    else if (changed('detail',[p,actors,items,places,members(),envKey])) {
+    else if (changed('detail',[p,actors,items,places,worldBooks,members(),envKey])) {
       const detail = $('detail');
-      detail.replaceChildren(node('small','eyebrow',[p.region,label(p.kind || 'place'),typeof p.light === 'boolean' && (p.light ? '有光照' : '无光照')].filter(Boolean).join(' · ')),
-        node('h2','inline',tile(p),p.name));
+      const eyebrow = node('small','eyebrow',[p.region,label(p.kind || 'place'),typeof p.light === 'boolean' && (p.light ? '有光照' : '无光照')].filter(Boolean).join(' · '));
+      const metaRow = node('div','place-meta-row',eyebrow);
+      if (typeof p.sheltered === 'boolean') {
+        metaRow.append(node('span',`place-shelter ${p.sheltered ? 'indoor' : 'outdoor'}`,p.sheltered ? '室内避雨' : '户外露天'));
+      }
+      detail.replaceChildren(metaRow, node('h2','inline',tile(p),p.name));
       const links = p.neighbors.map(place).filter(Boolean).map(q => button(q.name,() => locate(q.id),'outline'));
       detail.append(node('div','inline',...links.length ? links : ['暂无可见连接']));
       const visitors = actors.filter(a => a.placeId === spot).map(a => node('div','inline record',avatar(person(a.id)),
         node('div','',name(a.id),node('small','',actorActivityDetail(a)),node('small','activity-progress',activityProgress(a)))));
+      const renderedBookIds = new Set();
+      const makeReviseBtn = book => {
+        const b = button('续写/修订', () => openBookRevision(book), 'outline revise-book-btn');
+        b.dataset.reviseBook = book.id;
+        return b;
+      };
       const objects = items.filter(i => i.placeId === spot).map(i => {
         const kindLabel = i.template && Object.hasOwn(labels,i.template)
           ? label(i.template)
           : (Object.hasOwn(labels,i.kind) ? label(i.kind) : '物品');
-        const head = node('div', 'inline item-head', tile(i), node('span', 'item-name', i.name),
-          node('small', '', [kindLabel, itemState(i)].filter(Boolean).join(' · ')));
+        const bookMeta = booksById.get(i.id);
+        const headSummary = [kindLabel, bookMeta?.pagesCount ? `${bookMeta.pagesCount} 页 · 修订 v${bookMeta.contentRevision ?? 1}` : '', itemState(i)].filter(Boolean).join(' · ');
+        const headMain = node('div', 'item-head-main', tile(i), node('span', 'item-name', i.name), node('small', '', headSummary));
+        const head = node('div', 'inline item-head', headMain);
         if (i.template === 'noteboard' || Array.isArray(i.notes)) {
           const notes = Array.isArray(i.notes) ? i.notes : [];
           const notesBox = node('div', 'noteboard-notes',
             ...(notes.length ? notes.map(noteCard) : [node('p', 'noteboard-empty', '暂无留言')]));
           return node('div', 'record noteboard-record', head, notesBox);
         }
+        if (i.kind === 'book' || bookMeta) {
+          const bookInfo = bookMeta || { id: i.id, name: i.name, pagesCount: null, contentRevision: 1 };
+          renderedBookIds.add(bookInfo.id);
+          head.append(makeReviseBtn(bookInfo));
+          return node('div', 'record book-record', head);
+        }
+        const containedBooks = [];
+        const seenInContainer = new Set();
+        if (Array.isArray(i.contents)) {
+          for (const c of i.contents) {
+            const bm = c?.id ? booksById.get(c.id) : null;
+            if (bm && !seenInContainer.has(bm.id)) {
+              seenInContainer.add(bm.id);
+              containedBooks.push(bm);
+            }
+          }
+        }
+        for (const bm of worldBooks) {
+          if (bm.parentId === i.id && !seenInContainer.has(bm.id)) {
+            seenInContainer.add(bm.id);
+            containedBooks.push(bm);
+          }
+        }
+        if (containedBooks.length) {
+          const box = node('div', 'container-books');
+          for (const bm of containedBooks) {
+            renderedBookIds.add(bm.id);
+            box.append(node('div', 'container-book-row',
+              node('div', 'container-book-info',
+                node('span', 'container-book-title', bm.name),
+                node('small', 'container-book-meta', `共 ${bm.pagesCount ?? '?'} 页 · 修订 v${bm.contentRevision ?? 1}`)),
+              makeReviseBtn(bm)));
+          }
+          return node('div', 'record container-record', head, box);
+        }
         return node('div', 'inline record', tile(i), node('span', 'item-name', i.name),
           node('small', '', [kindLabel, itemState(i)].filter(Boolean).join(' · ')));
       });
+      for (const bm of worldBooks) {
+        if (bm.placeId === spot && !renderedBookIds.has(bm.id)) {
+          renderedBookIds.add(bm.id);
+          const headMain = node('div', 'item-head-main', icon('pin'), node('span', 'item-name', bm.name),
+            node('small', '', `书籍 · ${bm.pagesCount ?? '?'} 页 · 修订 v${bm.contentRevision ?? 1}`));
+          const head = node('div', 'inline item-head', headMain, makeReviseBtn(bm));
+          objects.push(node('div', 'record book-record', head));
+        }
+      }
       detail.append(node('h3','','在这里的朋友'), ...visitors.length ? visitors : [empty('暂无可见角色')],
         node('h3','','物品'), ...objects.length ? objects : [empty('暂无可见物品')]);
     }
@@ -1619,7 +1682,7 @@ function mount(state, signal) {
   }
   function validWorldResult(data,pending,version) {
     if (typeof data.receiptId !== 'string' || !data.receiptId || !Number.isSafeInteger(version) || version > data.version) return false;
-    if (pending.kind === 'build') return version > pending.version;
+    if (pending.kind === 'build' || pending.kind === 'book') return version > pending.version;
     const {food,water} = data.restocked || {};
     return Number.isSafeInteger(food) && food >= 0 && food <= 72 && Number.isSafeInteger(water) && water >= 0 && water <= 96 &&
       (version > pending.version || version === pending.version && food === 0 && water === 0);
@@ -1642,10 +1705,11 @@ function mount(state, signal) {
   });
   function recoverWorld() {
     const supply = pendingWorld.kind === 'restock';
-    const operation = supply ? '补给' : '建设';
+    const isBook = pendingWorld.kind === 'book';
+    const operation = supply ? '补给' : isBook ? '书籍修订' : '建设';
     if (supply) text('restock-result','补给结果未知，请核对原回执。');
     text('recovery-note',`${operation}结果未知。请核对原回执，不要重复${operation}。`);
-    text('new-build',supply ? '放弃核对，查看库存' : '放弃核对，另建新项目');
+    text('new-build',supply ? '放弃核对，查看库存' : isBook ? '放弃核对，返回世界' : '放弃核对，另建新项目');
     openSheet('build-recovery',`核对${operation}结果`);
   }
   async function checkWorld() {
@@ -1671,7 +1735,7 @@ function mount(state, signal) {
       apply(data);
       text('receipt',`回执 ${data.receiptId}`);
       if (pending.kind === 'restock') restockResult(data);
-      toast(pending.kind === 'restock' ? '已核对补给回执。' : '已核对原回执，建设已提交。');
+      toast(pending.kind === 'restock' ? '已核对补给回执。' : pending.kind === 'book' ? '已核对原回执，书籍修订已提交。' : '已核对原回执，建设已提交。');
     } catch (e) {
       if (!signal.aborted && pendingWorld === pending) problem(`${failure(e)} 操作结果仍未知。`);
     } finally {
@@ -1681,87 +1745,787 @@ function mount(state, signal) {
   click('check-build', checkWorld);
   click('new-build', () => {
     if (!pendingWorld || writing || offline) return;
-    const supply = pendingWorld.kind === 'restock';
+    const kind = pendingWorld.kind;
     clearPending();
     closeSheet();
     controls();
-    if (supply) text('restock-result','已停止核对，补给结果仍未知。请先查看库存。');
-    else $('build').click();
+    if (kind === 'restock') text('restock-result','已停止核对，补给结果仍未知。请先查看库存。');
+    else if (kind === 'build') $('build').click();
   });
-  function building() {
-    const kind = $('kind').value;
-    const isPlace = ['place','facility','house'].includes(kind);
-    const b = {kind, placeId:$('target').value, name:$('building-name').value.trim(), texture:$('texture').checked};
-    if (isPlace && $('region').value.trim()) b.region = $('region').value.trim();
-    if (kind === 'book') b.pages = $('pages').value.split('\n').map(x => x.trim());
-    if (['food','water'].includes(kind)) b.portions = $('portions').valueAsNumber;
-    const template = kind === 'item' && state.world.templates?.find(t => t.id === $('item-template').value);
-    if (template) {
-      b.template = template.id;
-      if (template.maxCapacity > 0) b.capacity = $('capacity').valueAsNumber;
-    }
-    return {b,isPlace,template};
-  }
+  const CULINARY_TAGS = [
+    { id: 'fruit', label: '水果', main: true },
+    { id: 'vegetable', label: '蔬菜', main: true },
+    { id: 'seafood', label: '海鲜', main: true },
+    { id: 'fish', label: '鱼类', main: true },
+    { id: 'seaweed', label: '海藻/海带', main: true },
+    { id: 'herb', label: '香草/茶叶', main: true },
+    { id: 'grain', label: '谷物', main: true },
+    { id: 'bread', label: '烘焙面点', main: true },
+    { id: 'rice', label: '米饭主食', main: true },
+    { id: 'sweet', label: '偏甜', main: false },
+    { id: 'savory', label: '咸鲜', main: false },
+  ];
+  const MAIN_CULINARY_TAG_SET = new Set(CULINARY_TAGS.filter(t => t.main).map(t => t.id));
+  const CULINARY_TAG_LABELS = Object.fromEntries(CULINARY_TAGS.map(t => [t.id, t.label]));
   const templateHints = {
-    '': '普通日常物品，可放置在地点中由朋友们自行查看或取用。',
+    '': '普通日常物品，可放置在地点中或放入收纳柜，由朋友们自行查看或取用。',
     seat: '供角色坐下休息或阅读，可设置 1–16 人容量。',
     planter: '可由角色取水浇灌的盆栽植物。',
-    vessel: '可盛水、倒水或用于浇水的容器，按容量计份。',
+    vessel: '可盛水、倒水或用于浇水的便携容器，按容量计份。',
     storage: '可开合与存放物品的收纳容器，支持设置格位容量。',
     panel: '可开合的透明窗或隔板，不影响通行，可形成跨室视野。',
     bed: '供角色躺下与安睡（同地占床可加速恢复），可设 1–2 容量。',
     lamp: '可开关房间照明；夜间熄灯后房间视野会受限。',
     desk: '可坐下阅读或专心使用的书桌与工作台。',
     cookware: '厨房灶具/茶壶，供角色自主进行轻烹饪与泡饮。',
-    shelf: '存放与整理书籍的公共书架。',
+    shelf: '存放与整理书籍的公共书架（仅收书籍）。',
     noteboard: '公开留言板，供角色张贴便条并由到场者自行查看。',
   };
-  function updateBuild() {
-    const templates = state.world.templates || [];
-    options('item-template',[['','普通物品'], ...templates.map(t => [t.id,t.name])],$('item-template').value);
-    const {b,isPlace,template} = building();
-    show('template-fields', b.kind === 'item' && templates.length);
-    text('template-hint', templateHints[template?.id ?? ''] || (template ? `${template.name} · 放入后由朋友们自行决定是否前往或使用。` : templateHints['']));
-    if (template) $('capacity').max = template.maxCapacity;
-    options('target',state.world.places.map(p => [p.id,[p.region,p.name].filter(Boolean).join(' / ')]),b.placeId);
-    text('target-label', isPlace ? '与哪个地点相连' : '放置地点');
-    for (const [id,display] of [['region',isPlace],['pages',!!b.pages],['portions',b.portions !== undefined],['capacity',b.capacity !== undefined]]) {
-      show(id+'-field', display);
-      $(id).disabled = !display;
-      $(id).required = display && id !== 'region';
+  const consumableHints = {
+    ingredient: '烹饪食材不可直接生吃，朋友们可用海盐小灶台或陶土茶壶自由搭配烹饪。',
+    food: '可直接食用的食物；若勾选烹饪标签，也可参与灶台或茶壶烹饪。',
+    water: '可直接饮用或盛入容器的饮水补给。',
+    vessel: '可随身携带、接水倒水与浇花的盛水容器（支持直放收纳柜）。',
+  };
+  const modeNamePlaceholders = {
+    book: '例如 《海风散文集》',
+    fixture: '例如 靠窗长椅、落地暖灯',
+    consumable: '例如 草莓、迷迭香、清水',
+    place: '例如 山海图书馆',
+  };
+  const buildDraft = {
+    mode: 'book',
+    fixtureTemplate: 'seat',
+    consumableKind: 'ingredient',
+    tags: [],
+    pages: [''],
+    sheltered: true,
+    shelteredTouched: false,
+  };
+
+  function splitTextToPages(rawText, targetChars = 800, maxPages = 50) {
+    const normalized = String(rawText ?? '').replace(/\r\n?/g, '\n').trim();
+    if (!normalized) return { pages: [], truncated: false };
+    const chars = Array.from(normalized);
+    const minCut = Math.floor(targetChars * 0.4);
+    const pages = [];
+    let start = 0;
+    while (start < chars.length) {
+      if (pages.length >= maxPages) return { pages, truncated: true };
+      const remaining = chars.length - start;
+      if (remaining <= targetChars) {
+        const tail = chars.slice(start).join('').trim();
+        if (tail.length <= 1000) {
+          if (tail) pages.push(tail);
+          break;
+        }
+      }
+      const windowEnd = Math.min(chars.length, start + Math.min(920, targetChars + 80));
+      let slice = chars.slice(start, windowEnd).join('');
+      while (slice.length > 950 && slice.length > 1) {
+        const sChars = Array.from(slice);
+        slice = sChars.slice(0, Math.max(1, sChars.length - 40)).join('');
+      }
+      let cutLen = -1;
+      const paraBreak = slice.lastIndexOf('\n\n', Math.min(slice.length, targetChars));
+      if (paraBreak >= minCut) cutLen = paraBreak;
+      if (cutLen < 0) {
+        const lineBreak = slice.lastIndexOf('\n', Math.min(slice.length, targetChars + 40));
+        if (lineBreak >= minCut) cutLen = lineBreak;
+      }
+      if (cutLen < 0) {
+        for (let i = Math.min(slice.length - 1, targetChars + 40); i >= minCut; i--) {
+          if ('。！？.!?；;'.includes(slice[i])) { cutLen = i + 1; break; }
+        }
+      }
+      if (cutLen < 0) {
+        cutLen = Math.min(slice.length, chars.slice(start, start + targetChars).join('').length);
+      }
+      const rawChunk = slice.slice(0, Math.max(1, cutLen));
+      const piece = rawChunk.trim();
+      const advanceCount = Array.from(rawChunk).length;
+      if (piece) pages.push(piece);
+      start += Math.max(1, advanceCount);
+      while (start < chars.length && (chars[start] === '\n' || chars[start] === '\r')) start++;
     }
-    const detail = [b.region, template?.name || label(b.kind), b.name || '未命名', b.capacity && `容量 ${b.capacity}`, b.pages && `${b.pages.length} 页`, b.portions && `${b.portions} 份`].filter(Boolean);
-    $('build-preview').replaceChildren(tile(b), node('div','',detail.join(' · '),node('small','',`${isPlace ? '连接' : '放在'} ${place(b.placeId)?.name || '请选择地点'}`)));
+    return { pages, truncated: false };
   }
+
+  function renderPageList({ containerId, pages, maxPages, onChange, onSummary }) {
+    const listEl = $(containerId);
+    const cards = pages.map((content, idx) => {
+      const card = node('div', 'book-page-card');
+      const countEl = node('span', 'book-page-count', `${content.length}/1000`);
+      const syncCountStyle = len => {
+        countEl.textContent = `${len}/1000`;
+        countEl.classList.toggle('warn', len === 0 || len > 1000);
+      };
+      syncCountStyle(content.length);
+      const upBtn = button('上移', () => {
+        if (idx <= 0) return;
+        [pages[idx - 1], pages[idx]] = [pages[idx], pages[idx - 1]];
+        renderPageList({ containerId, pages, maxPages, onChange, onSummary });
+        onChange();
+      }, 'outline');
+      upBtn.disabled = idx === 0;
+      upBtn.setAttribute('aria-label', `上移第 ${idx + 1} 页`);
+      const downBtn = button('下移', () => {
+        if (idx >= pages.length - 1) return;
+        [pages[idx + 1], pages[idx]] = [pages[idx], pages[idx + 1]];
+        renderPageList({ containerId, pages, maxPages, onChange, onSummary });
+        onChange();
+      }, 'outline');
+      downBtn.disabled = idx === pages.length - 1;
+      downBtn.setAttribute('aria-label', `下移第 ${idx + 1} 页`);
+      const delBtn = button('删除', () => {
+        if (pages.length <= 1) return;
+        pages.splice(idx, 1);
+        renderPageList({ containerId, pages, maxPages, onChange, onSummary });
+        onChange();
+      }, 'outline');
+      delBtn.disabled = pages.length <= 1;
+      delBtn.setAttribute('aria-label', `删除第 ${idx + 1} 页`);
+      const head = node('div', 'book-page-head',
+        node('div', 'book-page-title-wrap',
+          node('span', 'book-page-title', `第 ${idx + 1} / ${pages.length} 页`),
+          countEl),
+        node('div', 'book-page-actions', upBtn, downBtn, delBtn));
+      const area = node('textarea', 'book-page-text');
+      area.rows = 4;
+      area.maxLength = 1000;
+      area.value = content;
+      area.placeholder = '支持按回车键在页内分段，不会自动拆成多页…';
+      area.setAttribute('aria-label', `第 ${idx + 1} 页正文`);
+      area.addEventListener('input', () => {
+        pages[idx] = area.value;
+        syncCountStyle(area.value.length);
+        onSummary?.();
+      });
+      card.append(head, area);
+      return card;
+    });
+    listEl.replaceChildren(...cards);
+    onSummary?.();
+  }
+
+  function updateBookSummary() {
+    const pages = buildDraft.pages;
+    const totalChars = pages.reduce((sum, p) => sum + p.length, 0);
+    text('book-pages-summary', `共 ${pages.length} / 50 页 · 合计 ${totalChars} 字 · 页内回车保留分段`);
+    $('add-book-page').disabled = pages.length >= 50;
+  }
+
+  function renderBuildPages() {
+    renderPageList({
+      containerId: 'book-pages-list',
+      pages: buildDraft.pages,
+      maxPages: 50,
+      onChange: updateBuild,
+      onSummary: () => {
+        updateBookSummary();
+        if (modal?.id === 'construction') updateBuildPreviewOnly();
+      },
+    });
+  }
+
+  function eligibleContainersFor(placeId, kind, templateId) {
+    const itemsAtPlace = state.world.items.filter(i => i.placeId === placeId && (i.kind === 'storage' || i.template === 'shelf'));
+    if (kind === 'book') {
+      return {
+        allCount: itemsAtPlace.length,
+        eligible: itemsAtPlace.filter(i => Number.isSafeInteger(i.capacity) && i.capacity > 0 && (i.occupied ?? 0) < i.capacity),
+      };
+    }
+    const portable = kind === 'ingredient' || kind === 'food' || kind === 'water' || (kind === 'item' && (!templateId || templateId === 'vessel'));
+    if (!portable) return { allCount: 0, eligible: [] };
+    const storages = itemsAtPlace.filter(i => i.kind === 'storage');
+    return {
+      allCount: storages.length,
+      eligible: storages.filter(i => Number.isSafeInteger(i.capacity) && i.capacity > 0 && (i.occupied ?? 0) < i.capacity),
+    };
+  }
+
+  function renderFixtureGrid() {
+    const templates = (state.world.templates || []).filter(t => t.id !== 'vessel');
+    const entries = [
+      ...templates.map(t => ({
+        id: t.id,
+        name: t.name,
+        sub: t.maxCapacity > 0 ? (t.id === 'shelf' ? `专收书籍 · 1–${t.maxCapacity}本` : `不可移动 · 容量 1–${t.maxCapacity}`) : '不可移动 · 透明开合',
+      })),
+      { id: '', name: '普通日常物品', sub: '可携带 · 可放收纳柜' },
+    ];
+    if (!entries.some(e => e.id === buildDraft.fixtureTemplate)) {
+      buildDraft.fixtureTemplate = entries[0]?.id ?? '';
+    }
+    const grid = $('fixture-grid');
+    if (changed('fixture-grid-opts', entries.map(e => [e.id, e.name, e.sub]))) {
+      const btns = entries.map(e => {
+        const btn = node('button', 'fixture-card', node('strong', '', e.name), node('small', '', e.sub));
+        btn.type = 'button';
+        btn.setAttribute('role', 'radio');
+        btn.dataset.template = e.id;
+        btn.onclick = () => {
+          buildDraft.fixtureTemplate = e.id;
+          const tpl = (state.world.templates || []).find(t => t.id === e.id);
+          $('capacity').value = tpl?.defaultCapacity || '';
+          updateBuild();
+        };
+        return btn;
+      });
+      grid.replaceChildren(...btns);
+    }
+    for (const btn of grid.children) {
+      btn.setAttribute('aria-checked', btn.dataset.template === buildDraft.fixtureTemplate ? 'true' : 'false');
+    }
+  }
+
+  function renderCulinaryTags() {
+    const box = $('culinary-tags');
+    if (!box.childElementCount) {
+      const btns = CULINARY_TAGS.map(t => {
+        const btn = button(t.main ? t.label : `${t.label}（风味）`, () => {
+          const idx = buildDraft.tags.indexOf(t.id);
+          if (idx >= 0) {
+            buildDraft.tags.splice(idx, 1);
+            problem('');
+          } else {
+            if (buildDraft.tags.length >= 8) {
+              return problem('烹饪标签最多选择 8 个。');
+            }
+            buildDraft.tags.push(t.id);
+            problem('');
+          }
+          updateBuild();
+        }, 'tag-chip');
+        btn.dataset.tag = t.id;
+        return btn;
+      });
+      box.replaceChildren(...btns);
+    }
+    for (const btn of box.children) {
+      btn.setAttribute('aria-pressed', buildDraft.tags.includes(btn.dataset.tag) ? 'true' : 'false');
+    }
+  }
+
+  function building() {
+    const mode = buildDraft.mode;
+    const placeId = $('target').value;
+    const name = $('building-name').value.trim();
+    const texture = $('texture').checked;
+    const parentId = $('parent-container').value;
+    const templates = state.world.templates || [];
+    if (mode === 'place') {
+      const kind = $('place-kind').value;
+      const b = { kind, placeId, name, texture, sheltered: Boolean(buildDraft.sheltered) };
+      if ($('region').value.trim()) b.region = $('region').value.trim();
+      return { b, isPlace: true, template: null, mode };
+    }
+    if (mode === 'book') {
+      const b = { kind: 'book', placeId, name, texture, pages: [...buildDraft.pages] };
+      if (parentId) b.parentId = parentId;
+      return { b, isPlace: false, template: null, mode };
+    }
+    if (mode === 'fixture') {
+      const template = templates.find(t => t.id === buildDraft.fixtureTemplate) || null;
+      const b = { kind: 'item', placeId, name, texture };
+      if (template) {
+        b.template = template.id;
+        if (template.maxCapacity > 0) b.capacity = $('capacity').valueAsNumber;
+      } else if (parentId) {
+        b.parentId = parentId;
+      }
+      return { b, isPlace: false, template, mode };
+    }
+    const sub = buildDraft.consumableKind;
+    if (sub === 'vessel') {
+      const template = templates.find(t => t.id === 'vessel') || { id: 'vessel', name: '盛水容器', defaultCapacity: 1, maxCapacity: 16 };
+      const b = { kind: 'item', placeId, name, texture, template: 'vessel', capacity: $('vessel-capacity').valueAsNumber };
+      if (parentId) b.parentId = parentId;
+      return { b, isPlace: false, template, mode };
+    }
+    const b = { kind: sub, placeId, name, texture, portions: $('portions').valueAsNumber };
+    if ((sub === 'ingredient' || sub === 'food') && buildDraft.tags.length) {
+      b.tags = [...buildDraft.tags];
+    }
+    if (parentId) b.parentId = parentId;
+    return { b, isPlace: false, template: null, mode };
+  }
+
+  function updateBuildPreviewOnly() {
+    const { b, isPlace, template } = building();
+    const targetName = place(b.placeId)?.name || '请选择地点';
+    const containerItem = b.parentId ? state.world.items.find(i => i.id === b.parentId) : null;
+    const locSummary = isPlace ? `连接 ${targetName}` : containerItem ? `放入 ${targetName} · ${containerItem.name}` : `放在 ${targetName}`;
+    const tagSummary = Array.isArray(b.tags) && b.tags.length ? `标签：${b.tags.map(t => CULINARY_TAG_LABELS[t] || t).join('、')}` : '';
+    const detail = [
+      b.region,
+      template?.name || label(b.kind),
+      b.name || '未命名',
+      isPlace && (b.sheltered ? '室内避雨' : '户外露天'),
+      b.capacity && `容量 ${b.capacity}`,
+      b.pages && `${b.pages.length} 页`,
+      b.portions && `${b.portions} 份`,
+      tagSummary,
+    ].filter(Boolean);
+    $('build-preview').replaceChildren(tile(b), node('div','',detail.join(' · '),node('small','',locSummary)));
+  }
+
+  function updateBuild() {
+    const mode = buildDraft.mode;
+    for (const btn of $('build-modes').children) {
+      btn.setAttribute('aria-selected', btn.dataset.mode === mode ? 'true' : 'false');
+    }
+    $('building-name').placeholder = modeNamePlaceholders[mode] || '';
+    const currentTarget = $('target').value || spot || state.world.places[0]?.id || '';
+    options('target', state.world.places.map(p => [p.id, [p.region, p.name].filter(Boolean).join(' / ')]), currentTarget);
+    text('target-label', mode === 'place' ? '与哪个地点相连' : '放置地点');
+
+    show('place-presets', mode === 'place');
+    show('place-fields', mode === 'place');
+    $('place-kind').disabled = mode !== 'place';
+    $('region').disabled = mode !== 'place';
+    $('shelter-indoor').setAttribute('aria-checked', buildDraft.sheltered ? 'true' : 'false');
+    $('shelter-outdoor').setAttribute('aria-checked', !buildDraft.sheltered ? 'true' : 'false');
+    text('sheltered-hint', buildDraft.sheltered
+      ? '室内避雨：屋顶可遮挡雨水，可用灯具控制室内明暗。'
+      : '户外露天：随昼夜太阳自然变化明暗，雨天会打湿地面与长椅。');
+
+    show('pages-field', mode === 'book');
+    if (mode === 'book') updateBookSummary();
+
+    const templates = state.world.templates || [];
+    show('template-fields', mode === 'fixture' && templates.length > 0);
+    if (mode === 'fixture') renderFixtureGrid();
+    const activeTpl = mode === 'fixture' ? templates.find(t => t.id === buildDraft.fixtureTemplate) : null;
+    const capDisplay = mode === 'fixture' && activeTpl && activeTpl.maxCapacity > 0;
+    show('capacity-field', capDisplay);
+    $('capacity').disabled = !capDisplay;
+    $('capacity').required = Boolean(capDisplay);
+    if (capDisplay) {
+      $('capacity').max = activeTpl.maxCapacity;
+      if (!$('capacity').value) $('capacity').value = activeTpl.defaultCapacity;
+    }
+    if (mode === 'fixture') {
+      text('template-hint', templateHints[activeTpl?.id ?? ''] || `${activeTpl.name} · 不可移动摆设，放置后由朋友们自行决定是否前往或使用。`);
+    }
+
+    show('consumable-fields', mode === 'consumable');
+    const sub = buildDraft.consumableKind;
+    for (const btn of $('consumable-kinds').children) {
+      btn.setAttribute('aria-checked', btn.dataset.consumable === sub ? 'true' : 'false');
+    }
+    const isPortionKind = mode === 'consumable' && sub !== 'vessel';
+    const isVesselKind = mode === 'consumable' && sub === 'vessel';
+    const isCulinary = mode === 'consumable' && (sub === 'ingredient' || sub === 'food');
+    show('portions-field', isPortionKind);
+    $('portions').disabled = !isPortionKind;
+    $('portions').required = isPortionKind;
+    show('vessel-capacity-field', isVesselKind);
+    $('vessel-capacity').disabled = !isVesselKind;
+    $('vessel-capacity').required = isVesselKind;
+    show('culinary-tags-field', isCulinary);
+    if (mode === 'consumable') {
+      text('consumable-hint', consumableHints[sub] || '');
+      if (isCulinary) {
+        renderCulinaryTags();
+        text('culinary-tags-hint', sub === 'ingredient'
+          ? `已选 ${buildDraft.tags.length}/8 个标签。建议至少选 1 个主类标签（如水果、蔬菜、海鲜、香草/茶叶），以便在海盐小灶台或陶土茶壶做菜。`
+          : `已选 ${buildDraft.tags.length}/8 个标签（可选；不选也可直接作为普通食物食用）。`);
+      }
+    }
+
+    const parentKind = mode === 'book' ? 'book' : mode === 'consumable' ? (sub === 'vessel' ? 'item' : sub) : (mode === 'fixture' && !activeTpl ? 'item' : '');
+    const parentTplId = mode === 'consumable' && sub === 'vessel' ? 'vessel' : '';
+    const { allCount, eligible } = parentKind ? eligibleContainersFor($('target').value, parentKind, parentTplId) : { allCount: 0, eligible: [] };
+    const showParent = Boolean(parentKind);
+    show('parent-field', showParent);
+    $('parent-container').disabled = !showParent;
+    if (showParent) {
+      const containerOpts = [['', '直接放在地点中（不放入容器）'], ...eligible.map(c => [
+        c.id,
+        `${c.name}（${c.template === 'shelf' ? '书架' : '收纳'} · 剩余 ${c.capacity - (c.occupied ?? 0)}/${c.capacity}）`,
+      ])];
+      const prevParent = $('parent-container').value;
+      const validPrev = containerOpts.some(([v]) => v === prevParent) ? prevParent : '';
+      options('parent-container', containerOpts, validPrev);
+      text('parent-hint', eligible.length
+        ? '可选直接放入当前地点未满容容器，不占地面物品格位。'
+        : allCount > 0
+          ? '当前地点同类容器已满容，暂不可放入，将直接放在地点中。'
+          : parentKind === 'book'
+            ? '当前地点暂无空闲书架或收纳柜，将直接放在地点中。'
+            : '当前地点暂无空闲收纳柜（书架仅限存放书籍），将直接放在地点中。');
+    }
+
+    updateBuildPreviewOnly();
+  }
+
+  function resetConstructionDraft(mode = 'book') {
+    $('construction').reset();
+    buildDraft.mode = mode;
+    buildDraft.fixtureTemplate = (state.world.templates || []).some(t => t.id === 'seat') ? 'seat' : (state.world.templates?.[0]?.id ?? '');
+    buildDraft.consumableKind = 'ingredient';
+    buildDraft.tags = [];
+    buildDraft.pages = [''];
+    buildDraft.sheltered = true;
+    buildDraft.shelteredTouched = false;
+    $('capacity').value = (state.world.templates || []).find(t => t.id === buildDraft.fixtureTemplate)?.defaultCapacity || 1;
+    $('vessel-capacity').value = 1;
+    $('portions').value = 1;
+    show('paste-split-box', false);
+    $('paste-split-input').value = '';
+    text('paste-split-preview', '');
+    renderBuildPages();
+  }
+
   click('build', () => {
     if (pendingWorld) return recoverWorld();
-    $('construction').reset();
+    resetConstructionDraft('book');
     openSheet('construction', '管理小镇');
-    options('target',state.world.places.map(p => [p.id,p.name]),spot);
+    options('target', state.world.places.map(p => [p.id, [p.region, p.name].filter(Boolean).join(' / ')]), spot || state.world.places[0]?.id || '');
     updateBuild();
   });
-  on('item-template','input', () => {
-    const {template} = building();
-    $('capacity').value = template?.defaultCapacity || '';
+
+  for (const btn of $('build-modes').children) {
+    btn.onclick = () => {
+      buildDraft.mode = btn.dataset.mode;
+      problem('');
+      updateBuild();
+    };
+  }
+  for (const btn of $('consumable-kinds').children) {
+    btn.onclick = () => {
+      buildDraft.consumableKind = btn.dataset.consumable;
+      problem('');
+      updateBuild();
+    };
+  }
+  click('shelter-indoor', () => { buildDraft.sheltered = true; buildDraft.shelteredTouched = true; updateBuild(); });
+  click('shelter-outdoor', () => { buildDraft.sheltered = false; buildDraft.shelteredTouched = true; updateBuild(); });
+  on('place-kind', 'change', () => {
+    if (!buildDraft.shelteredTouched) buildDraft.sheltered = $('place-kind').value !== 'place';
+    updateBuild();
   });
-  on('construction','input',updateBuild);
-  document.querySelectorAll('.presets button').forEach((btn,i) => btn.onclick = () => {
-    $('kind').value = ['facility','facility','place','house'][i];
+  on('construction', 'input', event => {
+    if (event.target.closest('.book-pages-list, #paste-split-box')) return;
+    updateBuild();
+  });
+  document.querySelectorAll('#place-presets button').forEach((btn, i) => btn.onclick = () => {
+    buildDraft.mode = 'place';
+    $('place-kind').value = ['facility', 'facility', 'place', 'house'][i];
     $('building-name').value = btn.textContent;
-    $('region').value = ['中心街','中心街','沿海','山麓'][i];
+    $('region').value = ['中心街', '中心街', '沿海', '山麓'][i];
+    buildDraft.sheltered = [true, true, false, true][i];
+    buildDraft.shelteredTouched = false;
     updateBuild();
   });
+
+  click('add-book-page', () => {
+    if (buildDraft.pages.length >= 50) return problem('最多支持 50 页。');
+    buildDraft.pages.push('');
+    problem('');
+    renderBuildPages();
+    updateBuildPreviewOnly();
+    $('book-pages-list').querySelector('.book-page-card:last-child textarea')?.focus();
+  });
+  click('toggle-paste-split', () => {
+    const next = $('paste-split-box').hidden;
+    show('paste-split-box', next);
+    if (next) $('paste-split-input').focus();
+  });
+  click('paste-split-cancel', () => show('paste-split-box', false));
+  on('paste-split-input', 'input', () => {
+    const res = splitTextToPages($('paste-split-input').value, 800, 50);
+    text('paste-split-preview', res.pages.length
+      ? `预计切分为 ${res.pages.length} 页${res.truncated ? '（已达 50 页上限，超出部分将被截断）' : ''}`
+      : '请输入正文内容');
+  });
+  function applyBuildSplit(appendMode) {
+    const raw = $('paste-split-input').value;
+    const limit = appendMode ? Math.max(0, 50 - buildDraft.pages.filter(p => p.trim()).length) : 50;
+    if (appendMode && limit <= 0) return problem('当前已满 50 页上限，无法继续追加。');
+    const { pages, truncated } = splitTextToPages(raw, 800, limit);
+    if (!pages.length) return problem('请先粘贴有效文本再分页。');
+    if (appendMode) {
+      const existing = buildDraft.pages.length === 1 && !buildDraft.pages[0].trim() ? [] : buildDraft.pages;
+      if (existing.length + pages.length > 50) return problem(`追加后将超过 50 页上限（当前 ${existing.length} 页，本次 ${pages.length} 页）。`);
+      buildDraft.pages = [...existing, ...pages];
+    } else {
+      buildDraft.pages = pages;
+    }
+    show('paste-split-box', false);
+    $('paste-split-input').value = '';
+    text('paste-split-preview', '');
+    problem(truncated ? '文本已按前 50 页导入；超出部分请精简。' : '');
+    renderBuildPages();
+    updateBuildPreviewOnly();
+  }
+  click('paste-split-append', () => applyBuildSplit(true));
+  click('paste-split-replace', () => applyBuildSplit(false));
+
+  click('import-book-file', () => $('book-file').click());
+  on('book-file', 'change', async () => {
+    const file = $('book-file').files[0], owner = modal;
+    $('book-file').value = '';
+    if (!file) return;
+    const task = pendingFile = Symbol();
+    controls();
+    const valid = () => !signal.aborted && owner === modal && pendingFile === task;
+    try {
+      if (file.size > 512 * 1024) throw Error('size');
+      const raw = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+      if (!valid()) return;
+      if (raw.includes('\0')) throw Error('null');
+      const { pages, truncated } = splitTextToPages(raw, 800, 50);
+      if (!pages.length) throw Error('empty');
+      buildDraft.pages = pages;
+      renderBuildPages();
+      updateBuildPreviewOnly();
+      problem(truncated ? '文件较长，已自动分页导入前 50 页。' : '');
+      if (!truncated) toast(`已导入并分页为 ${pages.length} 页`);
+    } catch {
+      if (valid()) problem('请导入 512 KB 以内非空的 UTF-8 .txt 或 .md 文本文件。');
+    } finally {
+      if (valid()) { pendingFile = 0; controls(); }
+    }
+  });
+
   submit('construction', () => {
     if (pendingWorld || modal?.id !== 'construction') return;
-    const {b,isPlace} = building();
+    const { b, isPlace, template } = building();
     if (!b.name || !place(b.placeId)) return problem('请填写名称并选择地点。');
-    if (b.pages && (b.pages.length > 20 || b.pages.some(page => !page || page.length > 500))) return problem('请填写 1–20 页，每页 1–500 字，不留空行。');
+    if (b.kind === 'book') {
+      if (!Array.isArray(b.pages) || b.pages.length < 1 || b.pages.length > 50 ||
+          b.pages.some(page => typeof page !== 'string' || !page.trim() || page.length > 1000)) {
+        return problem('请填写 1–50 页书页内容，每页 1–1000 字且不可全为空白。');
+      }
+    }
+    if (b.kind === 'ingredient' && (!Array.isArray(b.tags) || !b.tags.some(t => MAIN_CULINARY_TAG_SET.has(t)))) {
+      return problem('烹饪食材请至少选择 1 个主类标签（如水果、蔬菜、海鲜或香草/茶叶），以便灶台与茶壶匹配菜谱。');
+    }
+    if (Array.isArray(b.tags) && b.tags.length > 8) {
+      return problem('烹饪标签最多选择 8 个。');
+    }
+    if (b.template && template?.maxCapacity > 0 && (!Number.isSafeInteger(b.capacity) || b.capacity < 1 || b.capacity > template.maxCapacity)) {
+      return problem(`请填写 1–${template.maxCapacity} 的有效容量。`);
+    }
+    if (b.portions !== undefined && (!Number.isSafeInteger(b.portions) || b.portions < 1 || b.portions > 100)) {
+      return problem('请填写 1–100 的有效份数。');
+    }
     const old = new Set(state.world.places.map(p => p.id));
     write('build', b, modal, data => {
       closeSheet();
       spot = (isPlace && data.world.places.find(p => !old.has(p.id) && p.name === b.name)?.id) || b.placeId;
       $('follow').checked = false;
       toast(`已提交建设 · ${b.name}`);
+    });
+  });
+
+  // Existing book revision (append / replace) via /town/book-pages + /town/book
+  function renderRevisePages() {
+    if (!modal || modal.id !== 'book-revise') return;
+    const isAppend = modal.reviseMode === 'append';
+    const existingCount = modal.existingPages?.length || 0;
+    const maxPages = isAppend ? Math.max(0, 50 - existingCount) : 50;
+    const pages = isAppend ? modal.appendPages : modal.replacePages;
+    const updateReviseSummary = () => {
+      const totalChars = pages.reduce((sum, p) => sum + p.length, 0);
+      if (isAppend) {
+        text('revise-pages-summary', `本次追加 ${pages.length} 页（原 ${existingCount} 页，最多还可追加 ${maxPages} 页） · 合计 ${totalChars} 字`);
+      } else {
+        text('revise-pages-summary', `整本修订共 ${pages.length} / 50 页 · 合计 ${totalChars} 字`);
+      }
+      $('revise-add-page').disabled = pages.length >= Math.max(1, maxPages) || (isAppend && maxPages === 0);
+    };
+    renderPageList({
+      containerId: 'revise-pages-list',
+      pages,
+      maxPages: Math.max(1, maxPages),
+      onChange: updateReviseSummary,
+      onSummary: updateReviseSummary,
+    });
+  }
+
+  function updateBookReviseView() {
+    if (!modal || modal.id !== 'book-revise') return;
+    const isAppend = modal.reviseMode === 'append';
+    const existing = modal.existingPages || [];
+    $('revise-mode-append').setAttribute('aria-checked', isAppend ? 'true' : 'false');
+    $('revise-mode-replace').setAttribute('aria-checked', !isAppend ? 'true' : 'false');
+    text('revise-mode-hint', isAppend
+      ? `保留现有 ${existing.length} 页并在末尾追加新页；读者的已有书签进度将安全保留，下次可继续读新增页面。`
+      : '用下方编辑内容整体替换全书（1–50 页）；正在阅读的进度会安全重置为从第 1 页重新开始。');
+    text('revise-pages-title', isAppend ? '追加新书页' : '全书修订页');
+    show('revise-existing-preview', isAppend && existing.length > 0);
+    text('revise-existing-summary', `查看当前已有书页（共 ${existing.length} 页）`);
+    $('revise-existing-list').replaceChildren(...existing.map((body, idx) =>
+      node('div', 'revise-existing-page', node('strong', '', `第 ${idx + 1} 页`), node('p', '', body))));
+    if (isAppend && existing.length >= 50) {
+      problem('本书已达 50 页上限，无法继续追加；请切换到「整本替换修订」。');
+    } else {
+      problem('');
+    }
+    renderRevisePages();
+    controls();
+  }
+
+  async function loadBookPagesForRevision(book) {
+    if (!modal || modal.id !== 'book-revise' || modal.bookId !== book.id) return;
+    modal.reviseLoaded = false;
+    show('revise-editor', false);
+    show('revise-reload', false);
+    text('revise-loading', '正在从世界档案读取当前书页…');
+    problem('');
+    controls();
+    try {
+      const data = await api('book-pages', { entityId: book.id, version: state.version });
+      if (signal.aborted || modal?.id !== 'book-revise' || modal.bookId !== book.id) return;
+      if (!Array.isArray(data.pages) || !data.pages.length) throw Error('book-pages');
+      modal.reviseLoaded = true;
+      modal.contentRevision = data.contentRevision;
+      modal.existingPages = [...data.pages];
+      modal.appendPages = [''];
+      modal.replacePages = [...data.pages];
+      modal.reviseMode = data.pages.length >= 50 ? 'replace' : 'append';
+      text('revise-book-meta', `《${data.name || book.name}》 · 当前共 ${data.pages.length} 页 · 内容版本 v${data.contentRevision}`);
+      text('revise-loading', '');
+      show('revise-editor', true);
+      show('revise-paste-box', false);
+      updateBookReviseView();
+    } catch (e) {
+      if (signal.aborted || modal?.id !== 'book-revise' || modal.bookId !== book.id) return;
+      text('revise-loading', '');
+      show('revise-reload', true);
+      problem(e.conflict ? '小镇状态已更新，请点击「重新读取书页」。' : failure(e));
+      controls();
+      if (e.conflict) await refresh();
+    }
+  }
+
+  function openBookRevision(book) {
+    if (pendingWorld) return recoverWorld();
+    openSheet('book-revise', `续写/修订 · ${book.name}`, {
+      bookId: book.id,
+      bookName: book.name,
+      reviseLoaded: false,
+      reviseMode: 'append',
+      existingPages: [],
+      appendPages: [''],
+      replacePages: [''],
+    });
+    text('revise-book-meta', `${book.name} · 正在加载书页…`);
+    loadBookPagesForRevision(book);
+  }
+
+  click('revise-reload', () => {
+    if (modal?.id === 'book-revise') loadBookPagesForRevision({ id: modal.bookId, name: modal.bookName });
+  });
+  click('revise-mode-append', () => {
+    if (modal?.id !== 'book-revise' || !modal.reviseLoaded) return;
+    modal.reviseMode = 'append';
+    updateBookReviseView();
+  });
+  click('revise-mode-replace', () => {
+    if (modal?.id !== 'book-revise' || !modal.reviseLoaded) return;
+    modal.reviseMode = 'replace';
+    updateBookReviseView();
+  });
+  click('revise-add-page', () => {
+    if (modal?.id !== 'book-revise' || !modal.reviseLoaded) return;
+    const isAppend = modal.reviseMode === 'append';
+    const pages = isAppend ? modal.appendPages : modal.replacePages;
+    const totalAfter = (isAppend ? modal.existingPages.length : 0) + pages.length;
+    if (totalAfter >= 50) return problem('总页数最多 50 页。');
+    pages.push('');
+    problem('');
+    renderRevisePages();
+    $('revise-pages-list').querySelector('.book-page-card:last-child textarea')?.focus();
+  });
+  click('revise-toggle-paste', () => {
+    const next = $('revise-paste-box').hidden;
+    show('revise-paste-box', next);
+    if (next) $('revise-paste-input').focus();
+  });
+  click('revise-paste-cancel', () => show('revise-paste-box', false));
+  on('revise-paste-input', 'input', () => {
+    if (modal?.id !== 'book-revise') return;
+    const maxAllowed = modal.reviseMode === 'append' ? Math.max(1, 50 - modal.existingPages.length) : 50;
+    const res = splitTextToPages($('revise-paste-input').value, 800, maxAllowed);
+    text('revise-paste-preview', res.pages.length
+      ? `预计切分为 ${res.pages.length} 页${res.truncated ? `（已达可用上限 ${maxAllowed} 页）` : ''}`
+      : '请输入正文内容');
+  });
+  function applyReviseSplit(appendIntoList) {
+    if (modal?.id !== 'book-revise' || !modal.reviseLoaded) return;
+    const isAppend = modal.reviseMode === 'append';
+    const maxAllowed = isAppend ? Math.max(0, 50 - modal.existingPages.length) : 50;
+    if (maxAllowed <= 0) return problem('总页数已达 50 页上限，请切换到「整本替换修订」。');
+    const { pages, truncated } = splitTextToPages($('revise-paste-input').value, 800, maxAllowed);
+    if (!pages.length) return problem('请先粘贴有效文本再分页。');
+    const targetList = isAppend ? modal.appendPages : modal.replacePages;
+    if (appendIntoList) {
+      const base = targetList.length === 1 && !targetList[0].trim() ? [] : targetList;
+      if (base.length + pages.length > maxAllowed) return problem(`超出可用页数上限（最多 ${maxAllowed} 页）。`);
+      const next = [...base, ...pages];
+      if (isAppend) modal.appendPages = next;
+      else modal.replacePages = next;
+    } else {
+      if (isAppend) modal.appendPages = pages;
+      else modal.replacePages = pages;
+    }
+    show('revise-paste-box', false);
+    $('revise-paste-input').value = '';
+    text('revise-paste-preview', '');
+    problem(truncated ? `文本已按前 ${maxAllowed} 页导入；超出部分请精简。` : '');
+    renderRevisePages();
+  }
+  click('revise-paste-append', () => applyReviseSplit(true));
+  click('revise-paste-replace', () => applyReviseSplit(false));
+  click('revise-import-file', () => $('revise-book-file').click());
+  on('revise-book-file', 'change', async () => {
+    const file = $('revise-book-file').files[0], owner = modal;
+    $('revise-book-file').value = '';
+    if (!file || owner?.id !== 'book-revise' || !owner.reviseLoaded) return;
+    const task = pendingFile = Symbol();
+    controls();
+    const valid = () => !signal.aborted && owner === modal && pendingFile === task;
+    try {
+      if (file.size > 512 * 1024) throw Error('size');
+      const raw = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+      if (!valid()) return;
+      if (raw.includes('\0')) throw Error('null');
+      const isAppend = owner.reviseMode === 'append';
+      const maxAllowed = isAppend ? Math.max(0, 50 - owner.existingPages.length) : 50;
+      if (maxAllowed <= 0) return problem('总页数已达 50 页上限，请切换到「整本替换修订」。');
+      const { pages, truncated } = splitTextToPages(raw, 800, maxAllowed);
+      if (!pages.length) throw Error('empty');
+      if (isAppend) owner.appendPages = pages;
+      else owner.replacePages = pages;
+      renderRevisePages();
+      problem(truncated ? `文件较长，已自动分页导入前 ${maxAllowed} 页。` : '');
+      if (!truncated) toast(`已导入并分页为 ${pages.length} 页`);
+    } catch {
+      if (valid()) problem('请导入 512 KB 以内非空的 UTF-8 .txt 或 .md 文本文件。');
+    } finally {
+      if (valid()) { pendingFile = 0; controls(); }
+    }
+  });
+
+  submit('book-revise', () => {
+    if (pendingWorld || modal?.id !== 'book-revise' || !modal.reviseLoaded) return;
+    const mode = modal.reviseMode;
+    const pages = [...(mode === 'append' ? modal.appendPages : modal.replacePages)];
+    if (!pages.length || pages.length > 50 || pages.some(p => typeof p !== 'string' || !p.trim() || p.length > 1000)) {
+      return problem('请填写 1–50 页有效内容，每页 1–1000 字且不可全为空白。');
+    }
+    if (mode === 'append' && modal.existingPages.length + pages.length > 50) {
+      return problem(`追加后总页数将超过 50 页上限（现有 ${modal.existingPages.length} 页）。`);
+    }
+    const bookName = modal.bookName;
+    write('book', { entityId: modal.bookId, mode, pages }, modal, data => {
+      closeSheet();
+      toast(`已${mode === 'append' ? '追加' : '修订'}书页 · ${bookName}（共 ${data.pageCount ?? pages.length} 页）`);
     });
   });
 

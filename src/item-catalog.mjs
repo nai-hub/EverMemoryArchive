@@ -346,7 +346,17 @@ const RAW_DEFS = [
     salienceTier: 1,
     traits: ['consumable'],
     consumable: { kind: 'food', stackable: true },
-    defaultTags: ['food'],
+    defaultTags: ['edible', 'food'],
+  },
+  {
+    defId: 'ingredient.custom',
+    category: 'ingredient',
+    defaultName: '烹饪食材',
+    fixed: false,
+    salienceTier: 2,
+    traits: ['consumable'],
+    consumable: { kind: 'ingredient', stackable: true },
+    defaultTags: ['edible', 'ingredient'],
   },
   {
     defId: 'water.custom',
@@ -584,8 +594,40 @@ const KIND_MAP = Object.freeze({
   book: 'book.custom',
   food: 'food.custom',
   water: 'water.custom',
+  ingredient: 'ingredient.custom',
   item: 'item.custom',
 });
+
+export const CULINARY_TAG_GROUPS = Object.freeze({
+  fruit: Object.freeze(['edible', 'fruit', 'culinary_fruit']),
+  seafood: Object.freeze(['edible', 'seafood']),
+  herb: Object.freeze(['edible', 'herb', 'aromatic']),
+  grain: Object.freeze(['edible', 'grain']),
+  bread: Object.freeze(['edible', 'grain', 'bread', 'baked']),
+  rice: Object.freeze(['edible', 'grain', 'rice', 'staple']),
+  vegetable: Object.freeze(['edible', 'vegetable']),
+  fish: Object.freeze(['edible', 'seafood', 'fish']),
+  seaweed: Object.freeze(['edible', 'seafood', 'seaweed', 'vegetable']),
+  sweet: Object.freeze(['sweet']),
+  savory: Object.freeze(['savory']),
+});
+
+export function expandCulinaryTags(rawTags) {
+  if (!Array.isArray(rawTags) || Object.getPrototypeOf(rawTags) !== Array.prototype ||
+      Reflect.ownKeys(rawTags).length !== rawTags.length + 1 || rawTags.length < 1 || rawTags.length > 8) {
+    throw Error('INVALID_ARGUMENT');
+  }
+  const out = ['edible'];
+  for (const tag of rawTags) {
+    if (typeof tag !== 'string' || !Object.hasOwn(CULINARY_TAG_GROUPS, tag)) {
+      throw Error('INVALID_ARGUMENT');
+    }
+    for (const expanded of CULINARY_TAG_GROUPS[tag]) {
+      if (!out.includes(expanded)) out.push(expanded);
+    }
+  }
+  return out;
+}
 
 export function hasDef(defId) {
   return typeof defId === 'string' && CATALOG.has(defId);

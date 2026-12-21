@@ -301,7 +301,7 @@ test('R12-09 E2E: openTown(ema-tools/5) 空闲自主回合 -> personalDrivers + 
   assert.equal(wishRow.status, 'forgotten');
 
   // 4) 再次进入空闲回合：activeWishes 已清空，已排入日程可见
-  ms += 1900 * 1000;
+  ms += 2800 * 1000;
   f.reply.push(req => {
     const snap = townData(req);
     assert.ok(snap.memoryCues.personalDrivers);

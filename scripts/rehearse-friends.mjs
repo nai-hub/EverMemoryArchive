@@ -9,7 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 const repo=resolve(import.meta.dirname,'..');
 const seed=join(repo,'dist/ema-friends-8O5aQI/package');
-const previous=join(repo,'dist/ema-friends-5FnheR/package');
+const previous=join(repo,'dist/ema-friends-aphgu9/package');
 // Workers inherit --import, including the ones inspecting the synthetic model routes.
 const offline='data:text/javascript,'+encodeURIComponent(`
   import {Socket} from 'node:net';
@@ -25,7 +25,7 @@ if (!process.argv[2]) {
     } finally {rmSync(dir,{recursive:true,force:true});}
   }
   assert.ok(existsSync(seed),'Required 0.5.6 seed missing: 8O5aQI');
-  assert.ok(existsSync(previous),'Required 0.6.0 predecessor missing: 5FnheR');
+  assert.ok(existsSync(previous),'Required 0.6.1 predecessor missing: aphgu9');
   rehearse('isolated');
   rehearse('online-060');
   rehearse('solo-ok');
@@ -51,8 +51,8 @@ if (!process.argv[2]) {
   const solo=join(repo,'dist/ema-friends-upXshy/package');
   const legacy=!online && existsSync(solo);
   const host={dataPaths:()=>({dataDir:sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')})};
-  const currentService=()=>import(join(target,'lib-v061/service.mjs'));
-  const oldService=()=>import(join(target,'lib-v060/service.mjs'));
+  const currentService=()=>import(join(target,'lib-v062/service.mjs'));
+  const oldService=()=>import(join(target,'lib-v061/service.mjs'));
   const flash='deepseek/deepseek-v4-flash',pro='deepseek/deepseek-v4-pro';
   const defaults={chatModel:flash,lifeModel:flash};
   if (online) {
@@ -98,10 +98,10 @@ output = 0.28
   async function switchOnline(version) {
     assertWriterHeld();
     const result=await run({apply:true});
-    assert.equal(result.from,'0.6.0');
-    assert.equal(result.to,'0.6.1');
-    assert.equal(result.rollbackVersion,'0.6.0');
-    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v061']);
+    assert.equal(result.from,'0.6.1');
+    assert.equal(result.to,'0.6.2');
+    assert.equal(result.rollbackVersion,'0.6.1');
+    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v062']);
     assertWriterHeld();
     verifyNewBackups(1,version);
     // Mimic Penguin starting the new module before disposing the old one.
@@ -175,7 +175,7 @@ output = 0.28
     });
   }
   async function rehearseApproval(before,legacyState) {
-    const lib=join(target,'lib-v061');
+    const lib=join(target,'lib-v062');
     const {service}=await currentService();
     const {previewM2M3Upgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
@@ -241,10 +241,10 @@ output = 0.28
     api=await service(host);assertWriterHeld();
     checkContinuity(await state(),after);
     assert.deepEqual(migrationState(),converted);
-    console.log('0.5.6 seed → 0.6.0 → 0.6.1 · no implicit grant · approved tools v2 → v3 / body 1 → 2 · idempotent reopen · two isolated restores');
+    console.log('0.5.6 seed → 0.6.1 → 0.6.2 · no implicit grant · approved tools v2 → v3 / body 1 → 2 · idempotent reopen · two isolated restores');
   }
   async function rehearseChatUpgrade(before) {
-    const lib=join(target,'lib-v061');
+    const lib=join(target,'lib-v062');
     const {service}=await currentService();
     const {previewChatUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r11-chat.json');
@@ -278,10 +278,10 @@ output = 0.28
     // Reopen idempotently with same still-valid approval
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.1 online --chat · ema-tools/3 → ema-tools/4 · chat_thread_state · idempotent reopen');
+    console.log('0.6.2 online --chat · ema-tools/3 → ema-tools/4 · chat_thread_state · idempotent reopen');
   }
   async function rehearseMemoryUpgrade(before) {
-    const lib=join(target,'lib-v061');
+    const lib=join(target,'lib-v062');
     const {service}=await currentService();
     const {previewMemoryUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r12-memory.json');
@@ -312,10 +312,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.1 online --memory · ema-tools/4 → ema-tools/5 · remember · idempotent reopen');
+    console.log('0.6.2 online --memory · ema-tools/4 → ema-tools/5 · remember · idempotent reopen');
   }
   async function rehearseLivingUpgrade(before) {
-    const lib=join(target,'lib-v061');
+    const lib=join(target,'lib-v062');
     const {service}=await currentService();
     const {previewLivingUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
@@ -341,10 +341,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.1 online --living · seaside-r13-living · 3 beds/lamp/desk/cookware/shelf/noteboard · idempotent reopen');
+    console.log('0.6.2 online --living · seaside-r13-living · 3 beds/lamp/desk/cookware/shelf/noteboard · idempotent reopen');
   }
   async function rehearseEntitiesUpgrade(before) {
-    const lib=join(target,'lib-v061');
+    const lib=join(target,'lib-v062');
     const {service}=await currentService();
     const {previewEntitiesUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
@@ -372,10 +372,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.1 online --entities · seaside-r13-entities · world_entities + traits · idempotent reopen');
+    console.log('0.6.2 online --entities · seaside-r13-entities · world_entities + traits · idempotent reopen');
   }
   async function rehearseEcologyUpgrade(before) {
-    const lib=join(target,'lib-v061');
+    const lib=join(target,'lib-v062');
     const {service}=await currentService();
     const {previewEcologyUpgrade,applyEcologyUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {openStore}=await import(join(lib,'engine/store.mjs'));
@@ -412,10 +412,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.1 online --ecology · seaside-r13-ecology · solar/weather/wetness/world_sources · idempotent reopen');
+    console.log('0.6.2 online --ecology · seaside-r13-ecology · solar/weather/wetness/world_sources · idempotent reopen');
   }
   async function rehearseCraftUpgrade(before) {
-    const lib=join(target,'lib-v061');
+    const lib=join(target,'lib-v062');
     const {service}=await currentService();
     const {previewCraftUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {toolCatalogDigest}=await import(join(lib,'engine/tool-catalog.mjs'));
@@ -454,7 +454,7 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.1 online --craft · ema-tools/5 → ema-tools/6 · cookbook/ingredients/world_notes/plant · idempotent reopen');
+    console.log('0.6.2 online --craft · ema-tools/5 → ema-tools/6 · cookbook/ingredients/world_notes/plant · idempotent reopen');
   }
   async function post(op,version,fields) {
     const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
@@ -466,11 +466,11 @@ output = 0.28
     // the same archive. Verify the SDK receipt before loading 0511's graph.
     renameSync(target,resolve('seed-code-056'));
     const predecessor=sdk.readLibraryPackage(previous);
-    assert.equal(predecessor.version,'0.6.0');
-    assert.equal(predecessor.workbenches[0].version,'2026.12.21.1');
+    assert.equal(predecessor.version,'0.6.1');
+    assert.equal(predecessor.workbenches[0].version,'2026.12.21.2');
     await sdk.installPluginWorkbenches(root,projectId,agentId,predecessor);
     const handoff=await run();
-    assert.equal(handoff.action,'upgrade');assert.equal(handoff.from,'0.6.0');assert.equal(handoff.to,'0.6.1');
+    assert.equal(handoff.action,'upgrade');assert.equal(handoff.from,'0.6.1');assert.equal(handoff.to,'0.6.2');
   }
   // Separate HOME per case. Write both intentions through the 0511 engine's
   // actual tool path, then hand the same archive to the installed 0.5.13 service.
@@ -492,12 +492,12 @@ output = 0.28
     const room=(await post('create',0,{id:'solo',name:'海',address:'朋友',profile:'海边读书',training:'',avatar:''})).people[0].session;
     await api.close();unlock();
     await installPredecessor();
-    const lib=join(target,'lib-v060');
+    const lib=join(target,'lib-v061');
     const {openTown}=await import(join(lib,'engine/town.mjs'));
     const {localArchive}=await import(join(lib,'local.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
     const {default:card}=await import(join(lib,'atori.json'),{with:{type:'json'}});
-    const {previewM2M3Upgrade}=await import(join(bundle,'workbenches/ema-friends/lib-v061/engine/town-upgrade.mjs'));
+    const {previewM2M3Upgrade}=await import(join(bundle,'workbenches/ema-friends/lib-v062/engine/town-upgrade.mjs'));
     const lock=acquireWriter(folder);
     const queue=['solo-a','solo-b',null];
     api=openTown({...localArchive(),projectId,worldInstanceId,world,card,sdk,automatic:false,clock:()=>ms,
@@ -521,7 +521,7 @@ output = 0.28
     const rows=()=>inspect(folder,db=>db.prepare('SELECT * FROM intentions JOIN intent_scope USING(intentId) ORDER BY intentId').all().map(r=>({...r})));
     const before=rows(),attempts=()=>inspect(folder,db=>db.prepare('SELECT count(*) n FROM gate_attempt').get().n),count=attempts();
     assert.equal(before.length,drift?3:2);
-    assert.equal((await run({apply:true})).from,'0.6.0');
+    assert.equal((await run({apply:true})).from,'0.6.1');
     const {service}=await currentService();const replacement=service(host);
     await api.close();lock();api=await replacement;
     for (let i=0;i<2;i++) {
@@ -532,7 +532,7 @@ output = 0.28
       assert.equal(inspect(folder,db=>db.prepare('SELECT count(*) n FROM tool_migrations').get().n),drift?0:1);
       await api.close();if (!i) api=await service(host);
     }
-    console.log('060 two solo intentions → 0.6.1 staged online ·',drift?'private drift: original grants preserved':'approved once','· reopen · no extra attempts');
+    console.log('061 two solo intentions → 0.6.2 staged online ·',drift?'private drift: original grants preserved':'approved once','· reopen · no extra attempts');
   }
   if (soloProbe) await soloCase(process.argv[2]==='solo-drift');
   else   try {
@@ -543,7 +543,7 @@ output = 0.28
       await sdk.installPluginWorkbenches(root,projectId,agentId,plugin);
     }
     const plan=await run();assert.equal(plan.action,online || legacy?'upgrade':'install');
-    assert.equal(plan.to,'0.6.1');
+    assert.equal(plan.to,'0.6.2');
     if (online) {
       // New 0511 roles already have catalog 3 / rule 2. Create the legacy role
       // using the verified 056 service, not by editing a database or a package.
@@ -605,7 +605,7 @@ output = 0.28
       assert.equal(disabled.status,404);
       assert.equal((await state()).version,saved.version);
       const plan=await run({rollback:true});
-      assert.equal(plan.to,'0.6.0');assert.equal(plan.rollbackBlocked,true);
+      assert.equal(plan.to,'0.6.1');assert.equal(plan.rollbackBlocked,true);
       await assert.rejects(run({apply:true,rollback:true}),/INCOMPATIBLE_TOWN_ROLLBACK/);
       expected=await state();
       await api.close();
@@ -646,7 +646,7 @@ output = 0.28
     assert.ok(loaded.people[0].channels.every(c=>c.configured && !c.connected));
     for(const {channel} of platforms) await change({channel,remove:true});
     assert.equal((await state()).people[0].usage.attempts,0);
-    const scenario=online?'0.6.0 online → 0.6.1 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.6.1 → 0.2.0 → 0.6.1':'0.6.1 install + reopen';
+    const scenario=online?'0.6.1 online → 0.6.2 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.6.2 → 0.2.0 → 0.6.2':'0.6.2 install + reopen';
     await api.close();
     acquireWriter(folder)();
     console.log(scenario,'· single writer · same role and settings · zero attempts · verified backups',verified.size);
@@ -703,7 +703,7 @@ async function rehearseHold(sdk,target) {
   assert.equal(hold.length,1);assert.equal(hold[0].actual,null);
   assert.equal(hold[0].input_units,1000000);assert.equal(hold[0].worst,1588224);
 
-  const {openTown}=await import(join(target,'lib-v061/engine/town.mjs'));
+  const {openTown}=await import(join(target,'lib-v062/engine/town.mjs'));
   town=openTown(args);
   async function checkHold(attempts) {
     const snapshot=await call('state'),person=snapshot.people[0],usage=person.usage;
@@ -727,5 +727,5 @@ async function rehearseHold(sdk,target) {
     assert.deepEqual(usage.ledger.map(({kind,state,cost})=>[kind,state,cost]),
       [['base','settled',0.001789],['leisure','unknown',amount]]);
   } finally {await town.close();}
-  console.log('0.5.0 → 0.6.1 · hold.sqlite · $1.588224 unchanged · independent chat settled · two simulated attempts, no replay');
+  console.log('0.5.0 → 0.6.2 · hold.sqlite · $1.588224 unchanged · independent chat settled · two simulated attempts, no replay');
 }

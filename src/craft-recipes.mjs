@@ -22,7 +22,7 @@ const ALIAS_MATERIALS = Object.freeze([
 ]);
 
 const RECOGNIZABLE_TAG = new Set(['water', 'edible', 'hard_inedible']);
-const GENERIC_CUSTOM_DEFS = new Set(['food.custom', 'water.custom', 'item.custom', 'object.solid']);
+const GENERIC_CUSTOM_DEFS = new Set(['food.custom', 'ingredient.custom', 'water.custom', 'item.custom', 'object.solid']);
 
 const RECIPES = Object.freeze([
   {

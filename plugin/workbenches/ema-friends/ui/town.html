@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>星渡小镇 · EMA 异世界朋友收集</title>
+  <link rel="icon" href="icon.webp" type="image/webp">
   <link rel="stylesheet" href="town.css" data-workbench-base>
   <script type="module" src="town.js"></script>
 </head>
@@ -292,20 +293,134 @@
         </div>
         <form id="construction" class="stack" autocomplete="off">
           <p>环境管理 · 变更会保留在世界中，朋友们自行决定是否前往或使用。</p>
-          <div class="inline presets"><strong>预置地点</strong><button type="button">图书馆</button><button type="button">面包房</button><button type="button">海边公园</button><button type="button">山坡小屋</button></div>
-          <div class="fields"><label>类型<select id="kind"><option value="place">地点</option><option value="facility">公共设施</option><option value="house">住宅</option><option value="book">书籍</option><option value="food">食物</option><option value="water">饮水</option><option value="item">物品</option></select></label>
-            <label>名称<input id="building-name" maxlength="32" required></label></div>
-          <label><span id="target-label"></span><select id="target" required></select></label>
-          <div class="fields" id="template-fields" hidden>
-            <label>物品模板<select id="item-template" aria-describedby="template-hint"></select></label>
-            <label id="capacity-field">容量<input id="capacity" type="number" min="1" step="1"></label>
-            <small id="template-hint" class="template-hint"></small>
+          <div id="build-modes" class="build-modes" role="tablist" aria-label="建造分类">
+            <button type="button" role="tab" id="mode-book" data-mode="book" aria-selected="true">添加书籍</button>
+            <button type="button" role="tab" id="mode-fixture" data-mode="fixture" aria-selected="false">摆设与设施</button>
+            <button type="button" role="tab" id="mode-consumable" data-mode="consumable" aria-selected="false">食物、饮水与食材</button>
+            <button type="button" role="tab" id="mode-place" data-mode="place" aria-selected="false">扩建新地点</button>
           </div>
-          <label id="region-field">所在区域（可选）<input id="region" maxlength="20"></label>
-          <label id="pages-field">书页 · 每行一页，共 1–20 页，每页最多 500 字<textarea id="pages" rows="5"></textarea></label>
-          <label id="portions-field">份数<input id="portions" type="number" min="1" max="100" value="1"></label>
+          <div id="place-presets" class="inline presets" hidden><strong>预置地点</strong><button type="button">图书馆</button><button type="button">面包房</button><button type="button">海边公园</button><button type="button">山坡小屋</button></div>
+          <div id="place-fields" class="stack" hidden>
+            <div class="fields">
+              <label id="place-kind-field">地点类型<select id="place-kind"><option value="place">地点</option><option value="facility">公共设施</option><option value="house">住宅</option></select></label>
+              <label id="region-field">所在区域（可选）<input id="region" maxlength="20" placeholder="例如 中心街、沿海"></label>
+            </div>
+            <div id="sheltered-field" class="stack-sm">
+              <span class="field-label">遮雨属性</span>
+              <div id="sheltered-options" class="segmented" role="radiogroup" aria-label="遮雨属性">
+                <button type="button" role="radio" id="shelter-indoor" data-sheltered="true" aria-checked="true">室内避雨</button>
+                <button type="button" role="radio" id="shelter-outdoor" data-sheltered="false" aria-checked="false">户外露天</button>
+              </div>
+              <small id="sheltered-hint" class="field-hint"></small>
+            </div>
+          </div>
+          <div class="fields">
+            <label>名称<input id="building-name" maxlength="32" required></label>
+            <label><span id="target-label">放置地点</span><select id="target" required></select></label>
+          </div>
+          <div id="parent-field" class="stack-sm" hidden>
+            <label>放入容器（可选）<select id="parent-container"></select></label>
+            <small id="parent-hint" class="field-hint"></small>
+          </div>
+          <div id="template-fields" class="stack" hidden>
+            <div class="stack-sm">
+              <span class="field-label">摆设与设施模板（固定放置，不可移动）</span>
+              <div id="fixture-grid" class="fixture-grid" role="radiogroup" aria-label="摆设与设施模板"></div>
+              <small id="template-hint" class="template-hint"></small>
+            </div>
+            <label id="capacity-field">容量<input id="capacity" type="number" min="1" step="1"></label>
+          </div>
+          <div id="consumable-fields" class="stack" hidden>
+            <div class="stack-sm">
+              <span class="field-label">补给与食材类型</span>
+              <div id="consumable-kinds" class="segmented" role="radiogroup" aria-label="食物、饮水与食材类型">
+                <button type="button" role="radio" data-consumable="ingredient" aria-checked="true">烹饪食材</button>
+                <button type="button" role="radio" data-consumable="food" aria-checked="false">即食食物</button>
+                <button type="button" role="radio" data-consumable="water" aria-checked="false">饮水</button>
+                <button type="button" role="radio" data-consumable="vessel" aria-checked="false">盛水容器</button>
+              </div>
+              <small id="consumable-hint" class="field-hint"></small>
+            </div>
+            <label id="portions-field">份数<input id="portions" type="number" min="1" max="100" value="1"></label>
+            <label id="vessel-capacity-field" hidden>容器容量（份）<input id="vessel-capacity" type="number" min="1" max="16" value="1"></label>
+            <div id="culinary-tags-field" class="stack-sm" hidden>
+              <span class="field-label">食材烹饪标签（最多选 8 个）</span>
+              <div id="culinary-tags" class="tag-grid" role="group" aria-label="烹饪标签"></div>
+              <small id="culinary-tags-hint" class="field-hint"></small>
+            </div>
+          </div>
+          <div id="pages-field" class="stack">
+            <div class="row book-editor-head">
+              <div class="stack-xs">
+                <span class="field-label">结构化多页编辑器</span>
+                <small id="book-pages-summary" class="field-hint">共 1 / 50 页 · 支持页内回车分段，每页 1–1000 字</small>
+              </div>
+              <div class="inline book-editor-actions">
+                <button type="button" id="add-book-page" class="outline">+ 新增一页</button>
+                <button type="button" id="import-book-file" class="outline">导入 .txt/.md</button>
+                <button type="button" id="toggle-paste-split" class="outline">粘贴自动分页</button>
+                <input type="file" id="book-file" accept=".txt,.md,text/plain,text/markdown" hidden>
+              </div>
+            </div>
+            <div id="paste-split-box" class="panel inset stack-sm paste-split-box" hidden>
+              <label>粘贴长文本（按约 800 字在段落换行处切分，最多 50 页）
+                <textarea id="paste-split-input" rows="4" placeholder="粘贴小说、手札、信件或菜谱全文…"></textarea>
+              </label>
+              <small id="paste-split-preview" class="field-hint"></small>
+              <div class="inline actions">
+                <button type="button" id="paste-split-cancel" class="outline">取消</button>
+                <button type="button" id="paste-split-append" class="outline">追加到末尾</button>
+                <button type="button" id="paste-split-replace" class="outline">替换当前书页</button>
+              </div>
+            </div>
+            <div id="book-pages-list" class="book-pages-list"></div>
+          </div>
           <label class="check"><input type="checkbox" id="texture">生成本地程序贴图 · 不调用模型，不计费</label>
           <div class="paper inline" id="build-preview"></div><button id="confirm-build" class="primary">确认建设</button>
+        </form>
+        <form id="book-revise" class="stack" autocomplete="off" hidden>
+          <p id="revise-book-meta" class="paper"></p>
+          <p id="revise-loading" class="field-hint" role="status"></p>
+          <div id="revise-editor" class="stack" hidden>
+            <div class="stack-sm">
+              <span class="field-label">修订方式</span>
+              <div id="revise-modes" class="segmented" role="radiogroup" aria-label="书籍修订方式">
+                <button type="button" role="radio" id="revise-mode-append" data-revise-mode="append" aria-checked="true">末尾追加新页</button>
+                <button type="button" role="radio" id="revise-mode-replace" data-revise-mode="replace" aria-checked="false">整本替换修订</button>
+              </div>
+              <small id="revise-mode-hint" class="field-hint"></small>
+            </div>
+            <details id="revise-existing-preview" class="revise-existing">
+              <summary id="revise-existing-summary">查看当前已有书页</summary>
+              <div id="revise-existing-list" class="stack-sm"></div>
+            </details>
+            <div class="row book-editor-head">
+              <div class="stack-xs">
+                <span class="field-label" id="revise-pages-title">新增书页</span>
+                <small id="revise-pages-summary" class="field-hint"></small>
+              </div>
+              <div class="inline book-editor-actions">
+                <button type="button" id="revise-add-page" class="outline">+ 新增一页</button>
+                <button type="button" id="revise-import-file" class="outline">导入 .txt/.md</button>
+                <button type="button" id="revise-toggle-paste" class="outline">粘贴自动分页</button>
+                <input type="file" id="revise-book-file" accept=".txt,.md,text/plain,text/markdown" hidden>
+              </div>
+            </div>
+            <div id="revise-paste-box" class="panel inset stack-sm paste-split-box" hidden>
+              <label>粘贴长文本（按约 800 字在段落换行处切分）
+                <textarea id="revise-paste-input" rows="4" placeholder="粘贴要追加或替换的长文本…"></textarea>
+              </label>
+              <small id="revise-paste-preview" class="field-hint"></small>
+              <div class="inline actions">
+                <button type="button" id="revise-paste-cancel" class="outline">取消</button>
+                <button type="button" id="revise-paste-append" class="outline">追加到列表</button>
+                <button type="button" id="revise-paste-replace" class="outline">替换编辑列表</button>
+              </div>
+            </div>
+            <div id="revise-pages-list" class="book-pages-list"></div>
+            <button id="confirm-revise-book" class="primary">保存书籍修订</button>
+          </div>
+          <button type="button" id="revise-reload" class="outline" hidden>重新读取书页</button>
         </form>
         <div id="build-recovery" class="stack" hidden>
           <p class="warning" role="status" id="recovery-note"></p>

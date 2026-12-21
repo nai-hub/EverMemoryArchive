@@ -57,7 +57,7 @@ export function syncEnvironmentLights(db, tick, onDarken) {
 }
 
 export function validMaterialItem({ kind, portions, pages, contentRevision = 1 }) {
-  if (!actions.has(kind)) return true;
+  if (!actions.has(kind) && kind !== 'ingredient') return true;
   if (kind !== 'book') return bounded(portions, 1000);
   if (!Array.isArray(pages) || !bounded(pages.length, 256) || !bounded(contentRevision, Number.MAX_SAFE_INTEGER)) return false;
   for (let i = 0; i < pages.length; i++) {
@@ -298,13 +298,19 @@ export function appendMaterial(db, at, { places = [], actors = [], items = [], b
     }
   }
   for (const item of items) {
-    const { id, defId: givenDefId, kind, pages, portions, contentRevision = 1 } = item;
-    if (!actions.has(kind)) continue; // Ordinary objects have no inferred use.
+    const { id, defId: givenDefId, kind, pages, portions, contentRevision = 1, tags: rawTags } = item;
+    if (!actions.has(kind) && kind !== 'ingredient') continue; // Ordinary objects have no inferred use.
     if (!validMaterialItem(item)) throw TypeError('invalid material item');
     const defId = resolveDefId({ id, defId: givenDefId, kind, name: item.name });
     if (kind !== 'book') {
+      const mergedTags = [...defaultTagsFor(defId)];
+      if (Array.isArray(rawTags)) {
+        for (const t of rawTags) {
+          if (typeof t === 'string' && t && !mergedTags.includes(t)) mergedTags.push(t);
+        }
+      }
       run('INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,?,?,?,?,?)',
-        id, kind, RULE, portions, portions, JSON.stringify(defaultTagsFor(defId)));
+        id, kind, RULE, portions, portions, JSON.stringify(mergedTags));
       continue;
     }
     run('INSERT INTO entity_readables(entityId,rule,total,contentRevision) VALUES(?,?,?,?)',

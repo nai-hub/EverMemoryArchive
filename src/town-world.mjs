@@ -3,13 +3,13 @@ import { activityCarries } from './material.mjs';
 import { publicFloorEntities, publicFacilities } from './object-rules.mjs';
 import { fixtureTemplatesList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
-import { isEnvironmentEnabled, solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness } from './environment-rules.mjs';
+import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness } from './environment-rules.mjs';
 const places = new Set(['place','house','facility']);
 
 const facilityTemplates = fixtureTemplatesList();
 
 export function townWorld({ db, worldInstanceId, bodyRule }) {
-  const { join, build, restock, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
+  const { join, build, reviseBook, bookPages, restock, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   db.exec(`
@@ -231,17 +231,58 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     });
   }
 
+  function publicBooks() {
+    if (!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_entities'") ||
+        !get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_readables'")) return [];
+    const rows = all(`SELECT e.id,e.defId,e.name,e.placeId,e.parentId,e.holderId,e.owner,e.users,
+        rd.total AS pagesCount,rd.contentRevision
+      FROM world_entities e
+      JOIN entity_readables rd ON rd.entityId=e.id AND rd.rule=1
+      WHERE e.rule=1 AND e.owner IS NULL AND e.users='[]' AND e.holderId IS NULL
+      ORDER BY e.id`);
+    const publicPlaceSet = new Set(all('SELECT id FROM town_public_places').map(r => r.id));
+    const entityByIdStmt = db.prepare('SELECT id,rule,owner,users,placeId,holderId,parentId FROM world_entities WHERE id=?');
+    const out = [];
+    for (const r of rows) {
+      let cur = r;
+      let placeId = r.placeId;
+      let ok = true;
+      let depth = 0;
+      while (!placeId && cur.parentId) {
+        if (++depth > 8) { ok = false; break; }
+        cur = entityByIdStmt.get(cur.parentId);
+        if (!cur || cur.rule !== 1 || cur.owner !== null || cur.users !== '[]' || cur.holderId !== null) {
+          ok = false; break;
+        }
+        placeId = cur.placeId;
+      }
+      if (!ok || !placeId || !publicPlaceSet.has(placeId)) continue;
+      out.push({
+        id: r.id,
+        defId: r.defId,
+        name: r.name,
+        placeId,
+        ...(r.parentId && { parentId: r.parentId }),
+        pagesCount: r.pagesCount,
+        contentRevision: r.contentRevision,
+      });
+    }
+    return out;
+  }
+
   function view(personaId,allPlans=false) {
     const at = tick();
     member(personaId);
     if (!get('SELECT 1 FROM world_actors WHERE id=?', personaId)) throw Error('FORBIDDEN');
     const envEnabled = isEnvironmentEnabled(db);
+    const hasRev = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_revision'");
     const map = new Map();
-    for (const p of all(`SELECT p.id,p.name,p.lit,b.kind,b.region,b.texture FROM town_public_places p
+    for (const p of all(`SELECT p.id,p.name,p.lit,b.kind,b.region,b.texture,b.sheltered FROM town_public_places p
       LEFT JOIN town_builds b ON b.objectId=p.id AND b.kind IN ('place','house','facility') ORDER BY p.id`)) {
       const light = envEnabled ? evaluatePlaceEnvironment(db, p.id, at).lit : !!p.lit;
       map.set(p.id, { id: p.id, name: p.name, neighbors: [], kind: p.kind ?? 'place',
-        ...(p.region && { region: p.region }), texture: !!p.texture, light });
+        ...(p.region && { region: p.region }), texture: !!p.texture, light,
+        ...((hasRev || envEnabled || p.sheltered !== null) && { sheltered: isPlaceSheltered(db, p.id) }) });
     }
     for (const { src, dst } of all(`SELECT src,dst FROM world_edges
       JOIN town_public_places a ON a.id=src JOIN town_public_places b ON b.id=dst ORDER BY src,dst`)) {
@@ -263,8 +304,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       floor.push({ ...rest, uses: affordances });
     }
     const actors = publicActors(at);
+    const books = publicBooks();
     const hasFacts = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='facts'");
-    const hasRev = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_revision'");
     const seq = hasFacts ? (get('SELECT coalesce(max(seq),0) n FROM facts')?.n ?? 0) : 0;
     const version = hasRev ? (get('SELECT version FROM town_revision')?.version ?? 0) : 0;
     const generatedAt = get('SELECT host_ms FROM ema_store WHERE singleton=1')?.host_ms ?? at;
@@ -285,15 +326,17 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     if (hasRev || facilities.length) {
       out.facilities = facilities;
       out.templates = facilityTemplates;
+      out.books = books;
       out.watermark = watermark;
     } else {
       Object.defineProperties(out, {
         facilities: { value: facilities, enumerable: false },
         templates: { value: facilityTemplates, enumerable: false },
+        books: { value: books, enumerable: false },
         watermark: { value: watermark, enumerable: false },
       });
     }
     return out;
   }
-  return { join, build, restock, displayName, view, currentJoint };
+  return { join, build, reviseBook, bookPages, restock, displayName, view, currentJoint };
 }

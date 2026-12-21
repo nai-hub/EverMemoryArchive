@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-20",
+  "updatedAt": "2026-12-21",
   "canonicalPlan": "EMA正式版/设计哲学与架构原则.md",
   "entries": [
     {
@@ -362,6 +362,30 @@
       "status": "reference",
       "owner": "ema_leader",
       "purpose": "BotW 灵感烹饪合成参考数据集（ema-cooking-synthesis.json）在 13-M3 及后续开发中的提取、公式求值与物权守恒使用说明"
+    },
+    {
+      "path": "docs/project/rebuild/14-世界大丰富行动开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段「EMA世界大丰富行动」规划（暂不固定总小阶段数）与 14-M1 目标、约束及 R14-01~08 验收准则"
+    },
+    {
+      "path": "docs/project/rebuild/14-世界大丰富行动开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段 14-M1 实现路径：Prompt 记忆去重瘦身、35~45m/深夜/互动后 nextAt 顺延、多页书籍修订与书架直放、sheltered/摆设与烹饪食材入口及 R14-01~08 用例"
+    },
+    {
+      "path": "docs/project/rebuild/14-M2-记忆浮现瘦身与精准联想开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段 14-M2「仿生记忆浮现瘦身与精准联想」规划（去数据库壳化、工作记忆折叠、焦点门控联想、两级浅线索浮现）与 R14-09~14 验收准则"
+    },
+    {
+      "path": "docs/project/rebuild/14-M2-记忆浮现瘦身与精准联想开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十四阶段 14-M2 实现路径：compactCognitionForPrompt / compactMemoryForPrompt、工作记忆折叠规则、焦点与背景词分离门控、浅线索截断与 R14-09~14 用例"
     }
   ]
 }

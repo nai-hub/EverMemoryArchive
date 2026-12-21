@@ -187,7 +187,7 @@ async function exercise(page,{origin},width) {
   const category = id => click(`#categories [aria-controls="${id}-panel"]`);
   const flash = 'deepseek/deepseek-v4-flash', pro = 'deepseek/deepseek-v4-pro';
   const bodies = path => requests.filter(r => r.path === path).map(r => r.body);
-  const writes = () => requests.filter(r => r.method === 'POST' && !['feed','history','external','export','growth','qr','ledger','receipt'].includes(r.path));
+  const writes = () => requests.filter(r => r.method === 'POST' && !['feed','history','external','export','growth','qr','ledger','receipt','book-pages'].includes(r.path));
   const response = path => page.waitForResponse(r => r.url() === base+path);
   async function command(selector,path,fields) {
     const count = bodies(path).length;
@@ -279,7 +279,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields,#construction,#book-revise,#build-modes,#fixture-grid,#culinary-tags,#book-pages-list,#revise-pages-list,#consumable-kinds,#sheltered-options')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -303,7 +303,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.6\.1(?!\.\d)/);
+    assert.match(sync, /版本 0\.6\.2(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -674,40 +674,224 @@ async function exercise(page,{origin},width) {
   if (await page.isEnabled('#follow')) await page.check('#follow');
   console.log(`restock receipt, no-op and synthetic delta verified at ${width}px`);
   const buildKeys = ['name','placeId','kind','texture'];
+  // 14-M1-D: 4-category build panel (#mode-book, #mode-fixture, #mode-consumable, #mode-place)
   await click('#build');
-  await click('.presets button:first-of-type');
+  assert.equal(await page.getAttribute('#mode-book','aria-selected'),'true');
+  await click('#mode-place');
+  await click('#place-presets button:first-of-type');
+  assert.equal(await page.getAttribute('#shelter-indoor','aria-checked'),'true');
   await fill('building-name','山海图书馆');
   await page.check('#texture');
   await screenshot('build');
-  const library = await command('#confirm-build','build',[...buildKeys,'region']);
+  const library = await command('#confirm-build','build',[...buildKeys,'region','sheltered']);
   assert.equal(library.b.texture,true);
+  assert.equal(library.b.sheltered,true);
   const location = library.result.world.places.find(p => p.name==='山海图书馆');
   assert.ok(location?.neighbors.includes(library.b.placeId));
-  for (const [kind,name] of [['book','春日来信'],['water','清水'],['food','米饭'],['item','纸风车'],['place','南坡'],['house','木屋']]) {
-    await click('#build'); await select('kind',kind); await select('target',location.id); await fill('building-name',name);
-    const keys = [...buildKeys];
-    if (kind==='book') { keys.push('pages'); await fill('pages','春天到了。\n海风也来了。'); }
-    if (['food','water'].includes(kind)) { keys.push('portions'); await fill('portions','3'); }
-    const result = await command('#confirm-build','build',keys);
-    assert.equal(result.b.texture,false);
-    assert.equal(result.b.kind,kind);
-    if (kind==='book') assert.deepEqual(result.b.pages,['春天到了。','海风也来了。']);
+  assert.equal(location?.sheltered,true);
+
+  // Build outdoor place (sheltered: false) via 海边公园 preset & house (sheltered: true)
+  await click('#build');
+  await click('#mode-place');
+  await click('#place-presets button:nth-of-type(3)');
+  assert.equal(await page.getAttribute('#shelter-outdoor','aria-checked'),'true');
+  await select('target',location.id);
+  await fill('building-name','南坡');
+  const outdoorPlace = await command('#confirm-build','build',[...buildKeys,'region','sheltered']);
+  assert.equal(outdoorPlace.b.kind,'place');
+  assert.equal(outdoorPlace.b.sheltered,false);
+
+  await click('#build');
+  await click('#mode-place');
+  await select('place-kind','house');
+  assert.equal(await page.getAttribute('#shelter-indoor','aria-checked'),'true');
+  await select('target',location.id);
+  await fill('building-name','木屋');
+  const woodHouse = await command('#confirm-build','build',[...buildKeys,'sheltered']);
+  assert.equal(woodHouse.b.kind,'house');
+  assert.equal(woodHouse.b.sheltered,true);
+
+  // Verify sheltered badges in #detail and #entities
+  await click('.marker:has-text("山海图书馆")');
+  assert.match(await page.textContent('#detail'),/室内避雨/);
+  await click('.marker:has-text("南坡")');
+  assert.match(await page.textContent('#detail'),/户外露天/);
+  await click('#list-tab');
+  assert.match(await page.locator('#entities .entity').filter({hasText:'南坡'}).textContent(),/户外露天/);
+  await click('#map-tab');
+
+  // Mode 1: structured multi-page book editor (newlines inside a page must NOT split pages),
+  // page reorder/delete, .txt/.md import auto-pagination, paste auto-split, and direct parentId into shelf.
+  await click('#build');
+  await select('target','study');
+  assert.ok((await page.locator('#parent-container option').allTextContents()).some(t => t.includes('公共书架')));
+  await select('parent-container','study-shelf');
+  await fill('building-name','《海边风物志》');
+  await page.locator('#book-pages-list .book-page-text').nth(0).fill('第一页第一段。\n\n第一页第二段。');
+  await click('#add-book-page');
+  await page.locator('#book-pages-list .book-page-text').nth(1).fill('第二页：海浪与礁石。');
+  await click('#add-book-page');
+  await page.locator('#book-pages-list .book-page-text').nth(2).fill('待删除页');
+  await page.locator('#book-pages-list .book-page-card').nth(2).getByRole('button',{name:/删除/}).click();
+  assert.equal(await page.locator('#book-pages-list .book-page-card').count(),2);
+  // Swap page 2 up then back down to verify reorder buttons
+  await page.locator('#book-pages-list .book-page-card').nth(1).getByRole('button',{name:/上移/}).click();
+  assert.equal(await page.locator('#book-pages-list .book-page-text').nth(0).inputValue(),'第二页：海浪与礁石。');
+  await page.locator('#book-pages-list .book-page-card').nth(0).getByRole('button',{name:/下移/}).click();
+  await screenshot('build-book');
+  const shelvedBook = await command('#confirm-build','build',[...buildKeys,'pages','parentId']);
+  assert.equal(shelvedBook.b.parentId,'study-shelf');
+  assert.deepEqual(shelvedBook.b.pages,['第一页第一段。\n\n第一页第二段。','第二页：海浪与礁石。']);
+
+  // Import .txt & paste auto-pagination into floor book at 山海图书馆
+  await click('#build');
+  await select('target',location.id);
+  await fill('building-name','春日来信');
+  const longArticle = [
+    '第一章 清晨海风。\n' + '浪花轻轻拍打着海岸线的石头，'.repeat(48),
+    '第二章 午后灯塔。\n' + '阳光洒在灯塔白色的墙壁与窗台上，'.repeat(48),
+  ].join('\n\n');
+  await page.setInputFiles('#book-file',{name:'spring.txt',mimeType:'text/plain',buffer:Buffer.from(longArticle)});
+  await page.waitForFunction(() => document.querySelectorAll('#book-pages-list .book-page-card').length >= 2);
+  // Also test paste auto-split replace
+  await click('#toggle-paste-split');
+  await fill('paste-split-input',longArticle);
+  assert.match(await page.textContent('#paste-split-preview'),/预计切分为 [2-9]\d* 页/);
+  await click('#paste-split-replace');
+  const splitPagesCount = await page.locator('#book-pages-list .book-page-card').count();
+  assert.ok(splitPagesCount >= 2);
+  const floorBook = await command('#confirm-build','build',[...buildKeys,'pages']);
+  assert.equal(floorBook.b.pages.length,splitPagesCount);
+  assert.ok(floorBook.b.pages.every(p => p.length <= 1000 && p.trim().length > 0));
+
+  // Existing book revision: append + replace on 《海边风物志》 in study-shelf (via /town/book-pages & /town/book)
+  await click('#list-tab');
+  await click('#entities button:has-text("海边小屋 · 书房")');
+  const shelvedRow = page.locator('#detail .container-book-row').filter({hasText:'《海边风物志》'});
+  assert.match(await shelvedRow.textContent(),/共 2 页 · 修订 v1/);
+  const verBeforeLoad = floorBook.result.version;
+  const [pagesResp] = await Promise.all([response('book-pages'), shelvedRow.locator('.revise-book-btn').click()]);
+  assert.equal(pagesResp.status(),200);
+  const loadedPages = await pagesResp.json();
+  assert.deepEqual(loadedPages.pages,['第一页第一段。\n\n第一页第二段。','第二页：海浪与礁石。']);
+  const stateAfterPages = await (await page.request.get(base+'state')).json();
+  assert.equal(stateAfterPages.version,verBeforeLoad);
+  await page.waitForSelector('#revise-editor:visible');
+  await page.locator('#revise-pages-list .book-page-text').nth(0).fill('第三页：夜色里的灯火。\n第二行。');
+  await screenshot('book-revise');
+  const appended = await command('#confirm-revise-book','book',['entityId','mode','pages']);
+  assert.equal(appended.b.mode,'append');
+  assert.match(await shelvedRow.textContent(),/共 3 页 · 修订 v2/);
+
+  // Reopen and perform replace revision
+  await Promise.all([response('book-pages'), shelvedRow.locator('.revise-book-btn').click()]);
+  await page.waitForSelector('#revise-editor:visible');
+  await click('#revise-mode-replace');
+  assert.equal(await page.locator('#revise-pages-list .book-page-card').count(),3);
+  await page.locator('#revise-pages-list .book-page-text').nth(0).fill('修订版第1页\n重新排版。');
+  const replaced = await command('#confirm-revise-book','book',['entityId','mode','pages']);
+  assert.equal(replaced.b.mode,'replace');
+  assert.match(await shelvedRow.textContent(),/共 3 页 · 修订 v3/);
+  await click('#map-tab');
+
+  // Mode 3: consumables — ingredient with culinary tags + parentId: cupboard, plus food, water & vessel
+  await click('#build');
+  await click('#mode-consumable');
+  await select('target','kitchen');
+  await select('parent-container','cupboard');
+  await fill('building-name','草莓');
+  await fill('portions','3');
+  // Submitting ingredient without main tag triggers friendly validation error
+  const beforeInvalidIng = bodies('build').length;
+  await click('#confirm-build');
+  await page.waitForSelector('#sheet-error:has-text("主类标签")');
+  assert.equal(bodies('build').length,beforeInvalidIng);
+  await click('#culinary-tags [data-tag="fruit"]');
+  await click('#culinary-tags [data-tag="sweet"]');
+  await screenshot('build-consumable');
+  const ingBuild = await command('#confirm-build','build',[...buildKeys,'portions','tags','parentId']);
+  assert.equal(ingBuild.b.kind,'ingredient');
+  assert.deepEqual(ingBuild.b.tags,['fruit','sweet']);
+  assert.equal(ingBuild.b.parentId,'cupboard');
+
+  // Verify 409 CONTAINER_FULL Chinese message in failure(error)
+  await click('#build');
+  await click('#mode-consumable');
+  await select('target','kitchen');
+  await select('parent-container','cupboard');
+  await fill('building-name','蓝莓');
+  await click('#culinary-tags [data-tag="fruit"]');
+  await page.route(base+'build', route => route.fulfill({status:409, json:{error:'CONTAINER_FULL'}}), {times:1});
+  await click('#confirm-build');
+  await page.waitForSelector('#sheet-error:has-text("目标容器已满")');
+  assert.match(await page.textContent('#sheet-error'),/目标容器已满，请换其他容器或直接放在地点中/);
+  await click('#close');
+
+  // Verify shelf is NOT listed as parentContainer for ingredient/food (only for book),
+  // and build a portable vessel into cupboard via Mode 3 (盛水容器).
+  await click('#build');
+  await click('#mode-consumable');
+  await select('target','study');
+  assert.equal((await page.locator('#parent-container option').allTextContents()).some(t => t.includes('公共书架')), false);
+  await click('#consumable-kinds [data-consumable="vessel"]');
+  await select('target','kitchen');
+  await select('parent-container','cupboard');
+  await fill('building-name','备用水壶');
+  await fill('vessel-capacity','2');
+  const vesselBuild = await command('#confirm-build','build',[...buildKeys,'template','capacity','parentId']);
+  assert.equal(vesselBuild.b.kind,'item');
+  assert.equal(vesselBuild.b.template,'vessel');
+  assert.equal(vesselBuild.b.capacity,2);
+  assert.equal(vesselBuild.b.parentId,'cupboard');
+
+  // Water, food, and plain portable item at 山海图书馆
+  for (const [sub, name, extraTags] of [['water','清水',[]],['food','米饭',['rice']]]) {
+    await click('#build');
+    await click('#mode-consumable');
+    await click('#consumable-kinds [data-consumable="' + sub + '"]');
+    await select('target',location.id);
+    await fill('building-name',name);
+    await fill('portions','3');
+    for (const t of extraTags) await click('#culinary-tags [data-tag="' + t + '"]');
+    const keys = [...buildKeys,'portions',...(extraTags.length ? ['tags'] : [])];
+    const res = await command('#confirm-build','build',keys);
+    assert.equal(res.b.kind,sub);
   }
+
+  // Plain portable item via #mode-fixture -> 普通日常物品
+  await click('#build');
+  await click('#mode-fixture');
+  await select('target',location.id);
+  await click('#fixture-grid [data-template=""]');
+  await fill('building-name','纸风车');
+  const windmill = await command('#confirm-build','build',buildKeys);
+  assert.equal(windmill.b.kind,'item');
+
   await click('.marker:has-text("山海图书馆")');
   assert.match(await page.textContent('#detail'),/春日来信/);
   await screenshot('world');
   await click('#list-tab');
   assert.match(await page.textContent('#entities'),/纸风车/);
+  await click('#entities button:has-text("小厨房")');
+  assert.match(await page.textContent('#detail'),/木柜.*草莓/);
   await click('#map-tab');
 
-  // UX11: same item form, server-provided templates and bounds, one visible collection.
+  // UX11 & 14-M1-D: fixed fixture templates in #mode-fixture & vessel in #mode-consumable.
   const prepare = async (template,name) => {
-    await click('#build'); await select('kind','item'); await select('target',location.id);
-    await select('item-template',template); await fill('building-name',name);
+    await click('#build');
+    if (template === 'vessel') {
+      await click('#mode-consumable');
+      await click('#consumable-kinds [data-consumable="vessel"]');
+    } else {
+      await click('#mode-fixture');
+      await click('#fixture-grid [data-template="' + template + '"]');
+    }
+    await select('target',location.id);
+    await fill('building-name',name);
   };
   await prepare('seat','靠窗座位');
-  assert.deepEqual(await page.locator('#item-template option').evaluateAll(opts => opts.map(o => o.value)),
-    ['',...library.result.world.templates.map(t => t.id)]);
+  assert.deepEqual(await page.locator('#fixture-grid button').evaluateAll(btns => btns.map(b => b.dataset.template)),
+    [...library.result.world.templates.filter(t => t.id !== 'vessel').map(t => t.id), '']);
   assert.equal(await page.inputValue('#capacity'),'1');
   await fill('capacity','17');
   assert.equal(await page.locator('#construction').evaluate(form => form.checkValidity()),false);
@@ -736,7 +920,7 @@ async function exercise(page,{origin},width) {
   assert.match(bedroomDetail,/松木单人床（靠窗）.*床铺 · 已占用 0\/1/);
   assert.match(bedroomDetail,/暖光台灯.*灯具 · 已开灯/);
   await click('#map-tab');
-  // Build a 13-M1 bed facility and verify all 11 templates & #template-hint copy.
+  // Verify all 10 fixed templates & #template-hint copy + vessel entry.
   assert.equal(library.result.world.templates.length,11);
   for (const [tpl, pattern] of [
     ['lamp', /开关房间照明/],
@@ -744,6 +928,8 @@ async function exercise(page,{origin},width) {
     ['cookware', /轻烹饪|灶具/],
     ['shelf', /书架/],
     ['noteboard', /留言板/],
+    ['storage', /收纳容器/],
+    ['planter', /盆栽/],
     ['bed', /躺下与安睡/],
   ]) {
     await prepare(tpl, '测试设施');

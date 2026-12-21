@@ -20,21 +20,23 @@ import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
   profile:['id','name','address','avatar'],session:['id'],message:['room','text','mention'],
-  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],restock:[]};
+  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],book:['entityId','mode','pages'],restock:[]};
 const allowQQGroups=false;
 const seconds=t=>Math.floor(t/1000);
 const reply=(status,body)=>({status,headers:{'cache-control':'no-store, private'},body});
-const statuses={CHANNEL_PASSWORD:422,FORBIDDEN:403,NOT_FOUND:404,INVALID_ARGUMENT:400,STALE_VERSION:409,CONFLICT:409,
+const statuses={CHANNEL_PASSWORD:422,FORBIDDEN:403,NOT_FOUND:404,INVALID_ARGUMENT:400,STALE_VERSION:409,CONFLICT:409,CONTAINER_FULL:409,
   NOT_AVAILABLE:404,CAPABILITY_UNAVAILABLE:503,LIMIT:429,NEEDS_ATTENTION:503};
 const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,idleRhythm,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
+  const rhythm=idleRhythm??([bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion)?'smart':'legacy30m');
+  requireThat(['smart','legacy30m'].includes(rhythm));
   const observeOnly=budgetMode==='observe';
   requireThat(typeof authorized==='function' && ['owner','member','guest','ops'].includes(viewer));
   requireThat(worldClock===undefined || (!automatic && typeof worldClock==='function'));
@@ -45,7 +47,16 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
   const recoveryScope=digest(['world-receipt-v1',projectId,worldInstanceId,store.databaseId,viewer]);
   const tx=fn=>db.isTransaction?fn(db):store.tx(fn);
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
-  const tick=()=>one('SELECT tick FROM world_clock').tick;
+  const tick=()=>one('SELECT tick FROM world_clock')?.tick??0;
+  function nextAutonomousIntervalMs(personaId,refMs,kind='initiative') {
+    if (rhythm!=='smart') return 1800000;
+    const clockMs=worldClock?worldClock()*1000:Math.max(refMs,tick()*1000);
+    const hour=new Date(clockMs).getHours();
+    const isNight=hour>=23 || hour<7;
+    const hex=digest([personaId,Math.floor(refMs/60000),kind]);
+    const u32=Number.parseInt(hex.slice(0,8),16)>>>0;
+    return isNight?4500000+(u32%900001):2100000+(u32%600001);
+  }
   let closing=false,working,stopping,timer,fault=false,identity,room,channels,geography,core,admin;
   let models,turns,cleanup,growth;
   const active=()=>!closing && authorized({projectId,worldInstanceId,viewer})===true;
@@ -70,6 +81,14 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     if (channels.owns(c.turnId)) {
       if (result.outcome==='completed' && result.reply && !containsToolProtocol(result.reply)) channels.reply(c,result.reply);
     } else room.finish(c,result);
+    if (rhythm==='smart' && ['completed','silent'].includes(result?.outcome)) {
+      const qualified=channels.owns(c.turnId) || Boolean(c.sessionId) ||
+        c.contentRef?.startsWith('social:') || c.contentRef==='initiative' || c.contentRef==='plan-due';
+      if (qualified) {
+        const tEnd=now();
+        identity.pushNextAt(c.personaId,tEnd+nextAutonomousIntervalMs(c.personaId,tEnd,'post_turn'));
+      }
+    }
   }
   let boot;
   try {
@@ -111,7 +130,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         INSERT OR IGNORE INTO town_revision VALUES(1,0)`);
       turns=turnControl(db,cleanup);
       geography=townWorld({...shared,bodyRule});
-      identity=townIdentity({...shared,observeOnly,callLimits:activeLimits,catalogVersion,core,geography,turns,entries,cards,onJoin:(personaId,at)=>room.initMember(personaId,at)});
+      identity=townIdentity({...shared,observeOnly,callLimits:activeLimits,catalogVersion,core,geography,turns,entries,cards,onJoin:(personaId,at)=>room.initMember(personaId,at),initialNextAt:(personaId,at)=>at+nextAutonomousIntervalMs(personaId,at,'create')});
       models=identity.models;
       if (connections) admin=channelAdmin(db,requireThat);
       if (companion?.access && viewer==='owner') {
@@ -281,9 +300,17 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         requireThat(!!one('SELECT 1 FROM town_people'));
         result={restocked:geography.restock(b)};break;
       case 'build':
-        requireThat(text(b.name,32) && (b.pages===undefined || Array.isArray(b.pages) && b.pages.length<=20 && b.pages.every(x=>text(x,500))) &&
+        requireThat(text(b.name,32) && (b.pages===undefined || Array.isArray(b.pages) && b.pages.length>=1 && b.pages.length<=50 && b.pages.every(x=>text(x,1000))) &&
           (b.portions===undefined || b.portions<=100) && !!one('SELECT 1 FROM town_people'));
         receiptId=geography.build(b).receiptId;break;
+      case 'book': {
+        requireThat(Array.isArray(b.pages) && b.pages.length>=1 && b.pages.length<=50 && b.pages.every(x=>text(x,1000)) &&
+          ['append','replace'].includes(b.mode) && !!one('SELECT 1 FROM town_people'));
+        const rev=geography.reviseBook(b);
+        receiptId=rev.receiptId;
+        result={id:rev.id,contentRevision:rev.contentRevision,pageCount:rev.pageCount};
+        break;
+      }
       case 'settings': identity.configure(b);break;
       case 'budget': identity.must(b.id);identity.budgets.configure(b);break;
       case 'connection': {
@@ -324,6 +351,15 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         return reply(200,tx(state));
       }
       requireThat(method==='POST','NOT_FOUND');
+      if (op==='book-pages') {
+        requireThat(viewer==='owner','FORBIDDEN');
+        requireThat(exact(b,['entityId','version']) && text(b.entityId,256) && Number.isSafeInteger(b.version) && b.version>=0);
+        return reply(200,tx(()=>{
+          requireThat(active(),'FORBIDDEN');
+          requireThat(b.version===version(),'STALE_VERSION');
+          return geography.bookPages(b.entityId);
+        }));
+      }
       if (op==='growth' || op==='ledger') {
         requireThat(viewer==='owner','FORBIDDEN');
         requireThat(exact(b,op==='growth'?['id','tab','before','version']:['id','version','kind','model','from','to','before']) && Number.isSafeInteger(b.version) &&
@@ -456,6 +492,13 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       const change=core.dispatchLifeWake(currentLifeSource);
       if (change) return one('SELECT personaId,turnId FROM turns WHERE turnId=?',change);
     }
+    if (rhythm==='smart') {
+      for (const s of all(`SELECT t.id FROM town_people t JOIN people p ON t.id=p.personaId
+        WHERE p.enabled=1 AND t.nextAt<=?
+        AND EXISTS(SELECT 1 FROM mat_activities m WHERE m.personaId=t.id AND m.status='active' AND m.action='sleep')`,t)) {
+        identity.pushNextAt(s.id,t+nextAutonomousIntervalMs(s.id,t,'sleep_hold'));
+      }
+    }
     const who=one(`SELECT id,nextAt FROM town_people t JOIN people p ON t.id=p.personaId
       WHERE p.enabled=1 AND nextAt<=? AND NOT EXISTS(SELECT 1 FROM turns WHERE personaId=t.id AND state='running')
       AND (? OR (leisure>0 AND attempts>0 AND NOT EXISTS(SELECT 1 FROM town_budget b
@@ -464,7 +507,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       ORDER BY nextAt,id LIMIT 1`,t,+observeOnly);
     if (!who) return;
     const wake=core.signal({personaId:who.id,sourceId:`life:${who.nextAt}`,contentRef:'initiative',deadline:t+90000});
-    identity.deferIdle(who.id,who.nextAt,t+1800000);
+    identity.deferIdle(who.id,who.nextAt,t+nextAutonomousIntervalMs(who.id,t,'initiative'));
     return {personaId:who.id,turnId:core.incoming(wake)};
   }
   async function stepEcology() {
@@ -522,7 +565,19 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     core.reconcile();
     if (adapters) await channels.tick();
     if (!active()) return;
-    if (core.advance(worldClock ? worldClock() : Math.max(tick(),seconds(now()))).pending) return;
+    const sleepingBefore=rhythm==='smart'?all("SELECT activityId,personaId FROM mat_activities WHERE action='sleep' AND status='active'"):[];
+    const adv=core.advance(worldClock ? worldClock() : Math.max(tick(),seconds(now())));
+    if (rhythm==='smart' && sleepingBefore.length) {
+      tx(()=>{
+        const tWake=now();
+        for (const s of sleepingBefore) {
+          if (one("SELECT 1 FROM mat_activities WHERE activityId=? AND status='completed' AND stage='awake'",s.activityId)) {
+            identity.pushNextAt(s.personaId,tWake+nextAutonomousIntervalMs(s.personaId,tWake,'wake'));
+          }
+        }
+      });
+    }
+    if (adv.pending) return;
     core.drain();
     if (autonomy && core.worldAgent.isEnabled() && isEnvironmentEnabled(db) && !core.worldAgent.backlogged()) {
       await stepEcology();

@@ -9,7 +9,7 @@ export const sourcePreview=process.env.EMA_TOWN_SOURCE==='1';
 const repo=join(import.meta.dirname,'..');
 const folder=sourcePreview ? join(repo,'plugin/workbenches/ema-friends') :
   join(readFileSync(join(repo,'dist/friends-build.txt'),'utf8').trim(),'package/workbenches/ema-friends');
-const lib=join(folder,sourcePreview?'lib':'lib-v061');
+const lib=join(folder,sourcePreview?'lib':'lib-v062');
 const engine=sourcePreview?join(repo,'src'):join(lib,'engine');
 import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
@@ -44,7 +44,7 @@ export async function preview({town=false,choose,sceneTools=false}={}) {
       const record=choose?choose(sdk,scene,input.tools,input.messages.at(-1)):!town && count++===0?sdk.toolCall({name:'read',arguments:JSON.stringify({itemRef}),toolCallId:'reading'}):sdk.assistantText('收到啦。');
       return {inputUnits:1000,outputUnits:100,value:[record]};
     }});
-  const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml'};
+  const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml','icon.webp':'image/webp'};
   let origin;
   const server=createServer(async(req,res)=>{
     const finish=(status,data='',type='application/json')=>{
@@ -58,7 +58,7 @@ export async function preview({town=false,choose,sceneTools=false}={}) {
       if (req.url==='/' && req.method==='GET') {res.writeHead(302,{location:town?'/ui/town.html':'/ui/index.html'});return res.end();}
       if (req.url.startsWith('/ui/') && req.method==='GET') {
         const file=req.url.slice(4);
-        if (Object.hasOwn(mime,file) && (file==='icon.svg' || file.startsWith('town')===town)) {
+        if (Object.hasOwn(mime,file) && ((file==='icon.svg' || file==='icon.webp') || file.startsWith('town')===town)) {
           const bytes=readFileSync(join(ui,'ui',file));
           return finish(200,file==='index.html'?bytes.toString().replace('真实单人生活','离线界面测试').replace('对话上下文会发送给 Penguin DeepSeek V4 Flash。','当前仅有离线测试响应，正式工坊使用 Penguin DeepSeek V4 Flash。'):bytes,mime[file]);
         }
