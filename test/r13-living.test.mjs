@@ -197,7 +197,7 @@ test('R13-01 · bedroom 3 beds exclusive occupancy, occupants/using projection, 
   assert.equal(bodyA.fatigue, 2338);
   assert.equal(bodyA.fatigueSub, 300);
   // Bed occupancy released automatically after sleep finishes
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE personaId='pa'").n, 0);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE personaId='pa'").n, 0);
 
   // Cancelling sleep also releases bed occupancy
   const sleepB = f.act(cb, 'sleep', { duration: 400 });
@@ -205,13 +205,13 @@ test('R13-01 · bedroom 3 beds exclusive occupancy, occupants/using projection, 
   assert.equal(sleepB.visible.activity.onBed, true);
   f.tick = 10450;
   assert.equal(f.act(cb, 'controlActivity', { activityRef: sleepB.visible.activity.activityRef, operation: 'cancel' }).visible.status, 'committed');
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE personaId='pb'").n, 0);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE personaId='pb'").n, 0);
 
   // Moving out of room releases bed occupancy (pc is still on bed-3)
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE personaId='pc'").n, 1);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE personaId='pc'").n, 1);
   const studyExit = f.obs(cc).destinations.find(d => d.name.includes('书房'));
   assert.equal(f.act(cc, 'move', { destinationRef: studyExit.destinationRef }).visible.status, 'committed');
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE personaId='pc'").n, 0);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE personaId='pc'").n, 0);
 
   // Desk + read compatibility in study, and sleep/read mutual exclusion
   const obsCStudy = f.obs(cc);
@@ -225,7 +225,7 @@ test('R13-01 · bedroom 3 beds exclusive occupancy, occupants/using projection, 
   // Complete 1 page of reading while seated at desk
   f.tick = 10510;
   f.body.advance(f.tick);
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE personaId='pc' AND facilityId='study-desk'").n, 1);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE personaId='pc' AND entityId='study-desk'").n, 1);
 
   // Check OUT_OF_REACH on sight in kitchen & INCOMPATIBLE on cookware + INSUFFICIENT_QUANTITY on empty vessel
   f.tick = 10600;
@@ -247,7 +247,7 @@ test('R13-02 · lamp switch_off/switch_on updates world_facilities.state and mat
   const ca = f.turn('pa'), cb = f.turn('pb');
 
   f.tx(() => {
-    f.db.prepare("UPDATE world_items SET place='bedroom' WHERE id='pool'").run();
+    f.db.prepare("UPDATE world_entities SET placeId='bedroom' WHERE id='pool'").run();
   });
   const obsA = f.obs(ca);
   const book = obsA.items.find(i => i.name === '《潮池手记》');
@@ -267,7 +267,7 @@ test('R13-02 · lamp switch_off/switch_on updates world_facilities.state and mat
   assert.equal(sw.visible.lit, false);
 
   // Verify world_facilities.state & mat_lights atomically updated
-  const lampRow = f.one("SELECT state FROM world_facilities WHERE id='bedside-lamp'");
+  const lampRow = f.one("SELECT state FROM world_entities WHERE id='bedside-lamp'");
   assert.deepEqual(JSON.parse(lampRow.state), { lit: false });
   const lightAfter = f.one("SELECT lit,revision FROM mat_lights WHERE place='bedroom'");
   assert.equal(lightAfter.lit, 0);
@@ -287,9 +287,11 @@ test('R13-02 · lamp switch_off/switch_on updates world_facilities.state and mat
   // Multi-lamp check: if 2 lamps exist and 1 is turned off, room stays lit until both are off
   f.tx(() => {
     f.body.light('bedroom', true);
-    f.db.prepare("INSERT INTO world_facilities(id,name,placeId,template,capacity,affordances,state,rule,source,revision) VALUES(?,?,?,?,?,?,?,1,'seed',1)")
-      .run('bedroom-lamp-2', '壁灯', 'bedroom', 'lamp', 1, '["switch_on","switch_off"]', '{"lit":true}');
-    f.db.prepare("UPDATE world_facilities SET state='{\"lit\":true}' WHERE id='bedside-lamp'").run();
+    f.db.prepare("INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision) VALUES(?,'fixture.lamp',?,1,1,NULL,'[]',?,NULL,NULL,?,1)")
+      .run('bedroom-lamp-2', '壁灯', 'bedroom', '{"lit":true}');
+    f.db.prepare("INSERT INTO entity_fixtures(entityId,template,capacity,affordances,source) VALUES(?,?,?,?, 'seed')")
+      .run('bedroom-lamp-2', 'lamp', 1, '["switch_on","switch_off"]');
+    f.db.prepare("UPDATE world_entities SET state='{\"lit\":true}' WHERE id='bedside-lamp'").run();
   });
   const lamp1Again = f.obs(cb).facilities.find(x => x.name === '暖光台灯');
   assert.equal(f.act(cb, 'use', { targetRef: lamp1Again.facilityRef, affordanceRef: lamp1Again.affordanceRef, inputRefs: [] }).visible.status, 'committed');
@@ -444,23 +446,8 @@ test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integri
   const db = new DatabaseSync(file);
   // Simulate pre-13-M1 legacy world_facilities DDL (5 templates, no state column) and custom existing terrace-bench + occupancy
   db.exec(`BEGIN IMMEDIATE;
-    CREATE TEMP TABLE wf_old AS SELECT id,name,placeId,template,capacity,affordances,rule,source,revision FROM world_facilities;
-    DROP TABLE facility_occupancy;
-    DROP TABLE world_facilities;
-    CREATE TABLE world_facilities(
-      id TEXT PRIMARY KEY,name TEXT NOT NULL,placeId TEXT NOT NULL REFERENCES world_places,
-      template TEXT NOT NULL CHECK(template IN ('seat','planter','vessel','storage','panel')),
-      capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 16),affordances TEXT NOT NULL,
-      rule INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL DEFAULT 'seed',
-      revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)) STRICT;
-    CREATE TABLE facility_occupancy(
-      facilityId TEXT NOT NULL REFERENCES world_facilities,personaId TEXT NOT NULL REFERENCES world_actors,
-      receiptId TEXT NOT NULL,activityId TEXT,since INTEGER NOT NULL,
-      PRIMARY KEY(facilityId,personaId)) STRICT;
-    INSERT INTO world_facilities SELECT * FROM temp.wf_old;
-    UPDATE world_facilities SET name='自定义露台长椅' WHERE id='terrace-bench';
-    INSERT INTO facility_occupancy VALUES('terrace-bench','aa','r-existing',NULL,1000);
-    DROP TABLE temp.wf_old;
+    UPDATE world_entities SET name='自定义露台长椅' WHERE id='terrace-bench';
+    INSERT INTO entity_occupancy VALUES('terrace-bench','aa','r-existing',NULL,1000);
     COMMIT;`);
 
   // Preview upgrade
@@ -468,7 +455,6 @@ test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integri
   const plan = previewLivingUpgrade({ db, projectId: 'demo', worldInstanceId, world: seaside });
   db.exec('ROLLBACK');
   assert.equal(plan.status, 'ready');
-  assert.equal(plan.needsDdlMigration, true);
   assert.equal(plan.facilities.length, 9);
 
   // Wrong approval rejects with STALE_UPGRADE
@@ -497,10 +483,10 @@ test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integri
     assert.equal(dbCheck.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
     assert.equal(dbCheck.prepare('PRAGMA foreign_key_check').get(), undefined);
     // Existing terrace-bench was NOT overwritten, occupancy preserved!
-    assert.equal(dbCheck.prepare("SELECT name FROM world_facilities WHERE id='terrace-bench'").get().name, '自定义露台长椅');
-    assert.equal(dbCheck.prepare("SELECT receiptId FROM facility_occupancy WHERE facilityId='terrace-bench'").get().receiptId, 'r-existing');
+    assert.equal(dbCheck.prepare("SELECT name FROM world_entities WHERE id='terrace-bench'").get().name, '自定义露台长椅');
+    assert.equal(dbCheck.prepare("SELECT receiptId FROM entity_occupancy WHERE entityId='terrace-bench'").get().receiptId, 'r-existing');
     // All 9 new facilities added
-    assert.equal(dbCheck.prepare('SELECT count(*) n FROM world_facilities').get().n, 10);
+    assert.equal(dbCheck.prepare('SELECT count(*) n FROM entity_fixtures').get().n, 10);
     // Tool catalog remained ema-tools/5
     assert.equal(dbCheck.prepare("SELECT toolCatalogVersion FROM people WHERE personaId='aa'").get().toolCatalogVersion, bionicCatalogVersion);
     assert.equal(dbCheck.prepare("SELECT approval FROM town_feature_upgrades WHERE feature='seaside-r13-living'").get().approval, plan.approval);
@@ -627,30 +613,8 @@ test('R13-01b · rule=1 bed sleep 1.25x boost, CONTAINER_FULL codes, and upgrade
   });
   await api.close();
 
-  const { DatabaseSync } = await import('node:sqlite');
-  const rawDb = new DatabaseSync(targetFile);
-  rawDb.exec(`BEGIN IMMEDIATE;
-    CREATE TEMP TABLE wf_old AS SELECT id,name,placeId,template,capacity,affordances,rule,source,revision FROM world_facilities;
-    DROP TABLE facility_occupancy;
-    DROP TABLE world_facilities;
-    CREATE TABLE world_facilities(
-      id TEXT PRIMARY KEY,name TEXT NOT NULL,placeId TEXT NOT NULL REFERENCES world_places,
-      template TEXT NOT NULL CHECK(template IN ('seat','planter','vessel','storage','panel')),
-      capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 16),affordances TEXT NOT NULL,
-      rule INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL DEFAULT 'seed',
-      revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)) STRICT;
-    CREATE TABLE facility_occupancy(
-      facilityId TEXT NOT NULL REFERENCES world_facilities,personaId TEXT NOT NULL REFERENCES world_actors,
-      receiptId TEXT NOT NULL,activityId TEXT,since INTEGER NOT NULL,
-      PRIMARY KEY(facilityId,personaId)) STRICT;
-    INSERT INTO world_facilities SELECT * FROM temp.wf_old;
-    DROP TABLE temp.wf_old;
-    COMMIT;`);
-  rawDb.close();
-
   const previewOut = JSON.parse(execFileSync(process.execPath, ['scripts/upgrade-friends.mjs', '--living'], { env, encoding: 'utf8' }));
   assert.equal(previewOut.status, 'preview');
-  assert.equal(previewOut.needsDdlMigration, true);
   assert.equal(previewOut.facilities.length, 9);
   assert.equal(previewOut.catalog, 'ema-tools/5');
 
@@ -688,7 +652,7 @@ test('R13-01c · sleep on bed -> pause -> re-occupy bed -> controlActivity(resum
   const pauseA = f.act(ca1, 'controlActivity', { activityRef: f.body.snapshot(ca1).activity.activityRef, operation: 'pause' });
   assert.equal(pauseA.visible.status, 'committed');
   assert.equal(pauseA.visible.activity.onBed, true);
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE personaId='pa'").n, 0);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE personaId='pa'").n, 0);
 
   const pauseB = f.act(cb1, 'controlActivity', { activityRef: f.body.snapshot(cb1).activity.activityRef, operation: 'pause' });
   assert.equal(pauseB.visible.status, 'committed');
@@ -705,7 +669,7 @@ test('R13-01c · sleep on bed -> pause -> re-occupy bed -> controlActivity(resum
   assert.equal(resumeA.visible.status, 'committed');
   assert.equal(resumeA.visible.activity.onBed, true);
   assert.ok(resumeA.visible.activity.facilityRef);
-  assert.equal(f.one("SELECT activityId FROM facility_occupancy WHERE personaId='pa'").activityId, sleepA.activityId);
+  assert.equal(f.one("SELECT activityId FROM entity_occupancy WHERE personaId='pa'").activityId, sleepA.activityId);
 
   const resumeB = f.act(cb2, 'controlActivity', { activityRef: snapB.activity.activityRef, operation: 'resume' });
   assert.equal(resumeB.visible.status, 'committed');
@@ -727,5 +691,5 @@ test('R13-01c · sleep on bed -> pause -> re-occupy bed -> controlActivity(resum
   assert.equal(bodyA.fatigue, 2340);
   assert.equal(bodyA.fatigueSub, 60);
   // Bed occupancy auto-released upon completion
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE personaId='pa'").n, 0);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE personaId='pa'").n, 0);
 });

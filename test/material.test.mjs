@@ -120,7 +120,7 @@ test('V-W06 single portion contention, lost response, stale refs and depletion t
   assert.equal(f.body.available('water-1'), false);
   unavailable(f.act(a,'take',tryA.args));
   // Simulate a stale floor row with the exact pre-consumption revision.
-  f.tx(() => f.db.exec("INSERT INTO world_items(id,name,place) VALUES('water-1','泉水','study')"));
+  f.tx(() => f.db.exec("UPDATE world_entities SET placeId='study',revision=1 WHERE id='water-1'"));
   assert.equal(f.body.available('water-1'), false);
   unavailable(f.act(a,'take',tryA.args));
   f.reopen();
@@ -145,7 +145,7 @@ test('take, consume, put and consume share revision fencing and a contiguous I08
   assert.equal(f.events.drain(), 4);
   assert.equal(f.one("SELECT count(*) n FROM outbox WHERE state='confirmed'").n, 4);
   assert.equal(f.one('SELECT count(DISTINCT streamId) n FROM facts').n, 1);
-  assert.equal(f.one('SELECT sum(portions) n FROM mat_items WHERE kind=\'food\'').n, 0);
+  assert.equal(f.one('SELECT sum(portions) n FROM entity_consumables WHERE kind=\'food\'').n, 0);
 });
 
 test('publication failure rolls back consumption, body revision, activity, call, evidence and outbox', t => {
@@ -189,7 +189,7 @@ test('V-W07 exact SYN-W1 cut, restart, private evidence and explicit new-generat
   assert.equal(f.item(b,'纸书'),undefined);
   assert.deepEqual(f.body.describe(b,'book-1'),{});
   assert.equal(f.one("SELECT count(*) n FROM mat_cursors WHERE personaId='pb'").n,0);
-  assert.equal(f.one("SELECT revision FROM world_items WHERE id='book-1'").revision, 1);
+  assert.equal(f.one("SELECT revision FROM world_entities WHERE id='book-1'").revision, 1);
   const evidence = f.effects().filter(e => e.evidenceId);
   assert.deepEqual(evidence.map(e => e.occurredAt), [10080,10140,10200]);
   assert.ok(evidence.every(e => e.sourceReceipt === r.receiptId));
@@ -257,10 +257,10 @@ test('read authorization checks the actual page, actor, light, item and content 
   f.body.advance();
   assert.equal(f.snap().activity.status,'paused');
   assert.equal(f.snap().activity.progress,1);
-  f.db.exec("UPDATE mat_items SET contentRevision=8 WHERE itemId='book-1'");
+  f.db.exec("UPDATE entity_readables SET contentRevision=8 WHERE entityId='book-1'");
   unavailable(f.control(turn('pa',3), 'resume'));
   assert.equal(f.snap().activity.text, undefined);
-  f.db.exec("UPDATE mat_items SET contentRevision=7 WHERE itemId='book-1'");
+  f.db.exec("UPDATE entity_readables SET contentRevision=7 WHERE entityId='book-1'");
   f.control(turn('pa',3), 'resume');
   f.db.exec("UPDATE mat_pages SET body='wrong version' WHERE page=2");
   f.tick += 60;
@@ -556,14 +556,14 @@ test('using up a portion releases the last floor slot without reviving a stale o
   assert.equal(f.world.snapshot(a).items.length,64);
   assert.equal(f.body.available('water-1'),false);
   unavailable(f.act(a,'take',{ itemRef: stale }));
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='water-1'").portions,0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='water-1'").portions,0);
   assert.equal(f.one('PRAGMA foreign_key_check'), undefined);
 });
 
 test('V-W07: replacing content without changing the object still invalidates a visible reference', t=>{
   const f=fixture(t);
   const {itemRef}=f.item(a,'纸书');
-  f.db.exec("UPDATE mat_items SET contentRevision=8 WHERE itemId='book-1'; UPDATE mat_pages SET contentRevision=8 WHERE itemId='book-1'");
+  f.db.exec("UPDATE entity_readables SET contentRevision=8 WHERE entityId='book-1'; UPDATE mat_pages SET contentRevision=8 WHERE itemId='book-1'");
   assert.notEqual(f.item(a,'纸书').itemRef,itemRef);
   unavailable(f.act(a,'read',{itemRef}));
 });
@@ -593,7 +593,7 @@ test('G03 loss of light at commit and light ABA fence an inspected object even i
   const targetRef=f.item(a,'纸书').itemRef;
   unavailable(f.act(a,'inspect',{targetRef},()=>f.body.light('study',false)));
   const before=f.act(a,'inspect',{targetRef}).visible;
-  f.db.exec("UPDATE world_items SET place='hall',revision=revision+1 WHERE id='book-1'");
+  f.db.exec("UPDATE world_entities SET placeId='hall',revision=revision+1 WHERE id='book-1'");
   assert.deepEqual(f.act(a,'inspect',{targetRef}).visible,before);
   assert.deepEqual(f.body.describe(a,'book-1'),{});
   assert.equal(f.one('SELECT count(*) n FROM mat_cursors').n,0);

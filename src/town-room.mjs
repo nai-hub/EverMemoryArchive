@@ -3,7 +3,7 @@ import {sessionKey,digest,id,containsToolProtocol} from './runtime.mjs';
 import {requireThat,exact,text} from './town-identity.mjs';
 import {tools,idleNotebook,chatTools} from './conversation-tools.mjs';
 import {townGrowth,validNote} from './town-growth.mjs';
-import {publicFloorObjects} from './object-rules.mjs';
+import {publicFloorEntities as publicFloorObjects} from './object-rules.mjs';
 import {toolHandler,currentPolicy,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
 import {penguinCallLimits} from './gate.mjs';
 

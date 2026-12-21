@@ -166,7 +166,12 @@ output = 0.28
       assert.equal(actor.personaId,'sea');
       return {id:store.database_id,actor,body:one("SELECT * FROM mat_bodies WHERE personaId='sea'"),
         rules:rows('mat_body_rule_state'),grants:rows('tool_migrations'),receipts:rows('town_feature_upgrades'),
-        facilities:rows('world_facilities'),sights:rows('world_sights'),continuity:rows('cognition_continuity')};
+        facilities:db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_facilities'").get()
+          ? db.prepare('SELECT id,name,placeId,template,capacity,affordances,rule,source,revision FROM world_facilities ORDER BY id').all()
+          : db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_fixtures'").get()
+            ? db.prepare('SELECT e.id,e.name,e.placeId,ef.template,ef.capacity,ef.affordances,e.rule,ef.source,e.revision FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id ORDER BY e.id').all()
+            : [],
+        sights:rows('world_sights'),continuity:rows('cognition_continuity')};
     });
   }
   async function rehearseApproval(before,legacyState) {
@@ -329,7 +334,7 @@ output = 0.28
     const after=await state();
     checkContinuity(after,{...before,version:after.version});
     assert.equal(after.fault,false);
-    assert.equal(inspect(folder,db=>db.prepare("SELECT count(*) n FROM world_facilities WHERE placeId='bedroom' AND template='bed'").get().n),3);
+    assert.equal(inspect(folder,db=>db.prepare("SELECT count(*) n FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.placeId='bedroom' AND ef.template='bed'").get().n),3);
     assert.deepEqual(preview(),{status:'applied',approval:plan.approval});
     await api.close();
     await withMaintenance(folder,()=>{});
@@ -337,6 +342,37 @@ output = 0.28
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
     console.log('0.5.18 online --living · seaside-r13-living · 3 beds/lamp/desk/cookware/shelf/noteboard · idempotent reopen');
+  }
+  async function rehearseEntitiesUpgrade(before) {
+    const lib=join(target,'lib-v0518');
+    const {service}=await currentService();
+    const {previewEntitiesUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
+    const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
+    const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r13-entities.json');
+    assertWriterHeld();
+    const preview=()=>inspect(folder,db=>previewEntitiesUpgrade({db,projectId,worldInstanceId,world}));
+    const plan=preview();
+    assert.equal(plan.status,'ready');
+    assert.ok(plan.entities.length>=24);
+    await api.close();
+    const stage=JSON.parse(execFileSync(process.execPath,['--import',offline,join(repo,'scripts/upgrade-friends.mjs'),'--entities','--stage',plan.approval],{encoding:'utf8'}));
+    assert.equal(stage.status,'staged');
+    assert.equal(stage.catalog,'ema-tools/5');
+    assert.equal(existsSync(request),true);
+    verifyNewBackups(1,before.version);
+    api=await service(host);assertWriterHeld();
+    const after=await state();
+    checkContinuity(after,{...before,version:after.version});
+    assert.equal(after.fault,false);
+    assert.equal(inspect(folder,db=>db.prepare("SELECT acceptTags FROM entity_containers WHERE entityId='study-shelf'").get().acceptTags),'["book"]');
+    assert.equal(inspect(folder,db=>db.prepare('PRAGMA foreign_key_check').get()),undefined);
+    assert.deepEqual(preview(),{status:'applied',approval:plan.approval});
+    await api.close();
+    await withMaintenance(folder,()=>{});
+    verifyNewBackups(1,after.version);
+    api=await service(host);assertWriterHeld();
+    assert.equal((await state()).version,after.version);
+    console.log('0.5.18 online --entities · seaside-r13-entities · world_entities + traits · idempotent reopen');
   }
   async function post(op,version,fields) {
     const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
@@ -512,7 +548,7 @@ output = 0.28
     else assert.deepEqual(after.people,expected.people);
     assert.equal(after.version,expected.version);assert.equal(after.people[0].usage.attempts,0);
     assert.equal(existsSync(join(folder,'solo.sqlite')),false);
-    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); }
+    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); await rehearseEntitiesUpgrade(await state()); }
     const adminCode=randomUUID();
     const platforms=[{channel:'qq',appId:'1001234',appSecret:'fixture-hidden',privateIds:['peer_one'],shareTarget:'',sandbox:true},
       {channel:'bilibili',remember:false,browse:false}];

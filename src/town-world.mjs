@@ -1,22 +1,11 @@
 import { digest } from './runtime.mjs';
 import { activityCarries } from './material.mjs';
-import { publicFloorObjects, publicFacilities, publicPlantStates } from './object-rules.mjs';
+import { publicFloorEntities, publicFacilities } from './object-rules.mjs';
+import { fixtureTemplatesList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
 const places = new Set(['place','house','facility']);
 
-const facilityTemplates = Object.freeze([
-  Object.freeze({ id: 'seat', name: '座位设施', defaultCapacity: 1, maxCapacity: 16 }),
-  Object.freeze({ id: 'planter', name: '植物盆栽', defaultCapacity: 1, maxCapacity: 16 }),
-  Object.freeze({ id: 'vessel', name: '盛水容器', defaultCapacity: 1, maxCapacity: 16 }),
-  Object.freeze({ id: 'storage', name: '收纳柜', defaultCapacity: 4, maxCapacity: 16 }),
-  Object.freeze({ id: 'panel', name: '透明窗/隔板', defaultCapacity: 0, maxCapacity: 0 }),
-  Object.freeze({ id: 'bed', name: '床铺', defaultCapacity: 1, maxCapacity: 2 }),
-  Object.freeze({ id: 'lamp', name: '灯具', defaultCapacity: 1, maxCapacity: 1 }),
-  Object.freeze({ id: 'desk', name: '书桌/工作台', defaultCapacity: 1, maxCapacity: 4 }),
-  Object.freeze({ id: 'cookware', name: '厨具/茶具', defaultCapacity: 1, maxCapacity: 1 }),
-  Object.freeze({ id: 'shelf', name: '公共书架', defaultCapacity: 8, maxCapacity: 16 }),
-  Object.freeze({ id: 'noteboard', name: '公告留言板', defaultCapacity: 16, maxCapacity: 16 }),
-]);
+const facilityTemplates = fixtureTemplatesList();
 
 export function townWorld({ db, worldInstanceId, bodyRule }) {
   const { join, build, restock, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
@@ -141,24 +130,20 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       const s = get('SELECT id,name,placeId FROM world_sights WHERE id=?', ft.targetId);
       if (!s) return null;
       if (ft.viaObjectId) {
-        const o = get("SELECT 1 FROM world_objects WHERE id=? AND place=? AND rule=1 AND owner IS NULL AND users='[]' AND inside IS NULL AND (transparent=1 OR opened=1)",
+        const o = get("SELECT 1 FROM world_entities e JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id=? AND e.placeId=? AND e.rule=1 AND e.owner IS NULL AND e.users='[]' AND e.parentId IS NULL AND (ec.transparent=1 OR ec.opened=1)",
           ft.viaObjectId, placeId);
         if (!o) return null;
       } else if (s.placeId !== placeId) return null;
       return { kind: 'sight', name: s.name };
     }
     if (ft.targetKind === 'facility') {
-      const f = get('SELECT name FROM world_facilities WHERE id=? AND placeId=?', ft.targetId, placeId);
+      const f = get('SELECT e.name FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.id=? AND e.placeId=?', ft.targetId, placeId);
       return f ? { kind: 'facility', name: f.name } : null;
     }
-    if (ft.targetKind === 'object') {
-      const o = get("SELECT name FROM world_objects WHERE id=? AND place=? AND rule=1 AND owner IS NULL AND users='[]' AND inside IS NULL",
+    if (ft.targetKind === 'object' || ft.targetKind === 'item') {
+      const o = get("SELECT name FROM world_entities WHERE id=? AND placeId=? AND rule=1 AND owner IS NULL AND users='[]' AND holderId IS NULL AND parentId IS NULL",
         ft.targetId, placeId);
-      return o ? { kind: 'object', name: o.name } : null;
-    }
-    if (ft.targetKind === 'item') {
-      const i = get('SELECT name FROM world_items WHERE id=? AND place=? AND holder IS NULL', ft.targetId, placeId);
-      return i ? { kind: 'item', name: i.name } : null;
+      return o ? { kind: ft.targetKind, name: o.name } : null;
     }
     if (ft.targetKind === 'actor') {
       const peer = get(`SELECT d.displayName FROM world_actors a JOIN people p ON p.personaId=a.id AND p.enabled=1
@@ -175,21 +160,23 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     // was relabelled. Only a new real phase returns to the ordinary query.
     const carries = JSON.stringify(activityCarries(db, at));
     const hasFocusTargets = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_focus_targets'");
-    const hasFacOcc = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='facility_occupancy'") &&
-      !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_facilities'");
+    const hasFacOcc = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_occupancy'") &&
+      !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_entities'");
     const facOccMap = new Map();
     if (hasFacOcc) {
-      for (const r of all(`SELECT o.personaId,f.id AS facilityId,f.name AS facilityName FROM facility_occupancy o
-        JOIN world_facilities f ON f.id=o.facilityId JOIN world_actors a ON a.id=o.personaId AND a.place=f.placeId`)) {
+      for (const r of all(`SELECT o.personaId,e.id AS facilityId,e.name AS facilityName FROM entity_occupancy o
+        JOIN world_entities e ON e.id=o.entityId JOIN world_actors a ON a.id=o.personaId AND a.place=e.placeId`)) {
         facOccMap.set(r.personaId, { facilityId: r.facilityId, facilityName: r.facilityName });
       }
     }
     return all(`SELECT a.id,a.place AS placeId,m.activityId,m.progress,m.total,m.stage,m.since,m.due,CASE
       WHEN m.action='read' AND m.stage='reading' AND m.lightRevision=l.revision AND EXISTS (
-        SELECT 1 FROM world_items w JOIN mat_items b ON b.liveItemId=w.id
-        LEFT JOIN mat_cursors c ON c.itemId=b.itemId AND c.personaId=a.id
-        WHERE w.id=m.itemId AND w.revision=m.itemRevision AND (w.holder=a.id OR w.place=a.place)
-          AND b.kind='book' AND b.rule=1 AND b.contentRevision=m.contentRevision AND b.total=m.total
+        SELECT 1 FROM world_entities w JOIN entity_readables b ON b.entityId=w.id
+        LEFT JOIN mat_cursors c ON c.itemId=b.entityId AND c.personaId=a.id
+        WHERE w.id=m.itemId AND w.revision=m.itemRevision AND (w.holderId=a.id OR w.placeId=a.place
+          OR EXISTS(SELECT 1 FROM world_entities p JOIN entity_containers ec ON ec.entityId=p.id
+            WHERE p.id=w.parentId AND p.placeId=a.place AND ec.opened=1 AND p.owner IS NULL AND p.users='[]'))
+          AND b.rule=1 AND b.contentRevision=m.contentRevision AND b.total=m.total
           AND (c.contentRevision IS NULL OR c.contentRevision=m.contentRevision)
           AND coalesce(c.progress,0)=m.progress) THEN 'read'
       WHEN m.action='rest' AND m.stage='resting' THEN 'rest'
@@ -257,21 +244,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       JOIN town_public_places a ON a.id=src JOIN town_public_places b ON b.id=dst ORDER BY src,dst`)) {
       map.get(src).neighbors.push(dst);
     }
-    const plantStates = publicPlantStates(db);
-    const floor = all(`SELECT i.id,i.name,i.place AS placeId,m.kind,m.portions,b.texture FROM world_items i
-      JOIN town_public_places p ON p.id=i.place AND p.lit=1 LEFT JOIN mat_items m ON m.itemId=i.id
-      LEFT JOIN town_builds b ON b.objectId=i.id WHERE i.holder IS NULL
-      AND (m.itemId IS NULL OR m.liveItemId=i.id) ORDER BY i.place,i.id`)
-      .map(({ id, name, placeId, kind, portions, texture }) => {
-        const ps = plantStates.get(id);
-        return {
-          id, name, placeId, kind: kind ?? 'item',
-          ...(portions > 0 && { portions }),
-          ...(ps && { template: 'planter', hydrated: ps.hydrated, waterUnits: ps.waterUnits, uses: ['water'] }),
-          texture: !!texture,
-        };
-      });
-    floor.push(...publicFloorObjects(db));
+    const floor = publicFloorEntities(db);
     const facilities = publicFacilities(db);
     for (const { affordances, ...rest } of facilities) {
       floor.push({ ...rest, uses: affordances });

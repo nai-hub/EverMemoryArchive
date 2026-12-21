@@ -1449,11 +1449,21 @@ function mount(state, signal) {
       parts.push(item.hydrated ? '已浇水' : '未浇水');
       if (Number.isSafeInteger(item.waterUnits)) parts.push(`水量 ${item.waterUnits} 份`);
     } else if (Number.isSafeInteger(item.occupied) && Number.isSafeInteger(item.capacity)) {
-      if (!item.template || ['seat','bed','desk'].includes(item.template)) {
+      if (item.template === 'shelf') {
+        parts.push(`已放 ${item.occupied}/${item.capacity}`);
+      } else if (item.template === 'storage' || (item.kind === 'storage' && !item.template)) {
+        parts.push(`已存 ${item.occupied}/${item.capacity}`);
+      } else if (item.template === 'noteboard') {
+        parts.push(`留言 ${item.occupied}/${item.capacity}`);
+      } else if (!item.template || ['seat','bed','desk'].includes(item.template)) {
         parts.push(`已占用 ${item.occupied}/${item.capacity}`);
       } else {
         parts.push(`容量 ${item.capacity}`);
       }
+    }
+    if (Array.isArray(item.contents)) {
+      const names = item.contents.map(c => c?.name).filter(Boolean);
+      parts.push(names.length ? `内含：${names.join('、')}` : '暂无物品');
     }
     if (Array.isArray(item.occupants) && item.occupants.length) {
       parts.push(`占用：${item.occupants.join('、')}`);

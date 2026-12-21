@@ -108,7 +108,7 @@ test('G12/V-B06 formal causal chain: private commitment → known route → inde
     itemRef:scene.items.find(item=>item.name===book.name && item.pages===2).itemRef,
   }));
   assert.equal(taken.answer.item,book.name);
-  assert.equal(f.one('SELECT holder FROM world_items WHERE id=?',book.id).holder,'reader');
+  assert.equal(f.one('SELECT holderId FROM world_entities WHERE id=?',book.id).holderId,'reader');
 
   // Learn the second edge by the actor's own active observation, then return.
   const move=name=>({scene})=>({destinationRef:scene.destinations.find(place=>place.name===name).destinationRef});

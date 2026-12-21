@@ -511,7 +511,7 @@ test('V-B24 / V-B25: dual-entry single-writer serialization + item take race lea
   const raceResultA = await runA;
   assert.equal(raceResultA.outcome, 'completed');
   // Shell belongs solely to pb
-  assert.equal(s.db.prepare("SELECT holder FROM world_items WHERE id='shell-1'").get().holder, 'pb');
+  assert.equal(s.db.prepare("SELECT holderId FROM world_entities WHERE id='shell-1'").get().holderId, 'pb');
 });
 
 test('V-W15 / V-W16: disabled worldAgent, privacy allowlist, no_proposal across restart, blackout pause & no auto-resume', async t => {

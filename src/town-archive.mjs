@@ -37,8 +37,9 @@ function inventory(db) {
   check(!get(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId LEFT JOIN town_sessions s ON s.id=t.session
     LEFT JOIN world_actors w ON w.id=p.personaId WHERE s.persona IS NOT p.personaId OR w.id IS NULL`));
   check(!get(`SELECT 1 FROM facts f LEFT JOIN fact_scope s USING(eventId) WHERE s.eventId IS NULL`));
+  const entityTable=db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_entities'").get()?'world_entities':'world_items';
   const counts={};
-  for (const table of ['town_people','town_messages','town_moments','world_places','world_items','appointments',
+  for (const table of ['town_people','town_messages','town_moments','world_places',entityTable,'appointments',
     'experiences','facts','gate_attempt','town_channel_outbox']) counts[table]=get(`SELECT count(*) n FROM ${table}`).n;
   return {counts,events:get('SELECT coalesce(max(seq),0) n FROM facts').n,
     version:get('SELECT version FROM town_revision').version,tick:get('SELECT tick FROM world_clock').tick,

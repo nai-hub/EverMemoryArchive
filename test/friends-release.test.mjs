@@ -203,7 +203,8 @@ if (process.argv[2]!=='isolated') {
         // Each new marker must protect a partial schema on its own, even if
         // the old life and conversation tables are absent.
         for (const table of ['mat_body_rule_state','mat_focus_targets','world_facilities','facility_occupancy',
-          'world_plant_states','world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs']) {
+          'world_plant_states','world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs',
+          'world_entities','entity_containers','entity_fixtures','entity_occupancy','entity_transient_occupancy','entity_consumables','entity_readables','entity_origins','entity_portions']) {
           db.exec(`CREATE TABLE ${table}(id TEXT)`);
           assert.equal((await run({rollback:true})).rollbackBlocked,true,table);
           db.exec(`ALTER TABLE ${table} RENAME TO fixture_${table}`);

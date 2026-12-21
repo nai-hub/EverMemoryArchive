@@ -176,7 +176,8 @@ async function migratedTown(folder) {
       ('cleanup_failures','world_stage_grants','joint_consents','mat_reading','schedule_index','turn_cutoff',
        'life_opportunities','life_dispatch','commitments','world_objects','town_baselines','turn_tool_sets','mat_body_dimension_registry','town_action_views',
        'mat_body_rule_state','mat_focus_targets','world_facilities','facility_occupancy','world_plant_states',
-       'world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs','cognition_fts') LIMIT 1`).get();
+       'world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs','cognition_fts',
+       'world_entities','entity_containers','entity_fixtures','entity_occupancy','entity_transient_occupancy','entity_consumables','entity_readables','entity_origins','entity_portions') LIMIT 1`).get();
   } finally {db.close();}
 }
 

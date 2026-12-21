@@ -322,7 +322,7 @@ test('V-W15: P1 blackout lifecycle, idempotent replay, reading pause, consumptio
   assert.equal(f.body.snapshot(a).lit, true);
   assert.equal(f.body.snapshot(a).activity.status, 'paused'); // NEVER auto-resumed
   assert.equal(f.body.snapshot(a).activity.progress, 3);
-  assert.equal(f.db.prepare("SELECT portions FROM mat_items WHERE itemId='food-1'").get().portions, 1); // NOT reversed
+  assert.equal(f.db.prepare("SELECT portions FROM entity_consumables WHERE entityId='food-1'").get().portions, 1); // NOT reversed
 
   const envFacts = f.db.prepare("SELECT f.kind, o.payload FROM facts f JOIN outbox o USING(eventId) WHERE f.kind LIKE 'environment.%' ORDER BY f.seq").all().map(r => [r.kind, JSON.parse(r.payload).stage ?? JSON.parse(r.payload).status]);
   assert.deepEqual(envFacts, [
@@ -436,7 +436,7 @@ test('V-W16: no_proposal persists across restart, strict publicContext privacy a
     recoveryRef: pub.opportunity.recoveryRef,
   }));
   assert.deepEqual(bogusSource.visible, { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
-  assert.equal(f.db.prepare('SELECT count(*) n FROM world_items').get().n, 2);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM world_entities').get().n, 2);
   assert.equal(f.published.length, 0);
 });
 

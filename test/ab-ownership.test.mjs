@@ -16,7 +16,7 @@ const writers={
   'personal-goals':'commitments commitment_actions commitment_effects personal_interpretations',
   'life-opportunities':'life_dispatch life_opportunities life_opportunity_sources life_body_observations life_opportunity_outcomes',
   'plan-routes':'plan_route_observations plan_route_legs',
-  material:'mat_activity_carries mat_body_rule_state mat_focus_targets mat_choices mat_body_dimension_registry mat_body_dimensions mat_body_place_history mat_place_temperatures mat_activities mat_blackouts mat_bodies mat_cursors mat_effects mat_environment mat_grants mat_items mat_lights mat_pages world_items',
+  material:'mat_activity_carries mat_body_rule_state mat_focus_targets mat_choices mat_body_dimension_registry mat_body_dimensions mat_body_place_history mat_place_temperatures mat_activities mat_blackouts mat_bodies mat_cursors mat_effects mat_environment mat_grants mat_lights mat_pages entity_consumables entity_readables world_entities',
   'plan-schedule':'schedule_index reminder_cursor due_dispatch reconsider reminder_attempts',
   planning:'appointments calendars plan_authority plan_outcomes plan_receipts',
   runtime:'tool_migrations turn_tool_sets consumption people scope_proof stimuli turns wake_scope',
@@ -38,9 +38,9 @@ const writers={
   'town-world':'town_public_sound',
   town:'town_commands town_revision',
   'world-agent':'environment_advance environment_effects world_agent_seed world_agent_streams world_expiry_cursor world_expiry_failures world_opportunities world_proposals world_sources',
-  'world-management':'town_arrivals town_builds world_actors world_edges world_items world_places',
-  'object-rules':'world_objects object_origins object_portions object_occupancy world_facilities facility_occupancy world_plant_states',
-  world:'world_sights world_sight_vias world_observations world_stage_grants world_actors world_calls world_edges world_effects world_items world_places world_seed',
+  'world-management':'town_arrivals town_builds world_actors world_edges world_entities world_places',
+  'object-rules':'world_entities entity_containers entity_fixtures entity_occupancy entity_transient_occupancy entity_consumables entity_readables entity_origins entity_portions world_plant_states world_sight_vias mat_pages mat_cursors mat_activities mat_focus_targets mat_choices mat_grants mat_activity_carries',
+  world:'world_sights world_sight_vias world_observations world_stage_grants world_actors world_calls world_edges world_effects world_entities world_places world_seed',
 };
 const owns=(module,table)=>writers[module]?.split(' ').includes(table);
 test('G04 static owner ledger covers live, fixture and isolated restore writers',()=>{
@@ -63,7 +63,7 @@ test('G04 SQLite authorizer observes the actual I11, config, plan, intent and I0
     db.setAuthorizer((action,table,column,database,trigger)=>{
       if(ready && database==='main' && [sql.SQLITE_INSERT,sql.SQLITE_UPDATE,sql.SQLITE_DELETE].includes(action)) {
         const stack=new Error().stack;
-        const module=trigger?({town_authorization_version:'town',town_connection_version:'town',social_cut_grant:'social',town_freeze_sound:'town-world'})[trigger]:stack.match(/\/src\/([\w-]+)\.mjs:/)?.[1];
+        const module=trigger?({town_authorization_version:'town',town_connection_version:'town',social_cut_grant:'social',town_freeze_sound:'town-world',entity_revoke:'object-rules'})[trigger]:stack.match(/\/src\/([\w-]+)\.mjs:/)?.[1];
         seen.add(table);
         if(!owns(module,table)) violations.push({module,table,trigger});
       }

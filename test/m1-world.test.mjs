@@ -118,8 +118,8 @@ test('UX08 · current reading needs the original light, book, progress and actor
   assert.deepEqual((await f.view()).actors, [{ ...plain('aa'), activity: 'read' }]);
   for (const sql of [
     "UPDATE mat_lights SET revision=revision+1 WHERE place='study'",
-    "UPDATE world_items SET revision=revision+1 WHERE id='pool'",
-    "UPDATE world_items SET place='kitchen' WHERE id='pool'",
+    "UPDATE world_entities SET revision=revision+1 WHERE id='pool'",
+    "UPDATE world_entities SET placeId='kitchen' WHERE id='pool'",
     'UPDATE mat_activities SET contentRevision=2', 'UPDATE mat_cursors SET progress=0',
     'UPDATE world_actors SET revision=revision+1',
   ]) assert.deepEqual(f.fault(sql), [plain('aa')], sql);

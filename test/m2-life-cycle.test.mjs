@@ -21,7 +21,7 @@ test('059 · floor food is directly usable; take invalidates the old reference a
   },i=>{assert.equal(result(i).status,'committed');return sdk.assistantText('ok');});
   assert.equal(await f.pulse(false),'completed');
   assert.equal(f.one("SELECT count(*) n FROM facts WHERE kind='item.consumed'").n,2);
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='bread'").portions,3);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='bread'").portions,3);
 });
 
 test('059 · two synthetic days of meals, idle decisions, night sleep and restart stay on one ledger',async t=>{
@@ -31,7 +31,7 @@ test('059 · two synthetic days of meals, idle decisions, night sleep and restar
   f.reply.push(i=>tool('move',{destinationRef:data(i).scene.destinations.find(v=>v.name==='小厨房').destinationRef}));
   assert.equal(await f.pulse(false),'completed');
   const count=()=>f.one('SELECT count(*) n FROM gate_attempt').n;
-  const stock=()=>f.one("SELECT sum(portions) n FROM mat_items WHERE kind IN ('food','water')").n;
+  const stock=()=>f.one("SELECT sum(portions) n FROM entity_consumables c LEFT JOIN entity_origins o ON o.entityId=c.entityId WHERE o.entityId IS NULL AND c.kind IN ('food','water')").n;
   const supply=stock(),start=count(),initialRequests=f.requests.length;let meals=0,sleeps=0,free=0,turns=0;
   for(let step=1;step<=96;step++) {
     f.wait(1800);tick+=1800;

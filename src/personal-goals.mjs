@@ -108,12 +108,12 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
       if (!item) return null;
       goal.itemId=item.id;
       if (a.action==='read') {
-        const book=!item.object && get(`SELECT contentRevision,total FROM mat_items WHERE itemId=? AND kind='book'`,item.id);
+        const book=get(`SELECT contentRevision,total FROM entity_readables WHERE entityId=?`,item.id);
         if (!book) return null;
         Object.assign(goal,book);
       } else {
-        const dest=local.find(i=>i.object && i.info.destinationRef===a.destinationRef);
-        if (!item.object || !dest || item.id===dest.id || item.fixed) return null;
+        const dest=[...local,...(s.facilities??[])].find(i=>(i.info?.destinationRef??i.destinationRef)===a.destinationRef);
+        if (!dest || item.id===dest.id || item.fixed) return null;
         goal.storageId=dest.id;
       }
     }
@@ -160,7 +160,7 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
     if (goal.action!==call.name || (goal.action==='say' && r.peer!==t.target?.personaId) ||
         (goal.action==='put' && (t.o?.id!==goal.itemId || t.other?.id!==goal.storageId)) ||
         (goal.action==='read' && (t.args?.itemId!==goal.itemId ||
-         !get('SELECT 1 FROM mat_items WHERE itemId=? AND contentRevision=? AND total=?',goal.itemId,goal.contentRevision,goal.total)))) return null;
+         !get('SELECT 1 FROM entity_readables WHERE entityId=? AND contentRevision=? AND total=?',goal.itemId,goal.contentRevision,goal.total)))) return null;
     return {...t,commitment:r};
   }
   function fulfill(r,receipt,evidenceId,eventId,at) {

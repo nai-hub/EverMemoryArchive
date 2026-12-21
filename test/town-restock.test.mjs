@@ -4,8 +4,9 @@ import {randomUUID} from 'node:crypto';
 import {setup,world,tool,data,result} from './ab-fixture.mjs';
 
 const bare=()=>({...world,items:world.items.filter(i=>i.placeId!=='kitchen')});
-const stock=f=>f.db.prepare(`SELECT kind,portions FROM mat_items JOIN world_items ON liveItemId=id
-  WHERE place='kitchen' ORDER BY kind`).all().map(r=>[r.kind,r.portions]);
+const stock=f=>f.db.prepare(`SELECT kind,portions FROM entity_consumables c JOIN world_entities e ON e.id=c.entityId
+  LEFT JOIN entity_origins o ON o.entityId=e.id
+  WHERE o.entityId IS NULL AND e.placeId='kitchen' AND c.portions>0 ORDER BY kind`).all().map(r=>[r.kind,r.portions]);
 
 test('I11 · one restock, two real supplies, replay and stale clients; no automatic feeding or inference',async t=>{
   const f=setup(t,{world:bare()});
@@ -43,7 +44,7 @@ test('I11 · second supply failure rolls back first item, facts, inventory and c
   const {version}=await f.add('guest');
   const command={version,requestId:randomUUID()};
   const n=f.one('SELECT count(*) n FROM facts').n;
-  f.db.exec(`CREATE TRIGGER no_water BEFORE INSERT ON mat_items WHEN NEW.kind='water'
+  f.db.exec(`CREATE TRIGGER no_water BEFORE INSERT ON entity_consumables WHEN NEW.kind='water'
     BEGIN SELECT RAISE(ABORT,'NOT_AVAILABLE'); END`);
   await f.call('restock',command,404);
   assert.deepEqual(stock(f),[]);

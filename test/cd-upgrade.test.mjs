@@ -29,7 +29,7 @@ async function legacy(t,solo=false) {
   return f;
 }
 const stable=f=>['town_people','town_baselines','town_sessions','town_messages','town_model_preferences','town_budget',
-  'world_places','world_edges','world_items','world_actors','mat_bodies','mat_cursors','mat_grants','gate_attempt',
+  'world_places','world_edges','world_entities WHERE id NOT IN (SELECT entityId FROM entity_origins)','world_actors','mat_bodies','mat_cursors','mat_grants','gate_attempt',
   'facts','experiences','cognition_history','town_channel_links'].map(table=>f.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
 
 test('G18 explicit upgrade keeps identity, scoped reading, paused progress and resources without replay',async t=>{
@@ -48,7 +48,7 @@ test('G18 explicit upgrade keeps identity, scoped reading, paused progress and r
   assert.deepEqual(stable(f),before);
   assert.equal(f.preview().status,'applied');
   for (const [table,count] of Object.entries({tool_migrations:2,town_feature_upgrades:1,cognition_continuity:2,
-    mat_place_temperatures:6,mat_body_dimensions:2,world_objects:5,object_portions:2,mat_body_place_history:0}))
+    mat_place_temperatures:6,mat_body_dimensions:2,entity_origins:5,entity_portions:2,mat_body_place_history:0}))
     assert.equal(f.one(`SELECT count(*) n FROM ${table}`).n,count,table);
   for(const person of f.db.prepare('SELECT * FROM people').all()) {
     assert.equal(currentPolicy(person).catalogVersion,lifeCatalogVersion);
@@ -83,10 +83,10 @@ test('G18 stale operator approval and final object fault leave all upgrade write
   f.args.upgradeApproval='0'.repeat(64);
   await assert.rejects(f.restart(),/STALE_UPGRADE/);
   f.args.upgradeApproval=f.preview().approval;
-  f.db.exec(`CREATE TRIGGER fail_last BEFORE INSERT ON world_objects WHEN NEW.id='cup-white' BEGIN SELECT RAISE(IGNORE); END`);
+  f.db.exec(`CREATE TRIGGER fail_last BEFORE INSERT ON world_entities WHEN NEW.id='cup-white' BEGIN SELECT RAISE(IGNORE); END`);
   await assert.rejects(f.restart(),/OBJECT_FENCE/);
   assert.deepEqual(stable(f),before);
-  for(const table of ['tool_migrations','cognition_continuity','world_objects','mat_body_dimensions','mat_place_temperatures'])
+  for(const table of ['tool_migrations','cognition_continuity','entity_origins','mat_body_dimensions','mat_place_temperatures'])
     assert.equal(f.one(`SELECT count(*) n FROM ${table}`).n,0);
   assert.equal(f.one('SELECT max(permissionVersion) n FROM people').n,1);
   f.db.exec('DROP TRIGGER fail_last');

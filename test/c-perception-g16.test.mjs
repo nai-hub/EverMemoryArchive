@@ -240,8 +240,8 @@ test('G16 S-DET: openTown keeps two same-name books isolated across report, trav
   assert.doesNotMatch(JSON.stringify(recalledBooks),/same-book-|scopeKey|itemRef|areaRef|destinationRef/);
   assert.equal(f.one("SELECT count(*) n FROM cognition_history WHERE source='presence.moved'").n,2);
   assert.equal(f.one("SELECT count(*) n FROM cognition_history WHERE source IN ('item.transferred','object.changed')").n,1);
-  assert.equal(f.one("SELECT count(*) n FROM world_items WHERE name='同名书' AND place='study' AND holder IS NULL").n,1);
-  assert.equal(f.one("SELECT count(*) n FROM world_items WHERE name='同名书' AND holder=?",person.id).n,1);
+  assert.equal(f.one("SELECT count(*) n FROM world_entities WHERE name='同名书' AND placeId='study' AND holderId IS NULL").n,1);
+  assert.equal(f.one("SELECT count(*) n FROM world_entities WHERE name='同名书' AND holderId=?",person.id).n,1);
 });
 
 test('G16 S-DET · indistinguishable books keep the inspection ambiguous without a stable object claim',async t=>{

@@ -6,8 +6,9 @@ import {
   applyBodyElapsed, validBodyRule, bodyLevel, bodyRules, BODY_MAX, BODY_SCALE,
 } from './body-dimensions.mjs';
 import {
-  acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById, OCCUPIABLE_TEMPLATES,
+  ensureEntityTables, acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById, OCCUPIABLE_TEMPLATES,
 } from './object-rules.mjs';
+import { resolveDefId, defaultTagsFor } from './item-catalog.mjs';
 
 export { bodyRules };
 
@@ -279,14 +280,17 @@ export function appendMaterial(db, at, { places = [], actors = [], items = [], b
     }
   }
   for (const item of items) {
-    const { id, kind, pages, portions, contentRevision = 1 } = item;
+    const { id, defId: givenDefId, kind, pages, portions, contentRevision = 1 } = item;
     if (!actions.has(kind)) continue; // Ordinary objects have no inferred use.
     if (!validMaterialItem(item)) throw TypeError('invalid material item');
+    const defId = resolveDefId({ id, defId: givenDefId, kind, name: item.name });
     if (kind !== 'book') {
-      run('INSERT INTO mat_items VALUES(?,?,?,?,?,NULL)', id, kind, RULE, portions, portions);
+      run('INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,?,?,?,?,?)',
+        id, kind, RULE, portions, portions, JSON.stringify(defaultTagsFor(defId)));
       continue;
     }
-    run('INSERT INTO mat_items VALUES(?,?,?,?,0,?)', id, kind, RULE, pages.length, contentRevision);
+    run('INSERT INTO entity_readables(entityId,rule,total,contentRevision) VALUES(?,?,?,?)',
+      id, RULE, pages.length, contentRevision);
     const insert = db.prepare('INSERT INTO mat_pages VALUES(?,?,?,?,?)');
     for (let i = 0; i < pages.length; i++) insert.run(id, contentRevision, i + 1, pages[i], digest(pages[i]));
   }
@@ -310,6 +314,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   }
   const foreground = "status='active' OR (status='paused' AND action!='read')";
   write(() => {
+    ensureEntityTables(db);
     db.exec(`
     CREATE TABLE IF NOT EXISTS mat_lights(place TEXT PRIMARY KEY REFERENCES world_places,
       lit INTEGER NOT NULL CHECK(lit IN (0,1)), revision INTEGER NOT NULL) STRICT;
@@ -347,17 +352,12 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       ON mat_body_place_history BEGIN
       UPDATE mat_body_dimension_registry SET status='needs_attention' WHERE personaId IN (OLD.personaId,NEW.personaId);
     END;
-    CREATE TABLE IF NOT EXISTS mat_items(itemId TEXT PRIMARY KEY, kind TEXT NOT NULL,
-      rule INTEGER NOT NULL, total INTEGER NOT NULL, portions INTEGER NOT NULL CHECK(portions BETWEEN 0 AND total),
-      contentRevision INTEGER,
-      liveItemId TEXT AS (CASE WHEN kind='book' OR portions>0 THEN itemId END) REFERENCES world_items(id)) STRICT;
-    CREATE INDEX IF NOT EXISTS mat_live ON mat_items(liveItemId);
-    CREATE TABLE IF NOT EXISTS mat_pages(itemId TEXT REFERENCES mat_items, contentRevision INTEGER,
+    CREATE TABLE IF NOT EXISTS mat_pages(itemId TEXT REFERENCES world_entities(id), contentRevision INTEGER,
       page INTEGER, body TEXT NOT NULL, checksum TEXT NOT NULL, PRIMARY KEY(itemId,contentRevision,page)) STRICT;
-    CREATE TABLE IF NOT EXISTS mat_cursors(personaId TEXT REFERENCES world_actors, itemId TEXT REFERENCES mat_items,
+    CREATE TABLE IF NOT EXISTS mat_cursors(personaId TEXT REFERENCES world_actors, itemId TEXT REFERENCES world_entities(id),
       contentRevision INTEGER NOT NULL, progress INTEGER NOT NULL, PRIMARY KEY(personaId,itemId)) STRICT;
     CREATE TABLE IF NOT EXISTS mat_activities(activityId TEXT PRIMARY KEY, personaId TEXT NOT NULL REFERENCES world_actors,
-      action TEXT NOT NULL, itemId TEXT REFERENCES mat_items, contentRevision INTEGER, rule INTEGER NOT NULL,
+      action TEXT NOT NULL, itemId TEXT REFERENCES world_entities(id), contentRevision INTEGER, rule INTEGER NOT NULL,
       permissionVersion INTEGER NOT NULL, runtimeGeneration INTEGER NOT NULL,
       status TEXT NOT NULL, stage TEXT NOT NULL, reasonCode TEXT, revision INTEGER NOT NULL,
       generation INTEGER NOT NULL, progress INTEGER NOT NULL, total INTEGER NOT NULL,
@@ -526,16 +526,53 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       p.runtimeGeneration === c.runtimeGeneration && Number.isSafeInteger(p.permissionVersion) && Number.isSafeInteger(p.runtimeGeneration);
   }
   const authorized = c => c.worldInstanceId === worldInstanceId && valid(c);
+  function reachableEntity(p, itemId) {
+    if (!p || !text(itemId)) return null;
+    let cur = get('SELECT * FROM world_entities WHERE id=? AND rule=?', itemId, RULE);
+    if (!cur) return null;
+    let depth = 0;
+    while (cur) {
+      if (cur.owner && cur.owner !== p.id && !JSON.parse(cur.users).includes(p.id)) return null;
+      if (get('SELECT 1 FROM entity_transient_occupancy WHERE entityId=? AND untilMs>?', cur.id, now())) return null;
+      if (!cur.parentId) {
+        return (cur.holderId === p.id || cur.placeId === p.place) ? get('SELECT * FROM world_entities WHERE id=?', itemId) : null;
+      }
+      if (++depth >= 8) return null;
+      const parent = get(`SELECT e.*,ec.opened,ec.capacity,ec.acceptTags FROM world_entities e
+        LEFT JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id=? AND e.rule=?`, cur.parentId, RULE);
+      if (!parent || !parent.opened || (parent.capacity === 0 && parent.acceptTags === '[]')) return null;
+      cur = parent;
+    }
+    return null;
+  }
   function available(itemId) {
-    return !!get(`SELECT 1 FROM world_items w LEFT JOIN mat_items m ON m.itemId=w.id
-      WHERE w.id=? AND (m.itemId IS NULL OR m.kind='book' OR m.portions>0)`, itemId);
+    return !!get(`SELECT 1 FROM world_entities e
+      LEFT JOIN entity_consumables c ON c.entityId=e.id
+      LEFT JOIN entity_origins o ON o.entityId=e.id
+      WHERE e.id=? AND (e.placeId IS NOT NULL OR e.holderId IS NOT NULL OR e.parentId IS NOT NULL)
+        AND (c.entityId IS NULL OR o.entityId IS NOT NULL OR c.portions>0)`, itemId);
   }
   function local(p, itemId) {
-    if (!p || !text(itemId)) return;
-    return get(`SELECT m.*,w.name,w.revision,w.place,w.holder,coalesce(c.progress,0) progress FROM world_items w
-      JOIN mat_items m ON m.itemId=w.id LEFT JOIN mat_cursors c ON c.itemId=w.id AND c.personaId=?
-      WHERE w.id=? AND (w.holder=? OR w.place=?) AND m.rule=? AND (m.kind='book' OR m.portions>0)
-      AND (c.contentRevision IS NULL OR c.contentRevision=m.contentRevision)`, p.id, itemId, p.id, p.place, RULE);
+    const e = reachableEntity(p, itemId);
+    if (!e) return;
+    const rd = get('SELECT * FROM entity_readables WHERE entityId=? AND rule=?', itemId, RULE);
+    if (rd) {
+      const cur = get('SELECT progress,contentRevision FROM mat_cursors WHERE itemId=? AND personaId=?', itemId, p.id);
+      if (cur && cur.contentRevision !== rd.contentRevision) return;
+      return {
+        itemId: e.id, kind: 'book', rule: rd.rule, total: rd.total, portions: 0, contentRevision: rd.contentRevision,
+        name: e.name, revision: e.revision, place: e.placeId, holder: e.holderId, parentId: e.parentId,
+        progress: cur?.progress ?? 0,
+      };
+    }
+    const cm = get('SELECT * FROM entity_consumables WHERE entityId=? AND rule=? AND portions>0', itemId, RULE);
+    if (cm && !get('SELECT 1 FROM entity_origins WHERE entityId=?', itemId)) {
+      return {
+        itemId: e.id, kind: cm.kind, rule: cm.rule, total: cm.total, portions: cm.portions, contentRevision: null,
+        name: e.name, revision: e.revision, place: e.placeId, holder: e.holderId, parentId: e.parentId,
+        progress: 0,
+      };
+    }
   }
   function describe(c, itemId) {
     const item = authorized(c) && local(actor(c.personaId), itemId);
@@ -554,9 +591,10 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         c.runtimeGeneration, c.permissionVersion, c.expiresAt, a.activityId, a.generation, a.revision])).digest('base64url');
   }
   function activeBedFor(activityId) {
-    if (!activityId || !get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='facility_occupancy'")) return null;
-    return get(`SELECT f.id,f.name FROM facility_occupancy o JOIN world_facilities f ON f.id=o.facilityId
-      WHERE o.activityId=? AND f.template='bed'`, activityId) ?? null;
+    if (!activityId || !get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_occupancy'")) return null;
+    return get(`SELECT e.id,e.name FROM entity_occupancy o JOIN world_entities e ON e.id=o.entityId
+      JOIN entity_fixtures ef ON ef.entityId=e.id
+      WHERE o.activityId=? AND ef.template='bed'`, activityId) ?? null;
   }
   function view(a) {
     const ft = a.action === 'focus' ? focusTarget(a.activityId) : null;
@@ -608,36 +646,35 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         if (!get('SELECT 1 FROM world_sight_vias WHERE sightId=? AND placeId=? AND objectId=?', ft.targetId, a.place, ft.viaObjectId)) {
           return { ok: false, reason: 'TARGET_REMOVED' };
         }
-        const o = get('SELECT * FROM world_objects WHERE id=?', ft.viaObjectId);
-        if (!o || o.place !== a.place || o.rule !== RULE) return { ok: false, reason: 'TARGET_REMOVED' };
-        if (o.transparent === 0 && o.opened === 0) return { ok: false, reason: 'OCCLUDED' };
+        const o = get(`SELECT e.*,ec.opened,ec.transparent FROM world_entities e
+          LEFT JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id=?`, ft.viaObjectId);
+        if (!o || o.placeId !== a.place || o.rule !== RULE) return { ok: false, reason: 'TARGET_REMOVED' };
+        if (!o.transparent && !o.opened) return { ok: false, reason: 'OCCLUDED' };
         if (o.owner && o.owner !== a.personaId && !JSON.parse(o.users).includes(a.personaId)) return { ok: false, reason: 'OCCLUDED' };
-        if (get('SELECT 1 FROM object_occupancy WHERE id=? AND untilMs>?', o.id, now())) return { ok: false, reason: 'OCCLUDED' };
+        if (get('SELECT 1 FROM entity_transient_occupancy WHERE entityId=? AND untilMs>?', o.id, now())) return { ok: false, reason: 'OCCLUDED' };
       }
       return { ok: true };
     }
-    if (ft.targetKind === 'item') {
-      return get('SELECT 1 FROM world_items WHERE id=? AND (place=? OR holder=?)', ft.targetId, a.place, a.personaId)
-        ? { ok: true } : { ok: false, reason: 'TARGET_REMOVED' };
-    }
     if (ft.targetKind === 'facility') {
-      const site=get('SELECT template FROM world_facilities WHERE id=? AND placeId=?',ft.targetId,a.place);
-      if (!site) return {ok:false,reason:'TARGET_REMOVED'};
-      if (OCCUPIABLE_TEMPLATES.has(site.template) && a.status==='active' && !get(`SELECT 1 FROM facility_occupancy
-        WHERE facilityId=? AND personaId=? AND activityId=?`,ft.targetId,a.personaId,a.activityId)) return {ok:false,reason:'SEAT_RELEASED'};
-      return {ok:true};
+      const site = get(`SELECT ef.template FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id
+        WHERE e.id=? AND e.placeId=?`, ft.targetId, a.place);
+      if (!site) return { ok: false, reason: 'TARGET_REMOVED' };
+      if (OCCUPIABLE_TEMPLATES.has(site.template) && a.status === 'active' && !get(`SELECT 1 FROM entity_occupancy
+        WHERE entityId=? AND personaId=? AND activityId=?`, ft.targetId, a.personaId, a.activityId)) return { ok: false, reason: 'SEAT_RELEASED' };
+      return { ok: true };
     }
-    if (ft.targetKind === 'object') {
-      let cur = get('SELECT * FROM world_objects WHERE id=? AND rule=?', ft.targetId, RULE);
+    if (ft.targetKind === 'item' || ft.targetKind === 'object') {
+      let cur = get('SELECT * FROM world_entities WHERE id=? AND rule=?', ft.targetId, RULE);
       if (!cur) return { ok: false, reason: 'TARGET_REMOVED' };
       let depth = 0;
       while (cur) {
         if (cur.owner && cur.owner !== a.personaId && !JSON.parse(cur.users).includes(a.personaId)) return { ok: false, reason: 'OCCLUDED' };
-        if (!cur.inside) {
-          return (cur.place === a.place || cur.holder === a.personaId) ? { ok: true } : { ok: false, reason: 'TARGET_REMOVED' };
+        if (!cur.parentId) {
+          return (cur.placeId === a.place || cur.holderId === a.personaId) ? { ok: true } : { ok: false, reason: 'TARGET_REMOVED' };
         }
         if (++depth >= 8) return { ok: false, reason: 'TARGET_REMOVED' };
-        cur = get('SELECT * FROM world_objects WHERE id=? AND rule=?', cur.inside, RULE);
+        cur = get(`SELECT e.*,ec.opened FROM world_entities e
+          LEFT JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id=? AND e.rule=?`, cur.parentId, RULE);
         if (!cur) return { ok: false, reason: 'TARGET_REMOVED' };
         if (!cur.opened) return { ok: false, reason: 'OCCLUDED' };
       }
@@ -657,8 +694,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
   function seatAvailableFor(personaId, facilityId) {
     const f = facilityById(db, facilityId);
     if (!f || !OCCUPIABLE_TEMPLATES.has(f.template)) return false;
-    if (get('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId<>?', personaId, facilityId)) return false;
-    if (get('SELECT 1 FROM facility_occupancy WHERE personaId=? AND facilityId=?', personaId, facilityId)) return true;
+    if (get('SELECT 1 FROM entity_occupancy WHERE personaId=? AND entityId<>?', personaId, facilityId)) return false;
+    if (get('SELECT 1 FROM entity_occupancy WHERE personaId=? AND entityId=?', personaId, facilityId)) return true;
     return f.occupied < f.capacity;
   }
 
@@ -793,12 +830,12 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (!item || item.kind !== 'water' || item.portions <= 0) throw Error('NOT_AVAILABLE');
     const { revision, portions } = item;
     if (!Number.isSafeInteger(revision + 1) ||
-        !run('UPDATE world_items SET revision=revision+1 WHERE id=? AND revision=?', itemId, revision).changes ||
-        !run('UPDATE mat_items SET portions=portions-1 WHERE itemId=? AND portions=? AND portions>0', itemId, portions).changes) {
+        !run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', itemId, revision).changes ||
+        !run('UPDATE entity_consumables SET portions=portions-1 WHERE entityId=? AND portions=? AND portions>0', itemId, portions).changes) {
       throw Error('RESOURCE_FENCE');
     }
-    if (portions === 1 && !run(`DELETE FROM world_items WHERE id=? AND revision=? AND
-        EXISTS(SELECT 1 FROM mat_items WHERE itemId=? AND portions=0 AND liveItemId IS NULL)`,
+    if (portions === 1 && !run(`UPDATE world_entities SET placeId=NULL,holderId=NULL,parentId=NULL
+        WHERE id=? AND revision=? AND fixed=0 AND EXISTS(SELECT 1 FROM entity_consumables WHERE entityId=? AND portions=0)`,
       itemId, revision + 1, itemId).changes) throw Error('DEPLETION_FENCE');
     if (portions===1) reconcileFocus(actor(c.personaId).place,at);
     return { itemId, from: itemId, amount: 1, unit: 'portion', place: item.place, holder: item.holder };
@@ -808,12 +845,12 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const item = local(actor(c.personaId), call.args.itemId);
     const { itemId, revision, portions } = item;
     if (!Number.isSafeInteger(revision + 1) ||
-        !run('UPDATE world_items SET revision=revision+1 WHERE id=? AND revision=?', itemId, revision).changes ||
-        !run('UPDATE mat_items SET portions=portions-1 WHERE itemId=? AND portions=? AND portions>0', itemId, portions).changes) {
+        !run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', itemId, revision).changes ||
+        !run('UPDATE entity_consumables SET portions=portions-1 WHERE entityId=? AND portions=? AND portions>0', itemId, portions).changes) {
       throw Error('RESOURCE_FENCE');
     }
-    if (portions === 1 && !run(`DELETE FROM world_items WHERE id=? AND revision=? AND
-        EXISTS(SELECT 1 FROM mat_items WHERE itemId=? AND portions=0 AND liveItemId IS NULL)`,
+    if (portions === 1 && !run(`UPDATE world_entities SET placeId=NULL,holderId=NULL,parentId=NULL
+        WHERE id=? AND revision=? AND fixed=0 AND EXISTS(SELECT 1 FROM entity_consumables WHERE entityId=? AND portions=0)`,
       itemId, revision + 1, itemId).changes) throw Error('DEPLETION_FENCE');
     if (portions===1) reconcileFocus(actor(c.personaId).place,at);
     const effect = changeBody(c.personaId, at, at, call.name);
@@ -880,8 +917,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       } else if (action === 'rest') {
         bindFacilityActivity(db, { personaId: p.id, activityId: id });
       } else if (action === 'sleep') {
-        const bed = get(`SELECT o.facilityId FROM facility_occupancy o JOIN world_facilities f ON f.id=o.facilityId
-          WHERE o.personaId=? AND f.placeId=? AND f.template='bed'`, p.id, p.place);
+        const bed = get(`SELECT o.entityId FROM entity_occupancy o JOIN world_entities e ON e.id=o.entityId
+          JOIN entity_fixtures ef ON ef.entityId=e.id WHERE o.personaId=? AND e.placeId=? AND ef.template='bed'`, p.id, p.place);
         if (bed) bindFacilityActivity(db, { personaId: p.id, activityId: id });
         else releaseFacilityOccupancy(db, { personaId: p.id });
       }
@@ -896,8 +933,8 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     } else if (action === 'rest') {
       bindFacilityActivity(db, { personaId: p.id, activityId: a.activityId });
     } else if (action === 'sleep') {
-      const bed = get(`SELECT o.facilityId FROM facility_occupancy o JOIN world_facilities f ON f.id=o.facilityId
-        WHERE o.personaId=? AND f.placeId=? AND f.template='bed'`, p.id, p.place);
+      const bed = get(`SELECT o.entityId FROM entity_occupancy o JOIN world_entities e ON e.id=o.entityId
+        JOIN entity_fixtures ef ON ef.entityId=e.id WHERE o.personaId=? AND e.placeId=? AND ef.template='bed'`, p.id, p.place);
       if (bed) bindFacilityActivity(db, { personaId: p.id, activityId: a.activityId });
       else releaseFacilityOccupancy(db, { personaId: p.id });
     }
@@ -1176,7 +1213,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return environment(place, lit ? 'on' : 'off', sourceId, atTick);
   }
   const backlogged = () => !!get("SELECT 1 FROM mat_activities WHERE status='active' AND due<=? LIMIT 1",time());
-  const contentVersion = id => get('SELECT contentRevision FROM mat_items WHERE itemId=?',id)?.contentRevision ?? null;
+  const contentVersion = id => get('SELECT contentRevision FROM entity_readables WHERE entityId=?',id)?.contentRevision ?? null;
   function sleeping(c) {
     const a=latest(c.personaId);
     return a?.status==='active' && a.action==='sleep';

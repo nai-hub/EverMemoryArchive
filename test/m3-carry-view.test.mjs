@@ -65,7 +65,7 @@ test('R03 · approved cutover preserves the four live phases, not new choices, e
   }
   assert.deepEqual(f.db.prepare('SELECT since,progress,due FROM mat_activities ORDER BY personaId').all().map(r => Object.values(r)),
     [[1070,70,1120],[1070,40,1150],[1060,0,1090],[1060,1,1120]]);
-  for (const sql of ["UPDATE mat_lights SET revision=revision+1 WHERE place='study'", "UPDATE world_items SET revision=revision+1 WHERE id='pool'",
+  for (const sql of ["UPDATE mat_lights SET revision=revision+1 WHERE place='study'", "UPDATE world_entities SET revision=revision+1 WHERE id='pool'",
     'UPDATE mat_cursors SET progress=0', "UPDATE outbox SET permissionVersion=2 WHERE recipientRef='dd'"])
     assert.deepEqual(f.fault(sql), [...before.slice(0,3), plain('dd')], sql);
   assert.deepEqual(f.fault("UPDATE facts SET kind='activity.started' WHERE kind='activity.progressed' AND occurredAt=1030"),

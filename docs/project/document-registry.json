@@ -355,7 +355,13 @@
       "path": "docs/project/rebuild/13-动态世界生态与工坊体验开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十三阶段具体实现路径：设施模板 DDL、plans 跨版本修复、环境求值公式、world-agent 接通、ema-tools/6 与迁入方案"
+      "purpose": "第十三阶段具体实现路径：设施模板、13-M1.5 统一实体与 defId 目录内核重构、环境求值公式、world-agent 接通、ema-tools/6 与迁入方案"
+    },
+    {
+      "path": "docs/references/EMA烹饪合成系统开发使用说明.md",
+      "status": "reference",
+      "owner": "ema_leader",
+      "purpose": "BotW 灵感烹饪合成参考数据集（ema-cooking-synthesis.json）在 13-M3 及后续开发中的提取、公式求值与物权守恒使用说明"
     }
   ]
 }

@@ -1,4 +1,5 @@
-import {objectRules, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
+import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
+import {resolveDefId} from './item-catalog.mjs';
 import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
 import {toolDefinition,lifeV5Definition,validArgs,validV2,validV3,validV5} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
@@ -15,6 +16,7 @@ const version = n => Number.isSafeInteger(n) && n >= 0;
 const rejected = reasonCode => ({ receiptId: null, visible: { status: 'rejected', reasonCode } });
 
 export function ensureSightTables(db) {
+  ensureEntityTables(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS world_sights (
       id TEXT PRIMARY KEY, name TEXT NOT NULL,
@@ -24,7 +26,7 @@ export function ensureSightTables(db) {
     CREATE TABLE IF NOT EXISTS world_sight_vias (
       sightId TEXT NOT NULL REFERENCES world_sights,
       placeId TEXT NOT NULL REFERENCES world_places,
-      objectId TEXT NOT NULL REFERENCES world_objects,
+      objectId TEXT NOT NULL REFERENCES world_entities(id),
       PRIMARY KEY(sightId, placeId, objectId)
     ) STRICT;
   `);
@@ -53,7 +55,7 @@ export function seedSights(db, sights = [], idempotent = false) {
           !db.prepare('SELECT 1 FROM world_places WHERE id=?').get(via.placeId)) {
         throw new TypeError('invalid sight via');
       }
-      if (!db.prepare('SELECT 1 FROM world_objects WHERE id=? AND place=?').get(via.objectId, via.placeId)) {
+      if (!db.prepare('SELECT 1 FROM world_entities WHERE id=? AND placeId=?').get(via.objectId, via.placeId)) {
         continue;
       }
       if (idempotent) {
@@ -128,13 +130,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       id TEXT PRIMARY KEY, place TEXT NOT NULL REFERENCES world_places,
       revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0)
     ) STRICT;
-    CREATE TABLE IF NOT EXISTS world_items (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, place TEXT REFERENCES world_places,
-      holder TEXT REFERENCES world_actors, revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
-      CHECK((place IS NULL) <> (holder IS NULL))
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS world_floor ON world_items(place,id);
-    CREATE INDEX IF NOT EXISTS world_inventory ON world_items(holder,id);
+
     CREATE TABLE IF NOT EXISTS world_calls (
       business_key TEXT PRIMARY KEY, scope TEXT NOT NULL, payload_digest TEXT NOT NULL,
       receipt_id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, response TEXT NOT NULL
@@ -182,12 +178,15 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         if (!text(personaId) || !counts.has(placeId)) throw new TypeError('invalid actor');
         db.prepare('INSERT INTO world_actors(id,place) VALUES(?,?)').run(personaId, placeId);
       }
-      for (const { id, name, placeId } of items) {
+      for (const item of items) {
+        const { id, name, placeId, defId: givenDefId, kind } = item;
         if (!text(id) || !text(name) || !counts.has(placeId) || counts.get(placeId) >= LIMIT) {
           throw new TypeError('invalid item or full floor');
         }
         counts.set(placeId, counts.get(placeId) + 1);
-        db.prepare('INSERT INTO world_items(id,name,place) VALUES(?,?,?)').run(id, name, placeId);
+        const defId = resolveDefId({ id, defId: givenDefId, kind, name });
+        db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+          VALUES(?,?,?,1,0,NULL,'[]',?,NULL,NULL,'{}',1)`).run(id, defId, name, placeId);
       }
       body?.seed({places,actors,items});
       objects.seed(instances,actors);
@@ -222,26 +221,18 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const vision = body ? body.vision(c.personaId) : {lit:true};
     const binding = [scope(c), actor.place, actor.revision, vision.revision];
     const ref = (...parts) => createHmac('sha256', actor.ref_key).update(JSON.stringify([binding, ...parts])).digest('base64url');
-    const local = !vision.lit ? [] : db.prepare('SELECT id,name,revision FROM world_items WHERE place=? ORDER BY id LIMIT ?')
-      .all(actor.place, LIMIT + 1);
-    const held = !vision.lit ? [] : db.prepare('SELECT id,name,revision FROM world_items WHERE holder=? ORDER BY id LIMIT ?')
-      .all(c.personaId, LIMIT + 1);
     const exits = db.prepare(`SELECT p.id,p.name FROM world_edges e JOIN world_places p ON p.id=e.dst
       WHERE e.src=? ORDER BY e.dst LIMIT ?`).all(actor.place, LIMIT + 1);
-    if ([local, held, exits].some(list => list.length > LIMIT)) throw new Error('world scene exceeds rules v1');
-    const available = row => !body || body.available(row.id);
-    const itemRef = (kind,id,revision) => ref(kind,id,revision,body?.contentVersion(id));
-    const item = (row, kind) => ({ ...row, itemRef: itemRef(kind, row.id, row.revision) });
+    if (exits.length > LIMIT) throw new Error('world scene exceeds rules v1');
+    const itemRef = (kind, id, revision) => ref('entity', [[id, revision]], body?.contentVersion(id) ?? null);
     const s = {
       actor, ref, itemRef, viewer:c, lit:vision.lit, here: { name: actor.name, destinationRef: ref('floor') },
-      items: local.filter(available).map(row => item(row, 'floor-item')),
-      inventory: held.filter(available).map(row => item(row, 'held-item')),
+      items: [],
+      inventory: [],
       destinations: exits.map(row => ({ ...row, destinationRef: ref('exit', row.id) })),
+      floorFull: false,
+      handFull: false,
     };
-    const counts=db.prepare(`SELECT count(*) FILTER (WHERE place=?) floor,count(*) FILTER (WHERE holder=?) hand FROM world_objects`).get(actor.place,c.personaId);
-    const facCount=db.prepare('SELECT count(*) n FROM world_facilities WHERE placeId=?').get(actor.place).n;
-    s.floorFull=local.length+counts.floor+facCount>=LIMIT;
-    s.handFull=held.length+counts.hand>=LIMIT;
     if (social) {
       s.actors = vision.lit ? social.visibleActors(c, s) : [];
       const names = new Set(), duplicates = new Set();
@@ -262,10 +253,11 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           id, name, focusable: !!focusable, sound: 'clear', sightRef: ref('sight', id, 'direct'),
         }));
       const viaSights = db.prepare(`SELECT s.id,s.name,s.focusable,v.objectId,o.name AS viaName,
-          o.opened,o.transparent,o.revision AS objectRevision,o.owner,o.users
+          ec.opened,ec.transparent,o.revision AS objectRevision,o.owner,o.users
         FROM world_sight_vias v JOIN world_sights s ON s.id=v.sightId
-        JOIN world_objects o ON o.id=v.objectId
-        WHERE v.placeId=? AND o.place=? AND o.rule=1 ORDER BY s.id,o.id LIMIT ?`)
+        JOIN world_entities o ON o.id=v.objectId
+        JOIN entity_containers ec ON ec.entityId=o.id
+        WHERE v.placeId=? AND o.placeId=? AND o.rule=1 ORDER BY s.id,o.id LIMIT ?`)
         .all(actor.place, actor.place, LIMIT)
         .filter(r => (!r.owner || r.owner === c.personaId || JSON.parse(r.users).includes(c.personaId)) &&
           (r.transparent === 1 || r.opened === 1))
@@ -294,8 +286,9 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
       name, sightRef, focusable, sound, ...(via && { via }),
     }));
-    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, hydrated, waterUnits, occupants, stateObj }) => ({
+    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, hydrated, waterUnits, occupants, stateObj, destinationRef }) => ({
       name, facilityRef, template, capacity, occupied, affordances,
+      ...(destinationRef && { destinationRef }),
       ...(uses?.length && { uses }), ...(affordance && { affordance, affordanceRef }),
       ...(occupants?.length && { occupants }),
       ...(stateObj && Object.keys(stateObj).length && { state: stateObj }),
@@ -392,8 +385,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const handler=toolHandler(name);
     if(['take','put','use','eat','drink','open','close'].includes(name) &&
       s.sights?.some(x=>x.sightRef===(args.targetRef??args.itemRef))) return {rejected:'OUT_OF_REACH'};
-    if(handler==='object' || (['take','put','drink'].includes(name) &&
-      [...s.items,...s.inventory].some(v=>v.object && v.itemRef===args.itemRef))) return objects.resolve(s,call);
+    if(handler==='object' || ['take','put'].includes(name) ||
+      (name==='drink' && [...s.items,...s.inventory].some(v=>v.isVessel && v.itemRef===args.itemRef))) return objects.resolve(s,call);
     if (name==='rememberIntent' && !['create','revise','withdraw','suspend','resume'].includes(args.operation)) {
       return goals?.resolve(c,args,s);
     }
@@ -421,7 +414,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         if (name==='read' && args.choice==='voluntary') {
           const shown=c.shownItems??new Set();
           const alternatives=[...s.items,...s.inventory].filter(i=>shown.has(item.itemRef) && shown.has(i.itemRef) &&
-            i.id!==item.id && !i.object &&
+            i.id!==item.id && !i.isObject &&
             body.check(c,{name:'read',args:{itemId:i.id}}));
           const signals=body.snapshot(c).body;
           const constraints=['hunger','thirst','fatigue'].filter(k=>signals[k]==='high');
@@ -458,6 +451,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         if (sight) return { kind: 'sight', name: sight.name, focusable: sight.focusable, sound: sight.sound, ...(sight.via && { via: sight.via }) };
         const fac = s.facilities?.find(f => f.facilityRef === ref);
         if (fac) return { kind: 'facility', name: fac.name, template: fac.template, capacity: fac.capacity, occupied: fac.occupied, affordances: fac.affordances,
+          ...(fac.destinationRef && { destinationRef: fac.destinationRef }),
           ...(fac.uses?.length && { uses: fac.uses }), ...(fac.affordance && { affordance: fac.affordance, affordanceRef: fac.affordanceRef }),
           ...(fac.occupants?.length && { occupants: fac.occupants }),
           ...(fac.stateObj && Object.keys(fac.stateObj).length && { state: fac.stateObj }),
@@ -502,17 +496,11 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const afterRevision = beforeRevision + 1;
     if (!version(afterRevision)) throw new Error('world revision exhausted');
     let change;
-    if (moving) {
-      body?.beforeMove?.(c.personaId,clock());
-      change = db.prepare(`UPDATE world_actors SET place=?,revision=revision+1
-        WHERE id=? AND place=? AND revision=? AND EXISTS(SELECT 1 FROM world_edges WHERE src=? AND dst=?)`)
-        .run(target.id, c.personaId, actor.place, beforeRevision, actor.place, target.id);
-    } else {
-      change = db.prepare(`UPDATE world_items SET place=?,holder=?,revision=revision+1
-        WHERE id=? AND revision=? AND place IS ? AND holder IS ?`)
-        .run(taking ? null : actor.place, taking ? c.personaId : null, target.id, beforeRevision,
-          taking ? actor.place : null, taking ? null : c.personaId);
-    }
+    if (!moving) throw new Error('INVALID_OPERATION');
+    body?.beforeMove?.(c.personaId,clock());
+    change = db.prepare(`UPDATE world_actors SET place=?,revision=revision+1
+      WHERE id=? AND place=? AND revision=? AND EXISTS(SELECT 1 FROM world_edges WHERE src=? AND dst=?)`)
+      .run(target.id, c.personaId, actor.place, beforeRevision, actor.place, target.id);
     if (change.changes !== 1) throw new Error('world version fence');
     if (moving || taking) body?.reconcileFocus?.(actor.place, clock());
     const visible = moving
@@ -560,7 +548,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     else if (target.object) {
       effect=objects.apply(c,name,target,s,receiptId,at);
       visible={...effect.visible};
-      if(name==='take') visible.itemRef=s.ref('object',[[target.o.id,effect.afterRevision]]);
+      if(name==='take') visible.itemRef=s.ref('entity',[[target.o.id,effect.afterRevision]],target.o.contentRevision??null);
       origin.objectRule=effect.changes.rule;
     }
     else if (name === 'recall') visible=memory.recall(c,call.args);

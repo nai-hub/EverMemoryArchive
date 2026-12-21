@@ -103,7 +103,7 @@ test('W01/W03/W04/T3 追加后可从两端往返，重开重放不添副本，�
   assert.deepEqual(view.places.find(p => p.id === lib.id), { id: lib.id, name: '图书馆', neighbors: ['study'],
     kind: 'facility', region: '东区', texture: true, light: true });
   assert.ok(view.places.find(p => p.id === 'study').neighbors.includes(lib.id));
-  assert.deepEqual(view.items.find(i => i.id === copy.id), { id: copy.id, name: '潮汐表', kind: 'book', placeId: lib.id, texture: false });
+  assert.deepEqual(view.items.find(i => i.id === copy.id), { id: copy.id, defId: 'book.custom', name: '潮汐表', kind: 'book', placeId: lib.id, texture: false });
   assert.equal(view.events.length, 2);
   f.reopen();
   assert.deepEqual(f.build(library), lib);
@@ -152,7 +152,7 @@ test('W05–W07 预置扩建、住宅、普通物品、物资来源与实际消�
   assert.deepEqual(f.build(water), supply);
   assert.ok(!f.view().items.some(i => i.id === supply.id));
   assert.equal(f.view().items.find(i => i.name === '饭').portions, 1);
-  assert.equal(f.one(`SELECT m.portions FROM town_builds b JOIN mat_items m ON m.itemId=b.objectId
+  assert.equal(f.one(`SELECT m.portions FROM town_builds b JOIN entity_consumables m ON m.entityId=b.objectId
     WHERE b.receiptId=? AND b.portions=1`, supply.receiptId).portions, 0);
   assert.equal(f.one('PRAGMA foreign_key_check'), undefined);
 });
@@ -265,7 +265,7 @@ test('未 seed 不能追加，事务失败回滚全部角色、路径、书页�
   };
   assert.throws(() => f.tx(() => { tx(); throw Error('fixture rollback'); }), /fixture rollback/);
   assert.deepEqual(f.view(), before);
-  for (const table of ['town_arrivals', 'town_builds', 'mat_items', 'mat_pages']) {
+  for (const table of ['town_arrivals', 'town_builds', 'entity_consumables', 'entity_readables', 'mat_pages']) {
     assert.equal(f.one(`SELECT count(*) n FROM ${table}`).n, 0);
   }
   f.tx(tx);

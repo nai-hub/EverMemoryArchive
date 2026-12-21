@@ -14,7 +14,7 @@ import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
 import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion} from './tool-catalog.mjs';
-import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade} from './town-upgrade.mjs';
+import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade} from './town-upgrade.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
@@ -30,7 +30,7 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
@@ -183,6 +183,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (chatApproval) applyChatUpgrade({db,core,projectId,worldInstanceId,approval:chatApproval,ms:boot,authorizeTools:true});
       if (memoryApproval) applyMemoryUpgrade({db,core,projectId,worldInstanceId,approval:memoryApproval,ms:boot,authorizeTools:true});
       if (livingApproval) applyLivingUpgrade({db,world,projectId,worldInstanceId,approval:livingApproval,ms:boot});
+      if (entitiesApproval) applyEntitiesUpgrade({db,world,projectId,worldInstanceId,approval:entitiesApproval,ms:boot});
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });
@@ -215,7 +216,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         (SELECT count(*) FROM world_expiry_failures WHERE state='NEEDS_ATTENTION')+
         (SELECT count(*) FROM mat_activities WHERE status='NEEDS_ATTENTION')+
         (SELECT count(*) FROM mat_body_dimension_registry WHERE status='needs_attention')+
-        (SELECT count(*) FROM world_objects o LEFT JOIN object_origins b USING(id) WHERE o.rule<>1 OR b.rule IS NOT 1)+
+        (SELECT count(*) FROM world_entities e LEFT JOIN entity_origins b ON b.entityId=e.id WHERE e.rule<>1 OR (b.entityId IS NOT NULL AND b.rule<>1))+
         (SELECT count(*) FROM due_dispatch WHERE state='NEEDS_ATTENTION')+
         (SELECT count(*) FROM reconsider WHERE outcome='NEEDS_ATTENTION')+
         (SELECT count(*) FROM outbox WHERE state='NEEDS_ATTENTION') n`).n;

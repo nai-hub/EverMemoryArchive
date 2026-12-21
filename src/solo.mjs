@@ -139,8 +139,8 @@ export function openSolo({file,projectId,card,world,pair,sdk,generate,clock=Date
     const time=tick();
     const {place,name}=one('SELECT place,name FROM world_actors a JOIN world_places p ON a.place=p.id WHERE a.id=?',personaId);
     const names=(sql,x)=>rows(sql,x).map(v=>v.name);
-    const scene={place:name,items:names('SELECT name FROM world_items WHERE place=? ORDER BY id',place),
-      inventory:names('SELECT name FROM world_items WHERE holder=? ORDER BY id',personaId),
+    const scene={place:name,items:names('SELECT name FROM world_entities WHERE placeId=? ORDER BY id',place),
+      inventory:names('SELECT name FROM world_entities WHERE holderId=? ORDER BY id',personaId),
       neighbors:names('SELECT name FROM world_edges JOIN world_places ON id=dst WHERE src=? ORDER BY id',place)};
     const life=core.life({worldInstanceId,personaId,sessionId:privateSession,bindingVersion:1,privateLifeRecall:true,permissionVersion:1,runtimeGeneration:1,turnId:'view',leaseId:'none',rootEventId:'none',expiresAt:0});
     const activity=life.activity && (({action,status,progress,total,text})=>({action,status,progress,total,...(text&&{text})}))(life.activity);

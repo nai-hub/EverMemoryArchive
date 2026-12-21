@@ -3,6 +3,7 @@ import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, id as validId } from './runtime.mjs';
 import { floorCount, buildFacility, buildObject } from './object-rules.mjs';
+import { resolveDefId, isValidFixtureTemplate, getDef } from './item-catalog.mjs';
 import { worldLimit, worldText } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
 
@@ -13,7 +14,7 @@ const actorLimit = 16;
 const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'item']);
 const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'shelf', 'noteboard']);
-const templates = new Set(['seat', 'planter', 'vessel', 'storage', 'panel', 'bed', 'lamp', 'desk', 'cookware', 'shelf', 'noteboard']);
+const isTemplate = t => isValidFixtureTemplate(t);
 const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const invalid = () => { throw Error('INVALID_ARGUMENT'); };
@@ -32,7 +33,7 @@ function validate(command) {
       (has('texture') && typeof texture !== 'boolean') ||
       (has('region') && (!places.has(kind) || !worldText(region) || [...region].length > 20)) ||
       has('pages') !== (kind === 'book') || (has('portions') && !supply) ||
-      (has('template') && (kind !== 'item' || !templates.has(template))) ||
+      (has('template') && (kind !== 'item' || !isTemplate(template))) ||
       (has('capacity') && (!has('template') || template === 'panel' || !Number.isSafeInteger(capacity) || capacity < 1 || capacity > 16))) {
     invalid();
   }
@@ -136,8 +137,9 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       }
     } else {
       if (floorCount(db,placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
-      run('INSERT INTO world_items(id,name,place) VALUES(?,?,?)', id, name, placeId);
-      appendMaterial(db, at, { items: [{ id, ...material }] });
+      const defId = resolveDefId({ kind, name });
+      run("INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision) VALUES(?,?,?,1,0,NULL,'[]',?,NULL,NULL,'{}',1)", id, defId, name, placeId);
+      appendMaterial(db, at, { items: [{ id, defId, ...material }] });
     }
     run(`INSERT INTO town_builds(requestId,payloadDigest,version,receiptId,eventId,at,source,
       objectId,kind,name,placeId,region,texture,portions,template,capacity,ruleVersion) VALUES(?,?,?,?,?,?,'I11',?,?,?,?,?,?,?,?,?,1)`,
@@ -156,8 +158,10 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     site(placeId);
     const restocked={};
     for(const [kind,name,goal] of [['food','补给饭团',72],['water','补给饮用水',96]]) {
-      const {stock}=get(`SELECT coalesce(sum(m.portions),0) stock FROM mat_items m
-        JOIN world_items w ON w.id=m.liveItemId WHERE m.kind=? AND m.rule=1 AND w.place=? AND w.holder IS NULL`,kind,placeId);
+      const {stock}=get(`SELECT coalesce(sum(c.portions),0) stock FROM entity_consumables c
+        JOIN world_entities e ON e.id=c.entityId
+        LEFT JOIN entity_origins o ON o.entityId=e.id
+        WHERE c.kind=? AND c.rule=1 AND o.entityId IS NULL AND e.placeId=? AND e.holderId IS NULL AND e.parentId IS NULL`,kind,placeId);
       const portions=Math.max(0,goal-stock);
       if (portions) build({requestId:digest([worldInstanceId,'restock',requestId,kind]),version,placeId,kind,name,portions});
       restocked[kind]=portions;

@@ -1,0 +1,2531 @@
+{{DISPLAYTITLE:Cooking in {{BotW|-}}}}
+{{BasePageLink|Cooking}}
+This article details the [[Cooking]] mechanisms specific to {{BotW}}. For the Cooking mechanisms of {{TotK}}, see [[Cooking in Tears of the Kingdom|Cooking in {{TotK|-}}]].
+
+__TOC__
+{{Clear}}
+
+==Overview==
+[[Cooking]] is a mechanic in {{BotW}} that allows [[Link]] to combine [[Ingredient]]s in order to make [[Meal]]s.
+
+===Roasted Food===
+{{Main|Roasted Food}}
+When thrown on the ground near an open flame, or while within the [[Scorching Climate]] in the [[Death Mountain]] region, Materials that can recover life when eaten raw will be [[Roasted Food|Roasted]]; other Materials will simply burn to ash. Roasted Food will increase the amount of life a Material can recover by half of its base amount{{Note|Rounded to the next quarter-Heart up.}}. [[Hard-Boiled Egg|Boiling Egg]]s in [[Hot Spring]]s is another way to "roast" [[Bird Egg]]s, a method unique to them. [[Mighty Thistle]] and [[Armoranth]] can be roasted, each gaining half a heart of recovery.
+
+===Frozen Food===
+{{Main|Frozen Food}}
+[[Meat]] and [[Materials in Breath of the Wild#Seafood|Seafood]] will become [[Frozen Food|Frozen]] when exposed to the frigid air of mountain regions or other icy Effects. The amount of life recovered usually remains the same as the base Ingredient, though it does gain 1:00 of [[Heat Resistance]] at level 1.
+
+===Cooked Food===
+However, in order to utilize the full potential of any Ingredient Link must use a Cooking Pot. Cooking an Ingredient that can be eaten raw doubles the amount of Hearts it would otherwise provide. Some Materials can imbue Food with an [[Added Effect]], but only when used in a Cooking Pot.
+Up to five Materials can be held in Link's hands and thrown into the Pot. Depending on the combination of Materials, one of the following can be made as a result:
+
+*[[Meal]]s are made with only [[Fruit]], [[Mushroom]]s, [[Vegetable]]s, [[Meat]], seafood, and supplemental Materials as Ingredients. A Material's life recovery is doubled, and some have hidden recovery only available when Cooked. The kind of Meal made will depend on the combination of Materials present. If a Material has an Added Effect, it can potentially be activated.
+
+*[[Elixir]]s are the result of an infusion of at least one frog, lizard, or insect (collectively known as "critters") ''and'' one Monster Part. Any other Material that is viable for Meals can also be used in Elixirs as long as the Added Effect, if any, is the same. Life recovery is doubled and Added Effects will be activated.
+**[[Fairy Tonic]]s are a special type of Elixir that can occur when a [[Fairy]] assists with Cooking. Fairies will typically just add ten Hearts of life recovery to the Recipe, but they will make a Fairy Tonic for Link if there are no other kinds of Materials present, or the Recipe would normally be an Elixir, Dubious Food, or Rock-Hard Food. While Fairy Tonics will not grant Added Effects, life recovery will still be doubled.
+
+*[[Dubious Food]] and [[Rock-Hard Food]] are the results of failed Recipes from inedible Ingredient combinations. Minimal life recovery and no Added Effects will be present in these dishes.
+
+===Life Recovery===
+The amount of Hearts recovered from food prepared in a Cooking Pot is found by adding up the recovered Hearts of each Ingredient cooked on its own.
+However, some dishes will change the total amount of Hearts recovered that would otherwise be expected from the individual Ingredients:
+{{Data Table
+|game= BotW
+|responsiveModeEnabled= false
+|columns= Recipe [IconList], Recovery Bonus
+|-
+| Wildberry Crepe
+| {{HeartAmount|4|No data sort}}
+|-
+| Seafood Paella
+| {{HeartAmount|2|No data sort}}
+|-
+| Hot Buttered Apple
+| {{HeartAmount|1|No data sort}}
+|-
+| Fruitcake
+| {{HeartAmount|1|No data sort}}
+|-
+| Honey Crepe
+| {{HeartAmount|1|No data sort}}
+|-
+| Warm Milk{{List Note|Only when Fresh Milk is the sole Ingredient.}}
+| {{HeartAmount|0.5|No data sort}}
+|-
+| Honey Candy
+| {{HeartAmount|0|No data sort}}{{HeartAmount|0|No data sort}}
+|-
+| Fairy Tonic
+| {{HeartAmount|0|No data sort}}{{HeartAmount|0|No data sort}}{{HeartAmount|0|No data sort}}
+}}
+
+Some Materials will also change the total amount of expected Heart recovery:
+{{Data Table
+|game= BotW
+|responsiveModeEnabled= false
+|columns= Recipe [List:plain], Recovery Bonus
+|-
+| [[File:BotW Shard of Farosh's Horn Icon.png|32px]] [[Dragon Part|Shard of Dragon's Horn]]
+| {{HeartAmount|3.75|No data sort}}
+|-
+| [[File:BotW Shard of Farosh's Fang Icon.png|32px]] [[Dragon Part|Shard of Dragon's Fang]]
+| {{HeartAmount|2.5|No data sort}}
+|-
+| [[File:BotW Farosh's Claw Icon.png|32px]] [[Dragon Part|Dragon's Claw]]
+| {{HeartAmount|2|No data sort}}
+|-
+| [[File:BotW Farosh's Scale Icon.png|32px]] [[Scale|Dragon's Scales]]
+| {{HeartAmount|1.25|No data sort}}
+|-
+| {{Icon List|BotW|
+ * Acorn{{List Note|name=Other Materials only|Only when Cooked with other Materials.}}
+}}
+| {{HeartAmount|1/2|No data sort}}
+|-
+| {{Icon List|BotW|
+ * Chickaloo Tree Nut{{List Note|name=Other Materials only}}
+}}
+| {{HeartAmount|1/2|No data sort}}
+}}
+
+===Critical bonus===
+Every time a dish is Cooked in a [[Cooking Pot]], there is a chance for a bonus to be applied to one of the dish's properties. This critical success adds a short tune during the cooking animation. It manifests as one of the following:
+
+*{{HeartAmount|3|No data sort}} extra life recovery
+*5:00 added duration
+*Increased Effect strength
+**For time-based Effects, the level increases by one.
+**For the [[Extra Heart]]s Added Effect, the extra amount increases by one.
+**For the [[Extra Stamina]] and [[Stamina Recovery]] Effects, the Stamina Wheels increase by two ⅕ notches.
+
+If there is no Added Affect or duration tied to an Effect then the irrelevant bonus will never be chosen. If life recovery is already at maximum, either from the Extra Hearts Effect or from reaching thirty Hearts, then it will not be chosen. If an Effect's strength is already at maximum, it will not be chosen. If an Effect has duration, it can be chosen even if it is already at 30:00.
+
+Critical bonuses can happen naturally with a base 5% chance to occur per unique Material in the dish. Some Materials will further increase the rate on top of that, but it will only be calculated in once and only by the highest chance present. Cooking between 11:30 and 12:15 on the night of a [[Blood Moon]] will guarantee a bonus. Critical bonus chance caps at 100%; no more than one bonus can be gained per Recipe. If [[Monster Extract]] is present or the dish is Dubious or Rock-Hard Food, you cannot gain a critical bonus.
+
+{{Data Table
+|game= BotW
+|caption= Critical Bonus Chances
+|collapse= true
+|responsiveModeEnabled= false
+|columns= Material [List:plain], Critical bonus chance
+|-
+| [[File:BotW Shard of Farosh's Horn Icon.png|32px]] [[Dragon Part|Shard of Dragon's Horn]]<br/>[[File:BotW Shard of Farosh's Fang Icon.png|32px]] [[Dragon Part|Shard of Dragon's Fang]]<br/>[[File:BotW Farosh's Claw Icon.png|32px]] [[Dragon Part|Dragon's Claw]]<br/>[[File:BotW Farosh's Scale Icon.png|32px]] [[Scale|Dragon's Scales]]
+| 100%
+|-
+| {{Icon List|BotW|
+ * Star Fragment
+}}
+| 100%
+|-
+| {{Icon List|BotW|
+ * Cane Sugar
+}}
+| 30%
+|-
+| [[File:BotW Bokoblin Guts Icon.png|32px]] [[Monster Part|High-grade Monster Parts]]
+| 30%
+|-
+| {{Icon List|BotW|
+ * Bird Egg
+}}
+| 10%
+|-
+| {{Icon List|BotW|
+ * Goat Butter
+}}
+| 10%
+|-
+| {{Icon List|BotW|
+ * Goron Spice
+}}
+| 10%
+|-
+| [[File:BotW Bokoblin Fang Icon.png|32px]] [[Monster Part|Mid-grade Monster Parts]]
+|10%
+}}
+
+===Dubious and Rock-Hard Food===
+There are certain Materials that cannot be used in Recipes or certain combinations that do not work together. When that happens, the result is a failed Meal that restores very little Hearts and will not have any added Effects.
+
+[[Rock-Hard Food]] will only restore {{HeartAmount|0.25|No data sort}}. It occurs when any of the following Materials are present, even taking precedence over Dubious Food:
+{{Collapsible
+|header= Rock-Hard Food Materials
+|frame= true
+|content=
+{{Icon List|BotW|
+ * Amber
+ * Diamond
+ * Flint
+ * Luminous Stone
+ * Opal
+ * Ruby
+ * Sapphire
+ * Topaz
+ * Wood
+}}
+}}
+
+[[Dubious Food]] will always restore at least {{HeartAmount|1|No data sort}}. The base life recovery of the Materials is added together for the total. Material recovery bonuses are not activated. Dubious Food occurs when any of the following conditions are met:
+
+*A Recipe contains a critter but not a Monster Part, or vice versa.
+*An Elixir contains Materials that provide different Added Effects.
+*An invalid combination of supplemental Materials is made:
+{{Collapsible
+|header= Supplemental Materials
+|frame= true
+|content=
+{{Icon List|BotW|
+ * Bird Egg
+ * Cane Sugar
+ * Courser Bee Honey
+ * Dinraal's Scale
+ * Dinraal's Claw
+ * Farosh's Claw
+ * Farosh's Scale
+ * Fresh Milk
+ * Goat Butter
+ * Goron Spice
+ * Hylian Rice
+ * Monster Extract
+ * Naydra's Claw
+ * Naydra's Scale
+ * Rock Salt
+ * Shard of Dinraal's Fang
+ * Shard of Dinraal's Horn
+ * Shard of Farosh's Fang
+ * Shard of Farosh's Horn
+ * Shard of Naydra's Fang
+ * Shard of Naydra's Horn
+ * Star Fragment
+ * Tabantha Wheat
+}}
+}}
+**Some can be Cooked on their own for a valid Recipe: these include [[Courser Bee Honey]], [[Bird Egg]], [[Fresh Milk]], and any combination of [[Acorn]] or [[Chickaloo Tree Nut]].
+**Fresh Milk and Bird Egg can be successfully Cooked with any other supplemental Ingredient.
+**There are preset combinations that do produce a valid combination, such as Tabantha Wheat with Rock Salt or Hateno Cheese. For more Recipes, refer to its section ([[#Recipe Logic|see below]]).
+
+===Selling===
+To calculate the [[Sell Price]] of Meals and Elixirs, first take the sum of the prices of the Materials, then multiply it by a modifier determined by the number of Ingredients. Finally, round down to the next whole number, then round up to the nearest tens digit. Fairy Tonics, Dubious Food, and Rock-Hard Food will only sell for 2 [[Rupee]]s regardless of Materials used. [[Sautéed Nuts]] made with a single Acorn will sell for 8.
+
+*1.5x for one Ingredient
+*1.8x for two Ingredients
+*2.1x for three Ingredients
+*2.4x for four Ingredients
+*2.8x for five Ingredients
+
+Dragon Parts and Star Fragments are considered as having a base sell price of 1 Rupee when Cooked. For the other Material values, see [[Materials in Breath of the Wild|Materials in {{BotW|-}}]]. Roasted and Frozen Food do not follow the conventional selling rules and rather have a set price. For Sell Prices for these Foods, see [[Food in Breath of the Wild|Food in {{BotW|-}}]].
+
+===Added Effect Materials===
+The following Materials are categorized by which [[Added Effect]] they give. Each Material grants a certain amounts of points (represented here by ★) towards its Added Effect. If the total points contributed by all the Materials reaches certain thresholds, it will increase the level of the Added Effect provided. If Materials from multiple are present, the dish will remove all Added Effects.
+
+{{Tabs
+|-
+| [[File:TotK Attack Up Icon.png|36px|link=]] Attack Up
+| 
+Added duration &ndash; 0:50<br/>
+Quality required for level 2: ★★★★★<br/>
+Quality required for level 3: ★★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Mighty Porgy
+| ★★★
+|-
+| Mighty Bananas
+| ★★
+|-
+| Razorshroom
+| ★★
+|-
+| Mighty Carp
+| ★★
+|-
+| Razorclaw Crab
+| ★★
+|-
+| Mighty Thistle
+| ★
+|-
+| Bladed Rhino Beetle
+| ★
+}}
+|-
+| [[File:TotK Defense Up Icon.png|36px|link=]] Defense Up
+| 
+Added duration &ndash; 0:50<br/>
+Quality required for level 2: ★★★★★<br/>
+Quality required for level 3: ★★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Armored Porgy
+| ★★★
+|-
+| Fortified Pumpkin
+| ★★
+|-
+| Ironshroom
+| ★★
+|-
+| Armored Carp
+| ★★
+|-
+| Ironshell Crab
+| ★★
+|-
+| Armoranth
+| ★
+|-
+| Rugged Rhino Beetle
+| ★
+}}
+|-
+| [[File:TotK Speed Up Icon.png|36px|link=]] Speed Up
+| 
+Added duration &ndash; 1:00<br/>
+Quality required for level 2: ★★★★★<br/>
+Quality required for level 3: ★★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Fleet-Lotus Seeds
+| ★★
+|-
+| Swift Violet
+| ★★
+|-
+| Hot-Footed Frog
+| ★★
+|-
+| Rushroom
+| ★
+|-
+| Swift Carrot
+| ★
+|-
+| Hightail Lizard
+| ★
+}}
+|-
+| [[File:TotK Cold Resistance Icon.png|36px|link=]] Cold Resistance
+| 
+Added duration &ndash; 2:30<br/>
+Level 2: ★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Sizzlefin Trout
+| ★★★
+|-
+| Sunshroom
+| ★★
+|-
+| Warm Darner
+| ★★
+|-
+| Spicy Pepper
+| ★
+|-
+| Warm Safflina
+| ★
+|-
+| Summerwing Butterfly
+| ★
+}}
+|-
+| [[File:TotK Heat Resistance Icon.png|36px|link=]] Heat Resistance
+| 
+Added duration &ndash; 2:30<br/>
+Quality required for level 2: ★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Chillfin Trout
+| ★★★
+|-
+| Chillshroom
+| ★★
+|-
+| Cold Darner
+| ★★
+|-
+| Hydromelon
+| ★
+|-
+| Cool Safflina
+| ★
+|-
+| Winterwing Butterfly
+| ★
+}}
+|-
+| [[File:TotK Shock Resistance Icon.png|36px|link=]] Shock Resistance
+| 
+Added duration &ndash; 2:30<br/>
+Quality required for level 2: ★★★★<br/>
+Quality required for level 3: ★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Voltfin Trout
+| ★★★
+|-
+| Zapshroom
+| ★★
+|-
+| Electric Darner
+| ★★
+|-
+| Voltfruit
+| ★
+|-
+| Electric Safflina
+| ★
+|-
+| Thunderwing Butterfly
+| ★
+}}
+|-
+| [[File:TotK Flame Guard Icon.png|36px|link=]] Flame Guard
+| 
+Added duration &ndash; 2:30<br/>
+Quality required for level 2: ★★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Smotherwing Butterfly
+| ★★
+|-
+| Fireproof Lizard
+| ★
+}}
+|-
+| [[File:TotK Stealth Up Icon.png|36px|link=]] Stealth Up
+| 
+Added duration &ndash; 2:00<br/>
+Quality required for level 2: ★★★★★★<br/>
+Quality required for level 3: ★★★★★★★★★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Silent Princess{{List Note|This Material cannot be eaten raw as its life recovery is hidden until Cooked.}}
+| ★★★
+|-
+| Silent Shroom
+| ★★
+|-
+| Stealthfin Trout
+| ★★
+|-
+| Blue Nightshade
+| ★
+|-
+| Sneaky River Snail
+| ★
+|-
+| Sunset Firefly
+| ★
+}}
+|-
+| [[File:TotK Extra Hearts Icon.png|36px|link=]] Extra Hearts
+| 
+Each ★ will add one Extra Heart.
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Big Hearty Radish
+| ★★★★★
+|-
+| Big Hearty Truffle
+| ★★★★
+|-
+| Hearty Durian
+| ★★★★
+|-
+| Hearty Salmon
+| ★★★★
+|-
+| Hearty Lizard{{List Note|This Material cannot be eaten raw as its life recovery is hidden until Cooked.}}
+| ★★★★
+|-
+| Hearty Radish
+| ★★★
+|-
+| Hearty Blueshell Snail
+| ★★★
+|-
+| Hearty Bass
+| ★★
+|-
+| Hearty Truffle
+| ★
+}}
+|-
+| [[File:TotK Extra Stamina Icon.png|36px|link=]] Extra Stamina
+| <nowiki>
+Each ★ will add one temporary ⅕ notch of stamina.<br/>
+☆☆ = ★
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Endura Carrot
+| ★★
+|-
+| Tireless Frog{{List Note|This Material cannot be eaten raw as its life recovery is hidden until Cooked.}}
+| ★
+|-
+| Endura Shroom{{List Note|Even if the dish is only a single Endura Shroom, it will still add one temporary ⅕ notch of stamina.}}
+| ☆
+}}</nowiki>
+|-
+| [[File:TotK Stamina Recovery Icon.png|36px|link=]] Stamina Recovery
+| <nowiki>
+Each ★ will recover one ⅕ notch of stamina.<br/>
+Each ✪ will recover one full stamina wheel.<br/>
+☆☆☆☆☆ = ★<br/>
+{{Data Table
+|game= BotW
+|columns= Material [IconList], Quality
+|-
+| Energetic Rhino Beetle
+| ✪ ★★★ ☆☆
+|-
+| Staminoka Bass
+| ✪ ☆☆☆
+|-
+| Courser Bee Honey
+| ★★ ☆☆☆☆
+|-
+| Bright-Eyed Crab
+| ★★ ☆☆☆☆
+|-
+| Stamella Shroom
+| ★ ☆☆
+|-
+| Restless Cricket
+| ★ ☆☆
+}}</nowiki>
+}}
+
+===Neutral Materials===
+Neutral Materials are comprised of Food and other supplemental Ingredients that do not give any Added Effect. The full duration added by neutral Materials is only given once per unique Material; duplicates will be reduced to 0:30 each. They are the only Ingredients where this occurs.
+
+{{Data Table
+|game= BotW
+|collapse= true
+|responsiveModeEnabled= false
+|columns= Material [List:plain], Life recovery [HeartAmount], Added duration
+|-
+| {{Icon List|BotW|
+ * Palm Fruit
+}}
+| 1
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Apple
+}}
+| 0.5
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Wildberry
+}}
+| 0.5
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Hylian Shroom
+}}
+| 0.5
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Hyrule Herb
+}}
+| 1
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Raw Gourmet Meat
+}}
+| 3
+| 0:30
+| -
+| {{Icon List|BotW|
+ * Raw Whole Bird
+}}
+| 3
+| 0:30
+| -
+| {{Icon List|BotW|
+ * Raw Prime Meat
+}}
+| 1.5
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Raw Bird Thigh
+}}
+| 1.5
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Raw Meat
+}}
+| 1
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Hylian Rice
+}}
+| 1
+| 1:00
+|-
+| {{Icon List|BotW|
+ * Bird Egg
+}}
+| 1
+| 1:30
+|-
+| {{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 1
+| 1:00
+|-
+| {{Icon List|BotW|
+ * Fresh Milk
+}}
+| 0.5
+| 1:20
+|-
+| {{Icon List|BotW|
+ * Acorn
+}}
+| 0.25
+| 0:50
+|-
+| {{Icon List|BotW|
+ * Chickaloo Tree Nut
+}}
+| 0.25
+| 0:50
+|-
+| {{Icon List|BotW|
+ * Cane Sugar
+}}
+| 0
+| 1:20
+|-
+| {{Icon List|BotW|
+ * Goron Spice
+}}
+| 0
+| 1:30
+|-
+| {{Icon List|BotW|
+ * Goat Butter
+}}
+| 0
+| 1:20
+|-
+| {{Icon List|BotW|
+ * Rock Salt
+}}
+| 0
+| 1:00
+|-
+| {{Icon List|BotW|
+ * Star Fragment
+}}
+| 0
+| 1:30
+|-
+| {{Icon List|BotW|
+ * Hyrule Bass
+}}
+| 1
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Sanke Carp
+}}
+| 1
+| 0:30
+|-
+| {{Icon List|BotW|
+ * Fairy
+}}
+| 5
+| 0:30
+| -
+| [[File:BotW Shard of Farosh's Horn Icon.png|32px]] [[Dragon Part|Dragon's Horn]]
+| 0
+| 30:00
+|-
+| [[File:BotW Farosh's Scale Icon.png|32px]] [[Scale|Dragon's Scale]]
+| 0
+| 1:30
+|-
+| [[File:BotW Farosh's Claw Icon.png|32px]] [[Dragon Part|Dragon's Claw]]
+| 0
+| 3:30
+| -
+| [[File:BotW Shard of Farosh's Fang Icon.png|32px]] [[Dragon Part|Shard of Dragon's Fang]]
+| 0
+| 10:30
+}}
+
+===Monster Part Materials===
+[[Monster Part]]s are to be combined with at least one critter to make an Elixir. They extend Added Effect duration and some can increase the chance for a critical bonus. Monster Parts do not add life recovery to the Elixir, nor do they increase the Added Effect strength.
+
+Monster Parts are divided into three tiers based on the time and critical bonus chance they add: low-grade, mid-grade, and high-grade. For more information on critical bonus chance, refer to its section ([[#Critical bonus|see above]]).
+
+Special note about rarer Monster Parts: the only mechanical difference between Monster Parts of the same grade is Sell Price. [[Lynel Guts]] provide just as much added duration and critical bonus chance as a [[Bokoblin Guts|Bokoblin]]'s. Elemental Monster Parts offer no special benefits to elemental Added Effects.
+
+Dragon Parts are not considered Monster Parts.
+
+{{Data Table
+|collapse= true
+|game= BotW
+|responsiveModeEnabled= false
+|columns= Low-grade 1:10 [IconList], Mid-grade 1:50 [IconList], High-grade 3:10 [IconList]
+|-
+| Bokoblin Horn
+| Bokoblin Fang
+| Bokoblin Guts
+|-
+| Moblin Horn
+| Moblin Fang
+| Moblin Guts
+|-
+| Lizalfos Horn
+| Lizalfos Talon
+| Lizalfos Tail, Red Lizalfos Tail, Yellow Lizalfos Tail, Icy Lizalfos Tail
+|-
+| Chuchu Jelly
+| Red Chuchu Jelly, Yellow Chuchu Jelly, White Chuchu Jelly
+| N/A
+|-
+| Keese Wing
+| Fire Keese Wing, Electric Keese Wing, Ice Keese Wing
+| Keese Eyeball
+|-
+| Octo Balloon, Octorok Tentacle
+| Octorok Eyeball
+| N/A
+|-
+| Hinox Toenail
+| Hinox Tooth
+| Hinox Guts
+|-
+| N/A
+| Molduga Fin
+| Molduga Guts
+|-
+| Lynel Horn
+| Lynel Hoof
+| Lynel Guts
+|-
+| Ancient Spring, Ancient Screw
+| Ancient Gear, Ancient Shaft
+| Giant Ancient Core, Ancient Core
+}}
+
+===Monster Extract===
+[[Monster Extract]] will remove any chance of a critical bonus and instead have random changes on expected properties of a dish.
+
+Effect duration will be set to 1:00, 10:00, or 30:00. Only neutral Materials can add more, but their duration will reduced by 0:30.
+
+Between life recovery and Effect strength, one will be chosen to receive either a positive or negative change. If one property is not present, then the other is guaranteed to be changed. The Extra Hearts Effect will always have the strength changed by Monster Extract, never life recovery.
+
+*The negative change reduces the affected property to its lowest value:
+**Life recovery is set to {{HeartAmount|0.25|No data sort}}.
+**Effect strength is set to one ★.
+*The positive change increases the affected property by an amount dependent on what was chosen:
+**Life recovery increases by {{HeartAmount|3|No data sort}}.
+**For time-based Effects, its level increases by one.
+**For the Extra Hearts Effect, the extra amount increases by one.
+**For the Extra Stamina and Stamina Recovery Effects, the stamina wheels increase by two ⅕ notches.
+
+Even if life recovery is reduced, recovery bonuses from Recipes and Materials will still be applied.
+
+===Recipe Logic===
+In order to determine which Recipe a Meal becomes, the Materials are compared against the required Ingredients for each one until a match is found. Only one of each unique Material is considered; [[Fruitcake]] must be made with one Apple or Wildberry ''and'' one of the other listed Fruits that hasn't been used yet, while Copious Fried Wild Greens must be made with four different types of Vegetable. The search will begin from the highest priority Recipe following the tables below. Some Recipes will look for specific Ingredients while others watch for any Ingredient in a category.
+
+{{Heading|Ingredient categories}}
+{|
+| style="vertical-align:top;" |
+{| class="wikitable sortable"
+!Fruit
+|-
+| {{Icon List|BotW|
+ * Palm Fruit
+ * Apple
+ * Wildberry
+ * Hearty Durian
+ * Voltfruit
+ * Fleet-Lotus Seeds
+ * Hydromelon
+ * Mighty Bananas
+ * Spicy Pepper
+}}
+|}
+| style="vertical-align:top;" |
+{| class="wikitable sortable"
+!Mushroom
+|-
+| {{Icon List|BotW|
+ * Big Hearty Truffle
+ * Hearty Truffle
+ * Endura Shroom
+ * Rushroom
+ * Stamella Shroom
+ * Chillshroom
+ * Sunshroom
+ * Hylian Shroom
+ * Zapshroom
+ * Silent Shroom
+ * Razorshroom
+ * Ironshroom
+}}
+|}
+| style="vertical-align:top;" |
+{| class="wikitable sortable"
+!Vegetable
+|-
+| {{Icon List|BotW|
+ * Big Hearty Radish
+ * Hearty Radish
+ * Endura Carrot
+ * Hyrule Herb
+ * Silent Princess
+ * Fortified Pumpkin
+ * Swift Carrot
+ * Cool Safflina
+ * Warm Safflina
+ * Mighty Thistle
+ * Armoranth
+ * Blue Nightshade
+ * Electric Safflina
+ * Swift Violet
+}}
+|}
+| style="vertical-align:top;" |
+{| class="wikitable sortable"
+!Meat
+|-
+| {{Icon List|BotW|
+ * Raw Gourmet Meat
+ * Raw Whole Bird
+ * Raw Prime Meat
+ * Raw Bird Thigh
+ * Raw Meat
+ * Raw Bird Drumstick
+}}
+|}
+| style="vertical-align:top;" |
+{| class="wikitable sortable"
+!Seafood
+|-
+| {{Icon List|BotW|
+ * Hearty Salmon
+ * Hearty Bass
+ * Hyrule Bass
+ * Staminoka Bass
+ * Chillfin Trout
+ * Sizzlefin Trout
+ * Voltfin Trout
+ * Stealthfin Trout
+ * Mighty Carp
+ * Armored Carp
+ * Sanke Carp
+ * Mighty Porgy
+ * Armored Porgy
+ * Razorclaw Crab
+ * Ironshell Crab
+ * Bright-Eyed Crab
+ * Sneaky River Snail
+ * Hearty Blueshell Snail
+}}
+|}
+|}
+
+===List of Recipes===
+{{Data Table
+|game= BotW
+|collapse= true
+|sortable= false
+|columns= Recipe [Image][Term], Ingredients [Colspan:5], Ingredient #1 [List:plain], Ingredient #2 [List:plain], Ingredient #3 [List:plain], Ingredient #4 [List:plain], Ingredient #5 [List:plain]
+|-
+| Fruitcake
+| 
+{{Icon List|BotW|
+ * Apple
+ * Wildberry
+}}
+| 
+{{Icon List|BotW|
+ * Apple
+ * Wildberry
+ * Hearty Durian
+ * Palm Fruit
+ * Mighty Bananas
+ * Voltfruit
+ * Hydromelon
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| N/A
+|-
+| Seafood Paella
+| 
+{{Icon List|BotW|
+ * Mighty Porgy
+ * Armored Porgy
+}}
+| 
+{{Icon List|BotW|
+ * Hearty Blueshell Snail
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+|-
+| Monster Curry
+| 
+{{Icon List|BotW|
+ * Monster Extract
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Monster Rice Balls
+| 
+{{Icon List|BotW|
+ * Monster Extract
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+|-
+| Monster Cake
+| 
+{{Icon List|BotW|
+ * Monster Extract
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Monster Soup
+| 
+{{Icon List|BotW|
+ * Monster Extract
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Monster Stew
+| 
+{{Icon List|BotW|
+ * Monster Extract
+}}
+| <center>Any [[Meat]]</center>
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+| N/A
+|-
+| Creamy Heart Soup
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Voltfruit
+}}
+| 
+{{Icon List|BotW|
+ * Hydromelon
+}}
+| 
+{{Icon List|BotW|
+ * Big Hearty Radish
+ * Hearty Radish
+}}
+| N/A
+|-
+| Clam Chowder
+| 
+{{Icon List|BotW|
+ * Hearty Blueshell Snail
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Pumpkin Stew
+| 
+{{Icon List|BotW|
+ * Fortified Pumpkin
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Gourmet Meat Stew
+| 
+{{Icon List|BotW|
+ * Raw Gourmet Meat
+ * Raw Whole Bird
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Prime Meat Stew
+| 
+{{Icon List|BotW|
+ * Raw Prime Meat
+ * Raw Bird Thigh
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Meat Stew
+| 
+{{Icon List|BotW|
+ * Raw Meat
+ * Raw Bird Drumstick
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Gourmet Meat Curry
+| 
+{{Icon List|BotW|
+ * Raw Gourmet Meat
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Gourmet Poultry Curry
+| 
+{{Icon List|BotW|
+ * Raw Whole Bird
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Prime Meat Curry
+| 
+{{Icon List|BotW|
+ * Raw Prime Meat
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Prime Poultry Curry
+| 
+{{Icon List|BotW|
+ * Raw Bird Thigh
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Meat Curry
+| 
+{{Icon List|BotW|
+ * Raw Meat
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Poultry Curry
+| 
+{{Icon List|BotW|
+ * Raw Bird Drumstick
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Seafood Curry
+| 
+{{Icon List|BotW|
+ * Hearty Blueshell Snail
+ * Mighty Porgy
+ * Armored Porgy
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Vegetable Curry
+| 
+{{Icon List|BotW|
+ * Fortified Pumpkin
+ * Endura Carrot
+ * Swift Carrot
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+|-
+| Pumpkin Pie
+| 
+{{Icon List|BotW|
+ * Fortified Pumpkin
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Carrot Cake
+| 
+{{Icon List|BotW|
+ * Endura Carrot
+ * Swift Carrot
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Wildberry Crepe
+| 
+{{Icon List|BotW|
+ * Wildberry
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+|-
+| Honey Crepe
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+|-
+| Plain Crepe
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| N/A
+|-
+| Apple Pie
+| 
+{{Icon List|BotW|
+ * Apple
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Nutcake
+| 
+{{Icon List|BotW|
+ * Acorn
+ * Chickaloo Tree Nut
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Egg Tart
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Egg Pudding
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| N/A
+| N/A
+|-
+| Fried Bananas
+| 
+{{Icon List|BotW|
+ * Mighty Bananas
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| N/A
+| N/A
+|-
+| Fruit Pie
+| <center>Any [[Fruit]]{{List Note|Except [[Apple]]s.}}</center>
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Cane Sugar
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Meat Pie
+| <center>Any [[Meat]]</center>
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Fish Pie
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Salmon Meunière
+| 
+{{Icon List|BotW|
+ * Hearty Salmon
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+| N/A
+|-
+| Salmon Risotto
+| 
+{{Icon List|BotW|
+ * Hearty Salmon
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Crab Risotto
+| 
+{{Icon List|BotW|
+ * Razorclaw Crab
+ * Ironshell Crab
+ * Bright-Eyed Crab
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Vegetable Risotto
+| 
+{{Icon List|BotW|
+ * Fortified Pumpkin
+ * Endura Carrot
+ * Swift Carrot
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Mushroom Risotto
+| <center>Any [[Mushroom]]</center>
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Cream of Mushroom Soup
+| <center>Any [[Mushroom]]</center>
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Veggie Cream Soup
+| 
+{{Icon List|BotW|
+ * Fortified Pumpkin
+ * Endura Carrot
+ * Swift Carrot
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+|-
+| Creamy Meat Soup
+| <center>Any [[Meat]]</center>
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Creamy Seafood Soup
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Cream of Vegetable Soup
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+|-
+| Carrot Stew
+| 
+{{Icon List|BotW|
+ * Endura Carrot
+ * Swift Carrot
+}}
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Mushroom Omelet
+| <center>Any [[Mushroom]]</center>
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Crab Omelet with Rice
+| 
+{{Icon List|BotW|
+ * Razorclaw Crab
+ * Ironshell Crab
+ * Bright-Eyed Crab
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Gourmet Poultry Pilaf
+| 
+{{Icon List|BotW|
+ * Raw Whole Bird
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Prime Poultry Pilaf
+| 
+{{Icon List|BotW|
+ * Raw Bird Thigh
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Poultry Pilaf
+| 
+{{Icon List|BotW|
+ * Raw Bird Drumstick
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+|-
+| Vegetable Omelet
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+|-
+| Porgy Meunière
+| 
+{{Icon List|BotW|
+ * Mighty Porgy
+ * Armored Porgy
+}}
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+| N/A
+|-
+| Seafood Meunière
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+| N/A
+|-
+| Seafood Fried Rice
+| 
+{{Icon List|BotW|
+ * Hearty Blueshell Snail
+ * Mighty Porgy
+ * Armored Porgy
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+|-
+| Curry Pilaf
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+| N/A
+|-
+| Gourmet Meat and Rice Bowl
+| 
+{{Icon List|BotW|
+ * Raw Gourmet Meat
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+|-
+| Prime Meat and Rice Bowl
+| 
+{{Icon List|BotW|
+ * Raw Prime Meat
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+|-
+| Meat and Rice Bowl
+| 
+{{Icon List|BotW|
+ * Raw Meat
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+|-
+| Fried Egg and Rice
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Meaty Rice Balls
+| <center>Any [[Meat]]</center>
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Seafood Rice Balls
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Mushroom Rice Balls
+| <center>Any [[Mushroom]]</center>
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Veggie Rice Balls
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Hot Buttered Apple
+| 
+{{Icon List|BotW|
+ * Apple
+}}
+| 
+{{Icon List|BotW|
+ * Goat Butter
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Meat-Stuffed Pumpkin
+| 
+{{Icon List|BotW|
+ * Fortified Pumpkin
+}}
+| <center>Any [[Meat]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Glazed Meat
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| <center>Any [[Meat]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Glazed Seafood
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Glazed Mushrooms
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| <center>Any [[Mushroom]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Glazed Veggies
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| <center>Any [[Vegetable]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Curry Rice
+| 
+{{Icon List|BotW|
+ * Hylian Rice
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Honeyed Apple
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| 
+{{Icon List|BotW|
+ * Apple
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Honeyed Fruits
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| <center>Any [[Fruit]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Gourmet Spiced Meat Skewer
+| 
+{{Icon List|BotW|
+ * Raw Gourmet Meat
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Prime Spiced Meat Skewer
+| 
+{{Icon List|BotW|
+ * Raw Prime Meat
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Spiced Meat Skewer
+| 
+{{Icon List|BotW|
+ * Raw Meat
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Fragrant Mushroom Sauté
+| <center>Any [[Mushroom]]</center>
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Herb Sauté
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Salt-Grilled Gourmet Meat
+| 
+{{Icon List|BotW|
+ * Raw Gourmet Meat
+ * Raw Whole Bird
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Salt-Grilled Prime Meat
+| 
+{{Icon List|BotW|
+ * Raw Prime Meat
+ * Raw Bird Thigh
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Salt-Grilled Meat
+| 
+{{Icon List|BotW|
+ * Raw Meat
+ * Raw Bird Drumstick
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Crab Stir-Fry
+| 
+{{Icon List|BotW|
+ * Razorclaw Crab
+ * Ironshell Crab
+ * Bright-Eyed Crab
+}}
+| 
+{{Icon List|BotW|
+ * Goron Spice
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Salt-Grilled Crab
+| 
+{{Icon List|BotW|
+ * Razorclaw Crab
+ * Ironshell Crab
+ * Bright-Eyed Crab
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Salt-Grilled Fish
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Wheat Bread
+| 
+{{Icon List|BotW|
+ * Tabantha Wheat
+}}
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Salt-Grilled Greens
+| <center>Any [[Vegetable]]</center>
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Salt-Grilled Mushrooms
+| <center>Any [[Mushroom]]</center>
+| 
+{{Icon List|BotW|
+ * Rock Salt
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Copious Meat Skewers
+| <center>Any [[Meat]]</center>
+| <center>Any [[Meat]]</center>
+| <center>Any [[Meat]]</center>
+| <center>Any [[Meat]]</center>
+| N/A
+|-
+| Copious Fried Wild Greens
+| <center>Any [[Vegetable]]</center>
+| <center>Any [[Vegetable]]</center>
+| <center>Any [[Vegetable]]</center>
+| <center>Any [[Vegetable]]</center>
+| N/A
+|-
+| Copious Simmered Fruit
+| <center>Any [[Fruit]]</center>
+| <center>Any [[Fruit]]</center>
+| <center>Any [[Fruit]]</center>
+| <center>Any [[Fruit]]</center>
+| N/A
+|-
+| Copious Mushroom Skewers
+| <center>Any [[Mushroom]]</center>
+| <center>Any [[Mushroom]]</center>
+| <center>Any [[Mushroom]]</center>
+| <center>Any [[Mushroom]]</center>
+| N/A
+|-
+| Copious Seafood Skewers
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+|-
+| Meat Skewer
+| <center>Any [[Meat]]</center>
+| <center>Any [[Meat]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Simmered Fruit
+| <center>Any [[Fruit]]</center>
+| <center>Any [[Fruit]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Mushroom Skewer
+| <center>Any [[Mushroom]]</center>
+| <center>Any [[Mushroom]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Fried Wild Greens
+| <center>Any [[Vegetable]]</center>
+| <center>Any [[Vegetable]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Gourmet Meat and Seafood Fry
+| 
+{{Icon List|BotW|
+ * Raw Gourmet Meat
+ * Raw Whole Bird
+}}
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Prime Meat and Seafood Fry
+| 
+{{Icon List|BotW|
+ * Raw Prime Meat
+ * Raw Bird Thigh
+}}
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Meat and Seafood Fry
+| 
+{{Icon List|BotW|
+ * Raw Meat
+ * Raw Bird Drumstick
+}}
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Pepper Steak
+| <center>Any [[Meat]]</center>
+| 
+{{Icon List|BotW|
+ * Spicy Pepper
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Pepper Seafood
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| 
+{{Icon List|BotW|
+ * Spicy Pepper
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Seafood Skewer
+| 
+{{Icon List|BotW|
+ * Hearty Blueshell Snail
+ * Sneaky River Snail
+ * Razorclaw Crab
+ * Ironshell Crab
+ * Bright-Eyed Crab
+}}
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Fish Skewer
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Steamed Meat
+| <center>Any [[Meat]]</center>
+| <center>Any [[Vegetable]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Steamed Fish
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| <center>Any [[Vegetable]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Steamed Mushrooms
+| <center>Any [[Mushroom]]</center>
+| <center>Any [[Vegetable]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Steamed Fruit
+| <center>Any [[Fruit]]</center>
+| <center>Any [[Vegetable]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Fish and Mushroom Skewer
+| <center>Any [[Materials in Breath of the Wild#Seafood|Seafood]]</center>
+| <center>Any [[Mushroom]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Meat and Mushroom Skewer
+| <center>Any [[Meat]]</center>
+| <center>Any [[Mushroom]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Fruit and Mushroom Mix
+| <center>Any [[Fruit]]</center>
+| <center>Any [[Mushroom]]</center>
+| N/A
+| N/A
+| N/A
+|-
+| Meat Skewer
+| <center>Any [[Meat]]</center>
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Seafood Skewer
+| 
+{{Icon List|BotW|
+ * Hearty Blueshell Snail
+ * Sneaky River Snail
+ * Razorclaw Crab
+ * Ironshell Crab
+ * Bright-Eyed Crab
+}}
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Fish Skewer
+| 
+{{Icon List|BotW|
+ * Fish
+}}
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Omelet
+| 
+{{Icon List|BotW|
+ * Bird Egg
+}}
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Warm Milk
+| 
+{{Icon List|BotW|
+ * Fresh Milk
+}}
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Mushroom Skewer
+| <center>Any [[Mushroom]]</center>
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Fried Wild Greens
+| <center>Any [[Vegetable]]</center>
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Sautéed Peppers{{List Note|name=Single Ingredient Recipe|This Recipe requires that only the listed Ingredient is present.}}
+| 
+{{Icon List|BotW|
+ * Spicy Pepper
+}}
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Simmered Fruit
+| <center>Any [[Fruit]]</center>
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Sautéed Nuts
+| 
+{{Icon List|BotW|
+ * Acorn
+}}
+| 
+{{Icon List|BotW|
+ * Chickaloo Tree Nut
+}}
+| N/A
+| N/A
+| N/A
+|-
+| Honey Candy{{List Note|name=Single Ingredient Recipe}}
+| 
+{{Icon List|BotW|
+ * Courser Bee Honey
+}}
+| N/A
+| N/A
+| N/A
+| N/A
+|-
+| Sautéed Nuts{{List Note|name=Single Ingredient Recipe}}
+| 
+{{Icon List|BotW|
+ * Acorn
+ * Chickaloo Tree Nut
+}}
+| N/A
+| N/A
+| N/A
+| N/A
+}}
+
+{{Notes}}
+{{BotW Nav}}
+
+{{Categories
+ |mechanics= BotW
+}}

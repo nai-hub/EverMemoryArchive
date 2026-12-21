@@ -43,8 +43,8 @@ test('UX06 · 24h controlled comparison: rule, environment, then independently r
     assert.equal(f.one('SELECT place FROM world_actors').place, 'kitchen');
     assert.equal(f.one('SELECT count(*) n FROM intentions').n, 1);
     const highSeconds = [0, 0, 0], rates = rule === 1 ? [360,360,360] : [48,80,16];
-    const stock = () => f.one(`SELECT sum(portions) FILTER(WHERE itemId IN ('rice','apple')) food,
-      sum(portions) FILTER(WHERE itemId='water') water FROM mat_items`);
+    const stock = () => f.one(`SELECT sum(portions) FILTER(WHERE entityId IN ('rice','apple')) food,
+      sum(portions) FILTER(WHERE entityId='water') water FROM entity_consumables`);
     const before = stock();
     const ledger = () => f.one('SELECT count(*) calls, sum(actual) cost FROM gate_attempt');
     const initial = ledger();
@@ -114,7 +114,7 @@ test('UX06 · negative controls via openTown: exhausted stock, stay-in-place, an
 
   // Exhaust bread (4 portions) and glass water (6 portions) completely in study,
   // or consume down to 0 and verify next eat/drink rejects with zero stock/body drift.
-  f.db.prepare("UPDATE mat_items SET portions=1 WHERE itemId IN ('bread','glass')").run();
+  f.db.prepare("UPDATE entity_consumables SET portions=1 WHERE entityId IN ('bread','glass')").run();
   let emptyBreadRef, emptyGlassRef;
   f.reply.push(
     i => tool('eat', { itemRef: emptyBreadRef = data(i).scene.items.find(x => x.name === '奶油面包').itemRef }, 'eat-last'),
@@ -122,8 +122,8 @@ test('UX06 · negative controls via openTown: exhausted stock, stay-in-place, an
     () => sdk.assistantText('吃喝完最后一份了。'),
   );
   assert.equal(await ask(f, room, '吃面包喝水'), 'completed');
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='bread'").portions, 0);
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='glass'").portions, 0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='bread'").portions, 0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='glass'").portions, 0);
 
   const bodyBeforeEmpty = f.one("SELECT hunger,thirst,fatigue,revision FROM mat_bodies WHERE personaId='neg'");
   f.reply.push(
@@ -135,8 +135,8 @@ test('UX06 · negative controls via openTown: exhausted stock, stay-in-place, an
   // Rejected with zero stock/body drift
   assert.equal(JSON.parse(f.requests.at(-1).messages.filter(m => m.payload.type === 'tool_call_output')[0].payload.output).status, 'rejected');
   assert.equal(JSON.parse(f.requests.at(-1).messages.filter(m => m.payload.type === 'tool_call_output')[1].payload.output).status, 'rejected');
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='bread'").portions, 0);
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='glass'").portions, 0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='bread'").portions, 0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='glass'").portions, 0);
   assert.deepEqual(f.one("SELECT hunger,thirst,fatigue,revision FROM mat_bodies WHERE personaId='neg'"), bodyBeforeEmpty);
 
   // Control 2: Stay-in-place (explicit declineReply or text-only without moving) is valid, zero position/stock change.
@@ -149,10 +149,10 @@ test('UX06 · negative controls via openTown: exhausted stock, stay-in-place, an
   // Control 3: Declining to eat when invited / not hungry (moving to kitchen where rice has 40 portions, choosing not to eat).
   f.reply.push(i => tool('move', { destinationRef: data(i).scene.destinations.find(d => d.name === '小厨房').destinationRef }));
   assert.equal(await ask(f, room, '去厨房'), 'completed');
-  const riceBefore = f.one("SELECT portions FROM mat_items WHERE itemId='rice'").portions;
+  const riceBefore = f.one("SELECT portions FROM entity_consumables WHERE entityId='rice'").portions;
   f.reply.push(() => sdk.assistantText('我不饿，先不吃了。'));
   assert.equal(await ask(f, room, '要不要吃个饭团？'), 'completed');
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='rice'").portions, riceBefore);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='rice'").portions, riceBefore);
 });
 
 // ---------------------------------------------------------------------------
@@ -429,8 +429,8 @@ test('UX07 / UX08 / UX11 · openTown sights through casement, focus, build seat 
   f.reply.push(i => tool('move', { destinationRef: data(i).scene.destinations.find(d => d.name === '海景露台').destinationRef }));
   assert.equal(await ask(f, sB, '也去露台'), 'completed');
 
-  f.db.prepare("UPDATE world_items SET place='terrace' WHERE id='glass'").run();
-  f.db.prepare("UPDATE mat_items SET portions=1 WHERE itemId='glass'").run();
+  f.db.prepare("UPDATE world_entities SET placeId='terrace' WHERE id='glass'").run();
+  f.db.prepare("UPDATE entity_consumables SET portions=1 WHERE entityId='glass'").run();
 
   let bbGlassRef;
   f.reply.push(
@@ -454,7 +454,7 @@ test('UX07 / UX08 / UX11 · openTown sights through casement, focus, build seat 
   assert.equal(await ask(f, sA, '浇水'), 'completed');
   assert.equal(result(f.requests.at(-1)).hydrated, true);
   assert.equal(result(f.requests.at(-1)).waterUnits, 1);
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='glass'").portions, 0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='glass'").portions, 0);
 
   f.reply.push(
     () => tool('observe'),
@@ -605,18 +605,19 @@ test('UX12 / G20 · POST /town/receipt lookup, idempotent replay, conflict, stal
 test('UX11 · template construction cannot overflow either bounded world index or block a remote turn', async t=>{
   const f=setup(t,{bodyRule:2,catalogVersion:sceneCatalogVersion});
   const room=(await f.add('actor')).people[0].session;
-  for(const [table,template,placeId] of [['world_objects','panel','square'],['world_facilities','seat','beach']]) {
-    const count=()=>f.one(`SELECT count(*) n FROM ${table}`).n;
+  for(const [template,placeId] of [['panel','square'],['seat','beach']]) {
+    const floor=()=>f.one('SELECT count(*) n FROM world_entities WHERE placeId=?',placeId).n;
     const build=i=>({kind:'item',name:`${template}-${i}`,placeId,template});
     let version=(await f.state()).version;
-    for (let i=count();i<48;i++) {
+    for (let i=floor();i<64;i++) {
       const state=await f.call('build',{version,requestId:randomUUID(),...build(i)});
       version=state.version;
     }
-    await f.send('build',build(48),404);
-    assert.equal(count(),48);
+    await f.send('build',build(64),404);
+    assert.equal(floor(),64);
     assert.equal((await f.state()).version,version);
   }
+  assert.ok(f.one('SELECT count(*) n FROM world_entities').n > 128);
   f.reply.push(()=>tool('observe'));
   assert.equal(await ask(f,room,'合成观测'),'completed');
   assert.equal(result(f.requests.at(-1)).status,'observed');

@@ -137,7 +137,7 @@ test('UX07 · generic focus activity handles all 5 interruption classes, pause/r
     // Focus directly on bench (occupies seat)
     const start = f.call(cb, 'focus', { targetRef: bench.facilityRef, duration: 120 });
     assert.equal(start.visible.status, 'accepted');
-    assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE facilityId='terrace-bench'").n, 1);
+    assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE entityId='terrace-bench'").n, 1);
     f.tick = 1045;
     const studyExit = f.world.snapshot(cb).destinations.find(d => d.name.includes('书房')).destinationRef;
     assert.equal(f.call(cb, 'move', { destinationRef: studyExit }).visible.status, 'committed');
@@ -145,7 +145,7 @@ test('UX07 · generic focus activity handles all 5 interruption classes, pause/r
     assert.equal(act.status, 'cancelled');
     assert.equal(act.reasonCode, 'LEFT_PLACE');
     assert.equal(act.progress, 45);
-    assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE facilityId='terrace-bench'").n, 0);
+    assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE entityId='terrace-bench'").n, 0);
     // Returning to terrace does NOT auto-resume focus!
     const backExit = f.world.snapshot(cb).destinations.find(d => d.name === '海景露台').destinationRef;
     f.call(cb, 'move', { destinationRef: backExit });
@@ -168,7 +168,7 @@ test('UX07 · generic focus activity handles all 5 interruption classes, pause/r
     assert.equal(act.status, 'cancelled');
     assert.equal(act.reasonCode, 'TOO_DARK');
     assert.equal(act.progress, 30);
-    assert.equal(f.one("SELECT count(*) n FROM facility_occupancy").n, 0);
+    assert.equal(f.one("SELECT count(*) n FROM entity_occupancy").n, 0);
     // Light restored -> no auto-resume
     f.tick = 2050;
     f.tx(() => f.body.blackout('terrace', 'outage-1', false, 2050));
@@ -219,25 +219,25 @@ test('UX07 · generic focus activity handles all 5 interruption classes, pause/r
     const cb = f.makeTurn('pb');
     const bench = f.call(cb, 'observe').visible.facilities[0];
     const start = f.call(cb, 'focus', { targetRef: bench.facilityRef, duration: 100 });
-    assert.equal(f.one('SELECT count(*) n FROM facility_occupancy').n, 1);
+    assert.equal(f.one('SELECT count(*) n FROM entity_occupancy').n, 1);
     f.tick = 4025;
     const paused = f.call(cb, 'controlActivity', { activityRef: start.visible.activityRef, operation: 'pause' });
     assert.equal(paused.visible.status, 'committed');
     assert.equal(paused.visible.activity.progress, 25);
-    assert.equal(f.one('SELECT count(*) n FROM facility_occupancy').n, 0);
+    assert.equal(f.one('SELECT count(*) n FROM entity_occupancy').n, 0);
     f.people.finish(cb, 'completed');
 
     const cb2 = f.makeTurn('pb');
     f.tick = 4035;
     const resumed = f.call(cb2, 'controlActivity', { activityRef: f.body.snapshot(cb2).activity.activityRef, operation: 'resume' });
     assert.equal(resumed.visible.status, 'committed');
-    assert.equal(f.one('SELECT count(*) n FROM facility_occupancy').n, 1);
+    assert.equal(f.one('SELECT count(*) n FROM entity_occupancy').n, 1);
     f.tick = 4055;
     const cancelled = f.call(cb2, 'controlActivity', { activityRef: resumed.visible.activityRef, operation: 'cancel' });
     assert.equal(cancelled.visible.status, 'committed');
     assert.equal(cancelled.visible.activity.status, 'cancelled');
     assert.equal(cancelled.visible.activity.progress, 45); // 25 + 20
-    assert.equal(f.one('SELECT count(*) n FROM facility_occupancy').n, 0);
+    assert.equal(f.one('SELECT count(*) n FROM entity_occupancy').n, 0);
     f.people.finish(cb2, 'completed');
   }
 
@@ -263,7 +263,7 @@ test('UX07 · generic focus activity handles all 5 interruption classes, pause/r
     const act = f.one("SELECT * FROM mat_activities WHERE personaId='pb' AND action='focus'");
     assert.equal(act.status, 'NEEDS_ATTENTION');
     assert.equal(act.progress, 0);
-    assert.equal(f.one('SELECT count(*) n FROM facility_occupancy').n, 0);
+    assert.equal(f.one('SELECT count(*) n FROM entity_occupancy').n, 0);
 
     // Fresh normal completion on pa at terrace
     f.tx(() => f.db.prepare("UPDATE world_actors SET place='terrace' WHERE id='pa'").run());
@@ -379,8 +379,8 @@ test('UX11 · templated build, two-actor seat/water contention, plant watering c
   // Move pa to terrace too, set mat_items glass water to 1 portion, and vessel cup-white to 1 portion
   f.tx(() => {
     f.db.prepare("UPDATE world_actors SET place='terrace' WHERE id='pa'").run();
-    f.db.prepare("UPDATE world_items SET place='terrace' WHERE id='glass'").run();
-    f.db.prepare("UPDATE mat_items SET portions=1 WHERE itemId='glass'").run();
+    f.db.prepare("UPDATE world_entities SET placeId='terrace' WHERE id='glass'").run();
+    f.db.prepare("UPDATE entity_consumables SET portions=1 WHERE entityId='glass'").run();
   });
 
   // Two actors contend for terrace-bench (capacity=1)
@@ -391,7 +391,7 @@ test('UX11 · templated build, two-actor seat/water contention, plant watering c
   // Second actor fails to sit on full bench
   assert.equal(f.call(cb, 'use', { targetRef: benchB.facilityRef, affordanceRef: benchB.affordanceRef, inputRefs: [] }).visible.status, 'rejected');
   assert.equal(f.call(cb, 'focus', { targetRef: benchB.facilityRef, duration: 60 }).visible.status, 'rejected');
-  assert.equal(f.one("SELECT count(*) n FROM facility_occupancy WHERE facilityId='terrace-bench'").n, 1);
+  assert.equal(f.one("SELECT count(*) n FROM entity_occupancy WHERE entityId='terrace-bench'").n, 1);
 
   // Two actors contend for last 1 portion of water in glass (mat_items) to water plant
   const obsA = f.call(ca, 'observe').visible;
@@ -408,19 +408,19 @@ test('UX11 · templated build, two-actor seat/water contention, plant watering c
   // Second actor contending for depleted glass is rejected
   const water2 = f.call(cb, 'use', { targetRef: plantB.itemRef, affordanceRef: plantB.affordanceRef, inputRefs: [glassB.itemRef] });
   assert.equal(water2.visible.status, 'rejected');
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='glass'").portions, 0);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='glass'").portions, 0);
   assert.equal(f.one("SELECT waterUnits FROM world_plant_states WHERE itemId='plant'").waterUnits, 1);
 
   // Also test watering plant from world_objects vessel (jug with 2 portions) -> conservation verified
-  f.tx(() => f.db.prepare("UPDATE world_objects SET place='terrace' WHERE id='jug'").run());
+  f.tx(() => f.db.prepare("UPDATE world_entities SET placeId='terrace' WHERE id='jug'").run());
   const obsB2 = f.call(cb, 'observe').visible;
   const plantB2 = obsB2.items.find(i => i.name === '薄荷盆栽');
   const jugB2 = obsB2.items.find(i => i.name === '玻璃水壶');
   const water3 = f.call(cb, 'use', { targetRef: plantB2.itemRef, affordanceRef: plantB2.affordanceRef, inputRefs: [jugB2.itemRef] });
   assert.equal(water3.visible.status, 'committed');
   assert.equal(water3.visible.waterUnits, 2);
-  assert.equal(f.one("SELECT count(*) n FROM object_portions WHERE vessel='jug'").n, 1);
-  assert.equal(f.one("SELECT count(*) n FROM object_portions WHERE consumedBy=?", water3.receiptId).n, 1);
+  assert.equal(f.one("SELECT count(*) n FROM entity_portions WHERE vesselId='jug'").n, 1);
+  assert.equal(f.one("SELECT count(*) n FROM entity_portions WHERE consumedBy=?", water3.receiptId).n, 1);
 
   // pa stands up -> pb can now sit on terrace-bench
   const benchA2 = f.call(ca, 'observe').visible.facilities.find(x => x.name === '露台长椅');
@@ -492,10 +492,10 @@ for (const mode of ['leave-return','deplete','stand','disable','occlusion']) tes
   if(mode==='disable') {
     use(b); f.people.finish(b,'completed');
     assert.ok(f.people.rotate('pb',1,{enabled:false,catalogVersion:sceneCatalogVersion,tools:sceneTownTools}));
-    assert.equal(f.one('SELECT count(*) n FROM facility_occupancy').n,0);return;
+    assert.equal(f.one('SELECT count(*) n FROM entity_occupancy').n,0);return;
   }
   if(mode==='deplete') {
-    move(b,'小厨房');f.db.exec("UPDATE mat_items SET portions=1 WHERE itemId='rice'");
+    move(b,'小厨房');f.db.exec("UPDATE entity_consumables SET portions=1 WHERE entityId='rice'");
     const rice=c=>scene(c).items.find(i=>i.name==='蟹肉饭团').itemRef;
     assert.equal(focus(a,rice(a)),'accepted');f.tick=1010;
     assert.equal(f.call(b,'eat',{itemRef:rice(b)}).visible.status,'committed');

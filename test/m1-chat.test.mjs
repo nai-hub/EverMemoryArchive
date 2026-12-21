@@ -129,8 +129,8 @@ test('M1.1 vs M1 controlled comparison · 5-step embodied kitchen chain under id
     waitSeconds:0,
     attempts:f5.requests.length,
     microUSD:f5.one('SELECT sum(actual) n FROM gate_attempt WHERE seq>2').n,
-    windowOpened:f5.one("SELECT opened FROM world_objects WHERE id='casement'").opened,
-    cabinetOpened:f5.one("SELECT opened FROM world_objects WHERE id='cupboard'").opened,
+    windowOpened:f5.one("SELECT opened FROM entity_containers WHERE entityId='casement'").opened,
+    cabinetOpened:f5.one("SELECT opened FROM entity_containers WHERE entityId='cupboard'").opened,
     thirst:f5.one("SELECT thirst FROM mat_bodies WHERE personaId='reader'").thirst,
   };
   assert.deepEqual(singleTurn5,{
@@ -167,8 +167,8 @@ test('M1.1 vs M1 controlled comparison · 5-step embodied kitchen chain under id
     completionRate:2/5,
     attemptsAfterTurn1:f2Chat.requests.length,
     microUSDAfterTurn1:f2Chat.one('SELECT sum(actual) n FROM gate_attempt WHERE seq>2').n,
-    windowOpened:f2Chat.one("SELECT opened FROM world_objects WHERE id='casement'").opened,
-    cabinetOpened:f2Chat.one("SELECT opened FROM world_objects WHERE id='cupboard'").opened,
+    windowOpened:f2Chat.one("SELECT opened FROM entity_containers WHERE entityId='casement'").opened,
+    cabinetOpened:f2Chat.one("SELECT opened FROM entity_containers WHERE entityId='cupboard'").opened,
     thirst:f2Chat.one("SELECT thirst FROM mat_bodies WHERE personaId='reader'").thirst,
   };
   assert.deepEqual(singleTurn2,{
@@ -421,7 +421,7 @@ test('UX02 · the public floor at commit and at read, original scope and generat
     exec(restore);
     assert.equal((await actions()).length,1,restore);
   };
-  await check("UPDATE world_objects SET owner='reader' WHERE shape='panel'","UPDATE world_objects SET owner=NULL WHERE shape='panel'");
+  await check("UPDATE world_entities SET owner='reader' WHERE id='casement'","UPDATE world_entities SET owner=NULL WHERE id='casement'");
   await check('UPDATE mat_lights SET lit=0','UPDATE mat_lights SET lit=1');
   await check('UPDATE social_actor_state SET occluded=1','UPDATE social_actor_state SET occluded=0');
   for (const key of ['permissionVersion','runtimeGeneration']) {
@@ -433,10 +433,10 @@ test('UX02 · the public floor at commit and at read, original scope and generat
   }
   assert.equal(count(f,'gate_attempt'),before);
   f.reply.push(i=>tool('close',{targetRef:windowRef(i)}));await ask(f);
-  exec("UPDATE world_objects SET owner='reader' WHERE shape='panel'");
+  exec("UPDATE world_entities SET owner='reader' WHERE id='casement'");
   open();await ask(f);
   assert.equal(result(f.requests.at(-1)).opened,true);
-  exec("UPDATE world_objects SET owner=NULL WHERE shape='panel'");
+  exec("UPDATE world_entities SET owner=NULL WHERE id='casement'");
   await f.restart();assert.deepEqual(await actions(),[]);
   await f.send('session',{id:'reader'});
   const archive=(await f.call('history',{room:f.room,before:0})).messages;

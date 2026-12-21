@@ -30,8 +30,8 @@ async function fixture(t, initial, { kitchen = true, seed = world, callLimits } 
     WHERE personaId='guest' AND rule=1 AND at=?`).run(initial, initial, initial, start).changes, 1);
   const body = () => ({ ...f.one('SELECT at,hunger,thirst,fatigue FROM mat_bodies') });
   const next = () => f.one('SELECT nextAt FROM town_people').nextAt;
-  const stock = () => ({ ...f.one(`SELECT sum(portions) FILTER(WHERE itemId IN ('rice','apple')) food,
-    sum(portions) FILTER(WHERE itemId='water') water FROM mat_items`) });
+  const stock = () => ({ ...f.one(`SELECT sum(portions) FILTER(WHERE entityId IN ('rice','apple')) food,
+    sum(portions) FILTER(WHERE entityId='water') water FROM entity_consumables`) });
   function advance(seconds) { tick += seconds; f.wait(seconds); }
   return { ...f, session, body, next, stock, advance, chat, tick: () => tick, callLimits: callLimits ?? penguinCallLimits };
 }
@@ -60,7 +60,7 @@ test('UX05 · rule 1 threshold edges, separate clocks, day boundary and reopenin
   assert.deepEqual(f.body(), { at: start, hunger: 0, thirst: 0, fatigue: 0 }); // snapshots are lazy
   await f.chat(input => tool('drink', { itemRef: data(input).scene.items.find(i => i.name === '一壶凉水').itemRef }));
   assert.deepEqual(f.body(), { at: start + 86400, hunger: 3600, thirst: 2100, fatigue: 3600 });
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='glass'").portions, 5);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='glass'").portions, 5);
 });
 
 // Two native calls in the same turn. With legacyCallLimits (2 tools), the
@@ -130,9 +130,9 @@ async function meal(f, before, after, fatigue, initial = false) {
 async function run24hEatDrinkBaseline(t, initial, callLimits) {
   const f = await fixture(t, initial, { callLimits });
   assert.deepEqual(f.stock(), { food: 72, water: 96 });
-  assert.equal(f.one('SELECT count(*) n FROM world_objects').n, 5);
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='bread'").portions, 4);
-  assert.equal(f.one("SELECT portions FROM mat_items WHERE itemId='glass'").portions, 6);
+  assert.equal(f.one('SELECT count(*) n FROM entity_origins').n, 5);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='bread'").portions, 4);
+  assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='glass'").portions, 6);
   if (initial) await meal(f, 3600, 2100, 3600, true);
   const baseline = f.one('SELECT max(seq) seq FROM gate_attempt').seq;
   const firstThree = initial ? [[3600,2100],[3600,2100],[3600,2100]] : [[1800,300],[2100,600],[2400,900]];
@@ -163,8 +163,8 @@ async function run24hEatDrinkBaseline(t, initial, callLimits) {
   assert.equal(f.one('SELECT count(*) n FROM life_dispatch').n, 0);
   assert.equal(f.one("SELECT count(*) n FROM facts WHERE kind='item.consumed'").n, initial ? 98 : 96);
   assert.deepEqual(f.stock(), initial ? { food: 23, water: 47 } : { food: 24, water: 48 });
-  assert.equal(f.one("SELECT count(*) n FROM world_items WHERE id='rice'").n, 0);
-  assert.equal(f.one('SELECT count(*) n FROM object_portions WHERE vessel IS NOT NULL').n, 2);
+  assert.equal(f.one("SELECT count(*) n FROM world_entities WHERE id='rice' AND (placeId IS NOT NULL OR holderId IS NOT NULL OR parentId IS NOT NULL)").n, 0);
+  assert.equal(f.one('SELECT count(*) n FROM entity_portions WHERE vesselId IS NOT NULL').n, 2);
   assert.equal(f.one('SELECT place FROM world_actors').place, 'kitchen');
   const cost = f.one(`SELECT count(*) calls,sum(actual) microUSD FROM gate_attempt WHERE seq>? AND state='settled'`, baseline);
   return { high, stock: f.stock(), cost, postMealOpportunities, postMealRemaining: f.callLimits.toolCalls - 2 };
@@ -355,7 +355,7 @@ test('UX06 · exhausted kitchen batches stay spent after reopen, vessel water st
   assert.equal(seen.scene.items.some(i => ['蟹肉饭团', '饮水桶'].includes(i.name)), false);
   assert.deepEqual(levels(seen.life.body), ['high', 'high', 'high']);
   assert.deepEqual(f.stock(), { food: 0, water: 0 });
-  assert.equal(f.one("SELECT count(*) n FROM object_portions WHERE vessel='jug'").n, 2);
+  assert.equal(f.one("SELECT count(*) n FROM entity_portions WHERE vesselId='jug'").n, 2);
   assert.equal(f.one("SELECT count(*) n FROM facts WHERE kind='item.consumed'").n, 2);
   assert.equal(f.one('SELECT place FROM world_actors').place, 'kitchen');
 });

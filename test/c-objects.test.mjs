@@ -17,7 +17,7 @@ function fixture(t,initial=seed){
 }
 const rejected=r=>assert.equal(r.visible.status,'rejected');
 const committed=r=>assert.equal(r.visible.status,'committed');
-const supply=f=>f.db.prepare(`SELECT batch,ordinal,vessel,consumedBy IS NOT NULL spent FROM object_portions ORDER BY batch,ordinal`).all().map(x=>({...x}));
+const supply=f=>f.db.prepare(`SELECT batch,ordinal,vesselId AS vessel,consumedBy IS NOT NULL spent FROM entity_portions ORDER BY batch,ordinal`).all().map(x=>({...x}));
 
 test('G07/10 S-DET · openTown native tools, same controls on window and cabinet, finite water and I08',async t=>{
   const f=setup(t),p=(await f.add('reader')).people[0];
@@ -48,7 +48,7 @@ test('G07/10 S-DET · openTown native tools, same controls on window and cabinet
   assert.equal(f.one("SELECT count(*) n FROM outbox WHERE state!='confirmed'").n,0);
   assert.equal(f.one('SELECT count(*) n FROM gate_attempt').n,14);
   assert.equal(f.one('SELECT count(*) n FROM town_channel_outbox').n,0);
-  assert.equal(f.one('SELECT count(*) n FROM object_portions WHERE consumedBy IS NOT NULL').n,1);
+  assert.equal(f.one('SELECT count(*) n FROM entity_portions WHERE consumedBy IS NOT NULL').n,1);
 });
 
 test('G07 native observe pagination keeps observation and interrupt; partial pages give no empty-room claim',async t=>{
@@ -79,11 +79,11 @@ test('G10 atomic movement of a portion, 100 duplicates, stale/full, empty and wr
   const cup=f.items()['杯'];assert.equal(cup.affordanceRef,undefined);
   const event=f.call('drink',{itemRef:cup.itemRef});committed(event);
   assert.deepEqual(supply(f),[{...before[0],vessel:null,spent:1}]);
-  assert.equal(f.one('SELECT consumedBy FROM object_portions').consumedBy,event.receiptId);
+  assert.equal(f.one('SELECT consumedBy FROM entity_portions').consumedBy,event.receiptId);
   assert.equal(f.one("SELECT thirst FROM mat_bodies WHERE personaId='reader'").thirst,300);
   rejected(f.call('drink',{itemRef:f.items()['杯'].itemRef}));
   assert.equal(f.one('SELECT count(*) n FROM world_effects').n,2);
-  assert.equal(f.one('SELECT count(*) n FROM object_occupancy').n,0);
+  assert.equal(f.one('SELECT count(*) n FROM entity_transient_occupancy').n,0);
 });
 
 test('G10 blocked cabinet, nested take and put, closed ABA, cyclic containment and one slot',t=>{
@@ -96,7 +96,7 @@ test('G10 blocked cabinet, nested take and put, closed ABA, cyclic containment a
   committed(take('笔'));committed(put('笔','盒'));assert.equal(f.items()['盒'].destinationRef,undefined);
   committed(take('盒'));committed(put('盒','柜'));committed(take('柜'));
   rejected(put('柜','柜'));committed(take('笔'));rejected(put('柜','盒'));
-  assert.equal(f.one("SELECT holder FROM world_objects WHERE id='storage'").holder,'reader');
+  assert.equal(f.one("SELECT holderId FROM world_entities WHERE id='storage'").holderId,'reader');
   assert.equal(f.refs(f.actor('other'))['盒'],undefined);
   rejected(take('窗'));
 });
@@ -106,22 +106,22 @@ for(const protection of ['owner','occupancy','darkness','unsupported']) test(`G1
   if(protection==='owner') custom.objects[0].owner='other';
   const f=fixture(t,custom),before=supply(f),{c}=f;
   const cmd=f.pour(c);
-  if(protection==='occupancy') f.db.exec("INSERT INTO object_occupancy VALUES('jug','other','temporary',5000)");
+  if(protection==='occupancy') f.db.exec("INSERT INTO entity_transient_occupancy VALUES('jug','other','temporary',5000)");
   if(protection==='darkness') f.db.exec('UPDATE mat_lights SET lit=0,revision=revision+1');
-  if(protection==='unsupported') f.db.exec("UPDATE world_objects SET rule=99 WHERE id='jug'");
+  if(protection==='unsupported') f.db.exec("UPDATE world_entities SET rule=99 WHERE id='jug'");
   rejected(f.world.dispatch(c,cmd));assert.deepEqual(supply(f),before);
   assert.equal(f.one('SELECT count(*) n FROM world_effects').n,0);
   if(protection==='owner') committed(f.world.dispatch(f.actor('other'),f.pour(f.actor('other'))));
 });
 
-for(const table of ['object_portions','mat_bodies','world_objects','world_calls','world_effects','outbox']) test(`G10 fault after ${table} rolls back resources, body and receipts`,t=>{
+for(const table of ['entity_portions','mat_bodies','world_entities','world_calls','world_effects','outbox']) test(`G10 fault after ${table} rolls back resources, body and receipts`,t=>{
   const f=fixture(t),{c}=f;
   const isDrink=table==='mat_bodies';if(isDrink) committed(f.world.dispatch(c,f.pour(c)));
   const cmd=isDrink?f.action('drink',{itemRef:f.items()['杯'].itemRef}):f.pour(c);
-  const snap=()=>['world_objects','object_portions','mat_bodies','object_occupancy','world_calls','world_effects','facts','outbox']
+  const snap=()=>['world_entities','entity_portions','mat_bodies','entity_transient_occupancy','world_calls','world_effects','facts','outbox']
     .map(k=>f.db.prepare('SELECT * FROM '+k+' ORDER BY rowid').all());
   const before=snap();
-  const operation=['world_objects','object_portions','mat_bodies'].includes(table)?'UPDATE':'INSERT';
+  const operation=['world_entities','entity_portions','mat_bodies'].includes(table)?'UPDATE':'INSERT';
   f.db.exec(`CREATE TRIGGER fail AFTER ${operation} ON ${table} BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
   assert.throws(()=>f.world.dispatch(c,cmd),/interrupted/);assert.deepEqual(snap(),before);
   f.db.exec('DROP TRIGGER fail');committed(f.world.dispatch(c,cmd));assert.equal(supply(f).length,1);
@@ -162,19 +162,19 @@ test('G07 I03 → I05 · a window on the second page can be opened within the sa
     const v=result(i);assert.equal(v.items[0].name,'朝海的窗');
     return tool('open',{targetRef:v.items[0].itemRef});
   },i=>{assert.equal(result(i).opened,true);return sdk.assistantText('OK');});
-  assert.equal(await f.pulse(),'completed');assert.equal(f.one('SELECT opened FROM world_objects').opened,1);
+  assert.equal(await f.pulse(),'completed');assert.equal(f.one("SELECT opened FROM entity_containers WHERE entityId='casement'").opened,1);
   assert.equal(f.one('SELECT count(*) n FROM world_effects').n,1);
 });
 
 test('G10 full destination with remaining water, expired occupancy, permitted non-owner and fresh references',t=>{
   const initial=structuredClone(seed);Object.assign(initial.objects[0],{owner:'other',users:['reader'],water:2});
   const f=fixture(t,initial),{c}=f,first=f.pour(c);
-  f.db.exec("INSERT INTO object_occupancy VALUES('jug','other','expired',1000)");
+  f.db.exec("INSERT INTO entity_transient_occupancy VALUES('jug','other','expired',1000)");
   committed(f.world.dispatch(c,first));const before=supply(f);
   assert.deepEqual(before.map(x=>x.vessel),['cup','jug']);
   const full=f.items()['杯'];assert.equal(full.portions,1);
   rejected(f.call('use',{...first.args,targetRef:full.itemRef,inputRefs:[f.items()['壶'].itemRef]}));
-  assert.deepEqual(supply(f),before);assert.equal(f.one('SELECT count(*) n FROM object_occupancy').n,0);
+  assert.deepEqual(supply(f),before);assert.equal(f.one('SELECT count(*) n FROM entity_transient_occupancy').n,0);
   const taken=f.call('take',{itemRef:full.itemRef});committed(taken);
   assert.equal(taken.visible.itemRef,f.items()['杯'].itemRef);
   committed(f.call('drink',{itemRef:taken.visible.itemRef}));
@@ -186,10 +186,10 @@ test('G10 moving a container cannot bypass permissions on its contents or a chil
   const f=fixture(t,initial);committed(f.change('open','柜'));
   rejected(f.call('take',{itemRef:f.items()['柜'].itemRef}));
   const other=f.actor('other'),cmd=f.action('take',{itemRef:f.refs(other)['柜'].itemRef});
-  f.db.exec("INSERT INTO object_occupancy VALUES('pencil','reader','reserved',2000)");
+  f.db.exec("INSERT INTO entity_transient_occupancy VALUES('pencil','reader','reserved',2000)");
   rejected(f.world.dispatch(other,cmd));
-  assert.equal(f.one("SELECT place FROM world_objects WHERE id='storage'").place,'desk');
-  assert.equal(f.one("SELECT inside FROM world_objects WHERE id='pencil'").inside,'storage');
+  assert.equal(f.one("SELECT placeId FROM world_entities WHERE id='storage'").placeId,'desk');
+  assert.equal(f.one("SELECT parentId FROM world_entities WHERE id='pencil'").parentId,'storage');
 });
 
 test('G10 reject invalid seed and full mixed floor without losing the held cup',t=>{
@@ -204,7 +204,7 @@ test('G10 reject invalid seed and full mixed floor without losing the held cup',
   initial.items=Array.from({length:59},(_,i)=>({id:'loose-'+i,name:'石头'+i,placeId:'desk'}));
   const f=fixture(t,initial),s=f.world.snapshot(f.c);
   assert.equal(s.items.length,64);rejected(f.call('put',{itemRef:f.items()['杯'].itemRef,destinationRef:s.place.destinationRef}));
-  assert.equal(f.one("SELECT holder FROM world_objects WHERE id='cup'").holder,'reader');
+  assert.equal(f.one("SELECT holderId FROM world_entities WHERE id='cup'").holderId,'reader');
   initial.items.push({id:'more',name:'第65件',placeId:'desk'});assert.throws(()=>start(':memory:',initial));
 });
 
@@ -213,13 +213,13 @@ for(const table of ['world_calls','world_effects','facts','fact_scope','outbox']
   f.db.exec(`CREATE TRIGGER fail BEFORE INSERT ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
   assert.throws(()=>f.world.dispatch(f.c,f.pour(f.c)),/MISSING/);
   assert.deepEqual(supply(f),before);
-  for(const k of ['world_calls','world_effects','facts','fact_scope','outbox','object_occupancy'])
+  for(const k of ['world_calls','world_effects','facts','fact_scope','outbox','entity_transient_occupancy'])
     assert.equal(f.one('SELECT count(*) n FROM '+k).n,0);
 });
 
 test('G10 absent or unsupported batch provenance cannot be used to create water',t=>{
   const f=fixture(t),cmd=f.pour(f.c),before=supply(f);
-  f.db.exec("UPDATE object_origins SET initialWater=0 WHERE id='jug'");
+  f.db.exec("UPDATE entity_origins SET initialPortions=0 WHERE entityId='jug'");
   rejected(f.world.dispatch(f.c,cmd));assert.deepEqual(supply(f),before);
   assert.equal(f.one('SELECT count(*) n FROM world_effects').n,0);
 });
@@ -228,10 +228,10 @@ test('G10 two water origins remain distinct in one vessel through transfer and c
   const initial=structuredClone(seed);initial.objects[1].capacity=2;initial.objects[2].water=1;
   const f=fixture(t,initial),{c}=f;
   const verify=()=>{
-    const rows=f.db.prepare(`SELECT b.id,b.initialWater,count(p.vessel) remaining,count(p.consumedBy) spent
-      FROM object_origins b JOIN object_portions p ON b.id=p.batch GROUP BY b.id ORDER BY b.id`).all();
+    const rows=f.db.prepare(`SELECT b.entityId AS id,b.initialPortions,count(p.vesselId) remaining,count(p.consumedBy) spent
+      FROM entity_origins b JOIN entity_portions p ON b.entityId=p.batch GROUP BY b.entityId ORDER BY b.entityId`).all();
     assert.equal(rows.length,2);
-    for(const r of rows) assert.equal(r.initialWater,r.remaining+r.spent);
+    for(const r of rows) assert.equal(r.initialPortions,r.remaining+r.spent);
     return rows.map(r=>r.spent);
   };
   for(const source of ['小杯','壶']) {
@@ -308,10 +308,10 @@ test('W01/G10 public map excludes restricted, dark, invalid and unsupported plac
     UPDATE world_place_meta SET isPrivate=1 WHERE placeId='kitchen'`);
   assert.deepEqual(await kitchen(),[]);
   f.db.exec(`UPDATE world_place_meta SET isPrivate=0 WHERE placeId='kitchen';
-    UPDATE world_objects SET owner='reader' WHERE id='cup-white';
-    UPDATE world_objects SET rule=99 WHERE id='cupboard';
-    UPDATE object_origins SET sourceEvent='invalid' WHERE id='casement';
-    UPDATE object_origins SET initialWater=0 WHERE id='jug'`);
+    UPDATE world_entities SET owner='reader' WHERE id='cup-white';
+    UPDATE world_entities SET rule=99 WHERE id='cupboard';
+    UPDATE entity_origins SET sourceEvent='invalid' WHERE entityId='casement';
+    UPDATE entity_origins SET initialPortions=0 WHERE entityId='jug'`);
   assert.deepEqual((await kitchen()).sort(),[...world.items,...world.facilities].filter(i=>i.placeId==='kitchen').map(i=>i.name).sort());
   assert.equal(f.requests.length,0);
 });

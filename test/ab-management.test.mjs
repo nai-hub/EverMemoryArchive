@@ -5,7 +5,7 @@ import {setup} from './ab-fixture.mjs';
 
 const build={kind:'place',name:'Test',placeId:'study'};
 function counts(f) {
-  return Object.fromEntries(['world_places','world_edges','world_items','world_actors','mat_lights','mat_items','town_builds',
+  return Object.fromEntries(['world_places','world_edges','world_entities','world_actors','mat_lights','entity_consumables','town_builds',
     'facts','outbox','town_commands','experiences','turns','gate_attempt','world_calls','appointments'].map(k=>[k,f.one(`SELECT count(*) n FROM ${k}`).n]));
 }
 test('G04 management facts, replay after restart, no fabricated persona turn or recipient',async t=>{
@@ -25,11 +25,11 @@ test('G04 management facts, replay after restart, no fabricated persona turn or 
   assert.deepEqual(counts(f),{...before,town_builds:1,world_places:before.world_places+1,world_edges:before.world_edges+2,
     mat_lights:before.mat_lights+1,facts:before.facts+1,outbox:before.outbox+1,town_commands:before.town_commands+1});
 });
-for(const table of ['world_places','mat_lights','world_items','mat_items','town_builds','facts','outbox','town_commands']) {
+for(const table of ['world_places','mat_lights','world_entities','entity_consumables','town_builds','facts','outbox','town_commands']) {
   test(`G04 I11 rollback after ${table}`,async t=>{
     const f=setup(t);await f.add('person');
     const cmd={...build,requestId:randomUUID(),version:(await f.state()).version};
-    if (table.endsWith('_items')) Object.assign(cmd,{kind:'water',portions:1});
+    if (table==='entity_consumables' || table==='world_entities') Object.assign(cmd,{kind:'water',portions:1});
     f.db.exec(`CREATE TRIGGER inject_abort AFTER INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'abort'); END`);
     const before=counts(f);
     const reply=await f.handle({method:'POST',path:'/town/build',headers:{'content-type':'application/json'},body:cmd});

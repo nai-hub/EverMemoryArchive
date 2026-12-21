@@ -635,7 +635,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
         } catch {
           return null;
         }
-        if (!itemId || !get('SELECT 1 FROM world_items WHERE id=? AND (place=? OR holder IN (?,?))',
+        if (!itemId || !get('SELECT 1 FROM world_entities WHERE id=? AND (placeId=? OR holderId IN (?,?))',
           itemId, inv.placeId, inv.proposerId, inv.recipientId)) {
           return null;
         }

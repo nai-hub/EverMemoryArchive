@@ -83,7 +83,7 @@ test('D01/D02 live WAL, verified protected copy, replay and isolated restore of 
   for(let i=0;i<2;i++) assert.equal(recoverTown({...spec,target,apply:true}).status,'already-restored');
   const copy=new DatabaseSync(file,{readOnly:true});
   try {
-    for(const table of ['town_people','people','town_messages','town_sessions','world_places','world_items','appointments',
+    for(const table of ['town_people','people','town_messages','town_sessions','world_places','world_entities','appointments',
       'experiences','gate_attempt','town_spending','unrelated']) {
       const sql=`SELECT * FROM ${table} ORDER BY rowid`;
       assert.deepEqual(copy.prepare(sql).all(),db.prepare(sql).all(),table);

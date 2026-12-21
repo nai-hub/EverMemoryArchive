@@ -258,7 +258,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
         ? `SELECT p.id, p.name FROM world_places p LEFT JOIN world_place_meta m ON m.placeId=p.id
            WHERE coalesce(m.isPrivate, 0)=0 ORDER BY p.id LIMIT ?`
         : `SELECT id, name FROM world_places ORDER BY id LIMIT ?`, LIMIT);
-      const countRows = all('SELECT place, count(*) n FROM world_items WHERE place IS NOT NULL GROUP BY place');
+      const countRows = all('SELECT placeId AS place, count(*) n FROM world_entities WHERE placeId IS NOT NULL GROUP BY placeId');
       const countMap = new Map(countRows.map(r => [r.place, r.n]));
       const lightMap = hasLights
         ? new Map(all('SELECT place, lit FROM mat_lights').map(r => [r.place, Boolean(r.lit)]))

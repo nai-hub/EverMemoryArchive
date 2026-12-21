@@ -587,9 +587,22 @@ async function exercise(page,{origin},width) {
   const kitchen = page.locator('#entities .entity').filter({hasText:'小厨房'});
   for (const selector of [kitchen,page.locator('#detail')]) {
     const visible = await selector.textContent();
-    for (const name of ['朝海的窗','木柜','玻璃水壶','白杯','蟹肉饭团']) assert.ok(visible.includes(name),name);
-    assert.doesNotMatch(visible,/蓝杯/);
-    assert.match(visible,/已关闭/); assert.match(visible,/水量 2\/4 份/); assert.match(visible,/水量 0\/1 份/);
+    for (const name of ['朝海的窗','木柜','蓝杯','玻璃水壶','白杯','蟹肉饭团']) assert.ok(visible.includes(name),name);
+    assert.match(visible,/木柜.*已关闭 · 已存 1\/4 · 内含：蓝杯/);
+    assert.match(visible,/水量 2\/4 份/); assert.match(visible,/水量 0\/1 份/);
+  }
+  await click('#entities button:has-text("海边小屋 · 书房")');
+  const study = page.locator('#entities .entity').filter({hasText:'海边小屋 · 书房'});
+  for (const selector of [study,page.locator('#detail')]) {
+    const visible = await selector.textContent();
+    assert.match(visible,/公共书架.*已放 0\/8 · 暂无物品/);
+    assert.match(visible,/临窗书桌.*已占用 0\/1/);
+  }
+  await click('#entities button:has-text("灯塔广场")');
+  const square = page.locator('#entities .entity').filter({hasText:'灯塔广场'});
+  for (const selector of [square,page.locator('#detail')]) {
+    const visible = await selector.textContent();
+    assert.match(visible,/灯塔公告留言板.*留言 0\/16/);
   }
   await screenshot('entities');
   await click('#map-tab');
@@ -847,6 +860,41 @@ async function exercise(page,{origin},width) {
     const real = await route.fetch();
     await route.fulfill({response:real,json:{...await real.json(),...extra}});
   };
+  // R13-05a container contents projection: shelf with shelved books & empty storage in both #entities and #detail.
+  {
+    await page.route(stateRoute, async route => {
+      const real = await route.fetch(), data = await real.json();
+      const patch = item => {
+        if (item.id === 'study-shelf') {
+          return {...item, occupied:2, capacity:8, contents:[
+            {id:'pool', defId:'book.tide_notes', name:'《潮池手记》'},
+            {id:'wind', defId:'book.lighthouse_keeper', name:'《灯塔守夜人》'},
+          ]};
+        }
+        if (item.id === 'cupboard') return {...item, occupied:0, capacity:4, contents:[]};
+        return item;
+      };
+      data.world.items = data.world.items.map(patch);
+      if (Array.isArray(data.world.facilities)) data.world.facilities = data.world.facilities.map(patch);
+      await route.fulfill({response:real, json:data});
+    });
+    await refresh();
+    await click('#list-tab');
+    await click('#entities button:has-text("海边小屋 · 书房")');
+    const studyShelf = page.locator('#entities .entity').filter({hasText:'海边小屋 · 书房'});
+    for (const selector of [studyShelf, page.locator('#detail')]) {
+      assert.match(await selector.textContent(), /公共书架.*已放 2\/8 · 内含：《潮池手记》、《灯塔守夜人》/);
+    }
+    await click('#entities button:has-text("小厨房")');
+    const emptyKitchen = page.locator('#entities .entity').filter({hasText:'小厨房'});
+    for (const selector of [emptyKitchen, page.locator('#detail')]) {
+      assert.match(await selector.textContent(), /木柜.*已关闭 · 已存 0\/4 · 暂无物品/);
+    }
+    await screenshot('containers');
+    await page.unroute(stateRoute);
+    await refresh();
+    await click('#map-tab');
+  }
   // M1 S-DET mock routes. Exercise UI projections the text-only preview cannot produce.
   {
     const room = 'mock-m1', owner = 'lin_01';

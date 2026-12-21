@@ -30,13 +30,13 @@ test('G18 · live WAL with actual C receipts restores the same claims, water and
   const copy=new DatabaseSync(file,{readOnly:true});
   try {
     for(const table of ['people','town_baselines','turn_tool_sets','world_observations','cognition_history','world_calls',
-      'world_effects','world_objects','object_origins','object_portions','mat_body_dimensions','mat_place_temperatures',
+      'world_effects','world_entities','entity_origins','entity_portions','mat_body_dimensions','mat_place_temperatures',
       'mat_body_dimension_registry','mat_body_place_history','experiences','facts','outbox','inbox']) {
       const query=`SELECT * FROM ${table} ORDER BY rowid`,rows=f.db.prepare(query).all();
       assert.ok(rows.length>0,table);assert.deepEqual(copy.prepare(query).all(),rows,table);
     }
-    assert.equal(copy.prepare("SELECT count(*) n FROM object_portions WHERE vessel='cup-white'").get().n,1);
-    assert.equal(copy.prepare('SELECT count(*) n FROM object_occupancy').get().n,0);
+    assert.equal(copy.prepare("SELECT count(*) n FROM entity_portions WHERE vesselId='cup-white'").get().n,1);
+    assert.equal(copy.prepare('SELECT count(*) n FROM entity_transient_occupancy').get().n,0);
   } finally {copy.close();}
   assert.throws(()=>openTown({...f.args,file}),/identity/);
   assert.equal(f.requests.length,attempts);assert.equal(f.one('SELECT count(*) n FROM town_channel_outbox').n,0);

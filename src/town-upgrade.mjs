@@ -3,7 +3,8 @@
 import {digest,previewPolicy} from './runtime.mjs';
 import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,townTools,sceneTownTools,bionicTownTools} from './tool-catalog.mjs';
 import {worldLimit,seedSights} from './world.mjs';
-import {objectRules,floorCount,ensureObjectTables,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
+import {objectRules,floorCount,ensureEntityTables,ensureObjectTables,ensureTransparentObjects,seedFacilities,seedPlantStates} from './object-rules.mjs';
+import {resolveDefId} from './item-catalog.mjs';
 import {enableTemperature,carryBookmark,carryActivity,activitySource,recordActivityCarry,upgradeBodyRule} from './material.mjs';
 import {carryMemories,personalIntentions,previewSoloIntentions,carrySoloIntention} from './cognition.mjs';
 import {roomMemoryKey,backfillChatThreadState} from './town-room.mjs';
@@ -18,6 +19,8 @@ const m2m3Feature='seaside-m2-m3';
 const chatFeature='seaside-r11-chat';
 const memoryFeature='seaside-r12-memory';
 const livingFeature='seaside-r13-living';
+const entitiesFeature='seaside-r13-entities';
+const hasTbl=(db,n)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(n);
 const m2m3FacilityTemplates=new Set(['seat','planter','vessel','storage','panel']);
 const unsettled=[
   "turns WHERE state IN ('running','queued')", "native_calls WHERE state='pending'",
@@ -33,7 +36,7 @@ const pendingPlans=[
   "world_invitations WHERE state IN ('open','accepted')",
   'commitments',
 ];
-const idle=[...unsettled,...pendingTurns,...pendingPlans,'intentions WHERE active<>0',"mat_activities WHERE status='active'",'world_objects','object_origins','object_portions','mat_place_temperatures',
+const idle=[...unsettled,...pendingTurns,...pendingPlans,'intentions WHERE active<>0',"mat_activities WHERE status='active'",'mat_place_temperatures',
   'mat_body_dimension_registry','mat_body_dimensions','mat_body_place_history',
 ];
 export function previewTownUpgrade({db,projectId,worldInstanceId,world}) {
@@ -45,7 +48,8 @@ export function previewTownUpgrade({db,projectId,worldInstanceId,world}) {
     const prior=one('SELECT approval FROM town_feature_upgrades WHERE feature=?',feature);
     if (prior) return {status:'applied',approval:prior.approval};
   }
-  for (const condition of idle) check(!one(`SELECT 1 FROM ${condition} LIMIT 1`),'UPGRADE_NOT_IDLE_OR_NOT_LEGACY');
+  const idleTables=[...idle,...(hasTbl(db,'world_entities')?['entity_origins','entity_portions']:['world_objects','object_origins','object_portions'])];
+  for (const condition of idleTables) check(!one(`SELECT 1 FROM ${condition} LIMIT 1`),'UPGRADE_NOT_IDLE_OR_NOT_LEGACY');
   const people=db.prepare(`SELECT p.personaId,p.permissionVersion,p.runtimeGeneration,p.enabled,p.tools,p.toolCatalogVersion,
     p.toolCatalogDigest,t.session,a.place,a.revision FROM people p JOIN town_people t ON t.id=p.personaId
     JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
@@ -66,8 +70,9 @@ export function previewTownUpgrade({db,projectId,worldInstanceId,world}) {
   }
   const places=world.places.map(({id,temperature})=>({id,temperature}));
   check(places.length===one('SELECT count(*) n FROM world_places').n && places.every(p=>one('SELECT 1 FROM world_places WHERE id=?',p.id)));
+  const entityTbl=hasTbl(db,'world_entities')?'world_entities':'world_items';
   for (const o of world.objects) {
-    check(!one('SELECT 1 FROM world_items WHERE id=?',o.id));
+    check(!one(`SELECT 1 FROM ${entityTbl} WHERE id=?`,o.id));
     if (o.placeId) check(floorCount(db,o.placeId)+world.objects.filter(v=>v.placeId===o.placeId).length<=worldLimit);
   }
   const projection={feature,store,actors,bookmarks,places,objects:world.objects,revision:one('SELECT version FROM town_revision').version};
@@ -166,21 +171,28 @@ export function previewM2M3Upgrade({db,projectId,worldInstanceId,world,toRule=2,
   if (online) {
     check(actors.length && actors.every(a=>a.enabled===1) && bodies.every(b=>b.at<=tick));
     check(facilities.length===m2m3WorldFacilities.length && sights.length===world.sights.length);
+    const unified=hasTbl(db,'world_entities');
     for (const o of transparentObjects) {
-      const row=one("SELECT * FROM world_objects WHERE id=? AND place=? AND fixed=1 AND shape='panel'",o.id,o.placeId);
+      const row=unified
+        ? one("SELECT e.id,e.name,e.placeId,e.fixed,ec.capacity,ec.opened,ec.transparent,e.rule,e.revision FROM world_entities e JOIN entity_containers ec ON ec.entityId=e.id WHERE e.id=? AND e.placeId=? AND e.fixed=1 AND ec.capacity=0 AND ec.acceptTags='[]'",o.id,o.placeId)
+        : one("SELECT id,name,place AS placeId,fixed,capacity,opened,transparent,rule,revision FROM world_objects WHERE id=? AND place=? AND fixed=1 AND shape='panel'",o.id,o.placeId);
       check(row);sources.push(row);
     }
     for (const p of plants) {
-      const row=one('SELECT * FROM world_items WHERE id=?',p.id);
+      const row=unified
+        ? one('SELECT id,name,placeId,holderId,revision FROM world_entities WHERE id=?',p.id)
+        : one('SELECT id,name,place AS placeId,holder AS holderId,revision FROM world_items WHERE id=?',p.id);
       check(row);sources.push(row,one('SELECT * FROM world_plant_states WHERE itemId=?',p.id)??null);
     }
     for (const f of facilities) {
-      const row=one('SELECT * FROM world_facilities WHERE id=?',f.id);
+      const row=unified
+        ? one('SELECT e.id,e.name,e.placeId,ef.template,ef.capacity,ef.affordances,e.rule,ef.source,e.revision FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.id=?',f.id)
+        : one('SELECT id,name,placeId,template,capacity,affordances,rule,source,revision FROM world_facilities WHERE id=?',f.id);
       const floor=floorCount(db,f.placeId);
       check(row ? row.source==='seed' && row.template===f.template && row.placeId===f.placeId &&
         row.capacity===f.capacity && row.name===f.name && row.affordances===JSON.stringify(f.affordances) && row.rule===1 :
-        floor<worldLimit && one('SELECT count(*) n FROM world_facilities').n<48 &&
-        !one('SELECT 1 FROM world_objects WHERE id=?',f.id) && !one('SELECT 1 FROM world_items WHERE id=?',f.id));
+        floor<worldLimit && (unified ? !one('SELECT 1 FROM world_entities WHERE id=?',f.id)
+          : one('SELECT count(*) n FROM world_facilities').n<48 && !one('SELECT 1 FROM world_objects WHERE id=?',f.id) && !one('SELECT 1 FROM world_items WHERE id=?',f.id)));
       sources.push(row??null,floor);
     }
     for (const s of sights) {
@@ -394,20 +406,26 @@ export function previewLivingUpgrade({db, projectId, worldInstanceId, world}) {
     JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
     JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
   check(people.length > 0 && people.length <= 16 && ['people','town_people','world_actors'].every(t => one(`SELECT count(*) n FROM ${t}`).n === people.length));
-  const wfSchema = one(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='world_facilities'`);
+  const unified = hasTbl(db, 'world_entities');
+  const wfSchema = unified ? null : one(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='world_facilities'`);
   const wfCols = new Set(wfSchema ? all(`PRAGMA table_info(world_facilities)`).map(r => r.name) : []);
-  const needsDdlMigration = !wfSchema || !wfSchema.sql?.includes("'bed'") || !wfCols.has('state');
-  const existingFacCount = wfSchema ? one(`SELECT count(*) n FROM world_facilities`).n : 0;
+  const needsDdlMigration = unified ? false : (!wfSchema || !wfSchema.sql?.includes("'bed'") || !wfCols.has('state'));
+  const existingFacCount = unified ? 0 : (wfSchema ? one(`SELECT count(*) n FROM world_facilities`).n : 0);
   const placeAdditions = new Map();
   const missingFacilities = [];
   for (const f of world?.facilities ?? []) {
     if (!f || typeof f !== 'object' || !one(`SELECT 1 FROM world_places WHERE id=?`, f.placeId)) continue;
-    if (wfSchema && one(`SELECT 1 FROM world_facilities WHERE id=?`, f.id)) continue;
-    check(!one(`SELECT 1 FROM world_items WHERE id=?`, f.id) && !one(`SELECT 1 FROM world_objects WHERE id=?`, f.id));
+    if (unified) {
+      if (one(`SELECT 1 FROM entity_fixtures WHERE entityId=?`, f.id)) continue;
+      check(!one(`SELECT 1 FROM world_entities WHERE id=?`, f.id));
+    } else {
+      if (wfSchema && one(`SELECT 1 FROM world_facilities WHERE id=?`, f.id)) continue;
+      check(!one(`SELECT 1 FROM world_items WHERE id=?`, f.id) && !one(`SELECT 1 FROM world_objects WHERE id=?`, f.id));
+      check(existingFacCount + missingFacilities.length + 1 <= 48);
+    }
     const addedInPlace = (placeAdditions.get(f.placeId) ?? 0) + 1;
     placeAdditions.set(f.placeId, addedInPlace);
     check(floorCount(db, f.placeId) + addedInPlace <= worldLimit);
-    check(existingFacCount + missingFacilities.length + 1 <= 48);
     missingFacilities.push(f);
   }
   const projection = { feature: featureKey, store, projectId, worldInstanceId, facilities: missingFacilities };
@@ -431,4 +449,108 @@ export function applyLivingUpgrade(options) {
     .run(pending.featureKey, approval, at, ms, pending.actorsCount, 0).changes === 1);
   check(!db.prepare(`PRAGMA foreign_key_check`).get());
   return { status: 'applied', approval, at, added: pending.facilities.length };
+}
+
+export function previewEntitiesUpgrade({db, projectId, worldInstanceId}) {
+  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  const one = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
+  check(store && !one(`SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'`) && one(`SELECT 1 FROM world_seed`));
+  const featureKey = entitiesFeature;
+  if (one(`SELECT 1 FROM sqlite_schema WHERE name='town_feature_upgrades'`)) {
+    const prior = one(`SELECT approval FROM town_feature_upgrades WHERE feature=?`, featureKey);
+    if (prior) return { status: 'applied', approval: prior.approval };
+  }
+  const people = all(`SELECT p.personaId FROM people p JOIN town_people t ON t.id=p.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
+    JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
+  check(people.length > 0 && people.length <= 16 && ['people','town_people','world_actors'].every(t => one(`SELECT count(*) n FROM ${t}`).n === people.length));
+
+  const unified = hasTbl(db, 'world_entities');
+  let entities = [];
+  let depletedCount = 0;
+  if (unified) {
+    entities = all(`SELECT id,defId,placeId,holderId,parentId FROM world_entities ORDER BY id`);
+    depletedCount = one(`SELECT count(*) n FROM entity_consumables WHERE portions=0`).n;
+  } else {
+    const items = hasTbl(db, 'world_items') ? all(`SELECT * FROM world_items`) : [];
+    const matMap = new Map((hasTbl(db, 'mat_items') ? all(`SELECT * FROM mat_items`) : []).map(m => [m.itemId, m]));
+    const seen = new Set();
+    for (const w of items) {
+      seen.add(w.id);
+      const m = matMap.get(w.id);
+      entities.push({
+        id: w.id,
+        defId: resolveDefId({ id: w.id, kind: m?.kind, name: w.name }),
+        placeId: w.place ?? null,
+        holderId: w.holder ?? null,
+        parentId: null,
+      });
+    }
+    for (const [itemId, m] of matMap.entries()) {
+      if (seen.has(itemId)) continue;
+      if (m.portions === 0) depletedCount++;
+      entities.push({
+        id: itemId,
+        defId: resolveDefId({ id: itemId, kind: m.kind }),
+        placeId: null,
+        holderId: null,
+        parentId: null,
+      });
+    }
+    if (hasTbl(db, 'world_objects')) {
+      for (const o of all(`SELECT * FROM world_objects`)) {
+        entities.push({
+          id: o.id,
+          defId: resolveDefId({ id: o.id, shape: o.shape, name: o.name }),
+          placeId: o.place ?? null,
+          holderId: o.holder ?? null,
+          parentId: o.inside ?? null,
+        });
+      }
+    }
+    if (hasTbl(db, 'world_facilities')) {
+      for (const f of all(`SELECT * FROM world_facilities`)) {
+        entities.push({
+          id: f.id,
+          defId: resolveDefId({ id: f.id, template: f.template, name: f.name }),
+          placeId: f.placeId,
+          holderId: null,
+          parentId: null,
+        });
+      }
+    }
+    entities.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+
+  const projection = { feature: featureKey, store, projectId, worldInstanceId, actorsCount: people.length, entities };
+  return {
+    status: 'ready',
+    featureKey,
+    approval: digest(projection),
+    needsMigration: !unified,
+    entities,
+    depletedCount,
+    actorsCount: people.length,
+  };
+}
+
+export function applyEntitiesUpgrade(options) {
+  const { db, approval, ms = Date.now() } = options;
+  const pending = previewEntitiesUpgrade(options);
+  if (pending.status === 'applied') {
+    check(approval === pending.approval, 'STALE_UPGRADE');
+    return { status: 'applied', approval: pending.approval };
+  }
+  check(approval === pending.approval, 'STALE_UPGRADE');
+  const at = db.prepare(`SELECT tick FROM world_clock`).get().tick;
+  db.exec(`CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+    at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT`);
+  ensureEntityTables(db);
+  check(db.prepare(`INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)`)
+    .run(pending.featureKey, approval, at, ms, pending.actorsCount, 0).changes === 1);
+  check(!db.prepare(`PRAGMA foreign_key_check`).get());
+  check(db.prepare(`PRAGMA integrity_check`).get().integrity_check === 'ok');
+  return { status: 'applied', approval, at, entities: pending.entities.length, depleted: pending.depletedCount };
 }

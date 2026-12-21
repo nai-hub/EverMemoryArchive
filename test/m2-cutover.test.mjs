@@ -41,8 +41,8 @@ test('M2/M3 online approval binds a closed clock interval and cuts at the actual
 
 test('M2/M3 online approval rejects changed scene, bodies, unconsumed turns or expired rest',async t=>{
   const f=await fixture(t),plan=f.preview(2000);
-  for (const sql of ["UPDATE world_objects SET opened=1-opened WHERE id='casement'",
-    "UPDATE world_items SET revision=revision+1 WHERE id='plant'",'UPDATE mat_bodies SET hunger=hunger+1',
+  for (const sql of ["UPDATE entity_containers SET opened=1-opened WHERE entityId='casement'",
+    "UPDATE world_entities SET revision=revision+1 WHERE id='plant'",'UPDATE mat_bodies SET hunger=hunger+1',
     'UPDATE town_revision SET version=version+1']) {
     f.db.exec('BEGIN');
     try {
