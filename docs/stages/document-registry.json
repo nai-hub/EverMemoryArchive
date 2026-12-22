@@ -412,18 +412,6 @@
       "purpose": "第十四阶段 14-M4 实现路径：cookware_pan/cookware_pot 双模板与茶馆前向兼容、28 种标准食材目录、botwSimplified 去 RPG 化与 unique_slots 引擎、UI 标准食材选择器与 R14-21~26 用例"
     },
     {
-      "path": "docs/stages/rebuild/15-M1-视野感知呈现机制Layer2开发计划.md",
-      "status": "active",
-      "owner": "ema_leader",
-      "purpose": "第十五阶段 15-M1 专项（原 14-M5 并入 15-M1 同版交付）「视野感知的呈现机制 Layer 2」规划（自适应开放容器折叠、observe(focus/containerRef)、inspect 容器目录、sceneChanges 增量线索、P03 零泄密与 ema-tools/8）与 R15-P01~P08 验收准则"
-    },
-    {
-      "path": "docs/stages/rebuild/15-M1-视野感知呈现机制Layer2开发指南.md",
-      "status": "active",
-      "owner": "ema_leader",
-      "purpose": "第十五阶段 15-M1 专项（原 14-M5 并入 15-M1 同版交付）实现路径：VISUAL_FOCUS_GROUPS、object-rules 容器折叠 contentsSummary、world.mjs 焦点/容器浏览与 sceneChanges、core.mjs rememberPage 同步、seaside-r15-perception 升级与 R15-P01~P08 用例"
-    },
-    {
       "path": "docs/stages/rebuild/问题修补记录.md",
       "status": "active",
       "owner": "ema_leader",
@@ -433,13 +421,13 @@
       "path": "docs/stages/rebuild/15-人类行为仿真演进开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十五阶段「人类行为仿真与跨轮连贯性演进」规划（方案 A 收拢为 15-M1 与 15-M2 共 2 个发版版本，含原 14-M5 并入、S01–S06 诊断与防风暴验收准则，不含 Embedding）"
+      "purpose": "第十五阶段「人类行为仿真与跨轮连贯性演进」统一规划（重整为 15-M1、15-M2、15-M3 共 3 个发版版本，含原 14-M5 视野 Layer 2、S01–S08 诊断、对话回复保护、睡眠存量语义去重/再平衡/关联织网与 R15-P01~P08 / R15-01~12 验收准则，不含 Embedding）"
     },
     {
       "path": "docs/stages/rebuild/15-人类行为仿真演进开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十五阶段 15-M1（视野 Layer 2 + 低摩擦反馈/让位/失败折叠）与 15-M2（Tier 2 多跳与 90s 短续接 + 时序旧认知降权 + 轻量共处 + moodResidue/动态节律/CONCEPT_SYNSETS）实现路径（R15-01~08 / R15-P01~P08）"
+      "purpose": "第十五阶段统一实现指南：15-M1（视野 Layer 2 与 ema-tools/8、低摩擦反馈/让位/失败折叠、对话回复保护）、15-M2（睡眠存量语义去重、记忆再平衡与 sleep_theme 关联织网）与 15-M3（Tier 2 多跳与 90s 短续接、时序旧认知降权、轻量共处、moodResidue/动态节律/CONCEPT_SYNSETS）（R15-P01~P08 / R15-01~12）"
     },
     {
       "path": "docs/README.md",
