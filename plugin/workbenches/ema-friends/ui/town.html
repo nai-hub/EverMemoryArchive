@@ -462,6 +462,35 @@
           </div>
           <button id="confirm-sight-config" class="primary">保存视野设置</button>
         </form>
+        <form id="bulletin-form" class="stack" autocomplete="off" hidden>
+          <p id="bulletin-form-meta" class="paper"></p>
+          <label>公告标题（选填，最多 40 字）
+            <input id="bulletin-title" maxlength="40" placeholder="例如：灯塔开放时间、镇务通知">
+            <small id="bulletin-title-count" class="field-hint">0 / 40</small>
+          </label>
+          <label>公告正文（必填，1–240 字）
+            <textarea id="bulletin-body" rows="4" maxlength="240" required placeholder="填写世界公告内容，角色来到灯塔广场并有光照时可查看，但不可改写。"></textarea>
+            <small id="bulletin-body-count" class="field-hint">0 / 240</small>
+          </label>
+          <div class="inline actions">
+            <button type="button" id="cancel-bulletin" class="outline">取消</button>
+            <button id="confirm-bulletin" class="primary">发布公告</button>
+          </div>
+        </form>
+        <form id="bulletin-erase-confirm" class="stack" autocomplete="off" hidden>
+          <p id="bulletin-erase-desc" class="paper"></p>
+          <div class="inline actions">
+            <button type="button" id="cancel-bulletin-erase" class="outline">取消</button>
+            <button id="confirm-bulletin-erase" class="primary danger">确认擦除</button>
+          </div>
+        </form>
+        <form id="remove-entity-confirm" class="stack" autocomplete="off" hidden>
+          <p id="remove-entity-desc" class="paper"></p>
+          <div class="inline actions">
+            <button type="button" id="cancel-remove-entity" class="outline">取消</button>
+            <button id="confirm-remove-entity" class="primary danger">确认移除</button>
+          </div>
+        </form>
         <div id="build-recovery" class="stack" hidden>
           <p class="warning" role="status" id="recovery-note"></p>
           <p>核对只查原回执，不会重复提交。本页签保留核对编号 24 小时，刷新后会自动核对一次。</p>

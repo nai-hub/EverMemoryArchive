@@ -1,8 +1,8 @@
 import { publishConstruction } from './delivery.mjs';
 import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
-import { digest, id as validId } from './runtime.mjs';
-import { floorCount, buildFacility, buildObject, reviseReadableEntity } from './object-rules.mjs';
+import { digest, id as validId, containsToolProtocol } from './runtime.mjs';
+import { floorCount, buildFacility, buildObject, reviseReadableEntity, detachPublicEntity } from './object-rules.mjs';
 import { resolveDefId, isValidFixtureTemplate, isStandardIngredientDef, defaultTagsFor, expandCulinaryTags } from './item-catalog.mjs';
 import { worldLimit, worldText, ensureSightTables, ensureDefaultPlaceRegions, ensureCatalogSight } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
@@ -25,6 +25,11 @@ const connectFields = new Set(['requestId', 'version', 'fromPlaceId', 'toPlaceId
 const connectRequired = ['requestId', 'version', 'fromPlaceId', 'toPlaceId'];
 const placeSightFields = new Set(['requestId', 'version', 'placeId', 'regionId', 'objectId', 'sightId']);
 const placeSightRequired = ['requestId', 'version', 'placeId'];
+const removeFields = new Set(['requestId', 'version', 'entityId']);
+const removeRequired = ['requestId', 'version', 'entityId'];
+const bulletinFields = new Set(['requestId', 'version', 'mode', 'noticeId', 'title', 'body']);
+const validBulletinTitle = v => typeof v === 'string' && [...v].length <= 40 && !v.includes('\0') && v.isWellFormed() && !containsToolProtocol(v);
+const validBulletinBody = v => typeof v === 'string' && v.trim().length > 0 && [...v].length <= 240 && !v.includes('\0') && v.isWellFormed() && !containsToolProtocol(v);
 const invalid = () => { throw Error('INVALID_ARGUMENT'); };
 const pageText = v => typeof v === 'string' && v.length <= 1000 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
 const pureArray = v => Array.isArray(v) && Object.getPrototypeOf(v) === Array.prototype && Reflect.ownKeys(v).length === v.length + 1;
@@ -52,7 +57,8 @@ function validate(command) {
       (has('regionId') && (!isPlaceBuild || !regionInfo(regionId))) ||
       (has('sightId') && (!(isPlaceBuild || isPanelBuild) || !sightInfo(sightId) || (isPlaceBuild && placeSheltered))) ||
       has('pages') !== (kind === 'book') || (has('portions') && !supply) ||
-      (has('template') && (kind !== 'item' || !isTemplate(template))) ||
+      (has('template') && (kind !== 'item' || template === 'bulletin' || !isTemplate(template))) ||
+      (has('defId') && ['fixture.bulletin.town', 'fixture.lamp.lighthouse'].includes(defId)) ||
       (has('capacity') && (!has('template') || template === 'panel' || !Number.isSafeInteger(capacity) || capacity < 1 || capacity > 16)) ||
       (has('parentId') && (!portable || !worldText(parentId))) ||
       (has('defId') && (kind !== 'ingredient' || !isStandardIngredientDef(defId))) ||
@@ -128,6 +134,41 @@ function validatePlaceSight(command) {
   if (has('sightId') && sightId !== null && !sightInfo(sightId)) invalid();
 }
 
+function validateRemoveEntity(command) {
+  if (!command || typeof command !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(command))) invalid();
+  for (const key of Reflect.ownKeys(command)) {
+    const d = Object.getOwnPropertyDescriptor(command, key);
+    if (!removeFields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
+  }
+  const has = key => Object.hasOwn(command, key);
+  const { requestId, version, entityId } = command;
+  if (!removeRequired.every(has) || ![requestId, entityId].every(worldText) ||
+      !Number.isSafeInteger(version) || version < 0) {
+    invalid();
+  }
+}
+
+function validateBulletinCommand(command) {
+  if (!command || typeof command !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(command))) invalid();
+  for (const key of Reflect.ownKeys(command)) {
+    const d = Object.getOwnPropertyDescriptor(command, key);
+    if (!bulletinFields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
+  }
+  const has = key => Object.hasOwn(command, key);
+  const { requestId, version, mode, noticeId, title, body } = command;
+  if (!['requestId', 'version', 'mode'].every(has) || !worldText(requestId) ||
+      !Number.isSafeInteger(version) || version < 0 || !['add', 'edit', 'erase'].includes(mode)) {
+    invalid();
+  }
+  if (mode === 'add') {
+    if (has('noticeId') || !has('body') || !validBulletinBody(body) || (has('title') && !validBulletinTitle(title))) invalid();
+  } else if (mode === 'edit') {
+    if (!has('noticeId') || !worldText(noticeId) || !has('body') || !validBulletinBody(body) || (has('title') && !validBulletinTitle(title))) invalid();
+  } else {
+    if (!has('noticeId') || !worldText(noticeId) || has('title') || has('body')) invalid();
+  }
+}
+
 export function worldManagement({ db, worldInstanceId, bodyRule }) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -178,6 +219,27 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       objectId TEXT,
       sightId TEXT,
       at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS world_bulletin_notices(
+      noticeId TEXT PRIMARY KEY,
+      entityId TEXT NOT NULL REFERENCES world_entities(id),
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1,
+      createdAt INTEGER NOT NULL,
+      updatedAt INTEGER NOT NULL) STRICT;
+    CREATE INDEX IF NOT EXISTS world_bulletin_entity ON world_bulletin_notices(entityId, createdAt);
+    CREATE TABLE IF NOT EXISTS town_entity_removals(
+      requestId TEXT PRIMARY KEY,
+      payloadDigest TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      receiptId TEXT UNIQUE NOT NULL,
+      eventId TEXT UNIQUE NOT NULL,
+      at INTEGER NOT NULL,
+      entityId TEXT NOT NULL REFERENCES world_entities(id),
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      placeId TEXT REFERENCES world_places,
+      parentId TEXT REFERENCES world_entities(id)) STRICT;
     CREATE VIEW IF NOT EXISTS town_public_places AS
       SELECT p.id,p.name,l.lit FROM world_places p JOIN world_place_meta m ON m.placeId=p.id
       JOIN mat_lights l ON l.place=p.id WHERE m.isPrivate=0 AND m.isolatedZone IS NULL;
@@ -553,5 +615,85 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     }
     return restocked;
   }
-  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, displayName: directory.displayName, tick, member };
+  function bulletin(command) {
+    const at = tick();
+    validateBulletinCommand(command);
+    const has = key => Object.hasOwn(command, key);
+    const { mode } = command;
+    const fac = get(`SELECT e.id, e.rule, e.placeId, e.revision, ef.template, ef.capacity
+      FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id
+      WHERE e.id='town-bulletin'`);
+    if (!fac || fac.rule !== 1 || fac.template !== 'bulletin') throw Error('NOT_AVAILABLE');
+    site(fac.placeId);
+    if (mode === 'add') {
+      const count = get('SELECT count(*) n FROM world_bulletin_notices WHERE entityId=?', fac.id).n;
+      if (count >= fac.capacity) throw Error('CONTAINER_FULL');
+      const noticeId = randomUUID();
+      const title = has('title') ? command.title.trim() : '';
+      const body = command.body.trim();
+      run(`INSERT INTO world_bulletin_notices(noticeId, entityId, title, body, revision, createdAt, updatedAt)
+        VALUES(?,?,?,?,1,?,?)`, noticeId, fac.id, title, body, at, at);
+      run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision);
+      return { mode: 'add', noticeId, entityId: fac.id, revision: 1 };
+    }
+    if (mode === 'edit') {
+      const row = get('SELECT noticeId, title, revision FROM world_bulletin_notices WHERE noticeId=? AND entityId=?',
+        command.noticeId, fac.id);
+      if (!row) throw Error('NOT_AVAILABLE');
+      const nextTitle = has('title') ? command.title.trim() : row.title;
+      const nextBody = command.body.trim();
+      const nextRev = row.revision + 1;
+      run(`UPDATE world_bulletin_notices SET title=?, body=?, revision=?, updatedAt=?
+        WHERE noticeId=? AND entityId=? AND revision=?`,
+        nextTitle, nextBody, nextRev, at, row.noticeId, fac.id, row.revision);
+      run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision);
+      return { mode: 'edit', noticeId: row.noticeId, entityId: fac.id, revision: nextRev };
+    }
+    const row = get('SELECT noticeId FROM world_bulletin_notices WHERE noticeId=? AND entityId=?',
+      command.noticeId, fac.id);
+    if (!row) throw Error('NOT_AVAILABLE');
+    run('DELETE FROM world_bulletin_notices WHERE noticeId=? AND entityId=?', row.noticeId, fac.id);
+    run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision);
+    return { mode: 'erase', noticeId: row.noticeId, entityId: fac.id };
+  }
+
+  function removeEntity(command) {
+    const at = tick();
+    validateRemoveEntity(command);
+    const { requestId, version, entityId } = command;
+    const payload = digest(command);
+    const prior = get(`SELECT payloadDigest, receiptId, entityId, name, kind, placeId, parentId
+      FROM town_entity_removals WHERE requestId=?`, requestId);
+    if (prior) {
+      if (prior.payloadDigest !== payload) throw Error('CONFLICT');
+      site(prior.placeId);
+      return {
+        receiptId: prior.receiptId,
+        entityId: prior.entityId,
+        name: prior.name,
+        kind: prior.kind,
+        placeId: prior.placeId,
+        ...(prior.parentId && { parentId: prior.parentId }),
+      };
+    }
+    const receiptId = randomUUID(), eventId = randomUUID();
+    const detached = detachPublicEntity(db, { entityId, receiptId, at });
+    run('DELETE FROM world_sight_vias WHERE objectId=?', entityId);
+    run('DELETE FROM town_place_sight_configs WHERE objectId=?', entityId);
+    run(`INSERT INTO town_entity_removals(requestId, payloadDigest, version, receiptId, eventId, at, entityId, name, kind, placeId, parentId)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      requestId, payload, version, receiptId, eventId, at,
+      detached.entityId, detached.name, detached.kind, detached.placeId, detached.parentId);
+    publishConstruction(db, worldInstanceId, eventId);
+    return {
+      receiptId,
+      entityId: detached.entityId,
+      name: detached.name,
+      kind: detached.kind,
+      placeId: detached.placeId,
+      ...(detached.parentId && { parentId: detached.parentId }),
+    };
+  }
+
+  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName: directory.displayName, tick, member };
 }

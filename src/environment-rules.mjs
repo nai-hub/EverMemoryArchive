@@ -140,9 +140,7 @@ export function evaluatePlaceEnvironment(db, placeId, at) {
 
   const lit = !enabled
     ? staticLit
-    : sheltered
-      ? (solar.naturalLit || anyLampLit) && !blackout
-      : solar.naturalLit && !blackout;
+    : (solar.naturalLit || anyLampLit) && !blackout;
 
   let rainAudible = false;
   if (enabled && weather === 'rain') {
@@ -360,7 +358,6 @@ export function sleepLightFactor(db, placeId, start, end) {
   }
   const sortedCuts = [...cuts].sort((a, b) => a - b);
 
-  const sheltered = isPlaceSheltered(db, placeId);
   const blackout = hasTable(db, 'mat_blackouts')
     ? !!db.prepare('SELECT 1 FROM mat_blackouts WHERE place=?').get(placeId)
     : false;
@@ -374,7 +371,7 @@ export function sleepLightFactor(db, placeId, start, end) {
     if (a < events[0].at) {
       const first = events[0];
       if (first.change === 'off') {
-        const anyLampLit = sheltered && (!solar.naturalLit || !String(first.sourceId ?? '').startsWith('env:'));
+        const anyLampLit = !solar.naturalLit || !String(first.sourceId ?? '').startsWith('env:');
         return { lit: true, anyLampLit, lightLevel: solar.lightLevel };
       }
       const fromBlackout = String(first.sourceId ?? '').startsWith('env:expire:');
@@ -389,7 +386,7 @@ export function sleepLightFactor(db, placeId, start, end) {
       const fromBlackout = String(last.sourceId ?? '').startsWith('env:apply:') || blackout;
       return { lit: !fromBlackout && solar.naturalLit, anyLampLit: false, lightLevel: solar.lightLevel };
     }
-    const anyLampLit = sheltered && (!solar.naturalLit || !String(last.sourceId ?? '').startsWith('env:') || evaluatePlaceEnvironment(db, placeId, a).anyLampLit);
+    const anyLampLit = !solar.naturalLit || !String(last.sourceId ?? '').startsWith('env:') || evaluatePlaceEnvironment(db, placeId, a).anyLampLit;
     return { lit: true, anyLampLit, lightLevel: solar.lightLevel };
   };
 

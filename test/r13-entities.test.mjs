@@ -93,7 +93,7 @@ test('R13-05a · unified take/put across book/food/vessel into shelf & cupboard,
   const cupboardUI = kitchenBefore.find(i => i.id === 'cupboard');
   assert.equal(cupboardUI.occupied, 1);
   assert.equal(cupboardUI.capacity, 4);
-  assert.deepEqual(cupboardUI.contents, [{ id: 'cup-blue', defId: 'vessel.cup_blue', name: '蓝杯' }]);
+  assert.deepEqual(cupboardUI.contents, [{ id: 'cup-blue', defId: 'vessel.cup_blue', name: '蓝杯', removable: true }]);
   // Nested item must NEVER be flattened into top-level floor items
   assert.equal(kitchenBefore.some(i => i.id === 'cup-blue'), false);
 
@@ -148,7 +148,7 @@ test('R13-05a · unified take/put across book/food/vessel into shelf & cupboard,
   const afterShelfState = await f.state();
   const shelfAfter = afterShelfState.world.facilities.find(x => x.id === 'study-shelf');
   assert.equal(shelfAfter.occupied, 1);
-  assert.deepEqual(shelfAfter.contents, [{ id: 'pool', defId: 'book.tide_notes', name: '《潮池手记》' }]);
+  assert.deepEqual(shelfAfter.contents, [{ id: 'pool', defId: 'book.tide_notes', name: '《潮池手记》', removable: false, removeBlockedReason: '该物品/设施当前正在被角色使用，请稍后再试' }]);
   assert.equal(afterShelfState.world.items.some(i => i.id === 'pool'), false);
 
   // 2. Shelf full (capacity 8) -> 9th book rejected with CONTAINER_FULL
@@ -235,7 +235,7 @@ test('R13-05a · unified take/put across book/food/vessel into shelf & cupboard,
   f.db.prepare("UPDATE world_entities SET owner='pa' WHERE id='cup-blue'").run();
   const privCheckState = await f.state();
   const cupBoardPriv = privCheckState.world.items.find(i => i.id === 'cupboard');
-  assert.deepEqual(cupBoardPriv.contents, [{ id: 'bread', defId: 'food.butter_bread', name: '奶油面包' }]);
+  assert.deepEqual(cupBoardPriv.contents, [{ id: 'bread', defId: 'food.butter_bread', name: '奶油面包', removable: true }]);
 
   f.db.prepare("UPDATE world_entities SET owner='pa' WHERE id='cupboard'").run();
   const hiddenContainerState = await f.state();
@@ -329,7 +329,7 @@ test('R13-05c · item-catalog pure functions, no template CHECK constraint, brea
   // 1. Catalog coverage for all seaside.json entities & generic fallbacks
   for (const id of ['casement', 'cupboard', 'jug', 'cup-blue', 'cup-white', 'terrace-bench',
     'attic-bed-1', 'attic-bed-2', 'attic-bed-3', 'bedside-lamp', 'study-desk', 'study-shelf',
-    'kitchen-stove', 'tea-kettle', 'square-board', 'pool', 'glass', 'bread', 'rice', 'apple',
+    'kitchen-stove', 'tea-kettle', 'square-board', 'town-bulletin', 'square-lamp', 'pool', 'glass', 'bread', 'rice', 'apple',
     'water', 'plant', 'shell', 'wind']) {
     const defId = resolveDefId({ id });
     assert.ok(hasDef(defId), id);
@@ -433,7 +433,7 @@ test('R13-05d · 0.5.18 legacy DB (21 live + 14 depleted mat_items + 132 mat_act
   raw.exec('BEGIN IMMEDIATE');
   try {
     // Snapshot current entities from unified tables to reconstruct authentic 0.5.18 legacy tables
-    const ents = raw.prepare('SELECT * FROM world_entities ORDER BY rowid').all();
+    const ents = raw.prepare("SELECT * FROM world_entities WHERE id NOT IN ('town-bulletin','square-lamp') ORDER BY rowid").all();
     const conts = new Map(raw.prepare('SELECT * FROM entity_containers').all().map(r => [r.entityId, r]));
     const facs = new Map(raw.prepare('SELECT * FROM entity_fixtures').all().map(r => [r.entityId, r]));
     const cons = new Map(raw.prepare('SELECT * FROM entity_consumables').all().map(r => [r.entityId, r]));
@@ -658,7 +658,9 @@ test('R13-05d · 0.5.18 legacy DB (21 live + 14 depleted mat_items + 132 mat_act
   try {
     assert.equal(checkDb.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
     assert.equal(checkDb.prepare('PRAGMA foreign_key_check').get(), undefined);
-    assert.equal(checkDb.prepare('SELECT count(*) n FROM world_entities').get().n, 50);
+    assert.equal(checkDb.prepare('SELECT count(*) n FROM world_entities').get().n, 52);
+    assert.equal(checkDb.prepare("SELECT source FROM entity_fixtures WHERE entityId='town-bulletin'").get().source, 'built_in');
+    assert.equal(checkDb.prepare("SELECT source FROM entity_fixtures WHERE entityId='square-lamp'").get().source, 'built_in');
     assert.equal(checkDb.prepare('SELECT count(*) n FROM entity_consumables c LEFT JOIN entity_origins o ON o.entityId=c.entityId WHERE o.entityId IS NULL AND c.portions=0').get().n, 14);
     assert.equal(checkDb.prepare('SELECT count(*) n FROM world_entities WHERE placeId IS NULL AND holderId IS NULL AND parentId IS NULL').get().n, 14);
     assert.equal(checkDb.prepare('SELECT count(*) n FROM mat_activities').get().n, 132);
@@ -684,9 +686,9 @@ test('R13-05d · 0.5.18 legacy DB (21 live + 14 depleted mat_items + 132 mat_act
     clock: () => ms, authorized: () => true,
   });
   const backup = await protectTown({ folder, projectId, worldInstanceId });
-  assert.equal(backup.counts.world_entities, 50);
+  assert.equal(backup.counts.world_entities, 52);
   const verified = recoverTown({ folder, projectId, worldInstanceId, name: backup.name });
   assert.equal(verified.status, 'verified');
-  assert.equal(verified.counts.world_entities, 50);
+  assert.equal(verified.counts.world_entities, 52);
   await api.close();
 });

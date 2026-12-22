@@ -15,13 +15,14 @@ import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
 import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion} from './tool-catalog.mjs';
 import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade,applyCraftUpgrade,applyCulinaryUpgrade,applyMemoryDedupeUpgrade} from './town-upgrade.mjs';
-import {upgradeLegacyCookware} from './object-rules.mjs';
+import {upgradeLegacyCookware,ensureSquareSystemFixtures} from './object-rules.mjs';
+import {syncEnvironmentLights} from './material.mjs';
 import {isEnvironmentEnabled,ensureEnvironmentTables} from './environment-rules.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
   profile:['id','name','address','avatar'],session:['id'],message:['room','text','mention'],
-  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],connect:['fromPlaceId','toPlaceId'],'place-sight':[],book:['entityId','mode','pages'],restock:[],'growth-edit':[]};
+  budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],connect:['fromPlaceId','toPlaceId'],'place-sight':[],book:['entityId','mode','pages'],restock:[],bulletin:[],'remove-entity':['entityId'],'growth-edit':[]};
 const allowQQGroups=false;
 const seconds=t=>Math.floor(t/1000);
 const reply=(status,body)=>({status,headers:{'cache-control':'no-store, private'},body});
@@ -210,6 +211,10 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (culinaryApproval) applyCulinaryUpgrade({db,core,projectId,worldInstanceId,approval:culinaryApproval,ms:boot});
       if (memoryDedupeApproval) applyMemoryDedupeUpgrade({db,projectId,worldInstanceId,approval:memoryDedupeApproval,ms:boot});
       upgradeLegacyCookware(db);
+      if (one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_entities'")) {
+        ensureSquareSystemFixtures(db, tick());
+        if (isEnvironmentEnabled(db)) syncEnvironmentLights(db, tick());
+      }
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });
@@ -275,6 +280,20 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         WHERE token=json_extract(town_commands.result,'$.training') AND expires>?)`,[t],
       key=>run("UPDATE town_commands SET result='{}' WHERE requestId=?",key));
   }
+  function validBulletin(b) {
+    if (!['add', 'edit', 'erase'].includes(b.mode)) return false;
+    const base = ['version', 'requestId', 'mode'];
+    const okTitle = v => typeof v === 'string' && [...v].length <= 40 && v.isWellFormed() && !v.includes('\0') && !containsToolProtocol(v);
+    const okBody = v => typeof v === 'string' && v.trim().length > 0 && [...v].length <= 240 && v.isWellFormed() && !v.includes('\0') && !containsToolProtocol(v);
+    if (b.mode === 'add') {
+      return (exact(b, [...base, 'body']) || (exact(b, [...base, 'title', 'body']) && okTitle(b.title))) && okBody(b.body);
+    }
+    if (b.mode === 'edit') {
+      return (exact(b, [...base, 'noticeId', 'body']) || (exact(b, [...base, 'noticeId', 'title', 'body']) && okTitle(b.title))) &&
+        text(b.noticeId, 256) && okBody(b.body);
+    }
+    return exact(b, [...base, 'noticeId']) && text(b.noticeId, 256);
+  }
   function validGrowthEdit(b) {
     if (!['cognition','note','summary','exchange','moment','persona_identity'].includes(b.targetKind)) return false;
     if (!id(b.personaId) || !id(b.editRef)) return false;
@@ -292,7 +311,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     requireThat(viewer==='owner','FORBIDDEN');
     if (path==='growth-edit') requireThat(now()<growthEditUnlockUntil && !!growthEditNonce,'FORBIDDEN');
     requireThat(b && Object.getPrototypeOf(b)===Object.prototype && typeof b.requestId==='string' && /^[\w-]{8,64}$/.test(b.requestId) &&
-      Number.isSafeInteger(b.version) && b.version>=0 && (path==='growth-edit' ? validGrowthEdit(b) : (path==='build'||path==='place-sight'||path==='connection' && b.remove===false ||exact(b,['version','requestId',...commands[path]]) ||
+      Number.isSafeInteger(b.version) && b.version>=0 && (path==='growth-edit' ? validGrowthEdit(b) : path==='bulletin' ? validBulletin(b) : (path==='build'||path==='place-sight'||path==='connection' && b.remove===false ||exact(b,['version','requestId',...commands[path]]) ||
         path==='create' && exact(b,['version','requestId',...commands.create,'templateRef']) ||
         path==='settings' && observeOnly && (exact(b,['version','requestId','id','thinking','sharing']) ||
           exact(b,['version','requestId','id','thinking','sharing','chatModel','lifeModel'])) ||
@@ -335,6 +354,18 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         const ps=geography.configurePlaceSight(b);
         receiptId=ps.receiptId;
         result={placeId:ps.placeId,regionId:ps.regionId,...(ps.objectId && {objectId:ps.objectId}),...(Object.hasOwn(ps,'sightId') && {sightId:ps.sightId})};
+        break;
+      }
+      case 'bulletin': {
+        const res=geography.bulletin(b);
+        result=res;
+        break;
+      }
+      case 'remove-entity': {
+        requireThat(!!one('SELECT 1 FROM town_people'));
+        const rem=geography.removeEntity(b);
+        receiptId=rem.receiptId;
+        result={entityId:rem.entityId,name:rem.name,kind:rem.kind,placeId:rem.placeId,...(rem.parentId && {parentId:rem.parentId})};
         break;
       }
       case 'book': {

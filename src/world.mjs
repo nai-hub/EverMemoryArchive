@@ -457,7 +457,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     };
     if (s.actors?.length) lists.actors = s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef}));
     lists.inventory = s.inventory.map(visibleItem);
-    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, affordanceOptions, hydrated, waterUnits, stage, notes, occupants, stateObj, destinationRef, surface }) => ({
+    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, affordanceOptions, hydrated, waterUnits, stage, notes, bulletins, occupants, stateObj, destinationRef, surface }) => ({
       name, facilityRef, template, capacity, occupied, affordances,
       ...(destinationRef && { destinationRef }),
       ...(uses?.length && { uses }), ...(affordance && { affordance, affordanceRef }),
@@ -467,6 +467,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       ...(hydrated !== undefined && { hydrated, waterUnits }),
       ...(stage && { stage }),
       ...(notes?.length && { notes }),
+      ...(bulletins !== undefined && { bulletins }),
       ...(surface && { surface }),
     }));
     if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
@@ -647,6 +648,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           ...(fac.stage && { stage: fac.stage }),
           ...(fac.moisture !== undefined && { moisture: fac.moisture }),
           ...(fac.notes?.length && { notes: fac.notes }),
+          ...(fac.bulletins !== undefined && { bulletins: fac.bulletins }),
           ...(fac.surface && { surface: fac.surface }) };
         const place = ref === s.here.destinationRef ? s : exit(ref);
         if (place) return { kind:'place', name:place.name };

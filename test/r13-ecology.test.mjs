@@ -757,7 +757,7 @@ test('R13-M2 CLI · upgrade-friends.mjs --ecology preview, --stage & applyEcolog
     }, /STALE_UPGRADE/);
     if (raw.isTransaction) raw.exec('ROLLBACK');
 
-    // Apply with valid approval at 21:00 night -> terrace & beach & square become dark, bedroom stays lit (lamp on)!
+    // Apply with valid approval at 21:00 night -> terrace & beach become dark, square & bedroom stay lit (lamps on)!
     raw.exec('BEGIN IMMEDIATE');
     const applied = applyEcologyUpgrade({ db: raw, projectId, worldInstanceId, approval: cliPreview.approval, ms });
     raw.exec('COMMIT');
@@ -766,6 +766,8 @@ test('R13-M2 CLI · upgrade-friends.mjs --ecology preview, --stage & applyEcolog
     assert.equal(raw.prepare("SELECT sheltered FROM world_place_environment WHERE placeId='terrace'").get().sheltered, 0);
     assert.equal(raw.prepare("SELECT sheltered FROM world_place_environment WHERE placeId='study'").get().sheltered, 1);
     assert.equal(raw.prepare("SELECT lit FROM mat_lights WHERE place='terrace'").get().lit, 0);
+    assert.equal(raw.prepare("SELECT lit FROM mat_lights WHERE place='beach'").get().lit, 0);
+    assert.equal(raw.prepare("SELECT lit FROM mat_lights WHERE place='square'").get().lit, 1);
     assert.equal(raw.prepare("SELECT lit FROM mat_lights WHERE place='bedroom'").get().lit, 1);
     assert.equal(raw.prepare("SELECT allowSpawn FROM world_sources WHERE sourceId='seaside-beach-tide'").get().allowSpawn, 1);
     assert.equal(raw.prepare('PRAGMA foreign_key_check').get(), undefined);

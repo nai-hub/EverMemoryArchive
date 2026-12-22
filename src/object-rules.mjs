@@ -5,11 +5,16 @@ import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, evaluatePlaceEnviro
 import { evaluateCraft } from './craft-recipes.mjs';
 import { objectGrants } from './tool-catalog.mjs';
 import {
-  resolveDefId, getDef, isValidFixtureTemplate, defaultTagsFor,
+  resolveDefId, getDef, isValidFixtureTemplate, isSystemFixtureTemplate, defaultTagsFor,
 } from './item-catalog.mjs';
 
 const RULE = 1, MAX_DEPTH = 8;
 export const OCCUPIABLE_TEMPLATES = new Set(['seat', 'bed', 'desk']);
+export const SYSTEM_PROTECTED_ENTITY_IDS = new Set([
+  'town-bulletin', 'square-lamp', 'square-board',
+  'attic-bed-1', 'attic-bed-2', 'attic-bed-3', 'bedside-lamp',
+  'study-desk', 'study-shelf', 'kitchen-stove', 'tea-kettle', 'cupboard',
+]);
 const COOKWARE_TEMPLATES = new Set(['cookware', 'cookware_pan', 'cookware_pot']);
 const LEGACY_POT_NAME_RE = /茶|壶|汤|煲|炖|水锅/;
 const FACILITY_AFFORDANCES = {
@@ -444,12 +449,11 @@ export function evaluatePlantState(db, itemId, at) {
     const spans = envEnabled && hasSpans
       ? db.prepare('SELECT kind, startAt, endAt FROM world_weather_spans WHERE endAt > ? AND startAt < ?').all(t0, at)
       : [];
-    const sheltered = e.placeId ? isPlaceSheltered(db, e.placeId) : true;
     const staticLit = e.placeId && hasTable(db, 'mat_lights')
       ? Boolean(db.prepare('SELECT lit FROM mat_lights WHERE place=?').get(e.placeId)?.lit ?? 1)
       : false;
     let anyLampLit = false;
-    if (envEnabled && sheltered && e.placeId && hasTable(db, 'entity_fixtures')) {
+    if (envEnabled && e.placeId && hasTable(db, 'entity_fixtures')) {
       for (const lamp of db.prepare("SELECT e.state FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.placeId=? AND ef.template='lamp' AND e.rule=1").all(e.placeId)) {
         try {
           const parsed = lamp.state ? JSON.parse(lamp.state) : {};
@@ -501,7 +505,7 @@ export function evaluatePlantState(db, itemId, at) {
       const lit = e.placeId != null && e.holderId == null && e.parentId == null && (
         !envEnabled
           ? staticLit
-          : (sheltered ? ((solarCycle(a).naturalLit || anyLampLit) && !blackout) : (solarCycle(a).naturalLit && !blackout))
+          : ((solarCycle(a).naturalLit || anyLampLit) && !blackout)
       );
 
       if (lit && hoursAbove200 > 0) {
@@ -542,6 +546,163 @@ export function readEntityNotes(db, targetId, { includeAuthorId = false, limit =
   return rows.map(r => includeAuthorId
     ? { noteId: r.noteId, authorId: r.authorId, authorName: r.authorName, text: r.text, createdAt: r.createdAt }
     : { noteId: r.noteId, authorName: r.authorName, text: r.text, createdAt: r.createdAt });
+}
+
+export function readBulletinNotices(db, entityId, { limit = 12 } = {}) {
+  if (!hasTable(db, 'world_bulletin_notices')) return [];
+  return db.prepare(`SELECT noticeId, title, body, revision, createdAt, updatedAt
+    FROM world_bulletin_notices
+    WHERE entityId=?
+    ORDER BY createdAt ASC, rowid ASC LIMIT ?`).all(entityId, limit)
+    .map(r => ({
+      noticeId: r.noticeId,
+      title: r.title,
+      text: r.body,
+      revision: r.revision,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    }));
+}
+
+export function ensureSquareSystemFixtures(db, at = null) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  ensureEntityTables(db);
+  if (!hasTable(db, 'world_places') || !db.prepare("SELECT 1 FROM world_places WHERE id='square'").get()) {
+    return { ensured: [] };
+  }
+  const ensured = [];
+  if (!db.prepare("SELECT 1 FROM world_entities WHERE id='town-bulletin'").get()) {
+    ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+      VALUES('town-bulletin','fixture.bulletin.town','小镇公告栏',1,1,NULL,'[]','square',NULL,NULL,'{}',1)`).run());
+    ensure(db.prepare(`INSERT INTO entity_fixtures(entityId,template,capacity,affordances,source)
+      VALUES('town-bulletin','bulletin',12,'[]','built_in')`).run());
+    ensured.push('town-bulletin');
+  }
+  if (!db.prepare("SELECT 1 FROM world_entities WHERE id='square-lamp'").get()) {
+    ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
+      VALUES('square-lamp','fixture.lamp.lighthouse','灯塔长明灯',1,1,NULL,'[]','square',NULL,NULL,'{"lit":true}',1)`).run());
+    ensure(db.prepare(`INSERT INTO entity_fixtures(entityId,template,capacity,affordances,source)
+      VALUES('square-lamp','lamp',1,'[]','built_in')`).run());
+    ensured.push('square-lamp');
+  }
+  return { ensured };
+}
+
+export function checkEntityRemovable(db, entityId, { nowMs = null } = {}) {
+  if (typeof entityId !== 'string' || !entityId.trim() || !hasTable(db, 'world_entities')) {
+    return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '对象不存在或已离场' };
+  }
+  const row = db.prepare(`SELECT e.id, e.defId, e.name, e.rule, e.fixed, e.owner, e.users, e.placeId, e.holderId, e.parentId, e.revision,
+      ef.template AS facTemplate, ef.source AS facSource,
+      ec.capacity AS containerCapacity, ec.acceptTags,
+      cm.kind AS consumableKind,
+      rd.rule AS readableRule
+    FROM world_entities e
+    LEFT JOIN entity_fixtures ef ON ef.entityId=e.id
+    LEFT JOIN entity_containers ec ON ec.entityId=e.id
+    LEFT JOIN entity_consumables cm ON cm.entityId=e.id
+    LEFT JOIN entity_readables rd ON rd.entityId=e.id
+    WHERE e.id=?`).get(entityId);
+  if (!row || row.rule !== RULE || (row.placeId === null && row.holderId === null && row.parentId === null)) {
+    return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '对象不存在或已离场' };
+  }
+  if (SYSTEM_PROTECTED_ENTITY_IDS.has(row.id) || ['seed', 'built_in'].includes(row.facSource)) {
+    return { removable: false, reasonCode: 'PROTECTED_ENTITY', reason: '系统固有核心设施不可移除' };
+  }
+  if (row.owner !== null || row.users !== '[]') {
+    return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '私有对象不可移除' };
+  }
+  if (row.holderId !== null) {
+    return { removable: false, reasonCode: 'HELD_BY_ACTOR', reason: '该物品当前由角色随身携带，不可直接移除' };
+  }
+  let root = row;
+  let depth = 0;
+  while (!root.placeId && root.parentId) {
+    if (++depth > MAX_DEPTH) {
+      return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '非公开地点对象不可移除' };
+    }
+    root = db.prepare('SELECT id, rule, owner, users, placeId, holderId, parentId FROM world_entities WHERE id=?').get(root.parentId);
+    if (!root || root.rule !== RULE || root.owner !== null || root.users !== '[]' || root.holderId !== null) {
+      return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '非公开地点对象不可移除' };
+    }
+  }
+  if (!root.placeId) {
+    return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '非公开地点对象不可移除' };
+  }
+  const isPublicPlace = hasTable(db, 'town_public_places')
+    ? !!db.prepare('SELECT 1 FROM town_public_places WHERE id=?').get(root.placeId)
+    : (hasTable(db, 'world_place_meta')
+      ? !!db.prepare('SELECT 1 FROM world_places p JOIN world_place_meta m ON m.placeId=p.id WHERE p.id=? AND m.isPrivate=0 AND m.isolatedZone IS NULL').get(root.placeId)
+      : !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(root.placeId));
+  if (!isPublicPlace) {
+    return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '非公开地点对象不可移除' };
+  }
+  if (db.prepare('SELECT 1 FROM world_entities WHERE parentId=? AND rule=1 LIMIT 1').get(row.id)) {
+    return { removable: false, reasonCode: 'CONTAINER_NOT_EMPTY', reason: '请先移除容器内的物品后再删除空容器' };
+  }
+  if (hasTable(db, 'entity_occupancy') && db.prepare('SELECT 1 FROM entity_occupancy WHERE entityId=? LIMIT 1').get(row.id)) {
+    return { removable: false, reasonCode: 'TARGET_OCCUPIED', reason: '该物品/设施当前正在被角色使用，请稍后再试' };
+  }
+  const ms = nowMs ?? (hasTable(db, 'ema_store') ? (db.prepare('SELECT host_ms FROM ema_store WHERE singleton=1').get()?.host_ms ?? 0) : 0);
+  if (hasTable(db, 'entity_transient_occupancy') &&
+      db.prepare('SELECT 1 FROM entity_transient_occupancy WHERE entityId=? AND untilMs>? LIMIT 1').get(row.id, ms)) {
+    return { removable: false, reasonCode: 'TARGET_OCCUPIED', reason: '该物品/设施当前正在被角色使用，请稍后再试' };
+  }
+  if (hasTable(db, 'mat_activities') &&
+      db.prepare("SELECT 1 FROM mat_activities WHERE itemId=? AND status='active' LIMIT 1").get(row.id)) {
+    return { removable: false, reasonCode: 'TARGET_OCCUPIED', reason: '该物品/设施当前正在被角色使用，请稍后再试' };
+  }
+  const shape = shapeOfEntity(row);
+  const kind = row.facTemplate ? 'facility'
+    : shape ? shape
+    : row.readableRule === 1 ? 'book'
+    : row.consumableKind ?? 'item';
+  return { removable: true, entity: { ...row, shape, kind, rootPlaceId: root.placeId } };
+}
+
+export function detachPublicEntity(db, { entityId, receiptId, at, nowMs = null }) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  ensureEntityTables(db);
+  const check = checkEntityRemovable(db, entityId, { nowMs });
+  if (!check.removable) {
+    throw Error(check.reasonCode === 'NOT_AVAILABLE' ? 'NOT_AVAILABLE' : 'CONFLICT');
+  }
+  const ent = check.entity;
+  if (ent.shape === 'vessel') {
+    const portionRows = db.prepare('SELECT batch, ordinal, revision FROM entity_portions WHERE vesselId=? ORDER BY batch, ordinal').all(entityId);
+    for (let idx = 0; idx < portionRows.length; idx++) {
+      const unit = portionRows[idx];
+      ensure(db.prepare(`UPDATE entity_portions SET vesselId=NULL, consumedBy=?, revision=revision+1
+        WHERE batch=? AND ordinal=? AND revision=? AND vesselId=? AND consumedBy IS NULL`)
+        .run(idx === 0 ? receiptId : `${receiptId}:${idx}`, unit.batch, unit.ordinal, unit.revision, entityId));
+    }
+  }
+  if (hasTable(db, 'entity_consumables')) {
+    db.prepare('UPDATE entity_consumables SET portions=0 WHERE entityId=? AND portions>0').run(entityId);
+  }
+  if (hasTable(db, 'entity_transient_occupancy')) {
+    db.prepare('DELETE FROM entity_transient_occupancy WHERE entityId=?').run(entityId);
+  }
+  if (hasTable(db, 'mat_activities')) {
+    db.prepare(`UPDATE mat_activities SET status='cancelled', stage='cancelled', reasonCode='REMOVED',
+        due=NULL, lease=NULL, untilMs=0, revision=revision+1
+      WHERE itemId=? AND action='read' AND status='paused'`).run(entityId);
+  }
+  ensure(db.prepare(`UPDATE world_entities SET fixed=0, placeId=NULL, holderId=NULL, parentId=NULL, revision=revision+1
+    WHERE id=? AND revision=? AND rule=1`).run(entityId, ent.revision));
+  if (ent.parentId) {
+    ensure(db.prepare('UPDATE world_entities SET revision=revision+1 WHERE id=? AND rule=1').run(ent.parentId));
+  }
+  return {
+    entityId: ent.id,
+    name: ent.name,
+    kind: ent.kind,
+    placeId: ent.rootPlaceId,
+    directPlaceId: ent.placeId,
+    parentId: ent.parentId,
+    beforeRevision: ent.revision,
+    afterRevision: ent.revision + 1,
+  };
 }
 
 export function ensureEntityTables(db) {
@@ -691,7 +852,7 @@ export function seedFacilities(db, facilities = [], idempotent = false, limit = 
   if (!Array.isArray(facilities)) throw Error('INVALID_OBJECT_RULE');
   for (const f of facilities) {
     valid(f && typeof f === 'object' && id(f.id) && typeof f.name === 'string' && !!f.name.trim() && f.name.length <= 64 &&
-      isValidFixtureTemplate(f.template) && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(f.placeId));
+      isSystemFixtureTemplate(f.template) && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(f.placeId));
     const capacity = f.capacity ?? 1;
     valid(Number.isSafeInteger(capacity) && capacity >= 1 && capacity <= 16);
     const affordances = f.affordances ?? defaultAffordances(f.template);
@@ -995,6 +1156,7 @@ export function publicFacilities(db) {
       const isContainer = r.containerCapacity != null && !(r.containerCapacity === 0 && r.acceptTags === '[]');
       const proj = isContainer ? containerProjection(db, r.id) : null;
       const notes = r.template === 'noteboard' ? readEntityNotes(db, r.id, { limit: r.capacity }) : null;
+      const bulletins = r.template === 'bulletin' ? readBulletinNotices(db, r.id, { limit: r.capacity }) : null;
       const plantEval = r.hydrated !== null ? evaluatePlantState(db, r.id, atTick ?? r.lastEvaluatedAt ?? r.lastWateredAt ?? 0) : null;
       const affordances = JSON.parse(r.affordances);
       if (plantEval?.stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
@@ -1006,13 +1168,14 @@ export function publicFacilities(db) {
         kind: 'facility',
         template: r.template,
         capacity: r.capacity,
-        occupied: notes ? notes.length : proj ? proj.occupied : r.occCount,
+        occupied: bulletins ? bulletins.length : notes ? notes.length : proj ? proj.occupied : r.occCount,
         affordances,
         state: r.state ? JSON.parse(r.state) : {},
         occupants: occByFac.get(r.id) ?? [],
         texture: !!r.texture,
         ...(proj && { contents: proj.contents }),
         ...(notes && { notes }),
+        ...(bulletins && { bulletins, readOnlyForActors: true }),
         ...(plantEval && { hydrated: plantEval.hydrated, waterUnits: plantEval.waterUnits, stage: plantEval.stage, moisture: plantEval.moisture }),
       };
     });
@@ -1250,7 +1413,9 @@ export function objectRules(db, clock, body, limit) {
         const facPermitted = permitted(o, who);
         const isShelf = o.facTemplate === 'shelf';
         const isNoteboard = o.facTemplate === 'noteboard';
+        const isBulletin = o.facTemplate === 'bulletin';
         const boardNotes = isNoteboard ? readEntityNotes(db, o.id, { limit: o.facCapacity }).map(({ authorName, text, createdAt }) => ({ authorName, text, createdAt })) : null;
+        const bulletins = (isBulletin && s.actor.place === 'square' && s.lit === true) ? readBulletinNotices(db, o.id, { limit: o.facCapacity }).map(({ title, text, updatedAt }) => ({ title, text, updatedAt })) : null;
         const shelfNotes = isShelf && hasTable(db, 'world_notes')
           ? (hasTable(db, 'social_actors')
             ? db.prepare(`SELECT e.name AS book, coalesce(d.displayName, n.authorId) AS authorName, n.text, n.createdAt
@@ -1263,9 +1428,11 @@ export function objectRules(db, clock, body, limit) {
                 WHERE n.targetType='entity' AND e.parentId=?
                 ORDER BY n.createdAt ASC, n.rowid ASC LIMIT 16`).all(o.id))
           : null;
-        const occupied = isNoteboard
-          ? boardNotes.length
-          : isShelf ? slots(o.id) : get('SELECT count(*) n FROM entity_occupancy WHERE entityId=?', o.id).n;
+        const occupied = bulletins
+          ? bulletins.length
+          : isNoteboard
+            ? boardNotes.length
+            : isShelf ? slots(o.id) : get('SELECT count(*) n FROM entity_occupancy WHERE entityId=?', o.id).n;
         const selfSeated = anySeated === o.id;
         const affordances = JSON.parse(o.facAffordances);
         const parsedState = o.state ? JSON.parse(o.state) : {};
@@ -1273,7 +1440,7 @@ export function objectRules(db, clock, body, limit) {
         const uses = [];
         let affordance, affordanceRef, affordanceOptions, hydrated, waterUnits, stage, moisture, destinationRef;
         const occupants = [];
-        if (!isShelf && !isNoteboard) {
+        if (!isShelf && !isNoteboard && !isBulletin) {
           for (const occ of db.prepare('SELECT personaId FROM entity_occupancy WHERE entityId=? ORDER BY since,personaId').all(o.id)) {
             const peer = peerById.get(occ.personaId);
             if (peer) {
@@ -1310,9 +1477,12 @@ export function objectRules(db, clock, body, limit) {
           }
         } else if (facPermitted && o.facTemplate === 'lamp' && grants?.has('use')) {
           const isLit = parsedState.lit !== false;
-          uses.push('use');
-          affordance = isLit ? 'switch_off' : 'switch_on';
-          affordanceRef = s.ref(affordance, facilityRef);
+          const nextAff = isLit ? 'switch_off' : 'switch_on';
+          if (affordances.includes(nextAff)) {
+            uses.push('use');
+            affordance = nextAff;
+            affordanceRef = s.ref(nextAff, facilityRef);
+          }
         } else if (facPermitted && grants?.has('use') && s.viewer.ecologyV6 && COOKWARE_TEMPLATES.has(o.facTemplate) && affordances.length) {
           const maxCraftInputs = s.viewer.culinaryV7 ? 5 : 3;
           uses.push('use');
@@ -1362,6 +1532,7 @@ export function objectRules(db, clock, body, limit) {
           ...(stage && { stage }),
           ...(moisture !== undefined && { moisture }),
           ...(facNotes && { notes: facNotes }),
+          ...(bulletins !== null && { bulletins }),
           ...(surfaceState !== 'dry' && { surface: surfaceState }),
         });
         continue;
@@ -1552,6 +1723,7 @@ export function objectRules(db, clock, body, limit) {
           if (book.readableTotal == null) return { rejected: 'INCOMPATIBLE' };
           return { object: true, kind: 'leave_note', fac, book, text: args.text.trim() };
         }
+        if (fac.template === 'bulletin') return { rejected: 'INCOMPATIBLE' };
         if (args.text !== undefined) return { rejected: 'INVALID_ARGUMENT' };
         if (OCCUPIABLE_TEMPLATES.has(fac.template)) {
           if (inputs.length > 1 || (inputs.length === 1 && inputs[0] !== fac.facilityRef)) return { rejected: 'INCOMPATIBLE' };

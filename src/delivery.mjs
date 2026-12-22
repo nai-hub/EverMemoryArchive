@@ -10,6 +10,10 @@ function construction(db,world,eventId) {
     b=db.prepare(`SELECT requestId,payloadDigest,version,receiptId,at FROM town_place_connections JOIN ema_store
       WHERE singleton=1 AND world_instance_id=? AND eventId=?`).get(world,eventId);
   }
+  if (!b && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_entity_removals'").get()) {
+    b=db.prepare(`SELECT requestId,payloadDigest,version,receiptId,at FROM town_entity_removals JOIN ema_store
+      WHERE singleton=1 AND world_instance_id=? AND eventId=?`).get(world,eventId);
+  }
   if (!b) throw Error('INVALID_MANAGEMENT_SOURCE');
   return {...b,root:digest(['I11',world,b.requestId,b.version,b.payloadDigest])};
 }

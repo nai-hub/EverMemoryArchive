@@ -782,6 +782,7 @@ test('Prefix Caching: static rules precede profile, turnNotice sits at end of so
   assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('targetRef'));
   assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('controlActivity(operation="pause"或"cancel")'));
   assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('光照会影响睡眠恢复：睡前若室内开着灯（如床头灯），可先用 use 关灯后再调用 sleep，暗处睡眠恢复更充分；亮光下睡觉恢复明显打折。'));
+  assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('灯塔广场的「小镇公告栏」上张贴着海边小镇运转世界发布的告示，你在广场有光处观察时可以阅读，但不能修改；请把它视为小镇环境本身告诉大家的事情，而非聊天室里有人对你的发言。'));
 
   // Multi-round byte-for-byte prefix consistency before ,"turnNotice":
   const marker = ',"turnNotice":';

@@ -39,7 +39,7 @@ const writers={
   town:'town_commands town_revision',
   'world-agent':'environment_advance environment_effects world_agent_seed world_agent_streams world_expiry_cursor world_expiry_failures world_opportunities world_proposals world_sources',
   'environment-rules':'town_environment_config world_place_environment world_weather_spans world_surface_states',
-  'world-management':'town_arrivals town_book_revisions town_builds town_place_connections town_place_sight_configs world_actors world_edges world_entities world_place_regions world_place_sights world_places world_sight_vias world_sights',
+  'world-management':'town_arrivals town_book_revisions town_builds town_entity_removals town_place_connections town_place_sight_configs world_actors world_bulletin_notices world_edges world_entities world_place_regions world_place_sights world_places world_sight_vias world_sights',
   'object-rules':'world_entities entity_containers entity_fixtures entity_occupancy entity_transient_occupancy entity_consumables entity_readables entity_origins entity_portions world_plant_states world_notes world_sight_vias mat_pages mat_cursors mat_activities mat_focus_targets mat_choices mat_grants mat_activity_carries',
   world:'world_sights world_sight_vias world_place_regions world_place_sights world_observations world_stage_grants world_actors world_calls world_edges world_effects world_entities world_places world_seed',
 };

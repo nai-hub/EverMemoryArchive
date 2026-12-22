@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.6';
+const APP_VERSION = '0.6.7';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -58,7 +58,7 @@ const labels = {
   running:'处理中', no_proposal:'本次未回复', cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
   place:'地点', facility:'公共设施', house:'住宅', book:'书籍', food:'食物', water:'饮水', ingredient:'烹饪食材', item:'物品',
   panel:'开合装置', storage:'收纳容器', vessel:'盛水容器', solid:'物品',
-  seat:'座位设施', planter:'植物盆栽', bed:'床铺', lamp:'灯具', desk:'书桌', cookware:'厨具', cookware_pan:'炒锅 / 煎烤灶台', cookware_pot:'水锅 / 煮茶壶', shelf:'书架', noteboard:'留言板',
+  seat:'座位设施', planter:'植物盆栽', bed:'床铺', lamp:'灯具', desk:'书桌', cookware:'厨具', cookware_pan:'炒锅 / 煎烤灶台', cookware_pot:'水锅 / 煮茶壶', shelf:'书架', noteboard:'留言板', bulletin:'世界公告栏',
   reserved:'已预留', settled:'已结算', unknown:'待核对', accepted:'已受理', confirmed:'已确认', sleep:'睡眠', rest:'休息', metered:'已计量', expired:'已过期', checking:'检测中', needs_attention:'需人工核对', delivery_unknown:'投递结果未知', sending:'发送中', coalesced:'已合并',
   delivered:'已送达', refused:'已拒绝', rejected:'已拒绝', failed:'失败', pending:'待处理', queued:'已排队',
   sent:'已发送', received:'已接收', silent:'本次未回复', replied:'已回复', posted:'已发布', published:'已发布',
@@ -196,7 +196,7 @@ function restoreRecovery(state) {
     const navigation = performance.getEntriesByType('navigation')[0]?.type;
     if (raw.length <= 512 && ['reload','back_forward'].includes(navigation)) {
       const saved = JSON.parse(raw);
-      if (saved && Object.keys(saved).length === 6 && ['build','restock','book','connect','place-sight'].includes(saved.kind) &&
+      if (saved && Object.keys(saved).length === 6 && ['build','restock','book','connect','place-sight','bulletin','remove-entity'].includes(saved.kind) &&
           typeof saved.requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved.requestId) &&
           hex64(saved.digest) && Number.isSafeInteger(saved.version) && saved.version >= 0 && currentRecovery(saved,state)) return saved;
     }
@@ -505,6 +505,7 @@ function mount(state, signal) {
       if (modal.id === 'book-revise' && !modal.reviseLoaded) $('confirm-revise-book').disabled = true;
       if (modal.id === 'place-connect') syncConnectModalState(blocked);
       if (modal.id === 'sight-config') syncSightConfigState(blocked);
+      if (modal.id === 'bulletin-form') syncBulletinFormState(blocked);
       $('identifier').readOnly = Boolean(modal.edit || modal.training);
       for (const b of $('cards').querySelectorAll('button')) b.disabled = Boolean(pendingFile || modal.training);
       if (modal.training && modal.corpus !== $('corpus').value.trim()) {
@@ -543,7 +544,7 @@ function mount(state, signal) {
   }
   async function write(path, fields, draft, done) {
     if (writing || offline || signal.aborted || stale(draft)) return;
-    const worldCommand = ['build','restock','book','connect','place-sight'].includes(path);
+    const worldCommand = ['build','restock','book','connect','place-sight','bulletin','remove-entity'].includes(path);
     if (worldCommand && pendingWorld) return;
     let pending;
     epoch++;
@@ -603,7 +604,8 @@ function mount(state, signal) {
         offline = true;
         getting = false;
       }
-      const message = reload && !e.conflict ? '操作结果未知，请核对状态，避免重复提交。' : failure(e);
+      const message = reload && !e.conflict ? '操作结果未知，请核对状态，避免重复提交。'
+        : (e.code === 'CONTAINER_FULL' && modal?.id === 'bulletin-form' ? '小镇公告栏已满（最多 12 条），请先擦除旧公告再发布。' : failure(e));
       if (path === 'connection' || path === 'channel') {
         stopLogin();
         if (e.code === 'CHANNEL_PASSWORD') {
@@ -1498,6 +1500,9 @@ function mount(state, signal) {
       if (Number.isSafeInteger(item.waterUnits)) parts.push(`水量 ${item.waterUnits} 份`);
     } else if (item.template === 'planter' && typeof item.stage === 'string' && Object.hasOwn(plantStages, item.stage)) {
       parts.push(plantStages[item.stage]);
+    } else if (item.template === 'bulletin') {
+      const count = Number.isSafeInteger(item.occupied) ? item.occupied : (Array.isArray(item.bulletins) ? item.bulletins.length : 0);
+      parts.push(Number.isSafeInteger(item.capacity) ? `公告 ${count}/${item.capacity}` : `公告 ${count} 条`);
     } else if (item.template === 'noteboard') {
       const count = Number.isSafeInteger(item.occupied) ? item.occupied : (Array.isArray(item.notes) ? item.notes.length : 0);
       parts.push(Number.isSafeInteger(item.capacity) ? `留言 ${count}/${item.capacity}` : `留言 ${count} 条`);
@@ -1542,6 +1547,34 @@ function mount(state, signal) {
         node('strong', 'note-author', author),
         node('small', 'note-time', when)),
       node('p', 'note-text', body));
+  }
+  function bulletinPreview(bulletins) {
+    if (!Array.isArray(bulletins) || !bulletins.length) return '';
+    const items = bulletins.slice(0, 2).map(entry => {
+      const title = typeof entry?.title === 'string' && entry.title.trim() ? `【${entry.title.trim()}】` : '';
+      const raw = typeof entry?.text === 'string' ? entry.text.replace(/\s+/g, ' ').trim() : '';
+      const snippet = raw.length > 18 ? `${raw.slice(0, 18)}…` : raw;
+      return `${title}${snippet}`;
+    }).filter(Boolean);
+    return items.length ? `预览：${items.join('；')}` : '';
+  }
+  function bulletinCard(entry) {
+    const title = typeof entry?.title === 'string' && entry.title.trim() ? entry.title.trim() : '';
+    const at = Number.isFinite(entry?.updatedAt) ? entry.updatedAt : entry?.createdAt;
+    const edited = Number.isFinite(entry?.updatedAt) && Number.isFinite(entry?.createdAt) && entry.updatedAt > entry.createdAt;
+    const when = Number.isFinite(at) ? `${stamp(at)}${edited ? ' · 已修改' : ''}` : '未知时间';
+    const body = typeof entry?.text === 'string' ? entry.text : '';
+    const editBtn = button('修改', () => openBulletinModal(entry), 'outline bulletin-edit-btn');
+    editBtn.dataset.bulletinEdit = entry.noticeId;
+    const eraseBtn = button('擦除', () => openBulletinEraseConfirm(entry), 'outline danger bulletin-erase-btn');
+    eraseBtn.dataset.bulletinErase = entry.noticeId;
+    const head = node('div', 'bulletin-head',
+      ...(title ? [node('strong', 'bulletin-title', title)] : []),
+      node('small', 'bulletin-time', when));
+    return node('div', 'bulletin-card',
+      head,
+      node('p', 'bulletin-text', body),
+      node('div', 'bulletin-actions', editBtn, eraseBtn));
   }
   const planStatusClasses = new Set(['active','wish','intention','scheduled','completed','blocked','cancelled','canceled','expired']);
   function planRecord(e) {
@@ -1607,10 +1640,15 @@ function mount(state, signal) {
         const shelterText = typeof site.sheltered === 'boolean' ? (site.sheltered ? '室内避雨' : '户外露天') : null;
         const content = [rName, site.region, lightText, shelterText, sightText, ...actors.filter(a => a.placeId === site.id).map(actorSummary),
           ...items.filter(i => i.placeId === site.id).map(i => {
-            const stateText = itemState(i);
+            const isBulletin = i.template === 'bulletin' || Array.isArray(i.bulletins);
+            const stateText = isBulletin
+              ? `公告 ${Number.isSafeInteger(i.occupied) ? i.occupied : (Array.isArray(i.bulletins) ? i.bulletins.length : 0)}/${i.capacity ?? 12} 条`
+              : itemState(i);
             const bookMeta = booksById.get(i.id);
             const bookText = bookMeta && Number.isSafeInteger(bookMeta.pagesCount) ? `${bookMeta.pagesCount} 页` : '';
-            const extra = (i.template === 'noteboard' || Array.isArray(i.notes)) ? notePreview(i.notes) : '';
+            const extra = isBulletin
+              ? bulletinPreview(i.bulletins)
+              : (i.template === 'noteboard' || Array.isArray(i.notes)) ? notePreview(i.notes) : '';
             const summary = [bookText, stateText, extra].filter(Boolean).join(' · ');
             return summary ? `${i.name}（${summary}）` : i.name;
           })].filter(Boolean);
@@ -1651,6 +1689,9 @@ function mount(state, signal) {
       const visitors = actors.filter(a => a.placeId === spot).map(a => node('div','inline record',avatar(person(a.id)),
         node('div','',name(a.id),node('small','',actorActivityDetail(a)),node('small','activity-progress',activityProgress(a)))));
       const renderedBookIds = new Set();
+      const isProtectedSystem = entry => entry?.template === 'bulletin' ||
+        ['town-bulletin', 'square-lamp', 'square-board'].includes(entry?.id) ||
+        entry?.removeBlockedReason === '系统固有核心设施不可移除';
       const makeReviseBtn = book => {
         const b = button('续写/修订', () => openBookRevision(book), 'outline revise-book-btn');
         b.dataset.reviseBook = book.id;
@@ -1661,6 +1702,13 @@ function mount(state, signal) {
         b.dataset.panelSight = panelItem.id;
         return b;
       };
+      const makeRemoveBtn = entry => {
+        const b = button('移除', () => openRemoveEntityConfirm(entry, p), 'outline danger remove-entity-btn');
+        b.dataset.removeEntity = entry.id;
+        return b;
+      };
+      const makeRemoveBlockedNote = entry => (!entry || entry.removable !== false || isProtectedSystem(entry) || !entry.removeBlockedReason)
+        ? null : node('small', 'remove-blocked-hint', entry.removeBlockedReason);
       const objects = items.filter(i => i.placeId === spot).map(i => {
         const kindLabel = i.template && Object.hasOwn(labels,i.template)
           ? label(i.template)
@@ -1671,53 +1719,90 @@ function mount(state, signal) {
         const headSummary = [kindLabel, bookMeta?.pagesCount ? `${bookMeta.pagesCount} 页 · 修订 v${bookMeta.contentRevision ?? 1}` : '', itemState(i), panelSightMissing ? '暂未绑定窗外景观' : ''].filter(Boolean).join(' · ');
         const headMain = node('div', 'item-head-main', tile(i), node('span', 'item-name', i.name), node('small', '', headSummary));
         const head = node('div', 'inline item-head', headMain);
+        const blockedNote = makeRemoveBlockedNote(i);
+        if (i.template === 'bulletin' || Array.isArray(i.bulletins)) {
+          const bulletins = Array.isArray(i.bulletins) ? i.bulletins : [];
+          const count = Number.isSafeInteger(i.occupied) ? i.occupied : bulletins.length;
+          const cap = Number.isSafeInteger(i.capacity) ? i.capacity : 12;
+          headMain.append(node('span', 'bulletin-readonly-badge', '世界公告 · 角色只读'));
+          const addBtn = button('发布公告', () => openBulletinModal(null, i), 'outline bulletin-add-btn');
+          addBtn.dataset.bulletinAdd = 'true';
+          addBtn.disabled = count >= cap;
+          head.append(addBtn);
+          const listBox = node('div', 'bulletin-list',
+            ...(bulletins.length ? bulletins.map(bulletinCard) : [node('p', 'bulletin-empty', '暂无世界公告')]));
+          return node('div', 'record bulletin-record', head, listBox);
+        }
         if (i.template === 'noteboard' || Array.isArray(i.notes)) {
+          if (i.removable === true) head.append(makeRemoveBtn(i));
           const notes = Array.isArray(i.notes) ? i.notes : [];
           const notesBox = node('div', 'noteboard-notes',
             ...(notes.length ? notes.map(noteCard) : [node('p', 'noteboard-empty', '暂无留言')]));
-          return node('div', 'record noteboard-record', head, notesBox);
+          return node('div', 'record noteboard-record', head, ...(blockedNote ? [blockedNote] : []), notesBox);
         }
         if (i.kind === 'book' || bookMeta) {
           const bookInfo = bookMeta || { id: i.id, name: i.name, pagesCount: null, contentRevision: 1 };
           renderedBookIds.add(bookInfo.id);
-          head.append(makeReviseBtn(bookInfo));
-          return node('div', 'record book-record', head);
+          const actions = node('div', 'item-actions', makeReviseBtn(bookInfo));
+          if (i.removable === true) actions.append(makeRemoveBtn(i));
+          head.append(actions);
+          return node('div', 'record book-record', head, ...(blockedNote ? [blockedNote] : []));
         }
-        const containedBooks = [];
-        const seenInContainer = new Set();
-        if (Array.isArray(i.contents)) {
-          for (const c of i.contents) {
-            const bm = c?.id ? booksById.get(c.id) : null;
-            if (bm && !seenInContainer.has(bm.id)) {
-              seenInContainer.add(bm.id);
-              containedBooks.push(bm);
+        const isContainer = Array.isArray(i.contents) || worldBooks.some(bm => bm.parentId === i.id);
+        if (isContainer) {
+          if (i.removable === true) head.append(makeRemoveBtn(i));
+          const box = node('div', 'container-books');
+          const seenInContainer = new Set();
+          if (Array.isArray(i.contents)) {
+            for (const c of i.contents) {
+              if (!c?.id) continue;
+              seenInContainer.add(c.id);
+              const bm = booksById.get(c.id);
+              const childBlocked = makeRemoveBlockedNote(c);
+              if (bm) {
+                renderedBookIds.add(bm.id);
+                const actions = node('div', 'item-actions', makeReviseBtn(bm));
+                if (c.removable === true) actions.append(makeRemoveBtn(c));
+                box.append(node('div', 'container-book-row',
+                  node('div', 'container-book-info',
+                    node('span', 'container-book-title', bm.name),
+                    node('small', 'container-book-meta', `共 ${bm.pagesCount ?? '?'} 页 · 修订 v${bm.contentRevision ?? 1}`),
+                    ...(childBlocked ? [childBlocked] : [])),
+                  actions));
+              } else {
+                const row = node('div', 'container-item-row',
+                  node('div', 'container-book-info',
+                    node('span', 'container-book-title', c.name || c.id),
+                    node('small', 'container-book-meta', c.removeBlockedReason && !isProtectedSystem(c) && c.removable === false ? c.removeBlockedReason : '容器内物品')));
+                if (c.removable === true) row.append(makeRemoveBtn(c));
+                box.append(row);
+              }
             }
           }
-        }
-        for (const bm of worldBooks) {
-          if (bm.parentId === i.id && !seenInContainer.has(bm.id)) {
-            seenInContainer.add(bm.id);
-            containedBooks.push(bm);
+          for (const bm of worldBooks) {
+            if (bm.parentId === i.id && !seenInContainer.has(bm.id)) {
+              seenInContainer.add(bm.id);
+              renderedBookIds.add(bm.id);
+              box.append(node('div', 'container-book-row',
+                node('div', 'container-book-info',
+                  node('span', 'container-book-title', bm.name),
+                  node('small', 'container-book-meta', `共 ${bm.pagesCount ?? '?'} 页 · 修订 v${bm.contentRevision ?? 1}`)),
+                makeReviseBtn(bm)));
+            }
           }
-        }
-        if (containedBooks.length) {
-          const box = node('div', 'container-books');
-          for (const bm of containedBooks) {
-            renderedBookIds.add(bm.id);
-            box.append(node('div', 'container-book-row',
-              node('div', 'container-book-info',
-                node('span', 'container-book-title', bm.name),
-                node('small', 'container-book-meta', `共 ${bm.pagesCount ?? '?'} 页 · 修订 v${bm.contentRevision ?? 1}`)),
-              makeReviseBtn(bm)));
+          if (box.children.length || blockedNote) {
+            return node('div', 'record container-record', head, ...(blockedNote ? [blockedNote] : []), ...(box.children.length ? [box] : []));
           }
-          return node('div', 'record container-record', head, box);
+          return node('div', 'record container-record', head);
         }
         if (isPanel && i.transparent !== false) {
-          head.append(makeSightBtn(i));
-          return node('div', 'record panel-record', head);
+          const actions = node('div', 'item-actions', makeSightBtn(i));
+          if (i.removable === true) actions.append(makeRemoveBtn(i));
+          head.append(actions);
+          return node('div', 'record panel-record', head, ...(blockedNote ? [blockedNote] : []));
         }
-        return node('div', 'inline record', tile(i), node('span', 'item-name', i.name),
-          node('small', '', [kindLabel, itemState(i)].filter(Boolean).join(' · ')));
+        if (i.removable === true) head.append(makeRemoveBtn(i));
+        return node('div', 'record', head, ...(blockedNote ? [blockedNote] : []));
       });
       for (const bm of worldBooks) {
         if (bm.placeId === spot && !renderedBookIds.has(bm.id)) {
@@ -1747,7 +1832,7 @@ function mount(state, signal) {
   }
   function validWorldResult(data,pending,version) {
     if (typeof data.receiptId !== 'string' || !data.receiptId || !Number.isSafeInteger(version) || version > data.version) return false;
-    if (['build','book','connect','place-sight'].includes(pending.kind)) return version > pending.version;
+    if (['build','book','connect','place-sight','bulletin','remove-entity'].includes(pending.kind)) return version > pending.version;
     const {food,water} = data.restocked || {};
     return Number.isSafeInteger(food) && food >= 0 && food <= 72 && Number.isSafeInteger(water) && water >= 0 && water <= 96 &&
       (version > pending.version || version === pending.version && food === 0 && water === 0);
@@ -1770,7 +1855,7 @@ function mount(state, signal) {
   });
   function recoverWorld() {
     const supply = pendingWorld.kind === 'restock';
-    const operationMap = { restock: '补给', book: '书籍修订', connect: '连通道路', 'place-sight': '视野与区域设置', build: '建设' };
+    const operationMap = { restock: '补给', book: '书籍修订', connect: '连通道路', 'place-sight': '视野与区域设置', bulletin: '公告编辑', 'remove-entity': '移除物品', build: '建设' };
     const operation = operationMap[pendingWorld.kind] || '建设';
     const abandonText = supply ? '放弃核对，查看库存' : pendingWorld.kind === 'build' ? '放弃核对，另建新项目' : '放弃核对，返回世界';
     if (supply) text('restock-result','补给结果未知，请核对原回执。');
@@ -1806,6 +1891,8 @@ function mount(state, signal) {
         book: '已核对原回执，书籍修订已提交。',
         connect: '已核对原回执，道路已连通。',
         'place-sight': '已核对原回执，视野与区域设置已保存。',
+        bulletin: '已核对原回执，世界公告已更新。',
+        'remove-entity': '已核对原回执，物品已移除。',
         build: '已核对原回执，建设已提交。',
       };
       toast(toastMap[pending.kind] || '已核对原回执，建设已提交。');
@@ -2047,7 +2134,7 @@ function mount(state, signal) {
   }
 
   function renderFixtureGrid() {
-    const templates = (state.world.templates || []).filter(t => t.id !== 'vessel');
+    const templates = (state.world.templates || []).filter(t => t.id !== 'vessel' && t.id !== 'bulletin');
     const entries = [
       ...templates.map(t => ({
         id: t.id,
@@ -2638,6 +2725,98 @@ function mount(state, signal) {
     modal.sightId = $('sight-select').value;
     problem('');
   });
+  function syncBulletinCounts() {
+    const titleLen = [...$('bulletin-title').value].length;
+    const bodyLen = [...$('bulletin-body').value].length;
+    text('bulletin-title-count', `${titleLen} / 40`);
+    text('bulletin-body-count', `${bodyLen} / 240`);
+    $('bulletin-title-count').classList.toggle('warn', titleLen > 40);
+    $('bulletin-body-count').classList.toggle('warn', bodyLen > 240);
+  }
+  function syncBulletinFormState(blocked) {
+    if (!modal || modal.id !== 'bulletin-form') return;
+    syncBulletinCounts();
+    const titleLen = [...$('bulletin-title').value].length;
+    const bodyRaw = $('bulletin-body').value;
+    const bodyLen = [...bodyRaw].length;
+    const invalid = !bodyRaw.trim() || titleLen > 40 || bodyLen > 240;
+    $('confirm-bulletin').disabled = Boolean(blocked || invalid);
+  }
+  function openBulletinModal(entry = null) {
+    if (pendingWorld) return recoverWorld();
+    const isEdit = Boolean(entry?.noticeId);
+    openSheet('bulletin-form', isEdit ? '修改世界公告' : '发布世界公告', {
+      bulletinMode: isEdit ? 'edit' : 'add',
+      noticeId: entry?.noticeId || '',
+    });
+    text('bulletin-form-meta', '灯塔广场 · 小镇公告栏（角色来到灯塔广场且有光照时可查看，但不可改写；最多 12 条）');
+    $('bulletin-title').value = entry?.title || '';
+    $('bulletin-body').value = entry?.text || '';
+    text('confirm-bulletin', isEdit ? '保存修改' : '发布公告');
+    controls();
+    $('bulletin-body').focus();
+  }
+  on('bulletin-title', 'keydown', event => {
+    if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229)) event.preventDefault();
+  });
+  for (const id of ['bulletin-title', 'bulletin-body']) {
+    on(id, 'input', () => {
+      if (modal?.id !== 'bulletin-form') return;
+      problem('');
+      controls();
+    });
+  }
+  click('cancel-bulletin', closeSheet);
+  submit('bulletin-form', () => {
+    if (pendingWorld || modal?.id !== 'bulletin-form') return;
+    const title = $('bulletin-title').value.trim();
+    const body = $('bulletin-body').value.trim();
+    if ([...title].length > 40) return problem('公告标题最多 40 字。');
+    if (!body || [...$('bulletin-body').value].length > 240) return problem('请填写 1–240 字的公告正文。');
+    const isEdit = modal.bulletinMode === 'edit';
+    const payload = isEdit
+      ? { mode: 'edit', noticeId: modal.noticeId, title, body }
+      : { mode: 'add', title, body };
+    write('bulletin', payload, modal, () => {
+      closeSheet();
+      toast(isEdit ? '已修改世界公告' : '已发布世界公告');
+    });
+  });
+
+  function openBulletinEraseConfirm(entry) {
+    if (pendingWorld) return recoverWorld();
+    openSheet('bulletin-erase-confirm', '确认擦除世界公告', { noticeId: entry.noticeId });
+    const titlePart = entry?.title?.trim() ? `【${entry.title.trim()}】` : '';
+    text('bulletin-erase-desc', `确定从灯塔广场「小镇公告栏」擦除这条世界公告吗？该操作不可撤销。\n\n${titlePart}${entry?.text || ''}`);
+  }
+  click('cancel-bulletin-erase', closeSheet);
+  submit('bulletin-erase-confirm', () => {
+    if (pendingWorld || modal?.id !== 'bulletin-erase-confirm') return;
+    write('bulletin', { mode: 'erase', noticeId: modal.noticeId }, modal, () => {
+      closeSheet();
+      toast('已擦除世界公告');
+    });
+  });
+
+  function openRemoveEntityConfirm(entry, site) {
+    if (pendingWorld) return recoverWorld();
+    openSheet('remove-entity-confirm', '确认移除物品/设施', {
+      entityId: entry.id,
+      entityName: entry.name || entry.id,
+      placeId: site?.id || '',
+    });
+    text('remove-entity-desc', `将从当前地点永久移除「${entry.name || entry.id}」，该操作不可撤销。`);
+  }
+  click('cancel-remove-entity', closeSheet);
+  submit('remove-entity-confirm', () => {
+    if (pendingWorld || modal?.id !== 'remove-entity-confirm') return;
+    const entityName = modal.entityName;
+    write('remove-entity', { entityId: modal.entityId }, modal, () => {
+      closeSheet();
+      toast(`已移除「${entityName}」`);
+    });
+  });
+
   submit('sight-config', () => {
     if (pendingWorld || modal?.id !== 'sight-config') return;
     const site = place(modal.placeId);

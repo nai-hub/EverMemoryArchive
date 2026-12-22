@@ -485,8 +485,8 @@ test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integri
     // Existing terrace-bench was NOT overwritten, occupancy preserved!
     assert.equal(dbCheck.prepare("SELECT name FROM world_entities WHERE id='terrace-bench'").get().name, '自定义露台长椅');
     assert.equal(dbCheck.prepare("SELECT receiptId FROM entity_occupancy WHERE entityId='terrace-bench'").get().receiptId, 'r-existing');
-    // All 9 new facilities added
-    assert.equal(dbCheck.prepare('SELECT count(*) n FROM entity_fixtures').get().n, 10);
+    // All 11 new facilities added
+    assert.equal(dbCheck.prepare('SELECT count(*) n FROM entity_fixtures').get().n, 12);
     // Tool catalog remained ema-tools/5
     assert.equal(dbCheck.prepare("SELECT toolCatalogVersion FROM people WHERE personaId='aa'").get().toolCatalogVersion, bionicCatalogVersion);
     assert.equal(dbCheck.prepare("SELECT approval FROM town_feature_upgrades WHERE feature='seaside-r13-living'").get().approval, plan.approval);

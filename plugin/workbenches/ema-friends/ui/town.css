@@ -267,6 +267,27 @@ footer span:last-child { text-align:right; max-width:48%; text-overflow:ellipsis
 #detail .container-book-title { color:var(--ink); font-size:14px; font-weight:600; overflow-wrap:anywhere; }
 #detail .container-book-meta { margin:0; color:var(--quiet); font-size:12px; font-variant-numeric:tabular-nums; }
 #detail .revise-book-btn { flex:none; min-height:44px; min-width:44px; padding:6px 12px; font-size:13px; }
+.outline.danger { background:#3a1f2d; border-color:#c97b93; color:#ffd9e4; }
+.outline.danger:hover:not(:disabled) { background:#4e283b; }
+.primary.danger { background:#9e2c48; border-color:#ef8aa0; color:#fff8f9; box-shadow:0 3px #611a2c; }
+.primary.danger:hover:not(:disabled) { background:#b53555; }
+#detail .item-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; flex:none; }
+#detail .remove-entity-btn { flex:none; min-height:44px; min-width:44px; padding:6px 12px; font-size:13px; }
+#detail .remove-blocked-hint { margin:0; color:var(--quiet); font-size:12px; line-height:1.45; }
+#detail .container-item-row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+#detail .bulletin-record { display:grid; gap:10px; padding:12px; border-radius:6px; border:1px solid #4da89b; background:#141e38; }
+#detail .bulletin-readonly-badge { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; border:1px solid #4da89b; background:#184745; color:#d9fff5; font-size:12px; font-weight:600; line-height:1.35; }
+#detail .bulletin-add-btn { flex:none; min-height:44px; min-width:44px; padding:6px 12px; font-size:13px; }
+#detail .bulletin-list { display:grid; gap:8px; }
+#detail .bulletin-card { display:grid; gap:8px; padding:10px 12px; border-radius:6px; border:1px solid var(--line); border-left:3px solid #4da89b; background:var(--bg); }
+#detail .bulletin-head { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:4px 10px; }
+#detail .bulletin-title { color:var(--gold); font-size:14px; font-weight:600; overflow-wrap:anywhere; }
+#detail .bulletin-time { margin:0; font-size:12px; color:var(--quiet); font-variant-numeric:tabular-nums; }
+#detail .bulletin-text { margin:0; color:var(--ink); font-size:14px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
+#detail .bulletin-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; }
+#detail .bulletin-edit-btn,#detail .bulletin-erase-btn { min-height:44px; min-width:44px; padding:6px 12px; font-size:13px; }
+#detail .bulletin-empty { margin:0; padding:10px 12px; border-radius:6px; border:1px dashed #4da89b; background:var(--bg); color:var(--quiet); font-size:13px; }
+#bulletin-title-count.warn,#bulletin-body-count.warn { color:#ffcfb3; }
 
 /* Friends */
 #feed { max-width:780px; margin:24px auto 60px; background:var(--surface); border:1px solid var(--line); border-radius:8px; overflow:hidden; }

@@ -1190,7 +1190,7 @@ test('R13-17 · chained CLI --entities -> --ecology -> --craft staging from 0.5.
   const raw = new DatabaseSync(file);
   raw.exec('BEGIN IMMEDIATE');
   try {
-    const ents = raw.prepare('SELECT * FROM world_entities ORDER BY rowid').all();
+    const ents = raw.prepare("SELECT * FROM world_entities WHERE id NOT IN ('town-bulletin','square-lamp') ORDER BY rowid").all();
     const conts = new Map(raw.prepare('SELECT * FROM entity_containers').all().map(r => [r.entityId, r]));
     const facs = new Map(raw.prepare('SELECT * FROM entity_fixtures').all().map(r => [r.entityId, r]));
     const cons = new Map(raw.prepare('SELECT * FROM entity_consumables').all().map(r => [r.entityId, r]));

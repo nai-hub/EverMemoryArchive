@@ -148,7 +148,9 @@ test('core.runWorldAgent: zero-arg and { mode: "deterministic" } produce 0 gate_
   dNight.setHours(21, 0, 0, 0);
   const tNight = Math.floor(dNight.getTime() / 1000) + 86400;
   a.core.advance(tNight);
-  assert.equal(a.db.prepare("SELECT lit FROM mat_lights WHERE place='square'").get().lit, 0);
+  assert.equal(a.db.prepare("SELECT lit FROM mat_lights WHERE place='terrace'").get().lit, 0);
+  assert.equal(a.db.prepare("SELECT lit FROM mat_lights WHERE place='beach'").get().lit, 0);
+  assert.equal(a.db.prepare("SELECT lit FROM mat_lights WHERE place='square'").get().lit, 1);
   assert.equal(a.db.prepare("SELECT lit FROM mat_lights WHERE place='bedroom'").get().lit, 1);
 
   const tNextDay = tNight + 12 * 3600; // 09:00 next morning
@@ -333,7 +335,8 @@ test('R13-06 runtime: 7-day offline fast-forward + town.pulse(true) never backfi
 
   // Deterministic lights at 21:00 night & bench dried after 6+ days
   assert.equal(db.prepare("SELECT lit FROM mat_lights WHERE place='terrace'").get().lit, 0);
-  assert.equal(db.prepare("SELECT lit FROM mat_lights WHERE place='square'").get().lit, 0);
+  assert.equal(db.prepare("SELECT lit FROM mat_lights WHERE place='beach'").get().lit, 0);
+  assert.equal(db.prepare("SELECT lit FROM mat_lights WHERE place='square'").get().lit, 1);
   assert.equal(db.prepare("SELECT lit FROM mat_lights WHERE place='bedroom'").get().lit, 1);
   assert.equal(evaluateEntityWetness(db, bench, tick).surfaceState, 'dry');
 
@@ -343,9 +346,9 @@ test('R13-06 runtime: 7-day offline fast-forward + town.pulse(true) never backfi
   assert.equal(stDay8.world.environment?.phase, 'night');
 });
 
-test('service.mjs: parses seaside-r13-ecology approval and matches plugin version 0.6.6', () => {
+test('service.mjs: parses seaside-r13-ecology approval and matches plugin version 0.6.7', () => {
   const pkg = JSON.parse(readFileSync('plugin/package.json', 'utf8'));
-  assert.equal(pkg.version, '0.6.6');
+  assert.equal(pkg.version, '0.6.7');
   const svcSource = readFileSync('plugin/workbenches/ema-friends/lib/service.mjs', 'utf8');
   assert.match(svcSource, /approved\('seaside-r13-ecology'\)/);
   assert.match(svcSource, /ecologyApproval:\s*ecology\?\.approval/);

@@ -603,7 +603,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields,#construction,#book-revise,#place-connect,#sight-config,#place-extra-neighbors,#place-sight-field,#panel-sight-field,.world-head-actions,.place-meta-row,#build-modes,#fixture-grid,#standard-ingredient-field,#book-pages-list,#revise-pages-list,#consumable-kinds,#sheltered-options')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields,#construction,#book-revise,#place-connect,#sight-config,#place-extra-neighbors,#place-sight-field,#panel-sight-field,.world-head-actions,.place-meta-row,#build-modes,#fixture-grid,#standard-ingredient-field,#book-pages-list,#revise-pages-list,#consumable-kinds,#sheltered-options,#bulletin-form,#bulletin-erase-confirm,#remove-entity-confirm,.bulletin-list,.bulletin-card,.container-books')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -627,7 +627,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.6\.6(?!\.\d)/);
+    assert.match(sync, /版本 0\.6\.7(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -1509,6 +1509,132 @@ async function exercise(page,{origin},width) {
     assert.ok(afterConnState.world.places.find(p => p.id === teaHouse.id)?.neighbors.includes(location.id));
     assert.match(await page.textContent('#events'),/连通新道路/);
     console.log(`14-M3 topology, region constraints, sights and connect recovery verified at ${width}px`);
+  }
+
+  // EO-05: Town bulletin CRUD in #detail (lighthouse square), square-lamp lit, no bulletin in build fixture-grid.
+  {
+    await click('#build');
+    await click('#mode-fixture');
+    assert.equal(await page.locator('#fixture-grid [data-template="bulletin"]').count(), 0);
+    await click('#close');
+
+    await click('#list-tab');
+    await click('#entities button:has-text("灯塔广场")');
+    const squareEntity = page.locator('#entities .entity').filter({ hasText: '灯塔广场' });
+    assert.match(await squareEntity.textContent(), /小镇公告栏（公告 0\/12 条）/);
+    assert.equal(await squareEntity.locator('.remove-entity-btn').count(), 0);
+
+    const detailText0 = await page.textContent('#detail');
+    assert.match(detailText0, /灯塔长明灯.*灯具 · 已开灯/);
+    assert.match(detailText0, /小镇公告栏.*世界公告 · 角色只读/);
+    assert.match(detailText0, /公告 0\/12/);
+    assert.equal(await page.locator('#detail .bulletin-empty').textContent(), '暂无世界公告');
+    for (const protectedName of ['小镇公告栏', '灯塔长明灯', '灯塔公告留言板']) {
+      const rec = page.locator('#detail .record').filter({ hasText: protectedName });
+      assert.equal(await rec.locator('.remove-entity-btn').count(), 0, protectedName);
+    }
+
+    await click('#detail [data-bulletin-add="true"]');
+    await page.waitForSelector('#bulletin-form:visible');
+    assert.equal(await page.isDisabled('#confirm-bulletin'), true);
+    await fill('bulletin-title', '灯塔开放时间');
+    await fill('bulletin-body', '今晚八点广场举行星空茶会。');
+    assert.equal(await page.textContent('#bulletin-title-count'), '6 / 40');
+    assert.equal(await page.textContent('#bulletin-body-count'), '13 / 240');
+    await screenshot('eo05-bulletin-add');
+    const addedNotice = await command('#confirm-bulletin', 'bulletin', ['mode', 'title', 'body']);
+    assert.equal(addedNotice.b.mode, 'add');
+    assert.equal(await page.locator('#detail .bulletin-card').count(), 1);
+    assert.match(await page.textContent('#detail'), /公告 1\/12.*灯塔开放时间.*今晚八点广场举行星空茶会。/s);
+    assert.match(await squareEntity.textContent(), /小镇公告栏（公告 1\/12 条 · 预览：【灯塔开放时间】今晚八点广场举行星空茶会。）/);
+
+    await page.locator('#detail .bulletin-edit-btn').first().click();
+    await page.waitForSelector('#bulletin-form:visible');
+    assert.equal(await page.inputValue('#bulletin-title'), '灯塔开放时间');
+    await fill('bulletin-body', '改期至明晚八点半，欢迎携带热茶。');
+    const editedNotice = await command('#confirm-bulletin', 'bulletin', ['mode', 'noticeId', 'title', 'body']);
+    assert.equal(editedNotice.b.mode, 'edit');
+    assert.match(await page.textContent('#detail'), /改期至明晚八点半，欢迎携带热茶。/);
+
+    await page.locator('#detail .bulletin-erase-btn').first().click();
+    await page.waitForSelector('#bulletin-erase-confirm:visible');
+    await screenshot('eo05-bulletin-erase');
+    const erasedNotice = await command('#confirm-bulletin-erase', 'bulletin', ['mode', 'noticeId']);
+    assert.equal(erasedNotice.b.mode, 'erase');
+    assert.equal(await page.locator('#detail .bulletin-card').count(), 0);
+    assert.equal(await page.locator('#detail .bulletin-empty').textContent(), '暂无世界公告');
+    assert.match(await page.textContent('#detail'), /公告 0\/12/);
+
+    await page.reload(); await entered(); await tab('world');
+    await click('#list-tab');
+    await click('#entities button:has-text("灯塔广场")');
+    assert.equal(await page.locator('#detail .bulletin-card').count(), 0);
+    assert.match(await page.textContent('#detail'), /灯塔长明灯.*已开灯/);
+    console.log(`EO-05 bulletin CRUD verified at ${width}px`);
+  }
+
+  // EO-06: Remove misbuilt floor items, container children, and empty user-built containers via #detail.
+  {
+    await click('#build');
+    await click('#mode-fixture');
+    await select('target', 'study');
+    await click('#fixture-grid [data-template=""]');
+    await fill('building-name', '错放纸灯笼');
+    await command('#confirm-build', 'build', buildKeys);
+
+    await prepare('storage', '临时储物木箱');
+    await select('target', 'study');
+    await fill('capacity', '2');
+    const boxRes = await command('#confirm-build', 'build', [...buildKeys, 'template', 'capacity']);
+    const boxEntity = boxRes.result.world.items.find(i => i.placeId === 'study' && i.name === '临时储物木箱');
+    assert.ok(boxEntity);
+
+    await click('#build');
+    await click('#mode-consumable');
+    await click('#consumable-kinds [data-consumable="food"]');
+    await select('target', 'study');
+    await select('parent-container', boxEntity.id);
+    await fill('building-name', '箱内错放红茶');
+    await command('#confirm-build', 'build', [...buildKeys, 'portions', 'parentId']);
+
+    await click('#list-tab');
+    await click('#entities button:has-text("海边小屋 · 书房")');
+    for (const prot of ['公共书架', '临窗书桌']) {
+      const protHead = page.locator('#detail .record').filter({ hasText: prot }).locator('.item-head');
+      assert.equal(await protHead.locator('.remove-entity-btn').count(), 0, prot);
+    }
+
+    const boxRecord = page.locator('#detail .container-record').filter({ hasText: '临时储物木箱' });
+    assert.equal(await boxRecord.locator('> .item-head .remove-entity-btn').count(), 0);
+    assert.match(await boxRecord.locator('.remove-blocked-hint').textContent(), /请先移除容器内的物品后再删除空容器/);
+    const childRow = boxRecord.locator('.container-item-row').filter({ hasText: '箱内错放红茶' });
+    assert.equal(await childRow.locator('.remove-entity-btn').count(), 1);
+    await childRow.locator('.remove-entity-btn').click();
+    await page.waitForSelector('#remove-entity-confirm:visible');
+    assert.match(await page.textContent('#remove-entity-desc'), /将从当前地点永久移除「箱内错放红茶」，该操作不可撤销/);
+    await screenshot('eo06-remove-confirm');
+    await command('#confirm-remove-entity', 'remove-entity', ['entityId']);
+    assert.match(await page.textContent('#toast'), /已移除「箱内错放红茶」/);
+
+    assert.equal(await boxRecord.locator('> .item-head .remove-entity-btn').count(), 1);
+    await boxRecord.locator('> .item-head .remove-entity-btn').click();
+    await page.waitForSelector('#remove-entity-confirm:visible');
+    await command('#confirm-remove-entity', 'remove-entity', ['entityId']);
+
+    const lanternRec = page.locator('#detail .record').filter({ hasText: '错放纸灯笼' });
+    await lanternRec.locator('.remove-entity-btn').click();
+    await page.waitForSelector('#remove-entity-confirm:visible');
+    await command('#confirm-remove-entity', 'remove-entity', ['entityId']);
+
+    await page.reload(); await entered(); await tab('world');
+    await click('#list-tab');
+    await click('#entities button:has-text("海边小屋 · 书房")');
+    for (const removedName of ['箱内错放红茶', '临时储物木箱', '错放纸灯笼']) {
+      assert.doesNotMatch(await page.textContent('#detail'), new RegExp(removedName));
+      assert.doesNotMatch(await page.textContent('#entities'), new RegExp(removedName));
+    }
+    await click('#map-tab');
+    console.log(`EO-06 entity removal verified at ${width}px`);
   }
 
   // Separate projection fixtures exercise older content without asking anyone to publish.

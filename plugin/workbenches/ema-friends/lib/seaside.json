@@ -223,6 +223,25 @@
       "affordances": [
         "post_note"
       ]
+    },
+    {
+      "id": "town-bulletin",
+      "name": "小镇公告栏",
+      "placeId": "square",
+      "template": "bulletin",
+      "capacity": 12,
+      "affordances": []
+    },
+    {
+      "id": "square-lamp",
+      "name": "灯塔长明灯",
+      "placeId": "square",
+      "template": "lamp",
+      "capacity": 1,
+      "affordances": [],
+      "state": {
+        "lit": true
+      }
     }
   ],
   "items": [

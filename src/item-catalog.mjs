@@ -334,6 +334,26 @@ const RAW_DEFS = [
     fixture: { template: 'noteboard', defaultCapacity: 16, affordances: ['post_note'] },
     defaultTags: ['furniture', 'noteboard', 'non_cookable'],
   },
+  {
+    defId: 'fixture.bulletin.town',
+    category: 'fixture',
+    defaultName: '小镇公告栏',
+    fixed: true,
+    salienceTier: 1,
+    traits: ['fixture'],
+    fixture: { template: 'bulletin', defaultCapacity: 12, affordances: [], systemOnly: true },
+    defaultTags: ['furniture', 'bulletin', 'non_cookable'],
+  },
+  {
+    defId: 'fixture.lamp.lighthouse',
+    category: 'fixture',
+    defaultName: '灯塔长明灯',
+    fixed: true,
+    salienceTier: 1,
+    traits: ['fixture'],
+    fixture: { template: 'lamp', defaultCapacity: 1, affordances: [], systemOnly: true, defaultState: { lit: true } },
+    defaultTags: ['furniture', 'lamp', 'non_cookable'],
+  },
 
   // Seaside items
   {
@@ -867,6 +887,8 @@ const SEASIDE_ID_MAP = Object.freeze({
   'kitchen-stove': 'fixture.cookware.stove',
   'tea-kettle': 'fixture.cookware.kettle',
   'square-board': 'fixture.noteboard.square',
+  'town-bulletin': 'fixture.bulletin.town',
+  'square-lamp': 'fixture.lamp.lighthouse',
   pool: 'book.tide_notes',
   wind: 'book.lighthouse_keeper',
   cookbook: 'book.seaside_cookbook',
@@ -987,8 +1009,14 @@ export function resolveDefId(input) {
   return 'item.custom';
 }
 
+export const ENTITY_DEFAULTS = SEASIDE_ID_MAP;
+
 export function isValidFixtureTemplate(template) {
   return typeof template === 'string' && VALID_TEMPLATES.has(template);
+}
+
+export function isSystemFixtureTemplate(template) {
+  return template === 'bulletin' || isValidFixtureTemplate(template);
 }
 
 export function isValidConsumableKind(kind) {

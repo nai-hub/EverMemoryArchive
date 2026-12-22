@@ -1,6 +1,6 @@
 import { digest } from './runtime.mjs';
 import { activityCarries } from './material.mjs';
-import { publicFloorEntities, publicFacilities } from './object-rules.mjs';
+import { publicFloorEntities, publicFacilities, checkEntityRemovable } from './object-rules.mjs';
 import { fixtureTemplatesList, ingredientCatalogList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness } from './environment-rules.mjs';
@@ -11,7 +11,7 @@ const facilityTemplates = fixtureTemplatesList();
 const ingredientCatalog = ingredientCatalogList();
 
 export function townWorld({ db, worldInstanceId, bodyRule }) {
-  const { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
+  const { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   db.exec(`
@@ -109,7 +109,14 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       ORDER BY c.rowid DESC LIMIT 32`).map(({ at, fromName, toName }) => ({
         at, text: `小镇建设 · ${fromName} 与 ${toName} 连通新道路`,
       })) : [];
-    return [...builds, ...connections, ...environment, ...scene].sort((a, b) => b.at - a.at).slice(0, 32);
+    const hasRemovals = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_entity_removals'");
+    const removals = hasRemovals ? all(`SELECT r.at, r.name, p.name AS site
+      FROM town_entity_removals r
+      JOIN town_public_places p ON p.id=r.placeId
+      ORDER BY r.rowid DESC LIMIT 32`).map(({ at, name, site }) => ({
+        at, text: `小镇整理 · ${site} 移除 ${name}`,
+      })) : [];
+    return [...builds, ...connections, ...removals, ...environment, ...scene].sort((a, b) => b.at - a.at).slice(0, 32);
   }
 
   function currentJoint(id, placeId, jointId, at = tick()) {
@@ -372,6 +379,22 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
         if (surfaceState !== 'dry') fac.surfaceState = surfaceState;
       }
     }
+    if (hasRev || facilities.length) {
+      const stampRemovable = entry => {
+        const rem = checkEntityRemovable(db, entry.id);
+        entry.removable = rem.removable;
+        if (!rem.removable) entry.removeBlockedReason = rem.reason;
+        if (Array.isArray(entry.contents)) {
+          for (const child of entry.contents) {
+            const childRem = checkEntityRemovable(db, child.id);
+            child.removable = childRem.removable;
+            if (!childRem.removable) child.removeBlockedReason = childRem.reason;
+          }
+        }
+      };
+      for (const item of floor) stampRemovable(item);
+      for (const fac of facilities) stampRemovable(fac);
+    }
     for (const { affordances, ...rest } of facilities) {
       floor.push({ ...rest, uses: affordances });
     }
@@ -417,5 +440,5 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     }
     return out;
   }
-  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, displayName, view, currentJoint };
+  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, view, currentJoint };
 }
