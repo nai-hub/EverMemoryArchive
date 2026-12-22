@@ -1,5 +1,5 @@
-import {townTools as tools,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,sceneTownTools,bionicTownTools} from './tool-catalog.mjs';
-import {digest} from './runtime.mjs';
+import {townTools as tools,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,sceneTownTools,bionicTownTools,culinaryTownTools} from './tool-catalog.mjs';
+import {digest,containsToolProtocol} from './runtime.mjs';
 import {cleanupLedger} from './cleanup.mjs';
 import {turnControl} from './turn-control.mjs';
 import {townModels,originalModel} from './town-models.mjs';
@@ -50,7 +50,7 @@ export function avatar(url) {
 }
 
 export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCallLimits,catalogVersion=lifeCatalogVersion,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel],onJoin,initialNextAt}) {
-  requireThat([lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion));
+  requireThat([lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(catalogVersion));
   db.exec(`CREATE TABLE IF NOT EXISTS town_people(
     id TEXT PRIMARY KEY REFERENCES people, name TEXT NOT NULL, address TEXT NOT NULL,avatar TEXT NOT NULL,
     trainingSource TEXT, session TEXT UNIQUE NOT NULL,thinking TEXT NOT NULL DEFAULT 'low',
@@ -126,7 +126,7 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       // Check the approved projection before registration. No corpus is required.
       if (draft) requireThat(draft.source===trainingSource(draft.style),'STALE_VERSION');
       const profile=[name,b.profile,draft?.style].filter(Boolean).join('\n');
-      core.register({personaId:id,profile,tools:[bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion)?bionicTownTools:[sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion)?sceneTownTools:tools,catalogVersion});
+      core.register({personaId:id,profile,tools:catalogVersion===culinaryCatalogVersion?culinaryTownTools:[bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion)?bionicTownTools:[sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion)?sceneTownTools:tools,catalogVersion});
       geography.join(id);
       const t0=now();
       const firstNextAt=Number.isSafeInteger(b.initialNextAt)?b.initialNextAt
@@ -153,6 +153,12 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
     }
     geography.displayName(id,name);
   }
+  function renameIdentity({id,name,address}) {
+    must(id);
+    requireThat([name,address].every(v=>text(v,24) && v.trim()===v && !/[\r\n]/.test(v) && !containsToolProtocol(v)));
+    write('UPDATE town_people SET name=?,address=? WHERE id=?',name,address,id);
+    geography.displayName(id,name);
+  }
   function configure(b) {
     must(b.id);
     requireThat((dailyValid(b) || (observeOnly && !Object.hasOwn(b,'limit'))) &&
@@ -173,5 +179,5 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
     if (!observeOnly) Object.assign(settings,budgets.fields(p),{budget:budget/1e6,leisure:leisure/1e6,limit});
     return {id,name,address,avatar,session,sessions,baseline,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings,usage};
   }
-  return {expireTraining,deferIdle,pushNextAt,models,person,must,train,training,session,save,configure,budgets,admit:budgets.admit,view};
+  return {expireTraining,deferIdle,pushNextAt,models,person,must,train,training,session,save,renameIdentity,configure,budgets,admit:budgets.admit,view};
 }

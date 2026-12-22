@@ -339,12 +339,14 @@ test('R13-05c · item-catalog pure functions, no template CHECK constraint, brea
   for (const defId of ['book.custom', 'food.custom', 'water.custom', 'item.custom',
     'object.panel', 'object.storage', 'object.vessel', 'object.solid',
     'fixture.seat', 'fixture.planter', 'fixture.bed', 'fixture.lamp', 'fixture.desk',
-    'fixture.cookware', 'fixture.shelf', 'fixture.noteboard']) {
+    'fixture.cookware', 'fixture.cookware.pan', 'fixture.cookware.pot', 'fixture.shelf', 'fixture.noteboard']) {
     assert.equal(hasDef(defId), true, defId);
   }
   assert.equal(isValidFixtureTemplate('bed'), true);
+  assert.equal(isValidFixtureTemplate('cookware_pan'), true);
+  assert.equal(isValidFixtureTemplate('cookware_pot'), true);
   assert.equal(isValidFixtureTemplate('unknown'), false);
-  assert.equal(fixtureTemplatesList().length, 11);
+  assert.equal(fixtureTemplatesList().length, 12);
   assert.equal(ITEM_CATALOG_VERSION, 1);
 
   // 2. entity_fixtures DDL must NOT have CHECK(template IN (...))

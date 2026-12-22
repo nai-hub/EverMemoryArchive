@@ -515,7 +515,7 @@ test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integri
 
   // Verify build() supports new templates (lamp/cookware default capacity=1, bed/desk/shelf/noteboard 1..16)
   const st1 = (await api.handle({ method: 'GET', path: '/town/state' })).body;
-  assert.equal(st1.world.templates.length, 11);
+  assert.equal(st1.world.templates.length, 12);
   const builtLamp = await api.handle({
     method: 'POST', path: '/town/build', headers,
     body: { requestId: randomUUID(), version: st1.version, kind: 'item', name: '落地灯', placeId: 'study', template: 'lamp' },

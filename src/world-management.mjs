@@ -3,7 +3,7 @@ import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, id as validId } from './runtime.mjs';
 import { floorCount, buildFacility, buildObject, reviseReadableEntity } from './object-rules.mjs';
-import { resolveDefId, isValidFixtureTemplate, defaultTagsFor, expandCulinaryTags } from './item-catalog.mjs';
+import { resolveDefId, isValidFixtureTemplate, isStandardIngredientDef, defaultTagsFor, expandCulinaryTags } from './item-catalog.mjs';
 import { worldLimit, worldText, ensureSightTables, ensureDefaultPlaceRegions, ensureCatalogSight } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
@@ -15,9 +15,9 @@ import { regionInfo, sightInfo, canPlaceUseRegion, canObserveSightInRegion, isCo
 const actorLimit = 16;
 const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'ingredient', 'item']);
-const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'shelf', 'noteboard']);
+const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'cookware_pan', 'cookware_pot', 'shelf', 'noteboard']);
 const isTemplate = t => isValidFixtureTemplate(t);
-const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity', 'sheltered', 'parentId', 'tags', 'connectIds', 'regionId', 'sightId']);
+const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity', 'sheltered', 'parentId', 'tags', 'defId', 'connectIds', 'regionId', 'sightId']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const bookFields = new Set(['requestId', 'version', 'entityId', 'mode', 'pages']);
 const bookRequired = ['requestId', 'version', 'entityId', 'mode', 'pages'];
@@ -36,7 +36,7 @@ function validate(command) {
     if (!fields.has(key) || !d.enumerable || !Object.hasOwn(d, 'value')) invalid();
   }
   const has = key => Object.hasOwn(command, key);
-  const { requestId, version, kind, name, placeId, pages, region, texture, template, capacity, sheltered, parentId, tags, connectIds, regionId, sightId } = command;
+  const { requestId, version, kind, name, placeId, pages, region, texture, template, capacity, sheltered, parentId, tags, defId, connectIds, regionId, sightId } = command;
   const supply = kind === 'food' || kind === 'water' || kind === 'ingredient';
   const culinary = kind === 'food' || kind === 'ingredient';
   const portable = !places.has(kind) && (!has('template') || template === 'vessel');
@@ -55,7 +55,8 @@ function validate(command) {
       (has('template') && (kind !== 'item' || !isTemplate(template))) ||
       (has('capacity') && (!has('template') || template === 'panel' || !Number.isSafeInteger(capacity) || capacity < 1 || capacity > 16)) ||
       (has('parentId') && (!portable || !worldText(parentId))) ||
-      (has('tags') && !culinary)) {
+      (has('defId') && (kind !== 'ingredient' || !isStandardIngredientDef(defId))) ||
+      (has('tags') && (!culinary || has('defId')))) {
     invalid();
   }
   const portions = has('portions') ? command.portions : supply ? 1 : undefined;
@@ -72,6 +73,7 @@ function validate(command) {
     template: has('template') ? template : null,
     capacity: resolvedCapacity,
     ...(expandedTags && { tags: expandedTags }),
+    ...(has('defId') && { defId }),
     parentId: has('parentId') ? parentId : null,
     connectIds: has('connectIds') ? connectIds : null,
     regionId: has('regionId') ? regionId : null,
@@ -285,7 +287,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
         if (!Array.isArray(allowed) || !allowed.length) invalid();
         const itemDefId = material.template
           ? resolveDefId({ template: material.template, name })
-          : resolveDefId({ kind, name });
+          : resolveDefId({ defId: material.defId, kind, name });
         const itemTags = new Set(defaultTagsFor(itemDefId));
         if (Array.isArray(material.tags)) {
           for (const t of material.tags) itemTags.add(t);
@@ -358,10 +360,10 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       if (!targetParentId && isEnvironmentEnabled(db)) settleEntitySurface(db, id, at);
     } else {
       if (!targetParentId && floorCount(db, placeId) >= worldLimit) throw Error('NOT_AVAILABLE');
-      const defId = resolveDefId({ kind, name });
+      const defId = resolveDefId({ defId: material.defId, kind, name });
       run("INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision) VALUES(?,?,?,1,0,NULL,'[]',?,NULL,?,'{}',1)",
         id, defId, name, targetPlaceId, targetParentId);
-      appendMaterial(db, at, { items: [{ id, defId, ...material }] });
+      appendMaterial(db, at, { items: [{ id, name, ...material, defId }] });
       if (!targetParentId && isEnvironmentEnabled(db)) settleEntitySurface(db, id, at);
     }
     run(`INSERT INTO town_builds(requestId,payloadDigest,version,receiptId,eventId,at,source,

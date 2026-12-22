@@ -223,11 +223,15 @@ test('G17/G13 openTown: two voluntary contexts, active counterexample, limited b
   await move(f, 'reader', '中断情境');
   await idleRead(f, 'reader', '《中断读物》');
   await move(f, 'reader', '单选情境');
-  const forced = await chatTool(f, 'reader', 'controlActivity', input => ({
-    activityRef: input.life.activity.activityRef,
-    operation: 'cancel',
-  }));
-  assert.equal(forced.activity.reasonCode, 'NOT_AVAILABLE');
+  const forced = await chatTool(f, 'reader', 'controlActivity', input => {
+    assert.equal(input.life.activity.status, 'paused');
+    assert.equal(input.life.activity.reasonCode, 'LEFT_PLACE');
+    return {
+      activityRef: input.life.activity.activityRef,
+      operation: 'cancel',
+    };
+  });
+  assert.equal(forced.activity.reasonCode, 'REQUESTED');
 
   const choices = f.db.prepare(`SELECT json_extract(projection,'$.description.topic') topic,
     json_extract(projection,'$.description.context') context,
@@ -242,7 +246,7 @@ test('G17/G13 openTown: two voluntary contexts, active counterexample, limited b
     { topic: '《同题短篇》', context: '露台情境', choice: 'support', status: 'completed', alternatives: 1, reasonCode: null },
     { topic: '《同题短篇》', context: '厨房情境', choice: 'counter', status: 'cancelled', alternatives: 1, reasonCode: 'REQUESTED' },
     { topic: '《唯一读物》', context: '单选情境', choice: 'limited', status: 'completed', alternatives: 0, reasonCode: null },
-    { topic: '《中断读物》', context: '中断情境', choice: 'limited', status: 'cancelled', alternatives: 1, reasonCode: 'NOT_AVAILABLE' },
+    { topic: '《中断读物》', context: '中断情境', choice: 'limited', status: 'cancelled', alternatives: 1, reasonCode: 'REQUESTED' },
   ];
   expectedChoices.sort((a, b) => `${a.topic}/${a.context}`.localeCompare(`${b.topic}/${b.context}`));
   assert.deepEqual(choices, expectedChoices);

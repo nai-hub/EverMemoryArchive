@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.3';
+const APP_VERSION = '0.6.6';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -58,7 +58,7 @@ const labels = {
   running:'处理中', no_proposal:'本次未回复', cancelling:'正在取消',disconnecting:'正在解绑',scheduled:'已安排',budget_denied:'未完成',stale_version:'权限或设置已变化',capability_unavailable:'暂不可用',
   place:'地点', facility:'公共设施', house:'住宅', book:'书籍', food:'食物', water:'饮水', ingredient:'烹饪食材', item:'物品',
   panel:'开合装置', storage:'收纳容器', vessel:'盛水容器', solid:'物品',
-  seat:'座位设施', planter:'植物盆栽', bed:'床铺', lamp:'灯具', desk:'书桌', cookware:'厨具', shelf:'书架', noteboard:'留言板',
+  seat:'座位设施', planter:'植物盆栽', bed:'床铺', lamp:'灯具', desk:'书桌', cookware:'厨具', cookware_pan:'炒锅 / 煎烤灶台', cookware_pot:'水锅 / 煮茶壶', shelf:'书架', noteboard:'留言板',
   reserved:'已预留', settled:'已结算', unknown:'待核对', accepted:'已受理', confirmed:'已确认', sleep:'睡眠', rest:'休息', metered:'已计量', expired:'已过期', checking:'检测中', needs_attention:'需人工核对', delivery_unknown:'投递结果未知', sending:'发送中', coalesced:'已合并',
   delivered:'已送达', refused:'已拒绝', rejected:'已拒绝', failed:'失败', pending:'待处理', queued:'已排队',
   sent:'已发送', received:'已接收', silent:'本次未回复', replied:'已回复', posted:'已发布', published:'已发布',
@@ -236,7 +236,7 @@ async function request(signal, path, body) {
   });
   signal.throwIfAborted();
   const status = response.status;
-  if (status === 401 || status === 403) {
+  if (status === 401 || (status === 403 && path !== 'growth-edit')) {
     removeRecovery();
     showAccessError(status === 401
       ? '请回到 Penguin 登录，完成后再重试。'
@@ -366,6 +366,7 @@ function mount(state, signal) {
     $('app').dataset.threadOpen = mobileThreadOpen && Boolean(room()) ? 'true' : 'false';
   }
   function choose(id, isPublic = false, openThread = false) {
+    growthEasterClicks = 0; growthEasterLastClick = 0;
     if (view === 'chat' && viewing) positions.set(viewing, readingPosition($('scroll')));
     returnFocus = undefined;
     selected = id;
@@ -375,6 +376,7 @@ function mount(state, signal) {
     render();
   }
   function navigate(next) {
+    if (next !== 'settings') { growthEasterClicks = 0; growthEasterLastClick = 0; }
     if (view === 'chat' && next !== view && viewing) positions.set(viewing, readingPosition($('scroll')));
     if (next !== 'chat') hideMentionPicker();
     if (next !== 'world' && next !== 'chat') returnFocus = undefined;
@@ -494,7 +496,12 @@ function mount(state, signal) {
     } else if (modal) {
       const blocked = locked || stale(modal) || Boolean(pendingFile);
       guard(modal.id, modal, modal.id === 'persona' && modal.edit ? `当前资料为 ${personLabel(current())}，称呼 ${current().address}。` : '');
-      for (const b of $(modal.id).querySelectorAll('button:not([type=button]), #train, #cancel-training, #new-session')) b.disabled = blocked;
+      for (const b of $(modal.id).querySelectorAll('button:not([type=button]), #train, #cancel-training, #new-session, #growth-egg-confirm, #confirm-growth-edit')) b.disabled = blocked;
+      if (modal.id === 'growth-easter-egg') {
+        $('growth-egg-confirm').disabled = blocked || Boolean(modal.unlocking);
+        $('growth-egg-cancel').disabled = Boolean(modal.unlocking);
+      }
+      if (modal.id === 'growth-item-edit') $('confirm-growth-edit').disabled = blocked || !isGrowthEditActive();
       if (modal.id === 'book-revise' && !modal.reviseLoaded) $('confirm-revise-book').disabled = true;
       if (modal.id === 'place-connect') syncConnectModalState(blocked);
       if (modal.id === 'sight-config') syncSightConfigState(blocked);
@@ -543,7 +550,7 @@ function mount(state, signal) {
     writing = true;
     problem('');
     controls();
-    let reload = false;
+    let reload = false, syncAfter = false;
     try {
       const body = {...fields, version:draft.version, requestId:crypto.randomUUID()};
       if (worldCommand) {
@@ -571,6 +578,11 @@ function mount(state, signal) {
       }
     } catch (e) {
       if (signal.aborted) return;
+      if (path === 'growth-edit' && e.status === 403) {
+        expireGrowthEdit();
+        syncAfter = true;
+        return;
+      }
       reload = e.conflict || !e.status || e.status >= 500 || (e.status === 200 && !e.code);
       if (worldCommand) {
         if (pendingWorld !== pending) return;
@@ -605,7 +617,7 @@ function mount(state, signal) {
       if (!signal.aborted) {
         writing = false;
         controls();
-        if (reload) await refresh();
+        if (reload || syncAfter) await refresh();
       }
     }
   }
@@ -631,6 +643,7 @@ function mount(state, signal) {
     }
     state = data;
     done?.(data);
+    syncGrowthEditFromState(data);
     // Authorization changes bump the town version. A late page must never revive old feedback.
     const live = new Set(['public', ...state.people.map(p => p.session)]);
     for (const [key,cache] of history) if (!live.has(key) || cache.version !== state.version) history.delete(key);
@@ -699,6 +712,8 @@ function mount(state, signal) {
     $('history').replaceChildren();
     $('sessions').replaceChildren();
     $('portrait').replaceChildren();
+    $('growth-edit-fields').replaceChildren();
+    text('growth-edit-kind-hint', '');
     text('preview', '');
     text('sheet-error', '');
   }
@@ -712,6 +727,8 @@ function mount(state, signal) {
   signal.addEventListener('abort', () => {
     clearInterval(timer);
     clearTimeout(toastTimer);
+    clearTimeout(growthEditTimer);
+    clearInterval(growthEditCountdownTimer);
     for (const [url, timeout] of downloads) {
       clearTimeout(timeout);
       URL.revokeObjectURL(url);
@@ -1808,21 +1825,41 @@ function mount(state, signal) {
     if (kind === 'restock') text('restock-result','已停止核对，补给结果仍未知。请先查看库存。');
     else if (kind === 'build') $('build').click();
   });
-  const CULINARY_TAGS = [
-    { id: 'fruit', label: '水果', main: true },
-    { id: 'vegetable', label: '蔬菜', main: true },
-    { id: 'seafood', label: '海鲜', main: true },
-    { id: 'fish', label: '鱼类', main: true },
-    { id: 'seaweed', label: '海藻/海带', main: true },
-    { id: 'herb', label: '香草/茶叶', main: true },
-    { id: 'grain', label: '谷物', main: true },
-    { id: 'bread', label: '烘焙面点', main: true },
-    { id: 'rice', label: '米饭主食', main: true },
-    { id: 'sweet', label: '偏甜', main: false },
-    { id: 'savory', label: '咸鲜', main: false },
+  const FALLBACK_INGREDIENT_CATALOG = [
+    { defId: 'ingredient.jasmine_tea', name: '茉莉花茶', group: 'tea_coffee', groupLabel: '茶饮花草与咖啡', description: '窨制清雅茉莉花香的茶叶，带着柔和花香与茶韵。' },
+    { defId: 'ingredient.coffee_bean', name: '烘焙咖啡豆', group: 'tea_coffee', groupLabel: '茶饮花草与咖啡', description: '中深烘焙咖啡豆，散发焦糖与坚果般的微苦醇香。' },
+    { defId: 'ingredient.apple', name: '红富士苹果', group: 'fruit', groupLabel: '水果浆果', description: '脆甜多汁的红苹果，果香清甜饱满。' },
+    { defId: 'ingredient.strawberry', name: '奶油草莓', group: 'fruit', groupLabel: '水果浆果', description: '饱满红润的甜草莓，果香浓郁微酸带甜。' },
+    { defId: 'ingredient.mushroom', name: '白玉鲜菇', group: 'vegetable', groupLabel: '蔬菜菌菇', description: '洁白饱满的鲜蘑菇，带有温润清甜的菌鲜气息。' },
+    { defId: 'ingredient.sea_fish', name: '鲜海鲈鱼', group: 'meat_seafood', groupLabel: '海产肉类', description: '银鳞细嫩的海鲈鱼肉，肉质鲜嫩少刺。' },
+    { defId: 'ingredient.milk', name: '鲜牛奶', group: 'staple_dairy', groupLabel: '主食乳蛋', description: '香醇顺滑的牧场鲜牛奶，奶香温润。' },
+    { defId: 'ingredient.honey', name: '槐花蜂蜜', group: 'seasoning', groupLabel: '调味糖蜜', description: '清亮香甜的槐花蜂蜜，甜润柔和。' },
   ];
-  const MAIN_CULINARY_TAG_SET = new Set(CULINARY_TAGS.filter(t => t.main).map(t => t.id));
-  const CULINARY_TAG_LABELS = Object.fromEntries(CULINARY_TAGS.map(t => [t.id, t.label]));
+  const INGREDIENT_GROUP_ORDER = [
+    ['tea_coffee', '茶饮花草与咖啡'],
+    ['fruit', '水果浆果'],
+    ['vegetable', '蔬菜菌菇'],
+    ['meat_seafood', '海产肉类'],
+    ['staple_dairy', '主食乳蛋'],
+    ['seasoning', '调味糖蜜'],
+  ];
+  function ingredientCatalog() {
+    const list = state.world?.ingredientCatalog;
+    return Array.isArray(list) && list.length ? list : FALLBACK_INGREDIENT_CATALOG;
+  }
+  function ingredientById(defId) {
+    return ingredientCatalog().find(item => item.defId === defId) || null;
+  }
+  function ingredientGroups(catalog = ingredientCatalog()) {
+    const map = new Map();
+    for (const [id, labelText] of INGREDIENT_GROUP_ORDER) {
+      if (catalog.some(item => item.group === id)) map.set(id, labelText);
+    }
+    for (const item of catalog) {
+      if (item.group && !map.has(item.group)) map.set(item.group, item.groupLabel || item.group);
+    }
+    return [['all', '全部类别'], ...map.entries()];
+  }
   const templateHints = {
     '': '普通日常物品，可放置在地点中或放入收纳柜，由朋友们自行查看或取用。',
     seat: '供角色坐下休息或阅读，可设置 1–16 人容量。',
@@ -1834,26 +1871,30 @@ function mount(state, signal) {
     lamp: '可开关房间照明；夜间熄灯后房间视野会受限。',
     desk: '可坐下阅读或专心使用的书桌与工作台。',
     cookware: '厨房灶具/茶壶，供角色自主进行轻烹饪与泡饮。',
+    cookware_pan: '适合煎、炒、烤、烘焙与无水主食甜点（1–5 槽）。',
+    cookware_pot: '适合烧水、煮茶、现煮咖啡、奶茶与煲汤炖菜（1–5 槽）。',
     shelf: '存放与整理书籍的公共书架（仅收书籍）。',
     noteboard: '公开留言板，供角色张贴便条并由到场者自行查看。',
   };
   const consumableHints = {
-    ingredient: '烹饪食材不可直接生吃，朋友们可用海盐小灶台或陶土茶壶自由搭配烹饪。',
-    food: '可直接食用的食物；若勾选烹饪标签，也可参与灶台或茶壶烹饪。',
+    ingredient: '烹饪食材不可直接生吃，朋友们可在炒锅/煎烤灶台或水锅/煮茶壶中自由搭配烹饪。',
+    food: '可直接食用的即食食物，也可放入收纳柜保存。',
     water: '可直接饮用或盛入容器的饮水补给。',
     vessel: '可随身携带、接水倒水与浇花的盛水容器（支持直放收纳柜）。',
   };
   const modeNamePlaceholders = {
     book: '例如 《海风散文集》',
     fixture: '例如 靠窗长椅、落地暖灯',
-    consumable: '例如 草莓、迷迭香、清水',
+    consumable: '例如 茉莉花茶、红富士苹果、清水',
     place: '例如 山海图书馆',
   };
   const buildDraft = {
     mode: 'book',
     fixtureTemplate: 'seat',
     consumableKind: 'ingredient',
-    tags: [],
+    ingredientGroup: 'all',
+    ingredientDefId: '',
+    nameTouched: false,
     pages: [''],
     sheltered: true,
     shelteredTouched: false,
@@ -2040,32 +2081,39 @@ function mount(state, signal) {
     }
   }
 
-  function renderCulinaryTags() {
-    const box = $('culinary-tags');
-    if (!box.childElementCount) {
-      const btns = CULINARY_TAGS.map(t => {
-        const btn = button(t.main ? t.label : `${t.label}（风味）`, () => {
-          const idx = buildDraft.tags.indexOf(t.id);
-          if (idx >= 0) {
-            buildDraft.tags.splice(idx, 1);
-            problem('');
-          } else {
-            if (buildDraft.tags.length >= 8) {
-              return problem('烹饪标签最多选择 8 个。');
-            }
-            buildDraft.tags.push(t.id);
-            problem('');
-          }
-          updateBuild();
-        }, 'tag-chip');
-        btn.dataset.tag = t.id;
-        return btn;
-      });
-      box.replaceChildren(...btns);
+  function applyIngredientNameAutofill(prevIng, nextIng) {
+    if (!nextIng) return;
+    const currentName = $('building-name').value.trim();
+    if (!buildDraft.nameTouched || !currentName || (prevIng && currentName === prevIng.name)) {
+      $('building-name').value = nextIng.name;
+      buildDraft.nameTouched = false;
     }
-    for (const btn of box.children) {
-      btn.setAttribute('aria-pressed', buildDraft.tags.includes(btn.dataset.tag) ? 'true' : 'false');
+  }
+
+  function renderStandardIngredientSelector({ autofill = false, prevDefId = '' } = {}) {
+    const catalog = ingredientCatalog();
+    const groups = ingredientGroups(catalog);
+    if (!groups.some(([id]) => id === buildDraft.ingredientGroup)) {
+      buildDraft.ingredientGroup = 'all';
     }
+    options('ingredient-group', groups, buildDraft.ingredientGroup);
+    const filtered = buildDraft.ingredientGroup === 'all'
+      ? catalog
+      : catalog.filter(item => item.group === buildDraft.ingredientGroup);
+    const prevIng = ingredientById(prevDefId || buildDraft.ingredientDefId);
+    if (!filtered.some(item => item.defId === buildDraft.ingredientDefId)) {
+      buildDraft.ingredientDefId = filtered[0]?.defId || '';
+    }
+    const selectEntries = filtered.map(item => [
+      item.defId,
+      buildDraft.ingredientGroup === 'all' ? `${item.name}（${item.groupLabel}）` : item.name,
+    ]);
+    options('ingredient-select', selectEntries, buildDraft.ingredientDefId);
+    const activeIng = filtered.find(item => item.defId === buildDraft.ingredientDefId) || null;
+    if (autofill && activeIng) {
+      applyIngredientNameAutofill(prevIng, activeIng);
+    }
+    text('ingredient-desc', activeIng ? `${activeIng.groupLabel} · ${activeIng.description}` : '');
   }
 
   function building() {
@@ -2108,8 +2156,8 @@ function mount(state, signal) {
       return { b, isPlace: false, template, mode };
     }
     const b = { kind: sub, placeId, name, texture, portions: $('portions').valueAsNumber };
-    if ((sub === 'ingredient' || sub === 'food') && buildDraft.tags.length) {
-      b.tags = [...buildDraft.tags];
+    if (sub === 'ingredient' && buildDraft.ingredientDefId) {
+      b.defId = buildDraft.ingredientDefId;
     }
     if (parentId) b.parentId = parentId;
     return { b, isPlace: false, template: null, mode };
@@ -2123,20 +2171,23 @@ function mount(state, signal) {
     const locSummary = isPlace
       ? (extraCount ? `连接 ${targetName} 等 ${extraCount + 1} 处` : `连接 ${targetName}`)
       : containerItem ? `放入 ${targetName} · ${containerItem.name}` : `放在 ${targetName}`;
-    const tagSummary = Array.isArray(b.tags) && b.tags.length ? `标签：${b.tags.map(t => CULINARY_TAG_LABELS[t] || t).join('、')}` : '';
+    const ing = b.kind === 'ingredient' && b.defId ? ingredientById(b.defId) : null;
+    const ingSummary = ing
+      ? (ing.name && b.name && ing.name !== b.name ? `${ing.groupLabel} · ${ing.name}` : ing.groupLabel)
+      : '';
     const regionLabel = isPlace && b.regionId ? worldRegions()[b.regionId]?.name : '';
     const sightName = b.sightId ? (sightCatalog().find(x => x.id === b.sightId)?.name || b.sightId) : '';
     const detail = [
       regionLabel,
       b.region,
       template?.name || label(b.kind),
+      ingSummary,
       b.name || '未命名',
       isPlace && (b.sheltered ? '室内避雨' : '户外露天'),
       sightName && `景观：${sightName}`,
       b.capacity && `容量 ${b.capacity}`,
       b.pages && `${b.pages.length} 页`,
       b.portions && `${b.portions} 份`,
-      tagSummary,
     ].filter(Boolean);
     $('build-preview').replaceChildren(tile(b), node('div','',detail.join(' · '),node('small','',locSummary)));
   }
@@ -2185,7 +2236,7 @@ function mount(state, signal) {
         : '可选同时连接多个公开地点，形成环形或多通路小镇拓扑（最多 16 个）。');
   }
 
-  function updateBuild() {
+  function updateBuild({ enteringIngredient = false } = {}) {
     const mode = buildDraft.mode;
     for (const btn of $('build-modes').children) {
       btn.setAttribute('aria-selected', btn.dataset.mode === mode ? 'true' : 'false');
@@ -2269,21 +2320,20 @@ function mount(state, signal) {
     }
     const isPortionKind = mode === 'consumable' && sub !== 'vessel';
     const isVesselKind = mode === 'consumable' && sub === 'vessel';
-    const isCulinary = mode === 'consumable' && (sub === 'ingredient' || sub === 'food');
+    const isIngredient = mode === 'consumable' && sub === 'ingredient';
     show('portions-field', isPortionKind);
     $('portions').disabled = !isPortionKind;
     $('portions').required = isPortionKind;
     show('vessel-capacity-field', isVesselKind);
     $('vessel-capacity').disabled = !isVesselKind;
     $('vessel-capacity').required = isVesselKind;
-    show('culinary-tags-field', isCulinary);
+    show('standard-ingredient-field', isIngredient);
+    $('ingredient-group').disabled = !isIngredient;
+    $('ingredient-select').disabled = !isIngredient;
     if (mode === 'consumable') {
       text('consumable-hint', consumableHints[sub] || '');
-      if (isCulinary) {
-        renderCulinaryTags();
-        text('culinary-tags-hint', sub === 'ingredient'
-          ? `已选 ${buildDraft.tags.length}/8 个标签。建议至少选 1 个主类标签（如水果、蔬菜、海鲜、香草/茶叶），以便在海盐小灶台或陶土茶壶做菜。`
-          : `已选 ${buildDraft.tags.length}/8 个标签（可选；不选也可直接作为普通食物食用）。`);
+      if (isIngredient) {
+        renderStandardIngredientSelector({ autofill: enteringIngredient });
       }
     }
 
@@ -2315,10 +2365,13 @@ function mount(state, signal) {
 
   function resetConstructionDraft(mode = 'book') {
     $('construction').reset();
+    const catalog = ingredientCatalog();
     buildDraft.mode = mode;
     buildDraft.fixtureTemplate = (state.world.templates || []).some(t => t.id === 'seat') ? 'seat' : (state.world.templates?.[0]?.id ?? '');
     buildDraft.consumableKind = 'ingredient';
-    buildDraft.tags = [];
+    buildDraft.ingredientGroup = 'all';
+    buildDraft.ingredientDefId = catalog[0]?.defId || '';
+    buildDraft.nameTouched = false;
     buildDraft.pages = [''];
     buildDraft.sheltered = true;
     buildDraft.shelteredTouched = false;
@@ -2345,18 +2398,50 @@ function mount(state, signal) {
 
   for (const btn of $('build-modes').children) {
     btn.onclick = () => {
+      const prevMode = buildDraft.mode;
+      const prevIng = prevMode === 'consumable' && buildDraft.consumableKind === 'ingredient'
+        ? ingredientById(buildDraft.ingredientDefId)
+        : null;
       buildDraft.mode = btn.dataset.mode;
+      if (prevIng && buildDraft.mode !== 'consumable' && !buildDraft.nameTouched && $('building-name').value.trim() === prevIng.name) {
+        $('building-name').value = '';
+      }
       problem('');
-      updateBuild();
+      updateBuild({ enteringIngredient: buildDraft.mode === 'consumable' && buildDraft.consumableKind === 'ingredient' && prevMode !== 'consumable' });
     };
   }
   for (const btn of $('consumable-kinds').children) {
     btn.onclick = () => {
+      const prevSub = buildDraft.consumableKind;
+      const prevIng = prevSub === 'ingredient' ? ingredientById(buildDraft.ingredientDefId) : null;
       buildDraft.consumableKind = btn.dataset.consumable;
+      if (prevIng && buildDraft.consumableKind !== 'ingredient' && !buildDraft.nameTouched && $('building-name').value.trim() === prevIng.name) {
+        $('building-name').value = '';
+      }
       problem('');
-      updateBuild();
+      updateBuild({ enteringIngredient: buildDraft.consumableKind === 'ingredient' && prevSub !== 'ingredient' });
     };
   }
+  on('ingredient-group', 'change', () => {
+    const prevDefId = buildDraft.ingredientDefId;
+    buildDraft.ingredientGroup = $('ingredient-group').value;
+    const catalog = ingredientCatalog();
+    const filtered = buildDraft.ingredientGroup === 'all'
+      ? catalog
+      : catalog.filter(item => item.group === buildDraft.ingredientGroup);
+    const nextDefId = filtered.some(item => item.defId === prevDefId) ? prevDefId : (filtered[0]?.defId || '');
+    buildDraft.ingredientDefId = nextDefId;
+    problem('');
+    renderStandardIngredientSelector({ autofill: nextDefId !== prevDefId, prevDefId });
+    updateBuildPreviewOnly();
+  });
+  on('ingredient-select', 'change', () => {
+    const prevDefId = buildDraft.ingredientDefId;
+    buildDraft.ingredientDefId = $('ingredient-select').value;
+    problem('');
+    renderStandardIngredientSelector({ autofill: true, prevDefId });
+    updateBuildPreviewOnly();
+  });
   click('shelter-indoor', () => { buildDraft.sheltered = true; buildDraft.shelteredTouched = true; updateBuild(); });
   click('shelter-outdoor', () => { buildDraft.sheltered = false; buildDraft.shelteredTouched = true; updateBuild(); });
   on('place-kind', 'change', () => {
@@ -2379,7 +2464,14 @@ function mount(state, signal) {
     updateBuildPreviewOnly();
   });
   on('construction', 'input', event => {
-    if (event.target.closest('.book-pages-list, #paste-split-box, #place-extra-neighbors')) return;
+    if (event.target.closest('.book-pages-list, #paste-split-box, #place-extra-neighbors') || event.target.id === 'ingredient-group' || event.target.id === 'ingredient-select') return;
+    if (event.target.id === 'building-name') {
+      const activeIng = buildDraft.mode === 'consumable' && buildDraft.consumableKind === 'ingredient'
+        ? ingredientById(buildDraft.ingredientDefId)
+        : null;
+      const currentVal = $('building-name').value.trim();
+      buildDraft.nameTouched = Boolean(!activeIng || currentVal !== activeIng.name);
+    }
     if (event.target.id === 'region-id') buildDraft.regionId = $('region-id').value;
     if (event.target.id === 'place-sight-select') buildDraft.placeSightId = $('place-sight-select').value;
     if (event.target.id === 'panel-sight') buildDraft.panelSightId = $('panel-sight').value;
@@ -2639,11 +2731,11 @@ function mount(state, signal) {
         return problem('请填写 1–50 页书页内容，每页 1–1000 字且不可全为空白。');
       }
     }
-    if (b.kind === 'ingredient' && (!Array.isArray(b.tags) || !b.tags.some(t => MAIN_CULINARY_TAG_SET.has(t)))) {
-      return problem('烹饪食材请至少选择 1 个主类标签（如水果、蔬菜、海鲜或香草/茶叶），以便灶台与茶壶匹配菜谱。');
-    }
-    if (Array.isArray(b.tags) && b.tags.length > 8) {
-      return problem('烹饪标签最多选择 8 个。');
+    if (b.kind === 'ingredient') {
+      const validIng = ingredientCatalog().some(item => item.defId === b.defId);
+      if (!b.defId || !validIng) {
+        return problem('请选择有效的标准烹饪食材。');
+      }
     }
     if (b.template && template?.maxCapacity > 0 && (!Number.isSafeInteger(b.capacity) || b.capacity < 1 || b.capacity > template.maxCapacity)) {
       return problem(`请填写 1–${template.maxCapacity} 的有效容量。`);
@@ -2871,6 +2963,7 @@ function mount(state, signal) {
   let panel = 'profile';
   const activePanel = id => view === 'settings' && panel === id && current();
   function switchPanel(next) {
+    if (next !== 'growth') { growthEasterClicks = 0; growthEasterLastClick = 0; }
     panel = next;
     for (const b of categories) {
       const id = b.getAttribute('aria-controls');
@@ -2880,7 +2973,26 @@ function mount(state, signal) {
     show('role-settings', !['town','export','status'].includes(panel));
     navigate('settings');
   }
-  for (const category of categories) category.onclick = () => switchPanel(category.getAttribute('aria-controls').slice(0,-6));
+  for (const category of categories) category.onclick = () => {
+    const next = category.getAttribute('aria-controls').slice(0,-6);
+    if (next === 'growth') {
+      const clickNow = Date.now();
+      growthEasterClicks = (clickNow - growthEasterLastClick <= 1500) ? growthEasterClicks + 1 : 1;
+      growthEasterLastClick = clickNow;
+      switchPanel(next);
+      if (growthEasterClicks > 5) {
+        growthEasterClicks = 0;
+        growthEasterLastClick = 0;
+        if (isGrowthEditActive()) {
+          toast(`测试编辑模式已开启 · 剩余 ${formatGrowthCountdown(growthEditExpiresAt - Date.now())}`);
+        } else {
+          openSheet('growth-easter-egg', '记忆编辑确认');
+        }
+      }
+      return;
+    }
+    switchPanel(next);
+  };
   for (const id of ['open-growth','role-growth']) click(id, () => switchPanel('growth'));
   click('role-chat', () => { publicChat = false; mobileThreadOpen = true; navigate('chat'); });
   click('town-build', () => $('build').click());
@@ -3054,6 +3166,78 @@ function mount(state, signal) {
 
   // A page belongs to one viewer lifetime, role, tab and state revision.
   let growth, growthTab = 'profile';
+  let growthEasterClicks = 0, growthEasterLastClick = 0;
+  let growthEditExpiresAt = 0, growthEditTimer, growthEditCountdownTimer, growthEditLastServerExpiresAt = 0, growthEditLocallyExpiredFor = 0;
+  const isGrowthEditActive = () => growthEditExpiresAt > Date.now();
+  function formatGrowthCountdown(ms) {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+    const ss = String(totalSec % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }
+  function syncGrowthEditBanner() {
+    const remaining = growthEditExpiresAt - Date.now();
+    if (remaining <= 0) {
+      if (growthEditExpiresAt > 0) expireGrowthEdit();
+      else {
+        text('growth-edit-banner', '');
+        show('growth-edit-banner', false);
+      }
+      return;
+    }
+    text('growth-edit-banner', `测试编辑模式已开启 · 剩余 ${formatGrowthCountdown(remaining)}，到期后自动关闭并恢复只读`);
+    show('growth-edit-banner', true);
+  }
+  function startGrowthEditTimer(remainingMs) {
+    clearTimeout(growthEditTimer);
+    clearInterval(growthEditCountdownTimer);
+    growthEditTimer = growthEditCountdownTimer = undefined;
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+      expireGrowthEdit();
+      return;
+    }
+    growthEditExpiresAt = Date.now() + remainingMs;
+    growthEditTimer = setTimeout(() => expireGrowthEdit(), remainingMs);
+    growthEditCountdownTimer = setInterval(() => syncGrowthEditBanner(), 1000);
+    syncGrowthEditBanner();
+  }
+  function expireGrowthEdit() {
+    const wasActive = growthEditExpiresAt > 0 || Boolean(growthEditTimer) || Boolean(growthEditCountdownTimer);
+    if (growthEditLastServerExpiresAt > 0) growthEditLocallyExpiredFor = growthEditLastServerExpiresAt;
+    growthEditExpiresAt = 0;
+    clearTimeout(growthEditTimer);
+    clearInterval(growthEditCountdownTimer);
+    growthEditTimer = growthEditCountdownTimer = undefined;
+    text('growth-edit-banner', '');
+    show('growth-edit-banner', false);
+    if (modal && ['growth-item-edit', 'growth-easter-egg'].includes(modal.id)) closeSheet();
+    clearGrowth();
+    if (activePanel('growth')) renderGrowth();
+    controls();
+    if (wasActive) toast('5 分钟记忆编辑模式已结束，已恢复只读原样');
+  }
+  function syncGrowthEditFromState(data) {
+    if (typeof data?.growthEditExpiresAt !== 'number') return;
+    if (data.growthEditExpiresAt === 0) {
+      growthEditLastServerExpiresAt = 0;
+      growthEditLocallyExpiredFor = 0;
+      if (growthEditExpiresAt > 0) expireGrowthEdit();
+      return;
+    }
+    if (data.growthEditExpiresAt > 0) {
+      if (data.growthEditExpiresAt === growthEditLocallyExpiredFor) return;
+      growthEditLastServerExpiresAt = data.growthEditExpiresAt;
+      if (growthEditExpiresAt === 0) {
+        const serverNow = Number.isFinite(data.growthEditServerNow) && data.growthEditServerNow > 0
+          ? data.growthEditServerNow
+          : (Number.isFinite(data.world?.watermark?.generatedAt) && data.world.watermark.generatedAt > 1e12
+            ? data.world.watermark.generatedAt
+            : Date.now());
+        const remaining = Math.max(0, data.growthEditExpiresAt - serverNow);
+        if (remaining > 0) startGrowthEditTimer(remaining);
+      }
+    }
+  }
   for (const [id,title] of Object.entries({profile:'档案',memory:'共同记忆',plans:'待办与约定',diary:'日记',memos:'备忘',growth:'成长',relations:'关系'})) {
     const tab = button(title, () => { growthTab = id; renderGrowth(); });
     tab.dataset.tab = id;
@@ -3062,21 +3246,239 @@ function mount(state, signal) {
   const cognitionKindLabels = {
     self_alias:'自我称呼', owner_alias:'主人称呼', preference:'偏好', trait:'性格', growth_trait:'成长',
     habit:'习惯', boundary:'底线', wish:'念头', relationship_note:'人际印象', relation_fact:'关系认知',
+    fact:'见闻事实',
   };
+  const growthProgressOptions = [
+    ['todo', '待办'],
+    ['promise', '本人承诺'],
+    ['ongoing', '自述进行中'],
+    ['postponed', '本人推迟'],
+    ['cancelled', '本人取消'],
+    ['reportedDone', '自述已完成'],
+  ];
+  const growthEditKindHints = {
+    cognition: '修改这条稳定认知内容，保存后将同步更新角色认知记录。',
+    note: '修改这条公开笔记的内容与进度状态。',
+    summary: '修改这条阶段生活摘要正文与标签（最多 12 个标签）。',
+    exchange: '修改这段对话记录中的双方文本（对方消息最多 500 字，角色回复最多 1024 字），保存后将同步记忆检索索引。',
+    moment: '修改这条公开朋友圈动态的正文内容。',
+    persona_identity: '修改角色的显示名与对你的称呼。',
+  };
+  function buildGrowthField(labelText, control) {
+    return node('label', '', labelText, control);
+  }
+  function openGrowthEditModal(target) {
+    if (!isGrowthEditActive() || !target || !current()) return;
+    openSheet('growth-item-edit', '修改记忆内容', { owner: selected, editTarget: target });
+    text('growth-edit-kind-hint', growthEditKindHints[target.kind] || '修改记忆内容。');
+    const fields = [];
+    if (target.kind === 'cognition') {
+      if (target.editableSubject) {
+        const subj = node('input');
+        subj.id = 'growth-edit-subject';
+        subj.maxLength = 64;
+        subj.value = target.subject || '';
+        subj.placeholder = '可留空或填写具体对象';
+        fields.push(buildGrowthField('主题对象（可选）', subj));
+      }
+      const val = node('textarea');
+      val.id = 'growth-edit-value';
+      val.rows = 3;
+      val.maxLength = ['self_alias', 'owner_alias'].includes(target.cognitionKind) ? 128 : 512;
+      val.required = true;
+      val.value = target.value || '';
+      fields.push(buildGrowthField('认知内容', val));
+    } else if (target.kind === 'note') {
+      const titleEl = node('input');
+      titleEl.id = 'growth-edit-title';
+      titleEl.maxLength = 64;
+      titleEl.required = true;
+      titleEl.value = target.title || '';
+      fields.push(buildGrowthField('标题', titleEl));
+      if (target.progress !== undefined) {
+        const prog = node('select');
+        prog.id = 'growth-edit-progress';
+        const opts = growthProgressOptions.some(([v]) => v === target.progress)
+          ? growthProgressOptions
+          : [[target.progress, target.progress], ...growthProgressOptions];
+        for (const [v, t] of opts) prog.append(new Option(t, v));
+        prog.value = target.progress;
+        fields.push(buildGrowthField('进度状态', prog));
+      }
+      const body = node('textarea');
+      body.id = 'growth-edit-text';
+      body.rows = 5;
+      body.maxLength = 1024;
+      body.required = true;
+      body.value = target.text || '';
+      fields.push(buildGrowthField('正文', body));
+    } else if (target.kind === 'summary') {
+      const body = node('textarea');
+      body.id = 'growth-edit-text';
+      body.rows = 5;
+      body.maxLength = 1024;
+      body.required = true;
+      body.value = target.text || '';
+      fields.push(buildGrowthField('摘要正文', body));
+      const tags = node('input');
+      tags.id = 'growth-edit-tags';
+      tags.maxLength = 400;
+      tags.placeholder = '逗号或顿号分隔，最多 12 个';
+      tags.value = Array.isArray(target.tags) ? target.tags.join(', ') : '';
+      fields.push(buildGrowthField('阶段标签（最多 12 个）', tags));
+    } else if (target.kind === 'exchange') {
+      const u = node('textarea');
+      u.id = 'growth-edit-user-text';
+      u.rows = 3;
+      u.maxLength = 500;
+      u.required = true;
+      u.value = target.userText || '';
+      fields.push(buildGrowthField('对方消息（最多 500 字）', u));
+      const r = node('textarea');
+      r.id = 'growth-edit-reply-text';
+      r.rows = 4;
+      r.maxLength = 1024;
+      r.required = true;
+      r.value = target.replyText || '';
+      fields.push(buildGrowthField('角色回复（最多 1024 字）', r));
+    } else if (target.kind === 'moment') {
+      const body = node('textarea');
+      body.id = 'growth-edit-text';
+      body.rows = 5;
+      body.maxLength = 1000;
+      body.required = true;
+      body.value = target.text || '';
+      fields.push(buildGrowthField('朋友圈正文', body));
+    } else if (target.kind === 'persona_identity') {
+      const n = node('input');
+      n.id = 'growth-edit-name';
+      n.maxLength = 24;
+      n.required = true;
+      n.value = target.name || '';
+      fields.push(buildGrowthField('显示名', n));
+      const a = node('input');
+      a.id = 'growth-edit-address';
+      a.maxLength = 24;
+      a.required = true;
+      a.value = target.address || '';
+      fields.push(buildGrowthField('对你的称呼', a));
+    }
+    $('growth-edit-fields').replaceChildren(...fields);
+    controls();
+  }
+  click('growth-egg-cancel', closeSheet);
+  click('growth-egg-confirm', async () => {
+    if (!modal || modal.id !== 'growth-easter-egg' || modal.unlocking || writing || offline || signal.aborted || stale(modal)) return;
+    epoch++;
+    writing = true;
+    modal.unlocking = true;
+    problem('');
+    controls();
+    let unlocked = false, reload = false;
+    try {
+      const data = await api('growth-unlock', { version: modal.version, requestId: crypto.randomUUID() });
+      if (signal.aborted) return;
+      epoch++;
+      const remaining = Math.max(0, (data.expiresAt ?? 0) - (data.serverNow ?? Date.now()));
+      growthEditLastServerExpiresAt = data.expiresAt ?? 0;
+      growthEditLocallyExpiredFor = 0;
+      unlocked = true;
+      startGrowthEditTimer(remaining);
+      closeSheet();
+      clearGrowth();
+      renderGrowth();
+    } catch (e) {
+      if (signal.aborted) return;
+      reload = Boolean(e.conflict);
+      problem(failure(e));
+    } finally {
+      if (!signal.aborted) {
+        writing = false;
+        if (!unlocked && modal?.id === 'growth-easter-egg') modal.unlocking = false;
+        controls();
+        if (reload) await refresh();
+      }
+    }
+  });
+  click('cancel-growth-edit', closeSheet);
+  submit('growth-item-edit', () => {
+    if (!modal || modal.id !== 'growth-item-edit') return;
+    if (!isGrowthEditActive()) { expireGrowthEdit(); return; }
+    const target = modal.editTarget;
+    if (!target || !modal.owner) return;
+    const payload = { personaId: modal.owner, targetKind: target.kind, editRef: target.editRef };
+    if (target.kind === 'cognition') {
+      const val = $('growth-edit-value').value.trim();
+      if (!val) return problem('请填写认知内容。');
+      payload.value = val;
+      if (target.editableSubject) {
+        const subj = $('growth-edit-subject').value.trim();
+        if (subj !== target.subject && ['self', 'owner'].includes(subj.toLowerCase())) {
+          return problem('主题对象不能改为 self 或 owner。');
+        }
+        payload.subject = subj;
+      }
+    } else if (target.kind === 'note') {
+      const titleVal = $('growth-edit-title').value.trim();
+      const textVal = $('growth-edit-text').value.trim();
+      if (!titleVal || !textVal) return problem('请填写标题和正文。');
+      payload.title = titleVal;
+      payload.text = textVal;
+      if (target.progress !== undefined) payload.progress = $('growth-edit-progress').value;
+    } else if (target.kind === 'summary') {
+      const textVal = $('growth-edit-text').value.trim();
+      if (!textVal) return problem('请填写摘要正文。');
+      const rawTags = $('growth-edit-tags').value.trim();
+      const tags = rawTags ? rawTags.split(/[,，、\n]+/).map(s => s.trim()).filter(Boolean) : [];
+      if (tags.length > 12) return problem('阶段标签最多 12 个。');
+      if (tags.some(t => t.length > 32)) return problem('单个标签不能超过 32 字。');
+      payload.text = textVal;
+      payload.tags = tags;
+    } else if (target.kind === 'exchange') {
+      const userText = $('growth-edit-user-text').value.trim();
+      const replyText = $('growth-edit-reply-text').value.trim();
+      if (!userText || !replyText) return problem('请填写对方消息和角色回复。');
+      payload.userText = userText;
+      payload.replyText = replyText;
+    } else if (target.kind === 'moment') {
+      const textVal = $('growth-edit-text').value.trim();
+      if (!textVal) return problem('请填写朋友圈正文。');
+      payload.text = textVal;
+    } else if (target.kind === 'persona_identity') {
+      const nameVal = $('growth-edit-name').value.trim();
+      const addrVal = $('growth-edit-address').value.trim();
+      if (!nameVal || !addrVal || /[\r\n]/.test(nameVal) || /[\r\n]/.test(addrVal)) {
+        return problem('请填写有效的显示名和称呼（不能换行）。');
+      }
+      payload.name = nameVal;
+      payload.address = addrVal;
+    }
+    write('growth-edit', payload, modal, () => {
+      closeSheet();
+      clearGrowth();
+      renderGrowth();
+      toast('记忆内容已更新');
+    });
+  });
   function renderGroupedCognitions(grouped) {
     if (!grouped || typeof grouped !== 'object') {
       $('growth-cognitions').replaceChildren();
       show('growth-cognitions', false);
       return;
     }
+    const editableMode = isGrowthEditActive();
     const buildCard = (item, fallbackKind) => {
       const kindText = cognitionKindLabels[item?.kind] || fallbackKind;
       const visText = item?.visibility === 'public' ? '公开' : '个人';
       const subject = typeof item?.subject === 'string' && item.subject && !['self','owner'].includes(item.subject) ? `${item.subject}：` : '';
+      const headRight = node('div', 'cog-item-actions', node('span', 'cog-tag', `${kindText} · ${visText}`));
+      if (editableMode && item?.editable !== false && item?.editTarget) {
+        headRight.append(button('修改', () => openGrowthEditModal(item.editTarget), 'outline cog-edit-btn'));
+      }
       return node('div', 'cog-item',
         node('div', 'cog-item-head',
           node('strong', '', `${subject}${item?.value || ''}`),
-          node('span', 'cog-tag', `${kindText} · ${visText}`)),
+          headRight),
         node('small', '', item?.updatedAt ? `更新于 ${stamp(Math.floor(item.updatedAt / 1000))}` : '只读稳定认知'));
     };
     const groups = [
@@ -3088,11 +3490,12 @@ function mount(state, signal) {
         ...(Array.isArray(grouped.wishes) ? grouped.wishes : []),
       ], fallback:'性格'},
       {title:'人际印象', items:Array.isArray(grouped.relationships) ? grouped.relationships : [], fallback:'印象'},
+      {title:'见闻事实', items:Array.isArray(grouped.facts) ? grouped.facts : [], fallback:'事实'},
     ];
     const sections = groups.map(g => {
       const details = node('details', 'cog-group');
       if (g.items.length) details.open = true;
-      details.append(node('summary', '', node('span', '', g.title), node('span', 'badge', `${g.items.length} 条 · 只读`)));
+      details.append(node('summary', '', node('span', '', g.title), node('span', 'badge', `${g.items.length} 条 · ${editableMode ? '可编辑' : '只读'}`)));
       details.append(g.items.length
         ? node('div', 'cog-list', ...g.items.map(it => buildCard(it, g.fallback)))
         : node('p', 'cog-note', '暂未形成相关只读认知。'));
@@ -3139,12 +3542,18 @@ function mount(state, signal) {
       const items = tab === 'profile' && page.hasGrouped
         ? data.items.filter(item => item.source !== '跨场景稳定认知 · 只读')
         : data.items;
+      const editableMode = isGrowthEditActive();
       const entries = items.map(item => {
         const entry = node('article','record',node('strong','',item.title),node('p','',item.text),
-          node('small','',[`来源 · ${item.source || '未注明'}`,item.at && stamp(item.at),item.status].filter(Boolean).join(' · ')));
+          node('small','',[ `来源 · ${item.source || '未注明'}`,item.at && stamp(item.at),item.status].filter(Boolean).join(' · ')));
+        const actions = [];
         if (item.room && (p.session === item.room || p.sessions.some(s => s.id === item.room))) {
-          entry.append(button('查看原会话', () => openHistory(item.room),'outline'));
+          actions.push(button('查看原会话', () => openHistory(item.room),'outline'));
         }
+        if (editableMode && item.editable !== false && item.editTarget) {
+          actions.push(button('修改', () => openGrowthEditModal(item.editTarget), 'outline growth-edit-btn'));
+        }
+        if (actions.length) entry.append(node('div', 'inline record-actions', ...actions));
         return entry;
       });
       $('growth-items').append(...entries);
@@ -3419,6 +3828,7 @@ function mount(state, signal) {
       else if (loginStatus() === 'connecting') channelScope.awaitingCode = true;
     }
   });
+  syncGrowthEditFromState(state);
   navigate(pendingWorld ? 'world' : 'chat');
   if (pendingWorld) {
     recoverWorld();

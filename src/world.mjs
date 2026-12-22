@@ -2,8 +2,8 @@ import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-ru
 import {resolveDefId, salienceTierOf, getDef} from './item-catalog.mjs';
 import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
 import {sightInfo, defaultRegionForPlace, defaultAnchorPlaceForSight, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
-import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion} from './tool-catalog.mjs';
-import {toolDefinition,lifeV5Definition,lifeV6Definition,validArgs,validV2,validV3,validV5,validV6} from './life-tools.mjs';
+import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion} from './tool-catalog.mjs';
+import {toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,validArgs,validV2,validV3,validV5,validV6,validV7} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
@@ -166,10 +166,10 @@ function exact(obj, keys) {
   });
 }
 
-function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false) {
+function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false, v7 = false) {
   if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
   const { callId, name, args } = call;
-  const ok = v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
+  const ok = v7 ? validV7(name, args) : v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
   return ok ? structuredClone({callId,name,args}) : null;
 }
 
@@ -528,14 +528,15 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
   }
 
   function trustedContext(ctx) {
-    const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true || ctx.bionicMemory===true || ctx.ecologyV6===true;
+    const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true || ctx.bionicMemory===true || ctx.ecologyV6===true || ctx.culinaryV7===true;
     const policy=hasPolicyFlag && currentPolicy(person?.(ctx.personaId));
-    const ecologyV6=policy ? policy.catalogVersion===ecologyCatalogVersion : (ctx.ecologyV6===true && !person);
-    const bionicMemory=policy ? ([bionicCatalogVersion, ecologyCatalogVersion].includes(policy.catalogVersion)) : ((ctx.bionicMemory===true || ecologyV6) && !person);
-    const lifeV3=policy ? ([sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion].includes(policy.catalogVersion)) : ((ctx.lifeV3===true || bionicMemory) && !person);
+    const culinaryV7=policy ? policy.catalogVersion===culinaryCatalogVersion : (ctx.culinaryV7===true && !person);
+    const ecologyV6=policy ? ([ecologyCatalogVersion, culinaryCatalogVersion].includes(policy.catalogVersion)) : ((ctx.ecologyV6===true || culinaryV7) && !person);
+    const bionicMemory=policy ? ([bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion].includes(policy.catalogVersion)) : ((ctx.bionicMemory===true || ecologyV6) && !person);
+    const lifeV3=policy ? ([sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion].includes(policy.catalogVersion)) : ((ctx.lifeV3===true || bionicMemory) && !person);
     const lifeV2=policy ? (policy.catalogVersion===lifeCatalogVersion || lifeV3) : ((ctx.lifeV2===true && !person) || lifeV3);
     const privateLifeRecall=lifeV2 && ctx.privateLifeRecall===true && privateLetter?.(ctx)===true;
-    return Object.freeze({...ctx,lifeV2,lifeV3,bionicMemory,ecologyV6,originalPlan:!!policy?.original,privateLifeRecall});
+    return Object.freeze({...ctx,lifeV2,lifeV3,bionicMemory,ecologyV6,culinaryV7,originalPlan:!!policy?.original,privateLifeRecall});
   }
   function context(ctx) {
     const c=trustedContext(ctx);
@@ -844,13 +845,14 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         }
       }
     }
-    const v6=subjectKind==='persona' && c.ecologyV6;
+    const v7=subjectKind==='persona' && c.culinaryV7;
+    const v6=subjectKind==='persona' && (c.ecologyV6 || c.culinaryV7);
     const v5=subjectKind==='persona' && c.bionicMemory;
     const v3=subjectKind==='persona' && c.lifeV3;
     const v2=subjectKind==='persona' && c.lifeV2;
-    const call = parseCall(raw, subjectKind, v2, v3, v5, v6);
+    const call = parseCall(raw, subjectKind, v2, v3, v5, v6, v7);
     if (!call || (c.originalPlan && call.name==='viewPlan' && call.args.pageRef)) {
-      const knownDef = v6 ? lifeV6Definition(raw?.name) : v5 ? lifeV5Definition(raw?.name) : toolDefinition(raw?.name, subjectKind);
+      const knownDef = v7 ? lifeV7Definition(raw?.name) : v6 ? lifeV6Definition(raw?.name) : v5 ? lifeV5Definition(raw?.name) : toolDefinition(raw?.name, subjectKind);
       return rejected(text(raw?.name) && !knownDef
         ? 'CAPABILITY_UNAVAILABLE' : 'INVALID_ARGUMENT');
     }
@@ -873,7 +875,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (first.result) return first.result;
     if (first.target && !first.target.rejected) beforeCommit?.();
     return write(() => {
-      if (!parseCall(call, subjectKind, v2, v3, v5, v6)) return rejected('INVALID_ARGUMENT');
+      if (!parseCall(call, subjectKind, v2, v3, v5, v6, v7)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();

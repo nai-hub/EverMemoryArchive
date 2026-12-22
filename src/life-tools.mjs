@@ -273,3 +273,28 @@ export function validV6(name, args) {
   }
   return validV5(name, args);
 }
+
+// ema-tools/7: culinary catalog extending use with 0..5 inputRefs and optional declarative text.
+const v7Extended = new Map([
+  ['use', object({
+    targetRef: ref,
+    affordanceRef: ref,
+    inputRefs: {type: 'array', items: ref, minItems: 0, maxItems: 5},
+    text: {...text, maxLength: 160},
+  }, ['targetRef', 'affordanceRef'])],
+]);
+const v7Help = {
+  use: 'Use one visible declared affordance, with up to 5 authorized input references or optional text when the affordance accepts text.',
+};
+export function lifeV7Definition(name) {
+  if (v7Extended.has(name)) return {name, description: v7Help[name], parameters: structuredClone(v7Extended.get(name))};
+  return lifeV5Definition(name);
+}
+export function validV7(name, args) {
+  if (name === 'use') {
+    if (!conforms(args, v7Extended.get('use'))) return false;
+    if ('text' in args && !args.text.trim()) return false;
+    return true;
+  }
+  return validV5(name, args);
+}

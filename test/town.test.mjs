@@ -883,3 +883,116 @@ test('R12-13 · public room multi-@ wakes all mentioned roles with P07 isolation
   assert.deepEqual(expMulti.mentions, ['aa', 'bb']);
   assert.deepEqual(expLegacy.mentions, ['cc']);
 });
+
+test('EO-04 · growth-unlock 与 growth-edit 的 viewer 权限、同源/JSON 门禁、超时与重启失效验证', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-town-eo04-'));
+  const file = join(dir, 'town.sqlite');
+  let ms = Date.UTC(2026, 11, 22, 8, 0, 0);
+  let allowed = true;
+  const open = (viewer = 'owner') => openTown({
+    budgetMode: 'enforced', sdk, file, projectId: 'eo04-town', world, card,
+    clock: () => ms, automatic: false, authorized: () => allowed, viewer,
+    async generate() { return { inputUnits: 100, outputUnits: 10, value: [sdk.assistantText('ok')] }; },
+  });
+  let ownerApi = open('owner');
+  t.after(async () => { await ownerApi.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const callOwner = async (op, body, expected = 200, headers = { 'content-type': 'application/json' }) => {
+    const res = await ownerApi.handle({ method: body ? 'POST' : 'GET', path: '/town/' + op, headers, body });
+    assert.equal(res.status, expected, `${op}: ${res.body?.error}`);
+    return res.body;
+  };
+
+  await callOwner('create', { ...create('aa'), version: (await callOwner('state')).version, requestId: randomUUID() });
+  const stInit = await callOwner('state');
+  assert.equal(stInit.growthEditExpiresAt, 0);
+  assert.equal(Object.hasOwn(stInit, 'growthEditServerNow'), false);
+
+  // Cross-site & wrong content-type rejected with 403
+  await callOwner('growth-unlock', { version: (await callOwner('state')).version, requestId: randomUUID() }, 403, {
+    'content-type': 'application/json', 'sec-fetch-site': 'cross-site',
+  });
+  await callOwner('growth-unlock', { version: (await callOwner('state')).version, requestId: randomUUID() }, 403, {
+    'content-type': 'text/plain',
+  });
+
+  // Un-unlocked growth-edit rejected with 403
+  await callOwner('growth-edit', {
+    version: (await callOwner('state')).version, requestId: randomUUID(),
+    personaId: 'aa', targetKind: 'persona_identity', editRef: 'any', name: '新名', address: '伙伴',
+  }, 403);
+
+  // Owner unlocks for 300_000 ms
+  const ver = (await callOwner('state')).version;
+  const unlocked = await callOwner('growth-unlock', { version: ver, requestId: randomUUID() });
+  assert.equal(unlocked.unlocked, true);
+  assert.equal(unlocked.expiresAt, ms + 300_000);
+  const stAfterUnlock = await callOwner('state');
+  assert.equal(stAfterUnlock.growthEditExpiresAt, ms + 300_000);
+  assert.equal(stAfterUnlock.growthEditServerNow, ms);
+  {
+    const ro = new DatabaseSync(file, { readOnly: true });
+    try {
+      const hostBefore = ro.prepare('SELECT host_ms FROM ema_store').get().host_ms;
+      assert.equal(hostBefore, ms);
+      ms += 5_000;
+      const stAdvanced = await callOwner('state');
+      assert.equal(stAdvanced.growthEditExpiresAt, hostBefore + 300_000);
+      assert.equal(stAdvanced.growthEditServerNow, ms);
+      assert.equal(ro.prepare('SELECT host_ms FROM ema_store').get().host_ms, hostBefore);
+    } finally {
+      ro.close();
+    }
+  }
+  const gProfile = await callOwner('growth', { id: 'aa', tab: 'profile', before: 0, version: (await callOwner('state')).growthVersion });
+  const editRef = gProfile.items.find(i => i.editTarget?.kind === 'persona_identity').editTarget.editRef;
+
+  // Non-owner viewers (member / guest / ops) cannot see growthEditExpiresAt or call growth-unlock / growth-edit
+  await ownerApi.close();
+  for (const viewer of ['member', 'guest', 'ops']) {
+    const nonOwner = open(viewer);
+    const st = await nonOwner.handle({ method: 'GET', path: '/town/state', headers: {} });
+    assert.equal(st.status, 200);
+    assert.equal(Object.hasOwn(st.body, 'growthEditExpiresAt'), false);
+    assert.equal(Object.hasOwn(st.body, 'growthEditServerNow'), false);
+    const rUnlock = await nonOwner.handle({
+      method: 'POST', path: '/town/growth-unlock', headers: { 'content-type': 'application/json' },
+      body: { version: ver, requestId: randomUUID() },
+    });
+    assert.equal(rUnlock.status, 403);
+    const rEdit = await nonOwner.handle({
+      method: 'POST', path: '/town/growth-edit', headers: { 'content-type': 'application/json' },
+      body: { version: ver, requestId: randomUUID(), personaId: 'aa', targetKind: 'persona_identity', editRef, name: 'hack', address: 'hack' },
+    });
+    assert.equal(rEdit.status, 403);
+    await nonOwner.close();
+  }
+
+  // Reopen owner after restart: unlock state is automatically reset (0) and old editRef cannot edit
+  ownerApi = open('owner');
+  assert.equal((await callOwner('state')).growthEditExpiresAt, 0);
+  await callOwner('growth-edit', {
+    version: (await callOwner('state')).version, requestId: randomUUID(),
+    personaId: 'aa', targetKind: 'persona_identity', editRef, name: '重启后', address: '伙伴',
+  }, 403);
+
+  // Unlock again, verify edit succeeds, then advance clock by 300_000ms and verify 403
+  const u2 = await callOwner('growth-unlock', { version: (await callOwner('state')).version, requestId: randomUUID() });
+  const g2 = await callOwner('growth', { id: 'aa', tab: 'profile', before: 0, version: (await callOwner('state')).growthVersion });
+  const ref2 = g2.items.find(i => i.editTarget?.kind === 'persona_identity').editTarget.editRef;
+  const edited = await callOwner('growth-edit', {
+    version: (await callOwner('state')).version, requestId: randomUUID(),
+    personaId: 'aa', targetKind: 'persona_identity', editRef: ref2, name: '小星改', address: '挚友',
+  });
+  assert.equal(edited.edited, true);
+  assert.equal(edited.people[0].name, '小星改');
+
+  ms = u2.expiresAt;
+  const stExp = await callOwner('state');
+  assert.equal(stExp.growthEditExpiresAt, 0);
+  assert.equal(Object.hasOwn(stExp, 'growthEditServerNow'), false);
+  await callOwner('growth-edit', {
+    version: (await callOwner('state')).version, requestId: randomUUID(),
+    personaId: 'aa', targetKind: 'persona_identity', editRef: ref2, name: '超时', address: '挚友',
+  }, 403);
+});

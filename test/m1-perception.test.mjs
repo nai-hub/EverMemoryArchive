@@ -199,3 +199,78 @@ test('UX03 · a mismatched actor page cannot be credited to a real observation r
     eventId:receiptId,commitRef:'wrong-page',description:{...visible,actors:next.actors}})),/NEEDS_ATTENTION/);
   assert.deepEqual(f.memory.context(f.a),[]);
 });
+
+test('0.6.5 · bodyRule=2 observe() and inspect(actorRef) distinguish read, rest, preparing, sleeping (asleep) and awake', t => {
+  const worldInstanceId = 'ux03-r2';
+  const store = openStore({ file: ':memory:', worldInstanceId, projectId: 'ux03-r2', clock: () => 1000 });
+  t.after(store.close);
+  const people = runtime(store);
+  let at = 100, n = 0;
+  const shared = { ...store, clock: () => at, person: people.person };
+  const memory = cognition(shared), events = delivery({ ...shared, ingest: memory.ingest });
+  const services = { ...shared, publish: events.publish };
+  const body = material({ ...services, bodyRule: 2 }), social = createSocial({ ...services, body });
+  const world = createWorld({ ...services, body, social, memory, authorize: c => people.person(c.personaId)?.enabled === 1 });
+  const actors = [
+    { personaId: 'a', name: '观察者', placeId: 'room' },
+    { personaId: 'b', name: '青禾', placeId: 'room' },
+  ];
+  for (const { personaId, name } of actors) {
+    people.register({ personaId, profile: name, tools: ['observe', 'inspect', 'sleep', 'rest', 'read', 'controlActivity'] });
+  }
+  world.seed({
+    places: [{ id: 'room', name: '灯下' }],
+    actors,
+    items: [{ id: 'book-r2', name: '《海边笔记》', kind: 'book', pages: ['第一页', '第二页'], placeId: 'room' }],
+    bodyRule: 2,
+  });
+  assert.equal(store.db.prepare("SELECT rule FROM mat_bodies WHERE personaId='b'").get().rule, 2);
+  const ctx = (personaId, seq = 1) => ({
+    personaId, worldInstanceId, turnId: `turn-${personaId}-${seq}`, rootEventId: `root-${personaId}`,
+    leaseId: 'lease', attemptId: 'attempt', expiresAt: 5000, runtimeGeneration: 1, permissionVersion: 1,
+  });
+  const a = ctx('a', 1), b = ctx('b', 1), b2 = ctx('b', 2), b3 = ctx('b', 3);
+  const act = (c, name, args = {}) => {
+    const { visible } = world.dispatch(c, { name, args, callId: `c${++n}` });
+    events.drain();
+    return visible;
+  };
+  const observeB = () => act(a, 'observe').actors[0];
+  const inspectB = () => act(a, 'inspect', { targetRef: observeB().actorRef });
+
+  assert.deepEqual([observeB().posture, observeB().wakefulness], ['present', undefined]);
+
+  // 1) read
+  const bookRef = world.snapshot(b).items.find(i => i.name === '《海边笔记》').itemRef;
+  const readStart = act(b, 'read', { itemRef: bookRef });
+  assert.equal(readStart.status, 'accepted');
+  assert.equal(store.db.prepare("SELECT rule FROM mat_activities WHERE personaId='b' ORDER BY rowid DESC LIMIT 1").get().rule, 2);
+  assert.deepEqual([observeB().posture, observeB().wakefulness], ['read', undefined]);
+  assert.deepEqual([inspectB().posture, inspectB().wakefulness], ['read', undefined]);
+  assert.equal(act(b, 'controlActivity', { activityRef: readStart.activityRef, operation: 'cancel' }).status, 'committed');
+
+  // 2) rest
+  const restStart = act(b2, 'rest', { duration: 40 });
+  assert.equal(restStart.status, 'accepted');
+  assert.deepEqual([observeB().posture, observeB().wakefulness], ['rest', undefined]);
+  assert.deepEqual([inspectB().posture, inspectB().wakefulness], ['rest', undefined]);
+  assert.equal(act(b2, 'controlActivity', { activityRef: restStart.activityRef, operation: 'cancel' }).status, 'committed');
+
+  // 3) sleep: preparing -> sleeping (asleep) -> awake
+  const sleepStart = act(b3, 'sleep', { duration: 60 });
+  assert.equal(sleepStart.activity.stage, 'preparing');
+  assert.deepEqual([observeB().posture, observeB().wakefulness], ['present', 'preparing']);
+  assert.deepEqual([inspectB().posture, inspectB().wakefulness], ['present', 'preparing']);
+
+  at = 130;
+  assert.equal(body.advance(), 1);
+  events.drain();
+  assert.deepEqual([observeB().posture, observeB().wakefulness], ['sleeping', 'asleep']);
+  assert.deepEqual([inspectB().posture, inspectB().wakefulness], ['sleeping', 'asleep']);
+
+  at = 190;
+  assert.equal(body.advance(), 1);
+  events.drain();
+  assert.deepEqual([observeB().posture, observeB().wakefulness], ['present', 'awake']);
+  assert.deepEqual([inspectB().posture, inspectB().wakefulness], ['present', 'awake']);
+});

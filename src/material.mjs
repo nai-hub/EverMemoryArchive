@@ -1,6 +1,6 @@
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
-import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion } from './tool-catalog.mjs';
+import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion } from './tool-catalog.mjs';
 import {
   applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions,
   applyBodyElapsed, validBodyRule, bodyLevel, bodyRules, BODY_MAX, BODY_SCALE,
@@ -9,7 +9,7 @@ import {
   ensureEntityTables, acquireFacilityOccupancy, bindFacilityActivity, releaseFacilityOccupancy, facilityById, OCCUPIABLE_TEMPLATES,
 } from './object-rules.mjs';
 import { resolveDefId, defaultTagsFor, getDef } from './item-catalog.mjs';
-import { isEnvironmentEnabled, evaluatePlaceEnvironment } from './environment-rules.mjs';
+import { isEnvironmentEnabled, evaluatePlaceEnvironment, sleepLightFactor } from './environment-rules.mjs';
 
 export { bodyRules };
 
@@ -156,7 +156,7 @@ export function activitySource(db, a) {
 // only the changed coordinates and a commitment to both sides of the cut.
 function carryProof(db, row, source, upgrade) {
   const p = db.prepare('SELECT * FROM people WHERE personaId=?').get(row.personaId);
-  if (!source || ![sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
+  if (!source || ![sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
       p.permissionVersion !== row.permissionVersion || p.runtimeGeneration !== row.runtimeGeneration) return null;
   const migration = db.prepare(`SELECT * FROM tool_migrations WHERE personaId=? AND permissionVersion=? AND source='host'`)
     .get(row.personaId, row.permissionVersion);
@@ -492,6 +492,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       settle(openFocus, Math.max(openFocus.since, at), { reason: 'LEFT_PLACE', cancel: true, force: true });
     }
     releaseFacilityOccupancy(db, { personaId });
+    const openRead = get(`SELECT * FROM mat_activities WHERE personaId=? AND action='read'
+      AND status='active' ORDER BY rowid DESC LIMIT 1`, personaId);
+    if (openRead && valid(openRead)) {
+      settle(openRead, Math.max(openRead.since, at), { reason: 'LEFT_PLACE', force: true });
+    }
     let r = registry(personaId), d = dimension(personaId);
     if (!d) {
       if (r) {
@@ -808,7 +813,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (result === false || typeof result?.then === 'function') throw Error('PUBLICATION_FAILED');
     return { visible, ...meta, eventIds: [eventId], evidenceIds: evidenceId ? [evidenceId] : [] };
   }
-  function changeBody(id, start, end, action, { onBed = false, recoveryOverride = null } = {}) {
+  function changeBody(id, start, end, action, { onBed = false, recoveryOverride = null, place = null } = {}) {
     const b = body(id);
     if (!validBodyRule(b?.rule)) throw Error('BODY_RULE_FENCE');
     const sub = b.rule === 2 ? ruleState(id) : null;
@@ -816,7 +821,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const bodyAction = action === 'focus' ? undefined : action;
     const first = applyBodyElapsed(b, sub, start);
     const useOverride = Number.isSafeInteger(recoveryOverride) && recoveryOverride >= 0 && (bodyAction === 'eat' || bodyAction === 'drink');
-    const second = applyBodyElapsed(first.body, first.sub, end, useOverride ? undefined : bodyAction);
+    const sleepLight = (bodyAction === 'sleep' && end > start && isEnvironmentEnabled(db) && place)
+      ? sleepLightFactor(db, place, start, end)
+      : null;
+    const sleepFactor = sleepLight ? sleepLight.factor : 1;
+    const second = applyBodyElapsed(first.body, first.sub, end, (useOverride || sleepFactor < 1) ? undefined : bodyAction);
     if (useOverride) {
       const dim = bodyAction === 'eat' ? 'hunger' : 'thirst';
       if (b.rule === 1) {
@@ -829,16 +838,33 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         second.sub[subKey] = total % BODY_SCALE;
       }
     }
-    if (onBed && bodyAction === 'sleep' && end > start) {
-      if (b.rule === 1) {
-        const dt = Math.min(BODY_MAX, Math.max(0, end - start));
-        second.body.fatigue = Math.max(0, second.body.fatigue - dt);
-      } else {
-        const dt = end - start;
-        const extraSub = Math.floor((dt * (-bodyRules[2].sleepSubRate)) / 4);
-        const total = Math.max(0, second.body.fatigue * BODY_SCALE + second.sub.fatigueSub - extraSub);
-        second.body.fatigue = Math.floor(total / BODY_SCALE);
-        second.sub.fatigueSub = total % BODY_SCALE;
+    if (bodyAction === 'sleep' && end > start) {
+      if (sleepFactor < 1) {
+        if (b.rule === 1) {
+          const dt = Math.min(BODY_MAX, Math.max(0, end - start));
+          const mult = onBed ? 5 : 4;
+          const recovery = Math.round(dt * mult * sleepFactor);
+          second.body.fatigue = Math.max(0, first.body.fatigue - recovery);
+        } else {
+          const dt = end - start;
+          const baseSub = dt * (-bodyRules[2].sleepSubRate);
+          const bedSub = onBed ? Math.floor(baseSub / 4) : 0;
+          const scaledSub = Math.round((baseSub + bedSub) * sleepFactor);
+          const total = Math.max(0, first.body.fatigue * BODY_SCALE + first.sub.fatigueSub - scaledSub);
+          second.body.fatigue = Math.floor(total / BODY_SCALE);
+          second.sub.fatigueSub = total % BODY_SCALE;
+        }
+      } else if (onBed) {
+        if (b.rule === 1) {
+          const dt = Math.min(BODY_MAX, Math.max(0, end - start));
+          second.body.fatigue = Math.max(0, second.body.fatigue - dt);
+        } else {
+          const dt = end - start;
+          const extraSub = Math.floor((dt * (-bodyRules[2].sleepSubRate)) / 4);
+          const total = Math.max(0, second.body.fatigue * BODY_SCALE + second.sub.fatigueSub - extraSub);
+          second.body.fatigue = Math.floor(total / BODY_SCALE);
+          second.sub.fatigueSub = total % BODY_SCALE;
+        }
       }
     }
     if (run(`UPDATE mat_bodies SET at=?,hunger=?,thirst=?,fatigue=?,revision=revision+1
@@ -985,7 +1011,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       if (choice && (!scopeOf || sameScope || ownerLife)) {
         visible.choice=JSON.parse(choice.choiceJSON);
         const forced=get(`SELECT 1 FROM mat_effects WHERE activityId=? AND json_extract(fact,'$.visible.reasonCode')
-          IN ('NOISE','TOO_DARK','NOT_AVAILABLE') LIMIT 1`,a.activityId);
+          IN ('NOISE','TOO_DARK','NOT_AVAILABLE','LEFT_PLACE') LIMIT 1`,a.activityId);
         if (forced) visible.choice.constraints.push('interrupted');
       }
     }
@@ -1049,7 +1075,18 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       stage: action === 'sleep' ? 'preparing' : action === 'rest' ? 'resting' : action === 'focus' ? 'focusing' : 'reading',
       due: at + (action === 'sleep' ? PREPARE : action === 'read' ? PAGE : a.total - a.progress) });
     run('INSERT INTO mat_grants VALUES(?,?,?,?,?,?)', a.activityId, a.generation, receiptId, c.turnId, c.rootEventId, a.progress);
-    return save(a, c, receiptId, resume ? 'activity.progressed' : 'activity.started', at);
+    const extra = {};
+    if (action === 'sleep' && isEnvironmentEnabled(db)) {
+      const env = evaluatePlaceEnvironment(db, p.place, at);
+      if (env.lit) {
+        extra.sleepNotice = env.anyLampLit
+          ? '屋里还亮着灯，亮光会影响睡眠恢复（可先关灯再睡）。'
+          : env.lightLevel === 'bright'
+            ? '现在光线较亮，睡眠恢复会受影响。'
+            : '窗外还有些微光，睡眠恢复会略受影响。';
+      }
+    }
+    return save(a, c, receiptId, resume ? 'activity.progressed' : 'activity.started', at, undefined, extra);
   }
   function stop(a, c, receiptId, at, reason, cancel = false) {
     let effect;
@@ -1064,14 +1101,28 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     a.stage = a.action === 'sleep' ? 'awake' : a.status;
     a.reasonCode = reason;
     a.since = at;
-    return save(a, c, receiptId, cancel ? 'activity.ended' : 'activity.paused', at, effect, hadBed ? { onBed: true } : {});
+    const extra = {
+      ...(hadBed && { onBed: true }),
+      ...(a.action === 'sleep' && effect?.afterBodyRevision && isEnvironmentEnabled(db) && sleepResultNotes(a.place, effect.from, effect.until)),
+    };
+    return save(a, c, receiptId, cancel ? 'activity.ended' : 'activity.paused', at, effect, extra);
+  }
+  function sleepResultNotes(placeId, from, until) {
+    const light = sleepLightFactor(db, placeId, from, until);
+    const disturbed = light.factor < 1;
+    return {
+      sleepQuality: disturbed ? 'disturbed_by_light' : 'restful',
+      lightEffect: disturbed
+        ? (light.factor <= 0.55 ? '光线较亮，睡眠恢复效率减半。' : '部分时段受光线影响，睡眠恢复略有折扣。')
+        : '黑暗安静，睡眠恢复充分。',
+    };
   }
   function recover(a, end) {
     const amount = end - a.since;
     if (amount <= 0 || amount > a.total - a.progress) throw Error('INVALID_INTERVAL');
     const onBed = a.action === 'sleep' && !!activeBedFor(a.activityId);
     a.progress += amount;
-    return { ...changeBody(a.personaId, a.since, end, a.action, { onBed }), amount, unit: 'second', ...(onBed && { onBed: true }) };
+    return { ...changeBody(a.personaId, a.since, end, a.action, { onBed, place: a.place }), amount, unit: 'second', ...(onBed && { onBed: true }) };
   }
   function intactResult(a) {
     const p = actor(a.personaId);
@@ -1121,6 +1172,9 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       if (effect?.onBed) extra = { ...(extra ?? {}), onBed: true };
       const released = releaseFacilityOccupancy(db, { activityId: a.activityId });
       if (released > 0) effect = { ...(effect ?? {}), seatReleased: true };
+    }
+    if (a.action === 'sleep' && effect?.afterBodyRevision && isEnvironmentEnabled(db)) {
+      extra = { ...(extra ?? {}), ...sleepResultNotes(a.place, effect.from, effect.until) };
     }
     const source = { ...g, personaId: a.personaId, environmentEventId: cut?.environmentEventId };
     return save(a, source, uid(), a.status === 'completed' ? 'activity.ended'
@@ -1345,7 +1399,20 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const a=latest(c.personaId);
     return a?.status==='active' && a.action==='sleep';
   }
-  return { backlogged, contentVersion, vision, sleeping, seed, snapshot, describe, available, check, apply, advance, light, blackout, syncEnvironmentLights: syncLights,
+  function wakeBySpeech(personaId, c, receiptId, at = time()) {
+    writing();
+    if (!text(personaId) || !Number.isSafeInteger(at) || at < 0) return false;
+    const a = get(`SELECT * FROM mat_activities WHERE personaId=? AND action='sleep'
+      AND status='active' ORDER BY rowid DESC LIMIT 1`, personaId);
+    if (!a || !['preparing', 'asleep'].includes(a.stage)) return false;
+    const g = grant(a);
+    const b = body(a.personaId);
+    if (!g || !valid(a) || !validBodyRule(b?.rule) || a.rule !== b.rule || at < a.since) return false;
+    const source = { ...g, personaId: a.personaId };
+    stop(a, source, text(receiptId) ? receiptId : uid(), at, 'WOKEN', false);
+    return true;
+  }
+  return { backlogged, contentVersion, vision, sleeping, wakeBySpeech, seed, snapshot, describe, available, check, apply, advance, light, blackout, syncEnvironmentLights: syncLights,
     beforeMove, canDrink, drinkPortion, consumeWaterPortion, reconcileFocus,
     noise: (place, sourceId, atTick) => environment(place, 'noise', sourceId, atTick) };
 }

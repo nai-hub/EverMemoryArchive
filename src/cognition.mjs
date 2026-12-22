@@ -131,6 +131,108 @@ function scoreStimuliMatch(d, tokens) {
   }
   return score;
 }
+
+const GENERIC_COGNITION_SUBJECTS = new Set(['self', 'owner', '自己', '主人']);
+
+const COGNITION_COMPAT_GROUP = Object.freeze({
+  preference: 'desire',
+  wish: 'desire',
+  habit: 'desire',
+  fact: 'knowledge',
+  relationship_note: 'knowledge',
+  trait: 'character',
+  growth_trait: 'character',
+  boundary: 'boundary',
+});
+
+function normalizeSubjectKey(s) {
+  return normalize(String(s ?? '')).replace(/\s+/g, ' ').trim();
+}
+
+function extractBracketedEntities(s) {
+  const out = [];
+  for (const m of String(s ?? '').matchAll(/《([^》]+)》|「([^」]+)」/gu)) {
+    const inner = normalize((m[1] ?? m[2] ?? '').trim());
+    if (inner) out.push(inner);
+  }
+  return [...new Set(out)].sort();
+}
+
+function extractNumberSequences(s) {
+  return [...new Set([...normalize(String(s ?? '')).matchAll(/\d+/g)].map(m => m[0]))].sort();
+}
+
+function hasConflictingEntities(aStr, bStr) {
+  const numsA = extractNumberSequences(aStr);
+  const numsB = extractNumberSequences(bStr);
+  if (numsA.length > 0 || numsB.length > 0) {
+    if (numsA.length !== numsB.length || numsA.some((v, i) => v !== numsB[i])) return true;
+  }
+  const entsA = extractBracketedEntities(aStr);
+  const entsB = extractBracketedEntities(bStr);
+  if (entsA.length > 0 && entsB.length > 0) {
+    if (entsA.length !== entsB.length || entsA.some((v, i) => v !== entsB[i])) return true;
+  }
+  return false;
+}
+
+function stripPunct(s) {
+  return normalize(String(s ?? '')).replace(/[\p{P}\p{S}\s]+/gu, '');
+}
+
+function charBigrams(s) {
+  const clean = stripPunct(s);
+  if (!clean) return [];
+  if (clean.length === 1) return [clean];
+  const bg = [];
+  for (let i = 0; i <= clean.length - 2; i++) bg.push(clean.slice(i, i + 2));
+  return bg;
+}
+
+function bigramDice(a, b) {
+  const bgA = charBigrams(a);
+  const bgB = charBigrams(b);
+  if (!bgA.length || !bgB.length) return 0;
+  const countsB = new Map();
+  for (const g of bgB) countsB.set(g, (countsB.get(g) ?? 0) + 1);
+  let hits = 0;
+  for (const g of bgA) {
+    const c = countsB.get(g) ?? 0;
+    if (c > 0) {
+      hits++;
+      countsB.set(g, c - 1);
+    }
+  }
+  return (2 * hits) / (bgA.length + bgB.length);
+}
+
+function containmentRatio(a, b, minLen = 12) {
+  const sa = stripPunct(a);
+  const sb = stripPunct(b);
+  if (!sa || !sb) return 0;
+  const [short, long] = sa.length <= sb.length ? [sa, sb] : [sb, sa];
+  if (short.length < minLen) return 0;
+  if (long.includes(short)) return 1.0;
+  const bgS = charBigrams(short);
+  const bgL = new Set(charBigrams(long));
+  let hits = 0;
+  for (const g of bgS) if (bgL.has(g)) hits++;
+  return bgS.length ? hits / bgS.length : 0;
+}
+
+function negPolarityMismatch(a, b) {
+  const negRe = /(?:不再|不太|不喜欢|不爱|不吃|不喝|没有|找不到|讨厌|拒绝|禁止|不要|别再|千万别)/u;
+  return negRe.test(normalize(a)) !== negRe.test(normalize(b));
+}
+
+function samePolarityContainment(a, b, minLen = 4) {
+  if (negPolarityMismatch(a, b)) return false;
+  const sa = stripPunct(a);
+  const sb = stripPunct(b);
+  if (!sa || !sb) return false;
+  const [short, long] = sa.length <= sb.length ? [sa, sb] : [sb, sa];
+  return short.length >= minLen && long.includes(short);
+}
 const NON_CJK_WORD = /[\p{L}\p{N}]+(?:[_-]+\p{L}\p{N}+)*/gu;
 const NON_CJK_WORD_CLEAN = /[\p{L}\p{N}]+(?:[_-]+[\p{L}\p{N}]+)*/gu;
 const IMPORTANCE_BOOST_RE = /(?:以后(?:就)?(?:叫|称呼)|从现在开始|约定|记住|承诺|喜欢|讨厌|秘密|草莓|蛋糕|call\s+(?:me|you|yourself)|your\s+name)/iu;
@@ -536,8 +638,22 @@ function project(source, d, at, observation) {
       requireEvidence(d.status === 'committed' && ['open','close','use','take','put','drink'].includes(d.action) &&
         text(d.item) && text(d.place) && (d.body === undefined || object(d.body)) &&
         (d.portion === undefined || d.portion === 1));
+      const output = object(d.output) && text(d.output.name, 64)
+        ? {
+            name: d.output.name.trim(),
+            ...(text(d.output.kind, 32) && { kind: d.output.kind.trim() }),
+            ...(text(d.output.quality, 32) && { quality: d.output.quality.trim() }),
+          }
+        : undefined;
       return {category:'action',description:{status:d.status,action:d.action,item:d.item,place:d.place,
-        ...(d.body !== undefined && {body:bodyView(d.body)}), ...(d.portion !== undefined && {portion:1})}};
+        ...(d.body !== undefined && {body:bodyView(d.body)}), ...(d.portion !== undefined && {portion:1}),
+        ...(text(d.affordance, 64) && {affordance:d.affordance.trim()}),
+        ...(typeof d.opened === 'boolean' && {opened:d.opened}),
+        ...(typeof d.lit === 'boolean' && {lit:d.lit}),
+        ...(text(d.discarded, 64) && {discarded:d.discarded.trim()}),
+        ...(text(d.book, 64) && {book:d.book.trim()}),
+        ...(text(d.text, 160) && {text:d.text.trim()}),
+        ...(output && {output})}};
     }
     case 'message.received':
     case 'speech.heard':
@@ -733,8 +849,14 @@ export function summarizeMemoryWhat(frag) {
       return `${d.action === 'drink' ? '饮用' : '食用'}了${d.item ?? '食物'}${d.portions && d.portions > 1 ? `×${d.portions}` : ''}`;
     case 'item.transferred':
       return `${d.action === 'take' ? '拿取' : '放下'}了${d.item ?? '物品'}${d.place ? `（${d.place}）` : ''}`;
-    case 'object.changed':
-      return `${d.action ?? '操作'}了${d.item ?? '物件'}${d.place ? `（${d.place}）` : ''}`;
+    case 'object.changed': {
+      const placeSuffix = d.place ? `（${d.place}）` : '';
+      if (d.output?.name) return `用${d.item ?? '厨具'}做出了${d.output.name}${placeSuffix}`;
+      if (d.discarded) return `丢弃了${d.discarded}${placeSuffix}`;
+      if (d.affordance) return `使用${d.item ?? '物件'}（${d.affordance}）${placeSuffix}`;
+      if (typeof d.opened === 'boolean') return `${d.opened ? '打开' : '关闭'}了${d.item ?? '物件'}${placeSuffix}`;
+      return `${d.action ?? '操作'}了${d.item ?? '物件'}${placeSuffix}`;
+    }
     case 'perception.local': {
       if (d.status === 'observed') {
         if (d.visibility === 'limited') return `在${d.place ?? '某处'}视线受限`;
@@ -1486,8 +1608,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const tokens = ftsTokenizeText([row.summaryText, ...(Array.isArray(tags) ? tags : [])].join(' '));
     const ftsEventId = 'summary:' + row.summaryId;
     const existing = db.prepare('SELECT ftsIndexed FROM cognition_summaries WHERE summaryId=?').get(row.summaryId);
-    const ftsTouched = Boolean(tokens || existing?.ftsIndexed === 1);
-    if (existing?.ftsIndexed === 1) {
+    const hadFtsRow = existing?.ftsIndexed === 1 || Boolean(
+      db.prepare('SELECT 1 FROM cognition_fts WHERE worldInstanceId=? AND personaId=? AND eventId=? LIMIT 1')
+        .get(worldInstanceId, row.personaId, ftsEventId)
+    );
+    const ftsTouched = Boolean(tokens || hadFtsRow);
+    if (hadFtsRow) {
       db.prepare('DELETE FROM cognition_fts WHERE worldInstanceId=? AND personaId=? AND eventId=?')
         .run(worldInstanceId, row.personaId, ftsEventId);
     }
@@ -1498,6 +1624,83 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     if (ftsTouched) db.exec("INSERT INTO cognition_fts(cognition_fts) VALUES('flush')");
     db.prepare('UPDATE cognition_summaries SET ftsIndexed=1 WHERE summaryId=?').run(row.summaryId);
     return Boolean(tokens);
+  }
+
+  function reindexSummary(summaryId) {
+    if (!id(summaryId)) throw Error('INVALID_ARGUMENT');
+    if (isReadOnlyDb() || !hasTable('cognition_summaries')) return false;
+    return write(() => {
+      const row = db.prepare('SELECT * FROM cognition_summaries WHERE summaryId=? AND worldInstanceId=?')
+        .get(summaryId, worldInstanceId);
+      if (!row) return false;
+      if (containsToolProtocol(row.summaryText)) throw Error('INVALID_ARGUMENT');
+      let tags = [];
+      try { tags = JSON.parse(row.semanticTags); } catch {}
+      if (Array.isArray(tags) && tags.some(t => typeof t === 'string' && containsToolProtocol(t))) {
+        throw Error('INVALID_ARGUMENT');
+      }
+      indexSummaryEntry(row);
+      return true;
+    });
+  }
+
+  function editSummary(input) {
+    return write(() => {
+      if (!object(input)) throw Error('INVALID_ARGUMENT');
+      const { summaryId, personaId, summaryText, semanticTags } = input;
+      if (!id(summaryId) || !id(personaId)) throw Error('INVALID_ARGUMENT');
+      if (!person(personaId)?.enabled) throw Error('FORBIDDEN');
+      if (!text(summaryText, 1024) || containsToolProtocol(summaryText)) throw Error('INVALID_ARGUMENT');
+      let hasExplicitTags = false;
+      const cleanTags = [];
+      if (semanticTags !== undefined) {
+        hasExplicitTags = true;
+        if (!Array.isArray(semanticTags) || semanticTags.length > 16) throw Error('INVALID_ARGUMENT');
+        const tagSeen = new Set();
+        for (const tag of semanticTags) {
+          if (!text(tag, 64) || containsToolProtocol(tag)) throw Error('INVALID_ARGUMENT');
+          const ct = tag.trim();
+          const nt = normalize(ct);
+          if (!tagSeen.has(nt)) {
+            tagSeen.add(nt);
+            cleanTags.push(ct);
+          }
+        }
+      }
+      if (isReadOnlyDb()) throw Error('CAPABILITY_UNAVAILABLE');
+      if (!hasTable('cognition_summaries')) throw Error('NOT_AVAILABLE');
+      const row = db.prepare('SELECT * FROM cognition_summaries WHERE summaryId=? AND worldInstanceId=? AND personaId=?')
+        .get(summaryId, worldInstanceId, personaId);
+      if (!row) throw Error('NOT_AVAILABLE');
+      const cleanSummary = summaryText.trim();
+      let nextTags = cleanTags;
+      let nextTagsJson;
+      if (hasExplicitTags) {
+        nextTagsJson = JSON.stringify(nextTags);
+      } else {
+        nextTags = [];
+        try {
+          const parsed = JSON.parse(row.semanticTags);
+          if (Array.isArray(parsed)) {
+            for (const tag of parsed) {
+              if (typeof tag === 'string') {
+                if (containsToolProtocol(tag)) throw Error('INVALID_ARGUMENT');
+                if (tag.trim()) nextTags.push(tag.trim());
+              }
+            }
+          }
+        } catch (err) {
+          if (err?.message === 'INVALID_ARGUMENT') throw err;
+        }
+        nextTagsJson = typeof row.semanticTags === 'string' ? row.semanticTags : JSON.stringify(nextTags);
+      }
+      const upd = db.prepare(`UPDATE cognition_summaries SET summaryText=?, semanticTags=?
+        WHERE summaryId=? AND worldInstanceId=? AND personaId=?`)
+        .run(cleanSummary, nextTagsJson, summaryId, worldInstanceId, personaId);
+      if (upd.changes !== 1) throw Error('NOT_AVAILABLE');
+      indexSummaryEntry({ ...row, summaryText: cleanSummary, semanticTags: nextTagsJson });
+      return { summaryId: row.summaryId, summaryText: cleanSummary, semanticTags: nextTags };
+    });
   }
 
   function rebuildIndex(targetPersonaId = null) {
@@ -1957,6 +2160,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function getPriorContinuity(personaId, version, generation) {
+    if (!Number.isSafeInteger(version) || !Number.isSafeInteger(generation)) return null;
     const hasSucc = hasTable('cognition_successors');
     const hasCont = hasTable('cognition_continuity');
     if (!hasSucc && !hasCont) return null;
@@ -1988,11 +2192,13 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       let curKey = key;
       let version = c.permissionVersion;
       let generation = c.runtimeGeneration;
-      for (let hop = 0; c.lifeV2 && hop < 2; hop++) {
+      for (let hop = 0; c.lifeV2 && hop < 64; hop++) {
         const prior = getPriorContinuity(c.personaId, version, generation);
         if (!prior || prior.previousPermission !== version - 1) break;
-        curKey = !curKey ? '' : c.privateLifeRecall && curKey === prior.currentSession ? prior.previousSession
-          : !c.privateLifeRecall && curKey === prior.currentPublic ? prior.previousPublic : null;
+        curKey = !curKey ? ''
+          : curKey === prior.currentSession ? (c.privateLifeRecall ? prior.previousSession : null)
+          : curKey === prior.currentPublic ? prior.previousPublic
+          : null;
         if (curKey === null) break;
         version--;
         generation--;
@@ -2027,7 +2233,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const candidates = [];
     const seenIds = new Set();
     for (const sc of scopes) {
-      if (pub && sc.key !== pubKey && sc.key !== '') continue;
+      const scPubKey = publicMemoryKey(sc.permissionVersion);
+      if (pub && sc.key !== scPubKey && sc.key !== '') continue;
       const categoryFilter = sc.lifeOnly ? "AND f.category IN ('activity','action','direct')" : '';
       let rows;
       try {
@@ -2075,7 +2282,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
               AND h.eventId IN (${placeholders})`;
         const hRows = db.prepare(hSql).all(worldInstanceId, c.personaId, sc.permissionVersion, sc.key, ...histIds);
         for (const r of hRows) {
-          if (pub && r.session !== pubKey && r.session !== '') continue;
+          if (pub && r.session !== scPubKey && r.session !== '') continue;
           let proj;
           try { proj = JSON.parse(r.projection); } catch { continue; }
           if (sc.lifeOnly && !['activity', 'action', 'direct'].includes(proj.category)) continue;
@@ -2113,7 +2320,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=?
             AND summaryId IN (${placeholders})`).all(worldInstanceId, c.personaId, sc.permissionVersion, sc.key, ...sumIds);
         for (const sr of sRows) {
-          if (pub && sr.session !== pubKey && sr.session !== '') continue;
+          if (pub && sr.session !== scPubKey && sr.session !== '') continue;
           let stimuliMatchScore = 0;
           if (stimuliTokens) {
             stimuliMatchScore = scoreSummaryStimuli(sr, stimuliTokens);
@@ -2209,10 +2416,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   function scanSummariesInScopes({ c, scopes, query, stimuliTokens, limit, pub }) {
     if (!hasTable('cognition_summaries')) return [];
     const out = [];
-    const pubKey = publicMemoryKey(c.permissionVersion);
     for (const sc of scopes) {
       if (sc.lifeOnly) continue;
-      if (pub && sc.key !== pubKey && sc.key !== '') continue;
+      const scPubKey = publicMemoryKey(sc.permissionVersion);
+      if (pub && sc.key !== scPubKey && sc.key !== '') continue;
       const rows = db.prepare(`SELECT * FROM cognition_summaries
         WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=?
         ORDER BY createdAt DESC LIMIT 32`).all(worldInstanceId, c.personaId, sc.permissionVersion, sc.key);
@@ -2293,7 +2500,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       if (seen.has(r.toEventId)) continue;
       const rule = ruleMap.get(r.permissionVersion + ':' + r.session);
       if (!rule) continue;
-      if (pub && r.session !== pubKey && r.session !== '') continue;
+      const rPubKey = publicMemoryKey(r.permissionVersion);
+      if (pub && r.session !== rPubKey && r.session !== '') continue;
       let proj;
       try { proj = JSON.parse(r.projection); } catch { continue; }
       if (rule.lifeOnly && !['activity', 'action', 'direct'].includes(proj.category)) continue;
@@ -2408,11 +2616,13 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const current = readScope(c, key, query, purpose, lifeOnly, opts);
       let version = c.permissionVersion, generation = c.runtimeGeneration;
       const maxLen = opts.limit ?? policy[purpose];
-      for (let hop = 0; c.lifeV2 && hop < 2 && current.length < maxLen; hop++) {
+      for (let hop = 0; c.lifeV2 && hop < 64 && current.length < maxLen; hop++) {
         const prior = getPriorContinuity(c.personaId, version, generation);
         if (!prior || prior.previousPermission !== version - 1) break;
-        key = !key ? '' : c.privateLifeRecall && key === prior.currentSession ? prior.previousSession
-          : !c.privateLifeRecall && key === prior.currentPublic ? prior.previousPublic : null;
+        key = !key ? ''
+          : key === prior.currentSession ? (c.privateLifeRecall ? prior.previousSession : null)
+          : key === prior.currentPublic ? prior.previousPublic
+          : null;
         if (key === null) break;
         version--; generation--;
         const previous = readScope({ ...c, permissionVersion: version, runtimeGeneration: generation }, key, query, purpose, lifeOnly, opts);
@@ -2532,27 +2742,65 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     if (sourceSessionId !== null && !text(sourceSessionId, 256)) throw Error('INVALID_ARGUMENT');
     const timestamp = at !== undefined ? at : now();
     if (!time(timestamp)) throw Error('INVALID_ARGUMENT');
+    const normSubj = normalizeSubjectKey(cleanSubject);
     const normVal = normalize(cleanValue);
     const defaultSalience = ['self_alias', 'owner_alias'].includes(kind) ? 0.95 : 0.8;
     return write(() => {
-      const existing = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
-        FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? AND subject=?`)
-        .all(personaId, kind, cleanSubject)
-        .find(r => normalize(r.value.trim()) === normVal);
+      const sameSlot = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
+        FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? ORDER BY updatedAt DESC, rowid DESC`)
+        .all(personaId, kind)
+        .filter(r => normalizeSubjectKey(r.subject) === normSubj);
+      const existing = sameSlot.find(r => normalize(r.value.trim()) === normVal);
       if (existing) {
         return { ...sanitizeCognition(existing), personaId, deduplicated: true, created: false };
+      }
+      let supersedesId = null;
+      if ((kind === 'self_alias' || kind === 'owner_alias') && sameSlot.length > 0) {
+        supersedesId = sameSlot[0].cognitionId;
+        const updOld = db.prepare(`UPDATE persona_cognitions SET status='superseded', updatedAt=? WHERE cognitionId=? AND personaId=? AND status='active'`);
+        for (const old of sameSlot) updOld.run(timestamp, old.cognitionId, personaId);
       }
       const cognitionId = randomUUID();
       db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,
         sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint)
-        VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?,?,?,?,NULL,NULL)`)
+        VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?,?,?,?,?,NULL)`)
         .run(cognitionId, personaId, kind, cleanSubject, cleanValue, confidence, visibility,
-          sourceEventId, sourceSessionId, timestamp, timestamp, defaultSalience, 1, timestamp);
+          sourceEventId, sourceSessionId, timestamp, timestamp, defaultSalience, 1, timestamp, supersedesId);
       return {
         cognitionId, personaId, kind, subject: cleanSubject, value: cleanValue, confidence, visibility,
         status: 'active', salience: defaultSalience, evidenceCount: 1, lastReinforcedAt: timestamp,
+        ...(supersedesId ? { supersedesId } : {}),
         createdAt: timestamp, updatedAt: timestamp, deduplicated: false, created: true,
       };
+    });
+  }
+
+  function editCognition(input) {
+    return write(() => {
+      if (!object(input)) throw Error('INVALID_ARGUMENT');
+      const { cognitionId, personaId, subject, value } = input;
+      if (!text(cognitionId, 256) || !id(personaId)) throw Error('INVALID_ARGUMENT');
+      if (!person(personaId)?.enabled) throw Error('FORBIDDEN');
+      if (!text(value, 512) || containsToolProtocol(value)) throw Error('INVALID_ARGUMENT');
+      if (subject !== undefined && (typeof subject !== 'string' || subject.length > 128 ||
+          !subject.isWellFormed() || subject.includes('\0') || containsToolProtocol(subject))) {
+        throw Error('INVALID_ARGUMENT');
+      }
+      if (isReadOnlyDb()) throw Error('CAPABILITY_UNAVAILABLE');
+      if (!hasTable('persona_cognitions')) throw Error('NOT_AVAILABLE');
+      const row = db.prepare(`SELECT cognitionId, kind, subject, value
+        FROM persona_cognitions WHERE cognitionId=? AND personaId=? AND status='active'`)
+        .get(cognitionId, personaId);
+      if (!row) throw Error('NOT_AVAILABLE');
+      const nextSubject = subject !== undefined ? subject.trim() : row.subject;
+      const nextValue = value.trim();
+      const updatedAt = now();
+      if (!time(updatedAt)) throw Error('INVALID_ARGUMENT');
+      const upd = db.prepare(`UPDATE persona_cognitions SET subject=?, value=?, updatedAt=?
+        WHERE cognitionId=? AND personaId=? AND status='active'`)
+        .run(nextSubject, nextValue, updatedAt, cognitionId, personaId);
+      if (upd.changes !== 1) throw Error('NOT_AVAILABLE');
+      return { cognitionId: row.cognitionId, kind: row.kind, subject: nextSubject, value: nextValue, updatedAt };
     });
   }
 
@@ -2604,30 +2852,123 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const cleanHint = entry.targetHint !== undefined ? entry.targetHint.trim() : null;
       const sourceEventId = text(c.triggerRef, 256) ? c.triggerRef : null;
       const sourceSessionId = pub ? 'public' : (text(c.sessionId, 256) ? c.sessionId : null);
+      const normSubj = normalizeSubjectKey(cleanSubject);
       const normVal = normalize(cleanValue);
-
-      const existing = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
-        FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? AND subject=?`)
-        .all(c.personaId, entry.kind, cleanSubject)
-        .find(r => normalize(r.value.trim()) === normVal);
-      if (existing) {
-        const nextCount = (existing.evidenceCount ?? 1) + 1;
-        const nextSalience = Number(Math.min(1.0, Math.max(existing.salience ?? 0.8, reqSalience) + 0.05).toFixed(4));
+      const reinforceMatch = row => {
+        const nextCount = (row.evidenceCount ?? 1) + 1;
+        const nextSalience = Number(Math.min(1.0, Math.max(row.salience ?? 0.8, reqSalience) + 0.05).toFixed(4));
         db.prepare(`UPDATE persona_cognitions SET evidenceCount=?, salience=?, lastReinforcedAt=?, updatedAt=? WHERE cognitionId=?`)
-          .run(nextCount, nextSalience, ts, ts, existing.cognitionId);
-        const ref = cognitionRefFor(c, existing.cognitionId);
+          .run(nextCount, nextSalience, ts, ts, row.cognitionId);
+        const ref = cognitionRefFor(c, row.cognitionId);
         return {
           status: 'deduplicated',
-          kind: existing.kind,
-          subject: existing.subject,
-          value: existing.value,
-          visibility: existing.visibility,
+          kind: row.kind,
+          subject: row.subject,
+          value: row.value,
+          visibility: row.visibility,
           salience: nextSalience,
           evidenceCount: nextCount,
-          ...(existing.targetHint ? { targetHint: existing.targetHint } : {}),
+          ...(row.targetHint ? { targetHint: row.targetHint } : {}),
           ...(ref ? { cognitionRef: ref } : {}),
         };
+      };
+
+      const isAliasKind = entry.kind === 'self_alias' || entry.kind === 'owner_alias';
+      const sameKindRows = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
+        FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? ORDER BY updatedAt DESC, rowid DESC`)
+        .all(c.personaId, entry.kind);
+      const sameSubjRows = sameKindRows.filter(r => normalizeSubjectKey(r.subject) === normSubj);
+
+      if (isAliasKind) {
+        const exactAlias = sameSubjRows.find(r => normalize(r.value.trim()) === normVal);
+        if (exactAlias) return reinforceMatch(exactAlias);
+        if (sameSubjRows.length > 0) {
+          const oldAlias = sameSubjRows[0];
+          const updOld = db.prepare(`UPDATE persona_cognitions SET status='superseded', updatedAt=? WHERE cognitionId=? AND personaId=? AND status='active'`);
+          for (const row of sameSubjRows) updOld.run(ts, row.cognitionId, c.personaId);
+          const newId = randomUUID();
+          db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,
+            sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint)
+            VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?,?,?,?,?,?)`)
+            .run(newId, c.personaId, entry.kind, cleanSubject, cleanValue, 1.0, visibility,
+              sourceEventId, sourceSessionId, ts, ts, reqSalience, 1, ts, oldAlias.cognitionId, cleanHint);
+          const ref = cognitionRefFor(c, newId);
+          return {
+            status: 'revised',
+            kind: entry.kind,
+            subject: cleanSubject,
+            value: cleanValue,
+            visibility,
+            salience: reqSalience,
+            ...(cleanHint ? { targetHint: cleanHint } : {}),
+            ...(ref ? { cognitionRef: ref } : {}),
+          };
+        }
+      } else {
+        // Step 1: same (kind, normalizedSubject) with privacy redline
+        const isGenericSubj = GENERIC_COGNITION_SUBJECTS.has(normSubj);
+        const eligibleSameSubj = sameSubjRows.filter(r => !(r.visibility === 'personal' && visibility === 'public'));
+        const exactMatch = eligibleSameSubj.find(r => normalize(r.value.trim()) === normVal);
+        if (exactMatch) return reinforceMatch(exactMatch);
+        if (eligibleSameSubj.length > 0) {
+          const nearMatch = eligibleSameSubj.find(r =>
+            !hasConflictingEntities(`${cleanSubject} ${cleanValue}`, `${r.subject} ${r.value}`) &&
+            !negPolarityMismatch(cleanValue, r.value) &&
+            (bigramDice(cleanValue, r.value) >= 0.45 || samePolarityContainment(cleanValue, r.value))
+          );
+          if (nearMatch) {
+            return reinforceMatch(nearMatch);
+          }
+          if (!isGenericSubj) {
+            const old = eligibleSameSubj[0];
+            // State evolution / revision on same (kind, normalizedSubject)
+            const updOld = db.prepare(`UPDATE persona_cognitions SET status='superseded', updatedAt=? WHERE cognitionId=? AND personaId=? AND status='active'`);
+          if (updOld.run(ts, old.cognitionId, c.personaId).changes === 1) {
+            const newId = randomUUID();
+            const nextCount = (old.evidenceCount ?? 1) + 1;
+            db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,
+              sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint)
+              VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?,?,?,?,?,?)`)
+              .run(newId, c.personaId, entry.kind, cleanSubject, cleanValue, 1.0, visibility,
+                sourceEventId, sourceSessionId, ts, ts, reqSalience, nextCount, ts, old.cognitionId, cleanHint ?? old.targetHint ?? null);
+            const ref = cognitionRefFor(c, newId);
+            return {
+              status: 'revised',
+              kind: entry.kind,
+              subject: cleanSubject,
+              value: cleanValue,
+              visibility,
+              salience: reqSalience,
+              evidenceCount: nextCount,
+              ...((cleanHint ?? old.targetHint) ? { targetHint: cleanHint ?? old.targetHint } : {}),
+              ...(ref ? { cognitionRef: ref } : {}),
+            };
+            }
+          }
+        }
+
+        // Step 2: cross-subject compatible-kind near-duplicate guard
+        const myGroup = COGNITION_COMPAT_GROUP[entry.kind];
+        if (myGroup && normVal.length >= 10) {
+          const compatRows = db.prepare(`SELECT cognitionId,kind,subject,value,confidence,visibility,status,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint,createdAt,updatedAt
+            FROM persona_cognitions WHERE personaId=? AND status='active' AND visibility=?
+            ORDER BY salience DESC, updatedAt DESC, rowid DESC`)
+            .all(c.personaId, visibility);
+          for (const r of compatRows) {
+            if (COGNITION_COMPAT_GROUP[r.kind] !== myGroup) continue;
+            if (normalize(r.value.trim()).length < 10) continue;
+            if (hasConflictingEntities(`${cleanSubject} ${cleanValue}`, `${r.subject} ${r.value}`)) continue;
+            if (negPolarityMismatch(cleanValue, r.value)) continue;
+            const simSubj = bigramDice(cleanSubject, r.subject);
+            const simVal = bigramDice(cleanValue, r.value);
+            const cont = containmentRatio(cleanValue, r.value, 12);
+            if ((simSubj >= 0.60 && simVal >= 0.38) || simVal >= 0.54 || cont >= 0.80) {
+              return reinforceMatch(r);
+            }
+          }
+        }
       }
+
       const cognitionId = randomUUID();
       db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,
         sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint)
@@ -2910,6 +3251,41 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       (mentionMatches && (sender === undefined || sender == null))
     );
 
+    const priorChain = [];
+    let walkKey = historySessionKey;
+    let walkVer = pv;
+    let walkGen = p.runtimeGeneration;
+    for (let hop = 0; hop < 64; hop++) {
+      const prior = getPriorContinuity(personaId, walkVer, walkGen);
+      if (!prior || prior.previousPermission !== walkVer - 1) break;
+      const priorPv = prior.previousPermission;
+      let priorKey = null;
+      if (room === 'public') {
+        priorKey = (walkKey === prior.currentPublic && prior.previousPublic)
+          ? prior.previousPublic
+          : publicMemoryKey(priorPv);
+      } else if (walkKey === prior.currentSession) {
+        priorKey = prior.previousSession;
+      } else if (id(room)) {
+        const priorPrivKey = sessionKey({
+          channelPluginId: 'ema-town',
+          accountRef: 'local',
+          ownerId: 'owner',
+          scope: 'private',
+          senderRef: 'owner',
+          externalConversationRef: room,
+          audienceRef: 'owner',
+          bindingVersion: priorPv,
+        });
+        priorKey = digest([priorPrivKey, priorPv]);
+      }
+      if (!priorKey) break;
+      priorChain.push({ priorPv, priorKey });
+      walkKey = priorKey;
+      walkVer--;
+      walkGen--;
+    }
+
     return write(() => {
       const old = db.prepare(`SELECT fingerprint FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND eventId=?`)
         .get(worldInstanceId, personaId, eventId) ??
@@ -2922,6 +3298,21 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           sourceEventId: eventId, sourceSessionId, at: now(),
         });
         return { status: 'deduplicated', eventId, session: historySessionKey, extracted };
+      }
+      for (const { priorPv, priorKey } of priorChain) {
+        const priorEventId = digest(['rememberChat', room ?? '', priorKey, naturalKey]);
+        const priorCommitRef = digest(['rememberChat-commit', personaId, priorPv, room ?? '', priorKey, naturalKey]);
+        const priorOld = db.prepare(`SELECT eventId FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND eventId=?`)
+          .get(worldInstanceId, personaId, priorEventId) ??
+          db.prepare(`SELECT eventId FROM cognition_history WHERE worldInstanceId=? AND commitRef=?`)
+            .get(worldInstanceId, priorCommitRef);
+        if (priorOld) {
+          const extracted = !shouldExtract ? [] : extractAndRecord({
+            personaId, speaker: cleanSpeaker, text: cleanText, selfSpoken: false,
+            sourceEventId: priorEventId, sourceSessionId, at: now(),
+          });
+          return { status: 'deduplicated', eventId: priorEventId, session: priorKey, extracted };
+        }
       }
       const projection = project(source, description, ts, null);
       const learnedAt = now();
@@ -2990,6 +3381,202 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       });
     }
     return rememberOneChat(input);
+  }
+
+  function syncEditedChatEvent(input) {
+    if (!object(input)) throw Error('INVALID_ARGUMENT');
+    const { personaId, room, seq, newText } = input;
+    if (!id(personaId) || (room !== 'public' && !id(room)) || !time(seq)) {
+      throw Error('INVALID_ARGUMENT');
+    }
+    if (typeof newText !== 'string' || !newText.trim() || !newText.isWellFormed() ||
+        newText.includes('\0') || containsToolProtocol(newText)) {
+      throw Error('INVALID_ARGUMENT');
+    }
+    const cleanText = newText.trim().slice(0, 1024);
+    const p = person(personaId);
+    const pv = p?.permissionVersion;
+    if (!p?.enabled || !time(pv) || !pv) throw Error('FORBIDDEN');
+
+    let historySessionKey;
+    if (room === 'public') {
+      historySessionKey = publicMemoryKey(pv);
+    } else {
+      const privKey = sessionKey({
+        channelPluginId: 'ema-town',
+        accountRef: 'local',
+        ownerId: 'owner',
+        scope: 'private',
+        senderRef: 'owner',
+        externalConversationRef: room,
+        audienceRef: 'owner',
+        bindingVersion: pv,
+      });
+      historySessionKey = digest([privKey, pv]);
+    }
+
+    const sessionChain = [{ pv, key: historySessionKey }];
+    let walkKey = historySessionKey;
+    let walkVer = pv;
+    let walkGen = p.runtimeGeneration;
+    for (let hop = 0; hop < 64; hop++) {
+      let prior = getPriorContinuity(personaId, walkVer, walkGen);
+      if (!prior && walkGen === undefined) {
+        const hasSucc = hasTable('cognition_successors');
+        const hasCont = hasTable('cognition_continuity');
+        if (hasSucc && hasCont) {
+          prior = db.prepare(`SELECT * FROM cognition_successors WHERE personaId=? AND permissionVersion=?
+            UNION ALL SELECT * FROM cognition_continuity WHERE personaId=? AND permissionVersion=? LIMIT 1`)
+            .get(personaId, walkVer, personaId, walkVer);
+        } else if (hasSucc || hasCont) {
+          const tbl = hasSucc ? 'cognition_successors' : 'cognition_continuity';
+          prior = db.prepare(`SELECT * FROM ${tbl} WHERE personaId=? AND permissionVersion=? LIMIT 1`)
+            .get(personaId, walkVer);
+        }
+      }
+      if (!prior || prior.previousPermission !== walkVer - 1) break;
+      const priorPv = prior.previousPermission;
+      let priorKey = null;
+      if (room === 'public') {
+        priorKey = (walkKey === prior.currentPublic && prior.previousPublic)
+          ? prior.previousPublic
+          : publicMemoryKey(priorPv);
+      } else if (walkKey === prior.currentSession) {
+        priorKey = prior.previousSession;
+      } else if (id(room)) {
+        const priorPrivKey = sessionKey({
+          channelPluginId: 'ema-town',
+          accountRef: 'local',
+          ownerId: 'owner',
+          scope: 'private',
+          senderRef: 'owner',
+          externalConversationRef: room,
+          audienceRef: 'owner',
+          bindingVersion: priorPv,
+        });
+        priorKey = digest([priorPrivKey, priorPv]);
+      }
+      if (!priorKey) break;
+      sessionChain.push({ pv: priorPv, key: priorKey });
+      walkKey = priorKey;
+      walkVer--;
+      if (Number.isSafeInteger(walkGen)) walkGen--;
+    }
+
+    const candidateKeys = [];
+    const seenKeys = new Set();
+    for (const entry of sessionChain) {
+      if (!seenKeys.has(entry.key)) {
+        seenKeys.add(entry.key);
+        candidateKeys.push(entry.key);
+      }
+      if (room !== 'public') {
+        const rawKey = digest([room, entry.pv]);
+        if (!seenKeys.has(rawKey)) {
+          seenKeys.add(rawKey);
+          candidateKeys.push(rawKey);
+        }
+      }
+    }
+
+    const candidateEventIds = [];
+    const seenEventIds = new Set();
+    for (const key of candidateKeys) {
+      for (const naturalKey of [`msg:${seq}`, `seq:${seq}`]) {
+        const eid = digest(['rememberChat', room ?? '', key, naturalKey]);
+        if (!seenEventIds.has(eid)) {
+          seenEventIds.add(eid);
+          candidateEventIds.push(eid);
+        }
+      }
+    }
+
+    return write(() => {
+      if (!hasTable('cognition_history')) return { updated: 0 };
+      const selHist = db.prepare(`SELECT permissionVersion, session, version, eventId, commitRef, fingerprint, source, occurredAt, projection, claimValue
+        FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
+      const updHist = db.prepare(`UPDATE cognition_history
+        SET projection=?, fingerprint=?, claimValue=?
+        WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
+      const hasFts = hasFtsTable();
+      const delFts = hasFts
+        ? db.prepare('DELETE FROM cognition_fts WHERE worldInstanceId=? AND personaId=? AND eventId=?')
+        : null;
+      const insFts = hasFts
+        ? db.prepare(`INSERT INTO cognition_fts(tokens, worldInstanceId, personaId, permissionVersion, session, eventId, category)
+            VALUES(?,?,?,?,?,?,?)`)
+        : null;
+      const hasMeta = hasTable('cognition_memory_meta');
+      const selMeta = hasMeta
+        ? db.prepare('SELECT ftsIndexed FROM cognition_memory_meta WHERE worldInstanceId=? AND personaId=? AND eventId=?')
+        : null;
+      const insMeta = hasMeta
+        ? db.prepare(`INSERT OR IGNORE INTO cognition_memory_meta(
+            worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt
+          ) VALUES(?,?,?,?,0,NULL,'vivid',NULL,?,?,NULL)`)
+        : null;
+      const updMeta = hasMeta
+        ? db.prepare('UPDATE cognition_memory_meta SET ftsIndexed=? WHERE worldInstanceId=? AND personaId=? AND eventId=?')
+        : null;
+
+      let updated = 0;
+      let ftsTouched = false;
+      for (const candidateEventId of candidateEventIds) {
+        const row = selHist.get(worldInstanceId, personaId, candidateEventId);
+        if (!row) continue;
+        let proj;
+        try { proj = JSON.parse(row.projection); } catch { continue; }
+        if (!object(proj)) continue;
+        const prevDesc = object(proj.description) ? proj.description : {};
+        const oldText = typeof prevDesc.text === 'string' ? prevDesc.text : null;
+        const nextDesc = {
+          ...prevDesc,
+          text: cleanText,
+          ...(typeof prevDesc.summary === 'string' && oldText !== null && prevDesc.summary === oldText ? { summary: cleanText } : {}),
+        };
+        const nextProj = {
+          ...proj,
+          description: nextDesc,
+          ...(typeof proj.summary === 'string' && oldText !== null && proj.summary === oldText ? { summary: cleanText } : {}),
+        };
+        const nextProjJson = JSON.stringify(nextProj);
+        const nextFp = digest([
+          worldInstanceId, personaId, row.permissionVersion, row.session,
+          row.eventId, row.commitRef, row.source, row.occurredAt, nextDesc,
+        ]);
+        let nextClaimValue = row.claimValue;
+        if (row.claimValue !== null && row.claimValue !== undefined && oldText !== null) {
+          if (row.claimValue === oldText) nextClaimValue = cleanText;
+          else if (row.claimValue === digest(oldText)) nextClaimValue = digest(cleanText);
+        }
+        updHist.run(nextProjJson, nextFp, nextClaimValue, worldInstanceId, personaId, row.eventId);
+
+        if (hasFts) {
+          delFts.run(worldInstanceId, personaId, row.eventId);
+          const tokens = ftsTokenizeText(descriptionHaystack(nextDesc));
+          if (tokens) {
+            insFts.run(tokens, worldInstanceId, personaId, row.permissionVersion, row.session, row.eventId, nextProj.category ?? 'reported');
+          }
+          ftsTouched = true;
+        }
+        if (hasMeta) {
+          const existingMeta = selMeta.get(worldInstanceId, personaId, row.eventId);
+          const ftsDone = hasFts ? 1 : 0;
+          if (!existingMeta) {
+            const importance = computeImportance(row.source, nextProj);
+            const stabilityDays = computeStabilityDays(importance);
+            insMeta.run(worldInstanceId, personaId, row.eventId, importance, ftsDone, stabilityDays);
+          } else if (existingMeta.ftsIndexed !== ftsDone) {
+            updMeta.run(ftsDone, worldInstanceId, personaId, row.eventId);
+          }
+        }
+        updated++;
+      }
+      if (ftsTouched && hasFts) {
+        db.exec("INSERT INTO cognition_fts(cognition_fts) VALUES('flush')");
+      }
+      return { updated };
+    });
   }
 
   function lookupNotes(c, query, tokens, pub) {
@@ -3111,12 +3698,34 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         wmScopes.push({ key: '', lifeOnly: false });
       } else if (currentKey !== null) {
         wmScopes.push({ key: currentKey, lifeOnly: false });
-        if (c.privateLifeRecall !== false) wmScopes.push({ key: '', lifeOnly: true });
+        if (c.privateLifeRecall === true) wmScopes.push({ key: '', lifeOnly: true });
+      }
+      const wmScopeTargets = wmScopes.map(s => ({
+        ...s,
+        permissionVersion: c.permissionVersion,
+        runtimeGeneration: c.runtimeGeneration,
+      }));
+      const priorWm = getPriorContinuity(c.personaId, c.permissionVersion, c.runtimeGeneration);
+      if (priorWm && priorWm.previousPermission === c.permissionVersion - 1) {
+        for (const s of wmScopes) {
+          let priorKey = null;
+          if (s.key === '') priorKey = '';
+          else if (s.key === priorWm.currentSession) priorKey = c.privateLifeRecall ? priorWm.previousSession : null;
+          else if (s.key === priorWm.currentPublic) priorKey = priorWm.previousPublic;
+          if (priorKey !== null) {
+            wmScopeTargets.push({
+              key: priorKey,
+              lifeOnly: s.lifeOnly,
+              permissionVersion: priorWm.previousPermission,
+              runtimeGeneration: priorWm.runtimeGeneration - 1,
+            });
+          }
+        }
       }
       const wmSeen = new Set();
       let wmCandidates = [];
-      for (const { key, lifeOnly } of wmScopes) {
-        const rows = readScope(c, key, '', 'emerge', lifeOnly, {
+      for (const { key, lifeOnly, permissionVersion: wmPv, runtimeGeneration: wmRg } of wmScopeTargets) {
+        const rows = readScope({ ...c, permissionVersion: wmPv, runtimeGeneration: wmRg }, key, '', 'emerge', lifeOnly, {
           window: 16,
           limit: 16,
           withMeta: true,
@@ -3135,7 +3744,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       } else {
         wmCandidates.sort((a, b) => ((b.fragment.occurredAt ?? 0) - (a.fragment.occurredAt ?? 0)) || ((b.fragment.version ?? 0) - (a.fragment.version ?? 0)));
       }
-      const workingMemory = wmCandidates.slice(0, 8).map(h =>
+      const wmShown = wmCandidates.slice(0, 8);
+      const workingMemory = wmShown.map(h =>
         promptCompact ? compactMemoryForPrompt(h.fragment, refSec, { clipLong: false }) : h.fragment
       );
 
@@ -3160,6 +3770,11 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const maxVivid = promptCompact ? 6 : 8;
       const maxSummary = 4;
       const seenEvents = new Set();
+      if (promptCompact) {
+        for (const h of wmShown) {
+          if (h.eventId) seenEvents.add(h.eventId);
+        }
+      }
       let vividCount = 0;
       let fadedCount = 0;
       let summaryCount = 0;
@@ -3455,13 +4070,35 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
 
       if ((reqScope === 'all' || reqScope === 'cognitions') && hasTable('persona_cognitions')) {
         const rows = selectActiveCognitions(c.personaId, { limit: 128 });
-        for (const row of rows) {
+        const qTokens = tokenizeStimuli(q);
+        const cogMatches = [];
+        for (let idx = 0; idx < rows.length; idx++) {
+          const row = rows[idx];
           const nv = normalize(row.value);
           const ns = normalize(row.subject);
-          const matched = nv.includes(q) || ns.includes(q) ||
+          const exactHit = nv.includes(q) || ns.includes(q) ||
             (nv.length >= 2 && q.includes(nv)) ||
             (terms.length > 1 && terms.some(t => t.length >= 2 && (nv.includes(t) || ns.includes(t))));
-          if (!matched) continue;
+          let matchScore = 0;
+          if (exactHit) {
+            matchScore = (nv.includes(q) || ns.includes(q)) ? 100 : 50;
+          } else if (qTokens.length > 0) {
+            const hay = `${ns} ${nv}`;
+            const hitTokens = qTokens.filter(t => hay.includes(t));
+            const coverage = hitTokens.length / qTokens.length;
+            const ok = qTokens.length === 1 ? hitTokens.length >= 1 : (hitTokens.length >= 2 || coverage >= 0.5);
+            if (ok) matchScore = Number((hitTokens.length + coverage * 10).toFixed(4));
+          }
+          if (matchScore <= 0) continue;
+          cogMatches.push({ row, idx, matchScore });
+        }
+        cogMatches.sort((a, b) =>
+          (b.matchScore - a.matchScore) ||
+          ((b.row.salience ?? 0.8) - (a.row.salience ?? 0.8)) ||
+          ((b.row.updatedAt ?? 0) - (a.row.updatedAt ?? 0)) ||
+          (a.idx - b.idx)
+        );
+        for (const { row } of cogMatches.slice(0, policy.recall)) {
           const ref = canSignCognitionRef(c) ? cognitionRefFor(c, row.cognitionId) : null;
           collected.push({
             source: 'persona_cognitions',
@@ -3482,7 +4119,6 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             description: { kind: row.kind, subject: row.subject, value: row.value },
             assertion: { state: 'asKnown' },
           });
-          if (collected.length >= policy.recall) break;
         }
       }
 
@@ -3632,6 +4268,45 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         return { personaId, permissionVersion: p.permissionVersion, sleepActivityId, scopes: [] };
       }
       const pubKey = publicMemoryKey(p.permissionVersion);
+      const allActiveCogs = hasTable('persona_cognitions')
+        ? selectActiveCognitions(personaId, { orderBy: 'salience DESC, updatedAt DESC, rowid DESC', limit: 256 })
+        : [];
+      const sumStmt = db.prepare(`SELECT summaryText, semanticTags FROM cognition_summaries
+        WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=?
+        ORDER BY createdAt DESC, rowid DESC LIMIT 3`);
+      const loadRecentSummaries = sk => {
+        const curRows = sumStmt.all(worldInstanceId, personaId, p.permissionVersion, sk);
+        let picked = curRows;
+        if (!picked.length) {
+          let walkSk = sk;
+          let walkPv = p.permissionVersion;
+          let walkRg = p.runtimeGeneration;
+          const acc = [];
+          for (let hop = 0; hop < 64 && acc.length < 3; hop++) {
+            const prior = getPriorContinuity(personaId, walkPv, walkRg);
+            if (!prior || prior.previousPermission !== walkPv - 1) break;
+            let priorSk = null;
+            if (walkSk === '') priorSk = '';
+            else if (walkSk === prior.currentSession) priorSk = prior.previousSession;
+            else if (walkSk === prior.currentPublic) priorSk = prior.previousPublic;
+            if (priorSk === null) break;
+            walkPv = prior.previousPermission;
+            walkRg = prior.runtimeGeneration - 1;
+            walkSk = priorSk;
+            const prevRows = sumStmt.all(worldInstanceId, personaId, walkPv, walkSk);
+            for (const r of prevRows) {
+              acc.push(r);
+              if (acc.length >= 3) break;
+            }
+          }
+          picked = acc;
+        }
+        return picked.slice(0, 3).map(r => {
+          let tags = [];
+          try { tags = JSON.parse(r.semanticTags); } catch {}
+          return { summaryText: r.summaryText, tags: Array.isArray(tags) ? tags : [] };
+        });
+      };
       const scopes = [];
       for (const { session: sk } of activeSessions) {
         const rows = db.prepare(`SELECT h.eventId, h.version, h.source, h.occurredAt, h.projection,
@@ -3660,12 +4335,25 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           });
         }
         if (events.length) {
+          const scopeKind = sk === '' ? 'personal' : sk === pubKey ? 'public' : 'private_session';
+          const existingCognitions = (scopeKind === 'public'
+            ? allActiveCogs.filter(r => r.visibility === 'public')
+            : allActiveCogs
+          ).slice(0, 64).map(r => ({
+            kind: r.kind,
+            subject: r.subject,
+            value: r.value,
+            salience: r.salience,
+          }));
+          const recentSummaries = loadRecentSummaries(sk);
           scopes.push({
             personaId,
             permissionVersion: p.permissionVersion,
             sleepActivityId,
             session: sk,
-            scopeKind: sk === '' ? 'personal' : sk === pubKey ? 'public' : 'private_session',
+            scopeKind,
+            existingCognitions,
+            recentSummaries,
             events,
           });
         }
@@ -3674,7 +4362,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     });
   }
 
-  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, summaryText, semanticTags, sourceEventIds, crystallizedCognitions = [], at }) {
+  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, summaryText, semanticTags, sourceEventIds, coveredEventIds, crystallizedCognitions = [], at }) {
     if (!id(personaId) || !time(permissionVersion) || !permissionVersion || !id(sleepActivityId) || typeof targetSession !== 'string') {
       throw Error('INVALID_ARGUMENT');
     }
@@ -3723,6 +4411,15 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       if (!id(eid)) throw Error('INVALID_ARGUMENT');
       if (!eidSeen.has(eid)) { eidSeen.add(eid); cleanEventIds.push(eid); }
     }
+    let cleanCoveredIds = [];
+    if (coveredEventIds !== undefined) {
+      if (!Array.isArray(coveredEventIds)) throw Error('INVALID_ARGUMENT');
+      const covSeen = new Set();
+      for (const eid of coveredEventIds) {
+        if (!id(eid)) throw Error('INVALID_ARGUMENT');
+        if (!covSeen.has(eid)) { covSeen.add(eid); cleanCoveredIds.push(eid); }
+      }
+    }
     const ts = at !== undefined ? at : now();
     if (!time(ts)) throw Error('INVALID_ARGUMENT');
 
@@ -3732,10 +4429,15 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const cogSourceEvent = cleanEventIds[0] ?? null;
 
     const committed = write(() => {
-      // Strictly verify EVERY sourceEventId belongs to (worldInstanceId, personaId, permissionVersion, targetSession)
+      // Strictly verify EVERY sourceEventId and coveredEventId belongs to (worldInstanceId, personaId, permissionVersion, targetSession)
       const checkStmt = db.prepare(`SELECT source, projection FROM cognition_history
         WHERE worldInstanceId=? AND personaId=? AND permissionVersion=? AND session=? AND eventId=?`);
       for (const eid of cleanEventIds) {
+        const row = checkStmt.get(worldInstanceId, personaId, permissionVersion, targetSession, eid);
+        if (!row) throw Error('FORBIDDEN');
+      }
+      for (const eid of cleanCoveredIds) {
+        if (eidSeen.has(eid)) continue;
         const row = checkStmt.get(worldInstanceId, personaId, permissionVersion, targetSession, eid);
         if (!row) throw Error('FORBIDDEN');
       }
@@ -3772,27 +4474,96 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         const res = updMeta.run(ts, worldInstanceId, personaId, eid);
         if (res.changes === 0) insMeta.run(worldInstanceId, personaId, eid, ts);
       }
+      if (cleanCoveredIds.length > 0) {
+        const insCovMeta = db.prepare(`INSERT OR IGNORE INTO cognition_memory_meta(
+          worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt
+        ) VALUES(?,?,?,0.5,0,NULL,'vivid',?,0,7.0,NULL)`);
+        const updCovMeta = db.prepare(`UPDATE cognition_memory_meta
+          SET consolidatedAt=coalesce(consolidatedAt, ?)
+          WHERE worldInstanceId=? AND personaId=? AND eventId=?`);
+        for (const eid of cleanCoveredIds) {
+          if (eidSeen.has(eid)) continue;
+          const res = updCovMeta.run(ts, worldInstanceId, personaId, eid);
+          if (res.changes === 0) insCovMeta.run(worldInstanceId, personaId, eid, ts);
+        }
+      }
 
       let crystallizedCount = 0;
       if (cleanCognitions.length > 0 && hasTable('persona_cognitions')) {
-        const findSame = db.prepare(`SELECT cognitionId, value, salience, evidenceCount
-          FROM persona_cognitions WHERE personaId=? AND status='active' AND kind=? AND subject=?`);
         const updSame = db.prepare(`UPDATE persona_cognitions
           SET evidenceCount=?, salience=?, lastReinforcedAt=?, updatedAt=? WHERE cognitionId=?`);
+        const updSup = db.prepare(`UPDATE persona_cognitions
+          SET status='superseded', updatedAt=? WHERE cognitionId=? AND personaId=? AND status='active'`);
         const insCog = db.prepare(`INSERT INTO persona_cognitions(
           cognitionId,personaId,kind,subject,value,confidence,visibility,
           sourceEventId,sourceSessionId,status,createdAt,updatedAt,salience,evidenceCount,lastReinforcedAt,supersedesId,targetHint
-        ) VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,NULL,?)`);
+        ) VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,?,?)`);
         for (const item of cleanCognitions) {
+          const normSubj = normalizeSubjectKey(item.subject);
           const normVal = normalize(item.value);
-          const match = findSame.all(personaId, item.kind, item.subject).find(r => normalize(r.value.trim()) === normVal);
-          if (match) {
-            const nextCount = (match.evidenceCount ?? 1) + 1;
-            const nextSalience = Number(Math.min(1.0, Math.max(match.salience ?? 0.8, item.salience) + 0.05).toFixed(4));
-            updSame.run(nextCount, nextSalience, ts, ts, match.cognitionId);
-          } else {
+          const allActive = db.prepare(`SELECT cognitionId,kind,subject,value,visibility,salience,evidenceCount,targetHint
+            FROM persona_cognitions WHERE personaId=? AND status='active' ORDER BY salience DESC, updatedAt DESC, rowid DESC`).all(personaId);
+          const sameSubjRows = allActive.filter(r =>
+            r.kind === item.kind &&
+            normalizeSubjectKey(r.subject) === normSubj &&
+            !(r.visibility === 'personal' && forcedVisibility === 'public')
+          );
+          const exactMatch = sameSubjRows.find(r => normalize(r.value.trim()) === normVal);
+          if (exactMatch) {
+            const nextCount = (exactMatch.evidenceCount ?? 1) + 1;
+            const nextSalience = Number(Math.min(1.0, Math.max(exactMatch.salience ?? 0.8, item.salience) + 0.05).toFixed(4));
+            updSame.run(nextCount, nextSalience, ts, ts, exactMatch.cognitionId);
+            crystallizedCount++;
+            continue;
+          }
+          const isGenericSubj = GENERIC_COGNITION_SUBJECTS.has(normSubj);
+          if (sameSubjRows.length > 0) {
+            const nearMatch = sameSubjRows.find(r =>
+              !hasConflictingEntities(`${item.subject} ${item.value}`, `${r.subject} ${r.value}`) &&
+              !negPolarityMismatch(item.value, r.value) &&
+              (bigramDice(item.value, r.value) >= 0.45 || samePolarityContainment(item.value, r.value))
+            );
+            if (nearMatch) {
+              const nextCount = (nearMatch.evidenceCount ?? 1) + 1;
+              const nextSalience = Number(Math.min(1.0, Math.max(nearMatch.salience ?? 0.8, item.salience) + 0.05).toFixed(4));
+              updSame.run(nextCount, nextSalience, ts, ts, nearMatch.cognitionId);
+              crystallizedCount++;
+              continue;
+            }
+            if (!isGenericSubj) {
+              const old = sameSubjRows[0];
+              updSup.run(ts, old.cognitionId, personaId);
+              const nextCount = (old.evidenceCount ?? 1) + 1;
+              insCog.run(randomUUID(), personaId, item.kind, item.subject, item.value, 1.0, forcedVisibility,
+                cogSourceEvent, cogSourceSession, ts, ts, item.salience, nextCount, ts, old.cognitionId, item.targetHint ?? old.targetHint ?? null);
+              crystallizedCount++;
+              continue;
+            }
+          }
+          let mergedCross = false;
+          const myGroup = COGNITION_COMPAT_GROUP[item.kind];
+          if (myGroup && normVal.length >= 10) {
+            for (const r of allActive) {
+              if (COGNITION_COMPAT_GROUP[r.kind] !== myGroup) continue;
+              if (r.visibility !== forcedVisibility) continue;
+              if (normalize(r.value.trim()).length < 10) continue;
+              if (hasConflictingEntities(`${item.subject} ${item.value}`, `${r.subject} ${r.value}`)) continue;
+              if (negPolarityMismatch(item.value, r.value)) continue;
+              const simSubj = bigramDice(item.subject, r.subject);
+              const simVal = bigramDice(item.value, r.value);
+              const cont = containmentRatio(item.value, r.value, 12);
+              if ((simSubj >= 0.60 && simVal >= 0.38) || simVal >= 0.54 || cont >= 0.80) {
+                const nextCount = (r.evidenceCount ?? 1) + 1;
+                const nextSalience = Number(Math.min(1.0, Math.max(r.salience ?? 0.8, item.salience) + 0.05).toFixed(4));
+                updSame.run(nextCount, nextSalience, ts, ts, r.cognitionId);
+                mergedCross = true;
+                break;
+              }
+            }
+          }
+          if (!mergedCross) {
             insCog.run(randomUUID(), personaId, item.kind, item.subject, item.value, 1.0, forcedVisibility,
-              cogSourceEvent, cogSourceSession, ts, ts, item.salience, 1, ts, item.targetHint);
+              cogSourceEvent, cogSourceSession, ts, ts, item.salience, 1, ts, null, item.targetHint);
           }
           crystallizedCount++;
         }
@@ -4147,7 +4918,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   const microDream = () => ({status:'disabled'});
-  return Object.freeze({ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob});
+  return Object.freeze({ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,editCognition,editSummary,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,reindexSummary,syncEditedChatEvent,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob});
 }
 
 // I05/I06: only a v2 create in solitude may cross this specific host grant.
@@ -4325,4 +5096,672 @@ export function personalIntentions(db) {
     if (!changed) throw Error("STALE_VERSION");
   }
   return Object.freeze({save,migrate});
+}
+
+
+export function remediateMemoryDuplicates(db, { worldInstanceId = 'seaside-town-1', apply = false, at = Date.now(), personaIds = null } = {}) {
+  const hasTbl = name => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+  const targetSet = Array.isArray(personaIds) ? new Set(personaIds) : null;
+  const isSha256Hex = s => typeof s === 'string' && /^[0-9a-f]{64}$/i.test(s);
+  const rankReach = r => REACHABILITY_RANK[r] ?? 0;
+
+  const cogClusters = [];
+  const histClusters = [];
+  const summaryRemaps = [];
+  const assocSummary = { scanned: 0, remapped: 0, deletedSelfLoops: 0, insertedEdges: 0, deletedOldEdges: 0 };
+  const speakerUpdates = [];
+  let cogSupersededCount = 0;
+  let histRemovedCount = 0;
+
+  // --- Plan Phase 1: persona_cognitions ---
+  if (hasTbl('persona_cognitions')) {
+    const pcCols = new Set(db.prepare("PRAGMA table_info('persona_cognitions')").all().map(r => r.name));
+    const hasExtendedPc = pcCols.has('salience') && pcCols.has('evidenceCount') && pcCols.has('lastReinforcedAt') && pcCols.has('supersedesId');
+    const selectSql = hasExtendedPc
+      ? "SELECT rowid AS _rowid, cognitionId, personaId, kind, subject, value, visibility, status, salience, evidenceCount, lastReinforcedAt, supersedesId, createdAt, updatedAt FROM persona_cognitions WHERE status='active' ORDER BY personaId ASC, rowid ASC"
+      : "SELECT rowid AS _rowid, cognitionId, personaId, kind, subject, value, visibility, status, createdAt, updatedAt FROM persona_cognitions WHERE status='active' ORDER BY personaId ASC, rowid ASC";
+    const allRows = db.prepare(selectSql).all().map(r => ({
+      ...r,
+      salience: r.salience ?? (['self_alias', 'owner_alias'].includes(r.kind) ? 0.95 : 0.8),
+      evidenceCount: r.evidenceCount ?? 1,
+      lastReinforcedAt: r.lastReinforcedAt ?? r.updatedAt ?? r.createdAt,
+      supersedesId: r.supersedesId ?? null,
+    }));
+
+    const byPersona = new Map();
+    for (const r of allRows) {
+      if (targetSet && !targetSet.has(r.personaId)) continue;
+      if (!byPersona.has(r.personaId)) byPersona.set(r.personaId, []);
+      byPersona.get(r.personaId).push(r);
+    }
+
+    for (const [pid, rows] of byPersona.entries()) {
+      // 1A) Alias slots (self_alias / owner_alias) by (kind, normalizeSubjectKey)
+      const aliasGroups = new Map();
+      const nonAliasRows = [];
+      for (const r of rows) {
+        if (r.kind === 'self_alias' || r.kind === 'owner_alias') {
+          const k = `${r.kind}\0${normalizeSubjectKey(r.subject)}`;
+          if (!aliasGroups.has(k)) aliasGroups.set(k, []);
+          aliasGroups.get(k).push(r);
+        } else {
+          nonAliasRows.push(r);
+        }
+      }
+      for (const group of aliasGroups.values()) {
+        if (group.length < 2) continue;
+        const sorted = [...group].sort((a, b) =>
+          (a.value.trim().length - b.value.trim().length) ||
+          ((b.salience ?? 0.95) - (a.salience ?? 0.95)) ||
+          ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) ||
+          (b._rowid - a._rowid)
+        );
+        const winner = sorted[0];
+        const losers = sorted.slice(1);
+        const latestLoser = [...losers].sort((a, b) => ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) || (b._rowid - a._rowid))[0];
+        cogClusters.push({
+          personaId: pid,
+          kind: winner.kind,
+          visibility: winner.visibility,
+          reason: 'alias_slot',
+          winnerId: winner.cognitionId,
+          winnerSubject: winner.subject,
+          winnerValue: winner.value,
+          supersededIds: losers.map(l => l.cognitionId),
+          evidenceCount: sorted.reduce((s, r) => s + (r.evidenceCount ?? 1), 0),
+          salience: Number(Math.min(1.0, Math.max(...sorted.map(r => r.salience ?? 0.95))).toFixed(4)),
+          lastReinforcedAt: Math.max(...sorted.map(r => r.lastReinforcedAt ?? r.updatedAt ?? r.createdAt ?? 0)),
+          supersedesId: winner.supersedesId || latestLoser.cognitionId,
+        });
+        cogSupersededCount += losers.length;
+      }
+
+      // 1B) Non-alias rows grouped strictly within visibility
+      const byVis = new Map();
+      for (const r of nonAliasRows) {
+        if (!byVis.has(r.visibility)) byVis.set(r.visibility, []);
+        byVis.get(r.visibility).push(r);
+      }
+      for (const [vis, visRows] of byVis.entries()) {
+        const n = visRows.length;
+        const parent = Array.from({ length: n }, (_, i) => i);
+        const find = x => {
+          while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+          return x;
+        };
+        const components = new Map();
+        for (let i = 0; i < n; i++) components.set(i, [i]);
+        const union = (a, b) => {
+          const ra = find(a);
+          const rb = find(b);
+          if (ra === rb) return;
+          parent[rb] = ra;
+          components.get(ra).push(...components.get(rb));
+          components.delete(rb);
+        };
+
+        // Exact (kind, normalizeSubjectKey(subject)) within same visibility (skip generic fallback subjects)
+        const exactBuckets = new Map();
+        for (let i = 0; i < n; i++) {
+          const normSubj = normalizeSubjectKey(visRows[i].subject);
+          if (GENERIC_COGNITION_SUBJECTS.has(normSubj)) continue;
+          const k = `${visRows[i].kind}\0${normSubj}`;
+          if (!exactBuckets.has(k)) exactBuckets.set(k, []);
+          exactBuckets.get(k).push(i);
+        }
+        for (const idxs of exactBuckets.values()) {
+          for (let j = 1; j < idxs.length; j++) union(idxs[0], idxs[j]);
+        }
+
+        // Cross-subject safe similarity within same (visibility, compatGroup)
+        const crossMatch = (a, b) => {
+          if (!COGNITION_COMPAT_GROUP[a.kind] || COGNITION_COMPAT_GROUP[a.kind] !== COGNITION_COMPAT_GROUP[b.kind]) return false;
+          if (normalize(a.value.trim()).length < 10 || normalize(b.value.trim()).length < 10) return false;
+          if (hasConflictingEntities(`${a.subject} ${a.value}`, `${b.subject} ${b.value}`)) return false;
+          if (negPolarityMismatch(a.value, b.value)) return false;
+          const simSubj = bigramDice(a.subject, b.subject);
+          const simVal = bigramDice(a.value, b.value);
+          const cont = containmentRatio(a.value, b.value, 12);
+          return (simSubj >= 0.60 && simVal >= 0.38) || simVal >= 0.54 || cont >= 0.80;
+        };
+        const componentCompatible = (ra, rb) => {
+          const listA = components.get(ra);
+          const listB = components.get(rb);
+          for (const ia of listA) {
+            for (const ib of listB) {
+              const a = visRows[ia];
+              const b = visRows[ib];
+              if (hasConflictingEntities(`${a.subject} ${a.value}`, `${b.subject} ${b.value}`)) return false;
+              if (negPolarityMismatch(a.value, b.value)) return false;
+            }
+          }
+          return true;
+        };
+
+        for (let i = 0; i < n; i++) {
+          for (let j = i + 1; j < n; j++) {
+            const ri = find(i);
+            const rj = find(j);
+            if (ri === rj) continue;
+            if (crossMatch(visRows[i], visRows[j]) && componentCompatible(ri, rj)) {
+              union(ri, rj);
+            }
+          }
+        }
+
+        for (const idxs of components.values()) {
+          if (idxs.length < 2) continue;
+          const clusterRows = idxs.map(i => visRows[i]);
+          const sorted = [...clusterRows].sort((a, b) =>
+            ((b.salience ?? 0.8) - (a.salience ?? 0.8)) ||
+            (b.value.trim().length - a.value.trim().length) ||
+            ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) ||
+            (b._rowid - a._rowid)
+          );
+          const winner = sorted[0];
+          const losers = sorted.slice(1);
+          const latestLoser = [...losers].sort((a, b) => ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)) || (b._rowid - a._rowid))[0];
+          const exactSameSubj = clusterRows.every(r => r.kind === winner.kind && normalizeSubjectKey(r.subject) === normalizeSubjectKey(winner.subject));
+          cogClusters.push({
+            personaId: pid,
+            kind: winner.kind,
+            visibility: vis,
+            reason: exactSameSubj ? 'same_kind_subject' : 'safe_semantic_cluster',
+            winnerId: winner.cognitionId,
+            winnerSubject: winner.subject,
+            winnerValue: winner.value,
+            supersededIds: losers.map(l => l.cognitionId),
+            evidenceCount: sorted.reduce((s, r) => s + (r.evidenceCount ?? 1), 0),
+            salience: Number(Math.min(1.0, Math.max(...sorted.map(r => r.salience ?? 0.8))).toFixed(4)),
+            lastReinforcedAt: Math.max(...sorted.map(r => r.lastReinforcedAt ?? r.updatedAt ?? r.createdAt ?? 0)),
+            supersedesId: winner.supersedesId || latestLoser.cognitionId,
+          });
+          cogSupersededCount += losers.length;
+        }
+      }
+    }
+  }
+
+  // --- Plan Phase 2: cognition_history & associations/summaries ---
+  const hasHist = hasTbl('cognition_history');
+  const hasMeta = hasTbl('cognition_memory_meta');
+  const hasSummaries = hasTbl('cognition_summaries');
+  const hasAssoc = hasTbl('memory_associations');
+  const hasFts = hasTbl('cognition_fts');
+  const hasCont = hasTbl('cognition_continuity');
+  const hasSucc = hasTbl('cognition_successors');
+
+  const histPlanByPersona = new Map();
+  if (hasHist) {
+    const histPersonas = db.prepare("SELECT DISTINCT personaId FROM cognition_history WHERE worldInstanceId=? ORDER BY personaId ASC")
+      .all(worldInstanceId).map(r => r.personaId);
+    for (const pid of histPersonas) {
+      if (targetSet && !targetSet.has(pid)) continue;
+      // Build scope equivalence Union-Find for pid
+      const ufParent = new Map();
+      const ufFind = k => {
+        if (!ufParent.has(k)) ufParent.set(k, k);
+        let cur = k;
+        while (ufParent.get(cur) !== cur) cur = ufParent.get(cur);
+        let walk = k;
+        while (ufParent.get(walk) !== cur) { const nxt = ufParent.get(walk); ufParent.set(walk, cur); walk = nxt; }
+        return cur;
+      };
+      const ufUnion = (a, b) => {
+        const ra = ufFind(a);
+        const rb = ufFind(b);
+        if (ra !== rb) ufParent.set(rb, ra);
+      };
+      const linkContRows = [];
+      if (hasCont) linkContRows.push(...db.prepare("SELECT * FROM cognition_continuity WHERE personaId=?").all(pid));
+      if (hasSucc) linkContRows.push(...db.prepare("SELECT * FROM cognition_successors WHERE personaId=?").all(pid));
+      for (const r of linkContRows) {
+        ufUnion(`${r.previousPermission}\0`, `${r.permissionVersion}\0`);
+        if (r.previousSession && r.currentSession) {
+          ufUnion(`${r.previousPermission}\0${r.previousSession}`, `${r.permissionVersion}\0${r.currentSession}`);
+        }
+        if (r.previousPublic && r.currentPublic) {
+          ufUnion(`${r.previousPermission}\0${r.previousPublic}`, `${r.permissionVersion}\0${r.currentPublic}`);
+        }
+      }
+
+      const rows = db.prepare(`SELECT rowid AS _rowid, permissionVersion, session, version, eventId, commitRef, fingerprint, source, occurredAt, projection
+        FROM cognition_history WHERE worldInstanceId=? AND personaId=?
+        ORDER BY occurredAt ASC, permissionVersion ASC, version ASC, rowid ASC`).all(worldInstanceId, pid);
+
+      for (const r of rows) {
+        try { r._proj = JSON.parse(r.projection); } catch { r._proj = null; }
+      }
+
+      const removedSet = new Set();
+      const remap = new Map();
+      const speakerRepairs = new Map();
+      const clusterReasons = new Map();
+      const effSpeaker = r => speakerRepairs.get(r.eventId) ?? r._proj?.description?.speaker ?? '来信人';
+
+      // Step 2.1: same-scope ingest UUID vs rememberChat sha256 on message.received
+      const byScope = new Map();
+      for (const r of rows) {
+        if (r.source !== 'message.received' || typeof r._proj?.description?.text !== 'string') continue;
+        const sk = `${r.permissionVersion}\0${r.session}`;
+        if (!byScope.has(sk)) byScope.set(sk, []);
+        byScope.get(sk).push(r);
+      }
+      for (const scopeRows of byScope.values()) {
+        const ingestRows = scopeRows.filter(r => !isSha256Hex(r.eventId));
+        const chatBuckets = new Map();
+        for (const r of scopeRows) {
+          if (!isSha256Hex(r.eventId)) continue;
+          const nt = normalize(r._proj.description.text.trim());
+          if (!chatBuckets.has(nt)) chatBuckets.set(nt, []);
+          chatBuckets.get(nt).push(r);
+        }
+        const matchedChats = new Set();
+        for (const ing of ingestRows) {
+          const nt = normalize(ing._proj.description.text.trim());
+          const candidates = chatBuckets.get(nt) ?? [];
+          let best = null;
+          let bestDt = Infinity;
+          for (const ch of candidates) {
+            if (matchedChats.has(ch.eventId)) continue;
+            const dt = Math.abs(ing.occurredAt - ch.occurredAt);
+            if (dt <= 120 && (dt < bestDt || (dt === bestDt && ch.version < best.version))) {
+              best = ch;
+              bestDt = dt;
+            }
+          }
+          if (best) {
+            matchedChats.add(best.eventId);
+            removedSet.add(best.eventId);
+            remap.set(best.eventId, ing.eventId);
+            clusterReasons.set(best.eventId, 'same_scope_ingest_rememberChat');
+            const chSp = best._proj.description.speaker;
+            if (chSp && chSp !== '来信人' && effSpeaker(ing) === '来信人') {
+              speakerRepairs.set(ing.eventId, chSp);
+            }
+          }
+        }
+      }
+
+      // Step 2.2: cross-pv replay & overlap for message.received / speech.self within equivalence chain
+      const msgBuckets = new Map();
+      for (const r of rows) {
+        if (removedSet.has(r.eventId)) continue;
+        if (!['message.received', 'speech.self'].includes(r.source)) continue;
+        const txt = r._proj?.description?.text;
+        if (typeof txt !== 'string' || !txt.trim()) continue;
+        const chain = ufFind(`${r.permissionVersion}\0${r.session}`);
+        const bk = `${chain}\0${r.source}\0${normalize(txt.trim())}`;
+        if (!msgBuckets.has(bk)) msgBuckets.set(bk, []);
+        msgBuckets.get(bk).push(r);
+      }
+      for (const bucketRows of msgBuckets.values()) {
+        if (bucketRows.length < 2) continue;
+        const clusters = [];
+        for (const r of bucketRows) {
+          let placed = false;
+          for (const cl of clusters) {
+            if (Math.abs(r.occurredAt - cl.anchorOccurredAt) <= 120) {
+              cl.items.push(r);
+              placed = true;
+              break;
+            }
+          }
+          if (!placed) clusters.push({ anchorOccurredAt: r.occurredAt, items: [r] });
+        }
+        for (const cl of clusters) {
+          if (cl.items.length < 2) continue;
+          const ingestItems = cl.items.filter(r => !isSha256Hex(r.eventId));
+          const pool = ingestItems.length > 0 ? ingestItems : cl.items;
+          const kept = [...pool].sort((a, b) =>
+            (a.permissionVersion - b.permissionVersion) ||
+            (a.version - b.version) ||
+            (a._rowid - b._rowid)
+          )[0];
+          for (const item of cl.items) {
+            if (item.eventId === kept.eventId) continue;
+            removedSet.add(item.eventId);
+            remap.set(item.eventId, kept.eventId);
+            clusterReasons.set(item.eventId, 'cross_pv_replay');
+            if (kept.source === 'message.received' && effSpeaker(kept) === '来信人') {
+              const sp = effSpeaker(item);
+              if (sp && sp !== '来信人') speakerRepairs.set(kept.eventId, sp);
+            }
+          }
+        }
+      }
+
+      // Step 2.3: same-scope same-second identical perception.local
+      const percBuckets = new Map();
+      for (const r of rows) {
+        if (removedSet.has(r.eventId) || r.source !== 'perception.local') continue;
+        const bk = `${r.permissionVersion}\0${r.session}\0${r.occurredAt}\0${r.projection}`;
+        if (!percBuckets.has(bk)) percBuckets.set(bk, []);
+        percBuckets.get(bk).push(r);
+      }
+      for (const pRows of percBuckets.values()) {
+        if (pRows.length < 2) continue;
+        const sorted = [...pRows].sort((a, b) => (a.version - b.version) || (a._rowid - b._rowid));
+        const kept = sorted[0];
+        for (const rem of sorted.slice(1)) {
+          removedSet.add(rem.eventId);
+          remap.set(rem.eventId, kept.eventId);
+          clusterReasons.set(rem.eventId, 'duplicate_perception_local');
+        }
+      }
+
+      const finalTarget = eid => {
+        let cur = eid;
+        const seen = new Set();
+        while (remap.has(cur) && !seen.has(cur)) {
+          seen.add(cur);
+          cur = remap.get(cur);
+        }
+        return cur;
+      };
+
+      const rowByEventId = new Map(rows.map(r => [r.eventId, r]));
+      const groupsByKept = new Map();
+      for (const remId of removedSet) {
+        const keptId = finalTarget(remId);
+        if (!groupsByKept.has(keptId)) groupsByKept.set(keptId, []);
+        groupsByKept.get(keptId).push(remId);
+      }
+
+      for (const [keptId, remIds] of groupsByKept.entries()) {
+        const reasons = [...new Set(remIds.map(id => clusterReasons.get(id)).filter(Boolean))];
+        histClusters.push({
+          personaId: pid,
+          keptEventId: keptId,
+          removedEventIds: remIds,
+          reasons,
+          ...(speakerRepairs.has(keptId) && !removedSet.has(keptId) ? { updatedSpeaker: speakerRepairs.get(keptId) } : {}),
+        });
+        histRemovedCount += remIds.length;
+      }
+
+      const personaSpeakerRepairs = [];
+      for (const [keptId, newSpeaker] of speakerRepairs.entries()) {
+        if (removedSet.has(keptId)) continue;
+        const row = rowByEventId.get(keptId);
+        if (!row || !row._proj?.description) continue;
+        const nextProj = {
+          ...row._proj,
+          description: { ...row._proj.description, speaker: newSpeaker },
+        };
+        const nextProjJson = JSON.stringify(nextProj);
+        const nextFp = digest([worldInstanceId, pid, row.permissionVersion, row.session, row.eventId, row.commitRef, row.source, row.occurredAt, nextProj.description]);
+        personaSpeakerRepairs.push({
+          personaId: pid,
+          permissionVersion: row.permissionVersion,
+          session: row.session,
+          eventId: keptId,
+          category: nextProj.category ?? 'reported',
+          projection: nextProj,
+          projectionJson: nextProjJson,
+          fingerprint: nextFp,
+          newSpeaker,
+        });
+        speakerUpdates.push({ personaId: pid, eventId: keptId, speaker: newSpeaker });
+      }
+
+      // Plan summary remaps
+      const pidSumRemaps = [];
+      if (hasSummaries && removedSet.size > 0) {
+        const sumRows = db.prepare("SELECT summaryId, sourceEventIds FROM cognition_summaries WHERE worldInstanceId=? AND personaId=?")
+          .all(worldInstanceId, pid);
+        for (const sr of sumRows) {
+          let arr;
+          try { arr = JSON.parse(sr.sourceEventIds); } catch { continue; }
+          if (!Array.isArray(arr)) continue;
+          let changed = false;
+          const remaps = [];
+          const mapped = [];
+          const seenIds = new Set();
+          for (const eid of arr) {
+            const target = finalTarget(eid);
+            if (target !== eid) {
+              changed = true;
+              remaps.push({ from: eid, to: target });
+            }
+            if (!seenIds.has(target)) {
+              seenIds.add(target);
+              mapped.push(target);
+            } else if (target !== eid) {
+              changed = true;
+            }
+          }
+          if (changed) {
+            const entry = {
+              summaryId: sr.summaryId,
+              personaId: pid,
+              replacedCount: remaps.length,
+              beforeCount: arr.length,
+              afterCount: mapped.length,
+              remaps,
+              nextSourceEventIdsJson: JSON.stringify(mapped),
+            };
+            pidSumRemaps.push(entry);
+            summaryRemaps.push({
+              summaryId: entry.summaryId,
+              personaId: entry.personaId,
+              replacedCount: entry.replacedCount,
+              beforeCount: entry.beforeCount,
+              afterCount: entry.afterCount,
+              remaps: entry.remaps,
+            });
+          }
+        }
+      }
+
+      // Plan association remaps
+      const pidAssocOps = [];
+      if (hasAssoc && removedSet.size > 0) {
+        const assocRows = db.prepare("SELECT fromEventId, toEventId, relation, weight FROM memory_associations WHERE worldInstanceId=? AND personaId=?")
+          .all(worldInstanceId, pid);
+        for (const edge of assocRows) {
+          if (!removedSet.has(edge.fromEventId) && !removedSet.has(edge.toEventId)) continue;
+          assocSummary.scanned++;
+          const newFrom = finalTarget(edge.fromEventId);
+          const newTo = finalTarget(edge.toEventId);
+          const selfLoop = newFrom === newTo;
+          if (selfLoop) assocSummary.deletedSelfLoops++;
+          else {
+            assocSummary.remapped++;
+            assocSummary.insertedEdges++;
+          }
+          assocSummary.deletedOldEdges++;
+          pidAssocOps.push({ oldFrom: edge.fromEventId, oldTo: edge.toEventId, relation: edge.relation, weight: edge.weight, newFrom, newTo, selfLoop });
+        }
+      }
+
+      if (removedSet.size > 0 || personaSpeakerRepairs.length > 0) {
+        histPlanByPersona.set(pid, {
+          groupsByKept,
+          removedIds: [...removedSet],
+          personaSpeakerRepairs,
+          pidSumRemaps,
+          pidAssocOps,
+        });
+      }
+    }
+  }
+
+  const totalChanges = cogSupersededCount + histRemovedCount + summaryRemaps.length + assocSummary.deletedOldEdges + speakerUpdates.length;
+
+  if (apply === true && totalChanges > 0) {
+    const execApply = () => {
+      // Apply Phase 1: persona_cognitions
+      if (cogClusters.length > 0 && hasTbl('persona_cognitions')) {
+        const pcCols = new Set(db.prepare("PRAGMA table_info('persona_cognitions')").all().map(r => r.name));
+        const hasExtendedPc = pcCols.has('salience') && pcCols.has('evidenceCount') && pcCols.has('lastReinforcedAt') && pcCols.has('supersedesId');
+        const updLoser = db.prepare("UPDATE persona_cognitions SET status='superseded', updatedAt=? WHERE cognitionId=? AND status='active'");
+        const updWinnerExt = hasExtendedPc
+          ? db.prepare("UPDATE persona_cognitions SET evidenceCount=?, salience=?, lastReinforcedAt=?, supersedesId=? WHERE cognitionId=? AND status='active'")
+          : null;
+        for (const cl of cogClusters) {
+          for (const lid of cl.supersededIds) updLoser.run(at, lid);
+          if (updWinnerExt) {
+            updWinnerExt.run(cl.evidenceCount, cl.salience, cl.lastReinforcedAt, cl.supersedesId, cl.winnerId);
+          }
+        }
+      }
+
+      // Apply Phase 2: cognition_history, meta, summaries, associations, fts
+      let ftsTouched = false;
+      const hasBionicMeta = hasMeta && (() => {
+        const cols = new Set(db.prepare("PRAGMA table_info('cognition_memory_meta')").all().map(r => r.name));
+        return cols.has('stabilityDays') && cols.has('lastRecalledWorldAt');
+      })();
+
+      for (const [pid, plan] of histPlanByPersona.entries()) {
+        // 2a. Merge cognition_memory_meta
+        if (hasMeta) {
+          const selMeta = db.prepare("SELECT * FROM cognition_memory_meta WHERE worldInstanceId=? AND personaId=? AND eventId=?");
+          const delMeta = db.prepare("DELETE FROM cognition_memory_meta WHERE worldInstanceId=? AND personaId=? AND eventId=?");
+          const upsertMeta = hasBionicMeta
+            ? db.prepare(`INSERT INTO cognition_memory_meta(
+                worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt
+              ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+              ON CONFLICT(worldInstanceId, personaId, eventId) DO UPDATE SET
+                importance=excluded.importance,
+                recallCount=excluded.recallCount,
+                lastRecalledAt=excluded.lastRecalledAt,
+                reachability=excluded.reachability,
+                consolidatedAt=excluded.consolidatedAt,
+                stabilityDays=excluded.stabilityDays,
+                lastRecalledWorldAt=excluded.lastRecalledWorldAt`)
+            : db.prepare(`INSERT INTO cognition_memory_meta(
+                worldInstanceId, personaId, eventId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed
+              ) VALUES(?,?,?,?,?,?,?,?,?)
+              ON CONFLICT(worldInstanceId, personaId, eventId) DO UPDATE SET
+                importance=excluded.importance,
+                recallCount=excluded.recallCount,
+                lastRecalledAt=excluded.lastRecalledAt,
+                reachability=excluded.reachability,
+                consolidatedAt=excluded.consolidatedAt`);
+
+          for (const [keptId, remIds] of plan.groupsByKept.entries()) {
+            const metas = [keptId, ...remIds]
+              .map(eid => selMeta.get(worldInstanceId, pid, eid))
+              .filter(Boolean);
+            if (metas.length > 0) {
+              const keptMeta = metas.find(m => m.eventId === keptId);
+              const importance = Math.max(...metas.map(m => m.importance ?? 0.5));
+              const recallCount = metas.reduce((s, m) => s + (m.recallCount ?? 0), 0);
+              const reachability = metas.reduce((best, m) =>
+                rankReach(m.reachability ?? 'vivid') < rankReach(best) ? (m.reachability ?? 'vivid') : best,
+                metas[0].reachability ?? 'vivid',
+              );
+              const consVals = metas.map(m => m.consolidatedAt).filter(v => v != null);
+              const consolidatedAt = consVals.length ? Math.min(...consVals) : null;
+              const recVals = metas.map(m => m.lastRecalledAt).filter(v => v != null);
+              const lastRecalledAt = recVals.length ? Math.max(...recVals) : null;
+              const ftsIndexed = keptMeta?.ftsIndexed ?? (hasFts ? 1 : 0);
+              if (hasBionicMeta) {
+                const stabilityDays = Math.max(...metas.map(m => m.stabilityDays ?? 7.0));
+                const worldRecVals = metas.map(m => m.lastRecalledWorldAt).filter(v => v != null);
+                const lastRecalledWorldAt = worldRecVals.length ? Math.max(...worldRecVals) : null;
+                upsertMeta.run(worldInstanceId, pid, keptId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed, stabilityDays, lastRecalledWorldAt);
+              } else {
+                upsertMeta.run(worldInstanceId, pid, keptId, importance, recallCount, lastRecalledAt, reachability, consolidatedAt, ftsIndexed);
+              }
+            }
+            for (const rid of remIds) delMeta.run(worldInstanceId, pid, rid);
+          }
+        }
+
+        // 2b. Remap cognition_summaries.sourceEventIds
+        if (hasSummaries && plan.pidSumRemaps.length > 0) {
+          const updSum = db.prepare("UPDATE cognition_summaries SET sourceEventIds=? WHERE summaryId=?");
+          for (const sr of plan.pidSumRemaps) updSum.run(sr.nextSourceEventIdsJson, sr.summaryId);
+        }
+
+        // 2c. Remap memory_associations
+        if (hasAssoc && plan.pidAssocOps.length > 0) {
+          const delEdge = db.prepare("DELETE FROM memory_associations WHERE worldInstanceId=? AND personaId=? AND fromEventId=? AND toEventId=? AND relation=?");
+          const insEdge = db.prepare("INSERT OR IGNORE INTO memory_associations(worldInstanceId, personaId, fromEventId, toEventId, relation, weight) VALUES(?,?,?,?,?,?)");
+          for (const op of plan.pidAssocOps) {
+            delEdge.run(worldInstanceId, pid, op.oldFrom, op.oldTo, op.relation);
+            if (!op.selfLoop) {
+              insEdge.run(worldInstanceId, pid, op.newFrom, op.newTo, op.relation, op.weight);
+            }
+          }
+        }
+
+        // 2d. Speaker repairs on kept rows + FTS update
+        if (plan.personaSpeakerRepairs.length > 0) {
+          const updHist = db.prepare("UPDATE cognition_history SET projection=?, fingerprint=? WHERE worldInstanceId=? AND personaId=? AND eventId=?");
+          const delFts = hasFts ? db.prepare("DELETE FROM cognition_fts WHERE worldInstanceId=? AND personaId=? AND eventId=?") : null;
+          const insFts = hasFts ? db.prepare("INSERT INTO cognition_fts(tokens, worldInstanceId, personaId, permissionVersion, session, eventId, category) VALUES(?,?,?,?,?,?,?)") : null;
+          for (const rep of plan.personaSpeakerRepairs) {
+            updHist.run(rep.projectionJson, rep.fingerprint, worldInstanceId, pid, rep.eventId);
+            if (hasFts) {
+              delFts.run(worldInstanceId, pid, rep.eventId);
+              const tokens = ftsTokenizeText(descriptionHaystack(rep.projection.description));
+              if (tokens) insFts.run(tokens, worldInstanceId, pid, rep.permissionVersion, rep.session, rep.eventId, rep.category);
+              ftsTouched = true;
+            }
+          }
+        }
+
+        // 2e. Delete removed rows from FTS and cognition_history
+        if (plan.removedIds.length > 0) {
+          const delFts = hasFts ? db.prepare("DELETE FROM cognition_fts WHERE worldInstanceId=? AND personaId=? AND eventId=?") : null;
+          const delHist = db.prepare("DELETE FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND eventId=?");
+          for (const rid of plan.removedIds) {
+            if (delFts) {
+              delFts.run(worldInstanceId, pid, rid);
+              ftsTouched = true;
+            }
+            delHist.run(worldInstanceId, pid, rid);
+          }
+        }
+      }
+
+      if (ftsTouched && hasFts) {
+        db.exec("INSERT INTO cognition_fts(cognition_fts) VALUES('flush')");
+      }
+    };
+
+    if (db.isTransaction) {
+      db.exec("SAVEPOINT remediate_memory_dedupe");
+      try {
+        execApply();
+        db.exec("RELEASE remediate_memory_dedupe");
+      } catch (err) {
+        db.exec("ROLLBACK TO remediate_memory_dedupe; RELEASE remediate_memory_dedupe");
+        throw err;
+      }
+    } else {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        execApply();
+        db.exec("COMMIT");
+      } catch (err) {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw err;
+      }
+    }
+  }
+
+  return {
+    apply: Boolean(apply),
+    worldInstanceId,
+    personaCognitions: {
+      clusterCount: cogClusters.length,
+      supersededCount: cogSupersededCount,
+      clusters: cogClusters,
+    },
+    cognitionHistory: {
+      clusterCount: histClusters.length,
+      removedCount: histRemovedCount,
+      speakerUpdatedCount: speakerUpdates.length,
+      clusters: histClusters,
+      speakerUpdates,
+    },
+    summaryRemaps,
+    associationRemaps: assocSummary,
+    totalChanges,
+  };
 }

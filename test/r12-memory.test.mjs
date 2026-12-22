@@ -357,23 +357,27 @@ test('R12-03: cognitionRef 防伪造/跨轮/跨角色拒斥、私聊禁止标 pu
   assert.equal(peerReject.status, 'rejected');
   assert.equal(peerReject.reasonCode, 'NOT_AVAILABLE');
 
-  // 2) 私聊上下文显式传 visibility='public' -> FORBIDDEN（store 与 revise 均拒绝）
+  // 2) 私聊上下文显式传 visibility='public' -> FORBIDDEN（store 与 revise 均拒绝，但不强杀回合，允许继续收尾）
   f.actions.push(() => tool('remember', { operation: 'store', kind: 'fact', subject: '秘密', value: '不能公开的私聊要点', visibility: 'public' }));
   const privStoreRes = await f.runTurn('atori', { room: 'priv-sec', text: '私聊测试store' });
-  assert.equal(privStoreRes.outcome, 'NEEDS_ATTENTION');
+  assert.equal(privStoreRes.outcome, 'completed');
+  assert.equal(privStoreRes.reply, '好的');
   const privStoreOut = f.outputs.at(-1);
   assert.equal(privStoreOut.status, 'rejected');
   assert.equal(privStoreOut.reasonCode, 'FORBIDDEN');
+  assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='秘密'`).get().n, 0);
 
   f.actions.push(req => {
     const trait = snapOf(req).memoryCues.personaCognitions.preferencesAndTraits.find(c => c.subject === '性格');
     return tool('remember', { operation: 'revise', cognitionRef: trait.cognitionRef, value: '试着公开', visibility: 'public' });
   });
   const privRevRes = await f.runTurn('atori', { room: 'priv-sec', text: '私聊测试revise' });
-  assert.equal(privRevRes.outcome, 'NEEDS_ATTENTION');
+  assert.equal(privRevRes.outcome, 'completed');
+  assert.equal(privRevRes.reply, '好的');
   const privRevOut = f.outputs.at(-1);
   assert.equal(privRevOut.status, 'rejected');
   assert.equal(privRevOut.reasonCode, 'FORBIDDEN');
+  assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE value='试着公开'`).get().n, 0);
 
   // 3) 公开聊天室默认 visibility='public'，且允许显式传 visibility='personal' 作为本人内心感悟
   f.actions.push(() => [
@@ -729,17 +733,38 @@ test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown �
   assert.deepEqual(toolOut(f.requests.at(-1)), { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
   assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='原生回滚1'`).get().n, 0);
 
-  // 原生工具路径下原子回滚：第 1 条合法 + 第 2 条私聊 visibility='public' -> FORBIDDEN，第 1 条不落库
-  f.actions.push(() => tool('remember', {
-    items: [
-      { operation: 'store', kind: 'fact', subject: '原生回滚2', value: '绝不能残留2' },
-      { operation: 'store', kind: 'fact', subject: '越界公开', value: '禁止', visibility: 'public' },
-    ],
-  }));
+  // 原生工具路径下原子回滚：第 1 条合法 + 第 2 条私聊 visibility='public' -> FORBIDDEN，第 1 条不落库；回合继续并可改用 personal 重试后正常收尾
+  f.actions.push(
+    () => tool('remember', {
+      items: [
+        { operation: 'store', kind: 'fact', subject: '原生回滚2', value: '绝不能残留2' },
+        { operation: 'store', kind: 'fact', subject: '越界公开', value: '禁止', visibility: 'public' },
+      ],
+    }),
+    req => {
+      assert.deepEqual(toolOut(req), { status: 'rejected', reasonCode: 'FORBIDDEN' });
+      assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='原生回滚2'`).get().n, 0);
+      return tool('remember', {
+        items: [
+          { operation: 'store', kind: 'fact', subject: '改用私密', value: '改传personal后成功落库', visibility: 'personal' },
+        ],
+      });
+    },
+    req => {
+      const retryOut = toolOut(req);
+      assert.equal(retryOut.status, 'batch');
+      assert.equal(retryOut.results[0].status, 'remembered');
+      assert.equal(retryOut.results[0].visibility, 'personal');
+      return sdk.assistantText('已改用私密方式记住啦！');
+    },
+  );
   const privFbRes = await f.runTurn('atori', { room: 'priv-e2e-batch', text: '测试原生回滚围栏' });
-  assert.equal(privFbRes.outcome, 'NEEDS_ATTENTION');
-  assert.deepEqual(f.outputs.at(-1), { status: 'rejected', reasonCode: 'FORBIDDEN' });
+  assert.equal(privFbRes.outcome, 'completed');
+  assert.equal(privFbRes.reply, '已改用私密方式记住啦！');
+  assert.deepEqual(f.outputs.at(-2), { status: 'rejected', reasonCode: 'FORBIDDEN' });
   assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE subject='原生回滚2'`).get().n, 0);
+  const recoveredRow = f.db.prepare(`SELECT visibility, status FROM persona_cognitions WHERE subject='改用私密'`).get();
+  assert.deepEqual({ ...recoveredRow }, { visibility: 'personal', status: 'active' });
 
   // Part B: openTown 端到端验证默认 toolCalls === 12（perRound === 1，不改 systemPrompt），单回合完成 remember 批量 + 连续动作
   assert.equal(penguinCallLimits.toolCalls, 12);

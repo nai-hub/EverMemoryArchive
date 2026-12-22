@@ -349,6 +349,12 @@ footer span:last-child { text-align:right; max-width:48%; text-overflow:ellipsis
 #growth-items p { white-space:pre-wrap; }
 #growth-items small { color:#9df3dc; }
 #growth-items button { margin-top:6px; }
+.growth-edit-banner { background:#383254; border:1px solid #e9ba77; border-radius:6px; padding:9px 12px; color:#ffe6b6; font-size:13px; line-height:1.45; font-variant-numeric:tabular-nums; }
+.cog-item-actions { display:inline-flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.record-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:6px; }
+#growth-items .record-actions button { margin-top:0; }
+#growth-easter-egg .inline { justify-content:flex-end; }
+#growth-item-edit :is(input,select,textarea) { width:100%; min-width:0; }
 #channels { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:14px; }
 #channels .platform,#channel-auth { padding:16px; margin:0; background:#141c36; border:1px solid #445378; border-radius:7px; }
 #channels .platform { border-top:3px solid #7dc5ff; }
@@ -416,9 +422,8 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
 .fixture-card small { font-size:12px; color:var(--quiet); line-height:1.3; }
 .fixture-card[aria-checked=true] { background:#383856; border-color:#e9ba77; color:var(--gold); }
 .fixture-card[aria-checked=true] small { color:#ffe8b8; }
-.tag-grid { display:flex; flex-wrap:wrap; gap:6px; min-width:0; }
-.tag-chip { min-height:44px; min-width:44px; padding:6px 12px; background:var(--raised); border:1px solid #505a80; color:var(--secondary); font-size:13px; }
-.tag-chip[aria-pressed=true] { background:#184745; border-color:#4da89b; color:#d9fff5; }
+.ingredient-selectors { min-width:0; }
+#ingredient-desc { padding:8px 10px; border-radius:5px; background:var(--bg); border:1px solid var(--line); }
 .book-editor-head { flex-wrap:wrap; gap:8px 12px; align-items:center; }
 .book-editor-actions { gap:6px; }
 .book-editor-actions button { padding:6px 12px; min-height:44px; min-width:44px; font-size:13px; }
@@ -522,6 +527,7 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
 }
 @media(max-width:580px) {
   .build-modes,.fixture-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .ingredient-selectors { grid-template-columns:1fr; }
   .book-editor-head { align-items:stretch; }
   .book-editor-actions { width:100%; }
   .book-editor-actions button { flex:1 1 auto; }

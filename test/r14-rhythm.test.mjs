@@ -268,3 +268,92 @@ test('R14-03b · owner DM, public room, QQ DM, social: wake, and plan-due push n
   assert.equal(h.nextAtOf('aa'), shortNext, 'NEEDS_ATTENTION turn must NOT push nextAt');
   assert.ok(prevNext > shortNext);
 });
+
+test('0.6.5 · openTown bodyRule=2 observe posture, directed say wakes sleeping peer on bed via social_wakes and releases bed', async t => {
+  const t0 = localMs(2026, 6, 1, 14, 0);
+  const h = makeHost(t, { startMs: t0, useWorldClock: true });
+  await h.add('aa');
+  await h.add('bb');
+  const aaSession = h.db.prepare("SELECT session FROM town_people WHERE id='aa'").get().session;
+  const bbSession = h.db.prepare("SELECT session FROM town_people WHERE id='bb'").get().session;
+
+  const parseSnap = input => JSON.parse(input.systemPrompt.split('\n').at(-1));
+  const lastToolJson = input => JSON.parse(input.messages.findLast(m => m.payload?.type === 'tool_call_output').payload.output);
+
+  // 1) bb moves from study -> bedroom, sits on bed, starts sleep(120)
+  await h.send('message', { room: bbSession, text: '回阁楼卧室睡觉', mention: null });
+  h.reply.push(
+    input => {
+      const dest = parseSnap(input).scene.destinations.find(d => d.name === '阁楼卧室');
+      return sdk.toolCall({ name: 'move', toolCallId: randomUUID(), arguments: JSON.stringify({ destinationRef: dest.destinationRef }) });
+    },
+    input => {
+      const bed = lastToolJson(input).scene.facilities.find(f => f.template === 'bed');
+      return sdk.toolCall({ name: 'use', toolCallId: randomUUID(), arguments: JSON.stringify({ targetRef: bed.facilityRef, affordanceRef: bed.affordanceRef, inputRefs: [] }) });
+    },
+    () => sdk.toolCall({ name: 'sleep', toolCallId: randomUUID(), arguments: JSON.stringify({ duration: 120 }) }),
+    () => sdk.assistantText('先睡一会儿'),
+  );
+  assert.equal(await h.api.pulse(true), 'completed');
+
+  // Advance 40s so bb transitions preparing -> asleep (+10s asleep)
+  h.advanceMs(40_000);
+  await h.api.pulse(false);
+  assert.equal(h.db.prepare("SELECT stage,rule FROM mat_activities WHERE personaId='bb'").get().stage, 'asleep');
+  assert.equal(h.db.prepare("SELECT count(*) n FROM entity_occupancy WHERE personaId='bb'").get().n, 1);
+
+  // 2) aa moves to bedroom, observes bb as sleeping/asleep (bodyRule=2), and sends undirected say (must NOT wake)
+  let bbActorRef;
+  await h.send('message', { room: aaSession, text: '去卧室看看情况', mention: null });
+  h.reply.push(
+    input => {
+      const dest = parseSnap(input).scene.destinations.find(d => d.name === '阁楼卧室');
+      return sdk.toolCall({ name: 'move', toolCallId: randomUUID(), arguments: JSON.stringify({ destinationRef: dest.destinationRef }) });
+    },
+    () => sdk.toolCall({ name: 'observe', toolCallId: randomUUID(), arguments: '{}' }),
+    input => {
+      const obs = lastToolJson(input);
+      const bbView = obs.actors.find(a => a.name === 'bb');
+      assert.equal(bbView.posture, 'sleeping');
+      assert.equal(bbView.wakefulness, 'asleep');
+      bbActorRef = bbView.actorRef;
+      return sdk.toolCall({ name: 'say', toolCallId: randomUUID(), arguments: JSON.stringify({ text: '房间里好安静' }) });
+    },
+    () => sdk.assistantText('他还在睡'),
+  );
+  assert.equal(await h.api.pulse(true), 'completed');
+  assert.equal(h.db.prepare("SELECT status,stage FROM mat_activities WHERE personaId='bb'").get().stage, 'asleep');
+  assert.equal(h.db.prepare("SELECT count(*) n FROM social_wakes WHERE recipientId='bb'").get().n, 0);
+
+  // 3) aa sends directed say to bb -> wakes bb immediately, releases bed, and triggers social_wakes turn for bb
+  await h.send('message', { room: aaSession, text: '叫醒bb', mention: null });
+  h.reply.push(
+    input => {
+      const ref = parseSnap(input).scene.actors.find(a => a.name === 'bb').actorRef;
+      return sdk.toolCall({ name: 'say', toolCallId: randomUUID(), arguments: JSON.stringify({ text: 'bb，醒醒！', targetRef: ref }) });
+    },
+    () => sdk.toolCall({ name: 'observe', toolCallId: randomUUID(), arguments: '{}' }),
+    input => {
+      const bbAfter = lastToolJson(input).actors.find(a => a.name === 'bb');
+      assert.equal(bbAfter.posture, 'present');
+      assert.equal(bbAfter.wakefulness, 'awake');
+      return sdk.assistantText('叫醒啦');
+    },
+  );
+  assert.equal(await h.api.pulse(true), 'completed');
+
+  const actRow = h.db.prepare("SELECT status,stage,reasonCode,progress FROM mat_activities WHERE personaId='bb'").get();
+  assert.deepEqual({ ...actRow }, { status: 'paused', stage: 'awake', reasonCode: 'WOKEN', progress: 10 });
+  assert.equal(h.db.prepare("SELECT count(*) n FROM entity_occupancy WHERE personaId='bb'").get().n, 0);
+
+  // Next pulse dispatches bb's queued social_wakes turn (proving bb is no longer blocked by sleeping gate)
+  let bbTurnInput;
+  h.reply.push(input => {
+    bbTurnInput = input;
+    return sdk.assistantText('唔，我醒了');
+  });
+  assert.equal(await h.api.pulse(true), 'completed');
+  assert.ok(bbTurnInput);
+  const wakeRow = h.db.prepare("SELECT outcome FROM social_wakes WHERE recipientId='bb' ORDER BY rowid DESC LIMIT 1").get();
+  assert.equal(wakeRow.outcome, 'queued');
+});

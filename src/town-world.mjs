@@ -1,13 +1,14 @@
 import { digest } from './runtime.mjs';
 import { activityCarries } from './material.mjs';
 import { publicFloorEntities, publicFacilities } from './object-rules.mjs';
-import { fixtureTemplatesList } from './item-catalog.mjs';
+import { fixtureTemplatesList, ingredientCatalogList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness } from './environment-rules.mjs';
 import { WORLD_REGIONS, regionInfo, sightCatalogList } from './world-regions.mjs';
 const places = new Set(['place','house','facility']);
 
 const facilityTemplates = fixtureTemplatesList();
+const ingredientCatalog = ingredientCatalogList();
 
 export function townWorld({ db, worldInstanceId, bodyRule }) {
   const { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
@@ -402,6 +403,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       out.watermark = watermark;
       out.regions = WORLD_REGIONS;
       out.sightCatalog = sightCatalog;
+      out.ingredientCatalog = ingredientCatalog;
     } else {
       Object.defineProperties(out, {
         facilities: { value: facilities, enumerable: false },
@@ -410,6 +412,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
         watermark: { value: watermark, enumerable: false },
         regions: { value: WORLD_REGIONS, enumerable: false },
         sightCatalog: { value: sightCatalog, enumerable: false },
+        ingredientCatalog: { value: ingredientCatalog, enumerable: false },
       });
     }
     return out;

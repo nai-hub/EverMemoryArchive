@@ -314,3 +314,99 @@ export function applyWeatherSpan(db, { effectId, kind, startAt, endAt, active, a
   }
   return true;
 }
+
+function sleepSolarBoundariesBetween(a, b) {
+  const pts = [a, b];
+  const startDate = new Date(a * 1000);
+  startDate.setHours(0, 0, 0, 0);
+  const endMs = b * 1000;
+  for (let cursor = new Date(startDate); cursor.getTime() < endMs; cursor.setDate(cursor.getDate() + 1)) {
+    for (const [hh, mm] of [[5, 30], [7, 30], [17, 30], [19, 30]]) {
+      const bd = new Date(cursor);
+      bd.setHours(hh, mm, 0, 0);
+      const ts = Math.floor(bd.getTime() / 1000);
+      if (ts > a && ts < b) pts.push(ts);
+    }
+  }
+  return [...new Set(pts)].sort((x, y) => x - y);
+}
+
+function sleepSegmentEfficiency({ lit, anyLampLit, lightLevel }) {
+  if (!lit) return 1.0;
+  if (anyLampLit || lightLevel === 'bright') return 0.5;
+  if (lightLevel === 'dim') return 0.8;
+  return 1.0;
+}
+
+export function sleepLightFactor(db, placeId, start, end) {
+  if (!placeId || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start) {
+    const env0 = placeId ? evaluatePlaceEnvironment(db, placeId, start) : { lit: false, anyLampLit: false };
+    return { factor: 1, litAtStart: !!env0.lit, anyLampLitAtStart: !!env0.anyLampLit };
+  }
+  if (!isEnvironmentEnabled(db)) {
+    const env0 = evaluatePlaceEnvironment(db, placeId, start);
+    return { factor: 1, litAtStart: !!env0.lit, anyLampLitAtStart: !!env0.anyLampLit };
+  }
+
+  const events = hasTable(db, 'mat_environment')
+    ? db.prepare(`SELECT sourceId, change, at FROM mat_environment
+        WHERE place=? AND change IN ('on','off') AND at > ? AND at < ?
+        ORDER BY at ASC, rowid ASC`).all(placeId, start, end)
+    : [];
+
+  const cuts = new Set(sleepSolarBoundariesBetween(start, end));
+  for (const ev of events) {
+    if (ev.at > start && ev.at < end) cuts.add(ev.at);
+  }
+  const sortedCuts = [...cuts].sort((a, b) => a - b);
+
+  const sheltered = isPlaceSheltered(db, placeId);
+  const blackout = hasTable(db, 'mat_blackouts')
+    ? !!db.prepare('SELECT 1 FROM mat_blackouts WHERE place=?').get(placeId)
+    : false;
+
+  const stateAt = a => {
+    const solar = solarCycle(a);
+    if (events.length === 0) {
+      const env = evaluatePlaceEnvironment(db, placeId, a);
+      return { lit: env.lit, anyLampLit: env.anyLampLit, lightLevel: solar.lightLevel };
+    }
+    if (a < events[0].at) {
+      const first = events[0];
+      if (first.change === 'off') {
+        const anyLampLit = sheltered && (!solar.naturalLit || !String(first.sourceId ?? '').startsWith('env:'));
+        return { lit: true, anyLampLit, lightLevel: solar.lightLevel };
+      }
+      const fromBlackout = String(first.sourceId ?? '').startsWith('env:expire:');
+      return { lit: !fromBlackout && solar.naturalLit, anyLampLit: false, lightLevel: solar.lightLevel };
+    }
+    let last = events[0];
+    for (const ev of events) {
+      if (ev.at <= a) last = ev;
+      else break;
+    }
+    if (last.change === 'off') {
+      const fromBlackout = String(last.sourceId ?? '').startsWith('env:apply:') || blackout;
+      return { lit: !fromBlackout && solar.naturalLit, anyLampLit: false, lightLevel: solar.lightLevel };
+    }
+    const anyLampLit = sheltered && (!solar.naturalLit || !String(last.sourceId ?? '').startsWith('env:') || evaluatePlaceEnvironment(db, placeId, a).anyLampLit);
+    return { lit: true, anyLampLit, lightLevel: solar.lightLevel };
+  };
+
+  let weighted = 0;
+  let firstState = null;
+  for (let i = 0; i < sortedCuts.length - 1; i++) {
+    const a = sortedCuts[i];
+    const b = sortedCuts[i + 1];
+    if (a >= b) continue;
+    const st = stateAt(a);
+    if (!firstState) firstState = st;
+    weighted += sleepSegmentEfficiency(st) * (b - a);
+  }
+  const startState = firstState ?? stateAt(start);
+  return {
+    factor: weighted / (end - start),
+    litAtStart: !!startState.lit,
+    anyLampLitAtStart: !!startState.anyLampLit,
+  };
+}

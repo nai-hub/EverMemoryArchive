@@ -212,6 +212,7 @@
               <article id="growth-panel" class="panel inset stack" hidden>
                 <div class="row"><h2><i class="glyph sun" aria-hidden="true"></i>成长与记忆</h2><button id="refresh-growth" class="outline"><svg><use href="#i-sync"/></svg>刷新</button></div>
                 <small>这里只展示能回查的共同经历，以及朋友主动分享的记录。待办与约定由本人更新，私人笔记和内心独白不会显示。</small>
+                <div id="growth-edit-banner" class="growth-edit-banner" role="status" hidden></div>
                 <div id="growth-tabs" role="group" aria-label="成长分类"></div>
                 <div id="growth-cognitions" class="stack" hidden></div>
                 <div id="growth-items"></div><p id="growth-status" role="status"></p>
@@ -358,10 +359,13 @@
             </div>
             <label id="portions-field">份数<input id="portions" type="number" min="1" max="100" value="1"></label>
             <label id="vessel-capacity-field" hidden>容器容量（份）<input id="vessel-capacity" type="number" min="1" max="16" value="1"></label>
-            <div id="culinary-tags-field" class="stack-sm" hidden>
-              <span class="field-label">食材烹饪标签（最多选 8 个）</span>
-              <div id="culinary-tags" class="tag-grid" role="group" aria-label="烹饪标签"></div>
-              <small id="culinary-tags-hint" class="field-hint"></small>
+            <div id="standard-ingredient-field" class="stack-sm" hidden>
+              <span class="field-label">选择标准食材</span>
+              <div class="fields ingredient-selectors">
+                <label>食材分类<select id="ingredient-group"></select></label>
+                <label>标准食材<select id="ingredient-select"></select></label>
+              </div>
+              <small id="ingredient-desc" class="field-hint"></small>
             </div>
           </div>
           <div id="pages-field" class="stack">
@@ -465,6 +469,21 @@
           <button type="button" id="new-build">放弃核对，另建新项目</button>
         </div>
         <form id="confirm" class="stack"><p id="question"></p><button id="accept" class="primary">确认</button></form>
+        <div id="growth-easter-egg" class="stack" hidden>
+          <p id="growth-egg-message">每位角色都是独立的人，真的要修改角色的记忆吗？</p>
+          <div class="inline">
+            <button type="button" id="growth-egg-cancel" class="outline">算了</button>
+            <button type="button" id="growth-egg-confirm" class="primary">坚持修改</button>
+          </div>
+        </div>
+        <form id="growth-item-edit" class="stack" autocomplete="off" hidden>
+          <p id="growth-edit-kind-hint" class="paper"></p>
+          <div id="growth-edit-fields" class="stack"></div>
+          <div class="inline actions">
+            <button type="button" id="cancel-growth-edit" class="outline">取消</button>
+            <button id="confirm-growth-edit" class="primary">保存修改</button>
+          </div>
+        </form>
       </div>
       <p id="sheet-error" role="alert"></p>
     </dialog>

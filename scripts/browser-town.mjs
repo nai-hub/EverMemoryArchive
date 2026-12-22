@@ -17,6 +17,7 @@ try {
   for (const width of [1366,390]) {
     await sceneReceipt(width);
     await windowReceipt(width);
+    await growthEditEasterEgg(width);
     const app = await preview({town:true});
     try {
       assert.equal(new URL(app.origin).hostname,'127.0.0.1');
@@ -27,6 +28,329 @@ try {
     } finally { await app.close(); }
   }
 } finally { await browser.close(); }
+
+
+// EO-04: Settings "成长与记忆" 6-click easter egg unlocks 5-minute memory edit mode,
+// edits persist across reload, and expiration closes modal & restores read-only UI.
+async function growthEditEasterEgg(width) {
+  let turnStep = 0;
+  const app = await preview({
+    town: true,
+    choose(sdk) {
+      turnStep++;
+      if (turnStep === 1) {
+        return sdk.toolCall({ name: 'readRoom', arguments: JSON.stringify({ page: 0 }), toolCallId: 'eo04read1' });
+      }
+      if (turnStep === 2) {
+        return sdk.assistantText('早安！');
+      }
+      if (turnStep === 3) {
+        return sdk.assistantText('记住啦！');
+      }
+      if (turnStep === 4) {
+        return sdk.toolCall({
+          name: 'notebook',
+          arguments: JSON.stringify({
+            operation: 'create',
+            kind: 'plans',
+            audience: 'owner',
+            title: '看灯塔',
+            text: '周末去灯塔看海',
+            progress: 'todo',
+          }),
+          toolCallId: 'eo04note1',
+        });
+      }
+      return sdk.assistantText('好的，我记下来啦！');
+    },
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width, height: 850 }, locale: 'zh-CN', hasTouch: width < 500, serviceWorkers: 'block' });
+    const errors = [];
+    let expect403 = false;
+    page.on('pageerror', e => errors.push(String(e)));
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return;
+      if (expect403 && /status of 403/.test(msg.text())) return;
+      errors.push(msg.text());
+    });
+    try {
+      await page.route('**/*', route => route.request().url().startsWith(app.origin + '/') ? route.continue() : route.abort());
+      const base = app.origin + '/api/town/';
+      const created = await page.request.post(base + 'create', {
+        headers: { origin: app.origin },
+        data: {
+          requestId: crypto.randomUUID(),
+          version: 0,
+          id: 'star_01',
+          name: '星川',
+          address: '朋友',
+          profile: '喜欢看星星与灯塔。',
+          training: '',
+          avatar: '',
+        },
+      });
+      assert.equal(created.status(), 200);
+
+      await page.clock.install({ time: Date.now() });
+      await page.goto(app.origin + '/ui/town.html');
+      await page.waitForSelector('#app:not([inert]) main');
+
+      // Turn 1 & 2 in public room: focus room + extract self_alias cognition "小星"
+      await page.click('#contacts .contact:first-child');
+      await page.fill('#draft', '@星川 早上好');
+      await page.click('#send');
+      await page.locator('#messages .message:not(.mine)').filter({ hasText: '早安！' }).waitFor({ timeout: 15000 });
+      await page.fill('#draft', '@星川 以后就叫你「小星」吧');
+      await page.click('#send');
+      await page.locator('#messages .message:not(.mine)').filter({ hasText: '记住啦！' }).waitFor({ timeout: 25000 });
+      // Turn 3 in DM room: create plans note "看灯塔"
+      if (width < 500) await page.click('#chat-back');
+      await page.click('#contacts .contact:nth-child(2)');
+      await page.fill('#draft', '帮我记一下看灯塔的计划');
+      await page.click('#send');
+      await page.locator('#messages .message:not(.mine)').filter({ hasText: '好的，我记下来啦！' }).waitFor({ timeout: 15000 });
+
+      const checkBoxLayout = async label => {
+        const res = await page.evaluate(() => {
+          const root = document.querySelector('dialog[open]') || document;
+          const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+          const controls = [...root.querySelectorAll('button,select,textarea,input:not([type=checkbox])')].filter(visible);
+          const overflow = [...root.querySelectorAll('.sheet-body,#settings,#growth-panel,#growth-cognitions,#growth-easter-egg,#growth-item-edit')]
+            .filter(el => visible(el) && el.scrollWidth > el.clientWidth + 1)
+            .map(el => el.id || el.className);
+          return {
+            fits: document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth + 1),
+            small: controls.filter(e => e.offsetWidth < 40 || e.offsetHeight < 40).map(e => e.id || e.textContent),
+            overflow,
+          };
+        });
+        assert.equal(res.fits, true, `EO-04 ${label} fits at ${width}px`);
+        assert.deepEqual(res.overflow, [], `EO-04 ${label} overflow at ${width}px: ${res.overflow.join(',')}`);
+        assert.deepEqual(res.small, [], `EO-04 ${label} small controls at ${width}px: ${res.small.join(',')}`);
+      };
+
+      const clickGrowthCategory = async times => {
+        for (let i = 0; i < times; i++) {
+          await page.click('#categories button[aria-controls="growth-panel"]');
+        }
+      };
+
+      // Open settings -> growth panel
+      if (width < 500) await page.click('#chat-back');
+      await page.click('nav [data-view=settings]');
+      await clickGrowthCategory(5);
+      await page.waitForSelector('#growth-cognitions .cog-item');
+      assert.equal(await page.isVisible('#growth-easter-egg'), false);
+      assert.equal(await page.isVisible('#growth-edit-banner'), false);
+      assert.equal(await page.locator('.cog-edit-btn,.growth-edit-btn').count(), 0);
+
+      // Switching category resets click streak, so 5 more clicks still must not open dialog
+      await page.click('#categories button[aria-controls="profile-panel"]');
+      await clickGrowthCategory(5);
+      assert.equal(await page.isVisible('#growth-easter-egg'), false);
+
+      // 6th click triggers confirmation modal
+      await clickGrowthCategory(1);
+      await page.waitForSelector('#sheet[open] #growth-easter-egg:visible');
+      assert.match(await page.textContent('#growth-egg-message'), /每位角色都是独立的人，真的要修改角色的记忆吗？/);
+      assert.equal(await page.textContent('#growth-egg-cancel'), '算了');
+      assert.equal(await page.textContent('#growth-egg-confirm'), '坚持修改');
+      await checkBoxLayout('egg-dialog');
+      await page.screenshot({ path: join(out, `town-eo04-egg-${width}.png`) });
+
+      // Cancel keeps read-only mode
+      await page.click('#growth-egg-cancel');
+      assert.equal(await page.locator('#sheet[open]').count(), 0);
+      assert.equal(await page.isVisible('#growth-edit-banner'), false);
+      assert.equal(await page.locator('.cog-edit-btn,.growth-edit-btn').count(), 0);
+
+      // Click 6 times again and confirm unlock (verify writing blocks concurrent refresh)
+      await clickGrowthCategory(6);
+      await page.waitForSelector('#sheet[open] #growth-easter-egg:visible');
+      let releaseUnlock, unlockStarted;
+      const unlockEntered = new Promise(r => { unlockStarted = r; });
+      let stateCallsDuringUnlock = 0;
+      const countState = route => { stateCallsDuringUnlock++; return route.continue(); };
+      await page.route(base + 'state', countState);
+      await page.route(base + 'growth-unlock', async route => {
+        unlockStarted();
+        await new Promise(r => { releaseUnlock = r; });
+        await route.continue();
+      }, { times: 1 });
+      const unlockRespPromise = page.waitForResponse(r => r.url().endsWith('/api/town/growth-unlock') && r.status() === 200);
+      await page.click('#growth-egg-confirm');
+      await unlockEntered;
+      assert.equal(await page.evaluate(() => document.querySelector('#app').inert), true);
+      assert.equal(await page.evaluate(() => document.querySelector('#sheet').inert), true);
+      assert.equal(await page.isDisabled('#growth-egg-confirm'), true);
+      assert.equal(await page.isDisabled('#growth-egg-cancel'), true);
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await page.clock.runFor(50);
+      assert.equal(stateCallsDuringUnlock, 0, 'writing must block refresh() while growth-unlock is in flight');
+      await page.unroute(base + 'state', countState);
+      releaseUnlock();
+      await unlockRespPromise;
+      await page.waitForSelector('#growth-edit-banner:visible');
+      assert.match(await page.textContent('#growth-edit-banner'), /测试编辑模式已开启 · 剩余 0\d:\d\d，到期后自动关闭并恢复只读/);
+      await page.waitForSelector('.cog-edit-btn');
+      await page.waitForSelector('.growth-edit-btn');
+      await checkBoxLayout('unlocked-panel');
+      await page.screenshot({ path: join(out, `town-eo04-unlocked-${width}.png`), fullPage: true });
+
+      // Edit 1 cognition card
+      await page.locator('.cog-item', { hasText: '小星' }).locator('.cog-edit-btn').click();
+      await page.waitForSelector('#sheet[open] #growth-item-edit:visible');
+      await checkBoxLayout('edit-cognition-modal');
+      await page.screenshot({ path: join(out, `town-eo04-edit-${width}.png`) });
+      await page.fill('#growth-edit-value', '小星河');
+      await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/api/town/growth-edit') && r.status() === 200),
+        page.click('#confirm-growth-edit'),
+      ]);
+      await page.waitForSelector('#growth-cognitions .cog-item:has-text("小星河")');
+
+      // Edit 1 record (plans note)
+      await page.click('[data-tab=plans]');
+      await page.waitForSelector('#growth-items .record:has-text("看灯塔") .growth-edit-btn');
+      await page.locator('#growth-items .record', { hasText: '看灯塔' }).locator('.growth-edit-btn').click();
+      await page.waitForSelector('#sheet[open] #growth-item-edit:visible');
+      await checkBoxLayout('edit-note-modal');
+      await page.fill('#growth-edit-title', '夜访灯塔');
+      await page.selectOption('#growth-edit-progress', 'ongoing');
+      await page.fill('#growth-edit-text', '改期到周五晚上看海');
+      await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/api/town/growth-edit') && r.status() === 200),
+        page.click('#confirm-growth-edit'),
+      ]);
+      await page.waitForSelector('#growth-items .record:has-text("夜访灯塔")');
+      assert.match(await page.textContent('#growth-items'), /改期到周五晚上看海/);
+
+      // Verify exchange edit allows replyText > 500 and <= 1024 chars (userText remains 500)
+      await page.click('[data-tab=memory]');
+      await page.waitForSelector('#growth-items .record:has-text("早安！") .growth-edit-btn');
+      await page.locator('#growth-items .record', { hasText: '早安！' }).locator('.growth-edit-btn').click();
+      await page.waitForSelector('#sheet[open] #growth-item-edit:visible');
+      assert.equal(await page.getAttribute('#growth-edit-user-text', 'maxlength'), '500');
+      assert.equal(await page.getAttribute('#growth-edit-reply-text', 'maxlength'), '1024');
+      assert.match(await page.textContent('#growth-edit-kind-hint'), /1024/);
+      const longReply = '星光回响'.repeat(155);
+      assert.equal(longReply.length, 620);
+      await page.fill('#growth-edit-reply-text', longReply);
+      assert.equal((await page.inputValue('#growth-edit-reply-text')).length, 620);
+      const [longEditResp] = await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/api/town/growth-edit') && r.status() === 200),
+        page.click('#confirm-growth-edit'),
+      ]);
+      assert.equal(longEditResp.request().postDataJSON().replyText.length, 620);
+      await page.waitForSelector('#toast:has-text("记忆内容已更新")');
+      assert.equal(await page.locator('#sheet[open]').count(), 0);
+      await page.locator('#growth-items .record', { hasText: longReply }).waitFor();
+      assert.equal(await page.locator('#growth-items .record', { hasText: '早安！' }).count(), 0);
+      await page.click('[data-tab=plans]');
+      await page.waitForSelector('#growth-items .record:has-text("夜访灯塔")');
+
+      // Reload and verify persisted edits (and active unlock state from server)
+      await page.reload();
+      await page.waitForSelector('#app:not([inert]) main');
+      await page.click('nav [data-view=settings]');
+      await page.click('#categories button[aria-controls="growth-panel"]');
+      await page.waitForSelector('#growth-cognitions .cog-item:has-text("小星河")');
+      await page.click('[data-tab=memory]');
+      await page.locator('#growth-items .record', { hasText: longReply }).waitFor();
+      assert.equal(await page.locator('#growth-items .record', { hasText: '早安！' }).count(), 0);
+      await page.click('[data-tab=plans]');
+      await page.waitForSelector('#growth-items .record:has-text("夜访灯塔")');
+      assert.match(await page.textContent('#growth-items'), /改期到周五晚上看海/);
+
+      // Open edit modal then fast-forward 5 minutes -> client auto-expires, closes sheet, restores read-only
+      await page.locator('#growth-items .record', { hasText: '夜访灯塔' }).locator('.growth-edit-btn').click();
+      await page.waitForSelector('#sheet[open] #growth-item-edit:visible');
+      await page.clock.fastForward(301000);
+      await page.waitForSelector('#toast:has-text("5 分钟记忆编辑模式已结束")');
+      assert.equal(await page.locator('#sheet[open]').count(), 0);
+      assert.equal(await page.isVisible('#growth-edit-banner'), false);
+      assert.equal(await page.locator('.cog-edit-btn,.growth-edit-btn').count(), 0);
+      await page.waitForSelector('#growth-items .record:has-text("夜访灯塔")');
+      assert.doesNotMatch(await page.textContent('#growth-panel'), /测试编辑模式已开启/);
+      await checkBoxLayout('expired-readonly');
+
+      await page.clock.fastForward(3500);
+      // Also verify server-side 403 expiration handling closes edit modal and restores read-only without access-dialog
+      await clickGrowthCategory(6);
+      await page.waitForSelector('#sheet[open] #growth-easter-egg:visible');
+      let releaseStaleState, staleStateStarted;
+      const staleStateEntered = new Promise(r => { staleStateStarted = r; });
+      await page.route(base + 'state', async route => {
+        const res = await route.fetch();
+        const json = await res.json();
+        staleStateStarted();
+        await new Promise(r => { releaseStaleState = r; });
+        await route.fulfill({ response: res, json: { ...json, growthEditExpiresAt: 0 } });
+      }, { times: 1 });
+      const staleStateRespPromise = page.waitForResponse(r => r.url().endsWith('/api/town/state') && r.status() === 200);
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await staleStateEntered;
+      await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/api/town/growth-unlock') && r.status() === 200),
+        page.click('#growth-egg-confirm'),
+      ]);
+      await page.waitForSelector('#growth-edit-banner:visible');
+      releaseStaleState();
+      await staleStateRespPromise;
+      await page.clock.runFor(50);
+      assert.equal(await page.isVisible('#growth-edit-banner'), true);
+      await page.waitForSelector('#growth-items .record:has-text("夜访灯塔") .growth-edit-btn');
+      await page.locator('#growth-items .record', { hasText: '夜访灯塔' }).locator('.growth-edit-btn').click();
+      await page.waitForSelector('#sheet[open] #growth-item-edit:visible');
+      expect403 = true;
+      await page.route(base + 'growth-edit', route => route.fulfill({ status: 403, json: { error: 'FORBIDDEN' } }), { times: 1 });
+      await page.route(base + 'state', async route => {
+        const res = await route.fetch();
+        const json = await res.json();
+        await route.fulfill({ response: res, json: { ...json, growthEditExpiresAt: 0 } });
+      }, { times: 1 });
+      await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/api/town/growth-edit') && r.status() === 403),
+        page.click('#confirm-growth-edit'),
+      ]);
+      await page.waitForSelector('#toast:has-text("5 分钟记忆编辑模式已结束")');
+      assert.equal(await page.locator('#sheet[open],#access-dialog[open]').count(), 0);
+      assert.equal(await page.isVisible('#growth-edit-banner'), false);
+      assert.equal(await page.locator('.cog-edit-btn,.growth-edit-btn').count(), 0);
+
+      expect403 = false;
+
+      // Verify syncGrowthEditFromState prefers growthEditServerNow over stale world.watermark.generatedAt
+      await page.route(base + 'state', async route => {
+        const res = await route.fetch();
+        const json = await res.json();
+        const baseMs = json.world.watermark.generatedAt;
+        await route.fulfill({
+          response: res,
+          json: {
+            ...json,
+            growthEditExpiresAt: baseMs + 300_000,
+            growthEditServerNow: baseMs + 180_000,
+          },
+        });
+      }, { times: 1 });
+      await page.reload();
+      await page.waitForSelector('#app:not([inert]) main');
+      await page.click('nav [data-view=settings]');
+      await page.click('#categories button[aria-controls="growth-panel"]');
+      await page.waitForSelector('#growth-edit-banner:visible');
+      assert.match(await page.textContent('#growth-edit-banner'), /剩余 0(1:5\d|2:00)/);
+
+      assert.deepEqual(errors, []);
+      console.log(`EO-04 growth edit easter egg verified at ${width}px`);
+    } finally {
+      await page.close();
+    }
+  } finally {
+    await app.close();
+  }
+}
 
 // Synthetic SDK → gate → world → private history → browser. The injected
 // choices are test events. No message inspection or HTTP response overrides.
@@ -279,7 +603,7 @@ async function exercise(page,{origin},width) {
         if (el.placeholder) contrast(el,'::placeholder');
         if (el.matches('select')) for (const option of el.options) contrast(option);
       }
-      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields,#construction,#book-revise,#place-connect,#sight-config,#place-extra-neighbors,#place-sight-field,#panel-sight-field,.world-head-actions,.place-meta-row,#build-modes,#fixture-grid,#culinary-tags,#book-pages-list,#revise-pages-list,#consumable-kinds,#sheltered-options')]
+      const overflow = [...root.querySelectorAll('.sheet-body,#settings,#limits,#cost-observer,#cost-summary,#ledger-panel,#ledger-query,#growth-panel,#growth-cognitions,#channels,.role-bar,.models,#card-list,.bubble,.feedback,.thread-head,#mobile-world,#audience,.thread-status,.thread-receipt,#entities,#detail,#build-preview,#build-recovery,#kitchen-supply,#restock-result,.save-row,.setting-menu,.mention-picker,#world-eco,#plans,#template-fields,#construction,#book-revise,#place-connect,#sight-config,#place-extra-neighbors,#place-sight-field,#panel-sight-field,.world-head-actions,.place-meta-row,#build-modes,#fixture-grid,#standard-ingredient-field,#book-pages-list,#revise-pages-list,#consumable-kinds,#sheltered-options')]
         .filter(el => visible(el) && el.scrollWidth > el.clientWidth+1).map(el => el.id || el.className);
       return {
         fits:document.documentElement.scrollWidth <= innerWidth && (root === document || root.scrollWidth <= root.clientWidth+1),
@@ -303,7 +627,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.6\.3(?!\.\d)/);
+    assert.match(sync, /版本 0\.6\.6(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -802,33 +1126,60 @@ async function exercise(page,{origin},width) {
   assert.match(await shelvedRow.textContent(),/共 3 页 · 修订 v3/);
   await click('#map-tab');
 
-  // Mode 3: consumables — ingredient with culinary tags + parentId: cupboard, plus food, water & vessel
+  // Mode 3: consumables — 14-M4-D standard ingredient catalog selector + parentId: cupboard, plus food, water & vessel
+  await click('#build');
+  await click('#mode-consumable');
+  assert.equal(await page.locator('#culinary-tags-field').count(),0);
+  assert.ok(await page.isVisible('#standard-ingredient-field'));
+  assert.equal(await page.locator('#ingredient-group option').count(),7);
+  assert.equal(await page.locator('#ingredient-select option').count(),90);
+  await select('target','kitchen');
+  await select('ingredient-group','tea_coffee');
+  await select('ingredient-select','ingredient.jasmine_tea');
+  assert.equal(await page.inputValue('#building-name'),'茉莉花茶');
+  const ingDesc = await page.textContent('#ingredient-desc');
+  assert.match(ingDesc,/茶饮花草与咖啡.*茉莉/);
+  assert.doesNotMatch(ingDesc,/配方|合成|公式|投入/);
+  // Auto-fill updates default name when user has not manually edited #building-name
+  await select('ingredient-select','ingredient.coffee_bean');
+  assert.equal(await page.inputValue('#building-name'),'烘焙咖啡豆');
+  await fill('portions','2');
+  const coffeeBuild = await command('#confirm-build','build',[...buildKeys,'defId','portions']);
+  assert.equal(coffeeBuild.b.kind,'ingredient');
+  assert.equal(coffeeBuild.b.defId,'ingredient.coffee_bean');
+  assert.equal(coffeeBuild.b.name,'烘焙咖啡豆');
+  assert.equal(Object.hasOwn(coffeeBuild.b,'tags'),false);
+
+  // Build jasmine_tea with custom display name into cupboard
   await click('#build');
   await click('#mode-consumable');
   await select('target','kitchen');
   await select('parent-container','cupboard');
-  await fill('building-name','草莓');
+  await select('ingredient-group','tea_coffee');
+  await select('ingredient-select','ingredient.jasmine_tea');
+  await fill('building-name','招牌茉莉花茶');
   await fill('portions','3');
-  // Submitting ingredient without main tag triggers friendly validation error
-  const beforeInvalidIng = bodies('build').length;
-  await click('#confirm-build');
-  await page.waitForSelector('#sheet-error:has-text("主类标签")');
-  assert.equal(bodies('build').length,beforeInvalidIng);
-  await click('#culinary-tags [data-tag="fruit"]');
-  await click('#culinary-tags [data-tag="sweet"]');
+  // Switching ingredient preserves user-edited name
+  await select('ingredient-select','ingredient.green_tea');
+  assert.equal(await page.inputValue('#building-name'),'招牌茉莉花茶');
+  await select('ingredient-select','ingredient.jasmine_tea');
+  assert.match(await page.textContent('#build-preview'),/茶饮花草与咖啡.*茉莉花茶.*招牌茉莉花茶.*3 份/);
   await screenshot('build-consumable');
-  const ingBuild = await command('#confirm-build','build',[...buildKeys,'portions','tags','parentId']);
+  const ingBuild = await command('#confirm-build','build',[...buildKeys,'defId','portions','parentId']);
   assert.equal(ingBuild.b.kind,'ingredient');
-  assert.deepEqual(ingBuild.b.tags,['fruit','sweet']);
+  assert.equal(ingBuild.b.defId,'ingredient.jasmine_tea');
+  assert.equal(ingBuild.b.name,'招牌茉莉花茶');
   assert.equal(ingBuild.b.parentId,'cupboard');
+  assert.equal(Object.hasOwn(ingBuild.b,'tags'),false);
 
   // Verify 409 CONTAINER_FULL Chinese message in failure(error)
   await click('#build');
   await click('#mode-consumable');
   await select('target','kitchen');
   await select('parent-container','cupboard');
-  await fill('building-name','蓝莓');
-  await click('#culinary-tags [data-tag="fruit"]');
+  await select('ingredient-group','fruit');
+  await select('ingredient-select','ingredient.wildberry');
+  assert.equal(await page.inputValue('#building-name'),'山野蓝莓');
   await page.route(base+'build', route => route.fulfill({status:409, json:{error:'CONTAINER_FULL'}}), {times:1});
   await click('#confirm-build');
   await page.waitForSelector('#sheet-error:has-text("目标容器已满")');
@@ -842,6 +1193,7 @@ async function exercise(page,{origin},width) {
   await select('target','study');
   assert.equal((await page.locator('#parent-container option').allTextContents()).some(t => t.includes('公共书架')), false);
   await click('#consumable-kinds [data-consumable="vessel"]');
+  assert.ok(await page.isHidden('#standard-ingredient-field'));
   await select('target','kitchen');
   await select('parent-container','cupboard');
   await fill('building-name','备用水壶');
@@ -852,18 +1204,19 @@ async function exercise(page,{origin},width) {
   assert.equal(vesselBuild.b.capacity,2);
   assert.equal(vesselBuild.b.parentId,'cupboard');
 
-  // Water, food, and plain portable item at 山海图书馆
-  for (const [sub, name, extraTags] of [['water','清水',[]],['food','米饭',['rice']]]) {
+  // Water, food, and plain portable item at 山海图书馆 (standard-ingredient-field hidden; no tags/defId sent)
+  for (const [sub, name] of [['water','清水'],['food','米饭']]) {
     await click('#build');
     await click('#mode-consumable');
     await click('#consumable-kinds [data-consumable="' + sub + '"]');
+    assert.ok(await page.isHidden('#standard-ingredient-field'));
     await select('target',location.id);
     await fill('building-name',name);
     await fill('portions','3');
-    for (const t of extraTags) await click('#culinary-tags [data-tag="' + t + '"]');
-    const keys = [...buildKeys,'portions',...(extraTags.length ? ['tags'] : [])];
-    const res = await command('#confirm-build','build',keys);
+    const res = await command('#confirm-build','build',[...buildKeys,'portions']);
     assert.equal(res.b.kind,sub);
+    assert.equal(Object.hasOwn(res.b,'tags'),false);
+    assert.equal(Object.hasOwn(res.b,'defId'),false);
   }
 
   // Plain portable item via #mode-fixture -> 普通日常物品
@@ -881,7 +1234,8 @@ async function exercise(page,{origin},width) {
   await click('#list-tab');
   assert.match(await page.textContent('#entities'),/纸风车/);
   await click('#entities button:has-text("小厨房")');
-  assert.match(await page.textContent('#detail'),/木柜.*草莓/);
+  assert.match(await page.textContent('#detail'),/烘焙咖啡豆/);
+  assert.match(await page.textContent('#detail'),/木柜.*招牌茉莉花茶/);
   await click('#map-tab');
 
   // UX11 & 14-M1-D: fixed fixture templates in #mode-fixture & vessel in #mode-consumable.
@@ -928,12 +1282,13 @@ async function exercise(page,{origin},width) {
   assert.match(bedroomDetail,/松木单人床（靠窗）.*床铺 · 已占用 0\/1/);
   assert.match(bedroomDetail,/暖光台灯.*灯具 · 已开灯/);
   await click('#map-tab');
-  // Verify all 10 fixed templates & #template-hint copy + vessel entry.
-  assert.equal(library.result.world.templates.length,11);
+  // Verify all 12 templates (including cookware_pan & cookware_pot) & #template-hint copy + vessel entry.
+  assert.equal(library.result.world.templates.length,12);
   for (const [tpl, pattern] of [
     ['lamp', /开关房间照明/],
     ['desk', /书桌/],
-    ['cookware', /轻烹饪|灶具/],
+    ['cookware_pan', /炒锅|煎|1–5 槽/],
+    ['cookware_pot', /水锅|煮茶|1–5 槽/],
     ['shelf', /书架/],
     ['noteboard', /留言板/],
     ['storage', /收纳容器/],
@@ -946,6 +1301,18 @@ async function exercise(page,{origin},width) {
     assert.doesNotMatch(hint, /替角色|直接控制|强制/);
     await click('#close');
   }
+  await prepare('cookware_pan','海盐煎锅');
+  const panBuild = await command('#confirm-build','build',[...buildKeys,'template','capacity']);
+  assert.equal(panBuild.b.template,'cookware_pan');
+  assert.equal(panBuild.b.capacity,1);
+  await prepare('cookware_pot','青瓷茶壶');
+  const potBuild = await command('#confirm-build','build',[...buildKeys,'template','capacity']);
+  assert.equal(potBuild.b.template,'cookware_pot');
+  assert.equal(potBuild.b.capacity,1);
+  assert.match(await page.textContent('#entities'),/海盐煎锅（容量 1）/);
+  assert.match(await page.textContent('#entities'),/青瓷茶壶（容量 1）/);
+  assert.match(await page.textContent('#detail'),/海盐煎锅.*炒锅 \/ 煎烤灶台/);
+  assert.match(await page.textContent('#detail'),/青瓷茶壶.*水锅 \/ 煮茶壶/);
   await prepare('bed','阁楼加床');
   assert.equal(await page.inputValue('#capacity'),'1');
   await fill('capacity','3');
@@ -2039,6 +2406,7 @@ async function exercise(page,{origin},width) {
         boundaries: [{kind:'boundary', subject:'作息', value:'深夜不喝咖啡', salience:0.75, visibility:'personal', updatedAt:at*1000}],
         wishes: [{kind:'wish', subject:'灯塔', value:'傍晚去看夕阳', salience:0.9, visibility:'personal', updatedAt:at*1000}],
         relationships: [{kind:'relationship_note', subject:'yu_02', value:'聊得很投机', salience:0.82, visibility:'public', updatedAt:at*1000}],
+        facts: [{kind:'fact', subject:'潮池', value:'退潮时能捡到扇贝壳', salience:0.7, visibility:'public', updatedAt:at*1000}],
       } : undefined;
       await route.fulfill({json:{items:map[tab] || [], more:false, next:0, ...(groupedCognitions && {groupedCognitions})}});
     });
@@ -2046,11 +2414,11 @@ async function exercise(page,{origin},width) {
     await click('[data-tab=profile]');
     await page.waitForSelector('#growth-items .record:has-text("小镇角色档案")');
     await page.waitForSelector('#growth-cognitions details.cog-group');
-    assert.equal(await page.locator('#growth-cognitions details.cog-group').count(), 5);
+    assert.equal(await page.locator('#growth-cognitions details.cog-group').count(), 6);
     const cogText = await page.textContent('#growth-cognitions');
-    for (const heading of ['称呼约定','喜好习惯','性格成长','人际印象','公开生活摘要']) assert.ok(cogText.includes(heading), heading);
+    for (const heading of ['称呼约定','喜好习惯','性格成长','人际印象','见闻事实','公开生活摘要']) assert.ok(cogText.includes(heading), heading);
     assert.ok(cogText.includes('莉莉<b>XSS</b>'));
-    assert.match(cogText, /喜欢热乌龙.*温柔细腻.*深夜不喝咖啡.*傍晚去看夕阳.*聊得很投机/s);
+    assert.match(cogText, /喜欢热乌龙.*温柔细腻.*深夜不喝咖啡.*傍晚去看夕阳.*聊得很投机.*退潮时能捡到扇贝壳/s);
     assert.match(cogText, /底线.*念头/s);
     assert.equal(await page.locator('#growth-cognitions b').count(), 0);
     const dedupedItemsText = await page.textContent('#growth-items');

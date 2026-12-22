@@ -461,8 +461,10 @@ test('revocation, stale activity refs, movement ABA and incompatible rules canno
   unavailable(f.act(rotated,'controlActivity',ctl(old,'pause')));
   const move = () => f.act(b,'move',{ destinationRef:f.world.snapshot(b).destinations[0].destinationRef });
   move(); move();
+  assert.equal(f.snap(b).activity.status,'paused');
+  assert.equal(f.snap(b).activity.reasonCode,'LEFT_PLACE');
   f.tick = 60;
-  assert.equal(f.body.advance(),1);
+  assert.equal(f.body.advance(),0);
   assert.equal(f.rawBody().revision,1);
   assert.equal(f.snap(b).activity.status,'paused');
   assert.equal(f.snap(b).activity.progress,0);

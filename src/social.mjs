@@ -297,7 +297,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       WHERE m.rowid=coalesce((SELECT rowid FROM mat_activities WHERE personaId=? AND
           (status='active' OR (status='paused' AND action!='read')) LIMIT 1),
         (SELECT rowid FROM mat_activities WHERE personaId=? ORDER BY rowid DESC LIMIT 1))
-        AND m.place=? AND m.actorRevision=? AND m.rule=1 AND m.since<=? AND (m.status!='active' OR m.due>?)
+        AND m.place=? AND m.actorRevision=? AND m.rule IN (1,2) AND m.since<=? AND (m.status!='active' OR m.due>?)
         AND json_extract(e.fact,'$.stage')=m.stage AND json_extract(e.fact,'$.visible.status')=m.status
         AND json_extract(e.fact,'$.visible.action')=m.action AND json_extract(e.fact,'$.occurredAt')=m.since`,
       personaId,personaId,place,revision,at,at);
@@ -720,7 +720,15 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
         WHERE a.place=? AND a.id<>? ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT);
       const views = [{ recipientRef: c.personaId, peerId: target.target?.personaId, purpose: 'memory', visible: speakerVisible }];
       for (const l of listenerRows) {
-        if (!canHear(speakerState, l, target.meta, l.personaId)) continue;
+        let heard = canHear(speakerState, l, target.meta, l.personaId);
+        if (!heard && target.target?.personaId === l.personaId && !l.asleep &&
+            !speakerState.soundproofed && !l.soundproofed &&
+            !['soundproof', 'silent'].includes(target.meta.acoustic) &&
+            (speakerState.isolatedZone ?? null) === (l.isolatedZone ?? null) &&
+            isSleeping(l.personaId)) {
+          heard = !!body?.wakeBySpeech?.(l.personaId, c, receiptId, at);
+        }
+        if (!heard) continue;
         views.push({
           recipientRef: l.personaId, peerId: c.personaId,
           purpose: 'memory',

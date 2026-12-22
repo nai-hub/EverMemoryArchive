@@ -375,7 +375,9 @@ test('R11-05 (P2-2): 公开聊天室 rememberChat 仅在目标受众匹配或显
   const aliases = f.core.cognition.list({ personaId: 'atori', permissionVersion: 1 })
     .filter(c => c.kind === 'self_alias')
     .map(c => c.value);
-  assert.deepEqual(aliases.toSorted(), ['小米', '莉莉']);
+  assert.deepEqual(aliases, ['小米']);
+  const allAliasRows = f.db.prepare(`SELECT value, status, supersedesId FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' ORDER BY rowid ASC`).all();
+  assert.deepEqual(allAliasRows.map(r => [r.value, r.status]), [['莉莉', 'superseded'], ['小米', 'active']]);
 
   // 公开轮次 memoryCues 与 recall 均不包含 persona_cognitions("大壮")，但保留公开聊天原文历史
   f.actions.push(() => tool('recall', { query: '大壮' }));

@@ -22,7 +22,7 @@ import { townWorld } from '../src/town-world.mjs';
 import { previewEcologyUpgrade, applyEcologyUpgrade } from '../src/town-upgrade.mjs';
 import {
   ensureEnvironmentTables, isEnvironmentEnabled, enableEnvironment, seedPlaceEnvironment,
-  solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness,
+  solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness, sleepLightFactor,
 } from '../src/environment-rules.mjs';
 import { SPAWN_POOL, salienceTierOf } from '../src/item-catalog.mjs';
 import { bionicCatalogVersion, bionicTownTools } from '../src/tool-catalog.mjs';
@@ -796,4 +796,149 @@ test('R13-M2 CLI · upgrade-friends.mjs --ecology preview, --stage & applyEcolog
   assert.equal(stAfter.world.environment?.enabled, true);
   assert.equal(stAfter.world.environment?.phase, 'night');
   await api.close();
+});
+
+test('0.6.5 · light affects sleep recovery (50% lit/bright, 80% dim, 100% dark), sleepNotice, sleepQuality & piecewise integration', t => {
+  // 1) Nighttime lamp ON vs lamp OFF in bedroom (rule=2)
+  const nightStart = localTick(2026, 6, 1, 22, 0);
+  const f = kernelFixture(t, { tick: nightStart });
+  f.addActor('pa', '亮灯睡');
+  f.addActor('pb', '关灯睡');
+  f.enableEcology();
+
+  // Move both actors to bedroom (study -> bedroom)
+  for (const id of ['pa', 'pb']) {
+    const c = f.ctx(id, 1);
+    const dst = f.world.snapshot(c).destinations.find(d => d.name.includes('卧室'));
+    assert.equal(f.world.dispatch(c, { callId: 'mv-' + id, name: 'move', args: { destinationRef: dst.destinationRef } }).visible.status, 'committed');
+  }
+
+  // Set high fatigue=2400 on both
+  f.tx(() => {
+    f.db.exec(`UPDATE mat_bodies SET fatigue=2400,hunger=0,thirst=0,at=${nightStart} WHERE personaId IN ('pa','pb')`);
+    f.db.exec("UPDATE mat_body_rule_state SET fatigueSub=0,hungerSub=0,thirstSub=0 WHERE personaId IN ('pa','pb')");
+  });
+
+  // pa starts sleep(3600) with bedside-lamp ON -> gets sleepNotice
+  const sleepA = f.world.dispatch(f.ctx('pa', 2), { callId: 'slp-a', name: 'sleep', args: { duration: 3600 } });
+  assert.equal(sleepA.visible.status, 'accepted');
+  assert.match(sleepA.visible.activity.sleepNotice, /灯/);
+
+  // Advance 30s PREPARE + 3600s asleep -> settles pa with 50% recovery
+  f.setTick(nightStart + 30);
+  f.body.advance(nightStart + 30);
+  f.setTick(nightStart + 30 + 3600);
+  f.body.advance(nightStart + 30 + 3600);
+
+  const bodyA = f.one("SELECT fatigue,fatigueSub FROM mat_bodies JOIN mat_body_rule_state USING(personaId) WHERE personaId='pa'");
+  // PREPARE (30s): +30*16 = +480 sub. Asleep (3600s * 0.5): -3600*45*0.5 = -81000 sub.
+  // Total sub: 2400*360 + 480 - 81000 = 783480 -> fatigue 2176, sub 120
+  assert.equal(bodyA.fatigue, 2176);
+  assert.equal(bodyA.fatigueSub, 120);
+
+  const endedA = JSON.parse(f.one("SELECT fact FROM mat_effects WHERE activityId IN (SELECT activityId FROM mat_activities WHERE personaId='pa') ORDER BY revision DESC LIMIT 1").fact);
+  assert.equal(endedA.visible.sleepQuality, 'disturbed_by_light');
+  assert.ok(endedA.visible.lightEffect);
+  assert.deepEqual(Object.keys(endedA.effect).sort(), ['afterBodyRevision', 'amount', 'beforeBodyRevision', 'from', 'unit', 'until']);
+
+  // Now switch off bedside-lamp in bedroom, reset pb's body at current tick, and test dark sleep (100% recovery)
+  const darkStart = nightStart + 30 + 3600;
+  const cPb3 = f.ctx('pb', 3);
+  const lampOff = f.world.snapshot(cPb3).facilities.find(x => x.template === 'lamp');
+  assert.equal(f.world.dispatch(cPb3, { callId: 'lamp-off', name: 'use', args: { targetRef: lampOff.facilityRef, affordanceRef: lampOff.affordanceRef } }).visible.lit, false);
+  assert.equal(f.one("SELECT lit FROM mat_lights WHERE place='bedroom'").lit, 0);
+
+  f.tx(() => {
+    f.db.exec(`UPDATE mat_bodies SET fatigue=2400,hunger=0,thirst=0,at=${darkStart} WHERE personaId='pb'`);
+    f.db.exec("UPDATE mat_body_rule_state SET fatigueSub=0,hungerSub=0,thirstSub=0 WHERE personaId='pb'");
+  });
+  const sleepB = f.world.dispatch(f.ctx('pb', 4), { callId: 'slp-b', name: 'sleep', args: { duration: 3600 } });
+  assert.equal(sleepB.visible.status, 'accepted');
+  assert.equal(sleepB.visible.activity.sleepNotice, undefined);
+
+  f.setTick(darkStart + 30);
+  f.body.advance(darkStart + 30);
+  f.setTick(darkStart + 30 + 3600);
+  f.body.advance(darkStart + 30 + 3600);
+
+  const bodyB = f.one("SELECT fatigue,fatigueSub FROM mat_bodies JOIN mat_body_rule_state USING(personaId) WHERE personaId='pb'");
+  // PREPARE (30s): +480 sub. Asleep (3600s * 1.0): -162000 sub. Total: 2400*360 + 480 - 162000 = 702480 -> fatigue 1951, sub 120
+  assert.equal(bodyB.fatigue, 1951);
+  assert.equal(bodyB.fatigueSub, 120);
+
+  const endedB = JSON.parse(f.one("SELECT fact FROM mat_effects WHERE activityId IN (SELECT activityId FROM mat_activities WHERE personaId='pb') ORDER BY revision DESC LIMIT 1").fact);
+  assert.equal(endedB.visible.sleepQuality, 'restful');
+  assert.ok(endedB.visible.lightEffect);
+
+  // 2) Piecewise integration: sleep 7200s starting at 23:30 with lamp ON, turn lamp OFF midway at 00:30:30 (+3600s asleep), finish at 01:30:30
+  const midStart = localTick(2026, 6, 2, 23, 30);
+  const f2 = kernelFixture(t, { tick: midStart });
+  f2.addActor('pa', '中途关灯');
+  f2.addActor('pb', '帮忙关灯');
+  f2.enableEcology();
+  for (const id of ['pa', 'pb']) {
+    const c = f2.ctx(id, 1);
+    const dst = f2.world.snapshot(c).destinations.find(d => d.name.includes('卧室'));
+    assert.equal(f2.world.dispatch(c, { callId: 'mv2-' + id, name: 'move', args: { destinationRef: dst.destinationRef } }).visible.status, 'committed');
+  }
+  f2.tx(() => {
+    f2.db.exec(`UPDATE mat_bodies SET fatigue=2400,hunger=0,thirst=0,at=${midStart} WHERE personaId='pa'`);
+    f2.db.exec("UPDATE mat_body_rule_state SET fatigueSub=0,hungerSub=0,thirstSub=0 WHERE personaId='pa'");
+  });
+  assert.equal(f2.world.dispatch(f2.ctx('pa', 2), { callId: 'slp2', name: 'sleep', args: { duration: 7200 } }).visible.status, 'accepted');
+  f2.setTick(midStart + 30);
+  f2.body.advance(midStart + 30);
+  // Halfway through asleep (3600s in), pb switches off the lamp!
+  f2.setTick(midStart + 30 + 3600);
+  const cPbMid = f2.ctx('pb', 2);
+  const lampMid = f2.world.snapshot(cPbMid).facilities.find(x => x.template === 'lamp');
+  assert.equal(f2.world.dispatch(cPbMid, { callId: 'lamp-mid-off', name: 'use', args: { targetRef: lampMid.facilityRef, affordanceRef: lampMid.affordanceRef } }).visible.lit, false);
+  // Finish remaining 3600s in dark
+  f2.setTick(midStart + 30 + 7200);
+  f2.body.advance(midStart + 30 + 7200);
+
+  const bodyMid = f2.one("SELECT fatigue,fatigueSub FROM mat_bodies JOIN mat_body_rule_state USING(personaId) WHERE personaId='pa'");
+  // PREPARE: +480 sub. Asleep: 7200 * 45 * 0.75 = 243000 sub.
+  // Total: 2400*360 + 480 - 243000 = 621480 -> fatigue 1726, sub 120
+  assert.equal(bodyMid.fatigue, 1726);
+  assert.equal(bodyMid.fatigueSub, 120);
+  const endedMid = JSON.parse(f2.one("SELECT fact FROM mat_effects WHERE activityId IN (SELECT activityId FROM mat_activities WHERE personaId='pa') ORDER BY revision DESC LIMIT 1").fact);
+  assert.equal(endedMid.visible.sleepQuality, 'disturbed_by_light');
+
+  // 3) Cross-dawn sleepLightFactor unit check (lamp OFF, 05:00 -> 08:00: 30m*1.0 + 120m*0.8 + 30m*0.5)
+  const dawn0 = localTick(2026, 6, 3, 5, 0);
+  const dawn1 = localTick(2026, 6, 3, 8, 0);
+  const cross = sleepLightFactor(f2.db, 'bedroom', dawn0, dawn1);
+  assert.equal(cross.litAtStart, false);
+  assert.equal(cross.anyLampLitAtStart, false);
+  assert.ok(Math.abs(cross.factor - (30 * 1.0 + 120 * 0.8 + 30 * 0.5) / 180) < 1e-9);
+
+  // 3b) Blackout during bright day gives factor 1.0 (dark room)
+  f2.tx(() => {
+    f2.db.prepare("INSERT INTO mat_blackouts VALUES('bedroom','eff-bo-sleep',1)").run();
+  });
+  const boFactor = sleepLightFactor(f2.db, 'bedroom', localTick(2026, 6, 3, 13, 0), localTick(2026, 6, 3, 14, 0));
+  assert.equal(boFactor.factor, 1);
+  assert.equal(boFactor.litAtStart, false);
+  f2.tx(() => {
+    f2.db.prepare("DELETE FROM mat_blackouts WHERE place='bedroom'").run();
+  });
+
+  // 4) stop() via controlActivity(cancel) while asleep with lamp ON attaches sleepQuality & lightEffect to visible
+  const dayStart = localTick(2026, 6, 3, 13, 0);
+  f2.setTick(dayStart);
+  const sleepDay = f2.world.dispatch(f2.ctx('pa', 4), { callId: 'slp-day', name: 'sleep', args: { duration: 1200 } });
+  assert.equal(sleepDay.visible.status, 'accepted');
+  assert.match(sleepDay.visible.activity.sleepNotice, /光线较亮/);
+  f2.setTick(dayStart + 30);
+  f2.body.advance(dayStart + 30);
+  f2.setTick(dayStart + 30 + 600);
+  const snapDay = f2.body.snapshot(f2.ctx('pa', 5));
+  const stopped = f2.world.dispatch(f2.ctx('pa', 5), {
+    callId: 'stop-day', name: 'controlActivity',
+    args: { activityRef: snapDay.activity.activityRef, operation: 'cancel' },
+  });
+  assert.equal(stopped.visible.status, 'committed');
+  assert.equal(stopped.visible.activity.sleepQuality, 'disturbed_by_light');
+  assert.ok(stopped.visible.activity.lightEffect);
 });

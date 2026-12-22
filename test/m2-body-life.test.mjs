@@ -484,3 +484,54 @@ test('UX09 · ema-tools/3 preserves v1/v2 digests and adds rememberIntent recons
   assert.equal(f.world.context(cRot).plan.intentions.length, 0);
   f.finishTurn(cRot);
 });
+
+test('0.6.5 · moving while holding an open book pauses active read (preserving cursor progress) so rest and sleep succeed immediately', t => {
+  const f = kernelFixture(t, { bodyRule: 2, tick: 1000 });
+  const c1 = f.makeTurn('pa');
+  const bookRef = f.world.snapshot(c1).items.find(x => x.name === '《潮池手记》').itemRef;
+  assert.equal(f.call(c1, 'take', { itemRef: bookRef }).visible.status, 'committed');
+
+  const heldBookRef = f.world.snapshot(c1).inventory.find(x => x.name === '《潮池手记》').itemRef;
+  const readRes = f.call(c1, 'read', { itemRef: heldBookRef });
+  assert.equal(readRes.visible.status, 'accepted');
+
+  // Advance 1 page (60s) so progress=1 is persisted in mat_cursors
+  f.tick = 1060;
+  assert.equal(f.body.advance(1060), 1);
+  f.events.drain();
+  assert.equal(f.db.prepare("SELECT progress FROM mat_cursors WHERE personaId='pa' AND itemId='book-1'").get().progress, 1);
+
+  f.finishTurn(c1);
+
+  // In next turn, move to terrace while holding the open book -> read pauses immediately, and rest in the SAME turn succeeds
+  const c2 = f.makeTurn('pa');
+  const exitRef = f.world.snapshot(c2).destinations.find(d => d.name === '海景露台').destinationRef;
+  assert.equal(f.call(c2, 'move', { destinationRef: exitRef }).visible.status, 'committed');
+
+  const pausedRow = f.db.prepare("SELECT status,stage,reasonCode,progress FROM mat_activities WHERE personaId='pa' AND action='read'").get();
+  assert.deepEqual({ ...pausedRow }, { status: 'paused', stage: 'paused', reasonCode: 'LEFT_PLACE', progress: 1 });
+  assert.equal(f.db.prepare("SELECT progress FROM mat_cursors WHERE personaId='pa' AND itemId='book-1'").get().progress, 1);
+
+  const restRes = f.call(c2, 'rest', { duration: 30 });
+  assert.equal(restRes.visible.status, 'accepted');
+  f.tick = 1090;
+  assert.equal(f.body.advance(1090), 1);
+  f.events.drain();
+  f.finishTurn(c2);
+
+  // Resume book, then in another turn move back and immediately sleep in the SAME turn
+  const c3 = f.makeTurn('pa');
+  const pausedRead = f.body.snapshot(c3).activity;
+  assert.equal(pausedRead.action, 'read');
+  assert.equal(pausedRead.status, 'paused');
+  assert.equal(pausedRead.progress, 1);
+  assert.equal(f.call(c3, 'controlActivity', { activityRef: pausedRead.activityRef, operation: 'resume' }).visible.status, 'committed');
+  f.finishTurn(c3);
+
+  const c4 = f.makeTurn('pa');
+  const backRef = f.world.snapshot(c4).destinations.find(d => d.name === '书房').destinationRef;
+  assert.equal(f.call(c4, 'move', { destinationRef: backRef }).visible.status, 'committed');
+  const sleepRes = f.call(c4, 'sleep', { duration: 60 });
+  assert.equal(sleepRes.visible.status, 'accepted');
+  f.finishTurn(c4);
+});

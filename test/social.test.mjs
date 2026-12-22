@@ -632,3 +632,79 @@ test('V-W14: move and participation end share a receipt, roll back together and 
   assert.equal(f.db.prepare('SELECT count(*) n FROM facts WHERE receiptId=?').get(result.receiptId).n, 2);
   assert.equal(f.world.snapshot(b).jointActivities, undefined);
 });
+
+test('0.6.5 · same-room directed say wakes sleeping peer (preparing & asleep) and delivers heard, while undirected, other-target, acoustic-blocked and synthetic asleep=1 do not', t => {
+  const f = fixture(t);
+  f.people.register({ personaId: 'pd', profile: '小眠', tools: ['observe', 'sleep', 'controlActivity'] });
+  f.tx(() => {
+    f.db.prepare('INSERT INTO world_actors(id, place) VALUES(?,?)').run('pd', 'square');
+    f.db.prepare('INSERT INTO mat_bodies VALUES(?,?,1,?,1800,1800,1800)').run('pd', 1, 1000);
+    f.db.prepare('INSERT INTO social_actors VALUES(?,?)').run('pd', '小眠');
+    f.db.prepare('INSERT INTO social_actor_state VALUES(?,0,0,NULL,0)').run('pd');
+  });
+
+  const a = f.ctx('pa'), b = f.ctx('pb'), d = f.ctx('pd');
+  const peerRef = name => f.world.snapshot(a).actors.find(x => x.name === name).actorRef;
+
+  // A) preparing stage: undirected say & other-target say must NOT wake pd
+  assert.equal(f.act(d, 'sleep', { duration: 100 }).outcome, 'accepted');
+  assert.equal(f.body.sleeping(d), true);
+  assert.equal(f.act(a, 'say', { text: '广场上好热闹' }).outcome, 'committed');
+  assert.equal(f.act(a, 'say', { text: '大肥鱼你看', targetRef: peerRef('大肥鱼') }).outcome, 'committed');
+  f.events.drain();
+  assert.equal(f.body.sleeping(d), true);
+  assert.equal(f.events.memories('pd').filter(m => m.source === 'social.spoken').length, 0);
+
+  // B) acoustic blocked (soundproof room / listener soundproofed) & synthetic asleep=1 must NOT wake pd
+  f.social.setActorState('pd', { soundproofed: true });
+  assert.equal(f.act(a, 'say', { text: '隔音测试', targetRef: peerRef('小眠') }).outcome, 'committed');
+  f.social.setActorState('pd', { soundproofed: false });
+
+  f.social.setPlaceMeta('square', { acoustic: 'soundproof' });
+  assert.equal(f.act(a, 'say', { text: '隔音房间', targetRef: peerRef('小眠') }).outcome, 'committed');
+  f.social.setPlaceMeta('square', { acoustic: 'open' });
+
+  f.social.setActorState('pd', { asleep: true });
+  assert.equal(f.act(a, 'say', { text: '合成静音', targetRef: peerRef('小眠') }).outcome, 'committed');
+  f.social.setActorState('pd', { asleep: false });
+
+  f.events.drain();
+  assert.equal(f.body.sleeping(d), true);
+  assert.equal(f.events.memories('pd').filter(m => m.source === 'social.spoken').length, 0);
+
+  // C) directed say during preparing wakes pd without fatigue recovery
+  f.tick = 1015;
+  const wakePrep = f.act(a, 'say', { text: '小眠先别睡', targetRef: peerRef('小眠') });
+  assert.equal(wakePrep.outcome, 'committed');
+  f.events.drain();
+  assert.equal(f.body.sleeping(d), false);
+  const prepRow = f.db.prepare("SELECT status,stage,reasonCode,progress FROM mat_activities WHERE personaId='pd' ORDER BY rowid DESC LIMIT 1").get();
+  assert.deepEqual({ ...prepRow }, { status: 'paused', stage: 'awake', reasonCode: 'WOKEN', progress: 0 });
+  assert.equal(f.db.prepare("SELECT fatigue FROM mat_bodies WHERE personaId='pd'").get().fatigue, 1800);
+  const prepHeard = f.events.memories('pd').filter(m => m.source === 'social.spoken');
+  assert.equal(prepHeard.length, 1);
+  assert.deepEqual(prepHeard[0].description, {
+    status: 'heard', speaker: '亚托莉', place: '广场', text: '小眠先别睡', muffled: false, directed: true,
+  });
+  const prepPaused = f.events.memories('pd').filter(m => m.source === 'activity.paused');
+  assert.equal(prepPaused.length, 1);
+  assert.equal(prepPaused[0].description.reasonCode, 'WOKEN');
+  assert.equal(prepPaused[0].description.stage, 'awake');
+
+  // D) directed say during asleep settles earned asleep recovery and wakes pd
+  const d2 = f.ctx('pd', { turn: 2 });
+  assert.equal(f.act(d2, 'controlActivity', { activityRef: f.body.snapshot(d2).activity.activityRef, operation: 'resume' }).outcome, 'committed');
+  f.tick = 1045; // 1015 + 30 = 1045 -> asleep
+  assert.equal(f.body.advance(), 1);
+  f.tick = 1085; // 40s asleep
+  assert.equal(f.act(a, 'say', { text: '小眠醒醒', targetRef: peerRef('小眠') }).outcome, 'committed');
+  f.events.drain();
+  assert.equal(f.body.sleeping(d), false);
+  const asleepRow = f.db.prepare("SELECT status,stage,reasonCode,progress FROM mat_activities WHERE personaId='pd' ORDER BY rowid DESC LIMIT 1").get();
+  assert.deepEqual({ ...asleepRow }, { status: 'paused', stage: 'awake', reasonCode: 'WOKEN', progress: 40 });
+  assert.ok(f.db.prepare("SELECT fatigue FROM mat_bodies WHERE personaId='pd'").get().fatigue < 1800);
+  const pdActorView = f.world.snapshot(a).actors.find(x => x.name === '小眠');
+  assert.deepEqual([pdActorView.posture, pdActorView.wakefulness], ['present', 'awake']);
+  assert.equal(f.events.memories('pd').filter(m => m.source === 'social.spoken').length, 2);
+  assert.equal(f.tx(() => f.body.wakeBySpeech('pd', a, 'unused', f.tick)), false);
+});

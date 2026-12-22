@@ -10,6 +10,8 @@ import {
 
 const RULE = 1, MAX_DEPTH = 8;
 export const OCCUPIABLE_TEMPLATES = new Set(['seat', 'bed', 'desk']);
+const COOKWARE_TEMPLATES = new Set(['cookware', 'cookware_pan', 'cookware_pot']);
+const LEGACY_POT_NAME_RE = /茶|壶|汤|煲|炖|水锅/;
 const FACILITY_AFFORDANCES = {
   seat: ['sit'],
   planter: ['water'],
@@ -17,6 +19,8 @@ const FACILITY_AFFORDANCES = {
   lamp: ['switch_on', 'switch_off'],
   desk: ['sit', 'stand'],
   cookware: ['cook', 'discard'],
+  cookware_pan: ['cook', 'discard'],
+  cookware_pot: ['brew', 'discard'],
   shelf: ['leave_note'],
   noteboard: ['post_note'],
 };
@@ -757,6 +761,24 @@ export function buildFacility(db, { id: facId, defId: givenDefId, name, placeId,
   }
 }
 
+export function upgradeLegacyCookware(db) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  if (!hasTable(db, 'world_entities') || !hasTable(db, 'entity_fixtures')) return 0;
+  const rows = db.prepare(`SELECT e.id, e.name, e.defId, e.revision, ef.template, ef.affordances
+    FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id
+    WHERE e.defId='fixture.cookware' ORDER BY e.id`).all();
+  let upgraded = 0;
+  for (const row of rows) {
+    if (!LEGACY_POT_NAME_RE.test(row.name)) continue;
+    ensure(db.prepare("UPDATE world_entities SET defId='fixture.cookware.pot', revision=revision+1 WHERE id=? AND revision=?")
+      .run(row.id, row.revision));
+    ensure(db.prepare("UPDATE entity_fixtures SET template='cookware_pot', affordances='[\"brew\",\"discard\"]' WHERE entityId=?")
+      .run(row.id));
+    upgraded++;
+  }
+  return upgraded;
+}
+
 export function seedCraftResources(db, { facilities = [], items = [], at, limit = 64 } = {}) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
@@ -1291,12 +1313,13 @@ export function objectRules(db, clock, body, limit) {
           uses.push('use');
           affordance = isLit ? 'switch_off' : 'switch_on';
           affordanceRef = s.ref(affordance, facilityRef);
-        } else if (facPermitted && grants?.has('use') && s.viewer.ecologyV6 && o.facTemplate === 'cookware' && affordances.length) {
+        } else if (facPermitted && grants?.has('use') && s.viewer.ecologyV6 && COOKWARE_TEMPLATES.has(o.facTemplate) && affordances.length) {
+          const maxCraftInputs = s.viewer.culinaryV7 ? 5 : 3;
           uses.push('use');
           affordanceOptions = affordances.map(aff => ({
             affordance: aff,
             affordanceRef: s.ref(aff, facilityRef),
-            ...((aff === 'cook' || aff === 'brew') ? { minInputs: 1, maxInputs: 3 } : { minInputs: 1, maxInputs: 1 }),
+            ...((aff === 'cook' || aff === 'brew') ? { minInputs: 1, maxInputs: maxCraftInputs } : { minInputs: 1, maxInputs: 1 }),
           }));
           affordance = affordanceOptions[0].affordance;
           affordanceRef = affordanceOptions[0].affordanceRef;
@@ -1568,7 +1591,7 @@ export function objectRules(db, clock, body, limit) {
           if (!other) return null;
           return { object: true, kind: 'plant', plant: fac, isFacility: true, other };
         }
-        if (fac.template === 'cookware') {
+        if (COOKWARE_TEMPLATES.has(fac.template)) {
           if (!s.viewer.ecologyV6 || !fac.uses.includes('use')) return { rejected: 'INCOMPATIBLE' };
           const opt = fac.affordanceOptions?.find(o => o.affordanceRef === args.affordanceRef);
           if (!opt) return { rejected: 'INCOMPATIBLE' };
@@ -1592,7 +1615,8 @@ export function objectRules(db, clock, body, limit) {
             }
             return { object: true, kind: 'discard', fac, targetItem };
           }
-          if (inputs.length === 0 || inputs.length > 3) return { rejected: 'INVALID_ARGUMENT' };
+          const maxCraftInputs = s.viewer.culinaryV7 ? 5 : 3;
+          if (inputs.length === 0 || inputs.length > maxCraftInputs) return { rejected: 'INVALID_ARGUMENT' };
           const resolvedInputs = [];
           for (const ref of inputs) {
             const targetItem = list.find(i => i.itemRef === ref);
@@ -1621,6 +1645,7 @@ export function objectRules(db, clock, body, limit) {
             applianceDefId: fac.defId,
             affordance: opt.affordance,
             items: resolvedInputs,
+            maxInputs: maxCraftInputs,
           });
           if (!craftResult.ok) return { rejected: craftResult.reasonCode };
           const countsById = new Map();
@@ -2036,6 +2061,11 @@ export function objectRules(db, clock, body, limit) {
       if (isEnvironmentEnabled(db)) settleEntitySurface(db, outId, at);
       body?.reconcileFocus?.(s.actor.place, at);
       const outRef = s.ref('entity', [[outId, 1]], null);
+      const consumedPortions = consumed.map(({ name: itemName, count }) => ({ name: itemName, count }));
+      const wasteHint = craftResult.wasteHint ?? craftResult.consumedSummary?.wasteHint ?? null;
+      const feedback = craftResult.duplicateWaste && wasteHint
+        ? `${out.feedback}（${wasteHint}）`
+        : out.feedback;
       return {
         type: 'object.changed',
         visible: {
@@ -2045,12 +2075,23 @@ export function objectRules(db, clock, body, limit) {
           item: fac.name,
           place: s.actor.name,
           output: { name: out.name, kind: out.kind, portions: out.portions, quality: out.quality, itemRef: outRef },
-          feedback: out.feedback,
+          feedback,
+          consumedPortions,
+          ...(craftResult.duplicateWaste && { duplicateWaste: true }),
         },
         objectRef: fac.id,
         beforeRevision: fac.revision,
         afterRevision: fac.revision + 1,
-        changes: { rule: RULE, craft: { recipeId: craftResult.recipeId, tier: craftResult.tier, outputId: outId, consumed } },
+        changes: {
+          rule: RULE,
+          craft: {
+            recipeId: craftResult.recipeId,
+            tier: craftResult.tier,
+            duplicateWaste: !!craftResult.duplicateWaste,
+            outputId: outId,
+            consumed,
+          },
+        },
       };
     }
 

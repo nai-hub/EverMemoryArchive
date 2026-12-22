@@ -355,13 +355,28 @@ test('R13-12a · deterministic tag synthesis: physical reject (0 waste), duplica
   assert.equal(f.one("SELECT count(*) n FROM entity_portions WHERE vesselId='jug'").n, 1);
   assert.equal(f.one("SELECT portions FROM entity_consumables WHERE entityId='apple'").portions, 31);
 
-  // 3) Dubious kettle clash: driedFish + water in tea-kettle -> 奇怪的浑浊热汤 (portions: 1)
+  // 3) Kettle broth + dubious kettle clash:
+  //    3a) driedFish + water in tea-kettle -> 鲜美海鲜汤 (portions: 2, normal)
+  //    3b) apple + driedFish + water in tea-kettle -> 奇怪的浑浊热汤 (portions: 1, dubious)
+  f.tx(() => f.db.prepare("UPDATE entity_consumables SET total=3, portions=3 WHERE entityId='dried-fish'").run());
   const kObs2 = f.obs(ca);
   const kettle2 = kObs2.facilities.find(x => x.name === '陶土茶壶');
   const brewOpt2 = kettle2.affordanceOptions.find(o => o.affordance === 'brew');
   const fish2 = kObs2.items.find(i => i.name === '鱼干');
   const water2 = kObs2.items.find(i => i.name === '饮水桶');
-  const clashRes = f.act(ca, 'use', { targetRef: kettle2.facilityRef, affordanceRef: brewOpt2.affordanceRef, inputRefs: [fish2.itemRef, water2.itemRef] });
+  const brothRes = f.act(ca, 'use', { targetRef: kettle2.facilityRef, affordanceRef: brewOpt2.affordanceRef, inputRefs: [fish2.itemRef, water2.itemRef] });
+  assert.equal(brothRes.visible.status, 'committed');
+  assert.equal(brothRes.visible.output.name, '鲜美海鲜汤');
+  assert.equal(brothRes.visible.output.portions, 2);
+  assert.equal(brothRes.visible.output.quality, 'fine');
+
+  const kObs2b = f.obs(ca);
+  const kettle2b = kObs2b.facilities.find(x => x.name === '陶土茶壶');
+  const brewOpt2b = kettle2b.affordanceOptions.find(o => o.affordance === 'brew');
+  const apple2b = kObs2b.items.find(i => i.name === '一筐苹果');
+  const fish2b = kObs2b.items.find(i => i.name === '鱼干');
+  const water2b = kObs2b.items.find(i => i.name === '饮水桶');
+  const clashRes = f.act(ca, 'use', { targetRef: kettle2b.facilityRef, affordanceRef: brewOpt2b.affordanceRef, inputRefs: [apple2b.itemRef, fish2b.itemRef, water2b.itemRef] });
   assert.equal(clashRes.visible.status, 'committed');
   assert.equal(clashRes.visible.output.name, '奇怪的浑浊热汤');
   assert.equal(clashRes.visible.output.portions, 1);
