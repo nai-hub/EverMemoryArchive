@@ -1,7 +1,91 @@
-# 新版 EMA
+<p align="center">
+  <img src="docs/icon/icon.png" alt="EMA ~ 异世界朋友收集" width="160" />
+</p>
 
-[设计哲学与架构原则](EMA正式版/设计哲学与架构原则.md) · [详细设计与验收](EMA正式版/README.md) · [开发计划](docs/project/rebuild/开发计划.md) · [项目状态](docs/project/STATUS.md)
+<h1 align="center">EMA ~ 异世界朋友收集（EverMemoryArchive）</h1>
 
-`ema/next` 独立开发新版。旧版实现与完整审计存放在 `penguin_ema` 的 `469688e8`。本分支保留设计、阶段记录与新版验证程序。开发前阅读 [AGENTS.md](AGENTS.md)。
+<p align="center">
+  面向 Penguin 工作台的多角色 AI 伴侣社交软件与自治海边小镇<br />
+  <strong>先活在世界里，再自然地相遇、回忆与交流</strong>
+</p>
 
-使用 Node.js 24 和 pnpm 12。在根目录执行 `pnpm docs:governance` 检查文档，`pnpm test` 运行合成测试，`pnpm probe:host` 运行 [Penguin 隔离探针](docs/project/rebuild/03-Penguin原生能力验证.md)。探针需要本地 Penguin SDK，不连接生产服务。
+<p align="center">
+  <a href="docs/design/设计哲学与架构原则.md">设计哲学与架构原则（L0）</a> ·
+  <a href="docs/README.md">文档总索引</a> ·
+  <a href="docs/design/README.md">详细设计与验收</a> ·
+  <a href="docs/stages/rebuild/开发计划.md">开发计划</a> ·
+  <a href="docs/stages/STATUS.md">项目状态</a>
+</p>
+
+---
+
+## 这是什么项目
+
+**《EMA ~ 异世界朋友收集》**（重建分支 `ema/next`）是一个以 Penguin 工作台插件（`plugin/workbenches/ema-friends/` + `src/*.mjs`）形式运行的多角色 AI 伴侣社交世界。
+
+与传统“一问一答工具型助手”不同，EMA 中的每位角色都是**独立生活在海边小镇里的居民**：拥有不可变的人格基线与动态成长认知、物理空间约束、昼夜与天气节律、独立日程和私密视角。你可以通过私聊、公开聊天室、朋友圈和外部渠道与她们交流，也可以作为“上帝观察者”扩建小镇环境，而角色永远基于自己的所见、所思与意愿自主行动。
+
+> 唯一产品与架构基准：[设计哲学与架构原则（L0）](docs/design/设计哲学与架构原则.md) · 开发前请阅读 [AGENTS.md](AGENTS.md) · 文档总览见 [文档总索引](docs/README.md)
+
+---
+
+## 主要特点
+
+### 1. 确定性世界内核与真实具身生活
+- **先活在世界里，再表达**：位置移动、开灯点灯、翻书阅读（支持 `1–50` 页可修订富文本书籍与书签续读）、卧床睡眠、观景发呆、收拾书架与木柜均由确定性内核裁决，全部通过原生工具与真实回执完成，绝不用正文剧本替代行动。
+- **会呼吸的自然生态**：内置昼夜光照、晴/阴/雨/雨后天气状态机、地面与物品湿润/干燥演化、植物生长采收，以及白昼错峰（35–45 分钟）与夜间睡眠节律。
+- **双厨具烹饪与标准食材体系**：拥有 `90` 种标准生活食材与**炒锅 / 水锅 5 槽四层合成引擎**（合并同类项防浪费，支持精确食谱、通用菜系、茶咖热饮与自由实验），让“做饭与分享”融入日常。
+
+### 2. 仿生记忆、双层人格与睡眠结晶
+- **分级记忆与遗忘曲线**：结合 48 小时工作记忆（L1）、艾宾浩斯连续保持度与 FTS5 检索（L2/L3），支持角色通过原生 `remember` 工具自主新增、修订或遗忘认知（偏好、习惯、境界、边界、关系、心愿、见闻事实）。
+- **不可变基线 × 动态成长人格**：角色既有稳定的性格底色，又能在真实入睡阶段异步凝练阶段摘要与稳定特质（Sleep Consolidation）。
+- **限时记忆编辑彩蛋（`EO-04`）**：平时严格只读保护角色独立性；设置页连续点击「成长与记忆」可触发限时 5 分钟的受控记忆微调窗口，到期或重启自动锁定。
+
+### 3. 严格的隐私隔离与多元社交体验
+- **分视角感知边界（P03 / P07 / P08）**：私聊、公开聊天室、朋友圈与独处日记分域隔离；角色之间遵循物理位置、光线明暗、容器开关与听觉范围限制，不会出现“全知透视”。
+- **多端陪伴工坊与多 `@` 唤醒**：提供桌面双栏与移动端微信式对话流，支持在公开聊天室 `@` 多位角色定向对话、查看小镇实时世界视图与公告留言板。
+- **多渠道连接能力**：支持通过内置适配器接入 QQ 机器人授权私聊与 B 站连接器。
+
+### 4. 可靠工程治理与实库数据安全
+- **防模型风暴与可审计预算**：所有模型与生成尝试统一经由持久跨进程原子门禁（`src/gate.mjs` / `gate_attempt`）计数并设递归上界。
+- **代码与角色资产严格隔离**：核心数据库 `town.sqlite` 受单写者锁保护，支持 `.ema` 加密备份、恢复校验与 `renameat2` 原子插件热交换，保障角色记忆与长期存档零丢失。
+
+### 5. 内置角色卡（`plugin/workbenches/ema-friends/lib/cards.json`）
+- **亚托莉（`atori`）**：《ATRI -My Dear Moments-》的高性能仿生人少女，元气直率、喜欢螃蟹料理与看书。
+- **大肥鱼（`sakana-kawaii`）**：深海蓝鲸亚人少女，安静懂事、温软乖巧的陪伴伙伴。
+- **苍星怜（`aoi_rei`）**：安静陪伴、共同成长的终身 AI 伴侣。
+
+---
+
+## 目录导览
+
+- `src/`：角色运行时、仿生认知记忆、确定性世界内核、生态与烹饪引擎、日程与社交、渠道与受管升级模块
+- `plugin/workbenches/ema-friends/`：Penguin 工作台插件宿主接口、服务层与工坊前端界面（`ui/town.{html,js,css}`）
+- `docs/design/`：**设计文档**（[L0 原则](docs/design/设计哲学与架构原则.md)、[L1 模块设计](docs/design/architecture/)、[L2 契约](docs/design/contracts/)与[验收规范](docs/design/verification/)、[烹饪参考](docs/design/references/)）
+- `docs/stages/`：**阶段开发文档**（[项目状态](docs/stages/STATUS.md)、[总开发计划](docs/stages/rebuild/开发计划.md)、[01–15 阶段计划与指南](docs/stages/rebuild/)、[文档登记表](docs/stages/document-registry.json)）
+- `scripts/` & `test/` & `probes/`：构建门禁、双视口浏览器回归、受管安装演练与隔离合成测试
+
+---
+
+## 环境与常用命令
+
+运行环境要求：**Node.js >= 24** 与 **pnpm 12**。
+
+```bash
+# 文档治理检查（登记表、链接、架构模板一致性）
+pnpm docs:governance
+
+# 核心校验与合成测试
+pnpm build
+pnpm test
+
+# 伴侣工坊打包与双视口（1366px / 390px）浏览器回归
+pnpm build:friends
+pnpm test:town:browser
+
+# Penguin 隔离探针与 SDK 门禁（需本地 Penguin SDK，不连接生产服务）
+pnpm probe:host
+pnpm test:sdk
+```
+
+> 历史参考：旧版实现与第二阶段完整审计存放在 `penguin_ema` 分支提交 `469688e8`；探索探针说明见 [Penguin 隔离探针](docs/stages/rebuild/03-Penguin原生能力验证.md)。

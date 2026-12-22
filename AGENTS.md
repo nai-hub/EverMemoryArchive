@@ -2,8 +2,8 @@
 
 ## 正式版开发前必读
 
-- 正式版唯一产品与架构基准为 [EMA 正式版设计哲学与架构原则](EMA正式版/设计哲学与架构原则.md)。主管与各成员先读，拆解和评审注明相关条款。工程安全、隐私和既有运维门禁仍须遵守。每个开发阶段及跨阶段专项优化开始前，必须写开发计划和开发指南，其中开发指南硬性要求必须有实现路径，不能只写空话不考虑落地。每个开发阶段及跨阶段专项优化结束时都必须留文档留痕（见 [状态与发布记录](docs/project/STATUS.md)、[数据保护与切换](docs/project/rebuild/08-数据保护与切换.md) 与 [额外优化记录](docs/project/rebuild/额外优化记录.md)），方便后续复盘进度。
-- 对角色行为核对选择者、原生工具事件、真实回执和分视角反馈；不得用文本解析或剧情脚本替代。能力缺失须报告，独立 QA 分开列明模拟与真实证据。原则变更须先经产品负责人批准。文档变更运行 `pnpm docs:governance`（入口索引见 [正式版入口](EMA正式版/README.md)）。
+- 正式版唯一产品与架构基准为 [EMA 正式版设计哲学与架构原则](docs/design/设计哲学与架构原则.md)。主管与各成员先读，拆解和评审注明相关条款。工程安全、隐私和既有运维门禁仍须遵守。每个开发阶段及跨阶段专项优化开始前，必须写开发计划和开发指南，其中开发指南硬性要求必须有实现路径，不能只写空话不考虑落地。每个开发阶段及跨阶段专项优化结束时都必须留文档留痕（见 [状态与发布记录](docs/stages/STATUS.md)、[数据保护与切换](docs/stages/rebuild/08-数据保护与切换.md) 与 [额外优化记录](docs/stages/rebuild/额外优化记录.md)），方便后续复盘进度。
+- 对角色行为核对选择者、原生工具事件、真实回执和分视角反馈；不得用文本解析或剧情脚本替代。能力缺失须报告，独立 QA 分开列明模拟与真实证据。原则变更须先经产品负责人批准。文档变更运行 `pnpm docs:governance`（入口索引见 [正式版入口](docs/design/README.md)）。
 
 ## 角色与实库安全热更新
 
@@ -69,7 +69,7 @@ EMA 的代码与角色数据必须始终隔离。当前重建版（`ema/next` ·
 
 ## 多智能体编排
 
-主线程承担 `ema_leader` 职责并对最终结果负责。团队实时协作台账位于 `/home/letter/.penguin/data/default_project/shared_memory/EMA_TEAM.md`（历史 Codex 协作约定存档见 [EMA_CODEX_TEAM](docs/coordination/EMA_CODEX_TEAM.md)）。
+主线程承担 `ema_leader` 职责并对最终结果负责。团队实时协作台账位于 `/home/letter/.penguin/data/default_project/shared_memory/EMA_TEAM.md`（历史 Codex 协作约定存档见 [EMA_CODEX_TEAM](docs/stages/coordination/EMA_CODEX_TEAM.md)）。
 
 ### 团队分工
 

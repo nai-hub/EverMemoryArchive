@@ -7,21 +7,22 @@ const allowedRootMarkdown = new Set([
   "AGENTS.md",
   "README.md",
 ]);
-const registryPath = "docs/project/document-registry.json";
-const principles = "EMA正式版/设计哲学与架构原则.md";
-const suiteGuide = "EMA正式版/文档体系的成套性原则.md";
-const suiteRoot = "EMA正式版/docs";
+const registryPath = "docs/stages/document-registry.json";
+const principles = "docs/design/设计哲学与架构原则.md";
+const suiteGuide = "docs/design/文档体系的成套性原则.md";
+const suiteRoot = "docs/design";
 const suiteSections = ["architecture", "contracts", "verification"];
 const requiredPaths = [
+  "docs/README.md",
   suiteGuide,
   ...suiteSections.map((name) => `${suiteRoot}/${name}`),
   principles,
-  "EMA正式版/README.md",
-  "docs/project/STATUS.md",
-  "docs/project/GOVERNANCE.md",
+  "docs/design/README.md",
+  "docs/stages/STATUS.md",
+  "docs/stages/GOVERNANCE.md",
   registryPath,
-  "docs/coordination/EMA_CODEX_TEAM.md",
-  "docs/project/rebuild/开发计划.md",
+  "docs/stages/coordination/EMA_CODEX_TEAM.md",
+  "docs/stages/rebuild/开发计划.md",
 ];
 
 const abs = (value) => path.join(root, value);
@@ -96,16 +97,16 @@ for (const entry of registry.entries) {
   }
 }
 if (canonicalCount !== 1 || registry.canonicalPlan !== principles) fail("expected one canonical L0");
-for (const file of [...allowedRootMarkdown, ...await walk("EMA正式版"), ...await walk("docs")]) {
+for (const file of [...allowedRootMarkdown, ...await walk("docs")]) {
   if (file.endsWith(".md") && !seen.has(file)) fail(`missing registration: ${file}`);
 }
 
 // The author-maintained set specification lists the filenames in their directory
 // tree and the module headings in a numbered table. Check against that source
 // even when a missing file was also accidentally dropped from the registry.
-if (await exists(suiteGuide) && await exists("EMA正式版/README.md")) {
+if (await exists(suiteGuide) && await exists("docs/design/README.md")) {
   const guide = await readFile(abs(suiteGuide), "utf8");
-  const nav = await readFile(abs("EMA正式版/README.md"), "utf8");
+  const nav = await readFile(abs("docs/design/README.md"), "utf8");
   const statuses = new Map(registry.entries.map(({ path, status }) => [path, status]));
   if (statuses.get(suiteGuide) !== "reference") fail(`expected reference: ${suiteGuide}`);
   const template = Array.from(guide.matchAll(/^\| (\d+\. [^|]+?) *\|/gm), (m) => m[1]);
@@ -125,7 +126,7 @@ if (await exists(suiteGuide) && await exists("EMA正式版/README.md")) {
   }
   for (const file of expected) {
     if (statuses.get(file) !== "active") fail(`missing active design registration: ${file}`);
-    if (!nav.includes(`](${path.posix.relative("EMA正式版", file)})`)) fail(`missing design link: ${file}`);
+    if (!nav.includes(`](${path.posix.relative("docs/design", file)})`)) fail(`missing design link: ${file}`);
     if (!(await exists(file))) continue; // Missing registered files already fail above.
     const text = (await readFile(abs(file), "utf8")).replaceAll("\r\n", "\n");
     if (file.startsWith(`${suiteRoot}/architecture/`)) {
@@ -145,8 +146,8 @@ if (await exists(suiteGuide) && await exists("EMA正式版/README.md")) {
 
 // Keep the design authority accessible from every entry point.
 for (const file of [
-  "AGENTS.md", "README.md", "EMA正式版/README.md",
-  "docs/project/STATUS.md", "docs/project/GOVERNANCE.md",
+  "AGENTS.md", "README.md", "docs/README.md", "docs/design/README.md",
+  "docs/stages/STATUS.md", "docs/stages/GOVERNANCE.md",
 ]) {
   if (!(await exists(file))) continue;
   const link = path.relative(path.dirname(file), principles).split(path.sep).join("/");
