@@ -13,8 +13,8 @@ import {townWorld} from './town-world.mjs';
 import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
-import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion} from './tool-catalog.mjs';
-import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade,applyCraftUpgrade,applyCulinaryUpgrade,applyMemoryDedupeUpgrade} from './town-upgrade.mjs';
+import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
+import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade,applyCraftUpgrade,applyCulinaryUpgrade,applyMemoryDedupeUpgrade,applyPerceptionUpgrade} from './town-upgrade.mjs';
 import {upgradeLegacyCookware,ensureSquareSystemFixtures} from './object-rules.mjs';
 import {syncEnvironmentLights} from './material.mjs';
 import {isEnvironmentEnabled,ensureEnvironmentTables} from './environment-rules.mjs';
@@ -33,11 +33,11 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,culinaryApproval,memoryDedupeApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,idleRhythm,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,culinaryApproval,memoryDedupeApproval,perceptionApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,idleRhythm,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
-  const rhythm=idleRhythm??([bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(catalogVersion)?'smart':'legacy30m');
+  const rhythm=idleRhythm??([bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(catalogVersion)?'smart':'legacy30m');
   requireThat(['smart','legacy30m'].includes(rhythm));
   const observeOnly=budgetMode==='observe';
   requireThat(typeof authorized==='function' && ['owner','member','guest','ops'].includes(viewer));
@@ -123,7 +123,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       core=openCore({store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,onCognitionChanged:()=>bumpVersion(),selectModel:c=>models.select(c),
         conversation,personalInChat:true,notesLookup,momentContext,chatInbox:c=>room.inboxSnapshot(c),
         onActivityCommitted:(c,name,visible)=>{
-          if (['move','sleep','rest','read','eat','drink','focus','startJoint'].includes(name) && visible?.status!=='rejected') room.clearFocus(c.personaId);
+          if (['move','sleep','startJoint'].includes(name) && visible?.status!=='rejected') room.clearFocus(c.personaId);
         },
         spendingLimits:(c,bucket)=>identity.budgets.limits(c,bucket),recordQuote:(...args)=>identity.budgets.quote(...args),admit:(...args)=>identity.admit(...args),accepted:c=>channels.owns(c.turnId)?core.received(c,channels.resolve(c).text):room.seen(c)});
       db.exec(`CREATE TABLE IF NOT EXISTS town_commands(requestId TEXT PRIMARY KEY,digest TEXT NOT NULL,version INTEGER NOT NULL,
@@ -162,7 +162,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           if (!core.cognition.rememberChat) return;
           const p=one('SELECT permissionVersion,toolCatalogVersion FROM people WHERE personaId=? AND enabled=1',event.sender);
           if (!p) return;
-          const isBionic=[bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(p.toolCatalogVersion);
+          const isBionic=[bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(p.toolCatalogVersion);
           core.cognition.rememberChat({personaId:event.sender,permissionVersion:p.permissionVersion,room:event.room,seq:event.seq,
             speaker:identity.person(event.sender)?.name??event.sender,text:event.text,selfSpoken:true,occurredAt:seconds(event.at),
             ...(isBionic && {extract:false})});
@@ -170,7 +170,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           if (!core.cognition.rememberChat) return;
           const p=one('SELECT permissionVersion,toolCatalogVersion FROM people WHERE personaId=? AND enabled=1',event.personaId);
           if (!p) return;
-          const isBionic=[bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(p.toolCatalogVersion);
+          const isBionic=[bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(p.toolCatalogVersion);
           for (const entry of event.entries??[]) {
             if (!entry.text || entry.ingestedBySeen===true) continue;
             const self=entry.sender===event.personaId;
@@ -183,7 +183,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         } else if (event.kind==='seen') {
           if (!core.cognition.extract) return;
           const p=one('SELECT toolCatalogVersion FROM people WHERE personaId=? AND enabled=1',event.personaId);
-          if ([bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(p?.toolCatalogVersion)) return;
+          if ([bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(p?.toolCatalogVersion)) return;
           const mentioned=Array.isArray(event.mentions)?event.mentions.includes(event.personaId):event.mention===event.personaId;
           const allowExtract=event.room!=='public' || (event.sender==null && mentioned);
           if (!allowExtract) return;
@@ -210,6 +210,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (craftApproval) applyCraftUpgrade({db,core,projectId,worldInstanceId,approval:craftApproval,ms:boot});
       if (culinaryApproval) applyCulinaryUpgrade({db,core,projectId,worldInstanceId,approval:culinaryApproval,ms:boot});
       if (memoryDedupeApproval) applyMemoryDedupeUpgrade({db,projectId,worldInstanceId,approval:memoryDedupeApproval,ms:boot});
+      if (perceptionApproval) applyPerceptionUpgrade({db,core,projectId,worldInstanceId,approval:perceptionApproval,ms:boot});
       upgradeLegacyCookware(db);
       if (one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_entities'")) {
         ensureSquareSystemFixtures(db, tick());
@@ -531,7 +532,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     const model=models.select(c);
     requireThat(model,'CAPABILITY_UNAVAILABLE');
     const isChatV4=room.isChatV4(c.personaId);
-    const bionicMemory=[bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(one('SELECT toolCatalogVersion FROM people WHERE personaId=?',c.personaId)?.toolCatalogVersion);
+    const bionicMemory=[bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(one('SELECT toolCatalogVersion FROM people WHERE personaId=?',c.personaId)?.toolCatalogVersion);
     if (isChat(c)) {
       const thinking=identity.person(c.personaId).thinking;
       requireThat(model.thinking.includes(thinking),'CAPABILITY_UNAVAILABLE');
@@ -675,7 +676,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         const res=await core.consolidateSleep({
           sdk,
           generate:available()?generate:undefined,
-          allowPersona:(personaId,row)=>(sleepConsolidation===true || [chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(row?.toolCatalogVersion)) && !fault && usable(core.stats()),
+          allowPersona:(personaId,row)=>(sleepConsolidation===true || [chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(row?.toolCatalogVersion)) && !fault && usable(core.stats()),
         });
         if (res) { core.drain(); return res.status; }
       }

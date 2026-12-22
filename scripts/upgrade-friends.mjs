@@ -6,12 +6,13 @@ import {tmpdir} from 'node:os';
 import {chmodSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {folder,projectId,localArchive} from '../plugin/workbenches/ema-friends/lib/local.mjs';
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
-import {previewTownUpgrade,previewM2M3Upgrade,previewChatUpgrade,previewMemoryUpgrade,previewLivingUpgrade,previewEntitiesUpgrade,applyEntitiesUpgrade,previewEcologyUpgrade,applyEcologyUpgrade,previewCraftUpgrade,previewCulinaryUpgrade,previewMemoryDedupeUpgrade,cutoverSeconds} from '../src/town-upgrade.mjs';
+import {previewTownUpgrade,previewM2M3Upgrade,previewChatUpgrade,previewMemoryUpgrade,previewLivingUpgrade,previewEntitiesUpgrade,applyEntitiesUpgrade,previewEcologyUpgrade,applyEcologyUpgrade,previewCraftUpgrade,previewCulinaryUpgrade,previewMemoryDedupeUpgrade,previewPerceptionUpgrade,cutoverSeconds} from '../src/town-upgrade.mjs';
 import {protectTown,recoverTown} from '../src/town-archive.mjs';
 import {exists,privateDir,privateFile} from '../src/town-maintenance.mjs';
 const args=process.argv.slice(2);
 const memoryDedupe=args[0]==='--memory-dedupe';
-const culinary=!memoryDedupe && args[0]==='--culinary';
+const perception=!memoryDedupe && args[0]==='--perception';
+const culinary=!memoryDedupe && !perception && args[0]==='--culinary';
 const craft=!culinary && args[0]==='--craft';
 const ecology=!culinary && !craft && args[0]==='--ecology';
 const entities=!culinary && !craft && !ecology && args[0]==='--entities';
@@ -19,7 +20,7 @@ const living=!culinary && !craft && !ecology && !entities && args[0]==='--living
 const memory=!culinary && !craft && !ecology && !entities && !living && args[0]==='--memory';
 const chat=!culinary && !craft && !ecology && !entities && !living && !memory && args[0]==='--chat';
 const scene=!culinary && !craft && !ecology && !entities && !living && !memory && !chat && args[0]==='--m2-m3';
-if (memoryDedupe || culinary || craft || ecology || entities || living || memory || chat || scene) args.shift();
+if (memoryDedupe || perception || culinary || craft || ecology || entities || living || memory || chat || scene) args.shift();
 let cutover;
 if (scene && args[0]==='--cutover') {
   args.shift();const from=args.shift();
@@ -71,7 +72,7 @@ async function inspect() {
         }
       }
     }
-    return memoryDedupe?previewMemoryDedupeUpgrade({db,...scope}):culinary?previewCulinaryUpgrade({db,...scope,world}):craft?previewCraftUpgrade({db,...scope,world}):ecology?previewEcologyUpgrade({db,...scope,world}):entities?previewEntitiesUpgrade({db,...scope,world}):living?previewLivingUpgrade({db,...scope,world}):memory?previewMemoryUpgrade({db,...scope,authorizeTools:true}):chat?previewChatUpgrade({db,...scope,authorizeTools:true}):scene?previewM2M3Upgrade({db,...scope,world,authorizeTools:true,cutover}):previewTownUpgrade({db,...scope,world});
+    return memoryDedupe?previewMemoryDedupeUpgrade({db,...scope}):perception?previewPerceptionUpgrade({db,...scope}):culinary?previewCulinaryUpgrade({db,...scope,world}):craft?previewCraftUpgrade({db,...scope,world}):ecology?previewEcologyUpgrade({db,...scope,world}):entities?previewEntitiesUpgrade({db,...scope,world}):living?previewLivingUpgrade({db,...scope,world}):memory?previewMemoryUpgrade({db,...scope,authorizeTools:true}):chat?previewChatUpgrade({db,...scope,authorizeTools:true}):scene?previewM2M3Upgrade({db,...scope,world,authorizeTools:true,cutover}):previewTownUpgrade({db,...scope,world});
   } finally {
     try {db.close();} finally {
       if (tempDir) rmSync(tempDir,{recursive:true,force:true});
@@ -84,6 +85,8 @@ if (status==='applied') console.log(JSON.stringify({status,approval}));
 else {
   const summary=memoryDedupe
     ? {approval,...plan.summary}
+    : perception
+    ? {approval,actors:plan.actors.map(({personaId,permissionVersion,previewDigest})=>({...(personaId && {personaId}),permissionVersion,...(previewDigest && {previewDigest})})),catalog:'ema-tools/8'}
     : culinary
     ? {approval,actors:plan.actors.map(({personaId,permissionVersion,previewDigest})=>({...(personaId && {personaId}),permissionVersion,...(previewDigest && {previewDigest})})),legacyCookware:plan.legacyCookware.map(f=>({id:f.id,name:f.name})),cookbookUpgrade:plan.cookbookUpgrade,catalog:'ema-tools/7'}
     : craft
@@ -106,7 +109,7 @@ else {
     if (approval!==args[1]) throw Error('STALE_UPGRADE');
     const backup=await protectTown({folder,...scope});
     if (recoverTown({folder,...scope,name:backup.name}).status!=='verified' || (await inspect()).approval!==approval) throw Error('STALE_UPGRADE');
-    writeFileSync(join(folder,memoryDedupe?'seaside-r14-memory-dedupe.json':culinary?'seaside-r14-culinary.json':craft?'seaside-r13-craft.json':ecology?'seaside-r13-ecology.json':entities?'seaside-r13-entities.json':living?'seaside-r13-living.json':memory?'seaside-r12-memory.json':chat?'seaside-r11-chat.json':scene?(cutover===undefined?'seaside-m2-m3.json':'seaside-m2-m3-058.json'):'seaside-life-054.json'),JSON.stringify({approval,cutover,expires:Date.now()+300000}),{flag:'wx',mode:0o600,flush:true});
+    writeFileSync(join(folder,memoryDedupe?'seaside-r14-memory-dedupe.json':perception?'seaside-r15-perception.json':culinary?'seaside-r14-culinary.json':craft?'seaside-r13-craft.json':ecology?'seaside-r13-ecology.json':entities?'seaside-r13-entities.json':living?'seaside-r13-living.json':memory?'seaside-r12-memory.json':chat?'seaside-r11-chat.json':scene?(cutover===undefined?'seaside-m2-m3.json':'seaside-m2-m3-058.json'):'seaside-life-054.json'),JSON.stringify({approval,cutover,expires:Date.now()+300000}),{flag:'wx',mode:0o600,flush:true});
     console.log(JSON.stringify({...summary,status:'staged',backup:backup.name}));
   }
 }

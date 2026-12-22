@@ -1,6 +1,6 @@
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
-import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion } from './tool-catalog.mjs';
+import { currentPolicy, sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion, perceptionCatalogVersion } from './tool-catalog.mjs';
 import {
   applyTemperature, temperatureRange, temperatureRule, temperatureSignal, validTemperature, visibleDimensions,
   applyBodyElapsed, validBodyRule, bodyLevel, bodyRules, BODY_MAX, BODY_SCALE,
@@ -12,6 +12,8 @@ import { resolveDefId, defaultTagsFor, getDef } from './item-catalog.mjs';
 import { isEnvironmentEnabled, evaluatePlaceEnvironment, sleepLightFactor } from './environment-rules.mjs';
 
 export { bodyRules };
+export const YIELDABLE_ACTIVITIES = new Set(['focus', 'rest']);
+const ACTIVITY_LABELS = Object.freeze({ read: '阅读', sleep: '睡眠', rest: '休息', focus: '专注' });
 
 const RULE = 1, BATCH = 16, STAGES = 3, MAX_ATTEMPTS = 3, PAGE = 60, PREPARE = 30, LEASE_MS = 1000;
 const actions = new Map([['book', 'read'], ['food', 'eat'], ['water', 'drink']]);
@@ -156,7 +158,7 @@ export function activitySource(db, a) {
 // only the changed coordinates and a commitment to both sides of the cut.
 function carryProof(db, row, source, upgrade) {
   const p = db.prepare('SELECT * FROM people WHERE personaId=?').get(row.personaId);
-  if (!source || ![sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
+  if (!source || ![sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion, perceptionCatalogVersion].includes(currentPolicy(p)?.catalogVersion) || p.enabled !== 1 ||
       p.permissionVersion !== row.permissionVersion || p.runtimeGeneration !== row.runtimeGeneration) return null;
   const migration = db.prepare(`SELECT * FROM tool_migrations WHERE personaId=? AND permissionVersion=? AND source='host'`)
     .get(row.personaId, row.permissionVersion);
@@ -336,7 +338,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (!Number.isSafeInteger(n) || n < 0) throw Error('INVALID_WORLD_TIME');
     return n;
   }
-  const foreground = "status='active' OR (status='paused' AND action!='read')";
+  const foreground = "status='active' OR (status='paused' AND action='sleep')";
   write(() => {
     ensureEntityTables(db);
     db.exec(`
@@ -412,10 +414,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     // Only the foreground activity occupies the body. Keep one resumable
     // reading per person. Replace exactly the legacy index, never any data.
     const legacy = "CREATE UNIQUE INDEX mat_open ON mat_activities(personaId) WHERE status IN ('active','paused')";
+    const prevForeground = "CREATE UNIQUE INDEX mat_open ON mat_activities(personaId) WHERE status='active' OR (status='paused' AND action!='read')";
     const currentIndex = `CREATE UNIQUE INDEX mat_open ON mat_activities(personaId) WHERE ${foreground}`;
     const old = get("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mat_open'")?.sql;
     if (old === currentIndex) return;
-    if (old && old !== legacy) throw Error('UNKNOWN_ACTIVITY_INDEX');
+    if (old && old !== legacy && old !== prevForeground) throw Error('UNKNOWN_ACTIVITY_INDEX');
     if (old) db.exec('DROP INDEX mat_open');
     db.exec(currentIndex);
   });
@@ -732,10 +735,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     return { ok: false, reason: 'TARGET_REMOVED' };
   }
 
-  function seatAvailableFor(personaId, facilityId) {
+  function seatAvailableFor(personaId, facilityId, excludeActivityId = null) {
     const f = facilityById(db, facilityId);
     if (!f || !OCCUPIABLE_TEMPLATES.has(f.template)) return false;
-    if (get('SELECT 1 FROM entity_occupancy WHERE personaId=? AND entityId<>?', personaId, facilityId)) return false;
+    if (get('SELECT 1 FROM entity_occupancy WHERE personaId=? AND entityId<>? AND (? IS NULL OR activityId IS NULL OR activityId<>?)',
+      personaId, facilityId, excludeActivityId, excludeActivityId)) return false;
     if (get('SELECT 1 FROM entity_occupancy WHERE personaId=? AND entityId=?', personaId, facilityId)) return true;
     return f.occupied < f.capacity;
   }
@@ -776,15 +780,22 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       return canRead(p, item) && item.contentRevision === a.contentRevision && item.progress === a.progress &&
         item.total === a.total && room(PAGE * STAGES);
     }
-    if (a?.status === 'active') return false;
+    const yieldableActive = c.perceptionV8 === true && a?.status === 'active' && YIELDABLE_ACTIVITIES.has(a.action);
+    const pausedYieldable = c.perceptionV8 === true && a?.status === 'paused' && YIELDABLE_ACTIVITIES.has(a.action);
     if (name === 'eat' || name === 'drink') {
+      if (a?.status === 'active' && !(c.perceptionV8 === true && a.action === 'focus' && !pendingEnd(a, at))) return false;
       return keys('itemId') && actions.get(local(p, args.itemId)?.kind) === name;
     }
-    if (!newGrant() || (open(a) && (a.action !== 'read' || name === 'read'))) return false;
+    if (a?.status === 'active' && !yieldableActive) return false;
+    if (!newGrant()) return false;
+    const pausedBook = name === 'read' ? reading(p.id) : null;
+    if (pausedBook && valid(pausedBook)) return false;
+    if (open(a) && !yieldableActive && !pausedYieldable && (a.action !== 'read' || name === 'read')) return false;
     if (name === 'read') return keys('itemId') && room(PAGE * STAGES) && canRead(p, local(p, args.itemId));
     if (name === 'focus') {
       if (!keys('duration', 'target') || !bounded(args.duration, 86400) || !room(args.duration) || !p.lit || !args.target) return false;
-      if (args.target.kind === 'facility' && OCCUPIABLE_TEMPLATES.has(facilityById(db, args.target.id)?.template) && !seatAvailableFor(p.id, args.target.id)) return false;
+      const excl = yieldableActive ? a.activityId : null;
+      if (args.target.kind === 'facility' && OCCUPIABLE_TEMPLATES.has(facilityById(db, args.target.id)?.template) && !seatAvailableFor(p.id, args.target.id, excl)) return false;
       return true;
     }
     return (name === 'rest' || name === 'sleep') && keys('duration') && bounded(args.duration, 86400) &&
@@ -819,13 +830,16 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const sub = b.rule === 2 ? ruleState(id) : null;
     if (b.rule === 2 && sub?.rule !== 2) throw Error('BODY_RULE_FENCE');
     const bodyAction = action === 'focus' ? undefined : action;
-    const first = applyBodyElapsed(b, sub, start);
+    const effectiveStart = action === 'focus' ? Math.max(start, b.at) : start;
+    const first = applyBodyElapsed(b, sub, effectiveStart);
     const useOverride = Number.isSafeInteger(recoveryOverride) && recoveryOverride >= 0 && (bodyAction === 'eat' || bodyAction === 'drink');
     const sleepLight = (bodyAction === 'sleep' && end > start && isEnvironmentEnabled(db) && place)
       ? sleepLightFactor(db, place, start, end)
       : null;
     const sleepFactor = sleepLight ? sleepLight.factor : 1;
-    const second = applyBodyElapsed(first.body, first.sub, end, (useOverride || sleepFactor < 1) ? undefined : bodyAction);
+    const second = (action === 'focus' && end <= effectiveStart)
+      ? first
+      : applyBodyElapsed(first.body, first.sub, end, (useOverride || sleepFactor < 1) ? undefined : bodyAction);
     if (useOverride) {
       const dim = bodyAction === 'eat' ? 'hunger' : 'thirst';
       if (b.rule === 1) {
@@ -867,8 +881,9 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         }
       }
     }
+    const nextAt = action === 'focus' ? Math.max(end, b.at) : end;
     if (run(`UPDATE mat_bodies SET at=?,hunger=?,thirst=?,fatigue=?,revision=revision+1
-      WHERE personaId=? AND revision=? AND rule=?`, end, second.body.hunger, second.body.thirst, second.body.fatigue, id, b.revision, b.rule).changes !== 1) {
+      WHERE personaId=? AND revision=? AND rule=?`, nextAt, second.body.hunger, second.body.thirst, second.body.fatigue, id, b.revision, b.rule).changes !== 1) {
       throw Error('BODY_FENCE');
     }
     if (b.rule === 2) {
@@ -886,7 +901,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (!p || !validBodyRule(b?.rule) || !Number.isSafeInteger(at) || at < b.at) return false;
     const last = latest(c.personaId);
     const a = last && valid(last) ? last : null;
-    return a?.status !== 'active';
+    return a?.status !== 'active' || (c.perceptionV8 === true && a.action === 'focus' && !pendingEnd(a, at));
   }
   function canDrink(c) {
     return canDrinkAt(c, time());
@@ -1222,14 +1237,30 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     const control = call.name === 'controlActivity';
     const operation = control && call.args.operation;
     let result;
+    let yielded = null;
+    let yieldedPrevious = null;
     if (control && operation !== 'resume') {
       result = settle(latest(c.personaId), at, { c, receiptId, reason: 'REQUESTED', cancel: operation === 'cancel' });
       if (!result) return { visible: { status: 'rejected', reasonCode: 'NOT_AVAILABLE' }, eventIds: [], evidenceIds: [] };
-    } else result = begin(c, call, receiptId, at);
+    } else {
+      if (!control && c.perceptionV8 === true && ['read', 'sleep', 'rest', 'focus'].includes(call.name)) {
+        const prev = latest(c.personaId);
+        if (prev?.status === 'active' && YIELDABLE_ACTIVITIES.has(prev.action)) {
+          yieldedPrevious = prev.action;
+          yielded = stop(prev, c, uid(), at, 'YIELDED', false);
+        }
+      }
+      result = begin(c, call, receiptId, at);
+      if (yielded) {
+        result.eventIds = [...(yielded.eventIds ?? []), ...(result.eventIds ?? [])];
+        result.evidenceIds = [...(yielded.evidenceIds ?? []), ...(result.evidenceIds ?? [])];
+      }
+    }
     const a = get('SELECT * FROM mat_activities WHERE activityId=?',result.activityId);
     const activity = { ...result.visible };
     if (open(a)) activity.activityRef = reference(c, a);
     result.visible = { status: control ? 'committed' : 'accepted', action: call.name, activity,
+      ...(yieldedPrevious && { yieldedPrevious }),
       ...(control && { operation }), ...(activity.activityRef && { activityRef: activity.activityRef }) };
     return result;
   }
@@ -1412,7 +1443,33 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     stop(a, source, text(receiptId) ? receiptId : uid(), at, 'WOKEN', false);
     return true;
   }
-  return { backlogged, contentVersion, vision, sleeping, wakeBySpeech, seed, snapshot, describe, available, check, apply, advance, light, blackout, syncEnvironmentLights: syncLights,
+  function diagnose(c, { name, args }) {
+    if (!c?.perceptionV8 || !authorized(c)) return null;
+    const p = actor(c.personaId);
+    if (!p) return null;
+    const last = latest(p.id);
+    const a = last && valid(last) ? last : null;
+    if (['read', 'rest', 'sleep', 'focus'].includes(name)) {
+      if (a?.status === 'active' && !YIELDABLE_ACTIVITIES.has(a.action)) {
+        const label = ACTIVITY_LABELS[a.action] ?? a.action;
+        return {
+          rejected: (name === 'sleep' && a.action === 'read') ? 'ACTIVITY_CONFLICT' : 'NOT_AVAILABLE',
+          reasonHint: `当前正在进行「${label}」，请先暂停或结束该活动。`,
+        };
+      }
+      if (name === 'read' && args?.itemId && p.lit) {
+        const item = local(p, args.itemId);
+        if (item?.kind === 'book' && item.total > 0 && item.progress >= item.total) {
+          return {
+            rejected: 'NOT_AVAILABLE',
+            reasonHint: `本书共 ${item.total} 页已全部读完，无需继续阅读。`,
+          };
+        }
+      }
+    }
+    return null;
+  }
+  return { backlogged, contentVersion, vision, sleeping, wakeBySpeech, seed, snapshot, describe, available, check, diagnose, apply, advance, light, blackout, syncEnvironmentLights: syncLights,
     beforeMove, canDrink, drinkPortion, consumeWaterPortion, reconcileFocus,
     noise: (place, sourceId, atTick) => environment(place, 'noise', sourceId, atTick) };
 }

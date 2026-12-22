@@ -492,6 +492,40 @@ output = 0.28
     assert.equal((await state()).version,after.version);
     console.log('0.6.7 online --culinary · ema-tools/6 → ema-tools/7 · 5-slot cookware & 15-page cookbook · idempotent reopen');
   }
+  async function rehearsePerceptionUpgrade(before) {
+    const {service}=await currentService();
+    const lib=join(target,'lib-v067');
+    const {previewPerceptionUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
+    const {toolCatalogDigest}=await import(join(lib,'engine/tool-catalog.mjs'));
+    const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r15-perception.json');
+    assertWriterHeld();
+    const preview=()=>inspect(folder,db=>previewPerceptionUpgrade({db,projectId,worldInstanceId}));
+    const plan=preview();
+    assert.equal(plan.status,'ready');
+    assert.equal(plan.actors.length,1);
+    assert.equal(plan.actors[0].personaId,'sea');
+    await api.close();
+    const stage=JSON.parse(execFileSync(process.execPath,['--import',offline,join(repo,'scripts/upgrade-friends.mjs'),'--perception','--stage',plan.approval],{encoding:'utf8'}));
+    assert.equal(stage.status,'staged');
+    assert.equal(stage.catalog,'ema-tools/8');
+    assert.equal(existsSync(request),true);
+    verifyNewBackups(1,before.version);
+    api=await service(host);assertWriterHeld();
+    const after=await state();
+    checkContinuity(after,{...before,version:after.version});
+    assert.equal(after.fault,false);
+    const actor=inspect(folder,db=>db.prepare('SELECT permissionVersion,runtimeGeneration,toolCatalogVersion,toolCatalogDigest,tools FROM people WHERE personaId=?').get('sea'));
+    assert.equal(actor.toolCatalogVersion,'ema-tools/8');
+    assert.equal(actor.toolCatalogDigest,toolCatalogDigest('persona','ema-tools/8'));
+    assert.equal(inspect(folder,db=>db.prepare('PRAGMA foreign_key_check').get()),undefined);
+    assert.deepEqual(preview(),{status:'applied',approval:plan.approval});
+    await api.close();
+    await withMaintenance(folder,()=>{});
+    verifyNewBackups(1,after.version);
+    api=await service(host);assertWriterHeld();
+    assert.equal((await state()).version,after.version);
+    console.log('0.6.7 online --perception · ema-tools/7 → ema-tools/8 · perception Layer 2 & dialogue protection · idempotent reopen');
+  }
   async function post(op,version,fields) {
     const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
       body:{requestId:randomUUID(),version,...fields}});
@@ -667,7 +701,7 @@ output = 0.28
     else assert.deepEqual(after.people,expected.people);
     assert.equal(after.version,expected.version);assert.equal(after.people[0].usage.attempts,0);
     assert.equal(existsSync(join(folder,'solo.sqlite')),false);
-    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); await rehearseEntitiesUpgrade(await state()); await rehearseEcologyUpgrade(await state()); await rehearseCraftUpgrade(await state()); await rehearseCulinaryUpgrade(await state()); }
+    if (online) { await rehearseApproval(after,legacyState); await rehearseChatUpgrade(await state()); await rehearseMemoryUpgrade(await state()); await rehearseLivingUpgrade(await state()); await rehearseEntitiesUpgrade(await state()); await rehearseEcologyUpgrade(await state()); await rehearseCraftUpgrade(await state()); await rehearseCulinaryUpgrade(await state()); await rehearsePerceptionUpgrade(await state()); }
     const adminCode=randomUUID();
     const platforms=[{channel:'qq',appId:'1001234',appSecret:'fixture-hidden',privateIds:['peer_one'],shareTarget:'',sandbox:true},
       {channel:'bilibili',remember:false,browse:false}];

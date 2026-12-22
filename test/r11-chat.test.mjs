@@ -13,7 +13,7 @@ import {townIdentity} from '../src/town-identity.mjs';
 import {townChannels} from '../src/town-channels.mjs';
 import {townRoom} from '../src/town-room.mjs';
 import {townGrowth} from '../src/town-growth.mjs';
-import {chatCatalogVersion, sceneCatalogVersion} from '../src/tool-catalog.mjs';
+import {chatCatalogVersion, sceneCatalogVersion, perceptionCatalogVersion} from '../src/tool-catalog.mjs';
 import {createWorld} from '../src/world.mjs';
 import {migrateChatThreadState, previewChatUpgrade, applyChatUpgrade} from '../src/town-upgrade.mjs';
 
@@ -946,4 +946,223 @@ test('M3 · /town/state chatThreads, /town/history readBy and viewer===member is
       await host.close();
     }
   }
+});
+
+test('15-M1 · townRoom isHardBusy preserves focusWindow during focus/rest, finalOnly fallback commits authorized reply, and sleep/decline/unmentioned-public stay silent', async t => {
+  let ms = Date.UTC(2026, 10, 7, 12, 0);
+  const store = openStore({file: ':memory:', projectId: 'demo-15', worldInstanceId: 'seaside-town-1', clock: () => ms});
+  t.after(() => store.close());
+  const tx = fn => store.db.isTransaction ? fn(store.db) : store.tx(fn);
+  const {db, now} = store;
+
+  let identity, room, turns, cleanup, growth, geography, channels, core;
+  tx(() => {
+    cleanup = cleanupLedger(db);
+    const shared = {db, tx, now, worldInstanceId: 'seaside-town-1', cleanup};
+    const conversation = Object.fromEntries(['freezeAction', 'privateLetter', 'supports', 'definitions', 'execute', 'valid', 'lookup', 'browse']
+      .map(key => [key, (...args) => room.port[key](...args)]));
+    core = openCore({
+      store: {...store, tx}, projectId: 'demo-15', worldInstanceId: 'seaside-town-1', policy: penguinPolicy,
+      authority: () => true, onFinish: (c, r) => room.finish(c, r), conversation, personalInChat: true,
+      chatInbox: c => room.inboxSnapshot(c), accepted: c => room.seen(c),
+    });
+    db.exec(`CREATE TABLE IF NOT EXISTS town_revision(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL) STRICT;
+      INSERT OR IGNORE INTO town_revision VALUES(1,0)`);
+    turns = turnControl(db, cleanup);
+    geography = townWorld({...shared, bodyRule: 2});
+    identity = townIdentity({
+      ...shared, observeOnly: true, catalogVersion: perceptionCatalogVersion, core, geography, turns,
+      onJoin: (pid, at) => room.initMember(pid, at),
+    });
+    channels = townChannels({...shared, active: () => true, grant: () => false, incoming: () => ''});
+    room = townRoom({
+      ...shared, cleanup, clock: () => Math.floor(ms / 1000), core, turns, geography, identity, channels,
+      active: () => true, available: () => true, changed: () => {}, growth: () => growth,
+    });
+    growth = townGrowth({db, now, active: () => true, changed: () => {}});
+    core.advance(Math.floor(ms / 1000));
+    core.seed({...world, actors: []});
+    identity.save('create', {id: 'lily', name: '莉莉', address: '朋友', profile: '爱看海', training: '', avatar: ''});
+    identity.save('create', {id: 'bob', name: '鲍勃', address: '朋友', profile: '爱散步', training: '', avatar: ''});
+  });
+
+  const lily = tx(() => identity.person('lily'));
+  assert.equal(room.isChatV4('lily'), true);
+
+  const runTurn = (personaId, fn) => tx(() => {
+    const turnId = room.offer(ms);
+    if (!turnId) throw Error('NO_OFFER');
+    const wakeRow = db.prepare(`SELECT t.*, s.contentRef, s.permissionVersion, s.runtimeGeneration, s.wakeId triggerRef
+      FROM turns t JOIN stimuli s USING(wakeId) WHERE t.turnId=?`).get(turnId);
+    const scope = core.scopeOf(turnId);
+    db.prepare(`UPDATE turns SET state='running', leaseId=?, expiresAt=? WHERE turnId=?`).run(randomUUID(), ms + 60000, turnId);
+    const running = db.prepare('SELECT * FROM turns WHERE turnId=?').get(turnId);
+    const c = Object.freeze({
+      schemaVersion: 1, projectId: 'demo-15', worldInstanceId: 'seaside-town-1',
+      subjectKind: 'persona', subjectId: personaId, personaId,
+      permissionVersion: wakeRow.permissionVersion, runtimeGeneration: wakeRow.runtimeGeneration,
+      leaseId: running.leaseId, expiresAt: running.expiresAt, turnId, triggerRef: wakeRow.triggerRef,
+      contentRef: wakeRow.contentRef, rootEventId: running.rootEventId, rootDeadline: running.rootDeadline,
+      ...(scope.sessionId && {sessionId: scope.sessionId, bindingVersion: scope.bindingVersion}),
+      lifeV2: true, lifeV3: true, chatV4: true, bionicMemory: true, ecologyV6: true, culinaryV7: true, perceptionV8: true,
+    });
+    room.seen(c);
+    const out = fn(c);
+    db.prepare(`UPDATE turns SET state='completed' WHERE turnId=?`).run(turnId);
+    return out;
+  });
+
+  // 1. Open focusWindow via readChat, then insert lightweight focus & rest mat_activities -> focusWindow stays active & finish delivers prose
+  tx(() => room.message({room: lily.session, text: '第一句', mention: null, requestId: randomUUID()}));
+  runTurn('lily', c => {
+    room.port.execute(c, {name: 'readChat', args: {}, callId: randomUUID()});
+    room.port.execute(c, {name: 'sendChat', args: {room: lily.session, text: '在的'}, callId: randomUUID()});
+    room.finish(c, {outcome: 'completed', reply: ''});
+  });
+  assert.equal(room.inFocusWindow('lily', lily.session), true);
+
+  // Insert active focus activity in mat_activities
+  tx(() => db.prepare(`INSERT INTO mat_activities(
+    activityId,personaId,action,itemId,contentRevision,rule,permissionVersion,runtimeGeneration,
+    status,stage,reasonCode,revision,generation,progress,total,place,actorRevision,lightRevision,itemRevision,since,due,attempts,lease,untilMs
+  ) VALUES('act-focus-1','lily','focus',NULL,NULL,2,1,1,'active','focusing',NULL,1,1,0,10,'study',1,1,1,100,200,0,NULL,0)`).run());
+
+  assert.equal(room.inFocusWindow('lily', lily.session), true);
+  ms += 5000;
+  tx(() => room.message({room: lily.session, text: '看着海时聊两句', mention: null, requestId: randomUUID()}));
+  runTurn('lily', c => {
+    assert.equal(room.inboxSnapshot(c).find(x => x.room === lily.session).inFocusWindow, true);
+    room.finish(c, {outcome: 'completed', reply: '一边看海一边陪你聊天！'});
+  });
+  assert.equal(db.prepare(`SELECT text FROM town_messages WHERE sender='lily' ORDER BY seq DESC LIMIT 1`).get().text, '一边看海一边陪你聊天！');
+
+  // Switch active activity to rest -> still lightweight, focusWindow preserved
+  tx(() => db.prepare(`UPDATE mat_activities SET action='rest' WHERE activityId='act-focus-1'`).run());
+  assert.equal(room.inFocusWindow('lily', lily.session), true);
+
+  // 2. finalOnly fallback after readChat (without priorFocus) safely commits reply, while declineReply stays silent
+  tx(() => db.prepare(`UPDATE mat_activities SET status='completed' WHERE activityId='act-focus-1'`).run());
+  tx(() => room.clearFocus('lily'));
+  ms += 5000;
+  tx(() => room.message({room: lily.session, text: '工具用光了还能回吗', mention: null, requestId: randomUUID()}));
+  runTurn('lily', c => {
+    room.port.execute(c, {name: 'readChat', args: {}, callId: randomUUID()});
+    room.finish(c, {outcome: 'completed', reply: '虽然行动工具用完了，但我还是回复你啦。', finalOnly: true});
+  });
+  assert.equal(db.prepare(`SELECT text FROM town_messages WHERE sender='lily' ORDER BY seq DESC LIMIT 1`).get().text, '虽然行动工具用完了，但我还是回复你啦。');
+
+  // declineReply must NEVER commit even with finalOnly: true
+  tx(() => room.clearFocus('lily'));
+  ms += 5000;
+  tx(() => room.message({room: lily.session, text: '这句可以不回', mention: null, requestId: randomUUID()}));
+  const countBeforeDecline = db.prepare(`SELECT count(*) n FROM town_messages WHERE sender='lily'`).get().n;
+  runTurn('lily', c => {
+    const cid = randomUUID();
+    const dec = room.port.execute(c, {name: 'declineReply', args: {}, callId: cid});
+    db.prepare(`INSERT INTO native_calls VALUES(?,?,?,?,'returned',?)`).run(c.turnId, cid, 'd', 'a', dec.receiptId);
+    room.finish(c, {outcome: 'silent', reply: '', finalOnly: true});
+  });
+  assert.equal(db.prepare(`SELECT count(*) n FROM town_messages WHERE sender='lily'`).get().n, countBeforeDecline);
+
+  // 3. Hard busy (sleep) zeroes focusWindow and blocks implicit reply
+  ms += 5000;
+  tx(() => room.message({room: lily.session, text: '睡前最后一句', mention: null, requestId: randomUUID()}));
+  runTurn('lily', c => {
+    db.prepare(`UPDATE mat_activities SET action='sleep', status='active' WHERE activityId='act-focus-1'`).run();
+    assert.equal(room.inFocusWindow('lily', lily.session), false);
+    room.finish(c, {outcome: 'completed', reply: '睡着了不该发', finalOnly: true});
+  });
+  assert.equal(db.prepare(`SELECT count(*) n FROM town_messages WHERE sender='lily'`).get().n, countBeforeDecline);
+
+  // 4. Unmentioned public chat message triggers zero inputs/calls
+  const inputsBeforePub = db.prepare(`SELECT count(*) n FROM town_inputs`).get().n;
+  tx(() => room.message({room: 'public', text: '普通群聊不艾特任何人', mention: null, requestId: randomUUID()}));
+  assert.equal(db.prepare(`SELECT count(*) n FROM town_inputs`).get().n, inputsBeforePub);
+});
+
+test('15-M1 P2 · allowFinalOnlyImplicit requires priorFocus or reading target room in turn', async t => {
+  const f = setup(t, {
+    bodyRule: 2,
+    catalogVersion: perceptionCatalogVersion,
+    callLimits: {...penguinCallLimits, toolCalls: 2},
+  });
+  const sAtori = (await f.add('atori')).people[0].session;
+
+  // 1) DM without priorFocus and without readChat (even after calling readRoom) -> finalOnly monologue stays silent
+  await f.say(sAtori, '未读私聊：今天天气如何？');
+  f.reply.push(
+    () => tool('observe', {}),
+    () => tool('readRoom', {limit: 5}),
+    () => sdk.assistantText('自言自语：书房光线真不错，不该发给未读私聊。'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(count(f, `town_messages WHERE room='${sAtori}' AND sender='atori'`), 0);
+  assert.equal(f.one(`SELECT status FROM town_inputs WHERE persona='atori' ORDER BY seq DESC LIMIT 1`).status, 'silent');
+  const dmHist1 = await f.call('history', {room: sAtori, before: 0});
+  assert.equal(dmHist1.messages[0].feedback.reply, 'silent');
+
+  // 2) Public @mention without priorFocus and without readRoom -> finalOnly monologue stays silent
+  f.wait(121);
+  await f.say('public', '未读群聊艾特：atori在吗？', 'atori');
+  f.reply.push(
+    () => tool('observe', {}),
+    () => tool('observe', {}),
+    () => sdk.assistantText('自言自语：没有读群聊，不该发到公开聊天室。'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(count(f, `town_messages WHERE room='public' AND sender='atori'`), 0);
+  assert.equal(f.one(`SELECT status FROM town_inputs WHERE persona='atori' ORDER BY seq DESC LIMIT 1`).status, 'silent');
+  const pubHist = await f.call('history', {room: 'public', before: 0});
+  assert.deepEqual(pubHist.messages.at(-1).attention, {offered: 1, read: 0, replied: 0, failed: 0, pending: false});
+
+  // 3) Public @mention without priorFocus WITH readRoom -> finalOnly fallback commits reply
+  f.wait(16);
+  await f.say('public', '读过群聊后再用光工具', 'atori');
+  f.reply.push(
+    () => tool('readRoom', {limit: 10}),
+    () => tool('observe', {}),
+    () => sdk.assistantText('读过群聊后用尽工具仍可回复！'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(
+    f.one(`SELECT text FROM town_messages WHERE room='public' AND sender='atori' ORDER BY seq DESC LIMIT 1`).text,
+    '读过群聊后用尽工具仍可回复！',
+  );
+
+  // 4) Public @mention WITH priorFocus (and without readRoom) -> finalOnly fallback commits reply
+  f.wait(16);
+  await f.say('public', '公开焦点窗内再艾特一次', 'atori');
+  f.reply.push(
+    () => tool('observe', {}),
+    () => tool('observe', {}),
+    () => sdk.assistantText('焦点窗内被艾特，用尽工具也能回复！'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(
+    f.one(`SELECT text FROM town_messages WHERE room='public' AND sender='atori' ORDER BY seq DESC LIMIT 1`).text,
+    '焦点窗内被艾特，用尽工具也能回复！',
+  );
+
+  // 5) DM WITH priorFocus (and without readChat) -> finalOnly fallback commits reply
+  f.wait(5);
+  await f.say(sAtori, '先打开私聊焦点窗');
+  f.reply.push(
+    () => tool('readChat', {}),
+    () => tool('sendChat', {room: sAtori, text: '打开私聊窗啦'}),
+    () => sdk.assistantText(''),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+
+  f.wait(5);
+  await f.say(sAtori, '私聊焦点窗内如果用光工具呢？');
+  f.reply.push(
+    () => tool('observe', {}),
+    () => tool('observe', {}),
+    () => sdk.assistantText('私聊焦点窗内用尽工具也能正常回复！'),
+  );
+  assert.equal(await f.pulse(false), 'completed');
+  assert.equal(
+    f.one(`SELECT text FROM town_messages WHERE room=? AND sender='atori' ORDER BY seq DESC LIMIT 1`, sAtori).text,
+    '私聊焦点窗内用尽工具也能正常回复！',
+  );
 });

@@ -247,7 +247,7 @@ test('V-R10: two independent executors race a single authorized completion', {ti
   assert.equal(s.events.drain(),1);
 });
 
-import {openCore, session, buildStimuliText} from '../src/core.mjs';
+import {openCore, session, buildStimuliText, buildStimuliContext} from '../src/core.mjs';
 import {createWorld} from '../src/world.mjs';
 test('I05/I08: restart after effect commit only looks up durable results, missing command is quarantined',async t=>{
   const s=fixture(t);
@@ -392,9 +392,9 @@ test('G04 I08 W17 out-of-order 22,20,21,21 with restart, frozen audience and pro
 import { homedir } from 'node:os';
 import { sessionKey } from '../src/runtime.mjs';
 import { penguinPolicy, createPenguinPolicy } from '../src/gate.mjs';
-import { sceneTownTools, sceneCatalogVersion, bionicTownTools, bionicCatalogVersion, catalogSnapshot } from '../src/tool-catalog.mjs';
-import { lifeV5Definition } from '../src/life-tools.mjs';
-import { chatTools } from '../src/conversation-tools.mjs';
+import { sceneTownTools, sceneCatalogVersion, bionicTownTools, bionicCatalogVersion, perceptionTownTools, perceptionCatalogVersion, catalogSnapshot } from '../src/tool-catalog.mjs';
+import { lifeV5Definition, lifeV8Definition } from '../src/life-tools.mjs';
+import { chatTools, tools as conversationTools } from '../src/conversation-tools.mjs';
 
 test('M2: openCore exposes cognition, MindSnapshot context/prompt (chatInbox+memoryCues), onActivityCommitted and delivery publicRoom', async t => {
   const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
@@ -1602,7 +1602,7 @@ test('0.6.5 · remember FORBIDDEN caused by revoked authorization or expired lea
   assert.equal(genCalls, 1);
 });
 
-import { ftsQueryFor } from '../src/cognition.mjs';
+import { ftsQueryFor, foldWorkingMemoryCandidates, summarizeMemoryWhat } from '../src/cognition.mjs';
 
 test('EO-04: core.cognition exposes reindexSummary and syncEditedChatEvent, runs inside tx, and converges recall + cognition_fts', t => {
   const root = mkdtempSync(join(tmpdir(), 'ema-core-eo04-'));
@@ -1955,4 +1955,230 @@ test('EO-04: core.cognition exposes editCognition and editSummary, validates too
     store.db.prepare('SELECT ftsIndexed FROM cognition_summaries WHERE summaryId=?').get(committed.summaryId).ftsIndexed,
     1,
   );
+});
+
+test('15-M1: buildStimuliContext & session wire sceneChanges, rememberPage Layer 2 refs, failure folding, and dialogue finalOnly/draft/timeout protection', async t => {
+  const sdkMod = await import(join(
+    process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'),
+    'node_modules/@prismshadow/penguin-core/dist/index.js',
+  ));
+
+  // 1) buildStimuliContext includes sceneChanges (<= 3) in focalText and stimuliText
+  const stim = buildStimuliContext(
+    { place: { name: '书房' }, actors: [], observedAt: 1_700_000_000 },
+    [],
+    { text: '看看周围' },
+    { sceneChanges: ['桌面多了潮汐手记', '同伴小鱼刚走进书房', '台灯已开启', '第4条应被截断'] },
+  );
+  assert.match(stim.focalText, /桌面多了潮汐手记/);
+  assert.match(stim.focalText, /台灯已开启/);
+  assert.equal(stim.focalText.includes('第4条应被截断'), false);
+
+  // 2) foldWorkingMemoryCandidates consecutive failure folding
+  const foldedFail = foldWorkingMemoryCandidates([
+    { eventId: 'f1', fragment: { source: 'action.rejected', occurredAt: 100, version: 1, description: { status: 'rejected', toolName: 'put', targetName: '公共书架', reasonCode: 'NOT_AVAILABLE', reasonHint: 'STALE_REF: old 1' } } },
+    { eventId: 'f2', fragment: { source: 'action.rejected', occurredAt: 110, version: 2, description: { status: 'rejected', toolName: 'put', targetName: '公共书架', reasonCode: 'NOT_AVAILABLE', reasonHint: 'STALE_REF: old 2' } } },
+    { eventId: 'f3', fragment: { source: 'action.rejected', occurredAt: 120, version: 3, description: { status: 'rejected', toolName: 'put', targetName: '公共书架', reasonCode: 'NOT_AVAILABLE', reasonHint: 'STALE_REF: 最新完整提示' } } },
+  ]);
+  assert.equal(foldedFail.length, 1);
+  assert.equal(foldedFail[0].fragment.description.reasonHint, 'STALE_REF: 最新完整提示');
+  assert.equal(foldedFail[0].fragment.description.foldedFailureSummary, '先前已连续尝试 put 公共书架 被拒 2 次(STALE_REF)');
+  const wmText = summarizeMemoryWhat(foldedFail[0].fragment);
+  assert.match(wmText, /先前已连续尝试 put 公共书架 被拒 2 次\(STALE_REF\)/);
+  assert.match(wmText, /STALE_REF: 最新完整提示/);
+
+  // Non-consecutive failures are not folded
+  const nonConsec = foldWorkingMemoryCandidates([
+    { eventId: 'f1', fragment: { source: 'action.rejected', occurredAt: 100, version: 1, description: { status: 'rejected', toolName: 'put', targetName: '公共书架', reasonCode: 'NOT_AVAILABLE', reasonHint: 'STALE_REF: 1' } } },
+    { eventId: 'ok', fragment: { source: 'item.transferred', occurredAt: 105, version: 2, description: { status: 'committed', action: 'take', item: '书', place: '书房' } } },
+    { eventId: 'f2', fragment: { source: 'action.rejected', occurredAt: 110, version: 3, description: { status: 'rejected', toolName: 'put', targetName: '公共书架', reasonCode: 'NOT_AVAILABLE', reasonHint: 'STALE_REF: 2' } } },
+  ]);
+  assert.equal(nonConsec.length, 3);
+
+  // 3) session() tests: sceneChanges order, rememberPage shownItems, failure folding in requestMessages, commOnly finalOnly, draft recovery, and <6s timeout
+  const root = mkdtempSync(join(tmpdir(), 'ema-core-15m1-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let ms = 1_700_000_500_000;
+  const store = openStore({ file: join(root, 's.sqlite'), projectId: 'p15', worldInstanceId: 'w15', clock: () => ms });
+  t.after(() => store.close());
+  const rt = runtime({ ...store, projectId: 'p15', worldInstanceId: 'w15', validReminder: () => true });
+  rt.register({ personaId: 'a', profile: 'PROFILE_15M1', tools: [...perceptionTownTools], catalogVersion: perceptionCatalogVersion });
+  const route = { channelPluginId: 'ema-town', accountRef: 'local', ownerId: 'owner', scope: 'private', senderRef: 'owner', externalConversationRef: 'priv-1', audienceRef: 'owner', bindingVersion: 1 };
+  const snapV8 = catalogSnapshot([
+    ...perceptionTownTools.map(n => lifeV8Definition(n)),
+    chatTools.readRoom,
+    chatTools.readChat,
+    chatTools.sendChat,
+    conversationTools.declineReply,
+  ], 'persona', perceptionCatalogVersion);
+
+  const makeView = () => ({
+    profile: 'PROFILE_15M1',
+    scene: {
+      status: 'observed',
+      observedAt: 1_700_000_500,
+      place: { name: '书房' },
+      facilities: [{ name: '公共书架', facilityRef: 'shelf-fac', destinationRef: 'shelf-v1' }],
+      items: [],
+      inventory: [{ name: '书1', itemRef: 'b1' }],
+      destinations: [],
+      actors: [],
+    },
+    life: { body: { hunger: 'low', thirst: 'low', fatigue: 'low' } },
+    plan: { items: [], intentions: [] },
+    chatInbox: [],
+    memoryCues: {
+      personaCognitions: { aliases: [], preferencesAndTraits: [], relationships: [], wishes: [], facts: [] },
+      workingMemory: [],
+      relevantMemories: [],
+    },
+    sceneChanges: ['变化1', '变化2', '变化3', '变化4'],
+    tools: snapV8.definitions,
+    toolSet: snapV8,
+    inputRef: 'letter:1',
+  });
+
+  // Session A: rememberPage + failure folding + draft recovery + commOnly finalOnly -> sendChat
+  const wakeA = rt.signal({ personaId: 'a', sourceId: 's-a', contentRef: 'letter:1', deadline: ms + 60_000, route });
+  rt.confirm(rt.consume(wakeA));
+  const cA = { ...rt.claim('a'), lifeV2: true, lifeV3: true, chatV4: true, bionicMemory: true, ecologyV6: true, culinaryV7: true, perceptionV8: true };
+  const limA = { toolCalls: 5, turnAttempts: 7, rootAttempts: 12, perRound: 1, rootTasks: 5, rootDepth: 3, rootFanout: 2, rootMs: 600_000, worldAgentToolCalls: 2, maxRetries: 0, publicOffers: 2 };
+  const gateA = createGate({ ...store, policy: createPenguinPolicy(limA), authorize: rt.authorize });
+  let usedA = 0;
+  const shownLog = [];
+  const reqsA = [];
+  let sentByHandle = false;
+  const handleA = async (exec, call) => {
+    shownLog.push({ name: call.name, shown: new Set(exec.shownItems) });
+    usedA++;
+    if (call.name === 'inspect') {
+      return { status: 'inspected', opened: true, name: '公共书架', items: [{ name: '书2', itemRef: 'b2-from-inspect' }] };
+    }
+    if (call.name === 'put' && call.args.destinationRef === 'shelf-v1') {
+      return { status: 'rejected', reasonCode: 'NOT_AVAILABLE', reasonHint: 'STALE_REF: 目标状态因本轮先前操作已更新，请使用最新回执中的引用。' };
+    }
+    if (call.name === 'put' && call.args.destinationRef === 'shelf-v2') {
+      return { status: 'committed', destinationRef: 'shelf-v3', hereDestinationRef: 'here-v2', container: { name: '公共书架', destinationRef: 'shelf-v3' } };
+    }
+    if (call.name === 'take') {
+      return { status: 'committed', itemRef: 'b3-held', container: { name: '公共书架', destinationRef: 'shelf-v2' } };
+    }
+    if (call.name === 'sendChat') {
+      sentByHandle = true;
+      return { status: 'sent', room: call.args.room, seq: 9 };
+    }
+    return { status: 'observed' };
+  };
+  const channelA = { text: '请帮我放好书', prior: [], identity: { displayName: '小八' }, thinking: 'low', scope: 'private', background: false, isChatV4: true, bionicMemory: true };
+  let rIdx = 0;
+  const resA = await session({
+    sdk: sdkMod,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      reqsA.push(req);
+      const i = rIdx++;
+      if (i === 0) {
+        return { inputUnits: 100, outputUnits: 20, value: [sdkMod.assistantText('我先放书哦'), sdkMod.toolCall({ name: 'inspect', arguments: JSON.stringify({ targetRef: 'shelf-fac' }), toolCallId: 'c0' })] };
+      }
+      if (i === 1) {
+        return { inputUnits: 100, outputUnits: 20, value: [sdkMod.toolCall({ name: 'take', arguments: JSON.stringify({ itemRef: 'b2-from-inspect' }), toolCallId: 'c1' })] };
+      }
+      if (i === 2) {
+        return { inputUnits: 100, outputUnits: 20, value: [
+          sdkMod.toolCall({ name: 'put', arguments: JSON.stringify({ itemRef: 'b1', destinationRef: 'shelf-v1' }), toolCallId: 'c2' }),
+          sdkMod.toolCall({ name: 'put', arguments: JSON.stringify({ itemRef: 'b3-held', destinationRef: 'shelf-v1' }), toolCallId: 'c3' }),
+          sdkMod.toolCall({ name: 'put', arguments: JSON.stringify({ itemRef: 'b1', destinationRef: 'shelf-v1' }), toolCallId: 'c4' }),
+        ] };
+      }
+      if (i === 3) {
+        return { inputUnits: 100, outputUnits: 20, value: [sdkMod.toolCall({ name: 'sendChat', arguments: JSON.stringify({ room: 'priv-1', text: '书架刚刚引用更新了，我再处理一下。' }), toolCallId: 'c5' })] };
+      }
+      return { inputUnits: 80, outputUnits: 10, value: [sdkMod.assistantText('')] };
+    },
+  }, cA, makeView(), gateA, handleA, () => ms, true, channelA, x => x, () => Math.max(0, limA.toolCalls - usedA), limA, createPenguinPolicy(limA), rt.authorize);
+
+  assert.equal(resA.outcome, 'completed');
+  assert.equal(resA.finalOnly, true);
+  assert.equal(sentByHandle, true);
+
+  // Verify snapshotJson key ordering has sceneChanges (capped at 3) after localTime and before turnNotice
+  const snapA0 = JSON.parse(reqsA[0].systemPrompt.split('\n').at(-1));
+  assert.deepEqual(snapA0.sceneChanges, ['变化1', '变化2', '变化3']);
+  assert.deepEqual(
+    Object.keys(snapA0),
+    ['memoryCues', 'plan', 'prior', 'identity', 'chatInbox', 'life', 'scene', 'localTime', 'sceneChanges', 'turnNotice'],
+  );
+  // Multi-round prefix consistency before ,"turnNotice":
+  const cutA0 = reqsA[0].systemPrompt.indexOf(',"turnNotice":');
+  const cutA1 = reqsA[1].systemPrompt.indexOf(',"turnNotice":');
+  assert.equal(reqsA[0].systemPrompt.slice(0, cutA0), reqsA[1].systemPrompt.slice(0, cutA1));
+
+  // Verify rememberPage registered inspect itemRef and take itemRef/destinationRef into shownItems
+  assert.equal(shownLog.find(x => x.name === 'take').shown.has('b2-from-inspect'), true);
+  assert.equal(shownLog.find(x => x.name === 'put').shown.has('b3-held'), true);
+  assert.equal(shownLog.find(x => x.name === 'put').shown.has('shelf-v2'), true);
+
+  // Verify round 3 (commOnly finalOnly)
+  assert.deepEqual(reqsA[3].tools.map(t => t.name).sort(), ['declineReply', 'sendChat']);
+  const notice3 = JSON.parse(reqsA[3].systemPrompt.split('\n').at(-1)).turnNotice;
+  assert.match(notice3, /本轮行动工具额度已用尽，请立即用 sendChat 回复对方或用自然语言作最终表达/);
+  assert.match(notice3, /提示：你此前在调用工具前有一段未发出的回复草稿，请在最终回复中给出完整表达。/);
+  const outs3 = reqsA[3].messages.filter(m => m.payload?.type === 'tool_call_output');
+  const outC2 = JSON.parse(outs3.find(m => m.payload.tool_call_id === 'c2').payload.output);
+  const outC3 = JSON.parse(outs3.find(m => m.payload.tool_call_id === 'c3').payload.output);
+  const outC4 = JSON.parse(outs3.find(m => m.payload.tool_call_id === 'c4').payload.output);
+  assert.equal(outC2.folded, true);
+  assert.equal(outC2.reasonHint, undefined);
+  assert.equal(outC3.folded, true);
+  assert.equal(outC3.reasonHint, undefined);
+  assert.equal(outC3.summary, '先前已连续尝试 put 公共书架 被拒 2 次(STALE_REF)');
+  assert.match(outC4.reasonHint, /^STALE_REF: 目标状态因本轮先前操作已更新/);
+
+  assert.deepEqual(reqsA[4].tools, []);
+  rt.finish(cA, resA.outcome);
+
+  // Session B: attempts === 1 maintains offered = []
+  const wakeB = rt.signal({ personaId: 'a', sourceId: 's-b', contentRef: 'letter:2', deadline: ms + 60_000, route });
+  rt.confirm(rt.consume(wakeB));
+  const cB = { ...rt.claim('a'), lifeV2: true, lifeV3: true, chatV4: true, bionicMemory: true, ecologyV6: true, culinaryV7: true, perceptionV8: true };
+  const limB = { ...limA, toolCalls: 1, turnAttempts: 2 };
+  const gateB = createGate({ ...store, policy: createPenguinPolicy(limB), authorize: rt.authorize });
+  let usedB = 0;
+  const reqsB = [];
+  let rIdxB = 0;
+  const resB = await session({
+    sdk: sdkMod,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      reqsB.push(JSON.parse(wire));
+      if (rIdxB++ === 0) {
+        return { inputUnits: 80, outputUnits: 20, value: [sdkMod.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'cb0' })] };
+      }
+      return { inputUnits: 80, outputUnits: 10, value: [sdkMod.assistantText('只剩最后一次尝试的回复')] };
+    },
+  }, cB, makeView(), gateB, async () => { usedB++; return { status: 'observed' }; }, () => ms, true, channelA, x => x, () => Math.max(0, limB.toolCalls - usedB), limB, createPenguinPolicy(limB), rt.authorize);
+  assert.equal(resB.outcome, 'completed');
+  assert.equal(resB.reply, '只剩最后一次尝试的回复');
+  assert.deepEqual(reqsB[1].tools, []);
+  rt.finish(cB, resB.outcome);
+
+  // Session C: remainingMs < 6000 with sentChat=true releases as completed
+  ms = 1_700_000_600_000;
+  const wakeC = rt.signal({ personaId: 'a', sourceId: 's-c', contentRef: 'letter:3', deadline: ms + 60_000, route });
+  rt.confirm(rt.consume(wakeC));
+  const cC = { ...rt.claim('a'), lifeV2: true, lifeV3: true, chatV4: true, bionicMemory: true, ecologyV6: true, culinaryV7: true, perceptionV8: true };
+  const gateC = createGate({ ...store, policy: createPenguinPolicy(limA), authorize: rt.authorize });
+  const resC = await session({
+    sdk: sdkMod,
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      return { inputUnits: 80, outputUnits: 20, value: [sdkMod.toolCall({ name: 'sendChat', arguments: JSON.stringify({ room: 'priv-1', text: '赶在超时前发送' }), toolCallId: 'cc0' })] };
+    },
+  }, cC, makeView(), gateC, async (_e, call) => {
+    ms = cC.expiresAt - 2000;
+    return call.name === 'sendChat' ? { status: 'sent', room: 'priv-1', seq: 10 } : { status: 'observed' };
+  }, () => ms, true, channelA, x => x, () => 4, limA, createPenguinPolicy(limA), rt.authorize);
+  assert.equal(resC.outcome, 'completed');
+  rt.finish(cC, resC.outcome);
 });

@@ -1,9 +1,9 @@
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
-import {resolveDefId, salienceTierOf, getDef} from './item-catalog.mjs';
+import {resolveDefId, salienceTierOf, getDef, visualCategoryOf, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
 import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
 import {sightInfo, defaultRegionForPlace, defaultAnchorPlaceForSight, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
-import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion} from './tool-catalog.mjs';
-import {toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,validArgs,validV2,validV3,validV5,validV6,validV7} from './life-tools.mjs';
+import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
+import {toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,validArgs,validV2,validV3,validV5,validV6,validV7,validV8} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
@@ -15,7 +15,7 @@ const text = value => typeof value === 'string' && value.length <= 256 &&
   value.trim().length > 0 && !value.includes('\0') && value.isWellFormed();
 export { LIMIT as worldLimit, text as worldText };
 const version = n => Number.isSafeInteger(n) && n >= 0;
-const rejected = reasonCode => ({ receiptId: null, visible: { status: 'rejected', reasonCode } });
+const rejected = (reasonCode, reasonHint) => ({ receiptId: null, visible: { status: 'rejected', reasonCode, ...(typeof reasonHint === 'string' && reasonHint ? { reasonHint } : {}) } });
 
 export function ensureSightTables(db) {
   const has = name => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
@@ -166,10 +166,10 @@ function exact(obj, keys) {
   });
 }
 
-function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false, v7 = false) {
+function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false, v7 = false, v8 = false) {
   if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
   const { callId, name, args } = call;
-  const ok = v7 ? validV7(name, args) : v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
+  const ok = v8 ? validV8(name, args) : v7 ? validV7(name, args) : v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
   return ok ? structuredClone({callId,name,args}) : null;
 }
 
@@ -245,6 +245,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
   });
 
   const objects=write(()=>objectRules(db,clock,body,LIMIT));
+  const lastVisibleByPersona = new Map();
+  const INSPECT_CONTAINER_PAGE_SIZE = 8;
 
   function seed({ places, actors, items, sources, objects:instances, sights, facilities }) {
     return write(() => {
@@ -442,9 +444,39 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     return `其余分页内容（${parts.join('、') || '空'}）`;
   }
 
-  function observe(s, observedAt, areaRef) {
+  function resolveContainerTarget(s, ref) {
+    if (!s.lit) return null;
+    const who = s.viewer.personaId;
+    const fac = s.facilities?.find(f => f.template === 'shelf' && (f.facilityRef === ref || f.destinationRef === ref));
+    if (fac) {
+      const permitted = !fac.owner || fac.owner === who || JSON.parse(fac.users).includes(who);
+      if (!fac.opened || !permitted || fac.busy) return null;
+      return fac;
+    }
+    const item = [...s.items, ...s.inventory].find(i => i.shape === 'storage' && (i.itemRef === ref || i.info?.destinationRef === ref));
+    if (item) {
+      const permitted = !item.owner || item.owner === who || JSON.parse(item.users).includes(who);
+      if (!item.opened || !permitted || item.busy) return null;
+      return item;
+    }
+    return null;
+  }
+
+  function buildEnvFields(s) {
+    const envFields = {};
+    if (s.env?.enabled) {
+      if (s.env.weather !== 'clear') envFields.weather = s.env.weather;
+      if (s.env.lightLevel === 'dim') envFields.lightLevel = s.env.lightLevel;
+      if (s.env.rainAudible) envFields.rainAudible = true;
+    }
+    return envFields;
+  }
+
+  function observe(s, observedAt, areaRefOrArgs) {
+    const args = typeof areaRefOrArgs === 'string' ? { areaRef: areaRefOrArgs } : (areaRefOrArgs ?? {});
+    const { areaRef, focus, containerRef } = args;
     const visibleItem = ({ name, itemRef, id, info }) => ({ name, itemRef, ...(info??body?.describe(s.viewer,id)) });
-    const sortedItems = [...s.items].sort((a, b) => {
+    const sortItems = arr => [...arr].sort((a, b) => {
       const ta = salienceTierOf(a.defId);
       const tb = salienceTierOf(b.defId);
       if (ta !== tb) return ta - tb;
@@ -452,31 +484,156 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       if (a.id !== b.id) return a.id < b.id ? -1 : 1;
       return 0;
     });
-    const lists = {
-      destinations: s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef })),
+    const sortedItems = sortItems(s.items);
+    const envFields = buildEnvFields(s);
+
+    if (containerRef !== undefined) {
+      if (!s.lit) {
+        const area = s.ref('area');
+        if (areaRef !== undefined && areaRef !== area) return null;
+        const limitedView = {
+          visibility: 'limited',
+          ...envFields,
+          ...(focus && { focus }),
+          place: s.here,
+          areaRef: area,
+          items: [],
+          inventory: [],
+          destinations: s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef })),
+        };
+        return { status: 'observed', source: 'world', scope: 'container', observedAt, version: digest(limitedView), ...limitedView };
+      }
+      const cont = resolveContainerTarget(s, containerRef);
+      if (!cont) return null;
+      const allInside = sortedItems.filter(x => x.parentId === cont.id);
+      let filtered = allInside;
+      if (focus && focus !== 'all') {
+        filtered = CONTAINER_CATEGORY_VALUES.includes(focus)
+          ? allInside.filter(x => visualCategoryOf(x.defId, x.facTemplate) === focus)
+          : [];
+      }
+      const entries = filtered.map(visibleItem);
+      const pages = [{ items: [] }];
+      let bytes = 0;
+      const countLimit = pageSize;
+      for (const entry of entries) {
+        const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
+        if (bytes + size > 12288 || pages.at(-1).items.length === countLimit) {
+          pages.push({ items: [] });
+          bytes = 0;
+        }
+        pages.at(-1).items.push(entry);
+        bytes += size;
+      }
+      const binding = digest([cont.id, cont.revision, focus ?? null, entries]);
+      const cursor = i => s.ref('container-page', binding, cont.id, i);
+      const n = areaRef === undefined ? 0 : pages.findIndex((_, i) => cursor(i) === areaRef);
+      if (n < 0) return null;
+      const targetRef = cont.facilityRef ?? cont.itemRef;
+      const destRef = cont.destinationRef ?? cont.info?.destinationRef;
+      const view = {
+        ...envFields,
+        ...(focus && { focus }),
+        place: s.here,
+        container: {
+          name: cont.name,
+          targetRef,
+          ...(destRef && { destinationRef: destRef }),
+          totalItems: allInside.length,
+        },
+        areaRef: cursor(n),
+        items: pages[n].items,
+        ...(pages.length > 1 && {
+          partial: true,
+          pages: pages.map((p, i) => ({
+            areaRef: cursor(i),
+            summary: `${cont.name}第${i + 1}/${pages.length}页（${p.items.length}件物品）`,
+          })),
+        }),
+        ...(n + 1 < pages.length && { nextAreaRef: cursor(n + 1) }),
+      };
+      return { status: 'observed', source: 'world', scope: 'container', observedAt, version: digest(view), ...view };
+    }
+
+    const isV8 = s.viewer.perceptionV8 === true;
+    const defaultFullMode = !focus || focus === 'all';
+    const foldMap = (isV8 && s.lit && defaultFullMode) ? s.foldedContainers : null;
+    const formatFacility = ({ id, name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, affordanceOptions, hydrated, waterUnits, stage, notes, bulletins, occupants, stateObj, destinationRef, surface }) => {
+      const folded = foldMap?.get(id);
+      return {
+        name, facilityRef, template, capacity, occupied, affordances,
+        ...(destinationRef && { destinationRef }),
+        ...(uses?.length && { uses }), ...(affordance && { affordance, affordanceRef }),
+        ...(affordanceOptions?.length && { affordanceOptions }),
+        ...(occupants?.length && { occupants }),
+        ...(stateObj && Object.keys(stateObj).length && { state: stateObj }),
+        ...(hydrated !== undefined && { hydrated, waterUnits }),
+        ...(stage && { stage }),
+        ...(notes?.length && { notes }),
+        ...(bulletins !== undefined && { bulletins }),
+        ...(surface && { surface }),
+        ...(folded && { contentsSummary: folded.contentsSummary }),
+      };
     };
-    if (s.actors?.length) lists.actors = s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef}));
-    lists.inventory = s.inventory.map(visibleItem);
-    if (s.facilities?.length) lists.facilities = s.facilities.map(({ name, facilityRef, template, capacity, occupied, affordances, uses, affordance, affordanceRef, affordanceOptions, hydrated, waterUnits, stage, notes, bulletins, occupants, stateObj, destinationRef, surface }) => ({
-      name, facilityRef, template, capacity, occupied, affordances,
-      ...(destinationRef && { destinationRef }),
-      ...(uses?.length && { uses }), ...(affordance && { affordance, affordanceRef }),
-      ...(affordanceOptions?.length && { affordanceOptions }),
-      ...(occupants?.length && { occupants }),
-      ...(stateObj && Object.keys(stateObj).length && { state: stateObj }),
-      ...(hydrated !== undefined && { hydrated, waterUnits }),
-      ...(stage && { stage }),
-      ...(notes?.length && { notes }),
-      ...(bulletins !== undefined && { bulletins }),
-      ...(surface && { surface }),
-    }));
-    if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
-      name, sightRef, focusable, sound, ...(via && { via }),
-    }));
-    if (s.invitations?.length) lists.invitations = s.invitations.map(({ invitationId, proposerId, recipientId, ...pub }) => pub);
-    if (s.jointActivities?.length) lists.jointActivities = s.jointActivities.map(({ activityId, ...pub }) => pub);
-    const itemDefs = new Map(sortedItems.map(i => [i.itemRef, i.defId]));
-    lists.items = sortedItems.map(visibleItem);
+    const formatVisibleItem = item => {
+      const out = visibleItem(item);
+      const folded = foldMap?.get(item.id);
+      if (folded) out.contentsSummary = folded.contentsSummary;
+      return out;
+    };
+
+    let lists = {};
+    let itemDefs = new Map();
+    if (!defaultFullMode) {
+      if (focus === 'exits') {
+        lists.destinations = s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef }));
+      } else if (focus === 'people') {
+        if (s.actors?.length) lists.actors = s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef}));
+      } else if (focus === 'facilities') {
+        if (s.facilities?.length) lists.facilities = s.facilities.map(formatFacility);
+      } else if (focus === 'sights') {
+        if (s.sights?.length) lists.sights = s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
+          name, sightRef, focusable, sound, ...(via && { via }),
+        }));
+      } else if (CONTAINER_CATEGORY_VALUES.includes(focus)) {
+        const matched = sortedItems.filter(i => visualCategoryOf(i.defId, i.facTemplate) === focus);
+        itemDefs = new Map(matched.map(i => [i.itemRef, i.defId]));
+        lists.items = matched.map(visibleItem);
+      }
+    } else {
+      const destList = s.destinations.map(({ name, destinationRef }) => ({ name, destinationRef }));
+      const actorList = s.actors?.length ? s.actors.map(peer => ({...appearance(peer),actorRef:peer.actorRef})) : null;
+      const invList = s.inventory.map(formatVisibleItem);
+      const facList = s.facilities?.length ? s.facilities.map(formatFacility) : null;
+      const sightList = s.sights?.length ? s.sights.map(({ name, sightRef, focusable, sound, via }) => ({
+        name, sightRef, focusable, sound, ...(via && { via }),
+      })) : null;
+      const invtList = s.invitations?.length ? s.invitations.map(({ invitationId, proposerId, recipientId, ...pub }) => pub) : null;
+      const jointList = s.jointActivities?.length ? s.jointActivities.map(({ activityId, ...pub }) => pub) : null;
+      const shownFloorItems = foldMap
+        ? sortedItems.filter(i => !i.chain.slice(1).some(p => foldMap.has(p.id)))
+        : sortedItems;
+      itemDefs = new Map(shownFloorItems.map(i => [i.itemRef, i.defId]));
+      const itemList = shownFloorItems.map(formatVisibleItem);
+
+      lists.destinations = destList;
+      if (actorList) lists.actors = actorList;
+      if (isV8) {
+        if (facList) lists.facilities = facList;
+        if (sightList) lists.sights = sightList;
+        if (invtList) lists.invitations = invtList;
+        if (jointList) lists.jointActivities = jointList;
+        lists.inventory = invList;
+      } else {
+        lists.inventory = invList;
+        if (facList) lists.facilities = facList;
+        if (sightList) lists.sights = sightList;
+        if (invtList) lists.invitations = invtList;
+        if (jointList) lists.jointActivities = jointList;
+      }
+      lists.items = itemList;
+    }
+
     const empty=()=>({items:[],inventory:[],destinations:[]});
     const pages=[empty()];
     let bytes=0;
@@ -486,32 +643,30 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       if(bytes+size>12288 || pages.at(-1)[group]?.length===countLimit) { pages.push(empty()); bytes=0; }
       (pages.at(-1)[group]??=[]).push(entry);bytes+=size;
     }
-    const binding=digest(lists);
+    const binding=digest(focus ? [focus, lists] : lists);
     const cursor=i=>pages.length>1?s.ref('page',binding,i):s.ref('area');
     const n=areaRef===undefined?0:pages.findIndex((_,i)=>cursor(i)===areaRef);
     if(n<0) return null;
-    const envFields = {};
-    if (s.env?.enabled) {
-      if (s.env.weather !== 'clear') envFields.weather = s.env.weather;
-      if (s.env.lightLevel === 'dim') envFields.lightLevel = s.env.lightLevel;
-      if (s.env.rainAudible) envFields.rainAudible = true;
-    }
-    const view={...(!s.lit && {visibility:'limited'}),...envFields,place:s.here,areaRef:cursor(n),...pages[n],
+    const view={...(!s.lit && {visibility:'limited'}),...envFields,...(focus && {focus}),place:s.here,areaRef:cursor(n),...pages[n],
       ...(pages.length>1 && {partial:true,pages:pages.map((p,i)=>({areaRef:cursor(i),summary:pageSummary(p,i,itemDefs)}))}),...(n+1<pages.length && {nextAreaRef:cursor(n+1)})};
     return { status:'observed',source:'world',scope:'local',observedAt,version:digest(view),...view };
   }
 
-  function observation(c,s,receiptId,view) {
+  function observation(c,s,receiptId,view,extra=null) {
     const inspected=view.kind==='item';
     const candidates=[...s.items,...s.inventory].filter(o=>o.name===view.name);
     const ambiguous=view.kind==='actor' ? !!view.ambiguous : inspected && candidates.length!==1;
-    const anchor=['local-v1',c.worldInstanceId,c.personaId,c.permissionVersion,c.sessionId??'',c.bindingVersion??0,
+    const baseAnchor=['local-v1',c.worldInstanceId,c.personaId,c.permissionVersion,c.sessionId??'',c.bindingVersion??0,
       s.actor.place,view.kind??'area',inspected && !ambiguous ? [view.name,candidates[0].id] : null];
+    const useExtended = !!(extra?.hasFocusOrContainer || view.focus || view.scope === 'container');
+    const anchor = useExtended
+      ? [...baseAnchor, view.scope ?? 'local', view.focus ?? null, extra?.containerId ?? null]
+      : baseAnchor;
     const scopeKey=createHmac('sha256',s.actor.ref_key).update(JSON.stringify(anchor)).digest('hex');
     const saved=db.prepare('INSERT INTO world_observations VALUES(?,?,?,?,?,?)')
       .run(receiptId,c.personaId,scopeKey,+ambiguous,+!!view.partial,view.observedAt);
     if(saved.changes!==1) throw Error('MISSING_OBSERVATION');
-    if (c.lifeV2 && view.status==='observed' && view.visibility!=='limited') {
+    if (c.lifeV2 && view.status==='observed' && view.visibility!=='limited' && Array.isArray(view.destinations)) {
       const shown=new Set(view.destinations.map(d=>d.destinationRef));
       plans?.observeRoute?.(c,{...s,destinations:s.destinations.filter(d=>shown.has(d.destinationRef))},receiptId);
     }
@@ -529,17 +684,80 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
   }
 
   function trustedContext(ctx) {
-    const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true || ctx.bionicMemory===true || ctx.ecologyV6===true || ctx.culinaryV7===true;
+    const hasPolicyFlag=ctx.lifeV2===true || ctx.lifeV3===true || ctx.bionicMemory===true || ctx.ecologyV6===true || ctx.culinaryV7===true || ctx.perceptionV8===true;
     const policy=hasPolicyFlag && currentPolicy(person?.(ctx.personaId));
-    const culinaryV7=policy ? policy.catalogVersion===culinaryCatalogVersion : (ctx.culinaryV7===true && !person);
-    const ecologyV6=policy ? ([ecologyCatalogVersion, culinaryCatalogVersion].includes(policy.catalogVersion)) : ((ctx.ecologyV6===true || culinaryV7) && !person);
-    const bionicMemory=policy ? ([bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion].includes(policy.catalogVersion)) : ((ctx.bionicMemory===true || ecologyV6) && !person);
-    const lifeV3=policy ? ([sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion].includes(policy.catalogVersion)) : ((ctx.lifeV3===true || bionicMemory) && !person);
+    const perceptionV8=policy ? policy.catalogVersion===perceptionCatalogVersion : (ctx.perceptionV8===true && !person);
+    const culinaryV7=policy ? ([culinaryCatalogVersion, perceptionCatalogVersion].includes(policy.catalogVersion)) : ((ctx.culinaryV7===true || perceptionV8) && !person);
+    const ecologyV6=policy ? ([ecologyCatalogVersion, culinaryCatalogVersion, perceptionCatalogVersion].includes(policy.catalogVersion)) : ((ctx.ecologyV6===true || culinaryV7) && !person);
+    const bionicMemory=policy ? ([bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion, perceptionCatalogVersion].includes(policy.catalogVersion)) : ((ctx.bionicMemory===true || ecologyV6) && !person);
+    const lifeV3=policy ? ([sceneCatalogVersion, chatCatalogVersion, bionicCatalogVersion, ecologyCatalogVersion, culinaryCatalogVersion, perceptionCatalogVersion].includes(policy.catalogVersion)) : ((ctx.lifeV3===true || bionicMemory) && !person);
     const lifeV2=policy ? (policy.catalogVersion===lifeCatalogVersion || lifeV3) : ((ctx.lifeV2===true && !person) || lifeV3);
     const privateLifeRecall=lifeV2 && ctx.privateLifeRecall===true && privateLetter?.(ctx)===true;
-    return Object.freeze({...ctx,lifeV2,lifeV3,bionicMemory,ecologyV6,culinaryV7,originalPlan:!!policy?.original,privateLifeRecall});
+    return Object.freeze({...ctx,lifeV2,lifeV3,bionicMemory,ecologyV6,culinaryV7,perceptionV8,originalPlan:!!policy?.original,privateLifeRecall});
   }
-  function context(ctx) {
+  function computeSceneChanges(c, s) {
+    if (!c.perceptionV8) return undefined;
+    if (!s.lit) {
+      lastVisibleByPersona.delete(c.personaId);
+      return [];
+    }
+    const prev = lastVisibleByPersona.get(c.personaId);
+    if (prev && prev.turnId === c.turnId) return prev.sceneChanges;
+    const curr = {
+      turnId: c.turnId,
+      placeId: s.actor.place,
+      permissionVersion: c.permissionVersion,
+      runtimeGeneration: c.runtimeGeneration,
+      lit: true,
+      actors: new Map((s.actors ?? []).map(a => [a.personaId, a.name])),
+      items: new Map(s.items.map(i => [i.id, { name: i.name, parentId: i.parentId ?? null, inside: i.info?.inside ?? null }])),
+      containers: new Map([
+        ...s.items.filter(i => i.shape === 'storage').map(i => [i.id, { name: i.name, opened: !!i.opened }]),
+        ...(s.facilities ?? []).filter(f => f.template === 'shelf').map(f => [f.id, { name: f.name, opened: !!f.opened }]),
+      ]),
+      lamps: new Map((s.facilities ?? []).filter(f => f.template === 'lamp').map(f => [f.id, { name: f.name, lit: f.stateObj?.lit !== false }])),
+      sceneChanges: [],
+    };
+    if (!prev || !prev.lit || prev.placeId !== curr.placeId || prev.permissionVersion !== curr.permissionVersion || prev.runtimeGeneration !== curr.runtimeGeneration) {
+      lastVisibleByPersona.set(c.personaId, curr);
+      return [];
+    }
+    const changes = [];
+    for (const [pid, name] of curr.actors) {
+      if (!prev.actors.has(pid)) changes.push(`同伴${name}来到了${s.actor.name}`);
+    }
+    for (const [pid, name] of prev.actors) {
+      if (!curr.actors.has(pid)) changes.push(`同伴${name}离开了${s.actor.name}`);
+    }
+    const toggledContainers = new Set();
+    for (const [cid, cInfo] of curr.containers) {
+      const pInfo = prev.containers.get(cid);
+      if (pInfo && pInfo.opened !== cInfo.opened) {
+        toggledContainers.add(cid);
+        changes.push(`${cInfo.name}${cInfo.opened ? '已打开' : '已关上'}`);
+      }
+    }
+    for (const [lid, lInfo] of curr.lamps) {
+      const pInfo = prev.lamps.get(lid);
+      if (pInfo && pInfo.lit !== lInfo.lit) {
+        changes.push(`${lInfo.name}${lInfo.lit ? '已开启' : '已关闭'}`);
+      }
+    }
+    for (const [iid, iInfo] of curr.items) {
+      if (!prev.items.has(iid) && !(iInfo.parentId && toggledContainers.has(iInfo.parentId))) {
+        changes.push(iInfo.inside ? `${iInfo.inside}里多了${iInfo.name}` : `这里多了${iInfo.name}`);
+      }
+    }
+    for (const [iid, pInfo] of prev.items) {
+      if (!curr.items.has(iid) && !(pInfo.parentId && toggledContainers.has(pInfo.parentId))) {
+        changes.push(pInfo.inside ? `${pInfo.inside}里的${pInfo.name}不在了` : `${pInfo.name}已不在原地`);
+      }
+    }
+    curr.sceneChanges = changes.slice(0, 3);
+    lastVisibleByPersona.set(c.personaId, curr);
+    return curr.sceneChanges;
+  }
+  function context(ctx, { trackChanges = true } = {}) {
     const c=trustedContext(ctx);
     return read(()=>{
       const unavailable=reason=>({scene:rejected(reason).visible,visibleUses:new Set()});
@@ -548,10 +766,16 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       const s=scene(c);
       if (!s || now()>=c.expiresAt) return unavailable('NOT_AVAILABLE');
       const visibleUses=new Set([...s.items,...s.inventory,...(s.facilities??[])].flatMap(o=>o.info?.uses??o.uses??[]));
-      return {scene:observe(s,clock()),visibleUses,plan:plans && {...plans.view(c,undefined,s,goals?.permits),...goals?.view(c)}};
+      const sceneChanges = (trackChanges && c.perceptionV8) ? computeSceneChanges(c, s) : undefined;
+      return {
+        scene: observe(s, clock()),
+        visibleUses,
+        plan: plans && {...plans.view(c,undefined,s,goals?.permits),...goals?.view(c)},
+        ...(sceneChanges !== undefined && { sceneChanges }),
+      };
     });
   }
-  const snapshot=ctx=>context(ctx).scene;
+  const snapshot=ctx=>context(ctx, { trackChanges: false }).scene;
 
   function resolveFocusTarget(s, targetRef) {
     if (!s.canFocus) return null;
@@ -566,10 +790,89 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     return null;
   }
 
+  function hasPriorTurnMutation(c) {
+    return !!db.prepare(`SELECT 1 FROM world_calls
+      WHERE json_extract(origin,'$.turnId')=? AND json_extract(origin,'$.personaId')=?
+        AND json_extract(origin,'$.name') IN ('put','take','open','close','use')
+        AND json_extract(response,'$.outcome') IN ('committed','accepted')
+      LIMIT 1`).get(c.turnId, c.personaId);
+  }
+
+  function isStaleVisibleRef(s, call) {
+    const c = s.viewer;
+    if (!c.perceptionV8 || !s.lit || !hasPriorTurnMutation(c)) return false;
+    const args = call.args ?? {};
+    const destRef = args.destinationRef;
+    const otherRefs = [args.targetRef, args.itemRef, args.containerRef, ...(Array.isArray(args.inputRefs) ? args.inputRefs : [])].filter(Boolean);
+    if (!destRef && !otherRefs.length) return false;
+    const who = c.personaId;
+    const isPermitted = row => !row.owner || row.owner === who || JSON.parse(row.users).includes(who);
+
+    for (const fac of s.facilities ?? []) {
+      if (!isPermitted(fac) || fac.busy) continue;
+      const minRev = Math.max(1, fac.revision - 12);
+      for (let rev = fac.revision - 1; rev >= minRev; rev--) {
+        const fRef = s.ref('facility', fac.id, rev);
+        if (destRef && fac.template === 'shelf' && fac.opened && s.ref('storage', fRef) === destRef) return true;
+        if (otherRefs.includes(fRef) || (fac.template === 'shelf' && fac.opened && otherRefs.includes(s.ref('storage', fRef)))) return true;
+      }
+    }
+    for (const item of [...s.items, ...s.inventory]) {
+      if (!isPermitted(item) || item.busy) continue;
+      const chain = item.chain ?? [item];
+      if (chain.length === 1) {
+        const minRev = Math.max(1, item.revision - 12);
+        for (let rev = item.revision - 1; rev >= minRev; rev--) {
+          const iRef = s.ref('entity', [[item.id, rev]], item.contentRevision ?? null);
+          if (destRef && item.shape === 'storage' && item.opened && s.ref('storage', iRef) === destRef) return true;
+          if (otherRefs.includes(iRef) || (item.shape === 'storage' && item.opened && otherRefs.includes(s.ref('storage', iRef)))) return true;
+        }
+      } else {
+        for (let idx = 0; idx < chain.length; idx++) {
+          const curRev = chain[idx].revision;
+          const minRev = Math.max(1, curRev - 12);
+          for (let rev = curRev - 1; rev >= minRev; rev--) {
+            const pairs = chain.map((p, k) => [p.id, k === idx ? rev : p.revision]);
+            const iRef = s.ref('entity', pairs, item.contentRevision ?? null);
+            if (destRef && item.shape === 'storage' && item.opened && s.ref('storage', iRef) === destRef) return true;
+            if (otherRefs.includes(iRef) || (item.shape === 'storage' && item.opened && otherRefs.includes(s.ref('storage', iRef)))) return true;
+          }
+        }
+        const r0 = chain[0].revision, r1 = chain[1].revision;
+        for (let rev0 = r0; rev0 >= Math.max(1, r0 - 4); rev0--) {
+          for (let rev1 = r1; rev1 >= Math.max(1, r1 - 4); rev1--) {
+            if (rev0 === r0 && rev1 === r1) continue;
+            const pairs = chain.map((p, k) => [p.id, k === 0 ? rev0 : k === 1 ? rev1 : p.revision]);
+            const iRef = s.ref('entity', pairs, item.contentRevision ?? null);
+            if (destRef && item.shape === 'storage' && item.opened && s.ref('storage', iRef) === destRef) return true;
+            if (otherRefs.includes(iRef) || (item.shape === 'storage' && item.opened && otherRefs.includes(s.ref('storage', iRef)))) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   function resolve(s, call) {
+    const out = resolveInner(s, call);
+    if (out === null && isStaleVisibleRef(s, call)) {
+      return {
+        rejected: 'NOT_AVAILABLE',
+        reasonHint: 'STALE_REF: 目标状态因本轮先前操作已更新，请使用最新回执中的引用或先 observe 后重试。',
+      };
+    }
+    return out;
+  }
+
+  function resolveInner(s, call) {
     const {name,args}=call;
     const c=s.viewer;
-    if (body?.sleeping(c) && name!=='controlActivity') return null;
+    if (body?.sleeping(c) && name!=='controlActivity') {
+      if (c.perceptionV8 && ['read','rest','sleep','focus'].includes(name)) {
+        return body.diagnose?.(c, { name, args: {} }) ?? { rejected: 'NOT_AVAILABLE', reasonHint: '当前正在进行「睡眠」，请先暂停或结束该活动。' };
+      }
+      return null;
+    }
     const handler=toolHandler(name);
     if(['take','put','use','eat','drink','open','close'].includes(name) &&
       s.sights?.some(x=>x.sightRef===(args.targetRef??args.itemRef))) return {rejected:'OUT_OF_REACH'};
@@ -611,6 +914,10 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         }
       }
       if (!body.check(c,internal)) {
+        if (c.perceptionV8) {
+          const diag = body.diagnose?.(c, internal);
+          if (diag) return diag;
+        }
         if (name === 'focus' && internal.args.target?.kind === 'facility') {
           const fac = s.facilities?.find(f => f.id === internal.args.target.id);
           if (fac && OCCUPIABLE_TEMPLATES.has(fac.template)) {
@@ -630,32 +937,148 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const heldItem = ref => s.inventory.find(i => i.itemRef === ref);
     const exit = ref => s.destinations.find(p => p.destinationRef === ref);
     switch (name) {
-      case 'observe': return observe(s,clock(),args.areaRef);
+      case 'observe': return observe(s, clock(), c.perceptionV8 ? args : args.areaRef);
       case 'inspect': {
         const ref = args.targetRef;
+        const hasBrowseArgs = args.category !== undefined || args.pageRef !== undefined;
         const item = floorItem(ref) || heldItem(ref);
-        if (item) return { kind: 'item', name: item.name, held: !!heldItem(ref), ...(item.info??body?.describe(c,item.id)) };
+        const fac = !item ? s.facilities?.find(f => f.facilityRef === ref) : null;
+        const inspectContainer = (cont, isFacility) => {
+          const who = c.personaId;
+          const permitted = !cont.owner || cont.owner === who || JSON.parse(cont.users).includes(who);
+          const isOpened = !!cont.opened;
+          const cap = cont.containerCapacity ?? cont.capacity ?? 0;
+          if (!s.lit || !isOpened || !permitted || cont.busy) {
+            if (hasBrowseArgs) return null;
+            if (isFacility) {
+              return {
+                kind: 'facility', name: cont.name, template: cont.template, opened: false,
+                capacity: cap, occupied: cont.occupied, affordances: cont.affordances,
+              };
+            }
+            return {
+              kind: 'item', name: cont.name, held: !!heldItem(ref), opened: false,
+              capacity: cap, ...(cont.info ?? body?.describe(c, cont.id)),
+            };
+          }
+          if (!c.perceptionV8) {
+            if (isFacility) {
+              return {
+                kind: 'facility', name: cont.name, template: cont.template, capacity: cont.capacity, occupied: cont.occupied, affordances: cont.affordances,
+                ...(cont.destinationRef && { destinationRef: cont.destinationRef }),
+                ...(cont.uses?.length && { uses: cont.uses }), ...(cont.affordance && { affordance: cont.affordance, affordanceRef: cont.affordanceRef }),
+                ...(cont.affordanceOptions?.length && { affordanceOptions: cont.affordanceOptions }),
+                ...(cont.notes?.length && { notes: cont.notes }),
+                ...(cont.surface && { surface: cont.surface }),
+              };
+            }
+            return { kind: 'item', name: cont.name, held: !!heldItem(ref), ...(cont.info ?? body?.describe(c, cont.id)) };
+          }
+          const insideAll = s.items.filter(x => x.parentId === cont.id).sort((a, b) => {
+            const ta = salienceTierOf(a.defId);
+            const tb = salienceTierOf(b.defId);
+            if (ta !== tb) return ta - tb;
+            if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+            if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+            return 0;
+          });
+          const catCounts = new Map();
+          for (const x of insideAll) {
+            const cat = visualCategoryOf(x.defId, x.facTemplate);
+            catCounts.set(cat, (catCounts.get(cat) ?? 0) + 1);
+          }
+          const categories = [...catCounts.entries()]
+            .sort((a, b) => (b[1] - a[1]) || (CONTAINER_CATEGORY_VALUES.indexOf(a[0]) - CONTAINER_CATEGORY_VALUES.indexOf(b[0])))
+            .map(([category, count]) => ({ category, label: VISUAL_CATEGORY_LABELS[category] ?? category, count }));
+          const filtered = args.category
+            ? insideAll.filter(x => visualCategoryOf(x.defId, x.facTemplate) === args.category)
+            : insideAll;
+          const chunks = [];
+          for (let i = 0; i < filtered.length; i += INSPECT_CONTAINER_PAGE_SIZE) {
+            chunks.push(filtered.slice(i, i + INSPECT_CONTAINER_PAGE_SIZE));
+          }
+          if (!chunks.length) chunks.push([]);
+          const catKey = args.category ?? 'all';
+          const pageCursor = idx => s.ref('inspect-page', cont.id, cont.revision, catKey, idx);
+          const pageIdx = args.pageRef === undefined ? 0 : chunks.findIndex((_, idx) => pageCursor(idx) === args.pageRef);
+          if (pageIdx < 0) return null;
+          const pageItems = chunks[pageIdx].map(x => ({
+            name: x.name,
+            itemRef: x.itemRef,
+            category: visualCategoryOf(x.defId, x.facTemplate),
+            ...(x.info ?? body?.describe(c, x.id)),
+          }));
+          if (isFacility) {
+            return {
+              kind: 'facility', name: cont.name, template: cont.template, opened: true,
+              capacity: cap, occupied: insideAll.length, totalItems: insideAll.length,
+              ...(args.category && { category: args.category, filteredItems: filtered.length }),
+              categories, items: pageItems,
+              pageRef: pageCursor(pageIdx),
+              ...(pageIdx + 1 < chunks.length && { nextPageRef: pageCursor(pageIdx + 1) }),
+              totalPages: chunks.length,
+              affordances: cont.affordances,
+              ...(cont.destinationRef && { destinationRef: cont.destinationRef }),
+              ...(cont.uses?.length && { uses: cont.uses }),
+              ...(cont.affordance && { affordance: cont.affordance, affordanceRef: cont.affordanceRef }),
+              ...(cont.affordanceOptions?.length && { affordanceOptions: cont.affordanceOptions }),
+              ...(cont.notes?.length && { notes: cont.notes }),
+              ...(cont.surface && { surface: cont.surface }),
+            };
+          }
+          return {
+            kind: 'item', name: cont.name, held: !!heldItem(ref), opened: true,
+            capacity: cap, occupied: insideAll.length, totalItems: insideAll.length,
+            ...(args.category && { category: args.category, filteredItems: filtered.length }),
+            categories, items: pageItems,
+            pageRef: pageCursor(pageIdx),
+            ...(pageIdx + 1 < chunks.length && { nextPageRef: pageCursor(pageIdx + 1) }),
+            totalPages: chunks.length,
+            ...(cont.info ?? body?.describe(c, cont.id)),
+          };
+        };
+        if (item) {
+          if (item.shape === 'storage') return inspectContainer(item, false);
+          if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
+          return { kind: 'item', name: item.name, held: !!heldItem(ref), ...(item.info??body?.describe(c,item.id)) };
+        }
+        if (fac) {
+          if (fac.template === 'shelf') return inspectContainer(fac, true);
+          if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
+          return { kind: 'facility', name: fac.name, template: fac.template, capacity: fac.capacity, occupied: fac.occupied, affordances: fac.affordances,
+            ...(fac.destinationRef && { destinationRef: fac.destinationRef }),
+            ...(fac.uses?.length && { uses: fac.uses }), ...(fac.affordance && { affordance: fac.affordance, affordanceRef: fac.affordanceRef }),
+            ...(fac.affordanceOptions?.length && { affordanceOptions: fac.affordanceOptions }),
+            ...(fac.occupants?.length && { occupants: fac.occupants }),
+            ...(fac.stateObj && Object.keys(fac.stateObj).length && { state: fac.stateObj }),
+            ...(fac.hydrated !== undefined && { hydrated: fac.hydrated, waterUnits: fac.waterUnits }),
+            ...(fac.stage && { stage: fac.stage }),
+            ...(fac.moisture !== undefined && { moisture: fac.moisture }),
+            ...(fac.notes?.length && { notes: fac.notes }),
+            ...(fac.bulletins !== undefined && { bulletins: fac.bulletins }),
+            ...(fac.surface && { surface: fac.surface }) };
+        }
         const sight = s.sights?.find(x => x.sightRef === ref);
-        if (sight) return { kind: 'sight', name: sight.name, focusable: sight.focusable, sound: sight.sound, ...(sight.via && { via: sight.via }) };
-        const fac = s.facilities?.find(f => f.facilityRef === ref);
-        if (fac) return { kind: 'facility', name: fac.name, template: fac.template, capacity: fac.capacity, occupied: fac.occupied, affordances: fac.affordances,
-          ...(fac.destinationRef && { destinationRef: fac.destinationRef }),
-          ...(fac.uses?.length && { uses: fac.uses }), ...(fac.affordance && { affordance: fac.affordance, affordanceRef: fac.affordanceRef }),
-          ...(fac.affordanceOptions?.length && { affordanceOptions: fac.affordanceOptions }),
-          ...(fac.occupants?.length && { occupants: fac.occupants }),
-          ...(fac.stateObj && Object.keys(fac.stateObj).length && { state: fac.stateObj }),
-          ...(fac.hydrated !== undefined && { hydrated: fac.hydrated, waterUnits: fac.waterUnits }),
-          ...(fac.stage && { stage: fac.stage }),
-          ...(fac.moisture !== undefined && { moisture: fac.moisture }),
-          ...(fac.notes?.length && { notes: fac.notes }),
-          ...(fac.bulletins !== undefined && { bulletins: fac.bulletins }),
-          ...(fac.surface && { surface: fac.surface }) };
+        if (sight) {
+          if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
+          return { kind: 'sight', name: sight.name, focusable: sight.focusable, sound: sight.sound, ...(sight.via && { via: sight.via }) };
+        }
         const place = ref === s.here.destinationRef ? s : exit(ref);
-        if (place) return { kind:'place', name:place.name };
+        if (place) {
+          if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
+          return { kind:'place', name:place.name };
+        }
         const local=observe(s,clock());
-        if (ref===local.areaRef || local.pages?.some(p=>p.areaRef===ref)) return {kind:'place',name:s.here.name};
+        if (ref===local.areaRef || local.pages?.some(p=>p.areaRef===ref)) {
+          if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
+          return {kind:'place',name:s.here.name};
+        }
         const peer = s.actors?.find(a => a.actorRef === ref);
-        return peer && { kind:'actor', place:s.here.name, ...appearance(peer) };
+        if (peer) {
+          if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
+          return { kind:'actor', place:s.here.name, ...appearance(peer) };
+        }
+        return null;
       }
       case 'move': return exit(args.destinationRef);
       case 'take': return !s.handFull && floorItem(args.itemRef);
@@ -692,6 +1115,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     let change;
     if (!moving) throw new Error('INVALID_OPERATION');
     body?.beforeMove?.(c.personaId,clock());
+    lastVisibleByPersona.delete(c.personaId);
     change = db.prepare(`UPDATE world_actors SET place=?,revision=revision+1
       WHERE id=? AND place=? AND revision=? AND EXISTS(SELECT 1 FROM world_edges WHERE src=? AND dst=?)`)
       .run(target.id, c.personaId, actor.place, beforeRevision, actor.place, target.id);
@@ -732,7 +1156,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     let visible, effect, domain;
     const customRejected = !!target?.rejected && toolHandler(name) !== 'social' && c.subjectKind !== 'world_agent';
     const slots=(!target || customRejected) ? 0 : (name==='changePlan' && call.args.operation!=='cancel' && (target?.goal?.kind==='route' || (target?.itemId && JSON.parse(target.goal).kind==='route'))?2:stages(call));
-    if (!target || customRejected) visible = rejected(target?.rejected ?? (name==='changePlan' && call.args.planRef!==plans?.view(c).planRef ? 'STALE_VERSION' : 'NOT_AVAILABLE')).visible;
+    if (!target || customRejected) visible = rejected(target?.rejected ?? (name==='changePlan' && call.args.planRef!==plans?.view(c).planRef ? 'STALE_VERSION' : 'NOT_AVAILABLE'), target?.reasonHint).visible;
     else if (slots && !fits(rootEventId,turnId,slots)) visible=rejected('STAGE_LIMIT').visible;
     else if (c.subjectKind === 'world_agent') {
       domain = worldAgent.apply(c, call, target, receiptId, key, payload);
@@ -813,7 +1237,12 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     }
     if(db.prepare('INSERT INTO world_calls VALUES(?,?,?,?,?,?)')
       .run(key, scope(c), payload, receiptId, JSON.stringify(origin), JSON.stringify(response)).changes!==1) throw Error('MISSING_RECEIPT');
-    if (['observed','inspected'].includes(visible.status)) observation(c,s,receiptId,visible);
+    if (['observed','inspected'].includes(visible.status)) {
+      const obsExtra = name === 'observe' && (call.args?.focus || call.args?.containerRef)
+        ? { hasFocusOrContainer: true, containerId: call.args.containerRef ? resolveContainerTarget(s, call.args.containerRef)?.id ?? null : null }
+        : null;
+      observation(c, s, receiptId, visible, obsExtra);
+    }
     if (slots && ['accepted','committed','scheduled'].includes(visible.status)) {
       db.prepare('INSERT INTO world_stage_grants VALUES(?,?,?,1,?,3)').run(receiptId,rootEventId,turnId,slots);
     }
@@ -847,14 +1276,15 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         }
       }
     }
-    const v7=subjectKind==='persona' && c.culinaryV7;
-    const v6=subjectKind==='persona' && (c.ecologyV6 || c.culinaryV7);
+    const v8=subjectKind==='persona' && c.perceptionV8;
+    const v7=subjectKind==='persona' && (c.culinaryV7 || v8);
+    const v6=subjectKind==='persona' && (c.ecologyV6 || v7);
     const v5=subjectKind==='persona' && c.bionicMemory;
     const v3=subjectKind==='persona' && c.lifeV3;
     const v2=subjectKind==='persona' && c.lifeV2;
-    const call = parseCall(raw, subjectKind, v2, v3, v5, v6, v7);
+    const call = parseCall(raw, subjectKind, v2, v3, v5, v6, v7, v8);
     if (!call || (c.originalPlan && call.name==='viewPlan' && call.args.pageRef)) {
-      const knownDef = v7 ? lifeV7Definition(raw?.name) : v6 ? lifeV6Definition(raw?.name) : v5 ? lifeV5Definition(raw?.name) : toolDefinition(raw?.name, subjectKind);
+      const knownDef = v8 ? lifeV8Definition(raw?.name) : v7 ? lifeV7Definition(raw?.name) : v6 ? lifeV6Definition(raw?.name) : v5 ? lifeV5Definition(raw?.name) : toolDefinition(raw?.name, subjectKind);
       return rejected(text(raw?.name) && !knownDef
         ? 'CAPABILITY_UNAVAILABLE' : 'INVALID_ARGUMENT');
     }
@@ -877,7 +1307,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (first.result) return first.result;
     if (first.target && !first.target.rejected) beforeCommit?.();
     return write(() => {
-      if (!parseCall(call, subjectKind, v2, v3, v5, v6, v7)) return rejected('INVALID_ARGUMENT');
+      if (!parseCall(call, subjectKind, v2, v3, v5, v6, v7, v8)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();

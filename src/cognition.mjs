@@ -805,7 +805,7 @@ export function coarseWhenLabel(occurredAtSec, refSec) {
   return `${Math.floor(diff / 86400)}天前`;
 }
 
-export function summarizeMemoryWhat(frag) {
+function baseSummarizeMemoryWhat(frag) {
   const d = frag?.description ?? {};
   switch (frag?.source) {
     case 'message.received':
@@ -843,7 +843,8 @@ export function summarizeMemoryWhat(frag) {
       const prog = (d.progress !== undefined && d.total !== undefined) ? ` ${d.progress}/${d.total}` : '';
       const reason = d.reasonCode ? `(${d.reasonCode})` : '';
       const pageText = (d.action === 'read' && typeof d.text === 'string' && d.text.trim()) ? `：${d.text.trim()}` : '';
-      return `${d.action ?? '活动'}${stageLabel}${targetName ? `（${targetName}）` : ''}${prog}${reason}${pageText}`;
+      const hint = typeof d.reasonHint === 'string' && d.reasonHint.trim() ? `：${d.reasonHint.trim()}` : '';
+      return `${d.action ?? '活动'}${stageLabel}${targetName ? `（${targetName}）` : ''}${prog}${reason}${pageText}${hint}`;
     }
     case 'item.consumed':
       return `${d.action === 'drink' ? '饮用' : '食用'}了${d.item ?? '食物'}${d.portions && d.portions > 1 ? `×${d.portions}` : ''}`;
@@ -884,10 +885,25 @@ export function summarizeMemoryWhat(frag) {
     case 'town_notes':
       return `[${d.kind ?? '笔记'}] ${d.title ? `${d.title}：` : ''}${d.text ?? ''}`;
     default: {
+      if (d.status === 'rejected') {
+        const tool = d.toolName ?? d.action ?? '操作';
+        const target = d.targetName ?? d.name ?? d.item ?? d.destination ?? d.target ?? '';
+        const rk = (typeof d.reasonHint === 'string' && d.reasonHint.startsWith('STALE_REF')) ? 'STALE_REF' : (d.reasonCode ?? 'REJECTED');
+        return `${tool}${target ? ` ${target}` : ''}被拒(${rk})${d.reasonHint ? `：${d.reasonHint}` : ''}`;
+      }
       if (typeof d.text === 'string' && d.text.trim()) return d.text.trim();
       return JSON.stringify(d);
     }
   }
+}
+
+export function summarizeMemoryWhat(frag) {
+  const d = frag?.description ?? {};
+  const base = baseSummarizeMemoryWhat(frag);
+  if (typeof d.foldedFailureSummary === 'string' && d.foldedFailureSummary) {
+    return `${d.foldedFailureSummary}；最新：${base}`;
+  }
+  return base;
 }
 
 export function compactCognitionForPrompt(item) {
@@ -1046,8 +1062,68 @@ export function foldWorkingMemoryCandidates(wmCandidates) {
   }
   flushMoves();
 
+  // Rule 4: Fold consecutive identical failure observations (toolName, targetName, reasonCode) >= 2
+  const failureInfoOf = h => {
+    const frag = h?.fragment;
+    const d = frag?.description;
+    if (!d || typeof d !== 'object') return null;
+    const isRejected = d.status === 'rejected' || (typeof d.reasonCode === 'string' && d.reasonCode && d.reasonCode !== 'REQUESTED');
+    if (!isRejected) return null;
+    const toolName = d.toolName ?? d.action ?? (frag.source && !frag.source.startsWith('activity.') ? frag.source : '');
+    if (!toolName) return null;
+    const targetName = d.targetName ?? d.name ?? d.item ?? d.destination ?? d.target ?? d.topic ?? '';
+    const reasonKey = (typeof d.reasonHint === 'string' && d.reasonHint.startsWith('STALE_REF')) ? 'STALE_REF' : (d.reasonCode ?? 'REJECTED');
+    return { key: `${toolName}\0${targetName}\0${reasonKey}`, toolName, targetName, reasonKey };
+  };
+  const afterFailureFold = [];
+  let failRun = [];
+  let failMeta = null;
+  const flushFailures = () => {
+    if (!failRun.length) return;
+    if (failRun.length === 1) {
+      afterFailureFold.push(failRun[0]);
+    } else {
+      const priorCount = failRun.length - 1;
+      const last = failRun.at(-1);
+      const lastD = last.fragment?.description ?? {};
+      const summary = `先前已连续尝试 ${failMeta.toolName}${failMeta.targetName ? ` ${failMeta.targetName}` : ''} 被拒 ${priorCount} 次(${failMeta.reasonKey})`;
+      afterFailureFold.push({
+        ...last,
+        fragment: {
+          ...last.fragment,
+          description: {
+            ...lastD,
+            foldedFailureCount: priorCount,
+            foldedFailureSummary: summary,
+          },
+        },
+      });
+    }
+    failRun = [];
+    failMeta = null;
+  };
+  for (const h of afterMoveFold) {
+    const info = failureInfoOf(h);
+    if (info) {
+      if (!failRun.length) {
+        failRun.push(h);
+        failMeta = info;
+      } else if (info.key === failMeta.key) {
+        failRun.push(h);
+      } else {
+        flushFailures();
+        failRun.push(h);
+        failMeta = info;
+      }
+    } else {
+      flushFailures();
+      afterFailureFold.push(h);
+    }
+  }
+  flushFailures();
+
   // Sort newest-first before Rule 3 priority trimming
-  const desc = [...afterMoveFold].sort((a, b) =>
+  const desc = [...afterFailureFold].sort((a, b) =>
     ((b.fragment?.occurredAt ?? 0) - (a.fragment?.occurredAt ?? 0)) ||
     ((b.fragment?.version ?? 0) - (a.fragment?.version ?? 0))
   );

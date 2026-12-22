@@ -7,12 +7,14 @@ import {
   lifeV5Definition,
   lifeV6Definition,
   lifeV7Definition,
+  lifeV8Definition,
   validArgs,
   validV2,
   validV3,
   validV5,
   validV6,
   validV7,
+  validV8,
 } from '../src/life-tools.mjs';
 
 test('14-M4-A: lifeV7Definition extends use to 0..5 inputRefs and delegates all other tools', () => {
@@ -100,4 +102,69 @@ test('14-M4-A: validV7 accepts 0..5 inputRefs, rejects 6+, validates text, and p
   assert.equal(validV5('use', { ...base, text: 'nope' }), false);
   assert.equal(validV6('use', { ...base, inputRefs: ['i1', 'i2', 'i3'] }), true);
   assert.equal(validV6('use', { ...base, inputRefs: ['i1', 'i2', 'i3', 'i4'] }), false);
+});
+
+test('15-M1: lifeV8Definition extends observe, inspect, and put guidance while preserving v1..v7', () => {
+  const focusValues = [
+    'all', 'people', 'exits', 'facilities', 'sights',
+    'books', 'food_and_drink', 'ingredients', 'vessels_and_tools', 'plants_and_decor',
+  ];
+  const catValues = ['books', 'food_and_drink', 'ingredients', 'vessels_and_tools', 'plants_and_decor'];
+
+  const obsV8 = lifeV8Definition('observe');
+  assert.equal(obsV8.name, 'observe');
+  assert.deepEqual(obsV8.parameters.required, []);
+  assert.equal(obsV8.parameters.additionalProperties, false);
+  assert.deepEqual(obsV8.parameters.properties.focus.enum, focusValues);
+  assert.ok(obsV8.parameters.properties.areaRef);
+  assert.ok(obsV8.parameters.properties.containerRef);
+
+  const insV8 = lifeV8Definition('inspect');
+  assert.equal(insV8.name, 'inspect');
+  assert.deepEqual(insV8.parameters.required, ['targetRef']);
+  assert.equal(insV8.parameters.additionalProperties, false);
+  assert.deepEqual(insV8.parameters.properties.category.enum, catValues);
+  assert.ok(insV8.parameters.properties.pageRef);
+
+  const putV8 = lifeV8Definition('put');
+  assert.equal(putV8.name, 'put');
+  assert.match(putV8.description, /destinationRef/);
+  assert.match(putV8.description, /并行调用多次 put/);
+  assert.deepEqual(putV8.parameters, lifeV7Definition('put').parameters);
+
+  for (const name of ['use', 'move', 'focus', 'remember', 'recall', 'rememberIntent', 'viewPlan']) {
+    assert.deepEqual(lifeV8Definition(name), lifeV7Definition(name));
+  }
+  assert.deepEqual(lifeV8Definition('proposeEvent', 'world_agent'), toolDefinition('proposeEvent', 'world_agent'));
+
+  // v7 observe/inspect stay unchanged
+  assert.deepEqual(Object.keys(lifeV7Definition('observe').parameters.properties), ['areaRef']);
+  assert.deepEqual(Object.keys(lifeV7Definition('inspect').parameters.properties), ['targetRef']);
+  assert.equal(lifeV7Definition('put').description.includes('并行调用多次 put'), false);
+});
+
+test('15-M1: validV8 enforces coarse enums on observe/inspect, rejects free-text keywords, and preserves v7', () => {
+  assert.equal(validV8('observe', {}), true);
+  assert.equal(validV8('observe', { areaRef: 'a1' }), true);
+  assert.equal(validV8('observe', { focus: 'ingredients' }), true);
+  assert.equal(validV8('observe', { containerRef: 'c1' }), true);
+  assert.equal(validV8('observe', { areaRef: 'a1', focus: 'books', containerRef: 'c1' }), true);
+  assert.equal(validV8('observe', { focus: '草莓' }), false);
+  assert.equal(validV8('observe', { query: '草莓' }), false);
+  assert.equal(validV8('observe', { containerRef: 'bad ref' }), false);
+
+  assert.equal(validV8('inspect', { targetRef: 't1' }), true);
+  assert.equal(validV8('inspect', { targetRef: 't1', category: 'food_and_drink', pageRef: 'p1' }), true);
+  assert.equal(validV8('inspect', { category: 'books' }), false);
+  assert.equal(validV8('inspect', { targetRef: 't1', category: 'all' }), false);
+  assert.equal(validV8('inspect', { targetRef: 't1', category: '草莓' }), false);
+  assert.equal(validV8('inspect', { targetRef: 't1', extra: 1 }), false);
+
+  assert.equal(validV8('put', { itemRef: 'i1', destinationRef: 'd1' }), true);
+  assert.equal(validV8('use', { targetRef: 't1', affordanceRef: 'a1', inputRefs: ['i1', 'i2', 'i3', 'i4', 'i5'] }), true);
+  assert.equal(validV8('use', { targetRef: 't1', affordanceRef: 'a1', inputRefs: ['i1', 'i2', 'i3', 'i4', 'i5', 'i6'] }), false);
+
+  // v7 still rejects focus/category
+  assert.equal(validV7('observe', { focus: 'ingredients' }), false);
+  assert.equal(validV7('inspect', { targetRef: 't1', category: 'books' }), false);
 });

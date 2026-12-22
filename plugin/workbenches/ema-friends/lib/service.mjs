@@ -4,7 +4,7 @@ import {characterCards} from './cards.mjs';
 import {avatar} from './engine/town-identity.mjs';
 import {generatePenguin,listPenguinModels} from './engine/penguin.mjs';
 import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
-import {culinaryCatalogVersion} from './engine/tool-catalog.mjs';
+import {perceptionCatalogVersion} from './engine/tool-catalog.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
 import {hostConnections} from './engine/town-connections.mjs';
@@ -68,19 +68,19 @@ async function start(sdk,qqAccess,signal) {
       const now=Date.now();
       if (Number.isSafeInteger(expires) && expires>now && expires<=now+300000 && /^[a-f0-9]{64}$/.test(approval)) return {approval,cutover};
     }
-    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058'),chat=approved('seaside-r11-chat'),memory=approved('seaside-r12-memory'),living=approved('seaside-r13-living'),entities=approved('seaside-r13-entities'),ecology=approved('seaside-r13-ecology'),craft=approved('seaside-r13-craft'),culinary=approved('seaside-r14-culinary'),memoryDedupe=approved('seaside-r14-memory-dedupe');
+    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058'),chat=approved('seaside-r11-chat'),memory=approved('seaside-r12-memory'),living=approved('seaside-r13-living'),entities=approved('seaside-r13-entities'),ecology=approved('seaside-r13-ecology'),craft=approved('seaside-r13-craft'),culinary=approved('seaside-r14-culinary'),memoryDedupe=approved('seaside-r14-memory-dedupe'),perception=approved('seaside-r15-perception');
     if ([upgrade,exact,online].filter(Boolean).length>1 || (online && !Number.isSafeInteger(online.cutover))) throw Error('INVALID_UPGRADE');
-    const config={...archive,bodyRule:2,catalogVersion:culinaryCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
+    const config={...archive,bodyRule:2,catalogVersion:perceptionCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
       cards:characterCards(sdk,avatar,root),models,refreshModels,connections,companion:{plugin,access},
       adapters:{bilibili:companionBilibili({folder,worldInstanceId,connections})},
       generate:request=>generatePenguin({...options,...request})};
     try {
-      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover,chatApproval:chat?.approval,memoryApproval:memory?.approval,livingApproval:living?.approval,entitiesApproval:entities?.approval,ecologyApproval:ecology?.approval,craftApproval:craft?.approval,culinaryApproval:culinary?.approval,memoryDedupeApproval:memoryDedupe?.approval});
+      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover,chatApproval:chat?.approval,memoryApproval:memory?.approval,livingApproval:living?.approval,entitiesApproval:entities?.approval,ecologyApproval:ecology?.approval,craftApproval:craft?.approval,culinaryApproval:culinary?.approval,memoryDedupeApproval:memoryDedupe?.approval,perceptionApproval:perception?.approval});
     } catch (error) {
       // A natural turn may have started during live handoff. Never refresh the
       // approval on its behalf. Reopen unchanged only for a stale/idle fence.
-      if (!(online || chat || memory || living || entities || ecology || craft || culinary || memoryDedupe) || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
-      console.warn(memoryDedupe ? 'R14 memory dedupe upgrade not applied: new operator review required' : culinary ? 'R14 culinary upgrade not applied: new operator review required' : craft ? 'R13 craft upgrade not applied: new operator review required' : ecology ? 'R13 ecology upgrade not applied: new operator review required' : entities ? 'R13 entities upgrade not applied: new operator review required' : living ? 'R13 living upgrade not applied: new operator review required' : memory ? 'R12 memory upgrade not applied: new operator review required' : chat ? 'R11 chat upgrade not applied: new operator review required' : 'M2/M3 not applied: new operator review required');
+      if (!(online || chat || memory || living || entities || ecology || craft || culinary || memoryDedupe || perception) || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
+      console.warn(perception ? 'R15 perception upgrade not applied: new operator review required' : memoryDedupe ? 'R14 memory dedupe upgrade not applied: new operator review required' : culinary ? 'R14 culinary upgrade not applied: new operator review required' : craft ? 'R13 craft upgrade not applied: new operator review required' : ecology ? 'R13 ecology upgrade not applied: new operator review required' : entities ? 'R13 entities upgrade not applied: new operator review required' : living ? 'R13 living upgrade not applied: new operator review required' : memory ? 'R12 memory upgrade not applied: new operator review required' : chat ? 'R11 chat upgrade not applied: new operator review required' : 'M2/M3 not applied: new operator review required');
       api=openTown(config);
     }
     qq.attach(api);

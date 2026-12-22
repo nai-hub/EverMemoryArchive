@@ -8,9 +8,12 @@
 
 唯一产品与架构基准：[EMA 正式版设计哲学与架构原则](../design/设计哲学与架构原则.md)。开发命令见[正式版入口](../design/README.md)。旧阶段记录已归档，不代表当前实施许可或上线结论。
 
-## 第十五阶段规划待审（人类行为仿真与跨轮连贯性演进） · 2026-12-22
+## 第十五阶段进展（`15-M1` 已完成研发与 QA 验收 · 暂不上线，待 `15-M2`/`15-M3` 齐备后统一上线） · 2026-12-22
 
-- **规划已起草待审核（规划期只读，未修改代码 · 重整为 3 个独立发版版本）**：[第十五阶段开发计划](rebuild/15-人类行为仿真演进开发计划.md) · [第十五阶段开发指南](rebuild/15-人类行为仿真演进开发指南.md)——① **`15-M1`（视野感知 Layer 2、低摩擦具身操作与对话回复保护）**：合并原未实施的 `14-M5`、具身防踩改造与对话保护（自适应容器折叠、`observe(focus/containerRef)`、`inspect` 目录、Page 0 设施置顶、`sceneChanges`、`put/take` 自刷新、`STALE_REF`/轻让位/失败折叠、`isBusy` 解耦与 `finalOnly` 对话保护、`ema-tools/8`）；② **`15-M2`（睡眠记忆巩固升级：存量语义去重、记忆再平衡与关联织网）**：复用每次真实入睡至多 1 次 `I04` 预算，落地同隐私域存量认知语义归并（`superseded` 保溯源）、`stabilityDays` 回放强化与过期流水账 `fact` 修剪、`sleep_theme` 关联边织网；③ **`15-M3`（跨轮行为连贯、多跳赶路与拟人生活质感）**：Tier 2 多跳个人路径与 90s 短续接、矛盾旧 `fact` 时序降权、轻量共处与 `socialClosingSoon`、`moodResidue` 余韵、动态节律与 `CONCEPT_SYNSETS` 概念同义簇检索（放弃重依赖 Embedding）。
+- **规划基准与统一文档**：[第十五阶段开发计划](rebuild/15-人类行为仿真演进开发计划.md) · [第十五阶段开发指南](rebuild/15-人类行为仿真演进开发指南.md)
+- **`15-M1`（已完成研发与 `ema_qa` Round 2 独立验收 `PASS`，未上线 · 现网保持 `0.6.7`）**：完成视野感知 Layer 2（`<=4` 直展 / `>=5` `contentsSummary`、`observe(focus/containerRef)`、`inspect` 容器目录分页、Page 0 设施优先于长背包、`sceneChanges <= 3`、`put/take` 刷新 `destinationRef` 与 `rememberPage` 同步、`ema-tools/8` 与 `seaside-r15-perception` 显式升级）、低摩擦具身（`STALE_REF`/`ALREADY_IN_ACTIVITY`/`ALREADY_FINISHED`、`YIELDABLE_ACTIVITIES` 轻让位、`focus` 到期防 `INVALID_BODY_BOUNDARY`、连续失败折叠、同室 `say` 引导）与对话回复保护（`isHardBusy`、`town.mjs` 轻活动不误清焦点、`finalOnly` 保留 `[sendChat, declineReply]` 与目标房间已读/焦点兜底、同轮草稿提示）。`pnpm test`（**960/960**）、`pnpm test:sdk`、`pnpm build:friends`（`dist/ema-friends-CY6xab`）、`pnpm test:town:browser`（`1366px`/`390px`）、`node scripts/rehearse-friends.mjs`（含 `0.6.7 online --perception · ema-tools/7 → 8`）与 `pnpm docs:governance`（72 份）全通过（`P0=0, P1=0, P2=0`）。
+- **`15-M2`（待启动研发）**：睡眠记忆巩固升级（同隐私域存量认知语义归并 `merges`、`stabilityDays` 回放强化与过期流水账 `fact` 修剪、`sleep_theme` 关联织网）。
+- **`15-M3`（待启动研发）**：跨轮行为连贯、Tier 2 多跳个人路线与 90s 短续接、矛盾旧 `fact` 时序降权、轻量共处与 `socialClosingSoon`、`moodResidue` 余韵、动态节律与 `CONCEPT_SYNSETS` 概念同义簇检索。
 
 ## 问题修补与第十四阶段交付收尾（`0.6.6` 热修补已上线 · 原 `14-M5` 已并入第十五阶段 `15-M1`） · 2026-12-22
 

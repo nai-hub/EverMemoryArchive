@@ -298,3 +298,41 @@ export function validV7(name, args) {
   }
   return validV5(name, args);
 }
+
+// ema-tools/8: perception Layer 2 (coarse visual focus, open container browsing, serial put guidance).
+const visualFocusEnum = action(
+  "all", "people", "exits", "facilities", "sights",
+  "books", "food_and_drink", "ingredients", "vessels_and_tools", "plants_and_decor"
+);
+const containerCategoryEnum = action(
+  "books", "food_and_drink", "ingredients", "vessels_and_tools", "plants_and_decor"
+);
+const v8Extended = new Map([
+  ["observe", object({
+    areaRef: ref,
+    focus: visualFocusEnum,
+    containerRef: ref,
+  }, [])],
+  ["inspect", object({
+    targetRef: ref,
+    category: containerCategoryEnum,
+    pageRef: ref,
+  }, ["targetRef"])],
+  ["put", object({...extended.get("put").properties}, extended.get("put").required)],
+]);
+const v8Help = {
+  observe: `${explanations.observe} Optional focus narrows visible items/sections by coarse visual category (no free-text keywords); optional containerRef inspects inside one currently open, reachable container.`,
+  inspect: "Local inspect; only current visible references. For an already-open container, optional category filters by coarse visual category and optional pageRef browses pages.",
+  put: `${extendedHelp.put} 连续往同一容器/书架放入多件物品时，请勿在单轮并行调用多次 put；每次放入成功后请使用回执返回的新 destinationRef 再放下一件。`,
+};
+export function lifeV8Definition(name, subject = "persona") {
+  if (kindOf(subject) !== "persona") return toolDefinition(name, subject);
+  if (v8Extended.has(name)) return {name, description: v8Help[name], parameters: structuredClone(v8Extended.get(name))};
+  return lifeV7Definition(name);
+}
+export function validV8(name, args, subject = "persona") {
+  if (kindOf(subject) !== "persona") return validArgs(name, args, subject);
+  if (name === "observe") return conforms(args, v8Extended.get("observe"));
+  if (name === "inspect") return conforms(args, v8Extended.get("inspect"));
+  return validV7(name, args);
+}

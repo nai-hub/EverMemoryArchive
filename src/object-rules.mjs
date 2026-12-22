@@ -6,9 +6,40 @@ import { evaluateCraft } from './craft-recipes.mjs';
 import { objectGrants } from './tool-catalog.mjs';
 import {
   resolveDefId, getDef, isValidFixtureTemplate, isSystemFixtureTemplate, defaultTagsFor,
+  salienceTierOf, visualCategoryOf, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS,
 } from './item-catalog.mjs';
 
 const RULE = 1, MAX_DEPTH = 8;
+export const FOLD_THRESHOLD = 5;
+
+function buildContentsSummary(items) {
+  const sorted = [...items].sort((a, b) => {
+    const ta = salienceTierOf(a.defId);
+    const tb = salienceTierOf(b.defId);
+    if (ta !== tb) return ta - tb;
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+    if (a.id !== b.id) return a.id < b.id ? -1 : 1;
+    return 0;
+  });
+  const counts = new Map();
+  for (const item of sorted) {
+    const cat = visualCategoryOf(item.defId, item.facTemplate);
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  }
+  const categories = [...counts.entries()]
+    .sort((a, b) => (b[1] - a[1]) || (CONTAINER_CATEGORY_VALUES.indexOf(a[0]) - CONTAINER_CATEGORY_VALUES.indexOf(b[0])))
+    .map(([category, count]) => ({
+      category,
+      label: VISUAL_CATEGORY_LABELS[category] ?? category,
+      count,
+    }));
+  const previewNames = sorted.slice(0, 3).map(x => x.name);
+  return {
+    totalItems: sorted.length,
+    categories,
+    previewNames,
+  };
+}
 export const OCCUPIABLE_TEMPLATES = new Set(['seat', 'bed', 'desk']);
 export const SYSTEM_PROTECTED_ENTITY_IDS = new Set([
   'town-bulletin', 'square-lamp', 'square-board',
@@ -1515,7 +1546,7 @@ export function objectRules(db, clock, body, limit) {
         facs.push({
           ...o,
           template: o.facTemplate,
-          capacity: o.facCapacity,
+          capacity: o.containerCapacity ?? o.facCapacity,
           facilityRef,
           occupied,
           selfSeated,
@@ -1654,6 +1685,37 @@ export function objectRules(db, clock, body, limit) {
     s.items.push(...plainItems, ...objItems);
     s.inventory.push(...plainInv, ...objInv);
     if (facs.length) s.facilities = facs;
+    if (s.viewer.perceptionV8 === true && s.lit === true) {
+      const foldedContainers = new Map();
+      const childrenByParent = new Map();
+      for (const item of s.items) {
+        if (item.parentId) {
+          let list = childrenByParent.get(item.parentId);
+          if (!list) {
+            list = [];
+            childrenByParent.set(item.parentId, list);
+          }
+          list.push(item);
+        }
+      }
+      const considerContainer = cont => {
+        if (!cont || !cont.opened || !usable(cont, who)) return;
+        const direct = childrenByParent.get(cont.id);
+        if (!direct || direct.length < FOLD_THRESHOLD) return;
+        foldedContainers.set(cont.id, {
+          containerId: cont.id,
+          items: direct,
+          contentsSummary: buildContentsSummary(direct),
+        });
+      };
+      for (const f of facs) {
+        if (f.template === 'shelf') considerContainer(f);
+      }
+      for (const item of [...objItems, ...objInv]) {
+        if (item.shape === 'storage') considerContainer(item);
+      }
+      if (foldedContainers.size) s.foldedContainers = foldedContainers;
+    }
     s.objects = map;
     s.entities = map;
     s.floorFull = floorCount(db, s.actor.place) >= limit;
@@ -2345,6 +2407,34 @@ export function objectRules(db, clock, body, limit) {
       if (lockChain) ensure(run('DELETE FROM entity_transient_occupancy WHERE entityId=? AND receiptId=?', row.id, receiptId));
     }
     if (name === 'take' || name === 'close') body?.reconcileFocus?.(s.actor.place, clock());
+    if (s.viewer.perceptionV8 === true && (name === 'put' || name === 'take')) {
+      const grants = grantsFor(s.viewer.personaId);
+      const canPut = !grants || grants.has('put');
+      const cont = name === 'put' ? other : (o.parentId ? o.chain[1] : null);
+      if (cont && (cont.shape === 'storage' || cont.facTemplate === 'shelf')) {
+        const occupied = slots(cont.id);
+        const capacity = cont.containerCapacity ?? cont.facCapacity ?? cont.capacity ?? 0;
+        const isFull = occupied >= capacity;
+        const isOpen = !!cont.opened;
+        const canPutMore = canPut && isOpen && usable(cont, s.viewer.personaId) && !isFull;
+        const contChain = cont.chain ?? o.chain.slice(1);
+        const refreshedTargetRef = cont.facTemplate === 'shelf'
+          ? s.ref('facility', cont.id, cont.revision + 1)
+          : s.ref('entity', contChain.map(p => [p.id, p.revision + 1]), cont.contentRevision ?? null);
+        const refreshedDestRef = canPutMore ? s.ref('storage', refreshedTargetRef) : null;
+        visible.container = {
+          name: cont.name,
+          targetRef: refreshedTargetRef,
+          occupied,
+          capacity,
+          ...(refreshedDestRef && { destinationRef: refreshedDestRef }),
+          ...(isFull && { full: true }),
+        };
+        if (refreshedDestRef) visible.destinationRef = refreshedDestRef;
+      } else if (name === 'put' && !other && floorCount(db, s.actor.place) < limit) {
+        visible.hereDestinationRef = s.here.destinationRef;
+      }
+    }
     return {
       type: eventType,
       visible,

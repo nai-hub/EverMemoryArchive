@@ -1,7 +1,7 @@
 // Local owner only. A tool, message, API request or ordinary restart cannot
 // authorize this transition. The approved projection must still match at boot.
 import {digest,previewPolicy} from './runtime.mjs';
-import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,townTools,sceneTownTools,bionicTownTools,ecologyTownTools,culinaryTownTools} from './tool-catalog.mjs';
+import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,townTools,sceneTownTools,bionicTownTools,ecologyTownTools,culinaryTownTools,perceptionTownTools} from './tool-catalog.mjs';
 import {worldLimit,seedSights} from './world.mjs';
 import {objectRules,floorCount,ensureEntityTables,ensureObjectTables,ensureTransparentObjects,seedFacilities,seedPlantStates,seedCraftResources,upgradeLegacyCookware,reviseReadableEntity} from './object-rules.mjs';
 import {SEASIDE_COOKBOOK_PAGES} from './craft-recipes.mjs';
@@ -18,6 +18,7 @@ const chatPolicy={enabled:true,tools:sceneTownTools,catalogVersion:chatCatalogVe
 const bionicPolicy={enabled:true,tools:bionicTownTools,catalogVersion:bionicCatalogVersion};
 const ecologyPolicy={enabled:true,tools:ecologyTownTools,catalogVersion:ecologyCatalogVersion};
 const culinaryPolicy={enabled:true,tools:culinaryTownTools,catalogVersion:culinaryCatalogVersion};
+const perceptionPolicy={enabled:true,tools:perceptionTownTools,catalogVersion:perceptionCatalogVersion};
 const check=(ok,reason='UPGRADE_CONFLICT')=>{if (!ok) throw Error(reason);};
 const feature='seaside-life-054';
 const m2m3Feature='seaside-m2-m3';
@@ -29,6 +30,7 @@ const ecologyFeature='seaside-r13-ecology';
 const craftFeature='seaside-r13-craft';
 const culinaryFeature='seaside-r14-culinary';
 const memoryDedupeFeature='seaside-r14-memory-dedupe';
+const perceptionFeature='seaside-r15-perception';
 const hasTbl=(db,n)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(n);
 const m2m3FacilityTemplates=new Set(['seat','planter','vessel','storage','panel']);
 const unsettled=[
@@ -960,5 +962,106 @@ export function applyMemoryDedupeUpgrade(options) {
     actors: affectedActors,
     summary: pending.summary,
     result,
+  };
+}
+
+export function previewPerceptionUpgrade({db, projectId, worldInstanceId = 'seaside-town-1'}) {
+  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  const one = (sql, ...args) => db.prepare(sql).get(...args);
+  const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
+  check(store && !one(`SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'`) && one(`SELECT 1 FROM world_seed`));
+  check(hasTbl(db, 'world_entities'), 'ENTITIES_UPGRADE_REQUIRED');
+  const featureKey = perceptionFeature;
+  if (one(`SELECT 1 FROM sqlite_schema WHERE name='town_feature_upgrades'`)) {
+    const prior = one(`SELECT approval FROM town_feature_upgrades WHERE feature=?`, featureKey);
+    if (prior) return { status: 'applied', approval: prior.approval };
+  }
+  const people = all(`SELECT p.*, t.session FROM people p JOIN town_people t ON t.id=p.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id JOIN world_actors a ON a.id=t.id
+    JOIN mat_bodies b ON b.personaId=p.personaId ORDER BY p.personaId`);
+  check(people.length > 0 && people.length <= 16 && ['people','town_people','world_actors'].every(t => one(`SELECT count(*) n FROM ${t}`).n === people.length));
+
+  const actors = people.map(p => {
+    const { personaId, permissionVersion, runtimeGeneration, session } = p;
+    let preview;
+    let tools;
+    if (p.enabled && p.toolCatalogVersion !== perceptionCatalogVersion) {
+      check(p.toolCatalogVersion === culinaryCatalogVersion && currentPolicy(p));
+      tools = JSON.parse(p.tools);
+      preview = previewPolicy({ projectId, worldInstanceId }, p, permissionVersion, {
+        enabled: true,
+        tools,
+        catalogVersion: perceptionCatalogVersion,
+      });
+      check(preview && !preview.removed.length && !preview.added.length);
+    }
+    return {
+      personaId, permissionVersion, runtimeGeneration, session, enabled: p.enabled, catalog: p.toolCatalogDigest,
+      ...(preview && { previewDigest: preview.previewDigest, tools }),
+    };
+  });
+
+  const migratingIds = new Set(actors.filter(a => a.previewDigest).map(a => a.personaId));
+  const bookmarks = migratingIds.size
+    ? all(`SELECT activityId,personaId,permissionVersion,runtimeGeneration,revision,itemId,contentRevision,progress
+        FROM mat_activities WHERE status='paused' AND action='read' ORDER BY activityId`)
+        .filter(b => migratingIds.has(b.personaId))
+    : [];
+  for (const b of bookmarks) {
+    const act = actors.find(p => p.personaId === b.personaId);
+    check(act && act.permissionVersion === b.permissionVersion && act.runtimeGeneration === b.runtimeGeneration);
+    check(one(`SELECT 1 FROM mat_activities a JOIN mat_cursors USING(personaId,itemId,contentRevision,progress)
+      WHERE a.activityId=? AND a.action='read' AND a.lease IS NULL AND a.due IS NULL`, b.activityId));
+  }
+
+  const projection = {
+    feature: featureKey,
+    store,
+    projectId,
+    worldInstanceId,
+    revision: one(`SELECT version FROM town_revision`).version,
+    actors: actors.map(({ tools: _tools, ...rest }) => rest),
+    bookmarks,
+  };
+  return { status: 'ready', featureKey, approval: digest(projection), actors, bookmarks };
+}
+
+export function applyPerceptionUpgrade(options) {
+  const { db, approval, ms = Date.now(), core, worldInstanceId = 'seaside-town-1' } = options;
+  const pending = previewPerceptionUpgrade({ ...options, worldInstanceId });
+  if (pending.status === 'applied') {
+    check(approval === pending.approval, 'STALE_UPGRADE');
+    return { status: 'applied', approval: pending.approval };
+  }
+  check(approval === pending.approval, 'STALE_UPGRADE');
+  const at = db.prepare(`SELECT tick FROM world_clock`).get().tick;
+  db.exec(`CREATE TABLE IF NOT EXISTS town_feature_upgrades(feature TEXT PRIMARY KEY,approval TEXT UNIQUE NOT NULL,
+    at INTEGER NOT NULL,approvedAtMs INTEGER NOT NULL,actors INTEGER NOT NULL,bookmarks INTEGER NOT NULL) STRICT`);
+  if (pending.actors.some(a => a.previewDigest)) {
+    check(core);
+    for (const actor of pending.actors) {
+      if (actor.previewDigest) {
+        const { personaId, permissionVersion: v, session, tools } = actor;
+        check(core.authorizeToolMigration(personaId, v, {
+          ...perceptionPolicy,
+          ...(tools && { tools }),
+          previewDigest: actor.previewDigest,
+        }));
+        carryMemories(db, actor, roomMemoryKey(session, v), roomMemoryKey(session, v + 1), roomMemoryKey('public', v), roomMemoryKey('public', v + 1));
+        for (const b of pending.bookmarks.filter(b => b.personaId === personaId)) carryBookmark(db, b);
+      }
+    }
+  }
+  check(db.prepare(`INSERT INTO town_feature_upgrades VALUES(?,?,?,?,?,?)`)
+    .run(pending.featureKey, approval, at, ms, pending.actors.length, pending.bookmarks.length).changes === 1);
+  check(!db.prepare(`PRAGMA foreign_key_check`).get());
+  check(db.prepare(`PRAGMA integrity_check`).get().integrity_check === 'ok');
+  return {
+    status: 'applied',
+    approval,
+    at,
+    actors: pending.actors.filter(a => a.previewDigest).length,
+    bookmarks: pending.bookmarks.length,
   };
 }

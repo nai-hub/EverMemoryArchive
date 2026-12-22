@@ -4,7 +4,7 @@ import {requireThat,exact,text} from './town-identity.mjs';
 import {tools,idleNotebook,chatTools} from './conversation-tools.mjs';
 import {townGrowth,validNote} from './town-growth.mjs';
 import {publicFloorEntities as publicFloorObjects} from './object-rules.mjs';
-import {toolHandler,currentPolicy,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion} from './tool-catalog.mjs';
+import {toolHandler,currentPolicy,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
 import {penguinCallLimits} from './gate.mjs';
 
 const seconds=t=>Math.floor(t/1000);
@@ -165,12 +165,12 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
   const source=turn=>one(`SELECT i.*,m.room,m.sender,m.text,m.mention,m.mentions,m.at FROM town_inputs i JOIN town_messages m USING(seq) WHERE turnId=?`,turn);
   const sourceOk=(c,r)=>!!r && r.persona===c.personaId && r.permissionVersion===c.permissionVersion && r.runtimeGeneration===c.runtimeGeneration && r.permissionVersion===c.bindingVersion && r.generation===identity.person(c.personaId)?.version &&
     sessionKey(route(r.room,r.permissionVersion))===c.sessionId && c.contentRef===`letter:${r.seq}`;
-  const isChatV4=personaId=>[chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion].includes(currentPolicy(one('SELECT * FROM people WHERE personaId=?',personaId))?.catalogVersion);
+  const isChatV4=personaId=>[chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(currentPolicy(one('SELECT * FROM people WHERE personaId=?',personaId))?.catalogVersion);
   const isSleeping=personaId=>!!one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep'",personaId);
-  const isBusy=personaId=>!!one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active'",personaId);
+  const isHardBusy=personaId=>!!one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep'",personaId);
   const inFocusWindow=(personaId,room,t=now())=>{
     const row=one('SELECT focusUntilMs FROM chat_thread_state WHERE personaId=? AND room=?',personaId,room);
-    return !!row && row.focusUntilMs>t && !isBusy(personaId);
+    return !!row && row.focusUntilMs>t && !isHardBusy(personaId);
   };
   function clearFocus(personaId,t=now()) {
     run('UPDATE chat_thread_state SET focusUntilMs=0,focusTurnId=NULL,updatedAt=? WHERE personaId=? AND focusUntilMs>0',t,personaId);
@@ -186,7 +186,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
   function touchFocus(personaId,room,turnId,t=now()) {
     const maxSeq=one('SELECT coalesce(max(seq),0) s FROM town_messages WHERE room=?',room).s;
     ensureThread(personaId,room,maxSeq,t);
-    const focusUntilMs=isBusy(personaId)?0:t+focusWindowMs;
+    const focusUntilMs=isHardBusy(personaId)?0:t+focusWindowMs;
     run('UPDATE chat_thread_state SET focusUntilMs=?,focusTurnId=?,updatedAt=? WHERE personaId=? AND room=?',
       focusUntilMs,focusUntilMs?turnId:null,t,personaId,room);
   }
@@ -591,13 +591,23 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     const v4=isChatV4(c.personaId);
     const sentViaTool=v4 && !!one(`SELECT 1 FROM town_tools d JOIN native_calls n USING(turnId,callId)
       WHERE d.turnId=? AND d.receipt=n.receiptId AND n.state='returned' AND json_extract(d.result,'$.status')='sent'`,c.turnId);
+    const declinedViaTool=v4 && !!one(`SELECT 1 FROM town_tools d JOIN native_calls n USING(turnId,callId)
+      WHERE d.turnId=? AND d.receipt=n.receiptId AND n.state='returned' AND json_extract(d.result,'$.status')='silent'`,c.turnId);
     const readInTurn=v4 && !!one(`SELECT 1 FROM town_tools d WHERE d.turnId=? AND json_extract(d.result,'$.status')='history'`,c.turnId);
+    const readTargetRoomInTurn=v4 && !!one(`SELECT 1 FROM town_tools d WHERE d.turnId=? AND json_extract(d.result,'$.status')='history' AND json_extract(d.result,'$.room')=?`,c.turnId,r.room);
+    const readPublicInTurn=r.room==='public' && readTargetRoomInTurn;
     const focus=v4 ? one('SELECT focusUntilMs,focusTurnId FROM chat_thread_state WHERE personaId=? AND room=?',c.personaId,r.room) : null;
-    const priorFocus=!!focus && focus.focusUntilMs>t && focus.focusTurnId!==c.turnId && !isBusy(c.personaId);
-    const allowImplicit=!v4 || (!sentViaTool && !readInTurn && priorFocus);
+    const hardBusy=isHardBusy(c.personaId);
+    const priorFocus=!!focus && focus.focusUntilMs>t && focus.focusTurnId!==c.turnId && !hardBusy;
+    const isFinalOnlyFallback=v4 && (result?.finalOnly===true || one('SELECT count(*) n FROM native_calls WHERE turnId=?',c.turnId).n>=callLimits.toolCalls);
+    const authorizedReplyTarget=r.room!=='public'
+      ? (priorFocus || readTargetRoomInTurn)
+      : (readPublicInTurn || (priorFocus && parseMentions(r).includes(c.personaId)));
+    const allowFinalOnlyImplicit=isFinalOnlyFallback && !sentViaTool && !declinedViaTool && !hardBusy && r.seenAt!==null && authorizedReplyTarget;
+    const allowImplicit=!v4 || (!sentViaTool && !declinedViaTool && ((!readInTurn && priorFocus) || allowFinalOnlyImplicit));
     const finalStatus=blocked?'TOOL_PROTOCOL_TEXT':(sentViaTool && result.outcome==='silent')?'completed':(v4 && !sentViaTool && !allowImplicit && result.outcome==='completed')?'silent':(result.endReason??result.outcome);
     requireThat(run('UPDATE town_inputs SET status=? WHERE turnId=?',finalStatus,c.turnId).changes===1,'NEEDS_ATTENTION');
-    if (allowImplicit && !blocked && result.outcome==='completed' && text(result.reply,8192) && r.seenAt!==null) {
+    if (allowImplicit && !blocked && result.outcome==='completed' && text(result.reply,8192) && r.seenAt!==null && (!v4 || !hardBusy)) {
       const seq=commitOutgoing(r.room,c.personaId,result.reply,null,c.turnId,r.seq,t);
       if (v4) touchFocus(c.personaId,r.room,c.turnId,t);
       onChatCommitted?.({kind:'send',room:r.room,seq,sender:c.personaId,text:result.reply,mention:null,mentions:[],turnId:c.turnId,at:t});
@@ -627,7 +637,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     if (!permitted(c)) return [];
     const p=identity.person(c.personaId);
     if (!p) return [];
-    const t=now(),busy=isBusy(c.personaId);
+    const t=now(),busy=isHardBusy(c.personaId);
     const rows=all(`SELECT room,lastReadSeq,unreadCount,hasPendingMention,lastMentionSeq,focusUntilMs,focusTurnId
       FROM chat_thread_state WHERE personaId=? AND (room='public' OR room=?)
       ORDER BY room!='public',updatedAt DESC`,c.personaId,p.session);
@@ -710,7 +720,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     const nextReadSeq=Math.max(cur.lastReadSeq,maxSeq);
     const unread=one(`SELECT count(*) n FROM town_messages WHERE room=? AND seq>? AND (sender IS NULL OR NOT town_protocol(text)) AND coalesce(sender,'')!=?`,targetRoom,nextReadSeq,c.personaId).n;
     const keepMention=cur.hasPendingMention && cur.lastMentionSeq>nextReadSeq?1:0;
-    const focusUntilMs=isBusy(c.personaId)?0:readAt+focusWindowMs;
+    const focusUntilMs=isHardBusy(c.personaId)?0:readAt+focusWindowMs;
     run(`UPDATE chat_thread_state SET lastReadSeq=?,unreadCount=?,hasPendingMention=?,focusUntilMs=?,focusTurnId=?,updatedAt=? WHERE personaId=? AND room=?`,
       nextReadSeq,unread,keepMention,focusUntilMs,focusUntilMs?c.turnId:null,readAt,c.personaId,targetRoom);
     onChatCommitted?.({kind:'read',room:targetRoom,personaId:c.personaId,turnId:c.turnId,

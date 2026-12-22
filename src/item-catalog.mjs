@@ -1039,3 +1039,42 @@ export function fixtureTemplatesList() {
 export function catalogList() {
   return [...CATALOG.values()];
 }
+
+export const VISUAL_FOCUS_VALUES = Object.freeze([
+  'all', 'people', 'exits', 'facilities', 'sights',
+  'books', 'food_and_drink', 'ingredients', 'vessels_and_tools', 'plants_and_decor',
+]);
+
+export const CONTAINER_CATEGORY_VALUES = Object.freeze([
+  'books', 'food_and_drink', 'ingredients', 'vessels_and_tools', 'plants_and_decor',
+]);
+
+export const VISUAL_CATEGORY_LABELS = Object.freeze({
+  books: '书籍',
+  food_and_drink: '食物与饮水',
+  ingredients: '烹饪食材',
+  vessels_and_tools: '器皿与工具',
+  plants_and_decor: '植物与摆件',
+});
+
+export function visualCategoryOf(defId, template = null) {
+  const cat = getDef(defId)?.category;
+  if (cat === 'book') return 'books';
+  if (cat === 'food' || cat === 'water') return 'food_and_drink';
+  if (cat === 'ingredient') return 'ingredients';
+  if (cat === 'vessel' || cat === 'storage' || cat === 'panel' || cat === 'fixture') return 'vessels_and_tools';
+  if (cat === 'plant' || cat === 'item' || cat === 'solid') return 'plants_and_decor';
+  if (template === 'planter') return 'plants_and_decor';
+  if (template && ['shelf', 'storage', 'vessel', 'panel', 'seat', 'bed', 'lamp', 'desk', 'cookware', 'cookware_pan', 'cookware_pot', 'noteboard', 'bulletin'].includes(template)) {
+    return 'vessels_and_tools';
+  }
+  if (typeof defId === 'string') {
+    if (defId.startsWith('book.')) return 'books';
+    if (defId.startsWith('food.') || defId.startsWith('water.') || defId.startsWith('dish.')) return 'food_and_drink';
+    if (defId.startsWith('ingredient.')) return 'ingredients';
+    if (defId.startsWith('vessel.') || defId.startsWith('object.storage') || defId.startsWith('object.panel') || defId.startsWith('fixture.')) {
+      return 'vessels_and_tools';
+    }
+  }
+  return 'plants_and_decor';
+}

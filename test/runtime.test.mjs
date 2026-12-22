@@ -13,7 +13,7 @@ import { townIdentity } from '../src/town-identity.mjs';
 import { townRoom } from '../src/town-room.mjs';
 import { cleanupLedger } from '../src/cleanup.mjs';
 import { turnControl } from '../src/turn-control.mjs';
-import { lifeV6Definition, lifeV7Definition } from '../src/life-tools.mjs';
+import { lifeV6Definition, lifeV7Definition, lifeV8Definition } from '../src/life-tools.mjs';
 import { chatTools } from '../src/conversation-tools.mjs';
 import {
   toolCatalogVersion,
@@ -23,9 +23,11 @@ import {
   bionicCatalogVersion,
   ecologyCatalogVersion,
   culinaryCatalogVersion,
+  perceptionCatalogVersion,
   bionicTownTools,
   ecologyTownTools,
   culinaryTownTools,
+  perceptionTownTools,
   toolCatalogDigest,
   catalogSnapshot,
   currentPolicy,
@@ -338,4 +340,223 @@ test('14-M4-A: openCore wires ema-tools/7 validV7 (0..5 valid, 6 rejected), inhe
   assert.equal(v6Calls.length, 2);
   assert.notEqual(v6Calls[0].state, 'NOT_AVAILABLE');
   assert.equal(v6Calls[1].state, 'NOT_AVAILABLE');
+});
+
+test('15-M1: runtime forward migration ema-tools/7 -> ema-tools/8 succeeds and downgrade 8 -> 7/6/5/1 is rejected', t => {
+  const { store, actors } = runtimeFixture(t);
+  actors.register({ personaId: 'v7', profile: '小七', tools: [...culinaryTownTools], catalogVersion: culinaryCatalogVersion });
+  assert.equal(actors.person('v7').toolCatalogVersion, culinaryCatalogVersion);
+
+  assert.throws(
+    () => actors.rotate('v7', 1, { enabled: true, tools: perceptionTownTools, catalogVersion: perceptionCatalogVersion }),
+    /INVALID_POLICY/,
+  );
+
+  const preview = actors.previewToolMigration('v7', 1, {
+    enabled: true,
+    tools: perceptionTownTools,
+    catalogVersion: perceptionCatalogVersion,
+  });
+  assert.equal(preview.catalogVersion, perceptionCatalogVersion);
+  assert.equal(preview.objectGrant, true);
+
+  assert.equal(actors.authorizeToolMigration('v7', 1, {
+    enabled: true,
+    tools: perceptionTownTools,
+    catalogVersion: perceptionCatalogVersion,
+    previewDigest: preview.previewDigest,
+  }), true);
+
+  const migrated = actors.person('v7');
+  assert.equal(migrated.toolCatalogVersion, perceptionCatalogVersion);
+  assert.equal(migrated.toolCatalogDigest, toolCatalogDigest('persona', perceptionCatalogVersion));
+  assert.equal(migrated.permissionVersion, 2);
+  assert.equal(migrated.runtimeGeneration, 2);
+  assert.equal(currentPolicy(migrated).catalogVersion, perceptionCatalogVersion);
+  assert.equal(hasObjectGrant(store.db, 'v7'), true);
+  assert.equal(objectGrants(store.db, 'v7').has('observe'), true);
+
+  assert.equal(actors.rotate('v7', 2, { enabled: false, tools: perceptionTownTools, catalogVersion: perceptionCatalogVersion }), true);
+  assert.equal(actors.rotate('v7', 3, { enabled: true, tools: perceptionTownTools, catalogVersion: perceptionCatalogVersion }), true);
+
+  assert.throws(
+    () => actors.rotate('v7', 4, { enabled: true, tools: culinaryTownTools, catalogVersion: culinaryCatalogVersion }),
+    /INVALID_POLICY/,
+  );
+
+  for (const [targetVersion, targetTools] of [
+    [culinaryCatalogVersion, culinaryTownTools],
+    [ecologyCatalogVersion, ecologyTownTools],
+    [bionicCatalogVersion, bionicTownTools],
+    [toolCatalogVersion, ['observe', 'use']],
+  ]) {
+    const downPreview = actors.previewToolMigration('v7', 4, {
+      enabled: true,
+      tools: targetTools,
+      catalogVersion: targetVersion,
+    });
+    assert.throws(
+      () => actors.authorizeToolMigration('v7', 4, {
+        enabled: true,
+        tools: targetTools,
+        catalogVersion: targetVersion,
+        previewDigest: downPreview.previewDigest,
+      }),
+      /INVALID_POLICY/,
+    );
+  }
+  assert.equal(actors.person('v7').toolCatalogVersion, perceptionCatalogVersion);
+
+  const wakeId = actors.signal({ personaId: 'v7', sourceId: 'w-v8', contentRef: 'initiative', deadline: 5000 });
+  actors.confirm(actors.consume(wakeId));
+  const c = actors.claim('v7');
+  const snapV8 = catalogSnapshot([
+    ...perceptionTownTools.map(n => lifeV8Definition(n)),
+    chatTools.readRoom,
+    chatTools.readChat,
+    chatTools.sendChat,
+  ], 'persona', perceptionCatalogVersion);
+  assert.equal(actors.bindToolSet(c, snapV8), true);
+  assert.equal(actors.toolSetAllows(c, snapV8, 'observe'), true);
+  assert.equal(actors.toolSetAllows(c, snapV8, 'inspect'), true);
+
+  const snapV7 = catalogSnapshot([
+    ...culinaryTownTools.map(n => lifeV7Definition(n)),
+    chatTools.readRoom,
+    chatTools.readChat,
+    chatTools.sendChat,
+  ], 'persona', culinaryCatalogVersion);
+  assert.equal(actors.bindToolSet(c, snapV7), false);
+});
+
+test('15-M1: townIdentity, townRoom, and openCore wire ema-tools/8 validV8, basePrompt hints, and EO-01 prefix while keeping v7 non-regressing', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'ema-v8-'));
+  const file = join(root, 'core-v8.sqlite');
+  let ms = Date.UTC(2026, 10, 7);
+  const requests = [];
+
+  const core = openCore({
+    file,
+    projectId: 'p-core-v8',
+    worldInstanceId: 'seaside-town-1',
+    clock: () => ms++,
+    policy: createPenguinPolicy(),
+    bodyRule: 2,
+  });
+  const db = new DatabaseSync(file);
+  t.after(() => {
+    db.close();
+    core.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  // Verify townIdentity & townRoom accept ema-tools/8 in an isolated store
+  {
+    const idStore = openStore({ file: ':memory:', projectId: 'p-id-v8', worldInstanceId: 'seaside-town-1', clock: () => ms });
+    t.after(() => idStore.close());
+    const idActors = runtime({ ...idStore, projectId: 'p-id-v8', worldInstanceId: 'seaside-town-1', validReminder: () => true });
+    const idCleanup = cleanupLedger(idStore.db);
+    const idTurns = turnControl(idStore.db, idCleanup);
+    const idGeo = {
+      join: () => {},
+      displayName: () => {},
+      list: () => idStore.db.prepare(`SELECT p.personaId id, t.name, p.permissionVersion, p.runtimeGeneration, t.version
+        FROM town_people t JOIN people p ON p.personaId=t.id WHERE p.enabled=1`).all(),
+      person: id => idStore.db.prepare('SELECT * FROM town_people WHERE id=?').get(id),
+    };
+    const identityV8 = townIdentity({
+      db: idStore.db, now: () => ms, core: idActors, catalogVersion: perceptionCatalogVersion, geography: idGeo, cleanup: idCleanup, turns: idTurns,
+    });
+    identityV8.save('create', { id: 'actor_v8', name: '小八', address: '朋友', profile: '喜欢观察海边', training: '', avatar: '' });
+    assert.equal(idActors.person('actor_v8').toolCatalogVersion, perceptionCatalogVersion);
+    assert.deepEqual(JSON.parse(idActors.person('actor_v8').tools), perceptionTownTools);
+    const idRoom = townRoom({
+      db: idStore.db, now: () => ms, clock: () => Math.floor(ms / 1000), worldInstanceId: 'seaside-town-1',
+      core: idActors, turns: idTurns, geography: { list: idGeo.list, locations: () => new Map(), place: () => 'kitchen', displayName: () => {} },
+      identity: { person: id => idStore.db.prepare('SELECT * FROM town_people WHERE id=?').get(id) },
+      channels: { shareTarget: () => [], owns: () => false }, active: () => true, available: () => true, changed: () => {}, cleanup: idCleanup,
+    });
+    assert.equal(idRoom.isChatV4('actor_v8'), true);
+  }
+
+  core.register({ personaId: 'actor_v8', profile: '小八\n喜欢观察海边', tools: [...perceptionTownTools], catalogVersion: perceptionCatalogVersion });
+  core.register({ personaId: 'actor_v7', profile: '小七\n喜欢做料理', tools: [...culinaryTownTools], catalogVersion: culinaryCatalogVersion });
+  const seedData = structuredClone(seaside);
+  seedData.actors = [
+    { personaId: 'actor_v8', placeId: 'kitchen' },
+    { personaId: 'actor_v7', placeId: 'kitchen' },
+  ];
+  core.seed(seedData);
+
+  const makeHost = calls => {
+    let idx = 0;
+    return {
+      sdk,
+      resolve: () => ({ text: 'initiative', isChatV4: true, bionicMemory: true, identity: { name: '测试', address: '朋友' } }),
+      generate: async ({ wire, permit }) => {
+        assert.equal(permit(Buffer.byteLength(wire)), true);
+        const req = JSON.parse(wire);
+        requests.push(req);
+        if (idx < calls.length) {
+          const [name, args] = calls[idx++];
+          return {
+            inputUnits: 100,
+            outputUnits: 30,
+            value: [sdk.toolCall({ name, arguments: JSON.stringify(args), toolCallId: randomUUID() })],
+          };
+        }
+        return { inputUnits: 80, outputUnits: 10, value: [sdk.assistantText('完成')] };
+      },
+    };
+  };
+
+  const wakeV8a = core.signal({ personaId: 'actor_v8', sourceId: 'turn-v8-a', contentRef: 'initiative', deadline: ms + 600_000 });
+  core.confirm(core.consume(wakeV8a));
+  const resV8a = await core.run('actor_v8', makeHost([
+    ['observe', {}],
+    ['observe', { focus: '草莓' }],
+    ['inspect', { targetRef: 't1', category: '草莓' }],
+  ]));
+  assert.equal(resV8a.outcome, 'completed');
+
+  const v8Req0 = requests[0];
+  const v8Req1 = requests[1];
+  const obsTool = v8Req0.tools.find(t => t.name === 'observe');
+  const insTool = v8Req0.tools.find(t => t.name === 'inspect');
+  const putTool = v8Req0.tools.find(t => t.name === 'put');
+  assert.ok(obsTool.parameters.properties.focus);
+  assert.ok(obsTool.parameters.properties.containerRef);
+  assert.ok(insTool.parameters.properties.category);
+  assert.ok(insTool.parameters.properties.pageRef);
+  assert.match(putTool.description, /destinationRef/);
+  assert.ok(v8Req0.systemPrompt.includes('连续往同一容器/地点 put 物品时，勿同轮并发多次 put，应逐一使用回执中刷新后的 destinationRef。'));
+  assert.ok(v8Req0.systemPrompt.includes('若想对话的同伴此刻就站在你当前所在房间（scene.actors 中可见），请直接用 say 当面对话，不要再去公开聊天室发重复消息。'));
+
+  const staticPrefix0 = v8Req0.systemPrompt.slice(0, v8Req0.systemPrompt.lastIndexOf('\n'));
+  const staticPrefix1 = v8Req1.systemPrompt.slice(0, v8Req1.systemPrompt.lastIndexOf('\n'));
+  assert.equal(staticPrefix0, staticPrefix1);
+
+  const v8CallsA = db.prepare(`SELECT n.state FROM native_calls n WHERE n.turnId=? ORDER BY n.rowid`).all(resV8a.turnId);
+  assert.deepEqual(v8CallsA.map(r => r.state), ['returned', 'NOT_AVAILABLE', 'NOT_AVAILABLE']);
+
+  // Turn 2: valid v8 observe(focus) & inspect(category) pass core.handle validV8 gate into dispatch
+  const wakeV8b = core.signal({ personaId: 'actor_v8', sourceId: 'turn-v8-b', contentRef: 'initiative', deadline: ms + 600_000 });
+  core.confirm(core.consume(wakeV8b));
+  const resV8b = await core.run('actor_v8', makeHost([
+    ['observe', { focus: 'ingredients' }],
+    ['inspect', { targetRef: 't1', category: 'books' }],
+  ]));
+  const v8CallsB = db.prepare(`SELECT n.state FROM native_calls n WHERE n.turnId=? ORDER BY n.rowid`).all(resV8b.turnId);
+  assert.ok(v8CallsB.length >= 1);
+  assert.notEqual(v8CallsB[0].state, 'NOT_AVAILABLE');
+
+  // v7 actor still rejects observe({ focus: 'ingredients' })
+  const reqIdxV7 = requests.length;
+  const wakeV7 = core.signal({ personaId: 'actor_v7', sourceId: 'turn-v7', contentRef: 'initiative', deadline: ms + 600_000 });
+  core.confirm(core.consume(wakeV7));
+  const resV7 = await core.run('actor_v7', makeHost([['observe', { focus: 'ingredients' }]]));
+  assert.equal(resV7.outcome, 'completed');
+  assert.equal(requests[reqIdxV7].tools.find(t => t.name === 'observe').parameters.properties.focus, undefined);
+  const v7Calls = db.prepare(`SELECT n.state FROM native_calls n WHERE n.turnId=? ORDER BY n.rowid`).all(resV7.turnId);
+  assert.deepEqual(v7Calls.map(r => r.state), ['NOT_AVAILABLE']);
 });

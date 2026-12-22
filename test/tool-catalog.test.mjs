@@ -4,6 +4,7 @@ import {
   lifeV5Definition,
   lifeV6Definition,
   lifeV7Definition,
+  lifeV8Definition,
 } from '../src/life-tools.mjs';
 import { chatTools } from '../src/conversation-tools.mjs';
 import {
@@ -14,10 +15,12 @@ import {
   bionicCatalogVersion,
   ecologyCatalogVersion,
   culinaryCatalogVersion,
+  perceptionCatalogVersion,
   sceneTownTools,
   bionicTownTools,
   ecologyTownTools,
   culinaryTownTools,
+  perceptionTownTools,
   toolHandler,
   toolPolicy,
   toolCatalogDigest,
@@ -87,4 +90,88 @@ test('14-M4-A: configuredToolPolicy, catalogSnapshot and trimToolResult support 
   // trimToolResult works for use and strips forbidden keys
   const safe = trimToolResult('use', { status: 'committed', receiptId: 'secret', turnId: 'secret', output: 'ok' });
   assert.deepEqual(safe, { status: 'committed', output: 'ok' });
+});
+
+test('15-M1: ema-tools/8 catalog exports perceptionCatalogVersion/perceptionTownTools, rejects cross-version mismatch, and preserves Layer 2 fields in trimToolResult', () => {
+  assert.equal(perceptionCatalogVersion, 'ema-tools/8');
+  assert.equal(Object.isFrozen(perceptionTownTools), true);
+  assert.equal(perceptionTownTools, culinaryTownTools);
+
+  const v7Digest = toolCatalogDigest('persona', culinaryCatalogVersion);
+  const v8Digest = toolCatalogDigest('persona', perceptionCatalogVersion);
+  assert.ok(v8Digest);
+  assert.notEqual(v8Digest, v7Digest);
+
+  const policy = configuredToolPolicy(perceptionTownTools, { catalogVersion: perceptionCatalogVersion });
+  assert.equal(policy.catalogVersion, perceptionCatalogVersion);
+  assert.equal(policy.catalogDigest, v8Digest);
+  assert.equal(policy.objectGrant, true);
+
+  const snapV8 = catalogSnapshot([
+    ...perceptionTownTools.map(n => lifeV8Definition(n)),
+    chatTools.readRoom,
+    chatTools.readChat,
+    chatTools.sendChat,
+  ], 'persona', perceptionCatalogVersion);
+  assert.equal(snapV8.catalogVersion, perceptionCatalogVersion);
+  assert.equal(snapV8.summary.find(s => s.name === 'observe')?.version, '8');
+  assert.equal(snapV8.summary.find(s => s.name === 'inspect')?.version, '8');
+  assert.equal(snapV8.summary.find(s => s.name === 'put')?.version, '8');
+
+  // Cross-version mismatch rejected
+  assert.throws(() => catalogSnapshot([lifeV7Definition('observe')], 'persona', perceptionCatalogVersion), /INVALID_TOOL_CATALOG/);
+  assert.throws(() => catalogSnapshot([lifeV8Definition('observe')], 'persona', culinaryCatalogVersion), /INVALID_TOOL_CATALOG/);
+  assert.throws(() => catalogSnapshot([lifeV8Definition('inspect')], 'persona', culinaryCatalogVersion), /INVALID_TOOL_CATALOG/);
+
+  // trimToolResult preserves observe container scope + contentsSummary even with dense scene, inspect pagination, and put/take refs
+  const denseItems = Array.from({ length: 16 }, (_, i) => ({
+    name: `item-${i}`, itemRef: `ref-${i}`, kind: 'item',
+    info: { uses: ['take', 'inspect'], tags: ['a', 'b'] },
+  }));
+  const obsTrimmed = trimToolResult('observe', {
+    status: 'observed',
+    scope: 'container',
+    receiptId: 'secret',
+    container: { name: '木柜', targetRef: 'c-ref', destinationRef: 'd-ref', totalItems: 32 },
+    facilities: Array.from({ length: 10 }, (_, i) => ({
+      name: `fac-${i}`, facilityRef: `f-${i}`,
+      contentsSummary: {
+        totalItems: 20,
+        categories: [{ category: 'ingredients', label: '烹饪食材', count: 20 }],
+        previewNames: ['茉莉花茶', '薄荷', '苹果'],
+      },
+    })),
+    inventory: denseItems,
+    items: denseItems,
+    areaRef: 'area-0',
+    nextAreaRef: 'area-1',
+  });
+  assert.equal(obsTrimmed.status, 'observed');
+  assert.equal(obsTrimmed.scope, 'container');
+  assert.equal(obsTrimmed.container.targetRef, 'c-ref');
+  assert.equal(obsTrimmed.nextAreaRef, 'area-1');
+  assert.equal(Object.hasOwn(obsTrimmed, 'receiptId'), false);
+
+  const inspectTrimmed = trimToolResult('inspect', {
+    status: 'inspected',
+    opened: true,
+    categories: [{ category: 'books', label: '书籍', count: 6 }],
+    items: [{ name: '潮汐手记', itemRef: 'book-ref-1' }],
+    pageRef: 'p-0',
+    nextPageRef: 'p-1',
+  });
+  assert.equal(inspectTrimmed.pageRef, 'p-0');
+  assert.equal(inspectTrimmed.nextPageRef, 'p-1');
+  assert.equal(inspectTrimmed.categories[0].category, 'books');
+  assert.equal(inspectTrimmed.items[0].itemRef, 'book-ref-1');
+
+  const putTrimmed = trimToolResult('put', {
+    status: 'committed',
+    container: { name: '公共书架', destinationRef: 'shelf-v2', occupied: 2, capacity: 8 },
+    destinationRef: 'shelf-v2',
+    hereDestinationRef: 'here-v2',
+  });
+  assert.equal(putTrimmed.destinationRef, 'shelf-v2');
+  assert.equal(putTrimmed.hereDestinationRef, 'here-v2');
+  assert.equal(putTrimmed.container.destinationRef, 'shelf-v2');
 });

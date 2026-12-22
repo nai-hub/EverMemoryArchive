@@ -1,8 +1,9 @@
 import {createHash} from 'node:crypto';
 
-import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition} from './life-tools.mjs';
 import {tools as conversation,idleNotebook,chatTools} from './conversation-tools.mjs';
 
+export const perceptionCatalogVersion = 'ema-tools/8';
 export const culinaryCatalogVersion = 'ema-tools/7';
 export const ecologyCatalogVersion = 'ema-tools/6';
 export const bionicCatalogVersion = 'ema-tools/5';
@@ -19,6 +20,7 @@ export const sceneTownTools = Object.freeze([...townTools,'focus']);
 export const bionicTownTools = Object.freeze([...sceneTownTools,'remember']);
 export const ecologyTownTools = bionicTownTools;
 export const culinaryTownTools = ecologyTownTools;
+export const perceptionTownTools = culinaryTownTools;
 
 const groups = Object.freeze({
   scene: ['observe','inspect','move','take','put'],
@@ -182,12 +184,31 @@ const culinaryList = [
 const culinaryEntries = new Map(culinaryList.map(e => [e.name, e]));
 const culinaryDigest = hash([culinaryCatalogVersion, ...culinaryEntries.values()]);
 
+// ema-tools/8: perception Layer 2 extending observe(focus/containerRef), inspect(category/pageRef), and put description.
+const observeV8Def = lifeV8Definition('observe');
+const inspectV8Def = lifeV8Definition('inspect');
+const putV8Def = lifeV8Definition('put');
+if (!observeV8Def || !boundedSchema(observeV8Def.parameters)) throw Error('INVALID_TOOL_CATALOG');
+if (!inspectV8Def || !boundedSchema(inspectV8Def.parameters)) throw Error('INVALID_TOOL_CATALOG');
+if (!putV8Def || !boundedSchema(putV8Def.parameters)) throw Error('INVALID_TOOL_CATALOG');
+const observeV8Entry = freeze({ ...culinaryEntries.get('observe'), version: '8', definitions: [observeV8Def] });
+const inspectV8Entry = freeze({ ...culinaryEntries.get('inspect'), version: '8', definitions: [inspectV8Def] });
+const putV8Entry = freeze({ ...culinaryEntries.get('put'), version: '8', definitions: [putV8Def] });
+const perceptionList = [
+  ...culinaryList.filter(e => !['observe', 'inspect', 'put'].includes(e.name)),
+  observeV8Entry,
+  inspectV8Entry,
+  putV8Entry,
+].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+const perceptionEntries = new Map(perceptionList.map(e => [e.name, e]));
+const perceptionDigest = hash([perceptionCatalogVersion, ...perceptionEntries.values()]);
+
 export function toolHandler(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name) ?? culinaryEntries.get(name)) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name) ?? culinaryEntries.get(name) ?? perceptionEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry.handler:undefined;
 }
 export function toolPolicy(name,subjectKind='persona') {
-  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name) ?? culinaryEntries.get(name)) : undefined);
+  const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name) ?? culinaryEntries.get(name) ?? perceptionEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry:undefined;
 }
 export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersion) {
@@ -198,6 +219,7 @@ export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersi
   if (subjectKind==='persona' && version===bionicCatalogVersion) return bionicDigest;
   if (subjectKind==='persona' && version===ecologyCatalogVersion) return ecologyDigest;
   if (subjectKind==='persona' && version===culinaryCatalogVersion) return culinaryDigest;
+  if (subjectKind==='persona' && version===perceptionCatalogVersion) return perceptionDigest;
 }
 
 function boundedSchema(schema,depth=0) {
@@ -221,7 +243,8 @@ export function catalogSnapshot(definitions,subjectKind='persona',catalogVersion
   if (original && (subjectKind!=='persona' || catalogVersion!==lifeCatalogVersion)) throw Error('INVALID_TOOL_CATALOG');
   const catalogDigest=original?originalLifeDigest:toolCatalogDigest(subjectKind,catalogVersion);
   if (!catalogDigest) throw Error('INVALID_TOOL_CATALOG');
-  const policy=name=>catalogVersion===culinaryCatalogVersion ? culinaryEntries.get(name)
+  const policy=name=>catalogVersion===perceptionCatalogVersion ? perceptionEntries.get(name)
+    : catalogVersion===culinaryCatalogVersion ? culinaryEntries.get(name)
     : catalogVersion===ecologyCatalogVersion ? ecologyEntries.get(name)
     : catalogVersion===bionicCatalogVersion ? bionicEntries.get(name)
     : catalogVersion===chatCatalogVersion ? chatEntries.get(name)
@@ -269,6 +292,11 @@ export function validToolSet(person,snapshot) {
 
 export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=false}={}) {
   if (!Array.isArray(tools) || Object.keys(tools).length!==tools.length || tools.length>culinaryTownTools.length || tools.some(name=>typeof name!=='string') || new Set(tools).size!==tools.length) throw Error('INVALID_POLICY');
+  if (catalogVersion===perceptionCatalogVersion) {
+    if (tools.some(name=>!perceptionTownTools.includes(name))) throw Error('INVALID_POLICY');
+    const expanded=tools.some(name=>objectTools.includes(name));
+    return Object.freeze({tools:Object.freeze([...tools]),catalogVersion,catalogDigest:perceptionDigest,objectGrant:expanded});
+  }
   if (catalogVersion===culinaryCatalogVersion) {
     if (tools.some(name=>!culinaryTownTools.includes(name))) throw Error('INVALID_POLICY');
     const expanded=tools.some(name=>objectTools.includes(name));
@@ -325,11 +353,11 @@ export function trimToolResult(name,value,subjectKind='persona') {
   const policy=toolPolicy(name,subjectKind);
   if (!policy) return {status:'rejected',reasonCode:'CAPABILITY_UNAVAILABLE'};
   const maxResultBytes=subjectKind==='persona'
-    ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0,bionicEntries.get(name)?.maxResultBytes??0,ecologyEntries.get(name)?.maxResultBytes??0,culinaryEntries.get(name)?.maxResultBytes??0)
+    ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0,bionicEntries.get(name)?.maxResultBytes??0,ecologyEntries.get(name)?.maxResultBytes??0,culinaryEntries.get(name)?.maxResultBytes??0,perceptionEntries.get(name)?.maxResultBytes??0)
     : policy.maxResultBytes;
   let nodes=0;
   const copy=(v,depth=0)=>{
-    if (++nodes>1024 || depth>8) return undefined;
+    if (++nodes>4096 || depth>8) return undefined;
     if (typeof v==='string') return v.slice(0,2048);
     if (typeof v==='number' || typeof v==='boolean' || v===null) return v;
     if (Array.isArray(v)) return v.slice(0,['viewPlan','readRoom','readChat'].includes(name) && depth===1?32:16).map(item=>copy(item,depth+1)).filter(item=>item!==undefined);
