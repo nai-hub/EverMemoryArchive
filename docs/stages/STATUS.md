@@ -8,11 +8,11 @@
 
 唯一产品与架构基准：[EMA 正式版设计哲学与架构原则](../design/设计哲学与架构原则.md)。开发命令见[正式版入口](../design/README.md)。旧阶段记录已归档，不代表当前实施许可或上线结论。
 
-## 第十五阶段进展（`15-M1` 已完成研发与 QA 验收 · 暂不上线，待 `15-M2`/`15-M3` 齐备后统一上线） · 2026-12-22
+## 第十五阶段进展（`15-M1` / `15-M2` 已完成研发与 QA 验收 · 暂不上线，待 `15-M3` 齐备后统一上线） · 2026-12-22
 
 - **规划基准与统一文档**：[第十五阶段开发计划](rebuild/15-人类行为仿真演进开发计划.md) · [第十五阶段开发指南](rebuild/15-人类行为仿真演进开发指南.md)
-- **`15-M1`（已完成研发与 `ema_qa` Round 2 独立验收 `PASS`，未上线 · 现网保持 `0.6.7`）**：完成视野感知 Layer 2（`<=4` 直展 / `>=5` `contentsSummary`、`observe(focus/containerRef)`、`inspect` 容器目录分页、Page 0 设施优先于长背包、`sceneChanges <= 3`、`put/take` 刷新 `destinationRef` 与 `rememberPage` 同步、`ema-tools/8` 与 `seaside-r15-perception` 显式升级）、低摩擦具身（`STALE_REF`/`ALREADY_IN_ACTIVITY`/`ALREADY_FINISHED`、`YIELDABLE_ACTIVITIES` 轻让位、`focus` 到期防 `INVALID_BODY_BOUNDARY`、连续失败折叠、同室 `say` 引导）与对话回复保护（`isHardBusy`、`town.mjs` 轻活动不误清焦点、`finalOnly` 保留 `[sendChat, declineReply]` 与目标房间已读/焦点兜底、同轮草稿提示）。`pnpm test`（**960/960**）、`pnpm test:sdk`、`pnpm build:friends`（`dist/ema-friends-CY6xab`）、`pnpm test:town:browser`（`1366px`/`390px`）、`node scripts/rehearse-friends.mjs`（含 `0.6.7 online --perception · ema-tools/7 → 8`）与 `pnpm docs:governance`（72 份）全通过（`P0=0, P1=0, P2=0`）。
-- **`15-M2`（待启动研发）**：睡眠记忆巩固升级（同隐私域存量认知语义归并 `merges`、`stabilityDays` 回放强化与过期流水账 `fact` 修剪、`sleep_theme` 关联织网）。
+- **`15-M1`（已完成研发、QA 独立验收 `PASS` 并已提交本地 `f6452042`，暂未上线 · 现网保持 `0.6.7`）**：完成视野感知 Layer 2（`<=4` 直展 / `>=5` `contentsSummary`、`observe(focus/containerRef)`、`inspect` 容器目录分页、Page 0 设施优先于长背包、`sceneChanges <= 3`、`put/take` 刷新 `destinationRef` 与 `rememberPage` 同步、`ema-tools/8` 与 `seaside-r15-perception` 显式升级）、低摩擦具身（`STALE_REF`/`ALREADY_IN_ACTIVITY`/`ALREADY_FINISHED`、`YIELDABLE_ACTIVITIES` 轻让位、`focus` 到期防 `INVALID_BODY_BOUNDARY`、连续失败折叠、同室 `say` 引导）与对话回复保护（`isHardBusy`、`town.mjs` 轻活动不误清焦点、`finalOnly` 保留 `[sendChat, declineReply]` 与目标房间已读/焦点兜底、同轮草稿提示）。`pnpm test`（**960/960**）与全量离线门禁全通过。
+- **`15-M2`（已完成研发与 `ema_qa` 最终复验 `PASS`，暂未上线 · 现网保持 `0.6.7`）**：完成睡眠记忆巩固升级（`sleepConsolidationPlan` 突破 64 条上限至 96 条并生成脱敏 `cogRef`/`eventRef` 及同域 12 条历史锚点 `recentAnchors`；`consolidateSleep` 与 `parseSleepConsolidationJson` 向后兼容扩展 `merges`/`prunes`/`replayEventIds`/`associations`；`commitSleepConsolidation` 事务内严格按 `expectedVis = isPublicScope ? 'public' : 'personal'` 强制同域同权归并保留 `sourceEventId` 溯源、`replayEventIds` 延长 `stabilityDays`（封顶 365）、`prunes` 仅限过期 `fact`、以及同作用域 `sleep_theme` 双向写入 `memory_associations` 接入 1-hop 扩散检索）。`pnpm test`（**963/963**）、`pnpm test:sdk`、`pnpm build:friends`、`pnpm test:town:browser`（`1366px`/`390px`）、`node scripts/rehearse-friends.mjs` 与 `pnpm docs:governance`（72 份）全通过（`P0=0, P1=0, P2=0`）。
 - **`15-M3`（待启动研发）**：跨轮行为连贯、Tier 2 多跳个人路线与 90s 短续接、矛盾旧 `fact` 时序降权、轻量共处与 `socialClosingSoon`、`moodResidue` 余韵、动态节律与 `CONCEPT_SYNSETS` 概念同义簇检索。
 
 ## 问题修补与第十四阶段交付收尾（`0.6.6` 热修补已上线 · 原 `14-M5` 已并入第十五阶段 `15-M1`） · 2026-12-22

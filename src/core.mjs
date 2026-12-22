@@ -889,7 +889,7 @@ export function openCore(options) {
       effectOf: worldAgent.effectOf,
       publicContext: worldAgent.publicContext,
     });
-    function parseSleepConsolidationJson(rawText, events) {
+    function parseSleepConsolidationJson(rawText, events, scope = null) {
       if (typeof rawText !== 'string' || !rawText.trim() || containsToolProtocol(rawText)) return null;
       let candidate = rawText.trim();
       const fenced = candidate.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
@@ -949,11 +949,123 @@ export function openCore(options) {
           if (allValid) cognitions = parsedCogs;
         }
       }
+      const cogRefMap = scope?.cogRefMap ?? null;
+      const eventRefMap = scope?.eventRefMap ?? null;
+      const validCogRef = ref => typeof ref === 'string' && ref.trim().length > 0 && ref.trim().length <= 128 &&
+        ref.isWellFormed() && !ref.includes('\0') && !containsToolProtocol(ref) &&
+        (!cogRefMap || Object.hasOwn(cogRefMap, ref.trim()));
+      const validEventRef = ref => typeof ref === 'string' && ref.trim().length > 0 && ref.trim().length <= 128 &&
+        ref.isWellFormed() && !ref.includes('\0') && !containsToolProtocol(ref) &&
+        (!eventRefMap || Object.hasOwn(eventRefMap, ref.trim()));
+
+      const merges = [];
+      if (Array.isArray(obj.merges)) {
+        for (const item of obj.merges) {
+          if (merges.length >= 8) break;
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          if (!validCogRef(item.keepRef)) continue;
+          const keepRef = item.keepRef.trim();
+          if (!Array.isArray(item.dropRefs) || !item.dropRefs.length || item.dropRefs.length > 16) continue;
+          if (!item.dropRefs.every(validCogRef)) continue;
+          const dropRefs = [...new Set(item.dropRefs.map(r => r.trim()))].filter(r => r !== keepRef);
+          if (!dropRefs.length) continue;
+          let mergedValue;
+          if (item.mergedValue !== undefined) {
+            if (typeof item.mergedValue !== 'string' || !item.mergedValue.trim() || item.mergedValue.trim().length > 200 ||
+                !item.mergedValue.isWellFormed() || item.mergedValue.includes('\0') || containsToolProtocol(item.mergedValue)) {
+              continue;
+            }
+            mergedValue = item.mergedValue.trim();
+          }
+          let reason;
+          if (item.reason !== undefined) {
+            if (typeof item.reason !== 'string' || !item.reason.trim() || item.reason.trim().length > 128 ||
+                !item.reason.isWellFormed() || item.reason.includes('\0') || containsToolProtocol(item.reason)) {
+              continue;
+            }
+            reason = item.reason.trim();
+          }
+          merges.push({
+            keepRef,
+            dropRefs,
+            ...(mergedValue !== undefined && { mergedValue }),
+            ...(reason !== undefined && { reason }),
+          });
+        }
+      }
+
+      const prunes = [];
+      const seenPruneRefs = new Set();
+      if (Array.isArray(obj.prunes)) {
+        for (const item of obj.prunes) {
+          if (prunes.length >= 5) break;
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          if (!validCogRef(item.cogRef)) continue;
+          const cogRef = item.cogRef.trim();
+          if (seenPruneRefs.has(cogRef)) continue;
+          if (item.action !== 'demote' && item.action !== 'archive') continue;
+          let reason;
+          if (item.reason !== undefined) {
+            if (typeof item.reason !== 'string' || !item.reason.trim() || item.reason.trim().length > 128 ||
+                !item.reason.isWellFormed() || item.reason.includes('\0') || containsToolProtocol(item.reason)) {
+              continue;
+            }
+            reason = item.reason.trim();
+          }
+          seenPruneRefs.add(cogRef);
+          prunes.push({
+            cogRef,
+            action: item.action,
+            ...(reason !== undefined && { reason }),
+          });
+        }
+      }
+
+      const replayEventIds = [];
+      const seenReplayRefs = new Set();
+      if (Array.isArray(obj.replayEventIds)) {
+        for (const ref of obj.replayEventIds) {
+          if (replayEventIds.length >= 3) break;
+          if (!validEventRef(ref)) continue;
+          const cleanRef = ref.trim();
+          if (seenReplayRefs.has(cleanRef)) continue;
+          seenReplayRefs.add(cleanRef);
+          replayEventIds.push(cleanRef);
+        }
+      }
+
+      const associations = [];
+      const seenAssocPairs = new Set();
+      if (Array.isArray(obj.associations)) {
+        for (const item of obj.associations) {
+          if (associations.length >= 4) break;
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          if (!validEventRef(item.fromRef) || !validEventRef(item.toRef)) continue;
+          const fromRef = item.fromRef.trim();
+          const toRef = item.toRef.trim();
+          if (fromRef === toRef) continue;
+          if (item.relation !== undefined && item.relation !== 'sleep_theme') continue;
+          let weight = 0.7;
+          if (item.weight !== undefined) {
+            if (typeof item.weight !== 'number' || !Number.isFinite(item.weight)) continue;
+            weight = Number(Math.min(0.85, Math.max(0.4, item.weight || 0.7)).toFixed(4));
+          }
+          const pairKey = fromRef < toRef ? `${fromRef}\0${toRef}` : `${toRef}\0${fromRef}`;
+          if (seenAssocPairs.has(pairKey)) continue;
+          seenAssocPairs.add(pairKey);
+          associations.push({ fromRef, toRef, relation: 'sleep_theme', weight });
+        }
+      }
+
       return {
         summary: obj.summary.trim(),
         tags: [...new Set(obj.tags.map(t => t.trim()))],
         sourceEventIds,
         cognitions,
+        merges,
+        prunes,
+        replayEventIds,
+        associations,
       };
     }
 
@@ -1024,9 +1136,10 @@ export function openCore(options) {
         const systemPrompt = [
           '你是角色入睡后的只读记忆整理器。只整理当前单个隐私作用域内的真实经历，绝不混入或推断其他会话内容。',
           '禁止输出任何工具调用、工具协议标记或额外解释正文。',
-          '仅输出一段紧凑 JSON：{"summary":"简明阶段摘要(<=240字)","tags":["同义词或概念标签1","标签2"],"cognitions":[{"kind":"preference|trait|fact|boundary|relationship_note|wish","subject":"主题(<=64字)","value":"提炼出的稳定认知(<=200字)","salience":1..10}]}',
-          '其中 cognitions 为可选字段（最多 3 条，无稳定新认知时可省略或为空数组 []），仅基于当前单个隐私作用域内的真实经历提炼，严禁输出 self_alias/owner_alias。',
-          '输入中的 existingCognitions 为角色当前已有稳定认知，recentSummaries 为该作用域近期阶段摘要。严禁同义改写、微调措辞或换近义 subject 重复输出已有认知；仅在出现全新稳定认知，或发生明确事实修正/状态推进（此时应复用原 kind 与 subject）时才输出，否则 cognitions 必须为 []。',
+          '仅输出一段紧凑 JSON：{"summary":"简明阶段摘要(<=240字)","tags":["同义词或概念标签1","标签2"],"cognitions":[{"kind":"preference|trait|fact|boundary|relationship_note|wish","subject":"主题(<=64字)","value":"提炼出的稳定认知(<=200字)","salience":1..10}],"merges":[{"keepRef":"C04","dropRefs":["C11","C19"],"mergedValue":"合并后精炼表述(<=200字)","reason":"同义合并"}],"prunes":[{"cogRef":"C23","action":"demote|archive","reason":"过期一次性场景状态"}],"replayEventIds":["H02","H07"],"associations":[{"fromRef":"E03","toRef":"H02","relation":"sleep_theme","weight":0.72}]}',
+          '其中 cognitions（最多 3 条）、merges（最多 8 组）、prunes（最多 5 项）、replayEventIds（最多 3 个 eventRef）、associations（最多 4 项）均为可选扩展字段；无需整理时可省略或输出 []。',
+          '输入中的 existingCognitions 为角色当前已有稳定认知（带只读短索引 cogRef），recentSummaries 为该作用域近期阶段摘要，events（E*）为本批待整理事件，recentAnchors（H*）为同作用域近期重要历史锚点。严禁同义改写、微调措辞或换近义 subject 重复输出已有认知；仅在出现全新稳定认知，或发生明确事实修正/状态推进（此时应复用原 kind 与 subject）时才输出 cognitions，严禁输出 self_alias/owner_alias。',
+          'merges 仅对 existingCognitions 中表述不同但核心意思高度重合的存量认知进行归并，严禁把 personal 并入 public，严禁归并 self_alias/owner_alias 或误消去 boundary/trait/growth_trait；prunes 仅针对已明显过时的一次性场景流水账 fact，严禁触碰 boundary/alias/trait/relationship_note；replayEventIds 用于标记对角色有长期情感/关系/成长意义的历史锚点；associations 仅在同作用域的 E*/H* 事件间建立隐含跨天跨地点主题关联（relation 固定 sleep_theme）。',
         ].join('\n');
 
         for (let i = 0; i < plan.scopes.length; i++) {
@@ -1038,7 +1151,17 @@ export function openCore(options) {
             scopeKind: scope.scopeKind,
             existingCognitions: scope.existingCognitions ?? [],
             recentSummaries: scope.recentSummaries ?? [],
-            events: scope.events,
+            events: (scope.events ?? []).map(e => ({
+              ...(e.eventRef !== undefined && { eventRef: e.eventRef }),
+              eventId: e.eventId,
+              version: e.version,
+              source: e.source,
+              category: e.category,
+              occurredAt: e.occurredAt,
+              importance: e.importance,
+              description: e.description,
+            })),
+            ...(Array.isArray(scope.recentAnchors) && scope.recentAnchors.length > 0 && { recentAnchors: scope.recentAnchors }),
           });
           const userMsg = sdk?.userText
             ? sdk.userText(userPrompt)
@@ -1081,7 +1204,7 @@ export function openCore(options) {
           const validRecords = records.length > 0 && records.every(r =>
             r?.payload?.role === 'assistant' && r?.payload?.type === 'text' && typeof r.payload.text === 'string');
           const rawText = validRecords ? records.map(r => r.payload.text).join('') : '';
-          const parsed = validRecords ? parseSleepConsolidationJson(rawText, scope.events) : null;
+          const parsed = validRecords ? parseSleepConsolidationJson(rawText, scope.events, scope) : null;
           if (!parsed) {
             hadInvalidOutput = true;
             finalReason ??= 'INVALID_OUTPUT';
@@ -1098,6 +1221,12 @@ export function openCore(options) {
             sourceEventIds: parsed.sourceEventIds,
             coveredEventIds: scope.events.map(e => e.eventId),
             crystallizedCognitions: parsed.cognitions,
+            merges: parsed.merges,
+            prunes: parsed.prunes,
+            replayEventIds: parsed.replayEventIds,
+            associations: parsed.associations,
+            cogRefMap: scope.cogRefMap ?? null,
+            eventRefMap: scope.eventRefMap ?? null,
             at: now(),
           });
           scopesCompleted++;
