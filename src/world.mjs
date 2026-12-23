@@ -1,7 +1,8 @@
+import {customPack, bindWorldPack} from './world-pack-context.mjs';
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
-import {resolveDefId, salienceTierOf, getDef, visualCategoryOf, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
+import {createCatalogRegistry, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
 import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
-import {sightInfo, defaultRegionForPlace, defaultAnchorPlaceForSight, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
+import {createRegionRegistry, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
 import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
 import {toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,validArgs,validV2,validV3,validV5,validV6,validV7,validV8} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
@@ -39,7 +40,7 @@ export function ensureSightTables(db) {
     ) STRICT;
     CREATE TABLE IF NOT EXISTS world_place_regions (
       placeId TEXT PRIMARY KEY REFERENCES world_places,
-      regionId TEXT NOT NULL CHECK(regionId IN ('coastal','town','hillside')),
+      regionId TEXT NOT NULL ${customPack(db) ? 'CHECK(length(regionId)>0)' : "CHECK(regionId IN ('coastal','town','hillside'))"},
       source TEXT NOT NULL DEFAULT 'seed'
     ) STRICT;
     CREATE TABLE IF NOT EXISTS world_place_sights (
@@ -66,10 +67,13 @@ export function ensureDefaultPlaceRegions(db) {
     : 'SELECT id, name FROM world_places ORDER BY rowid ASC').all();
   if (!places.length) return;
   const ins = db.prepare('INSERT OR IGNORE INTO world_place_regions(placeId, regionId, source) VALUES(?,?,?)');
+  const pack = customPack(db);
+  const {defaultRegionForPlace} = createRegionRegistry(pack);
   for (const p of places) {
     const seedRegion = defaultRegionForPlace(p.id);
     if (seedRegion) ins.run(p.id, seedRegion, 'seed');
   }
+  if (pack) return;
   const existing = new Map(db.prepare('SELECT placeId, regionId FROM world_place_regions').all().map(r => [r.placeId, r.regionId]));
   const pending = places.filter(p => !existing.has(p.id));
   if (!pending.length) return;
@@ -110,6 +114,7 @@ export function ensureCatalogSight(db, sightId, fallbackPlaceId = null) {
   ensureSightTables(db);
   const existing = db.prepare('SELECT id, name, placeId, focusable, direct FROM world_sights WHERE id=?').get(sightId);
   if (existing) return existing;
+  const {sightInfo, defaultAnchorPlaceForSight} = createRegionRegistry(customPack(db));
   const def = sightInfo(sightId);
   if (!def) throw Error('INVALID_ARGUMENT');
   const preferred = defaultAnchorPlaceForSight(sightId);
@@ -187,6 +192,7 @@ const businessKey = (c, callId) => c.subjectKind === 'world_agent'
   : digest([c.worldInstanceId, c.personaId, c.turnId, callId]);
 
 export function createWorld({ db, tx, now, authorize, publish, clock=now, person, privateLetter, plans, body, memory, goals, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
+  const {resolveDefId, salienceTierOf, getDef, visualCategoryOf} = createCatalogRegistry(customPack(db));
   if (![tx, now, authorize, publish].every(fn => typeof fn === 'function')) throw new TypeError('world dependencies');
   function write(fn) {
     return tx(() => {
@@ -289,6 +295,12 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       if (sights?.length) seedSights(db, sights, false);
       social?.seed({places,actors});
       ensureDefaultPlaceRegions(db);
+      if (customPack(db)) {
+        for (const place of places) for (const sightId of place.sightIds ?? []) {
+          ensureCatalogSight(db, sightId, place.id);
+          db.prepare('INSERT INTO world_place_sights(sightId,placeId) VALUES(?,?)').run(sightId,place.id);
+        }
+      }
       worldAgent?.seed({places,sources});
       return true;
     });
@@ -1334,4 +1346,40 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     });
   }
   return { seed, context, snapshot, dispatch, lookup, executePlan };
+}
+
+// Called inside openTown's single writer transaction, before any pack-dependent DDL.
+export function installWorldPack(db, worldInstanceId, requested, at, {SEASIDE_INSTANCE, SEASIDE_PACK, SEASIDE_DIGEST, validateWorldPack}) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  const exists = name => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+  const seeded = exists('world_seed') && db.prepare('SELECT 1 FROM world_seed').get();
+  const prior = exists('world_pack_manifests');
+  db.exec(`CREATE TABLE IF NOT EXISTS world_pack_manifests(
+    worldInstanceId TEXT PRIMARY KEY, packId TEXT NOT NULL, packVersion TEXT NOT NULL,
+    schemaVersion TEXT NOT NULL, digest TEXT NOT NULL, packJson TEXT NOT NULL, updatedAt INTEGER NOT NULL
+  ) STRICT`);
+  const rows = db.prepare('SELECT * FROM world_pack_manifests LIMIT 2').all();
+  const record = rows[0];
+  let pack = requested ?? SEASIDE_PACK;
+  if (record) {
+    if (!seeded || rows.length !== 1 || record.worldInstanceId !== worldInstanceId) throw Error('WORLD_PACK_CONFLICT');
+    // Check bounded, validated data before canonicalizing. Only the expanded
+    // snapshot may be persisted (not the bundled descriptor shorthand).
+    let saved;
+    try {
+      saved = JSON.parse(record.packJson);
+      pack = validateWorldPack(saved);
+    } catch { throw Error('WORLD_PACK_CORRUPT'); }
+    if (record.digest !== canonicalDigest(saved) || (pack === SEASIDE_PACK && record.digest !== SEASIDE_DIGEST)) throw Error('WORLD_PACK_CORRUPT');
+    if (record.packId !== pack.id || record.schemaVersion !== pack.schema || record.packVersion !== pack.version ||
+        (requested && record.digest !== canonicalDigest(requested))) throw Error('WORLD_PACK_CONFLICT');
+  } else {
+    if (prior || (seeded && pack !== SEASIDE_PACK)) throw Error('WORLD_PACK_CONFLICT');
+    db.prepare(`INSERT INTO world_pack_manifests(worldInstanceId,packId,packVersion,schemaVersion,digest,packJson,updatedAt)
+      VALUES(?,?,?,?,?,?,?)`).run(worldInstanceId,pack.id,pack.version,pack.schema,
+      pack===SEASIDE_PACK ? SEASIDE_DIGEST : canonicalDigest(pack),JSON.stringify(pack),at);
+  }
+  if (worldInstanceId===SEASIDE_INSTANCE && pack!==SEASIDE_PACK) throw Error('WORLD_PACK_CONFLICT');
+  bindWorldPack(db,pack);
+  return pack;
 }

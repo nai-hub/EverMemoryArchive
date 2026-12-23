@@ -115,3 +115,31 @@ export function isCoastalRegionHint(text) {
 export function isHillsideRegionHint(text) {
   return typeof text === 'string' && /山|坡|高地|岭|hill|ridge|slope/i.test(text);
 }
+
+// A custom pack defines both ends of an edge. No geographic inference by
+// display name, and no inherited anchors from the legacy map.
+const registries = new WeakMap();
+export function createRegionRegistry(pack) {
+  if (!pack || pack.id === 'preset.seaside') return legacyRegions;
+  if (registries.has(pack)) return registries.get(pack);
+  const byId = rows => Object.freeze(Object.fromEntries(rows.map(row => [row.id, row])));
+  const regions = byId(pack.regions), sights = byId(pack.sights);
+  const lookup = map => id => typeof id === 'string' && Object.hasOwn(map,id) ? map[id] : null;
+  const region = lookup(regions), sight = lookup(sights);
+  const registry = Object.freeze({
+    regions, regionInfo: region, sightInfo: sight, sightCatalogList: () => Object.values(sights),
+    defaultRegionForPlace: id => pack.places.find(p => p.id === id)?.regionId ?? null,
+    defaultAnchorPlaceForSight: id => pack.places.find(p => p.sightIds?.includes(id))?.id ?? null,
+    canPlaceUseRegion(id, neighbors = []) {
+      return !!region(id) && Array.isArray(neighbors) && neighbors.every(n =>
+        region(id).allowedNeighbors.includes(n) && region(n)?.allowedNeighbors.includes(id));
+    },
+    canObserveSightInRegion(id, placeRegion) {
+      return !!(sight(id)?.allowedRegions.includes(placeRegion) && region(placeRegion)?.availableSights.includes(id));
+    },
+  });
+  registries.set(pack, registry);
+  return registry;
+}
+const legacyRegions = Object.freeze({ regions: WORLD_REGIONS, regionInfo, sightInfo, sightCatalogList,
+  defaultRegionForPlace, defaultAnchorPlaceForSight, canPlaceUseRegion, canObserveSightInRegion });

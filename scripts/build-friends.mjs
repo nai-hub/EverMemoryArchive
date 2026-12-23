@@ -12,10 +12,10 @@ const workbench='workbenches/ema-friends';
 const engine=[
   'item-catalog','craft-recipes','environment-rules','town-upgrade','object-rules','conversation-tools','tool-catalog','body-dimensions','cognition','cleanup','core','delivery','gate','life-tools','life-opportunities','personal-goals','plan-routes','material','penguin','penguin-worker','planning',
   'runtime','turn-control','social-directory','world-management','plan-schedule','social','stages','store','town','town-models','town-budget','town-admin','town-connections','town-growth','town-maintenance','town-archive','town-bilibili','town-channels','town-identity',
-  'town-qq','town-room','town-training','town-world','world','world-agent','world-regions',
+  'town-qq','town-room','town-training','town-world','world','world-agent','world-regions','world-pack','world-pack-context',
 ];
 const assets=[
-  'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json','lib/local.mjs','lib/service.mjs',
+  'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json','lib/presets/seaside.pack.json','lib/local.mjs','lib/service.mjs',
   'ui/town-glyphs.png','ui/town-scene.png','ui/town-overworld.webp','ui/town-sources.txt',
   'ui/town.html','ui/town.js','ui/town.css','ui/town-garden.svg','ui/town-sea.svg','ui/icon.svg','ui/icon.webp',
 ];
@@ -107,7 +107,11 @@ try {
   include('package.json',read(repo,'plugin/package.json'));
   for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v069/')}`,read(repo,`plugin/${workbench}/${name}`));
   include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
-  for (const name of engine) include(`${workbench}/lib-v069/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
+  for (const name of engine) {
+    const data=read(repo,`src/${name}.mjs`);
+    include(`${workbench}/lib-v069/engine/${name}.mjs`,name==='world-pack'
+      ? Buffer.from(data.toString().replaceAll('../plugin/workbenches/ema-friends/lib/','../')) : data);
+  }
   for (const [name,digest] of Object.entries(companion)) {
     const data=read(repo,`vendor/companion/${name}`);
     assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);

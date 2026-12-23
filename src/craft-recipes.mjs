@@ -1,7 +1,7 @@
 // Pure deterministic five-slot cooking synthesis engine (113 lifestyle recipes + tea/milk-tea/coffee/soups + emaSeaside).
 // Zero LLM calls, zero prompt spoilers (P03/P08).
 
-import { defaultTagsFor, getDef } from './item-catalog.mjs';
+import { createCatalogRegistry, defaultTagsFor, getDef } from './item-catalog.mjs';
 
 export const SEASIDE_COOKBOOK_PAGES = Object.freeze([
   '【海边小厨杂记】炒锅（海盐小灶台）擅长煎、炒、烤与面点烘焙；水锅（陶土茶壶）需加清水或鲜牛奶，用来煮茶、煮咖啡、熬粥与煲汤。相同食材放多份只会融成一锅且多消耗材料，切记别把贝壳或书本丢进锅里，也别把甜水果与生肉海鲜硬炖在一起。',
@@ -1714,7 +1714,7 @@ function matchUniqueSlots(uniqueMats, slots, strictNoExtraUnique) {
   return matchRequired(0);
 }
 
-export function evaluateCraft({ applianceId, applianceDefId, affordance, items, maxInputs = 5 }) {
+function evaluateSeasideCraft({ applianceId, applianceDefId, affordance, items, maxInputs = 5 }) {
   const cap = Number.isSafeInteger(maxInputs) && maxInputs >= 1 ? maxInputs : 5;
   if (!Array.isArray(items) || items.length === 0 || items.length > cap) {
     return { ok: false, reasonCode: 'INVALID_ARGUMENT' };
@@ -1834,6 +1834,86 @@ export function evaluateCraft({ applianceId, applianceDefId, affordance, items, 
   return { ok: false, reasonCode: 'INCOMPATIBLE' };
 }
 
-export function craftRecipeList() {
-  return RECIPES;
+// A recipe only describes a transformation. References, rights, occupancy and
+// writes remain with object-rules; no names, aliases or prose authorize inputs.
+const evaluators = new WeakMap();
+const incompatible = () => ({ ok: false, reasonCode: 'INCOMPATIBLE' });
+const invalid = () => ({ ok: false, reasonCode: 'INVALID_ARGUMENT' });
+
+function packEvaluator(pack) {
+  const catalog = createCatalogRegistry(pack);
+  const byTemplate = new Map();
+  for (const recipe of pack.recipes) {
+    for (const template of recipe.applianceTemplates) {
+      if (!byTemplate.has(template)) byTemplate.set(template, new Map());
+      const byAction = byTemplate.get(template);
+      if (!byAction.has(recipe.affordance)) byAction.set(recipe.affordance, []);
+      byAction.get(recipe.affordance).push(recipe);
+    }
+  }
+  function inputBounds(template, affordance, cap = 5) {
+    let minInputs = 6, maxInputs = 0;
+    for (const r of byTemplate.get(template)?.get(affordance) ?? []) {
+      if (r.minInputs > cap) continue;
+      minInputs = Math.min(minInputs, r.minInputs);
+      maxInputs = Math.max(maxInputs, Math.min(r.maxInputs, cap));
+    }
+    return minInputs <= maxInputs ? { minInputs, maxInputs } : null;
+  }
+  function evaluate({ applianceDefId, applianceTemplate, affordance, items, maxInputs = 5 }) {
+    if (!Number.isSafeInteger(maxInputs) || !Array.isArray(items) || !items.length || items.length > Math.min(5, maxInputs)) return invalid();
+    const appliance = catalog.getDef(applianceDefId)?.fixture;
+    if (applianceDefId != null && (!appliance?.affordances.includes(affordance) ||
+        (applianceTemplate != null && appliance.template !== applianceTemplate))) return incompatible();
+    const recipes = byTemplate.get(applianceTemplate ?? appliance?.template)?.get(affordance);
+    if (!recipes) return incompatible();
+    const counts = new Map(), tags = new Set();
+    for (const item of items) {
+      if (!item || typeof item.id !== 'string' || !item.id) return invalid();
+      const def = catalog.getDef(item.defId);
+      if (!def || !['material', 'consumable', 'item'].includes(def.kind)) return incompatible();
+      const count = (counts.get(item.id) ?? 0) + 1;
+      const available = item.availablePortions ?? 1;
+      if (!Number.isSafeInteger(available) || count > available) return { ok: false, reasonCode: 'INSUFFICIENT_QUANTITY' };
+      counts.set(item.id, count);
+      for (const tag of def.defaultTags) tags.add(tag);
+      for (const tag of item.tags ?? []) tags.add(tag);
+    }
+    // Declaration order is the stable precedence between overlapping recipes.
+    const recipe = recipes.find(r => items.length >= r.minInputs && items.length <= r.maxInputs && r.requiredTags.every(t => tags.has(t)));
+    if (!recipe) return incompatible();
+    const output = catalog.getDef(recipe.outputDefId);
+    if (!output || !['material', 'consumable', 'item'].includes(output.kind)) return incompatible();
+    const kind = output.consumable?.kind ?? output.kind;
+    const portions = recipe.outputPortions ?? output.consumable?.portions ?? 1;
+    if (!['food', 'water', 'ingredient', 'material', 'item'].includes(kind) || output.category === 'vessel' ||
+        !Number.isSafeInteger(portions) || portions < 1 || portions > 1000 ||
+        !Number.isSafeInteger(recipe.durationSec) || recipe.durationSec < 0) return incompatible();
+    return {
+      ok: true, recipeId: recipe.id, durationSec: recipe.durationSec, duplicateWaste: false,
+      output: {
+        defId: output.defId, name: output.name, kind, portions,
+        flavorTags: recipe.flavorTags ?? [], feedback: `制成了${output.name}。`,
+      },
+    };
+  }
+  return Object.freeze(Object.assign(evaluate, { evaluateCraft: evaluate, inputBounds, craftRecipeList: () => pack.recipes }));
+}
+
+const seasideEvaluator = Object.freeze(Object.assign(evaluateSeasideCraft, {
+  evaluateCraft: evaluateSeasideCraft, craftRecipeList: () => RECIPES,
+}));
+
+export function createCraftEvaluator(pack = null) {
+  if (!pack || pack.id === 'preset.seaside') return seasideEvaluator;
+  if (!evaluators.has(pack)) evaluators.set(pack, packEvaluator(pack));
+  return evaluators.get(pack);
+}
+
+export function evaluateCraft(input, pack) {
+  return createCraftEvaluator(pack)(input);
+}
+
+export function craftRecipeList(pack) {
+  return createCraftEvaluator(pack).craftRecipeList();
 }

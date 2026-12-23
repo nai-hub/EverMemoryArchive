@@ -2,20 +2,21 @@
 import { randomUUID } from 'node:crypto';
 import { digest, id } from './runtime.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, evaluatePlaceEnvironment, evaluateEntityWetness, settleEntitySurface } from './environment-rules.mjs';
-import { evaluateCraft } from './craft-recipes.mjs';
+import { createCraftEvaluator } from './craft-recipes.mjs';
+import { customPack, worldPackOf } from './world-pack-context.mjs';
 import { objectGrants } from './tool-catalog.mjs';
 import {
-  resolveDefId, getDef, isValidFixtureTemplate, isSystemFixtureTemplate, defaultTagsFor,
+  ENTITY_DEFAULTS, resolveDefId, getDef, isValidFixtureTemplate, isSystemFixtureTemplate, defaultTagsFor,
   salienceTierOf, visualCategoryOf, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS,
 } from './item-catalog.mjs';
 
 const RULE = 1, MAX_DEPTH = 8;
 export const FOLD_THRESHOLD = 5;
 
-function buildContentsSummary(items) {
+function buildContentsSummary(items, db) {
   const sorted = [...items].sort((a, b) => {
-    const ta = salienceTierOf(a.defId);
-    const tb = salienceTierOf(b.defId);
+    const ta = salienceTierOf(a.defId, db);
+    const tb = salienceTierOf(b.defId, db);
     if (ta !== tb) return ta - tb;
     if (a.name !== b.name) return a.name < b.name ? -1 : 1;
     if (a.id !== b.id) return a.id < b.id ? -1 : 1;
@@ -23,7 +24,7 @@ function buildContentsSummary(items) {
   });
   const counts = new Map();
   for (const item of sorted) {
-    const cat = visualCategoryOf(item.defId, item.facTemplate);
+    const cat = visualCategoryOf(item.defId, item.facTemplate, db);
     counts.set(cat, (counts.get(cat) ?? 0) + 1);
   }
   const categories = [...counts.entries()]
@@ -196,6 +197,20 @@ function createUnifiedSchema(db) {
       receiptId TEXT UNIQUE NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS world_notes_target ON world_notes(targetType, targetId, createdAt);
+  `);
+  // Private work in progress, never serialized into world_entities.state.
+  // The receipt is written by world.record later in this same transaction.
+  if (customPack(db)) db.exec(`
+    CREATE TABLE IF NOT EXISTS entity_craft_jobs(
+      entityId TEXT PRIMARY KEY REFERENCES entity_fixtures(entityId),
+      placeId TEXT NOT NULL REFERENCES world_places,
+      personaId TEXT NOT NULL REFERENCES world_actors,
+      startReceiptId TEXT UNIQUE NOT NULL REFERENCES world_calls(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+      recipeId TEXT NOT NULL,
+      startedAt INTEGER NOT NULL,
+      readyAt INTEGER NOT NULL CHECK(readyAt > startedAt),
+      remaining INTEGER NOT NULL CHECK(remaining BETWEEN 1 AND 1000)
+    ) STRICT;
   `);
   if (hasTable(db, 'people')) {
     db.exec(`
@@ -536,7 +551,7 @@ export function evaluatePlantState(db, itemId, at) {
       const lit = e.placeId != null && e.holderId == null && e.parentId == null && (
         !envEnabled
           ? staticLit
-          : ((solarCycle(a).naturalLit || anyLampLit) && !blackout)
+          : ((solarCycle(a, customPack(db)?.environment).naturalLit || anyLampLit) && !blackout)
       );
 
       if (lit && hoursAbove200 > 0) {
@@ -595,28 +610,57 @@ export function readBulletinNotices(db, entityId, { limit = 12 } = {}) {
     }));
 }
 
-export function ensureSquareSystemFixtures(db, at = null) {
+// Historical low-level callers do not install a manifest. Derive only their
+// original square fixtures from the legacy catalog, not a second descriptor.
+function legacySystemFixtures() {
+  const fixtures = [];
+  for (const [id, defId] of Object.entries(ENTITY_DEFAULTS)) {
+    const def = getDef(defId);
+    if (def?.fixture?.systemOnly) fixtures.push({ id, defId, name: def.defaultName, placeId: 'square',
+      role: def.fixture.template === 'bulletin' ? 'bulletin' : 'eternal_lamp' });
+  }
+  return fixtures;
+}
+
+export function isProtectedEntity(db, entityId) {
+  const pack = customPack(db);
+  if (!pack) return SYSTEM_PROTECTED_ENTITY_IDS.has(entityId);
+  return !!(pack.catalog.systemFixtures?.some(f => f.id === entityId) ||
+    pack.catalog.protectedEntityIds?.includes(entityId) || pack.protectedEntityIds?.includes(entityId));
+}
+
+export function ensureSystemFixtures(db, pack, at = null) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
-  if (!hasTable(db, 'world_places') || !db.prepare("SELECT 1 FROM world_places WHERE id='square'").get()) {
+  pack = worldPackOf(db) ?? pack;
+  const custom = pack != null && pack.id !== 'preset.seaside';
+  if (!custom && (!hasTable(db, 'world_places') || !db.prepare("SELECT 1 FROM world_places WHERE id='square'").get())) {
     return { ensured: [] };
   }
   const ensured = [];
-  if (!db.prepare("SELECT 1 FROM world_entities WHERE id='town-bulletin'").get()) {
+  for (const f of pack ? pack.catalog.systemFixtures ?? [] : legacySystemFixtures()) {
+    const bulletin = f.role === 'bulletin';
+    valid(bulletin || f.role === 'eternal_lamp');
+    const template = bulletin ? 'bulletin' : 'lamp';
+    const capacity = bulletin ? 12 : 1;
+    const old = entityById(db, f.id);
+    if (old) {
+      if (custom) valid(old.defId === f.defId && old.placeId === f.placeId && old.fixed === 1 && old.rule === RULE &&
+        old.template === template && old.source === 'built_in' && !old.affordances.length && (bulletin || old.state.lit === true));
+      continue;
+    }
+    if (custom) valid(floorCount(db, f.placeId) < 64 && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(f.placeId));
     ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
-      VALUES('town-bulletin','fixture.bulletin.town','小镇公告栏',1,1,NULL,'[]','square',NULL,NULL,'{}',1)`).run());
+      VALUES(?,?,?,1,1,NULL,'[]',?,NULL,NULL,?,1)`).run(f.id, f.defId, f.name, f.placeId, defaultState(template)));
     ensure(db.prepare(`INSERT INTO entity_fixtures(entityId,template,capacity,affordances,source)
-      VALUES('town-bulletin','bulletin',12,'[]','built_in')`).run());
-    ensured.push('town-bulletin');
-  }
-  if (!db.prepare("SELECT 1 FROM world_entities WHERE id='square-lamp'").get()) {
-    ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
-      VALUES('square-lamp','fixture.lamp.lighthouse','灯塔长明灯',1,1,NULL,'[]','square',NULL,NULL,'{"lit":true}',1)`).run());
-    ensure(db.prepare(`INSERT INTO entity_fixtures(entityId,template,capacity,affordances,source)
-      VALUES('square-lamp','lamp',1,'[]','built_in')`).run());
-    ensured.push('square-lamp');
+      VALUES(?,?,?,'[]','built_in')`).run(f.id, template, capacity));
+    ensured.push(f.id);
   }
   return { ensured };
+}
+
+export function ensureSquareSystemFixtures(db, at = null) {
+  return ensureSystemFixtures(db, worldPackOf(db), at);
 }
 
 export function checkEntityRemovable(db, entityId, { nowMs = null } = {}) {
@@ -637,7 +681,7 @@ export function checkEntityRemovable(db, entityId, { nowMs = null } = {}) {
   if (!row || row.rule !== RULE || (row.placeId === null && row.holderId === null && row.parentId === null)) {
     return { removable: false, reasonCode: 'NOT_AVAILABLE', reason: '对象不存在或已离场' };
   }
-  if (SYSTEM_PROTECTED_ENTITY_IDS.has(row.id) || ['seed', 'built_in'].includes(row.facSource)) {
+  if (isProtectedEntity(db, row.id) || row.facSource === 'built_in' || (!customPack(db) && row.facSource === 'seed')) {
     return { removable: false, reasonCode: 'PROTECTED_ENTITY', reason: '系统固有核心设施不可移除' };
   }
   if (row.owner !== null || row.users !== '[]') {
@@ -671,6 +715,9 @@ export function checkEntityRemovable(db, entityId, { nowMs = null } = {}) {
   if (db.prepare('SELECT 1 FROM world_entities WHERE parentId=? AND rule=1 LIMIT 1').get(row.id)) {
     return { removable: false, reasonCode: 'CONTAINER_NOT_EMPTY', reason: '请先移除容器内的物品后再删除空容器' };
   }
+  if (row.facTemplate && hasTable(db, 'entity_craft_jobs') && db.prepare('SELECT 1 FROM entity_craft_jobs WHERE entityId=?').get(row.id)) {
+    return { removable: false, reasonCode: 'TARGET_OCCUPIED', reason: '工位正在加工或尚有成品未取回' };
+  }
   if (hasTable(db, 'entity_occupancy') && db.prepare('SELECT 1 FROM entity_occupancy WHERE entityId=? LIMIT 1').get(row.id)) {
     return { removable: false, reasonCode: 'TARGET_OCCUPIED', reason: '该物品/设施当前正在被角色使用，请稍后再试' };
   }
@@ -683,7 +730,7 @@ export function checkEntityRemovable(db, entityId, { nowMs = null } = {}) {
       db.prepare("SELECT 1 FROM mat_activities WHERE itemId=? AND status='active' LIMIT 1").get(row.id)) {
     return { removable: false, reasonCode: 'TARGET_OCCUPIED', reason: '该物品/设施当前正在被角色使用，请稍后再试' };
   }
-  const shape = shapeOfEntity(row);
+  const shape = shapeOfEntity(row, db);
   const kind = row.facTemplate ? 'facility'
     : shape ? shape
     : row.readableRule === 1 ? 'book'
@@ -840,17 +887,17 @@ export function spawnWorldEntity(db, { id: givenId, defId, name, placeId, source
   valid(db.isTransaction && typeof defId === 'string' && typeof placeId === 'string' &&
     typeof sourceEvent === 'string' && sourceEvent.length > 0 && Number.isSafeInteger(at));
   ensureEntityTables(db);
-  const def = getDef(defId);
+  const def = getDef(defId, db);
   valid(!!def && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(placeId));
   valid(floorCount(db, placeId) < limit);
   const entityId = givenId ?? randomUUID();
   valid(id(entityId) && !db.prepare('SELECT 1 FROM world_entities WHERE id=?').get(entityId));
   const entityName = name ?? def.defaultName;
   valid(typeof entityName === 'string' && !!entityName.trim() && entityName.length <= 64 && entityName.isWellFormed() && !entityName.includes('\0'));
-  const tags = defaultTagsFor(defId);
+  const tags = defaultTagsFor(defId, db);
   const consSpec = consumable !== undefined
     ? consumable
-    : (def.consumable ? { kind: def.consumable.kind, total: 1, portions: 1 } : null);
+    : (def.consumable ? { kind: def.consumable.kind, total: def.consumable.total ?? 1, portions: def.consumable.portions ?? 1 } : null);
   const initialPortions = consSpec ? consSpec.portions : 0;
   ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
     VALUES(?,?,?,1,?,NULL,'[]',?,NULL,NULL,'{}',1)`)
@@ -881,21 +928,26 @@ export function seedFacilities(db, facilities = [], idempotent = false, limit = 
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
   if (!Array.isArray(facilities)) throw Error('INVALID_OBJECT_RULE');
+  const pack = customPack(db);
   for (const f of facilities) {
     valid(f && typeof f === 'object' && id(f.id) && typeof f.name === 'string' && !!f.name.trim() && f.name.length <= 64 &&
-      isSystemFixtureTemplate(f.template) && !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(f.placeId));
+      !!db.prepare('SELECT 1 FROM world_places WHERE id=?').get(f.placeId));
+    const defId = resolveDefId(f, db);
+    const fixture = getDef(defId, db)?.fixture;
+    const template = f.template ?? (pack ? fixture?.template : null);
+    valid(isSystemFixtureTemplate(template, db));
+    if (pack) valid((!f.defId || defId === f.defId) && fixture?.template === template && template !== 'bulletin');
     const capacity = f.capacity ?? 1;
     valid(Number.isSafeInteger(capacity) && capacity >= 1 && capacity <= 16);
-    const affordances = f.affordances ?? defaultAffordances(f.template);
+    const affordances = pack ? fixture.affordances : f.affordances ?? defaultAffordances(template);
     valid(Array.isArray(affordances) && affordances.length <= 8 && affordances.every(a => typeof a === 'string' && a.trim()));
     valid(f.state === undefined || (f.state && typeof f.state === 'object' && !Array.isArray(f.state) && JSON.stringify(f.state).length <= 1024));
-    const state = defaultState(f.template, f.state);
-    const defId = resolveDefId({ id: f.id, defId: f.defId, template: f.template, name: f.name });
+    const state = defaultState(template, f.state);
     if (idempotent) {
       const prior = db.prepare(`SELECT e.*,ef.template,ef.capacity,ef.affordances,ef.source FROM world_entities e
         JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.id=?`).get(f.id);
       if (prior) {
-        valid(prior.template === f.template && prior.placeId === f.placeId && prior.capacity === capacity && prior.name === f.name &&
+        valid((!pack || prior.defId === defId) && prior.template === template && prior.placeId === f.placeId && prior.capacity === capacity && prior.name === f.name &&
           prior.affordances === JSON.stringify(affordances) && prior.source === 'seed' && prior.rule === 1);
         continue;
       }
@@ -905,12 +957,12 @@ export function seedFacilities(db, facilities = [], idempotent = false, limit = 
     ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
       VALUES(?,?,?,1,1,NULL,'[]',?,NULL,NULL,?,1)`).run(f.id, defId, f.name, f.placeId, state));
     ensure(db.prepare("INSERT INTO entity_fixtures(entityId,template,capacity,affordances,source) VALUES(?,?,?,?,'seed')")
-      .run(f.id, f.template, capacity, JSON.stringify(affordances)));
-    if (f.template === 'shelf') {
+      .run(f.id, template, capacity, JSON.stringify(affordances)));
+    if (template === 'shelf') {
       ensure(db.prepare('INSERT INTO entity_containers(entityId,capacity,opened,transparent,acceptTags) VALUES(?,?,1,0,?)')
         .run(f.id, capacity, '["book"]'));
     }
-    if (f.template === 'planter') {
+    if (template === 'planter') {
       db.prepare('INSERT OR IGNORE INTO world_plant_states(itemId,hydrated,waterUnits,lastWateredAt,lastSourceId,revision) VALUES(?,0,0,NULL,NULL,1)').run(f.id);
     }
   }
@@ -921,7 +973,7 @@ export function seedPlantStates(db, items = [], idempotent = false, at = null) {
   ensureEntityTables(db);
   if (!Array.isArray(items)) return;
   for (const item of items) {
-    if (item && (item.id === 'plant' || item.template === 'planter' || item.defId === 'herb.mint_plant' || item.defId === 'fixture.planter')) {
+    if (item && (item.template === 'planter' || (!customPack(db) && (item.id === 'plant' || item.defId === 'herb.mint_plant' || item.defId === 'fixture.planter')))) {
       if (idempotent) {
         db.prepare('INSERT OR IGNORE INTO world_plant_states(itemId,hydrated,waterUnits,lastWateredAt,lastSourceId,revision,lastEvaluatedAt) VALUES(?,0,0,NULL,NULL,1,?)').run(item.id, at);
       } else {
@@ -934,10 +986,11 @@ export function seedPlantStates(db, items = [], idempotent = false, at = null) {
 export function buildFacility(db, { id: facId, defId: givenDefId, name, placeId, template, capacity = 1, source = 'I11', limit = 64, at = null }) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
   ensureEntityTables(db);
-  valid(id(facId) && isValidFixtureTemplate(template) && Number.isSafeInteger(capacity) && capacity >= 1 && capacity <= 16);
+  valid(id(facId) && isValidFixtureTemplate(template, db) && Number.isSafeInteger(capacity) && capacity >= 1 && capacity <= 16);
   if (floorCount(db, placeId) >= limit) throw Error('NOT_AVAILABLE');
-  const defId = resolveDefId({ defId: givenDefId, template, name });
-  const def = getDef(defId);
+  const defId = resolveDefId({ defId: givenDefId, template, name }, db);
+  const def = getDef(defId, db);
+  if (customPack(db)) valid((!givenDefId || givenDefId === defId) && def?.fixture?.template === template);
   const affordances = def?.fixture?.affordances ? [...def.fixture.affordances] : defaultAffordances(template);
   const state = defaultState(template);
   ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
@@ -955,6 +1008,7 @@ export function buildFacility(db, { id: facId, defId: givenDefId, name, placeId,
 
 export function upgradeLegacyCookware(db) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  if (customPack(db)) return 0;
   if (!hasTable(db, 'world_entities') || !hasTable(db, 'entity_fixtures')) return 0;
   const rows = db.prepare(`SELECT e.id, e.name, e.defId, e.revision, ef.template, ef.affordances
     FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id
@@ -1034,7 +1088,7 @@ export function buildObject(db, { id: objId, defId: givenDefId, name, placeId, p
   }
   const bin = shape === 'vessel' || shape === 'storage';
   valid(id(objId) && ['panel', 'storage', 'vessel', 'solid'].includes(shape) && (bin ? capacity > 0 && capacity <= 64 : capacity === 0));
-  const defId = resolveDefId({ defId: givenDefId, shape, name });
+  const defId = resolveDefId({ defId: givenDefId, shape, name }, db);
   ensure(db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
     VALUES(?,?,?,1,?,NULL,'[]',?,NULL,?,'{}',1)`).run(objId, defId, name, +fixed, placeId ?? null, parentId ?? null));
   if (shape === 'panel' || shape === 'storage') {
@@ -1042,7 +1096,7 @@ export function buildObject(db, { id: objId, defId: givenDefId, name, placeId, p
       .run(objId, capacity, +!!(transparent && shape === 'panel'), shape === 'panel' ? '[]' : null));
   } else if (shape === 'vessel') {
     ensure(db.prepare('INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,?,?,?,0,?)')
-      .run(objId, 'water', RULE, capacity, JSON.stringify(defaultTagsFor(defId))));
+      .run(objId, 'water', RULE, capacity, JSON.stringify(defaultTagsFor(defId, db))));
   }
   ensure(db.prepare('INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,?,?,?,0)')
     .run(objId, digest([source, objId, RULE]), RULE, at, digest({ id: objId, name, shape, placeId, capacity, transparent, source })));
@@ -1109,11 +1163,11 @@ export function reviseReadableEntity(db, { entityId, mode, pages }) {
   };
 }
 
-function shapeOfEntity(row) {
+function shapeOfEntity(row, db) {
   if (row.containerCapacity != null) {
     return (row.containerCapacity === 0 && row.acceptTags === '[]') ? 'panel' : 'storage';
   }
-  const cat = getDef(row.defId)?.category;
+  const cat = getDef(row.defId, db)?.category;
   if (cat === 'vessel') return 'vessel';
   if (cat === 'solid') return 'solid';
   return null;
@@ -1127,7 +1181,7 @@ function objectEvidence(db) {
   function supported(e) {
     if (e.rule !== RULE) return false;
     const origin = originById.get(e.id);
-    const isVessel = e.consumableKind === 'water' && getDef(e.defId)?.category === 'vessel';
+    const isVessel = e.consumableKind === 'water' && getDef(e.defId, db)?.category === 'vessel';
     if (!origin && !isVessel) return true;
     if (!origin || origin.rule !== RULE || !validOriginEvent(db, e.id, origin.sourceEvent)) return false;
     if (!isVessel) {
@@ -1150,8 +1204,17 @@ function containerProjection(db, entityId) {
   return { occupied, contents };
 }
 
+// Readiness is a projection of the world clock. No poller, automatic transfer
+// or write on observation. Neither a map nor a bystander sees the private job.
+function fixtureState(state, readyAt, at) {
+  const result = state ? JSON.parse(state) : {};
+  if (readyAt != null) result.craftStage = at != null && at >= readyAt ? 'ready' : 'processing';
+  return result;
+}
+
 export function publicFacilities(db) {
   if (!hasTable(db, 'world_entities') || !hasTable(db, 'entity_fixtures')) return [];
+  const work = customPack(db) && db.prepare('SELECT readyAt FROM entity_craft_jobs WHERE entityId=?');
   const hasSocial = hasTable(db, 'social_actors') && hasTable(db, 'social_actor_state') && hasTable(db, 'people');
   const occByFac = new Map();
   if (hasSocial) {
@@ -1190,7 +1253,7 @@ export function publicFacilities(db) {
       const bulletins = r.template === 'bulletin' ? readBulletinNotices(db, r.id, { limit: r.capacity }) : null;
       const plantEval = r.hydrated !== null ? evaluatePlantState(db, r.id, atTick ?? r.lastEvaluatedAt ?? r.lastWateredAt ?? 0) : null;
       const affordances = JSON.parse(r.affordances);
-      if (plantEval?.stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
+      if (!customPack(db) && plantEval?.stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
       return {
         id: r.id,
         defId: r.defId,
@@ -1201,7 +1264,7 @@ export function publicFacilities(db) {
         capacity: r.capacity,
         occupied: bulletins ? bulletins.length : notes ? notes.length : proj ? proj.occupied : r.occCount,
         affordances,
-        state: r.state ? JSON.parse(r.state) : {},
+        state: fixtureState(r.state, work?.get(r.id)?.readyAt, atTick),
         occupants: occByFac.get(r.id) ?? [],
         texture: !!r.texture,
         ...(proj && { contents: proj.contents }),
@@ -1241,7 +1304,7 @@ export function publicFloorEntities(db) {
     ORDER BY e.placeId,e.id`).all()
     .filter(supported)
     .map(r => {
-      const shape = shapeOfEntity(r);
+      const shape = shapeOfEntity(r, db);
       if (shape === 'panel') {
         return {
           id: r.id, defId: r.defId, name: r.name, placeId: r.placeId, kind: 'panel', texture: !!r.texture,
@@ -1290,11 +1353,26 @@ export function publicPlantStates(db) {
     .map(r => [r.itemId, { hydrated: !!r.hydrated, waterUnits: r.waterUnits }]));
 }
 
+// A plain output needs one slot per unit. V8 consumables stack on the floor
+// only. Use the same placement rule before deduction and against committed slots.
+function craftPlacement({ kind, portions }, v8, hands, floor) {
+  if (hands < 0 || floor < 0) return null;
+  if (kind === 'item' || kind === 'material') {
+    return portions <= hands + floor ? { count: portions, held: Math.min(hands, portions), units: 0 } : null;
+  }
+  if (v8 && portions > 1) {
+    if (floor > 0) return { count: 1, held: 0, units: portions };
+    return portions <= hands ? { count: portions, held: portions, units: 1 } : null;
+  }
+  return hands || floor ? { count: 1, held: hands ? 1 : 0, units: portions } : null;
+}
+
 export function objectRules(db, clock, body, limit) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   ensureEntityTables(db);
   const { units, supported } = objectEvidence(db);
+  const jobAt = customPack(db) && db.prepare('SELECT * FROM entity_craft_jobs WHERE entityId=?');
   const slots = key => get('SELECT count(*) n FROM world_entities WHERE parentId=?', key).n;
   const grantsFor = personaId => {
     const raw = objectGrants(db, personaId);
@@ -1335,7 +1413,7 @@ export function objectRules(db, clock, body, limit) {
       chain.push(row);
       if (!row.parentId) return chain;
       row = map.get(row.parentId);
-      const parentShape = row && shapeOfEntity(row);
+      const parentShape = row && shapeOfEntity(row, db);
       if (parentShape !== 'storage') return null;
     }
     return null;
@@ -1359,7 +1437,7 @@ export function objectRules(db, clock, body, limit) {
         Number.isSafeInteger(capacity) &&
         (bin ? capacity > 0 && capacity <= 64 : capacity === 0) && Number.isSafeInteger(water) && water >= 0 &&
         (water === 0 || (shape === 'vessel' && water <= capacity)));
-      const defId = resolveDefId({ id: o.id, defId: o.defId, shape, name: o.name });
+      const defId = resolveDefId({ id: o.id, defId: o.defId, shape, name: o.name }, db);
       ensure(run(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
         VALUES(?,?,?,?,?,?,?,?,?,?,'{}',1)`,
         o.id, defId, o.name, RULE, +fixed, owner, JSON.stringify(users), o.placeId ?? null, o.holder ?? null, o.inside ?? null));
@@ -1368,7 +1446,7 @@ export function objectRules(db, clock, body, limit) {
           o.id, capacity, +opened, +transparent, shape === 'panel' ? '[]' : null));
       } else if (shape === 'vessel') {
         ensure(run('INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,?,?,?,?,?)',
-          o.id, 'water', RULE, capacity, water, JSON.stringify(defaultTagsFor(defId))));
+          o.id, 'water', RULE, capacity, water, JSON.stringify(defaultTagsFor(defId, db))));
       }
       ensure(run('INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,?,?,?,?)',
         o.id, digest(['seed', o.id, RULE]), RULE, clock(), digest(o), water));
@@ -1383,7 +1461,7 @@ export function objectRules(db, clock, body, limit) {
     const placesSeen = new Set();
     for (const o of map.values()) {
       if (o.originSourceEvent == null) continue;
-      valid(path(map, o) && slots(o.id) <= (shapeOfEntity(o) === 'storage' ? o.containerCapacity : 0));
+      valid(path(map, o) && slots(o.id) <= (shapeOfEntity(o, db) === 'storage' ? o.containerCapacity : 0));
       if (o.placeId) placesSeen.add(o.placeId);
     }
     for (const placeId of placesSeen) valid(floorCount(db, placeId) <= limit);
@@ -1392,7 +1470,7 @@ export function objectRules(db, clock, body, limit) {
   const permitted = (o, who) => !o.owner || o.owner === who || JSON.parse(o.users).includes(who);
   const usable = (o, who) => permitted(o, who) && !o.busy;
   const tagsOf = o => {
-    const base = defaultTagsFor(o.defId);
+    const base = defaultTagsFor(o.defId, db);
     if (o.consumableTags) {
       try {
         for (const t of JSON.parse(o.consumableTags)) if (!base.includes(t)) base.push(t);
@@ -1421,13 +1499,19 @@ export function objectRules(db, clock, body, limit) {
     if (!s.lit) return;
     const envEnabled = isEnvironmentEnabled(db);
     const envAt = envEnabled ? clock() : null;
+    const pack = customPack(db);
     const grants = grantsFor(s.viewer.personaId);
     const who = s.viewer.personaId;
+    // A fresh turn may collect across restarts. Never extend the original
+    // turn's authority: both the observation and commit use current grants.
+    const craftGrant = pack && grants?.has('use') && s.viewer.ecologyV6 && get(`SELECT 1 FROM people
+      WHERE personaId=? AND enabled=1 AND permissionVersion=? AND runtimeGeneration=?`,
+    who, s.viewer.permissionVersion, s.viewer.runtimeGeneration);
     const map = loadLocalTree(s.actor.place, who);
     for (const o of map.values()) {
       o.unsupported = !supported(o);
       o.busy = !!get('SELECT 1 FROM entity_transient_occupancy WHERE entityId=? AND untilMs>?', o.id, ms);
-      o.shape = shapeOfEntity(o);
+      o.shape = shapeOfEntity(o, db);
       o.isObject = o.shape !== null;
       o.isVessel = o.shape === 'vessel';
     }
@@ -1447,7 +1531,7 @@ export function objectRules(db, clock, body, limit) {
         const isNoteboard = o.facTemplate === 'noteboard';
         const isBulletin = o.facTemplate === 'bulletin';
         const boardNotes = isNoteboard ? readEntityNotes(db, o.id, { limit: o.facCapacity }).map(({ authorName, text, createdAt }) => ({ authorName, text, createdAt })) : null;
-        const bulletins = (isBulletin && s.actor.place === 'square' && s.lit === true) ? readBulletinNotices(db, o.id, { limit: o.facCapacity }).map(({ title, text, updatedAt }) => ({ title, text, updatedAt })) : null;
+        const bulletins = (isBulletin && (pack ? facPermitted : s.actor.place === 'square') && s.lit === true) ? readBulletinNotices(db, o.id, { limit: o.facCapacity }).map(({ title, text, updatedAt }) => ({ title, text, updatedAt })) : null;
         const shelfNotes = isShelf && hasTable(db, 'world_notes')
           ? (hasTable(db, 'social_actors')
             ? db.prepare(`SELECT e.name AS book, coalesce(d.displayName, n.authorId) AS authorName, n.text, n.createdAt
@@ -1467,7 +1551,8 @@ export function objectRules(db, clock, body, limit) {
             : isShelf ? slots(o.id) : get('SELECT count(*) n FROM entity_occupancy WHERE entityId=?', o.id).n;
         const selfSeated = anySeated === o.id;
         const affordances = JSON.parse(o.facAffordances);
-        const parsedState = o.state ? JSON.parse(o.state) : {};
+        const job = jobAt?.get(o.id);
+        const parsedState = fixtureState(o.state, job?.readyAt, job && clock());
         const facilityRef = s.ref('facility', o.id, o.revision);
         const uses = [];
         let affordance, affordanceRef, affordanceOptions, hydrated, waterUnits, stage, moisture, destinationRef;
@@ -1487,14 +1572,14 @@ export function objectRules(db, clock, body, limit) {
           waterUnits = pe ? pe.waterUnits : (o.plantWaterUnits ?? 0);
           stage = pe?.stage ?? 'seedling';
           moisture = pe?.moisture;
-          if (stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
-          if (facPermitted && grants?.has('use')) {
+          if (!pack && stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
+          if (facPermitted && grants?.has('use') && (!pack || affordances.includes('water'))) {
             uses.push('use');
             affordance = 'water';
             affordanceRef = s.ref('water', facilityRef, o.plantRevision ?? 1);
             affordanceOptions = [
               { affordance: 'water', affordanceRef, minInputs: 1, maxInputs: 1 },
-              ...(stage === 'harvestable'
+              ...(!pack && stage === 'harvestable'
                 ? [{ affordance: 'harvest', affordanceRef: s.ref('harvest', facilityRef, o.plantRevision ?? 1), minInputs: 0, maxInputs: 0 }]
                 : []),
             ];
@@ -1504,7 +1589,7 @@ export function objectRules(db, clock, body, limit) {
           const leaveOp = o.facTemplate === 'bed' ? 'get_up' : 'stand';
           if (selfSeated) {
             uses.push('use'); affordance = leaveOp; affordanceRef = s.ref(leaveOp, facilityRef);
-          } else if (!anySeated && !otherSeat && occupied < o.facCapacity) {
+          } else if (!anySeated && !otherSeat && occupied < o.facCapacity && (!pack || affordances.includes(enterOp))) {
             uses.push('use'); affordance = enterOp; affordanceRef = s.ref(enterOp, facilityRef);
           }
         } else if (facPermitted && o.facTemplate === 'lamp' && grants?.has('use')) {
@@ -1515,7 +1600,7 @@ export function objectRules(db, clock, body, limit) {
             affordance = nextAff;
             affordanceRef = s.ref(nextAff, facilityRef);
           }
-        } else if (facPermitted && grants?.has('use') && s.viewer.ecologyV6 && COOKWARE_TEMPLATES.has(o.facTemplate) && affordances.length) {
+        } else if (!pack && facPermitted && grants?.has('use') && s.viewer.ecologyV6 && COOKWARE_TEMPLATES.has(o.facTemplate) && affordances.length) {
           const maxCraftInputs = s.viewer.culinaryV7 ? 5 : 3;
           uses.push('use');
           affordanceOptions = affordances.map(aff => ({
@@ -1538,6 +1623,34 @@ export function objectRules(db, clock, body, limit) {
             affordanceOptions = [{ affordance: 'post_note', affordanceRef, acceptsText: true, minInputs: 0, maxInputs: 0 }];
           }
         }
+        // Only expose an opaque use reference for a recipe supported by both
+        // the manifest and this visible fixture. Never grant a new tool by name.
+        const craftOptions = [];
+        let collectRef;
+        const canCraft = craftGrant && facPermitted && !o.unsupported && !o.busy && o.facSource !== 'built_in' && o.fixed &&
+          (isShelf || isNoteboard || occupied < o.facCapacity);
+        if (canCraft && job && job.placeId === o.placeId && job.personaId === who && parsedState.craftStage === 'ready') {
+          collectRef = s.ref('craft-collect', facilityRef, job.startReceiptId, job.remaining);
+          if (!uses.includes('use')) uses.push('use');
+          if (!affordances.includes('collect')) affordances.push('collect');
+          affordanceOptions = [{ affordance: 'collect', affordanceRef: collectRef, minInputs: 0, maxInputs: 0 }, ...(affordanceOptions ?? [])];
+          affordance ??= 'collect';
+          affordanceRef ??= collectRef;
+        } else if (canCraft && !job && occupied < o.facCapacity) {
+          const evaluator = createCraftEvaluator(pack);
+          const fixture = getDef(o.defId, db)?.fixture;
+          for (const aff of affordances) {
+            if (fixture?.template !== o.facTemplate || !fixture.affordances.includes(aff)) continue;
+            const bounds = evaluator.inputBounds(o.facTemplate, aff, s.viewer.culinaryV7 ? 5 : 3);
+            if (bounds) craftOptions.push({ affordance: aff, affordanceRef: s.ref('craft', facilityRef, aff), ...bounds });
+          }
+          if (craftOptions.length) {
+            if (!uses.includes('use')) uses.push('use');
+            affordanceOptions = [...(affordanceOptions ?? []), ...craftOptions];
+            affordance ??= craftOptions[0].affordance;
+            affordanceRef ??= craftOptions[0].affordanceRef;
+          }
+        }
         if (o.containerCapacity != null && grants?.has('put') && o.opened && usable(o, who) && slots(o.id) < o.containerCapacity) {
           uses.push('put');
           destinationRef = s.ref('storage', facilityRef);
@@ -1556,6 +1669,8 @@ export function objectRules(db, clock, body, limit) {
           affordances,
           uses,
           stateObj: parsedState,
+          ...(craftOptions.length && { craftOptions }),
+          ...(collectRef && { collectRef }),
           ...(destinationRef && { destinationRef }),
           ...(occupants.length && { occupants }),
           ...(affordance && { affordance, affordanceRef }),
@@ -1598,10 +1713,10 @@ export function objectRules(db, clock, body, limit) {
             ...(canUsePlant && {
               affordance: 'water',
               affordanceRef: waterRef,
-              affordances: plantStage === 'harvestable' ? ['water', 'harvest'] : ['water'],
+              affordances: !pack && plantStage === 'harvestable' ? ['water', 'harvest'] : ['water'],
               affordanceOptions: [
                 { affordance: 'water', affordanceRef: waterRef, minInputs: 1, maxInputs: 1 },
-                ...(plantStage === 'harvestable' ? [{ affordance: 'harvest', affordanceRef: harvestRef, minInputs: 0, maxInputs: 0 }] : []),
+                ...(!pack && plantStage === 'harvestable' ? [{ affordance: 'harvest', affordanceRef: harvestRef, minInputs: 0, maxInputs: 0 }] : []),
               ],
             }),
             hydrated: plantHydrated,
@@ -1706,7 +1821,7 @@ export function objectRules(db, clock, body, limit) {
         foldedContainers.set(cont.id, {
           containerId: cont.id,
           items: direct,
-          contentsSummary: buildContentsSummary(direct),
+          contentsSummary: buildContentsSummary(direct, db),
         });
       };
       for (const f of facs) {
@@ -1773,6 +1888,87 @@ export function objectRules(db, clock, body, limit) {
     return chain ? { ...chosen, chain } : null;
   }
 
+  function resolveCraft(s, fac, opt, inputs, list) {
+    const pack = customPack(db);
+    const who = s.viewer.personaId;
+    const maxCraftInputs = s.viewer.culinaryV7 ? 5 : 3;
+    if (inputs.length === 0 || inputs.length > maxCraftInputs) return { rejected: 'INVALID_ARGUMENT' };
+    const resolvedInputs = [];
+    for (const ref of inputs) {
+      const targetItem = list.find(i => i.itemRef === ref);
+      if (!targetItem) return null;
+      if (pack && !permitted(targetItem, who)) return null;
+      if (pack && (targetItem.fixed || targetItem.containerCapacity != null || targetItem.readableTotal != null ||
+          targetItem.plantRevision != null || isProtectedEntity(db, targetItem.id) ||
+          (targetItem.consumableKind != null && targetItem.consumableRule !== RULE))) return { rejected: 'INCOMPATIBLE' };
+      if (targetItem.busy) return { rejected: 'TARGET_OCCUPIED' };
+      let availablePortions = 1;
+      if (targetItem.isVessel) {
+        availablePortions = targetItem.info?.portions ?? 0;
+        if (availablePortions > 0) {
+          const unit = get('SELECT batch FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', targetItem.id);
+          const source = unit && get(`SELECT e.rule,o.sourceEvent FROM world_entities e
+            JOIN entity_origins o ON o.entityId=e.id WHERE e.id=?`, unit.batch);
+          if (!source || source.rule !== RULE || !validOriginEvent(db, unit.batch, source.sourceEvent)) return null;
+        }
+      } else if (targetItem.consumableKind != null) {
+        availablePortions = targetItem.consumablePortions ?? 0;
+      }
+      resolvedInputs.push({
+        ...targetItem,
+        tags: pack ? tagsOf(targetItem) : craftTagsOf(targetItem),
+        availablePortions,
+      });
+    }
+    const craftResult = createCraftEvaluator(pack)({
+      applianceId: fac.id,
+      applianceDefId: fac.defId,
+      applianceTemplate: fac.template,
+      affordance: opt.affordance,
+      items: resolvedInputs,
+      maxInputs: maxCraftInputs,
+    });
+    if (!craftResult.ok) return { rejected: craftResult.reasonCode };
+    const target = { object: true, kind: 'craft', fac, op: opt.affordance, inputItems: resolvedInputs, craftResult };
+    if (craftResult.durationSec > 0) {
+      return Number.isSafeInteger(clock() + craftResult.durationSec) ? target : { rejected: 'INVALID_ARGUMENT' };
+    }
+    const countsById = new Map();
+    for (const it of resolvedInputs) countsById.set(it.id, (countsById.get(it.id) ?? 0) + 1);
+    let hands = limit - handCount(db, who);
+    let floor = limit - floorCount(db, s.actor.place);
+    for (const item of new Map(resolvedInputs.map(i => [i.id, i])).values()) {
+      if (item.isVessel || item.availablePortions !== countsById.get(item.id)) continue;
+      if (item.holderId === who) hands++;
+      if (pack && item.placeId === s.actor.place) floor++;
+    }
+    if (!craftPlacement(craftResult.output, s.viewer.perceptionV8, hands, floor)) return { rejected: 'CONTAINER_FULL' };
+    return target;
+  }
+
+  function resolveCollection(s, fac) {
+    const job = jobAt.get(fac.id);
+    const who = s.viewer.personaId;
+    if (!job || job.personaId !== who || job.placeId !== s.actor.place || job.readyAt > clock() || !usable(fac, who)) return null;
+    // The immutable, store-bound recipe is the authority, not an output supplied
+    // by the actor. Check the fixture and recipe again on the commit pass.
+    const recipe = customPack(db).recipes.find(r => r.id === job.recipeId);
+    const fixture = getDef(fac.defId, db)?.fixture;
+    if (!recipe || !recipe.applianceTemplates.includes(fac.template) || fixture?.template !== fac.template ||
+        !fixture.affordances.includes(recipe.affordance) || !JSON.parse(fac.facAffordances).includes(recipe.affordance) ||
+        job.readyAt - job.startedAt !== recipe.durationSec || job.remaining > recipe.outputPortions) return null;
+    const def = getDef(recipe.outputDefId, db);
+    if (!def || !['item', 'material', 'consumable'].includes(def.kind)) return null;
+    // Large consumable batches can exceed the whole inventory. Each explicit
+    // collection takes at most one inventory's worth; never spill onto the floor.
+    const portions = Math.min(job.remaining, limit);
+    if (handCount(db, who) + portions > limit) return { rejected: 'CONTAINER_FULL' };
+    const output = { defId: def.defId, name: def.name, kind: def.consumable?.kind ?? def.kind, portions,
+      flavorTags: recipe.flavorTags ?? [], feedback: `取回了${def.name}。` };
+    return { object: true, kind: 'craft', fac, op: 'collect', inputItems: [], job,
+      craftResult: { recipeId: job.recipeId, durationSec: recipe.durationSec, output } };
+  }
+
   function resolve(s, { name, args }) {
     const list = [...s.items, ...s.inventory];
     const grants = grantsFor(s.viewer.personaId);
@@ -1791,6 +1987,15 @@ export function objectRules(db, clock, body, limit) {
       const validNoteText = v => typeof v === 'string' && v.trim().length > 0 && v.length <= 160 && !v.includes('\0') && v.isWellFormed();
       if (fac) {
         const inputs = args.inputRefs ?? [];
+        if (fac.collectRef && args.affordanceRef === fac.collectRef) {
+          if (args.text !== undefined || inputs.length) return { rejected: 'INVALID_ARGUMENT' };
+          return resolveCollection(s, fac);
+        }
+        const craft = fac.craftOptions?.find(o => o.affordanceRef === args.affordanceRef);
+        if (craft) {
+          if (args.text !== undefined) return { rejected: 'INVALID_ARGUMENT' };
+          return resolveCraft(s, fac, craft, inputs, list);
+        }
         if (fac.template === 'noteboard') {
           if (!s.viewer.ecologyV6 || !fac.uses.includes('use') || fac.affordanceRef !== args.affordanceRef) {
             if (args.text !== undefined && (!s.viewer.ecologyV6 || args.affordanceRef !== s.ref('post_note', fac.facilityRef) || !JSON.parse(fac.facAffordances).includes('post_note'))) {
@@ -1860,7 +2065,7 @@ export function objectRules(db, clock, body, limit) {
           if (!other) return null;
           return { object: true, kind: 'plant', plant: fac, isFacility: true, other };
         }
-        if (COOKWARE_TEMPLATES.has(fac.template)) {
+        if (!customPack(db) && COOKWARE_TEMPLATES.has(fac.template)) {
           if (!s.viewer.ecologyV6 || !fac.uses.includes('use')) return { rejected: 'INCOMPATIBLE' };
           const opt = fac.affordanceOptions?.find(o => o.affordanceRef === args.affordanceRef);
           if (!opt) return { rejected: 'INCOMPATIBLE' };
@@ -1884,57 +2089,7 @@ export function objectRules(db, clock, body, limit) {
             }
             return { object: true, kind: 'discard', fac, targetItem };
           }
-          const maxCraftInputs = s.viewer.culinaryV7 ? 5 : 3;
-          if (inputs.length === 0 || inputs.length > maxCraftInputs) return { rejected: 'INVALID_ARGUMENT' };
-          const resolvedInputs = [];
-          for (const ref of inputs) {
-            const targetItem = list.find(i => i.itemRef === ref);
-            if (!targetItem) return null;
-            if (targetItem.busy) return { rejected: 'TARGET_OCCUPIED' };
-            let availablePortions = 1;
-            if (targetItem.isVessel) {
-              availablePortions = targetItem.info?.portions ?? 0;
-              if (availablePortions > 0) {
-                const unit = get('SELECT batch FROM entity_portions WHERE vesselId=? ORDER BY batch,ordinal LIMIT 1', targetItem.id);
-                const source = unit && get(`SELECT e.rule,o.sourceEvent FROM world_entities e
-                  JOIN entity_origins o ON o.entityId=e.id WHERE e.id=?`, unit.batch);
-                if (!source || source.rule !== RULE || !validOriginEvent(db, unit.batch, source.sourceEvent)) return null;
-              }
-            } else if (targetItem.consumableKind != null) {
-              availablePortions = targetItem.consumablePortions ?? 0;
-            }
-            resolvedInputs.push({
-              ...targetItem,
-              tags: craftTagsOf(targetItem),
-              availablePortions,
-            });
-          }
-          const craftResult = evaluateCraft({
-            applianceId: fac.id,
-            applianceDefId: fac.defId,
-            affordance: opt.affordance,
-            items: resolvedInputs,
-            maxInputs: maxCraftInputs,
-          });
-          if (!craftResult.ok) return { rejected: craftResult.reasonCode };
-          const countsById = new Map();
-          for (const it of resolvedInputs) countsById.set(it.id, (countsById.get(it.id) ?? 0) + 1);
-          let freedHandCount = 0;
-          const seenFreedIds = new Set();
-          for (const it of resolvedInputs) {
-            if (it.holderId === who && !it.isVessel && !seenFreedIds.has(it.id) &&
-                it.availablePortions === countsById.get(it.id)) {
-              seenFreedIds.add(it.id);
-              freedHandCount++;
-            }
-          }
-          const freedHand = freedHandCount > 0;
-          if (s.viewer.perceptionV8 === true && craftResult.output.portions > 1) {
-            if (s.floorFull && handCount(db, who) - freedHandCount + craftResult.output.portions > limit) {
-              return { rejected: 'CONTAINER_FULL' };
-            }
-          } else if (s.handFull && !freedHand && s.floorFull) return { rejected: 'CONTAINER_FULL' };
-          return { object: true, kind: 'craft', fac, op: opt.affordance, inputItems: resolvedInputs, craftResult };
+          return resolveCraft(s, fac, opt, inputs, list);
         }
         return { rejected: 'INCOMPATIBLE' };
       }
@@ -2326,7 +2481,7 @@ export function objectRules(db, clock, body, limit) {
       for (const item of inputItems) {
         countsById.set(item.id, (countsById.get(item.id) ?? 0) + 1);
         uniqueItems.set(item.id, item);
-        for (const row of item.chain) involved.set(row.id, row);
+        for (const row of item.chain) if (row.id !== fac.id) involved.set(row.id, row);
       }
       for (const row of involved.values()) {
         ensure(run(`INSERT INTO entity_transient_occupancy VALUES(?,?,?,?)
@@ -2334,6 +2489,7 @@ export function objectRules(db, clock, body, limit) {
           WHERE entity_transient_occupancy.untilMs<=?`, row.id, c.personaId, receiptId, c.expiresAt, ms));
       }
       const consumed = [];
+      let vesselUnits = 0;
       for (const [itemId, item] of uniqueItems.entries()) {
         const count = countsById.get(itemId);
         if (item.isVessel) {
@@ -2344,7 +2500,8 @@ export function objectRules(db, clock, body, limit) {
             const unit = portionRows[idx];
             ensure(run(`UPDATE entity_portions SET vesselId=NULL,consumedBy=?,revision=revision+1
               WHERE batch=? AND ordinal=? AND revision=? AND vesselId=? AND consumedBy IS NULL`,
-              idx === 0 ? receiptId : `${receiptId}:${idx}`, unit.batch, unit.ordinal, unit.revision, itemId));
+              vesselUnits === 0 ? receiptId : `${receiptId}:${vesselUnits}`, unit.batch, unit.ordinal, unit.revision, itemId));
+            vesselUnits++;
           }
           ensure(run('UPDATE entity_consumables SET portions=portions-? WHERE entityId=? AND portions>=?', count, itemId, count));
         } else if (item.consumableKind != null) {
@@ -2365,57 +2522,53 @@ export function objectRules(db, clock, body, limit) {
         ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=? AND rule=?', row.id, row.revision, RULE));
         ensure(run('DELETE FROM entity_transient_occupancy WHERE entityId=? AND receiptId=?', row.id, receiptId));
       }
-      ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision));
-
-      const out = craftResult.output;
-      const outTags = JSON.stringify(defaultTagsFor(out.defId));
-      let outId;
-      if (s.viewer.perceptionV8 === true && out.portions > 1) {
-        const useFloor = floorCount(db, s.actor.place) < limit;
-        if (!useFloor && handCount(db, c.personaId) + out.portions > limit) throw Error('RESOURCE_FENCE');
-        if (useFloor) {
-          outId = randomUUID();
-          ensure(run(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
-            VALUES(?,?,?,1,0,NULL,'[]',?,NULL,NULL,'{}',1)`,
-            outId, out.defId, out.name, s.actor.place));
-          ensure(run(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags,recovery,quality,flavor,sensation,temperatureDelta)
-            VALUES(?,?,1,?,?,?,?,?,?,?,?)`,
-            outId, out.kind, out.portions, out.portions, outTags, out.recovery, out.quality, out.flavor, out.sensation, out.temperatureDelta ?? 0));
-          ensure(run(`INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,1,?,?,?)`,
-            outId, `env:craft:${outId}`, at, digest({ defId: out.defId, outId, facId: fac.id, at }), out.portions));
-          if (isEnvironmentEnabled(db)) settleEntitySurface(db, outId, at);
-        } else {
-          for (let idx = 0; idx < out.portions; idx++) {
-            const unitId = randomUUID();
-            if (idx === 0) outId = unitId;
-            ensure(run(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
-              VALUES(?,?,?,1,0,NULL,'[]',NULL,?,NULL,'{}',1)`,
-              unitId, out.defId, out.name, c.personaId));
-            ensure(run(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags,recovery,quality,flavor,sensation,temperatureDelta)
-              VALUES(?,?,1,1,1,?,?,?,?,?,?)`,
-              unitId, out.kind, outTags, out.recovery, out.quality, out.flavor, out.sensation, out.temperatureDelta ?? 0));
-            ensure(run(`INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,1,?,?,1)`,
-              unitId, `env:craft:${unitId}`, at, digest({ defId: out.defId, outId: unitId, facId: fac.id, at })));
-            if (isEnvironmentEnabled(db)) settleEntitySurface(db, unitId, at);
-          }
-        }
-      } else {
-        const useHand = handCount(db, c.personaId) < limit;
-        if (!useHand && floorCount(db, s.actor.place) >= limit) throw Error('RESOURCE_FENCE');
-        outId = randomUUID();
+      const { durationSec, output: out } = craftResult;
+      const consumedPortions = consumed.map(({ name: itemName, count }) => ({ name: itemName, count }));
+      const { job } = target;
+      ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=? AND rule=?', fac.id, fac.revision, RULE));
+      if (!job && durationSec > 0) {
+        const readyAt = at + durationSec;
+        ensure(run(`INSERT INTO entity_craft_jobs(entityId,placeId,personaId,startReceiptId,recipeId,startedAt,readyAt,remaining)
+          VALUES(?,?,?,?,?,?,?,?)`, fac.id, s.actor.place, c.personaId, receiptId, craftResult.recipeId, at, readyAt, out.portions));
+        body?.reconcileFocus?.(s.actor.place, at);
+        return {
+          type: 'object.changed', objectRef: fac.id, beforeRevision: fac.revision, afterRevision: fac.revision + 1,
+          visible: { status: 'committed', action: 'use', affordance: op, item: fac.name, place: s.actor.name,
+            stage: 'processing', durationSec, readyAt, consumedPortions, feedback: `已开始加工，${durationSec} 秒后可在此取回。` },
+          changes: { rule: RULE, craft: { stage: 'processing', recipeId: craftResult.recipeId, durationSec, readyAt, consumed } },
+        };
+      }
+      if (job) {
+        const fence = [fac.id, s.actor.place, c.personaId, job.startReceiptId, job.remaining, at];
+        const match = 'entityId=? AND placeId=? AND personaId=? AND startReceiptId=? AND remaining=? AND readyAt<=?';
+        if (job.remaining === out.portions) ensure(run(`DELETE FROM entity_craft_jobs WHERE ${match}`, ...fence));
+        else ensure(run(`UPDATE entity_craft_jobs SET remaining=remaining-? WHERE ${match}`, out.portions, ...fence));
+      }
+      const placement = craftPlacement(out, !!job || s.viewer.perceptionV8, limit - handCount(db, c.personaId),
+        job ? 0 : limit - floorCount(db, s.actor.place));
+      if (!placement) throw Error('RESOURCE_FENCE');
+      const { count, held, units: portions } = placement;
+      const outTags = JSON.stringify(defaultTagsFor(out.defId, db));
+      const outputIds = [];
+      for (let i = 0; i < count; i++) {
+        const outId = randomUUID();
+        outputIds.push(outId);
         ensure(run(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
           VALUES(?,?,?,1,0,NULL,'[]',?,?,NULL,'{}',1)`,
-          outId, out.defId, out.name, useHand ? null : s.actor.place, useHand ? c.personaId : null));
-        ensure(run(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags,recovery,quality,flavor,sensation,temperatureDelta)
-          VALUES(?,?,1,?,?,?,?,?,?,?,?)`,
-          outId, out.kind, out.portions, out.portions, outTags, out.recovery, out.quality, out.flavor, out.sensation, out.temperatureDelta ?? 0));
+          outId, out.defId, out.name, i < held ? null : s.actor.place, i < held ? c.personaId : null));
+        if (portions > 0) {
+          ensure(run(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags,recovery,quality,flavor,sensation,temperatureDelta)
+            VALUES(?,?,1,?,?,?,?,?,?,?,?)`,
+            outId, out.kind, portions, portions, outTags, out.recovery ?? null, out.quality ?? null,
+            out.flavor ?? out.flavorTags?.join('、') ?? null, out.sensation ?? null, out.temperatureDelta ?? 0));
+        }
         ensure(run(`INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,1,?,?,?)`,
-          outId, `env:craft:${outId}`, at, digest({ defId: out.defId, outId, facId: fac.id, at }), out.portions));
+          outId, `env:craft:${outId}`, at, digest({ defId: out.defId, outId, facId: fac.id, at }), portions));
         if (isEnvironmentEnabled(db)) settleEntitySurface(db, outId, at);
       }
+      const [outId] = outputIds;
       body?.reconcileFocus?.(s.actor.place, at);
       const outRef = s.ref('entity', [[outId, 1]], null);
-      const consumedPortions = consumed.map(({ name: itemName, count }) => ({ name: itemName, count }));
       const wasteHint = craftResult.wasteHint ?? craftResult.consumedSummary?.wasteHint ?? null;
       const feedback = craftResult.duplicateWaste && wasteHint
         ? `${out.feedback}（${wasteHint}）`
@@ -2428,9 +2581,10 @@ export function objectRules(db, clock, body, limit) {
           affordance: op,
           item: fac.name,
           place: s.actor.name,
-          output: { name: out.name, kind: out.kind, portions: out.portions, quality: out.quality, itemRef: outRef },
+          output: { name: out.name, kind: out.kind, portions: out.portions, ...(out.quality != null && { quality: out.quality }), itemRef: outRef },
+          ...(durationSec != null && { durationSec }),
           feedback,
-          consumedPortions,
+          ...(job ? { stage: 'collected', remaining: job.remaining - out.portions } : { consumedPortions }),
           ...(craftResult.duplicateWaste && { duplicateWaste: true }),
         },
         objectRef: fac.id,
@@ -2440,7 +2594,8 @@ export function objectRules(db, clock, body, limit) {
           rule: RULE,
           craft: {
             recipeId: craftResult.recipeId,
-            tier: craftResult.tier,
+            ...(durationSec == null ? { tier: craftResult.tier } : { durationSec, outputIds }),
+            ...(job && { stage: 'collected', startReceiptId: job.startReceiptId, remaining: job.remaining - out.portions }),
             duplicateWaste: !!craftResult.duplicateWaste,
             outputId: outId,
             consumed,

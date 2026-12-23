@@ -1,3 +1,4 @@
+import {SEASIDE_INSTANCE} from './world-pack.mjs';
 // Local owner only. A tool, message, API request or ordinary restart cannot
 // authorize this transition. The approved projection must still match at boot.
 import {digest,previewPolicy} from './runtime.mjs';
@@ -51,7 +52,7 @@ const idle=[...unsettled,...pendingTurns,...pendingPlans,'intentions WHERE activ
   'mat_body_dimension_registry','mat_body_dimensions','mat_body_place_history',
 ];
 export function previewTownUpgrade({db,projectId,worldInstanceId,world}) {
-  check(db.isTransaction && worldInstanceId==='seaside-town-1');
+  check(db.isTransaction && worldInstanceId===SEASIDE_INSTANCE);
   const one=(sql,...args)=>db.prepare(sql).get(...args);
   const store=one('SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1',projectId,worldInstanceId);
   check(store && !one("SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'"));
@@ -117,7 +118,7 @@ export function applyTownUpgrade(options) {
 // Only the clock can drift. Scene sources, bodies, plans and grants stay fenced.
 export const cutoverSeconds=120;
 export function previewM2M3Upgrade({db,projectId,worldInstanceId,world,toRule=2,authorizeTools=false,cutover}) {
-  check(db.isTransaction && toRule===2 && typeof authorizeTools==='boolean' && worldInstanceId==='seaside-town-1');
+  check(db.isTransaction && toRule===2 && typeof authorizeTools==='boolean' && worldInstanceId===SEASIDE_INSTANCE);
   const one=(sql,...args)=>db.prepare(sql).get(...args);
   const all=(sql,...args)=>db.prepare(sql).all(...args);
   const store=one('SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1',projectId,worldInstanceId);
@@ -275,7 +276,7 @@ export function migrateChatThreadState(db, ms = Date.now()) {
 }
 
 export function previewChatUpgrade({db, projectId, worldInstanceId, authorizeTools = false}) {
-  check(db.isTransaction && typeof authorizeTools === 'boolean' && worldInstanceId === 'seaside-town-1');
+  check(db.isTransaction && typeof authorizeTools === 'boolean' && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -347,7 +348,7 @@ export function applyChatUpgrade(options) {
 }
 
 export function previewMemoryUpgrade({db, projectId, worldInstanceId}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -403,7 +404,7 @@ export function applyMemoryUpgrade(options) {
 }
 
 export function previewLivingUpgrade({db, projectId, worldInstanceId, world}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -463,7 +464,7 @@ export function applyLivingUpgrade(options) {
 }
 
 export function previewEntitiesUpgrade({db, projectId, worldInstanceId}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -566,7 +567,7 @@ export function applyEntitiesUpgrade(options) {
   return { status: 'applied', approval, at, entities: pending.entities.length, depleted: pending.depletedCount };
 }
 
-const DEFAULT_ECOLOGY_SOURCES = Object.freeze([
+export const DEFAULT_ECOLOGY_SOURCES = Object.freeze([
   Object.freeze({
     sourceId: 'seaside-weather-front',
     kind: 'weather_front',
@@ -588,7 +589,7 @@ const DEFAULT_ECOLOGY_SOURCES = Object.freeze([
 ]);
 
 export function previewEcologyUpgrade({db, projectId, worldInstanceId}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -656,7 +657,7 @@ export function applyEcologyUpgrade(options) {
 
 
 export function previewCraftUpgrade({db, projectId, worldInstanceId}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -782,7 +783,7 @@ export function applyCraftUpgrade(options) {
 
 
 export function previewCulinaryUpgrade({db, projectId, worldInstanceId}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -894,8 +895,8 @@ export function applyCulinaryUpgrade(options) {
   };
 }
 
-export function previewMemoryDedupeUpgrade({db, projectId, worldInstanceId = 'seaside-town-1'}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+export function previewMemoryDedupeUpgrade({db, projectId, worldInstanceId = SEASIDE_INSTANCE}) {
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
   check(store && !one(`SELECT 1 FROM sqlite_schema WHERE name='ema_recovery'`) && one(`SELECT 1 FROM world_seed`));
@@ -935,7 +936,7 @@ export function previewMemoryDedupeUpgrade({db, projectId, worldInstanceId = 'se
 }
 
 export function applyMemoryDedupeUpgrade(options) {
-  const { db, approval, ms = Date.now(), worldInstanceId = 'seaside-town-1' } = options;
+  const { db, approval, ms = Date.now(), worldInstanceId = SEASIDE_INSTANCE } = options;
   const pending = previewMemoryDedupeUpgrade({ ...options, worldInstanceId });
   if (pending.status === 'applied') {
     check(approval === pending.approval, 'STALE_UPGRADE');
@@ -965,8 +966,8 @@ export function applyMemoryDedupeUpgrade(options) {
   };
 }
 
-export function previewPerceptionUpgrade({db, projectId, worldInstanceId = 'seaside-town-1'}) {
-  check(db.isTransaction && worldInstanceId === 'seaside-town-1');
+export function previewPerceptionUpgrade({db, projectId, worldInstanceId = SEASIDE_INSTANCE}) {
+  check(db.isTransaction && worldInstanceId === SEASIDE_INSTANCE);
   const one = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   const store = one(`SELECT database_id FROM ema_store WHERE project_id=? AND world_instance_id=? AND recovery_generation=1`, projectId, worldInstanceId);
@@ -1028,7 +1029,7 @@ export function previewPerceptionUpgrade({db, projectId, worldInstanceId = 'seas
 }
 
 export function applyPerceptionUpgrade(options) {
-  const { db, approval, ms = Date.now(), core, worldInstanceId = 'seaside-town-1' } = options;
+  const { db, approval, ms = Date.now(), core, worldInstanceId = SEASIDE_INSTANCE } = options;
   const pending = previewPerceptionUpgrade({ ...options, worldInstanceId });
   if (pending.status === 'applied') {
     check(approval === pending.approval, 'STALE_UPGRADE');

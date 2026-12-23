@@ -4,13 +4,15 @@ import { publicFloorEntities, publicFacilities, checkEntityRemovable } from './o
 import { fixtureTemplatesList, ingredientCatalogList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, weatherAt, evaluatePlaceEnvironment, evaluateEntityWetness } from './environment-rules.mjs';
-import { WORLD_REGIONS, regionInfo, sightCatalogList } from './world-regions.mjs';
+import { customPack } from './world-pack-context.mjs';
+import { createRegionRegistry } from './world-regions.mjs';
 const places = new Set(['place','house','facility']);
 
-const facilityTemplates = fixtureTemplatesList();
-const ingredientCatalog = ingredientCatalogList();
-
 export function townWorld({ db, worldInstanceId, bodyRule }) {
+  const pack = customPack(db);
+  const {regions: WORLD_REGIONS, regionInfo, sightCatalogList} = createRegionRegistry(pack);
+  const facilityTemplates = fixtureTemplatesList(db);
+  const ingredientCatalog = ingredientCatalogList(db);
   const { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -347,14 +349,14 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     for (const p of all(`SELECT p.id,p.name,p.lit,b.kind,b.region,b.texture,b.sheltered FROM town_public_places p
       LEFT JOIN town_builds b ON b.objectId=p.id AND b.kind IN ('place','house','facility') ORDER BY p.id`)) {
       const light = envEnabled ? evaluatePlaceEnvironment(db, p.id, at).lit : !!p.lit;
-      const regionId = placeRegionMap.get(p.id) ?? 'town';
+      const regionId = placeRegionMap.get(p.id) ?? (pack ? null : 'town');
       const sights = placeSightsMap.has(p.id) ? [...placeSightsMap.get(p.id).values()] : [];
       map.set(p.id, { id: p.id, name: p.name, neighbors: [], kind: p.kind ?? 'place',
         ...(p.region && { region: p.region }), texture: !!p.texture, light,
         ...((hasRev || envEnabled || p.sheltered !== null) && { sheltered: isPlaceSheltered(db, p.id) }),
         ...(exposeRegions && {
           regionId,
-          regionName: regionInfo(regionId)?.name ?? '镇内街区',
+          regionName: regionInfo(regionId)?.name ?? (pack ? '' : '镇内街区'),
           sights,
         }) });
     }
@@ -413,8 +415,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
         environment: {
           enabled: true,
           tick: at,
-          phase: solarCycle(at).phase,
-          lightLevel: solarCycle(at).lightLevel,
+          phase: solarCycle(at, pack?.environment).phase,
+          lightLevel: solarCycle(at, pack?.environment).lightLevel,
           weather: weatherAt(db, at),
         },
       }),

@@ -82,7 +82,7 @@ export function readBundle(dist) {
 // Never derive read paths from a receipt. Reject extra entries before opening files.
 const caches=['.build','.harness'];
 const cards=['lib-v069/cards.mjs','lib-v069/cards.json'];
-const assets=new Set(['index.ts','package.json','lib/local.mjs','lib/service.mjs','lib/atori.json','lib/seaside.json',
+const assets=new Set(['index.ts','package.json','lib/local.mjs','lib/service.mjs','lib/atori.json','lib/seaside.json','lib/presets/seaside.pack.json',
   'lib/vendor/companion/qqbot.mjs','lib/vendor/companion/bilibili.mjs','lib/vendor/companion/LICENSE',
   'lib/vendor/companion/NOTICE.md','ui/avatar.png','ui/app.js','ui/index.html','ui/style.css','ui/window.svg',
   'ui/town.html','ui/town.js','ui/town.css','ui/town-sea.svg','ui/town-garden.svg','ui/icon.svg','ui/icon.webp',
@@ -109,7 +109,7 @@ function inventory(dir,installed=false,live=false) {
         library=rel;
       }
       if (entry.isDirectory()) {
-        check(['lib','lib/engine','lib/vendor','lib/vendor/companion','ui'].includes(key),'Unmanaged directory');
+        check(['lib','lib/engine','lib/presets','lib/vendor','lib/vendor/companion','ui'].includes(key),'Unmanaged directory');
         visit(rel+'/');
       } else {
         check(entry.isFile() && (cards.includes(rel) || (installed && /^lib-v(?:042|05[0-9]|051[0-8]|06[0-8])\/cards\.(mjs|json)$/.test(rel)) || assets.has(key) || /^lib\/engine\/[a-z][a-z0-9-]*\.mjs$/.test(key) ||

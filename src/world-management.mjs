@@ -1,13 +1,14 @@
+import {customPack} from './world-pack-context.mjs';
 import { publishConstruction } from './delivery.mjs';
 import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, id as validId, containsToolProtocol } from './runtime.mjs';
 import { floorCount, buildFacility, buildObject, reviseReadableEntity, detachPublicEntity } from './object-rules.mjs';
-import { getDef, resolveDefId, isValidFixtureTemplate, isStandardIngredientDef, defaultTagsFor, expandCulinaryTags } from './item-catalog.mjs';
+import { createCatalogRegistry } from './item-catalog.mjs';
 import { worldLimit, worldText, ensureSightTables, ensureDefaultPlaceRegions, ensureCatalogSight } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
-import { regionInfo, sightInfo, canPlaceUseRegion, canObserveSightInRegion, isCoastalRegionHint, isHillsideRegionHint } from './world-regions.mjs';
+import { createRegionRegistry, isCoastalRegionHint, isHillsideRegionHint } from './world-regions.mjs';
 
 // P03/P05/P09 · I11. One store per world. The caller owns the authenticated
 // manager, global config revision and transaction. No persona call or I10
@@ -16,7 +17,6 @@ const actorLimit = 16;
 const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'ingredient', 'item']);
 const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'cookware_pan', 'cookware_pot', 'shelf', 'noteboard']);
-const isTemplate = t => isValidFixtureTemplate(t);
 const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity', 'sheltered', 'parentId', 'tags', 'defId', 'connectIds', 'regionId', 'sightId']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const bookFields = new Set(['requestId', 'version', 'entityId', 'mode', 'pages']);
@@ -34,7 +34,9 @@ const invalid = () => { throw Error('INVALID_ARGUMENT'); };
 const pageText = v => typeof v === 'string' && v.length <= 1000 && v.trim().length > 0 && !v.includes('\0') && v.isWellFormed();
 const pureArray = v => Array.isArray(v) && Object.getPrototypeOf(v) === Array.prototype && Reflect.ownKeys(v).length === v.length + 1;
 
-function validate(command) {
+function validate(command, regions, catalog, pack) {
+  const {regionInfo, sightInfo} = regions;
+  const {isValidFixtureTemplate: isTemplate, isStandardIngredientDef, expandCulinaryTags} = catalog;
   if (!command || typeof command !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(command))) invalid();
   for (const key of Reflect.ownKeys(command)) {
     const d = Object.getOwnPropertyDescriptor(command, key);
@@ -58,7 +60,7 @@ function validate(command) {
       (has('sightId') && (!(isPlaceBuild || isPanelBuild) || !sightInfo(sightId) || (isPlaceBuild && placeSheltered))) ||
       has('pages') !== (kind === 'book') || (has('portions') && !supply) ||
       (has('template') && (kind !== 'item' || template === 'bulletin' || !isTemplate(template))) ||
-      (has('defId') && ['fixture.bulletin.town', 'fixture.lamp.lighthouse'].includes(defId)) ||
+      (has('defId') && pack?.catalog.systemFixtures.some(f => f.defId === defId)) ||
       (has('capacity') && (!has('template') || template === 'panel' || !Number.isSafeInteger(capacity) || capacity < 1 || capacity > 16)) ||
       (has('parentId') && (!portable || !worldText(parentId))) ||
       (has('defId') && (kind !== 'ingredient' || !isStandardIngredientDef(defId))) ||
@@ -116,7 +118,7 @@ function validateConnect(command) {
   }
 }
 
-function validatePlaceSight(command) {
+function validatePlaceSight(command, {regionInfo,sightInfo}) {
   if (!command || typeof command !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(command))) invalid();
   for (const key of Reflect.ownKeys(command)) {
     const d = Object.getOwnPropertyDescriptor(command, key);
@@ -172,6 +174,11 @@ function validateBulletinCommand(command) {
 export function worldManagement({ db, worldInstanceId, bodyRule }) {
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
+  const pack = customPack(db);
+  const regions = createRegionRegistry(pack);
+  const {canPlaceUseRegion, canObserveSightInRegion} = regions;
+  const catalog = createCatalogRegistry(pack);
+  const {resolveDefId, getDef, defaultTagsFor} = catalog;
   const directory = socialDirectory(db);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   if (get('SELECT world_instance_id FROM ema_store WHERE singleton=1')?.world_instance_id !== worldInstanceId) {
@@ -304,21 +311,22 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     member(personaId);
     const prior = get('SELECT receiptId FROM town_arrivals WHERE personaId=?', personaId);
     if (prior) return { receiptId: prior.receiptId };
-    site('study');
+    const arrival = pack ? pack.places[0].id : 'study';
+    site(arrival);
     if (get('SELECT 1 FROM world_actors WHERE id=?', personaId)) throw Error('CONFLICT');
     if (get('SELECT count(*) n FROM world_actors').n >= actorLimit) throw Error('NOT_AVAILABLE');
     const receiptId = randomUUID();
-    run("INSERT INTO world_actors(id,place) VALUES(?,'study')", personaId);
+    run("INSERT INTO world_actors(id,place) VALUES(?,?)", personaId, arrival);
     appendMaterial(db, at, { actors: [{ personaId }], bodyRule });
     const alias = `同伴-${digest([worldInstanceId, 'alias', personaId]).slice(0, 6)}`;
     directory.joinActor(personaId, alias);
-    run("INSERT INTO town_arrivals VALUES(?,?,'study',?)", personaId, receiptId, at);
+    run("INSERT INTO town_arrivals VALUES(?,?,?,?)", personaId, receiptId, arrival, at);
     return { receiptId };
   }
 
   function build(command) {
     const at = tick();
-    const material = validate(command);
+    const material = validate(command, regions, catalog, pack);
     ensureDefaultPlaceRegions(db);
     const { requestId, version, kind, name, placeId, region, texture } = command;
     const payload = digest(command);
@@ -374,6 +382,9 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
       if (material.regionId !== null) {
         if (!canPlaceUseRegion(material.regionId, neighborRegionIds)) invalid();
         resolvedRegionId = material.regionId;
+      } else if (pack) {
+        resolvedRegionId = neighborRegionIds[0];
+        if (!canPlaceUseRegion(resolvedRegionId, neighborRegionIds)) invalid();
       } else if (neighborRegionIds.includes('coastal') && (isCoastalRegionHint(region) || isCoastalRegionHint(name))) {
         resolvedRegionId = 'coastal';
       } else if (isHillsideRegionHint(region) || isHillsideRegionHint(name)) {
@@ -409,7 +420,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
         const placeRegionId = get('SELECT regionId FROM world_place_regions WHERE placeId=?', placeId)?.regionId ?? 'town';
         if (!canObserveSightInRegion(material.sightId, placeRegionId)) invalid();
       }
-      if (facilityTemplates.has(material.template)) {
+      if (pack ? !['storage','vessel','panel'].includes(material.template) : facilityTemplates.has(material.template)) {
         buildFacility(db, { id, name, placeId, template: material.template, capacity: material.capacity, source: 'I11', limit: worldLimit, at });
       } else {
         buildObject(db, { id, name, placeId: targetPlaceId, parentId: targetParentId, shape: material.template, capacity: material.capacity,
@@ -454,6 +465,10 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     }
     site(fromPlaceId);
     site(toPlaceId);
+    if (pack) {
+      const region = id => get('SELECT regionId FROM world_place_regions WHERE placeId=?',id)?.regionId;
+      if (!canPlaceUseRegion(region(fromPlaceId), [region(toPlaceId)])) invalid();
+    }
     const needForward = !get('SELECT 1 FROM world_edges WHERE src=? AND dst=?', fromPlaceId, toPlaceId);
     const needBackward = !get('SELECT 1 FROM world_edges WHERE src=? AND dst=?', toPlaceId, fromPlaceId);
     if (!needForward && !needBackward) throw Error('CONFLICT');
@@ -474,7 +489,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
 
   function configurePlaceSight(command) {
     const at = tick();
-    validatePlaceSight(command);
+    validatePlaceSight(command, regions);
     ensureDefaultPlaceRegions(db);
     const has = key => Object.hasOwn(command, key);
     const { requestId, version, placeId } = command;
@@ -601,6 +616,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
   // a character. A second explicit click can only replace a fresh shortfall.
   function restock({ requestId, version }) {
     if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    if (pack) throw Error('NOT_AVAILABLE'); // no implicit supplies in a custom world
     const placeId = 'kitchen';
     site(placeId);
     const hasContainers = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_containers'");
@@ -668,7 +684,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     const { mode } = command;
     const fac = get(`SELECT e.id, e.rule, e.placeId, e.revision, ef.template, ef.capacity
       FROM world_entities e JOIN entity_fixtures ef ON ef.entityId=e.id
-      WHERE e.id='town-bulletin'`);
+      WHERE e.id=?`, pack ? pack.catalog.systemFixtures.find(f => f.role === 'bulletin')?.id ?? null : 'town-bulletin');
     if (!fac || fac.rule !== 1 || fac.template !== 'bulletin') throw Error('NOT_AVAILABLE');
     site(fac.placeId);
     if (mode === 'add') {

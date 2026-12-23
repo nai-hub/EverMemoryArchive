@@ -1,6 +1,8 @@
 // Versioned static entity definition catalog (defId -> traits, tags, salienceTier, defaults).
 // Adding new items/fixtures only requires extending this catalog—no SQLite CHECK rebuilds.
 
+import { customPack } from './world-pack-context.mjs';
+
 export const ITEM_CATALOG_VERSION = 1;
 
 const FREEZE = obj => Object.freeze(obj);
@@ -867,8 +869,8 @@ export const SPAWN_POOL = Object.freeze([
   }),
 ]);
 
-export function spawnPoolList() {
-  return SPAWN_POOL;
+export function spawnPoolList(db) {
+  return createCatalogRegistry(customPack(db)).spawnPoolList();
 }
 
 const SEASIDE_ID_MAP = Object.freeze({
@@ -946,25 +948,20 @@ export const CULINARY_TAG_GROUPS = Object.freeze({
   savory: Object.freeze(['savory']),
 });
 
-export function expandCulinaryTags(rawTags) {
+function expandTags(rawTags, groups, out) {
   if (!Array.isArray(rawTags) || Object.getPrototypeOf(rawTags) !== Array.prototype ||
       Reflect.ownKeys(rawTags).length !== rawTags.length + 1 || rawTags.length < 1 || rawTags.length > 8) {
     throw Error('INVALID_ARGUMENT');
   }
-  const out = ['edible'];
   for (const tag of rawTags) {
-    if (typeof tag !== 'string' || !Object.hasOwn(CULINARY_TAG_GROUPS, tag)) {
+    if (typeof tag !== 'string' || !Object.hasOwn(groups, tag)) {
       throw Error('INVALID_ARGUMENT');
     }
-    for (const expanded of CULINARY_TAG_GROUPS[tag]) {
+    for (const expanded of groups[tag]) {
       if (!out.includes(expanded)) out.push(expanded);
     }
   }
   return out;
-}
-
-export function isStandardIngredientDef(defId) {
-  return typeof defId === 'string' && STANDARD_INGREDIENT_MAP.has(defId);
 }
 
 const SAFE_INGREDIENT_CATALOG = Object.freeze(
@@ -977,23 +974,7 @@ const SAFE_INGREDIENT_CATALOG = Object.freeze(
   }))
 );
 
-export function ingredientCatalogList() {
-  return SAFE_INGREDIENT_CATALOG;
-}
-
-export function hasDef(defId) {
-  return typeof defId === 'string' && CATALOG.has(defId);
-}
-
-export function getDef(defId) {
-  return typeof defId === 'string' ? CATALOG.get(defId) ?? null : null;
-}
-
-export function salienceTierOf(defId) {
-  return getDef(defId)?.salienceTier ?? 3;
-}
-
-export function resolveDefId(input) {
+function resolveSeasideDefId(input) {
   if (!input) return 'item.custom';
   if (typeof input === 'string') {
     if (CATALOG.has(input)) return input;
@@ -1011,33 +992,8 @@ export function resolveDefId(input) {
 
 export const ENTITY_DEFAULTS = SEASIDE_ID_MAP;
 
-export function isValidFixtureTemplate(template) {
-  return typeof template === 'string' && VALID_TEMPLATES.has(template);
-}
-
-export function isSystemFixtureTemplate(template) {
-  return template === 'bulletin' || isValidFixtureTemplate(template);
-}
-
 export function isValidConsumableKind(kind) {
   return typeof kind === 'string' && VALID_CONSUMABLE_KINDS.has(kind);
-}
-
-export function defaultTagsFor(defId) {
-  const def = getDef(defId);
-  if (def) return [...def.defaultTags];
-  if (typeof defId === 'string' && defId.startsWith('dish.')) {
-    return ['dish', 'prepared', 'non_cookable'];
-  }
-  return ['item'];
-}
-
-export function fixtureTemplatesList() {
-  return FIXTURE_TEMPLATES;
-}
-
-export function catalogList() {
-  return [...CATALOG.values()];
 }
 
 export const VISUAL_FOCUS_VALUES = Object.freeze([
@@ -1057,11 +1013,11 @@ export const VISUAL_CATEGORY_LABELS = Object.freeze({
   plants_and_decor: '植物与摆件',
 });
 
-export function visualCategoryOf(defId, template = null) {
-  const cat = getDef(defId)?.category;
+function visualCategory(cat, defId, template) {
+  if (CONTAINER_CATEGORY_VALUES.includes(cat)) return cat;
   if (cat === 'book') return 'books';
   if (cat === 'food' || cat === 'water') return 'food_and_drink';
-  if (cat === 'ingredient') return 'ingredients';
+  if (cat === 'ingredient' || cat === 'material') return 'ingredients';
   if (cat === 'vessel' || cat === 'storage' || cat === 'panel' || cat === 'fixture') return 'vessels_and_tools';
   if (cat === 'plant' || cat === 'item' || cat === 'solid') return 'plants_and_decor';
   if (template === 'planter') return 'plants_and_decor';
@@ -1078,3 +1034,100 @@ export function visualCategoryOf(defId, template = null) {
   }
   return 'plants_and_decor';
 }
+
+// Maps are private to a single immutable manifest. Do not consult seaside aliases,
+// food tags or definition prefixes when a custom world reuses one of its IDs.
+const registries = new WeakMap();
+let seasideRegistry;
+
+function packDefinition(raw, groups) {
+  const fixture = raw.kind === 'fixture';
+  // Native container behavior depends on the physical shape, not a pack's
+  // arbitrary definition ID. In particular an empty vessel is still portable.
+  const shape = fixture && ['storage', 'panel', 'vessel'].includes(raw.template) ? raw.template : null;
+  const category = shape ?? raw.category ?? raw.consumable?.kind ?? (raw.kind === 'material' ? 'ingredient' : raw.kind);
+  const tags = new Set(raw.tags);
+  for (const tag of raw.tags) {
+    if (Object.hasOwn(groups, tag)) for (const expanded of groups[tag]) tags.add(expanded);
+  }
+  return deepFreeze({
+    ...raw, category, defaultName: raw.name, defaultTags: [...tags], fixed: fixture && shape !== 'vessel',
+    traits: fixture ? ['fixture'] : raw.consumable ? ['consumable'] : raw.kind === 'book' ? ['readable'] : [],
+    ...(fixture && { fixture: { template: raw.template, defaultCapacity: 1, affordances: raw.affordances } }),
+  });
+}
+
+export function createCatalogRegistry(pack = null) {
+  const custom = pack != null && pack.id !== 'preset.seaside';
+  const cached = custom ? registries.get(pack) : seasideRegistry;
+  if (cached) return cached;
+  const catalog = custom ? pack.catalog : null;
+  const groups = custom ? catalog.tagGroups ?? {} : CULINARY_TAG_GROUPS;
+  const defs = custom ? new Map(catalog.defs.map(d => [d.defId, packDefinition(d, groups)])) : CATALOG;
+  const byTemplate = new Map();
+  const ingredients = [];
+  if (custom) {
+    for (const d of defs.values()) {
+      if (d.fixture && !byTemplate.has(d.template)) byTemplate.set(d.template, d);
+      if (d.kind === 'material' || d.consumable?.kind === 'ingredient') {
+        ingredients.push({ defId: d.defId, name: d.name, group: d.category, groupLabel: d.category, description: '' });
+      }
+    }
+  }
+  const ingredientIds = custom ? new Set(ingredients.map(i => i.defId)) : STANDARD_INGREDIENT_MAP;
+  const ingredientList = custom ? deepFreeze(ingredients) : SAFE_INGREDIENT_CATALOG;
+  const templates = custom ? new Set(catalog.templates) : VALID_TEMPLATES;
+  const templateList = custom ? deepFreeze(catalog.templates.filter(t => t !== 'bulletin').map(id => {
+    const d = byTemplate.get(id);
+    return { id, name: d?.name ?? id, defaultCapacity: 1, maxCapacity: 16,
+      ...(d && { defId: d.defId, affordances: d.affordances }) };
+  })) : FIXTURE_TEMPLATES;
+  const spawnPool = custom ? pack.ecology?.spawnPool ?? FREEZE([]) : SPAWN_POOL;
+  const registry = FREEZE({
+    hasDef: defId => defs.has(defId),
+    getDef: defId => defs.get(defId) ?? null,
+    resolveDefId(input) {
+      if (!custom) return resolveSeasideDefId(input);
+      const key = typeof input === 'string' ? input : input?.defId;
+      if (defs.has(key)) return key;
+      const template = typeof input === 'string' ? input : input?.template ?? input?.shape;
+      if (byTemplate.has(template)) return byTemplate.get(template).defId;
+      const kind = typeof input === 'string' ? input : input?.kind;
+      return Object.hasOwn(KIND_MAP, kind) ? KIND_MAP[kind] : 'item.custom';
+    },
+    defaultTagsFor(defId) {
+      const def = defs.get(defId);
+      if (def) return [...def.defaultTags];
+      if (!custom && typeof defId === 'string' && defId.startsWith('dish.')) return ['dish', 'prepared', 'non_cookable'];
+      return ['item'];
+    },
+    salienceTierOf: defId => defs.get(defId)?.salienceTier ?? 3,
+    visualCategoryOf: (defId, template = null) => visualCategory(defs.get(defId)?.category, custom ? null : defId, template),
+    isValidFixtureTemplate: template => template !== 'bulletin' && templates.has(template),
+    isSystemFixtureTemplate: template => template === 'bulletin' || templates.has(template),
+    fixtureTemplatesList: () => templateList,
+    ingredientCatalogList: () => ingredientList,
+    isStandardIngredientDef: defId => ingredientIds.has(defId),
+    expandCulinaryTags: tags => expandTags(tags, groups, custom ? [] : ['edible']),
+    catalogList: () => [...defs.values()],
+    spawnPoolList: () => spawnPool,
+  });
+  if (custom) registries.set(pack, registry);
+  else seasideRegistry = registry;
+  return registry;
+}
+
+const registryOf = db => createCatalogRegistry(customPack(db));
+export function hasDef(defId, db) { return registryOf(db).hasDef(defId); }
+export function getDef(defId, db) { return registryOf(db).getDef(defId); }
+export function resolveDefId(input, db) { return registryOf(db).resolveDefId(input); }
+export function defaultTagsFor(defId, db) { return registryOf(db).defaultTagsFor(defId); }
+export function salienceTierOf(defId, db) { return registryOf(db).salienceTierOf(defId); }
+export function visualCategoryOf(defId, template = null, db) { return registryOf(db).visualCategoryOf(defId, template); }
+export function isValidFixtureTemplate(template, db) { return registryOf(db).isValidFixtureTemplate(template); }
+export function isSystemFixtureTemplate(template, db) { return registryOf(db).isSystemFixtureTemplate(template); }
+export function fixtureTemplatesList(db) { return registryOf(db).fixtureTemplatesList(); }
+export function ingredientCatalogList(db) { return registryOf(db).ingredientCatalogList(); }
+export function isStandardIngredientDef(defId, db) { return registryOf(db).isStandardIngredientDef(defId); }
+export function expandCulinaryTags(tags, db) { return registryOf(db).expandCulinaryTags(tags); }
+export function catalogList(db) { return registryOf(db).catalogList(); }

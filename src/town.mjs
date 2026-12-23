@@ -1,3 +1,7 @@
+import * as packProtocol from './world-pack.mjs';
+import {installWorldPack} from './world.mjs';
+import {customPack} from './world-pack-context.mjs';
+import {packSources} from './world-agent.mjs';
 import {cleanupLedger,turnJobs} from './cleanup.mjs';
 import {turnControl,currentQueuedTurn} from './turn-control.mjs';
 import {randomUUID} from 'node:crypto';
@@ -15,12 +19,13 @@ import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
 import {lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
-import {applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade,applyCraftUpgrade,applyCulinaryUpgrade,applyMemoryDedupeUpgrade,applyPerceptionUpgrade} from './town-upgrade.mjs';
-import {upgradeLegacyCookware,ensureSquareSystemFixtures} from './object-rules.mjs';
+import {DEFAULT_ECOLOGY_SOURCES,applyTownUpgrade,applyM2M3Upgrade,applyChatUpgrade,applyMemoryUpgrade,applyLivingUpgrade,applyEntitiesUpgrade,applyEcologyUpgrade,applyCraftUpgrade,applyCulinaryUpgrade,applyMemoryDedupeUpgrade,applyPerceptionUpgrade} from './town-upgrade.mjs';
+import {seedCraftResources,upgradeLegacyCookware,ensureSystemFixtures} from './object-rules.mjs';
 import {syncEnvironmentLights} from './material.mjs';
-import {isEnvironmentEnabled,ensureEnvironmentTables} from './environment-rules.mjs';
+import {isEnvironmentEnabled,ensureEnvironmentTables,enableEnvironment,seedPlaceEnvironment} from './environment-rules.mjs';
 import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
+const {SEASIDE_INSTANCE,SEASIDE_PACK,validateWorldPack,worldSeed}=packProtocol;
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
   profile:['id','name','address','avatar'],session:['id'],message:['room','text','mention'],
   budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],connect:['fromPlaceId','toPlaceId'],'place-sight':[],book:['entityId','mode','pages'],restock:[],bulletin:[],'remove-entity':['entityId'],'growth-edit':[]};
@@ -33,12 +38,14 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 
 // Only the host supplies scope, model and channel ports. One installation
 // owns one shared world. HTTP fields are never authority, clocks or leases.
-export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,cards=[],world,sdk,generate,models:entries,refreshModels,
+export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,cards=[],world,worldPack,sdk,generate,models:entries,refreshModels,
   upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,culinaryApproval,memoryDedupeApproval,perceptionApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,idleRhythm,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
-  const rhythm=idleRhythm??([bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(catalogVersion)?'smart':'legacy30m');
+  const requested=worldPack===undefined ? undefined : validateWorldPack(worldPack);
+  if (requested && requested!==SEASIDE_PACK && worldInstanceId===SEASIDE_INSTANCE) throw Error('WORLD_PACK_CONFLICT');
+  let rhythm=idleRhythm??([bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(catalogVersion)?'smart':'legacy30m');
   requireThat(['smart','legacy30m'].includes(rhythm));
   const observeOnly=budgetMode==='observe';
   requireThat(typeof authorized==='function' && ['owner','member','guest','ops'].includes(viewer));
@@ -149,6 +156,17 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     // Upgrade all kernel and workshop schemas in one writer transaction.
     // Channel binding owns its own lock and runs only after a successful commit.
     store.tx(()=>{
+      const pack=installWorldPack(db,worldInstanceId,requested,boot,packProtocol);
+      const custom=customPack(db);
+      // Legacy world-only callers keep their exact catalog and upgrade path.
+      const freshPreset=pack===SEASIDE_PACK && worldInstanceId!==SEASIDE_INSTANCE && (requested!==undefined || !world);
+      if (custom || freshPreset) {
+        requireThat(![upgradeApproval,m2m3Approval,chatApproval,memoryApproval,livingApproval,entitiesApproval,
+          ecologyApproval,craftApproval,culinaryApproval,memoryDedupeApproval,perceptionApproval].some(Boolean),'FORBIDDEN');
+        catalogVersion=perceptionCatalogVersion;
+        bodyRule=2;
+        rhythm=idleRhythm??'smart';
+      }
       cleanup=cleanupLedger(db);
       const shared={db,tx,now,worldInstanceId,cleanup};
       const conversation=Object.fromEntries(['freezeAction','privateLetter','supports','definitions','execute','valid','lookup','browse'].map(key=>[key,(...args)=>room.port[key](...args)]));
@@ -249,7 +267,13 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (!one('SELECT 1 FROM world_seed')) {
         requireThat(!one('SELECT 1 FROM people') && !one('SELECT 1 FROM town_commands'),'NEEDS_ATTENTION');
         core.advance(worldClock ? worldClock() : seconds(now()));
-        core.seed({...world,actors:[]});
+        if (custom || freshPreset) {
+          const sources=custom ? packSources(pack) : DEFAULT_ECOLOGY_SOURCES;
+          core.seed({...worldSeed(pack),sources,actors:[]});
+          seedPlaceEnvironment(db,pack.places);
+          if (pack.environment.enabled) enableEnvironment(db,tick());
+          if (freshPreset) seedCraftResources(db,{items:pack.seed.craftItems,at:tick()});
+        } else core.seed({...(world??worldSeed(pack)),actors:[]});
       }
       if (upgradeApproval) applyTownUpgrade({db,core,world,projectId,worldInstanceId,approval:upgradeApproval,ms:boot});
       if (m2m3Approval) applyM2M3Upgrade({db,core,world,projectId,worldInstanceId,approval:m2m3Approval,cutover:m2m3Cutover,ms:boot,authorizeTools:true});
@@ -264,7 +288,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       if (perceptionApproval) applyPerceptionUpgrade({db,core,projectId,worldInstanceId,approval:perceptionApproval,ms:boot});
       upgradeLegacyCookware(db);
       if (one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_entities'")) {
-        ensureSquareSystemFixtures(db, tick());
+        ensureSystemFixtures(db, pack, tick());
         if (isEnvironmentEnabled(db)) syncEnvironmentLights(db, tick());
       }
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
@@ -670,10 +694,21 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
           return allowedKinds.some(k=>kinds.includes(k));
         });
       };
-      for (const cand of [
+      const pack=customPack(db);
+      // At most one weather and one spawn opportunity per four-hour bucket,
+      // independent of pack size. No replay of missed buckets.
+      const candidates=pack ? packSources(pack).flatMap(src=>{
+        const places=pack.places.filter(p=>isPublicPlace(p.id) && (src.allowSpawn
+          ? pack.ecology.spawnPool.some(s=>s.limit!==0 && (!s.placeIds || s.placeIds.includes(p.id)))
+          : pack.environment.weatherKinds.some(w=>src.allowedKinds.includes(w.kind) && (!w.shelteredOnly || p.sheltered))));
+        if (!places.length) return [];
+        return [{naturalKey:`auto:${src.sourceId}:${bucket}`,reasonClass:'ambient',scopePlaceId:places[bucket%places.length].id,
+          allowedKinds:src.allowedKinds,requireSpawn:src.allowSpawn}];
+      }) : [
         {naturalKey:`auto:weather:${bucket}`,reasonClass:'ambient',scopePlaceId:'square',allowedKinds:['clear','cloudy','rain'],requireSpawn:false},
         {naturalKey:`auto:tide:${bucket}`,reasonClass:'ambient',scopePlaceId:'beach',allowedKinds:['tide_drop','spawn_item'],requireSpawn:true},
-      ]) {
+      ];
+      for (const cand of candidates) {
         if (one('SELECT 1 FROM world_opportunities WHERE naturalKey=?',cand.naturalKey)) continue;
         if (!isPublicPlace(cand.scopePlaceId)) continue;
         if (!hasValidSource(cand.scopePlaceId,cand.allowedKinds,cand.requireSpawn)) continue;

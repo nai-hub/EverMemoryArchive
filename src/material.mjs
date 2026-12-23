@@ -115,7 +115,7 @@ export function activitySource(db, a) {
   let origin, response;
   try { origin = JSON.parse(call.origin); response = JSON.parse(call.response); } catch { return null; }
   const name = generation === 1 ? action : 'controlActivity';
-  if (origin?.name !== name || origin.worldInstanceId !== 'seaside-town-1' || origin.personaId !== personaId ||
+  if (origin?.name !== name || origin.worldInstanceId !== get('SELECT world_instance_id FROM ema_store WHERE singleton=1')?.world_instance_id || origin.personaId !== personaId ||
       origin.turnId !== turnId || origin.rootEventId !== rootEventId || origin.permissionVersion !== a.permissionVersion ||
       origin.runtimeGeneration !== a.runtimeGeneration || typeof origin.callId !== 'string' ||
       response?.receiptId !== sourceReceipt || response.callId !== origin.callId || response.activityId !== activityId ||
@@ -303,9 +303,9 @@ export function appendMaterial(db, at, { places = [], actors = [], items = [], b
     const { id, defId: givenDefId, kind, pages, portions, contentRevision = 1, tags: rawTags } = item;
     if (!actions.has(kind) && kind !== 'ingredient') continue; // Ordinary objects have no inferred use.
     if (!validMaterialItem(item)) throw TypeError('invalid material item');
-    const defId = resolveDefId({ id, defId: givenDefId, kind, name: item.name });
+    const defId = resolveDefId({ id, defId: givenDefId, kind, name: item.name }, db);
     if (kind !== 'book') {
-      const mergedTags = [...defaultTagsFor(defId)];
+      const mergedTags = [...defaultTagsFor(defId, db)];
       if (Array.isArray(rawTags)) {
         for (const t of rawTags) {
           if (typeof t === 'string' && t && !mergedTags.includes(t)) mergedTags.push(t);
@@ -577,7 +577,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     }
     return null;
   }
-  const isVesselDef = defId => getDef(defId)?.category === 'vessel';
+  const isVesselDef = defId => getDef(defId, db)?.category === 'vessel';
   function available(itemId) {
     const row = get(`SELECT e.defId,e.placeId,e.holderId,e.parentId,c.entityId AS hasCons,c.portions
       FROM world_entities e LEFT JOIN entity_consumables c ON c.entityId=e.id WHERE e.id=?`, itemId);

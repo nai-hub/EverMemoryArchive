@@ -445,13 +445,13 @@
       "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十六阶段「异世界沙盒引擎、多世界档案与自由创世」开发计划（发包前核心阶段 · 规划待审）：16-M1（WorldPack v1 协议与内核去海边硬编码解耦）、16-M2（多世界槽位、灵魂携忆迁居与 cyber_loft/arcane_courtyard 官方 Preset）、16-M3（零代码创世工坊、.emaworld 便携分享与受控 AI 创世向导），含 R16-01~12 验收准则"
+      "purpose": "第十六阶段多元世界开发计划（修订稿待审），16-M1 世界包内核、16-M2 从零设计或选卡创建世界与角色、单世界与多世界管理及应用总预算、16-M3 唯一灵魂与穿越、16-M4 官方异世界与重逢、16-M5 进阶创世与分享，含 R16-01~12 验收准则"
     },
     {
       "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十六阶段「异世界沙盒引擎与自由创世」开发指南（规划待审）：给出 WorldPack v1 JSON 契约、world_pack_manifests、RecipeDef 泛化合成、环境周期积分、worlds.json 多槽位与 writer.lock 热切换、exportPersonaSoul/importPersonaSoul、.emaworld 校验与 AI 草案门禁实现路径"
+      "purpose": "第十六阶段多元世界开发指南（修订稿待审），WorldPack v1、空列表启动与旧档承接、世界和角色分步自主设计或选卡、单档与多档运行、应用唯一预算与统一门禁、角色居住权与往返、官方预设、进阶创世、.emaworld、受控 AI 草案与恢复验收"
     },
     {
       "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发计划.md",

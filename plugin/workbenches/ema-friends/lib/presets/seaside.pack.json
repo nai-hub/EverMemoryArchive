@@ -1,0 +1,171 @@
+{
+  "schema": "ema.world-pack/v1",
+  "id": "preset.seaside",
+  "version": "1.0.0",
+  "meta": {
+    "name": "海边小镇",
+    "tagline": "潮汐、海风与缓慢度日的海岸小屋",
+    "loreSummary": "临海的小镇社区，包含书房、卧室、厨房、露台、潮池海岸与灯塔广场。",
+    "theme": {
+      "accent": "#2d6a73",
+      "surface": "coastal"
+    }
+  },
+  "environment": {
+    "enabled": true,
+    "cycleMode": "solar_24h",
+    "cycleSeconds": 86400,
+    "lightCurve": [
+      {
+        "startSec": 0,
+        "endSec": 19800,
+        "phase": "night",
+        "naturalLit": false,
+        "sleepFactor": 1.0
+      },
+      {
+        "startSec": 19800,
+        "endSec": 27000,
+        "phase": "dawn",
+        "naturalLit": true,
+        "sleepFactor": 0.8
+      },
+      {
+        "startSec": 27000,
+        "endSec": 63000,
+        "phase": "day",
+        "naturalLit": true,
+        "sleepFactor": 0.5
+      },
+      {
+        "startSec": 63000,
+        "endSec": 70200,
+        "phase": "dusk",
+        "naturalLit": true,
+        "sleepFactor": 0.8
+      },
+      {
+        "startSec": 70200,
+        "endSec": 86400,
+        "phase": "night",
+        "naturalLit": false,
+        "sleepFactor": 1.0
+      }
+    ],
+    "weatherKinds": [
+      {
+        "kind": "clear",
+        "label": "晴朗",
+        "wetDeltaPerHour": -25,
+        "shelteredOnly": false
+      },
+      {
+        "kind": "cloudy",
+        "label": "多云",
+        "wetDeltaPerHour": -12,
+        "shelteredOnly": false
+      },
+      {
+        "kind": "rain",
+        "label": "海雨",
+        "wetDeltaPerHour": 45,
+        "shelteredOnly": false,
+        "dampensOutdoor": true
+      }
+    ]
+  },
+  "places": [
+    {
+      "id": "study",
+      "name": "海边小屋 · 书房",
+      "temperature": "mild",
+      "connectIds": [
+        "terrace",
+        "kitchen",
+        "bedroom"
+      ],
+      "regionId": "coastal",
+      "sheltered": true
+    },
+    {
+      "id": "bedroom",
+      "name": "阁楼卧室",
+      "temperature": "mild",
+      "connectIds": [
+        "study"
+      ],
+      "regionId": "town",
+      "sheltered": true
+    },
+    {
+      "id": "kitchen",
+      "name": "小厨房",
+      "temperature": "hot",
+      "connectIds": [
+        "study",
+        "terrace"
+      ],
+      "regionId": "coastal",
+      "sheltered": true
+    },
+    {
+      "id": "terrace",
+      "name": "海景露台",
+      "temperature": "cold",
+      "connectIds": [
+        "study",
+        "kitchen",
+        "beach"
+      ],
+      "regionId": "coastal",
+      "sheltered": false
+    },
+    {
+      "id": "beach",
+      "name": "潮池海岸",
+      "temperature": "cold",
+      "connectIds": [
+        "terrace",
+        "square"
+      ],
+      "regionId": "coastal",
+      "sheltered": false
+    },
+    {
+      "id": "square",
+      "name": "灯塔广场",
+      "temperature": "mild",
+      "connectIds": [
+        "beach"
+      ],
+      "regionId": "coastal",
+      "sheltered": false
+    }
+  ],
+  "catalog": {
+    "systemFixtures": [
+      {
+        "id": "town-bulletin",
+        "defId": "fixture.bulletin.town",
+        "name": "小镇公告栏",
+        "placeId": "square",
+        "role": "bulletin"
+      },
+      {
+        "id": "square-lamp",
+        "defId": "fixture.lamp.lighthouse",
+        "name": "灯塔长明灯",
+        "placeId": "square",
+        "role": "eternal_lamp",
+        "lit": true
+      }
+    ]
+  },
+  "ecology": {
+    "weatherWeights": {
+      "clear": 1,
+      "cloudy": 1,
+      "rain": 1
+    }
+  }
+}
