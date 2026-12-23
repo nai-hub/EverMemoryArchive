@@ -2182,3 +2182,264 @@ test('15-M1: buildStimuliContext & session wire sceneChanges, rememberPage Layer
   assert.equal(resC.outcome, 'completed');
   rt.finish(cC, resC.outcome);
 });
+
+import { personalIntentions } from '../src/cognition.mjs';
+
+test('15-M3: intentions short-continuation, exhaustedCalls, calls===1 soft warning, buildStimuliContext priority/moodResidue, socialClosingSoon, and snapshotJson memoryCues', async t => {
+  const sdkMod = await import(join(
+    process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'),
+    'node_modules/@prismshadow/penguin-core/dist/index.js',
+  ));
+  const root = mkdtempSync(join(tmpdir(), 'ema-core-15m3-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1) buildStimuliContext prioritizes active intentions matching scene.place or scene.inventory, and includes extra.moodResidue
+  const stim = buildStimuliContext(
+    {
+      place: { name: '海边小屋 · 书房' },
+      inventory: [{ name: '《海风食谱》' }],
+      actors: [],
+      observedAt: 1_700_000_000,
+    },
+    [],
+    { text: '回来看看' },
+    {
+      isInitiative: true,
+      plan: {
+        intentions: [
+          { state: 'active', text: '去灯塔吹吹风' },
+          { state: 'active', text: '把书房的公共书架整理好' },
+          { state: 'active', text: '记得归还海风食谱' },
+        ],
+      },
+      moodResidue: ['心头惦记：明天给同伴泡薄荷茶'],
+    },
+  );
+  assert.ok(stim.focalText.startsWith('把书房的公共书架整理好 记得归还海风食谱 '));
+  assert.match(stim.focalText, /去灯塔吹吹风/);
+  assert.match(stim.focalText, /心头惦记：明天给同伴泡薄荷茶/);
+
+  // 2) Legacy intentions table forward migration + canShortContinue + markIntentionContinuation
+  let ms = 1_700_000_100_000;
+  const legacyStore = openStore({ file: join(root, 'legacy-int.sqlite'), projectId: 'p-leg', worldInstanceId: 'w-leg', clock: () => ms });
+  t.after(() => legacyStore.close());
+  legacyStore.db.exec(`
+    CREATE TABLE intentions(
+      intentId TEXT PRIMARY KEY, personaId TEXT NOT NULL, permissionVersion INTEGER NOT NULL,
+      text TEXT NOT NULL, revision INTEGER NOT NULL, active INTEGER NOT NULL, receiptId TEXT NOT NULL,
+      reconsiderAt INTEGER, expiresAt INTEGER, targetKind TEXT, targetId TEXT, targetLabel TEXT,
+      sourceEventId TEXT, scope TEXT NOT NULL DEFAULT 'session'
+    );
+    CREATE TABLE intent_scope(intentId TEXT PRIMARY KEY REFERENCES intentions, sessionId TEXT NOT NULL);
+  `);
+  const pi = personalIntentions(legacyStore.db);
+  pi.migrate();
+  pi.migrate(); // idempotent
+  const intCols = new Set(legacyStore.db.prepare("PRAGMA table_info('intentions')").all().map(r => r.name));
+  assert.equal(intCols.has('continuationCount'), false);
+  assert.equal(intCols.has('lastContinuedAt'), false);
+  const contCols = new Set(legacyStore.db.prepare("PRAGMA table_info('intent_continuations')").all().map(r => r.name));
+  assert.equal(contCols.has('intentId'), true);
+  assert.equal(contCols.has('personaId'), true);
+  assert.equal(contCols.has('continuationCount'), true);
+  assert.equal(contCols.has('lastContinuedAt'), true);
+
+  // 3) openCore: canShortContinue, markIntentionContinuation, exhaustedCalls, calls===1 warning, basePrompt static prefix, socialClosingSoon
+  const core = openCore({
+    file: join(root, 'core-m3.sqlite'),
+    projectId: 'p-m3',
+    worldInstanceId: 'w-m3',
+    clock: () => ms++,
+    policy: createPenguinPolicy({ toolCalls: 2, turnAttempts: 4, rootAttempts: 8 }),
+    socialCooldownMs: 0,
+    socialMaxTurnsPerRoot: 3,
+  });
+  t.after(() => core.close());
+
+  core.register({ personaId: 'pa', profile: 'PROFILE_M3_A', tools: [...perceptionTownTools], catalogVersion: perceptionCatalogVersion });
+  core.register({ personaId: 'pb', profile: 'PROFILE_M3_B', tools: [...perceptionTownTools], catalogVersion: perceptionCatalogVersion });
+  core.seed({
+    places: [
+      { id: 'study', name: '海边小屋 · 书房', neighbors: ['kitchen'], acoustic: 'open' },
+      { id: 'kitchen', name: '小厨房', neighbors: ['study'], acoustic: 'open' },
+    ],
+    actors: [{ personaId: 'pa', name: '小七', placeId: 'study' }, { personaId: 'pb', name: '小鱼', placeId: 'study' }],
+    items: [{ id: 'book-1', name: '《海风食谱》', placeId: 'study', kind: 'book', pages: ['第1页'] }],
+  });
+
+  // No personal intentions yet
+  assert.equal(core.cognition.canShortContinue('pa', ms), false);
+  assert.deepEqual(core.cognition.markIntentionContinuation('pa', ms), { continued: false });
+
+  // Turn with 2 toolCalls: round 0 -> calls=2, round 1 -> calls=1 && attempts>1 -> soft warning; creates personal intention; returns exhaustedCalls=true
+  const wake1 = core.signal({ personaId: 'pa', sourceId: 'src-m3-1', contentRef: 'initiative', deadline: ms + 60_000 });
+  const ack1 = core.consume(wake1);
+  core.confirm(ack1);
+  const reqs1 = [];
+  const res1 = await core.run('pa', {
+    sdk: sdkMod,
+    expectedTurn: ack1.turnId,
+    resolve: () => ({
+      text: 'initiative',
+      scope: 'private',
+      background: false,
+      thinking: 'low',
+      prior: [],
+      identity: { displayName: '小七' },
+      isChatV4: true,
+      bionicMemory: true,
+    }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      reqs1.push(req);
+      const idx = reqs1.length - 1;
+      if (idx === 0) {
+        return {
+          value: [sdkMod.toolCall({ name: 'observe', arguments: '{}', toolCallId: 'm3-obs-1' })],
+          inputUnits: 100, outputUnits: 20,
+        };
+      }
+      if (idx === 1) {
+        return {
+          value: [sdkMod.toolCall({
+            name: 'rememberIntent',
+            arguments: JSON.stringify({ operation: 'create', text: '把《海风食谱》带到小厨房', scope: 'personal' }),
+            toolCallId: 'm3-int-1',
+          })],
+          inputUnits: 100, outputUnits: 20,
+        };
+      }
+      return { value: [sdkMod.assistantText('我先把待办记下来。')], inputUnits: 100, outputUnits: 20 };
+    },
+  });
+  assert.equal(res1.outcome, 'completed');
+  assert.equal(res1.exhaustedCalls, true);
+  assert.equal(reqs1.length, 3);
+
+  // Check static prefix rules & EO-01 multi-round consistency before ,"turnNotice":
+  assert.ok(reqs1[0].systemPrompt.includes('当你在聊天中答应去别的地点取物、放物或办某件事而本轮尚未拿到成功回执时，务必调用 rememberIntent(scope="personal") 记为待办（并在完成后及时核销），以免切换情境后遗忘。'));
+  const marker = ',"turnNotice":';
+  assert.equal(
+    reqs1[0].systemPrompt.slice(0, reqs1[0].systemPrompt.indexOf(marker)),
+    reqs1[1].systemPrompt.slice(0, reqs1[1].systemPrompt.indexOf(marker)),
+  );
+  const snap1 = JSON.parse(reqs1[1].systemPrompt.split('\n').at(-1));
+  assert.equal(
+    snap1.turnNotice,
+    '本轮仅剩最后 1 次工具调用。若仍有未完成的约定或正在赶路的目标，请优先调用 rememberIntent(scope="personal") 记下当前进度与下一步计划，再作表达。',
+  );
+
+  // Now personal intention exists -> canShortContinue=true, markIntentionContinuation increments once and enforces cooldown + max 1
+  const tMark = ms + 1000;
+  assert.equal(core.cognition.canShortContinue('pa', tMark), true);
+  const marked = core.cognition.markIntentionContinuation('pa', tMark);
+  assert.equal(marked.continued, true);
+  assert.ok(typeof marked.intentId === 'string');
+  assert.equal(core.cognition.canShortContinue('pa', tMark + 10_000), false);
+  assert.equal(core.cognition.canShortContinue('pa', tMark + 120_000), false);
+  assert.deepEqual(core.cognition.markIntentionContinuation('pa', tMark + 120_000), { continued: false });
+
+  // Turn with exhaustedCalls=false when unused calls remain
+  const wake2 = core.signal({ personaId: 'pb', sourceId: 'src-m3-2', contentRef: 'initiative', deadline: ms + 60_000 });
+  const ack2 = core.consume(wake2);
+  core.confirm(ack2);
+  const res2 = await core.run('pb', {
+    sdk: sdkMod,
+    expectedTurn: ack2.turnId,
+    resolve: () => ({
+      text: 'initiative',
+      scope: 'private',
+      background: false,
+      thinking: 'low',
+      prior: [],
+      identity: { displayName: '小鱼' },
+      isChatV4: true,
+      bionicMemory: true,
+    }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      return { value: [sdkMod.assistantText('不调用工具直接结束')], inputUnits: 80, outputUnits: 15 };
+    },
+  });
+  assert.equal(res2.outcome, 'completed');
+  assert.equal(res2.exhaustedCalls, false);
+
+  // 4) socialClosingSoon across dispatchSocialWakes & run() at maxRootTurns - 1 (socialMaxTurnsPerRoot: 3)
+  const wakeSay1 = core.signal({ personaId: 'pa', sourceId: 'soc-root', contentRef: 'opportunity', deadline: ms + 60_000 });
+  const ackSay1 = core.consume(wakeSay1);
+  core.confirm(ackSay1);
+  await core.run('pa', {
+    sdk: sdkMod,
+    expectedTurn: ackSay1.turnId,
+    resolve: () => ({
+      text: 'say', scope: 'private', background: true, thinking: 'low', prior: [], identity: { displayName: '小七' }, isChatV4: true, bionicMemory: true,
+    }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      const snap = JSON.parse(req.systemPrompt.split('\n').at(-1));
+      if (req.messages.every(m => m.payload?.type !== 'tool_call_output')) {
+        const peerRef = snap.scene.actors.find(a => a.name === '小鱼').actorRef;
+        return { value: [sdkMod.toolCall({ name: 'say', arguments: JSON.stringify({ text: '第一句', targetRef: peerRef }), toolCallId: 'soc-c1' })], inputUnits: 80, outputUnits: 20 };
+      }
+      return { value: [sdkMod.assistantText('')], inputUnits: 60, outputUnits: 10 };
+    },
+  });
+  core.drain();
+
+  // Turn 2 of root (rootCount=1 < 3-1): NOT closingSoon yet
+  ms += 10_000;
+  const dw2 = core.dispatchSocialWakes();
+  assert.equal(dw2.signaled, 1);
+  assert.equal(dw2.wakes[0].socialClosingSoon, undefined);
+  const reqsSoc2 = [];
+  await core.run('pb', {
+    sdk: sdkMod,
+    expectedTurn: dw2.wakes[0].turnId,
+    resolve: () => ({
+      text: 'social', scope: 'private', background: true, thinking: 'low', prior: [], identity: { displayName: '小鱼' }, isChatV4: true, bionicMemory: true,
+    }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      reqsSoc2.push(req);
+      const snap = JSON.parse(req.systemPrompt.split('\n').at(-1));
+      assert.equal(snap.socialClosingSoon, undefined);
+      if (req.messages.every(m => m.payload?.type !== 'tool_call_output')) {
+        const peerRef = snap.scene.actors.find(a => a.name === '小七').actorRef;
+        return { value: [sdkMod.toolCall({ name: 'say', arguments: JSON.stringify({ text: '第二句', targetRef: peerRef }), toolCallId: 'soc-c2' })], inputUnits: 80, outputUnits: 20 };
+      }
+      return { value: [sdkMod.assistantText('')], inputUnits: 60, outputUnits: 10 };
+    },
+  });
+  core.drain();
+
+  // Turn 3 of root (rootCount=2 === maxRootTurns - 1): closingSoon = true!
+  ms += 10_000;
+  const dw3 = core.dispatchSocialWakes();
+  assert.equal(dw3.signaled, 1);
+  assert.equal(dw3.wakes[0].socialClosingSoon, true);
+  const reqsSoc3 = [];
+  await core.run('pa', {
+    sdk: sdkMod,
+    expectedTurn: dw3.wakes[0].turnId,
+    resolve: () => ({
+      text: 'social', scope: 'private', background: true, thinking: 'low', prior: [], identity: { displayName: '小七' }, isChatV4: true, bionicMemory: true,
+    }),
+    generate: async ({ wire, permit }) => {
+      permit(Buffer.byteLength(wire));
+      const req = JSON.parse(wire);
+      reqsSoc3.push(req);
+      return { value: [sdkMod.assistantText('那我们先忙各自的，回头见。')], inputUnits: 80, outputUnits: 20 };
+    },
+  });
+  const snapSoc3 = JSON.parse(reqsSoc3[0].systemPrompt.split('\n').at(-1));
+  assert.equal(snapSoc3.socialClosingSoon, true);
+  assert.match(snapSoc3.turnNotice, /本次同伴交流即将暂告一段落，请自然礼貌收尾，避免突然失声。/);
+  // EO-01 static prefix unchanged between pa's turn 1 and pa's closing social turn 3
+  const idxPa1 = reqs1[0].systemPrompt.indexOf('PROFILE_M3_A');
+  const idxPa3 = reqsSoc3[0].systemPrompt.indexOf('PROFILE_M3_A');
+  assert.equal(idxPa1, idxPa3);
+  assert.equal(reqs1[0].systemPrompt.slice(0, idxPa1), reqsSoc3[0].systemPrompt.slice(0, idxPa3));
+});

@@ -1166,7 +1166,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     else if (target.object) {
       effect=objects.apply(c,name,target,s,receiptId,at);
       visible={...effect.visible};
-      if(name==='take') visible.itemRef=s.ref('entity',[[target.o.id,effect.afterRevision]],target.o.contentRevision??null);
+      if(name==='take') visible.itemRef=s.ref('entity',[[effect.objectRef,effect.afterRevision]],target.o.contentRevision??null);
       origin.objectRule=effect.changes.rule;
     }
     else if (name === 'recall') visible=memory.recall(c,call.args);

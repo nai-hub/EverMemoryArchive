@@ -144,7 +144,7 @@ function seedDenseRoom(f, { personaId = 'pa', cupboardCount = 40, shelfCount = 3
       const eid = `dense-ing-${i}`;
       f.db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
         VALUES(?,?,?,1,0,NULL,'[]',NULL,NULL,'cupboard','{}',1)`).run(eid, ing.defId, `${ing.name}${i}`);
-      f.db.prepare(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,'ingredient',1,2,2,'["edible"]')`).run(eid);
+      f.db.prepare(`INSERT INTO entity_consumables(entityId,kind,rule,total,portions,tags) VALUES(?,'ingredient',1,1,1,'["edible"]')`).run(eid);
     }
 
     // Add 30 books to study-shelf

@@ -1298,3 +1298,201 @@ test('R12-08: consolidateSleep v2 双产物结晶、私聊强制 personal、stab
   assert.equal(resDegraded.reason, 'CAPABILITY_UNAVAILABLE');
   assert.equal(await core.consolidateSleep({ sdk, generate: async () => ({ value: [], inputUnits: 1, outputUnits: 1 }) }), null);
 });
+
+import { CONCEPT_SYNSETS, compactCognitionForPrompt } from '../src/cognition.mjs';
+import { perceptionCatalogVersion, perceptionTownTools } from '../src/tool-catalog.mjs';
+
+test('15-M3: contradicted facts staleHint, co-presence relationship_evidence, moodResidue isolation, familiarPlaceHint, and CONCEPT_SYNSETS', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ema-r15m3-cog-'));
+  const file = join(dir, 'cog.sqlite');
+  let ms = Date.UTC(2026, 11, 22, 10, 0, 0);
+  let tick = 10_000;
+  const store = openStore({ file, projectId: 'r15m3-p', worldInstanceId: 'r15m3-w', clock: () => ms++ });
+  const { db, tx, now } = store;
+  const rt = runtime({ db, tx, now, projectId: 'r15m3-p', worldInstanceId: 'r15m3-w' });
+  rt.register({ personaId: 'atori', profile: 'atori-base', tools: [...perceptionTownTools], catalogVersion: perceptionCatalogVersion });
+  rt.register({ personaId: 'peer', profile: 'peer-base', tools: [...perceptionTownTools], catalogVersion: perceptionCatalogVersion });
+
+  const peers = new Map();
+  const mem = cognition({
+    db, tx, now,
+    clock: () => tick,
+    person: rt.person,
+    worldInstanceId: 'r15m3-w',
+    relationPeer: (eventId, owner) => peers.get(`${eventId}/${owner}`),
+  });
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1) persona_cognitions forward migration columns exist & idempotent
+  const pcCols = new Set(db.prepare("PRAGMA table_info('persona_cognitions')").all().map(r => r.name));
+  assert.equal(pcCols.has('contradictedAt'), true);
+  assert.equal(pcCols.has('contradictedByEventId'), true);
+  assert.equal(pcCols.has('staleHint'), true);
+  cognition({ db, tx, now, clock: () => tick, person: rt.person, worldInstanceId: 'r15m3-w' });
+
+  const priv1 = sessionKey(routeFor('priv-1', 1));
+  const priv2 = sessionKey(routeFor('priv-2', 1));
+  const pubKey = sessionKey(routeFor('public', 1));
+  const privCtx1 = {
+    worldInstanceId: 'r15m3-w', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    sessionId: priv1, bindingVersion: 1, turnId: 't-p1', leaseId: 'l-p1', chatV4: true, bionicMemory: true,
+  };
+  const privCtx2 = {
+    worldInstanceId: 'r15m3-w', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    sessionId: priv2, bindingVersion: 1, turnId: 't-p2', leaseId: 'l-p2', chatV4: true, bionicMemory: true,
+  };
+  const pubCtx = {
+    worldInstanceId: 'r15m3-w', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    sessionId: pubKey, bindingVersion: 1, turnId: 't-pub', leaseId: 'l-pub', chatV4: true, bionicMemory: true, isPublicRoom: true,
+  };
+  const initCtx = {
+    worldInstanceId: 'r15m3-w', personaId: 'atori', permissionVersion: 1, runtimeGeneration: 1,
+    turnId: 't-init', leaseId: 'l-init', chatV4: true, bionicMemory: true,
+  };
+
+  // 2) Contradicted old fact demotion & staleHint without mutating value
+  const badShelf = mem.remember(privCtx1, {
+    operation: 'store', kind: 'fact', subject: '公共书架', value: '书房公共书架暂不可用，不能放书', salience: 8,
+  });
+  assert.equal(badShelf.status, 'remembered');
+  const otherFact = mem.remember(privCtx1, {
+    operation: 'store', kind: 'fact', subject: '海风食谱', value: '《海风食谱》放在公共书架第二层', salience: 8,
+  });
+  assert.equal(otherFact.status, 'remembered');
+
+  tick = 10_500;
+  tx(() => mem.ingest({
+    personaId: 'atori',
+    permissionVersion: 1,
+    eventId: 'ev-put-shelf-ok',
+    commitRef: 'cm-put-shelf-ok',
+    source: 'object.changed',
+    occurredAt: 10_500,
+    description: {
+      status: 'committed',
+      action: 'put',
+      item: '《潮池手记》',
+      place: '海边小屋 · 书房',
+      container: { name: '公共书架' },
+    },
+  }));
+
+  const rowShelf = db.prepare("SELECT value, salience, contradictedAt, contradictedByEventId, staleHint FROM persona_cognitions WHERE personaId='atori' AND subject='公共书架'").get();
+  assert.equal(rowShelf.value, '书房公共书架暂不可用，不能放书');
+  assert.equal(rowShelf.salience, 0.55);
+  assert.equal(rowShelf.contradictedAt, 10_500);
+  assert.equal(rowShelf.contradictedByEventId, 'ev-put-shelf-ok');
+  assert.equal(rowShelf.staleHint, 1);
+  const rowUnrelated = db.prepare("SELECT salience, staleHint FROM persona_cognitions WHERE personaId='atori' AND subject='海风食谱'").get();
+  assert.equal(rowUnrelated.salience, 0.8);
+  assert.equal(rowUnrelated.staleHint, 0);
+
+  const emergedShelf = mem.emerge(initCtx, '公共书架', { bionicMemory: true, promptCompact: true });
+  const staleFactItem = emergedShelf.personaCognitions.facts.find(f => f.subject === '公共书架');
+  assert.equal(staleFactItem.staleHint, true);
+  assert.equal(staleFactItem.contradictedAt, 10_500);
+  assert.match(staleFactItem.hint, /remember\(revise\/forget\)/);
+  assert.equal(compactCognitionForPrompt({ kind: 'fact', subject: 'x', value: 'y', staleHint: false }).staleHint, undefined);
+
+  // 3) Co-presence lightweight relationship_evidence on social.spoken, joint activity.ended, and peer facility activity
+  peers.set('ev-heard-1/atori', 'peer');
+  peers.set('ev-joint-1/atori', 'peer');
+  peers.set('ev-fac-1/atori', 'peer');
+  peers.set('ev-muffled-1/atori', 'peer');
+
+  tx(() => {
+    mem.ingest({
+      personaId: 'atori', permissionVersion: 1, eventId: 'ev-heard-1', commitRef: 'cm-heard-1',
+      source: 'social.spoken', occurredAt: 10_600,
+      description: { status: 'heard', speaker: '同伴', place: '小厨房', text: '一起泡茶吧', muffled: false, directed: true },
+    });
+    mem.ingest({
+      personaId: 'atori', permissionVersion: 1, eventId: 'ev-muffled-1', commitRef: 'cm-muffled-1',
+      source: 'social.spoken', occurredAt: 10_610,
+      description: { status: 'heard', speaker: '同伴', place: '书房', text: '模糊声', muffled: true, directed: false },
+    });
+    mem.ingest({
+      personaId: 'atori', permissionVersion: 1, eventId: 'ev-joint-1', commitRef: 'cm-joint-1',
+      source: 'activity.ended', occurredAt: 10_700,
+      description: { status: 'completed', action: 'joint', goal: '露台喝茶', place: '海景露台', joinedAt: 10_620, endedAt: 10_700 },
+    });
+    mem.ingest({
+      personaId: 'atori', permissionVersion: 1, eventId: 'ev-fac-1', commitRef: 'cm-fac-1',
+      source: 'object.changed', occurredAt: 10_750,
+      description: { status: 'committed', action: 'use', item: '陶土茶壶', place: '小厨房', affordance: 'brew' },
+    });
+  });
+
+  const relView = mem.relationView(initCtx, 'peer', { referenceTime: 10_800 });
+  assert.equal(relView.evidence.length, 3);
+  assert.ok(relView.evidence.every(ev => ev.dimension === 'familiarity' && ev.uncertain === false && ev.polarity !== 'negative'));
+  assert.equal(relView.evidence.some(ev => ev.eventId === 'ev-muffled-1'), false);
+
+  // 4) moodResidue: past 6h high-salience boundary/wish/relationship_note & strict visibility/session isolation
+  mem.remember(privCtx1, {
+    operation: 'store', kind: 'boundary', subject: '熬夜', value: '绝对不在凌晨独自去潮池', salience: 9, visibility: 'personal',
+  });
+  mem.remember(privCtx2, {
+    operation: 'store', kind: 'wish', subject: 'priv2秘密', value: '在会话2里才说的秘密心愿', salience: 9, visibility: 'personal',
+  });
+
+  const initCues = mem.emerge(initCtx, '海边', { bionicMemory: true, promptCompact: true, isInitiative: true, placeName: '小厨房' });
+  assert.ok(Array.isArray(initCues.moodResidue) && initCues.moodResidue.length >= 1 && initCues.moodResidue.length <= 2);
+  assert.ok(initCues.moodResidue.some(s => s.includes('绝对不在凌晨独自去潮池')));
+
+  // Public room MUST NOT receive personal moodResidue
+  const pubCues = mem.emerge(pubCtx, '海边', { bionicMemory: true, promptCompact: true, isPublic: true, isInitiative: false });
+  assert.equal(pubCues.moodResidue, undefined);
+
+  // Private session 1 MUST NOT leak private session 2's wish in moodResidue
+  const priv1Cues = mem.emerge(privCtx1, '海边', { bionicMemory: true, promptCompact: true, isPublic: false, isInitiative: false });
+  assert.ok(Array.isArray(priv1Cues.moodResidue));
+  assert.equal(priv1Cues.moodResidue.some(s => s.includes('在会话2里才说的秘密心愿')), false);
+
+  // 5) familiarPlaceHint: >= 4 consecutive same-place hits in 24h during initiative, reset on arrival or !isInitiative
+  tick = 20_000;
+  for (let i = 1; i <= 4; i++) {
+    tick += 60;
+    tx(() => mem.ingest({
+      personaId: 'atori', permissionVersion: 1, eventId: `ev-terrace-${i}`, commitRef: `cm-terrace-${i}`,
+      source: 'object.changed', occurredAt: tick,
+      description: { status: 'committed', action: 'use', item: '露台长椅', place: '海景露台', affordance: 'sit' },
+    }));
+  }
+  const famInit = mem.emerge(initCtx, '', { bionicMemory: true, promptCompact: true, isInitiative: true, placeName: '海景露台', presentActors: [] });
+  assert.equal(famInit.familiarPlaceHint, '你今天已经连续多次在此处做同一件事了，周围的风景已经很熟悉');
+  // Non-initiative does not emit familiarPlaceHint
+  const famChat = mem.emerge(privCtx1, '', { bionicMemory: true, promptCompact: true, isInitiative: false, placeName: '海景露台' });
+  assert.equal(famChat.familiarPlaceHint, undefined);
+  // Companion arrival / social event interrupts streak
+  tick += 30;
+  tx(() => mem.ingest({
+    personaId: 'atori', permissionVersion: 1, eventId: 'ev-terrace-soc', commitRef: 'cm-terrace-soc',
+    source: 'social.spoken', occurredAt: tick,
+    description: { status: 'heard', speaker: '同伴', place: '海景露台', text: '我也来了', muffled: false, directed: true },
+  }));
+  const famAfterSoc = mem.emerge(initCtx, '', { bionicMemory: true, promptCompact: true, isInitiative: true, placeName: '海景露台', presentActors: ['同伴'] });
+  assert.equal(famAfterSoc.familiarPlaceHint, undefined);
+
+  // 6) CONCEPT_SYNSETS zero-model synset diffusion in emerge() & recall()
+  assert.ok(CONCEPT_SYNSETS.length >= 5);
+  tx(() => mem.ingest({
+    personaId: 'atori', permissionVersion: 1, eventId: 'ev-tea-1', commitRef: 'cm-tea-1',
+    source: 'object.changed', occurredAt: tick + 10,
+    description: { status: 'committed', action: 'use', item: '陶土茶壶', place: '小厨房', output: { name: '薄荷茶', kind: 'water' } },
+  }));
+
+  const recBook = mem.recall(initCtx, { query: '把书归位' });
+  assert.equal(recBook.status, 'recalled');
+  assert.ok(recBook.memories.some(m => String(m.value ?? '').includes('公共书架') || String(m.value ?? '').includes('海风食谱') || String(m.description?.text ?? '').includes('食谱')));
+
+  const recDrink = mem.recall(initCtx, { query: '有点口渴' });
+  assert.equal(recDrink.status, 'recalled');
+  assert.ok(recDrink.memories.some(m => m.description?.output?.name === '薄荷茶' || m.description?.item === '陶土茶壶'));
+
+  const emBook = mem.emerge(initCtx, '把书归位', { bionicMemory: true, promptCompact: true, focalText: '把书归位' });
+  assert.ok(emBook.relevantMemories.some(m => m.what.includes('公共书架') || m.what.includes('潮池手记')) || emBook.personaCognitions.facts.some(f => f.value.includes('公共书架') || f.value.includes('海风食谱')));
+});

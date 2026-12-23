@@ -8,12 +8,12 @@
 
 唯一产品与架构基准：[EMA 正式版设计哲学与架构原则](../design/设计哲学与架构原则.md)。开发命令见[正式版入口](../design/README.md)。旧阶段记录已归档，不代表当前实施许可或上线结论。
 
-## 第十五阶段进展（`15-M1` / `15-M2` 已完成研发与 QA 验收 · 暂不上线，待 `15-M3` 齐备后统一上线） · 2026-12-22
+## 第十五阶段进展（`15-M1` / `15-M2` / `15-M3` 已全部完成研发与 `ema_qa` 验收 · 暂不上线，待统一基线备份与受管切换） · 2026-12-23
 
 - **规划基准与统一文档**：[第十五阶段开发计划](rebuild/15-人类行为仿真演进开发计划.md) · [第十五阶段开发指南](rebuild/15-人类行为仿真演进开发指南.md)
 - **`15-M1`（已完成研发、QA 独立验收 `PASS` 并已提交本地 `f6452042`，暂未上线 · 现网保持 `0.6.7`）**：完成视野感知 Layer 2（`<=4` 直展 / `>=5` `contentsSummary`、`observe(focus/containerRef)`、`inspect` 容器目录分页、Page 0 设施优先于长背包、`sceneChanges <= 3`、`put/take` 刷新 `destinationRef` 与 `rememberPage` 同步、`ema-tools/8` 与 `seaside-r15-perception` 显式升级）、低摩擦具身（`STALE_REF`/`ALREADY_IN_ACTIVITY`/`ALREADY_FINISHED`、`YIELDABLE_ACTIVITIES` 轻让位、`focus` 到期防 `INVALID_BODY_BOUNDARY`、连续失败折叠、同室 `say` 引导）与对话回复保护（`isHardBusy`、`town.mjs` 轻活动不误清焦点、`finalOnly` 保留 `[sendChat, declineReply]` 与目标房间已读/焦点兜底、同轮草稿提示）。`pnpm test`（**960/960**）与全量离线门禁全通过。
 - **`15-M2`（已完成研发与 `ema_qa` 最终复验 `PASS`，暂未上线 · 现网保持 `0.6.7`）**：完成睡眠记忆巩固升级（`sleepConsolidationPlan` 突破 64 条上限至 96 条并生成脱敏 `cogRef`/`eventRef` 及同域 12 条历史锚点 `recentAnchors`；`consolidateSleep` 与 `parseSleepConsolidationJson` 向后兼容扩展 `merges`/`prunes`/`replayEventIds`/`associations`；`commitSleepConsolidation` 事务内严格按 `expectedVis = isPublicScope ? 'public' : 'personal'` 强制同域同权归并保留 `sourceEventId` 溯源、`replayEventIds` 延长 `stabilityDays`（封顶 365）、`prunes` 仅限过期 `fact`、以及同作用域 `sleep_theme` 双向写入 `memory_associations` 接入 1-hop 扩散检索）。`pnpm test`（**963/963**）、`pnpm test:sdk`、`pnpm build:friends`、`pnpm test:town:browser`（`1366px`/`390px`）、`node scripts/rehearse-friends.mjs` 与 `pnpm docs:governance`（72 份）全通过（`P0=0, P1=0, P2=0`）。
-- **`15-M3`（待启动研发）**：跨轮行为连贯、Tier 2 多跳个人路线与 90s 短续接、矛盾旧 `fact` 时序降权、轻量共处与 `socialClosingSoon`、`moodResidue` 余韵、动态节律与 `CONCEPT_SYNSETS` 概念同义簇检索。
+- **`15-M3`（已完成研发与 `ema_qa` Round 2 独立复验 `PASS`，暂未上线 · 现网保持 `0.6.7`）**：完成跨轮行为连贯与拟人生活质感升级——① Tier 2 有界 `2..8` 跳个人已知拓扑路线（`buildKnownGraph` 仅读 `plan_route_observations`、`ensureRouteTableMigration` 安全升至 `1..8`、`totalLegs` 推进与 `blocked`/到点 `plan-due`）；② `calls === 1` 软预警、`rememberIntent(scope="personal")` 情境激活、伴生表 `intent_continuations`（不改 `intentions` 原表列结构，最多 1 次 + 60s 冷却）与 90s 有界短续接（`?.continued === true`）；③ 在线成功动作触发矛盾旧 `fact` 时序降权（`contradictedAt`/`contradictedByEventId`/`staleHint` 不改原文）；④ `visibleActors` 静态中性 `activityLabel`、`social_event_peers` 沉淀 `relationship_evidence` 与 `socialClosingSoon` 收尾；⑤ 按 `visibility` 隔离的 6h `moodResidue`、同地熟悉提示、自适应 `nextAutonomousIntervalMs`（严守日 15m/夜 45m 防风暴下限）、`restock()` 优先入「小厨房 · 木柜」、**随身背包单格单件不可堆叠（`take` 多份消费品仅拆 1 份、`harvest`/`cook`/`brew` 多份优先落地面）而世界格子保堆叠与 `put` 归并回堆**（`R15-13`），以及零模型成本 `CONCEPT_SYNSETS` 扩散检索。`pnpm test`（**976/976**）、`pnpm test:sdk`、`pnpm build:friends`、`pnpm test:town:browser`（`1366px`/`390px`）、`node scripts/rehearse-friends.mjs` 与 `pnpm docs:governance`（72 份）全通过（`P0=0, P1=0, P2=0`）。
 
 ## 问题修补与第十四阶段交付收尾（`0.6.6` 热修补已上线 · 原 `14-M5` 已并入第十五阶段 `15-M1`） · 2026-12-22
 

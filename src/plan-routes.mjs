@@ -1,20 +1,57 @@
-// A route is two actor-known adjacent moves. The first edge is visible now;
-// the second must come from this actor's own active observation in the same
-// permission, generation and session. Stored observations are knowledge, not
-// reachability authority: the world rechecks each edge when that leg executes.
-export function planRoutes({db,scopeOf,routeRef}) {
+// A route is a bounded 2..8-hop path of actor-known adjacent moves.
+// The first edge is visible now; subsequent edges come from this actor's own
+// active observations in the same permission, generation and session.
+// Stored observations are knowledge, not reachability authority: the world
+// rechecks each edge in world_edges when that leg executes.
+
+export function ensureRouteTableMigration(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS plan_route_observations(
     receiptId TEXT NOT NULL REFERENCES world_observations(receiptId),
     personaId TEXT NOT NULL,permissionVersion INTEGER NOT NULL,runtimeGeneration INTEGER NOT NULL,
     sessionId TEXT NOT NULL,bindingVersion INTEGER,fromPlace TEXT NOT NULL,toPlace TEXT NOT NULL,
     toName TEXT NOT NULL,observedAt INTEGER NOT NULL,PRIMARY KEY(receiptId,toPlace));
     CREATE INDEX IF NOT EXISTS plan_route_known ON plan_route_observations(
-      personaId,permissionVersion,runtimeGeneration,sessionId,bindingVersion,fromPlace,observedAt);
-    CREATE TABLE IF NOT EXISTS plan_route_legs(
-      itemId TEXT NOT NULL,revision INTEGER NOT NULL,step INTEGER NOT NULL CHECK(step IN (1,2)),
+      personaId,permissionVersion,runtimeGeneration,sessionId,bindingVersion,fromPlace,observedAt);`);
+  const existing = db.prepare(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='plan_route_legs'`).get();
+  if (!existing) {
+    db.exec(`CREATE TABLE plan_route_legs(
+      itemId TEXT NOT NULL,revision INTEGER NOT NULL,step INTEGER NOT NULL CHECK(step >= 1 AND step <= 8),
       activityId TEXT UNIQUE,actionReceipt TEXT NOT NULL UNIQUE,evidenceId TEXT NOT NULL UNIQUE,
       fromPlace TEXT NOT NULL,toPlace TEXT NOT NULL,afterRevision INTEGER NOT NULL,state TEXT NOT NULL,
       PRIMARY KEY(itemId,revision,step),FOREIGN KEY(itemId) REFERENCES appointments(itemId));`);
+    return false;
+  }
+  if (/CHECK\s*\(\s*step\s+IN\s*\(\s*1\s*,\s*2\s*\)\s*\)/i.test(existing.sql)) {
+    const migrate = () => {
+      db.exec(`ALTER TABLE plan_route_legs RENAME TO plan_route_legs_legacy;
+        CREATE TABLE plan_route_legs(
+          itemId TEXT NOT NULL,revision INTEGER NOT NULL,step INTEGER NOT NULL CHECK(step >= 1 AND step <= 8),
+          activityId TEXT UNIQUE,actionReceipt TEXT NOT NULL UNIQUE,evidenceId TEXT NOT NULL UNIQUE,
+          fromPlace TEXT NOT NULL,toPlace TEXT NOT NULL,afterRevision INTEGER NOT NULL,state TEXT NOT NULL,
+          PRIMARY KEY(itemId,revision,step),FOREIGN KEY(itemId) REFERENCES appointments(itemId));
+        INSERT INTO plan_route_legs(itemId,revision,step,activityId,actionReceipt,evidenceId,fromPlace,toPlace,afterRevision,state)
+          SELECT itemId,revision,step,activityId,actionReceipt,evidenceId,fromPlace,toPlace,afterRevision,state FROM plan_route_legs_legacy;
+        DROP TABLE plan_route_legs_legacy;`);
+    };
+    if (db.isTransaction) migrate();
+    else {
+      db.exec(`SAVEPOINT route_table_migration`);
+      try {
+        migrate();
+        db.exec(`RELEASE SAVEPOINT route_table_migration`);
+      } catch (err) {
+        db.exec(`ROLLBACK TO SAVEPOINT route_table_migration`);
+        db.exec(`RELEASE SAVEPOINT route_table_migration`);
+        throw err;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+export function planRoutes({db,scopeOf,routeRef}) {
+  ensureRouteTableMigration(db);
   const get=(sql,...args)=>db.prepare(sql).get(...args);
   const rows=(sql,...args)=>db.prepare(sql).all(...args);
   const run=(sql,...args)=>db.prepare(sql).run(...args);
@@ -41,41 +78,98 @@ export function planRoutes({db,scopeOf,routeRef}) {
     return saved;
   }
 
-  function candidates(c,s) {
-    if (!enabled(c) || !s?.actor || !Array.isArray(s.destinations)) return [];
-    const exits=new Map(s.destinations.map(exit=>[exit.id,exit]));
-    if (!exits.size) return [];
+  function buildKnownGraph(personaId,pv,rg,sessionId='',bindingVersion=null) {
+    const normSession=sessionId??'';
+    const expectedSession=normSession===''?null:normSession;
+    const normBinding=bindingVersion??null;
     const known=rows(`SELECT r.*,w.origin FROM plan_route_observations r
       JOIN world_calls w ON w.receipt_id=r.receiptId
       WHERE r.personaId=? AND r.permissionVersion=? AND r.runtimeGeneration=? AND r.sessionId=?
-        AND r.bindingVersion IS ? ORDER BY r.observedAt DESC,r.receiptId DESC,r.toPlace LIMIT 64`,
-      c.personaId,c.permissionVersion,c.runtimeGeneration,c.sessionId??'',binding(c)).filter(row=>{
+        AND r.bindingVersion IS ?
+      ORDER BY r.observedAt DESC,r.receiptId DESC,r.fromPlace ASC,r.toPlace ASC LIMIT 512`,
+      personaId,pv,rg,normSession,normBinding).filter(row=>{
         const origin=JSON.parse(row.origin),source=scopeOf?.(origin.turnId);
-        return origin.personaId===c.personaId && origin.permissionVersion===c.permissionVersion &&
-          origin.runtimeGeneration===c.runtimeGeneration && source?.sessionId===(c.sessionId??null) &&
-          source?.bindingVersion===(c.bindingVersion??null);
+        return origin.personaId===personaId && origin.permissionVersion===pv &&
+          origin.runtimeGeneration===rg && (source?.sessionId??null)===expectedSession &&
+          (source?.bindingVersion??null)===normBinding;
       });
-    const seen=new Set(),result=[];
-    for (const second of known) {
-      const first=exits.get(second.fromPlace);
-      const key=`${first?.id ?? ''}\0${second.toPlace}`;
-      if (!first || seen.has(key)) continue;
-      seen.add(key);
-      const identity=[s.actor.place,s.actor.revision,first.id,second.toPlace,second.receiptId];
-      result.push({goalRef:routeRef(c,identity),via:first.name,to:second.toName,goal:{
-        kind:'route',label:`${first.name} → ${second.toName}`,observationReceipt:second.receiptId,
-        legs:[
-          {kind:'move',from:s.actor.place,to:first.id,label:first.name,positionRevision:s.actor.revision},
-          {kind:'move',from:first.id,to:second.toPlace,label:second.toName},
-        ],
-      }});
-      if (result.length===32) break;
+    const graph=new Map();
+    const edgeSeen=new Set();
+    for (const row of known) {
+      const edgeKey=`${row.fromPlace}\0${row.toPlace}`;
+      if (edgeSeen.has(edgeKey)) continue;
+      edgeSeen.add(edgeKey);
+      if (!graph.has(row.fromPlace)) graph.set(row.fromPlace,[]);
+      graph.get(row.fromPlace).push({
+        fromPlace:row.fromPlace,
+        toPlace:row.toPlace,
+        toName:row.toName,
+        receiptId:row.receiptId,
+        observedAt:row.observedAt,
+      });
+    }
+    for (const list of graph.values()) {
+      list.sort((a,b)=>(a.toPlace<b.toPlace?-1:a.toPlace>b.toPlace?1:0));
+    }
+    return graph;
+  }
+
+  function candidates(c,s) {
+    if (!enabled(c) || !s?.actor || !Array.isArray(s.destinations)) return [];
+    const exits=[...s.destinations].sort((a,b)=>(a.id<b.id?-1:a.id>b.id?1:0));
+    if (!exits.length) return [];
+    const graph=buildKnownGraph(c.personaId,c.permissionVersion,c.runtimeGeneration,c.sessionId??'',binding(c));
+    const visited=new Set([s.actor.place]);
+    const queue=[];
+    for (const exit of exits) {
+      if (visited.has(exit.id)) continue;
+      visited.add(exit.id);
+      queue.push({
+        currentPlace:exit.id,
+        firstExit:exit,
+        legs:[{kind:'move',from:s.actor.place,to:exit.id,label:exit.name,positionRevision:s.actor.revision}],
+      });
+    }
+    const result=[];
+    let head=0;
+    while (head<queue.length && result.length<32) {
+      const node=queue[head++];
+      if (node.legs.length>=8) continue;
+      const neighbors=graph.get(node.currentPlace)??[];
+      for (const edge of neighbors) {
+        if (visited.has(edge.toPlace)) continue;
+        visited.add(edge.toPlace);
+        const nextLegs=[...node.legs,{kind:'move',from:edge.fromPlace,to:edge.toPlace,label:edge.toName}];
+        const identity=[s.actor.place,s.actor.revision,...nextLegs.map(l=>l.to),edge.receiptId];
+        const label=nextLegs.map(l=>l.label).join(' → ');
+        result.push({
+          goalRef:routeRef(c,identity),
+          via:node.firstExit.name,
+          to:edge.toName,
+          hops:nextLegs.length,
+          goal:{
+            kind:'route',
+            label,
+            observationReceipt:edge.receiptId,
+            legs:nextLegs,
+          },
+        });
+        if (result.length===32) break;
+        if (nextLegs.length<8) {
+          queue.push({currentPlace:edge.toPlace,firstExit:node.firstExit,legs:nextLegs});
+        }
+      }
     }
     return result;
   }
 
   function view(c,s) {
-    return candidates(c,s).map(({goalRef,via,to})=>({goalRef,via,to}));
+    return candidates(c,s).map(({goalRef,via,to,hops,goal})=>({
+      goalRef,
+      via,
+      to,
+      ...(hops>2 && {hops,path:goal.label}),
+    }));
   }
 
   function resolve(c,s,goalRef) {
@@ -83,18 +177,24 @@ export function planRoutes({db,scopeOf,routeRef}) {
   }
 
   function next(a,goal) {
-    if (goal?.kind!=='route' || !Array.isArray(goal.legs) || goal.legs.length!==2) return null;
+    if (goal?.kind!=='route' || !Array.isArray(goal.legs) || goal.legs.length<2 || goal.legs.length>8) return null;
     const completed=rows(`SELECT step,afterRevision FROM plan_route_legs WHERE itemId=? ORDER BY step`,a.itemId);
-    if (!completed.length) return {step:1,goal:{...goal.legs[0]}};
-    if (completed.length===1 && completed[0].step===1) {
-      return {step:2,goal:{...goal.legs[1],positionRevision:completed[0].afterRevision}};
-    }
-    return null;
+    const k=completed.length+1;
+    if (k>goal.legs.length) return null;
+    if (completed.some((row,idx)=>row.step!==idx+1)) return null;
+    const leg=goal.legs[k-1];
+    return {
+      step:k,
+      goal:{
+        ...leg,
+        ...(k>1 && {positionRevision:completed[k-2].afterRevision}),
+      },
+    };
   }
 
   function progress(a,step,leg,execution,effect) {
     if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
-    if (step!==1 && step!==2) throw Error('INVALID_ROUTE_STEP');
+    if (!Number.isSafeInteger(step) || step<1 || step>8) throw Error('INVALID_ROUTE_STEP');
     if (!run(`INSERT INTO plan_route_legs VALUES(?,?,?,?,?,?,?,?,?,?)`,a.itemId,a.revision,step,
       execution.activityId??null,execution.receiptId,effect.evidence_id,leg.from,leg.to,effect.afterRevision,'completed').changes) throw Error('ROUTE_FENCE');
   }
@@ -103,5 +203,5 @@ export function planRoutes({db,scopeOf,routeRef}) {
     return get('SELECT count(*) n FROM plan_route_legs WHERE itemId=?',itemId)?.n??0;
   }
 
-  return Object.freeze({observe,view,resolve,next,progress,completed});
+  return Object.freeze({observe,view,resolve,next,progress,completed,buildKnownGraph});
 }

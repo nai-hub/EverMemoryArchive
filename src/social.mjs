@@ -295,7 +295,8 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       JOIN mat_grants g ON g.activityId=m.activityId AND g.generation=m.generation
       JOIN mat_effects e ON e.activityId=m.activityId AND e.revision=m.revision
       WHERE m.rowid=coalesce((SELECT rowid FROM mat_activities WHERE personaId=? AND
-          (status='active' OR (status='paused' AND action!='read')) LIMIT 1),
+          (status='active' OR (status='paused' AND action!='read'))
+          ORDER BY (status='active') DESC, rowid DESC LIMIT 1),
         (SELECT rowid FROM mat_activities WHERE personaId=? ORDER BY rowid DESC LIMIT 1))
         AND m.place=? AND m.actorRevision=? AND m.rule IN (1,2) AND m.since<=? AND (m.status!='active' OR m.due>?)
         AND json_extract(e.fact,'$.stage')=m.stage AND json_extract(e.fact,'$.visible.status')=m.status
@@ -415,6 +416,47 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     return (speakerState.isolatedZone ?? null) === (listenerState.isolatedZone ?? null);
   }
 
+  function hasFocusTargets() {
+    return !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mat_focus_targets'");
+  }
+
+  function activityLabelOf(p, postureInfo, place) {
+    if (p.occluded || p.asleep) return undefined;
+    if (postureInfo.wakefulness === 'preparing' || postureInfo.posture === 'preparing') return '正在准备入睡';
+    if (postureInfo.posture === 'rest') return '正在歇息';
+    if (postureInfo.posture === 'read') return '正在翻书';
+    if (postureInfo.posture === 'joint_activity') return '正在共同活动';
+    if (hasMat() && hasFocusTargets()) {
+      const at = clock();
+      const focus = get(`SELECT ft.targetKind, ft.targetId FROM mat_activities m
+        JOIN people pe ON pe.personaId=m.personaId AND pe.enabled=1 AND pe.permissionVersion=m.permissionVersion
+          AND pe.runtimeGeneration=m.runtimeGeneration
+        JOIN mat_grants g ON g.activityId=m.activityId AND g.generation=m.generation
+        JOIN mat_effects e ON e.activityId=m.activityId AND e.revision=m.revision
+        JOIN mat_focus_targets ft ON ft.activityId=m.activityId
+        WHERE m.personaId=? AND m.action='focus' AND m.status='active'
+          AND m.place=? AND m.actorRevision=? AND m.rule IN (1,2) AND m.since<=? AND m.due>?
+          AND json_extract(e.fact,'$.stage')=m.stage AND json_extract(e.fact,'$.visible.status')=m.status
+          AND json_extract(e.fact,'$.visible.action')=m.action AND json_extract(e.fact,'$.occurredAt')=m.since
+        ORDER BY m.rowid DESC LIMIT 1`,
+        p.personaId, place, p.revision, at, at);
+      if (focus) {
+        if (focus.targetKind === 'sight') return '正在看风景';
+        if (['facility', 'object', 'item'].includes(focus.targetKind)) {
+          const pub = get(`SELECT 1 FROM world_entities WHERE id=? AND owner IS NULL AND users='[]' AND holderId IS NULL`, focus.targetId);
+          if (pub) return '正在看风景';
+        }
+        if (focus.targetKind === 'actor') {
+          const targetState = actorState(focus.targetId);
+          if (!targetState.occluded && (targetState.isolatedZone ?? null) === (p.isolatedZone ?? null)) {
+            return '正在看风景';
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
   function visibleActors(c, s) {
     const viewerState = actorState(c.personaId);
     const peers = all(`SELECT a.id personaId, a.revision, coalesce(st.occluded,0) occluded,
@@ -424,12 +466,17 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     if (peers.length > LIMIT) throw new Error('world scene exceeds rules v1');
     return peers
       .filter(p => canSee(viewerState, p))
-      .map(p => ({
-        personaId: p.personaId,
-        name: displayNameOf(p.personaId),
-        actorRef: s.ref('actor', p.personaId, p.revision),
-        ...postureOf(p, s.actor.place),
-      }));
+      .map(p => {
+        const postureInfo = postureOf(p, s.actor.place);
+        const label = c?.perceptionV8 === true ? activityLabelOf(p, postureInfo, s.actor.place) : undefined;
+        return {
+          personaId: p.personaId,
+          name: displayNameOf(p.personaId),
+          actorRef: s.ref('actor', p.personaId, p.revision),
+          ...postureInfo,
+          ...(label && { activityLabel: label }),
+        };
+      });
   }
 
   function visibleInvitations(c) {
@@ -719,6 +766,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
         FROM world_actors a LEFT JOIN social_actor_state st ON st.personaId=a.id
         WHERE a.place=? AND a.id<>? ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT);
       const views = [{ recipientRef: c.personaId, peerId: target.target?.personaId, purpose: 'memory', visible: speakerVisible }];
+      const visibleHearingPeers = [];
       for (const l of listenerRows) {
         let heard = canHear(speakerState, l, target.meta, l.personaId);
         if (!heard && target.target?.personaId === l.personaId && !l.asleep &&
@@ -729,6 +777,9 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
           heard = !!body?.wakeBySpeech?.(l.personaId, c, receiptId, at);
         }
         if (!heard) continue;
+        if (!l.occluded && !l.asleep && canSee(speakerState, l)) {
+          visibleHearingPeers.push(l.personaId);
+        }
         views.push({
           recipientRef: l.personaId, peerId: c.personaId,
           purpose: 'memory',
@@ -741,6 +792,9 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
             directed: target.target ? l.personaId === target.target.personaId : false,
           },
         });
+      }
+      if (!views[0].peerId && visibleHearingPeers.length === 1) {
+        views[0].peerId = visibleHearingPeers[0];
       }
       const { eventId, evidenceId } = emit(c, receiptId, 'social.spoken', ['social.spoken', c.personaId], speakerVisible, views, at);
       run('INSERT INTO social_speeches VALUES(?,?,?,?,?,?,?,?,?)',

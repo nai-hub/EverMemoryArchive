@@ -112,7 +112,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
         const goal=JSON.parse(i.goal),completed=c.lifeV2===true && goal.kind==='route'?routes.completed(i.itemId):0;
         return {itemRef:itemRef(c,i),goal:goal.label,timeWindow:{startAt:i.startAt,endAt:i.endAt,timeZone:'UTC'},state:i.state,
           ...(goal.commitmentId && permits && !permits({...i,...c},i.startAt) && {commitmentInvalid:true}),
-          ...(goal.kind==='route' && c.lifeV2===true && {progress:{completedLegs:completed,totalLegs:2}})};
+          ...(goal.kind==='route' && c.lifeV2===true && {progress:{completedLegs:completed,totalLegs:Array.isArray(goal.legs)?goal.legs.length:2}})};
       })};
     if (c.lifeV2===true) Object.assign(result,{routes:routes.view(c,s),busy:anonymousBusy(c,w)});
     return result;
@@ -342,7 +342,8 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
             movementEvidence=row.evidence_id;
             if (goal.kind==='route') {
               routes.progress(a,step,leg,execution,{...row,afterRevision:fact.afterRevision});
-              status=step===1?'progressed':'completed';
+              const totalLegs=Array.isArray(goal.legs)?goal.legs.length:2;
+              status=step<totalLegs?'progressed':'completed';
             } else status='completed';
           }
         }
@@ -408,6 +409,17 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     return !!target && reminderDelivery(target,personaId)==='confirmed';
   }
   const schedule=planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarget,reminderDelivery,validReminder});
+  const hasActiveRoute=personaId=>!!activeRouteOf(db,personaId,clock(),person?.(personaId));
   return {view,page,resolve,apply,observeRoute:routes.observe,repairSchedule:schedule.repairSchedule,
-    due:schedule.due,acquire:schedule.acquire,settle,blockedMovement,remind:schedule.remind,validReminder};
+    due:schedule.due,acquire:schedule.acquire,settle,blockedMovement,remind:schedule.remind,validReminder,hasActiveRoute};
+}
+
+export function activeRouteOf(db,personaId,at,personRow=null) {
+  if (!personaId || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='appointments'").get()) return null;
+  const p=personRow??db.prepare('SELECT enabled,permissionVersion,runtimeGeneration FROM people WHERE personaId=?').get(personaId);
+  if (!p?.enabled) return null;
+  return db.prepare(`SELECT a.itemId,a.revision,a.startAt,a.endAt FROM appointments a JOIN calendars c USING(planId)
+    WHERE c.personaId=? AND a.permissionVersion=? AND a.runtimeGeneration=?
+      AND a.state='scheduled' AND a.endAt>? AND json_extract(a.goal,'$.kind')='route'
+    ORDER BY a.startAt,a.itemId LIMIT 1`).get(personaId,p.permissionVersion,p.runtimeGeneration,at)??null;
 }

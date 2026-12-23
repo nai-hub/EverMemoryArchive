@@ -3,7 +3,7 @@ import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, id as validId, containsToolProtocol } from './runtime.mjs';
 import { floorCount, buildFacility, buildObject, reviseReadableEntity, detachPublicEntity } from './object-rules.mjs';
-import { resolveDefId, isValidFixtureTemplate, isStandardIngredientDef, defaultTagsFor, expandCulinaryTags } from './item-catalog.mjs';
+import { getDef, resolveDefId, isValidFixtureTemplate, isStandardIngredientDef, defaultTagsFor, expandCulinaryTags } from './item-catalog.mjs';
 import { worldLimit, worldText, ensureSightTables, ensureDefaultPlaceRegions, ensureCatalogSight } from './world.mjs';
 import { appendMaterial, validMaterialItem } from './material.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
@@ -603,14 +603,60 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
     const placeId = 'kitchen';
     site(placeId);
+    const hasContainers = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_containers'");
+    const hasFixtures = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_fixtures'");
+    const storageContainers = hasContainers
+      ? all(`SELECT e.id, e.defId, ec.opened, ec.capacity, ec.acceptTags
+          FROM world_entities e
+          JOIN entity_containers ec ON ec.entityId=e.id
+          ${hasFixtures ? 'LEFT JOIN entity_fixtures ef ON ef.entityId=e.id' : ''}
+          WHERE e.placeId=? AND e.rule=1 AND e.owner IS NULL AND e.users='[]'
+            AND e.holderId IS NULL AND e.parentId IS NULL
+            AND ec.capacity>0 ${hasFixtures ? 'AND ef.entityId IS NULL' : ''}
+          ORDER BY (e.id='cupboard') DESC, e.id ASC`, placeId)
+          .filter(c => getDef(c.defId)?.container?.shape === 'storage' || getDef(c.defId)?.category === 'storage')
+      : [];
+    const openContainers = storageContainers.filter(c => c.opened === 1);
+    const allContainerIds = storageContainers.map(c => c.id);
+    const findTargetContainer = (kind, name) => {
+      if (!openContainers.length) return null;
+      const itemDefId = resolveDefId({ kind, name });
+      const itemTags = new Set(defaultTagsFor(itemDefId));
+      for (const c of openContainers) {
+        const used = get('SELECT count(*) n FROM world_entities WHERE parentId=?', c.id).n;
+        if (used >= c.capacity) continue;
+        if (c.acceptTags !== null) {
+          let allowed;
+          try { allowed = JSON.parse(c.acceptTags); } catch { allowed = []; }
+          if (!Array.isArray(allowed) || !allowed.length || !allowed.some(t => itemTags.has(t))) continue;
+        }
+        return c.id;
+      }
+      return null;
+    };
     const restocked = {};
     for (const [kind, name, goal] of [['food', '补给饭团', 72], ['water', '补给饮用水', 96]]) {
+      const parentPlaceholders = allContainerIds.length ? allContainerIds.map(() => '?').join(',') : null;
+      const whereLoc = parentPlaceholders
+        ? `((e.placeId=? AND e.holderId IS NULL AND e.parentId IS NULL) OR (e.holderId IS NULL AND e.parentId IN (${parentPlaceholders})))`
+        : `(e.placeId=? AND e.holderId IS NULL AND e.parentId IS NULL)`;
       const { stock } = get(`SELECT coalesce(sum(c.portions),0) stock FROM entity_consumables c
         JOIN world_entities e ON e.id=c.entityId
         LEFT JOIN entity_origins o ON o.entityId=e.id
-        WHERE c.kind=? AND c.rule=1 AND o.entityId IS NULL AND e.placeId=? AND e.holderId IS NULL AND e.parentId IS NULL`, kind, placeId);
+        WHERE c.kind=? AND c.rule=1 AND o.entityId IS NULL AND ${whereLoc}`, kind, placeId, ...allContainerIds);
       const portions = Math.max(0, goal - stock);
-      if (portions) build({ requestId: digest([worldInstanceId, 'restock', requestId, kind]), version, placeId, kind, name, portions });
+      if (portions) {
+        const targetParentId = findTargetContainer(kind, name);
+        build({
+          requestId: digest([worldInstanceId, 'restock', requestId, kind]),
+          version,
+          placeId,
+          kind,
+          name,
+          portions,
+          ...(targetParentId && { parentId: targetParentId }),
+        });
+      }
       restocked[kind] = portions;
     }
     return restocked;

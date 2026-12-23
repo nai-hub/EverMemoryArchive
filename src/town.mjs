@@ -10,6 +10,7 @@ import {budgetFields} from './town-budget.mjs';
 import {channelAdmin} from './town-admin.mjs';
 import {isChat} from './town-models.mjs';
 import {townWorld} from './town-world.mjs';
+import {activeRouteOf} from './planning.mjs';
 import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
 import {townGrowth} from './town-growth.mjs';
@@ -50,14 +51,34 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
   const tx=fn=>db.isTransaction?fn(db):store.tx(fn);
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   const tick=()=>one('SELECT tick FROM world_clock')?.tick??0;
-  function nextAutonomousIntervalMs(personaId,refMs,kind='initiative') {
-    if (rhythm!=='smart') return 1800000;
+  const routeContinuations=new Map();
+  function autoHints(personaId,kind,baseHints=null) {
+    const out={...(baseHints??{})};
+    if (!['initiative','post_turn'].includes(kind)) return out;
+    const p=one('SELECT permissionVersion FROM people WHERE personaId=? AND enabled=1',personaId);
+    if (!p) return out;
+    const nowTick=tick();
+    if (out.hasPersonalIntent===undefined && hasTable('intentions')) {
+      out.hasPersonalIntent=!!one(`SELECT 1 FROM intentions
+        WHERE personaId=? AND permissionVersion=? AND active=1 AND scope='personal'
+          AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`,personaId,p.permissionVersion,nowTick);
+    }
+    if (out.hasHighResidue===undefined && hasTable('persona_cognitions')) {
+      const cutoff=Math.max(0,nowTick-6*3600);
+      out.hasHighResidue=!!one(`SELECT 1 FROM persona_cognitions
+        WHERE personaId=? AND status='active' AND salience>=0.85
+          AND updatedAt>=? LIMIT 1`,personaId,cutoff);
+    }
+    if (out.resting===undefined && hasTable('mat_activities')) {
+      out.resting=!!one(`SELECT 1 FROM mat_activities
+        WHERE personaId=? AND action='rest' AND status IN ('active','completed')
+          AND since>=? LIMIT 1`,personaId,Math.max(0,nowTick-1800));
+    }
+    return out;
+  }
+  function nextAutonomousIntervalMs(personaId,refMs,kind='initiative',hints=null) {
     const clockMs=worldClock?worldClock()*1000:Math.max(refMs,tick()*1000);
-    const hour=new Date(clockMs).getHours();
-    const isNight=hour>=23 || hour<7;
-    const hex=digest([personaId,Math.floor(refMs/60000),kind]);
-    const u32=Number.parseInt(hex.slice(0,8),16)>>>0;
-    return isNight?4500000+(u32%900001):2100000+(u32%600001);
+    return computeAutonomousIntervalMs({rhythm,clockMs,personaId,refMs,kind,hints});
   }
   let closing=false,working,stopping,timer,fault=false,identity,room,channels,geography,core,admin;
   let models,turns,cleanup,growth,growthEditUnlockUntil=0,growthEditNonce='';
@@ -88,7 +109,37 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
         c.contentRef?.startsWith('social:') || c.contentRef==='initiative' || c.contentRef==='plan-due';
       if (qualified) {
         const tEnd=now();
-        identity.pushNextAt(c.personaId,tEnd+nextAutonomousIntervalMs(c.personaId,tEnd,'post_turn'));
+        const exhaustedCalls=result?.exhaustedCalls===true || (result?.exhaustedCalls!==false && one('SELECT count(*) n FROM native_calls WHERE turnId=?',c.turnId).n>=activeLimits.toolCalls);
+        let shortContinued=false;
+        if (result?.outcome==='completed' && exhaustedCalls &&
+            !one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep'",c.personaId)) {
+          if (core.cognition?.canShortContinue?.(c.personaId,tEnd)===true) {
+            if (core.cognition?.markIntentionContinuation?.(c.personaId,tEnd)?.continued===true) {
+              shortContinued=true;
+            }
+          } else {
+            const pRow=identity.person(c.personaId);
+            const activeRoute=activeRouteOf(db,c.personaId,tick(),pRow);
+            const hasRoute=typeof geography?.hasActiveRoute==='function'?geography.hasActiveRoute(c.personaId):!!activeRoute;
+            const prev=routeContinuations.get(c.personaId);
+            if (hasRoute && activeRoute && (!prev || ((prev.itemId!==activeRoute.itemId || prev.revision!==activeRoute.revision) && tEnd-prev.at>=60_000))) {
+              routeContinuations.set(c.personaId,{itemId:activeRoute.itemId,revision:activeRoute.revision,at:tEnd});
+              shortContinued=true;
+            }
+          }
+        }
+        if (shortContinued) {
+          const targetNextAt=tEnd+90_000;
+          const row=one('SELECT nextAt FROM town_people WHERE id=?',c.personaId);
+          if (row && row.nextAt>targetNextAt) identity.deferIdle(c.personaId,row.nextAt,targetNextAt);
+          else identity.pushNextAt(c.personaId,targetNextAt);
+        } else {
+          const hints=autoHints(c.personaId,'post_turn',{
+            exhaustedCalls,
+            isSocialTurn:channels.owns(c.turnId) || Boolean(c.sessionId) || Boolean(c.contentRef?.startsWith('social:')),
+          });
+          identity.pushNextAt(c.personaId,tEnd+nextAutonomousIntervalMs(c.personaId,tEnd,'post_turn',hints));
+        }
       }
     }
   }
@@ -593,7 +644,7 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
       ORDER BY nextAt,id LIMIT 1`,t,+observeOnly);
     if (!who) return;
     const wake=core.signal({personaId:who.id,sourceId:`life:${who.nextAt}`,contentRef:'initiative',deadline:t+90000});
-    identity.deferIdle(who.id,who.nextAt,t+nextAutonomousIntervalMs(who.id,t,'initiative'));
+    identity.deferIdle(who.id,who.nextAt,t+nextAutonomousIntervalMs(who.id,t,'initiative',autoHints(who.id,'initiative')));
     return {personaId:who.id,turnId:core.incoming(wake)};
   }
   async function stepEcology() {
@@ -699,4 +750,25 @@ export function openTown({file,projectId,worldInstanceId='seaside-town-1',card,c
     });
   }
   return {handle,close,pulse,...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};
+}
+
+export function computeAutonomousIntervalMs({rhythm='smart',clockMs,personaId,refMs,kind='initiative',hints=null}) {
+  if (rhythm!=='smart') return 1800000;
+  const hour=new Date(clockMs??refMs).getHours();
+  const isNight=hour>=23 || hour<7;
+  const hex=digest([personaId,Math.floor(refMs/60000),kind]);
+  const u32=Number.parseInt(hex.slice(0,8),16)>>>0;
+  let ms=isNight?4500000+(u32%900001):2100000+(u32%600001);
+  const floorMs=isNight?45*60_000:15*60_000;
+  const h=hints??{};
+  if (['initiative','post_turn'].includes(kind)) {
+    if (h.exhaustedCalls || h.hasPersonalIntent || h.hasHighResidue) {
+      const factor=h.exhaustedCalls?0.55:0.72;
+      ms=Math.max(floorMs,Math.round(ms*factor));
+    } else if (kind==='post_turn' && (h.isSocialTurn || h.resting)) {
+      const extra=isNight?600_000:300_000;
+      ms=Math.min(isNight?105*60_000:55*60_000,ms+extra);
+    }
+  }
+  return Math.max(floorMs,ms);
 }
