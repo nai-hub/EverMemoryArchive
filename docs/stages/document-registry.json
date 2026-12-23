@@ -430,6 +430,42 @@
       "purpose": "第十五阶段统一实现指南：15-M1（视野 Layer 2 与 ema-tools/8、低摩擦反馈/让位/失败折叠、对话回复保护）、15-M2（睡眠存量语义去重、记忆再平衡与 sleep_theme 关联织网）与 15-M3（Tier 2 多跳与 90s 短续接、时序旧认知降权、轻量共处、moodResidue/动态节律/CONCEPT_SYNSETS）（R15-P01~P08 / R15-01~12）"
     },
     {
+      "path": "docs/stages/rebuild/待开发功能-海岸自给生活与生态循环开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "待开发功能「海岸自给生活与生态循环」开发计划（储备规划 · 暂缓实施）：围绕星露谷式慢生活闭环拆分为 储备-M1（海岸潮汐赶海/垂钓/晾晒）、储备-M2（小院多作物轻农业/零惩罚微畜牧/自给食谱）与 储备-M3（手作装饰/书桌实体写书/广场换物篮与共同倡议），零新增剧情专用工具（P04）"
+    },
+    {
+      "path": "docs/stages/rebuild/待开发功能-海岸自给生活与生态循环开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "待开发功能「海岸自给生活与生态循环」开发指南（储备规划 · 暂缓实施）：给出 储备-M1~储备-M3 模块分工、半日潮汐 tideAt、world_resource_pools、world_drying_slots、world_garden_slots、world_animal_states、desk 实体写书与广场换物篮等落地实现路径"
+    },
+    {
+      "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十六阶段「异世界沙盒引擎、多世界档案与自由创世」开发计划（发包前核心阶段 · 规划待审）：16-M1（WorldPack v1 协议与内核去海边硬编码解耦）、16-M2（多世界槽位、灵魂携忆迁居与 cyber_loft/arcane_courtyard 官方 Preset）、16-M3（零代码创世工坊、.emaworld 便携分享与受控 AI 创世向导），含 R16-01~12 验收准则"
+    },
+    {
+      "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十六阶段「异世界沙盒引擎与自由创世」开发指南（规划待审）：给出 WorldPack v1 JSON 契约、world_pack_manifests、RecipeDef 泛化合成、环境周期积分、worlds.json 多槽位与 writer.lock 热切换、exportPersonaSoul/importPersonaSoul、.emaworld 校验与 AI 草案门禁实现路径"
+    },
+    {
+      "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十七阶段「Bilibili 渠道接口修复与开源 Mod 开发者生态」开发计划（发包前收官 · 规划待审）：17-M1（修复 Bilibili 超时/Profile死锁/登录态同步/首屏容错与开放私聊只读浏览）、17-M2（EmaMod v1 三层开源 Mod 规范、L2 Safe Rule DSL 与 CCv2/CCv3 角色卡导入）、17-M3（ema-mod CLI、开源文档与发包安全清洁度总验收），含 R17-01~12 验收准则"
+    },
+    {
+      "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十七阶段「Bilibili 渠道接口修复与开源 Mod 开发者生态」开发指南（规划待审）：给出 browseFeed 30s 超时对齐与 SingletonLock 清理、storageStatePath 回灌与 maxItems:8 容错、私聊可用与 home/search/video 参数扩展、mod-loader 安全装载、mod-rules AST 沙盒求值、ccv3-import PNG chunk 解析与 ema-mod CLI 落地实现路径"
+    },
+    {
       "path": "docs/README.md",
       "status": "active",
       "owner": "ema_leader",

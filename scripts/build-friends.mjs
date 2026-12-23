@@ -21,7 +21,7 @@ const assets=[
 ];
 const companion={
   'qqbot.mjs':'83da858e710fa05603a3f0ca3c41a0e8375c135ff0e7342b3b1cdca28b8d1069',
-  'bilibili.mjs':'1efc57d1ae383881d4edf9bbc77b23c70ab218dad30933bebf8afc301c683818',
+  'bilibili.mjs':'b6f6320e6ccecb346905fc2ae6ec03258857a314b4e558e7602391088ba1cf07',
   'LICENSE':'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4',
   'NOTICE.md':'b1acc0868a373de43d688bb4aeb4d9b38745a437e108c7dd425c47e9ebc98598',
 };
@@ -105,13 +105,13 @@ try {
     hashes[name]=sha256(data);
   }
   include('package.json',read(repo,'plugin/package.json'));
-  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v068/')}`,read(repo,`plugin/${workbench}/${name}`));
+  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v069/')}`,read(repo,`plugin/${workbench}/${name}`));
   include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
-  for (const name of engine) include(`${workbench}/lib-v068/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
+  for (const name of engine) include(`${workbench}/lib-v069/engine/${name}.mjs`,read(repo,`src/${name}.mjs`));
   for (const [name,digest] of Object.entries(companion)) {
     const data=read(repo,`vendor/companion/${name}`);
     assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);
-    include(`${workbench}/lib-v068/vendor/companion/${name}`,data);
+    include(`${workbench}/lib-v069/vendor/companion/${name}`,data);
   }
 
   // Only the compiler sees node_modules. Only its interface manifest ships.
@@ -123,7 +123,7 @@ try {
   include('ifaces.json',read(compiler,'ifaces.json'));
   const wk=join(bundle,workbench);
   run(['--check',join(wk,'ui/town.js')]);
-  run(['--input-type=module','-e',"await import('./lib-v068/engine/town-bilibili.mjs')"],wk);
+  run(['--input-type=module','-e',"await import('./lib-v069/engine/town-bilibili.mjs')"],wk);
   write(tmp,'check-friends.mjs',read(repo,'scripts/check-friends.mjs'));
   run(['--allow-worker',join(tmp,'check-friends.mjs'),lib,bundle]);
 

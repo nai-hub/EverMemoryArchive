@@ -204,6 +204,7 @@ const schema = `
     input_units INTEGER NOT NULL, output_cap INTEGER NOT NULL, worst INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('reserved','possible','metered','settled','released','unknown')),
     output_units INTEGER, actual INTEGER, eligible INTEGER NOT NULL DEFAULT 0, reason TEXT,
+    diag_code TEXT,
     UNIQUE(task,request_key)
   ) STRICT;
   CREATE TABLE IF NOT EXISTS gate_model(id TEXT PRIMARY KEY REFERENCES gate_attempt(id),
@@ -276,7 +277,29 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
   const recover = () => atomic(() => recoverAt(clock()));
   // Schema installation can join the host's synchronous boot transaction.
   // Reservations, submissions and settlement still require their own commit.
-  const install = () => { db.exec(schema); recoverAt(clock()); };
+  const DIAG_CODES = new Set([
+    'unavailable', 'expired', 'aborted', 'protocol', 'meter',
+    'transport', 'rate_limited', 'invalid_request', 'auth_error',
+  ]);
+  function safeDiagCode(errorOrCode) {
+    const raw = typeof errorOrCode === 'string'
+      ? errorOrCode
+      : errorOrCode?.diagCode ?? errorOrCode?.code;
+    if (typeof raw !== 'string') return null;
+    if (DIAG_CODES.has(raw)) return raw;
+    if (raw.startsWith('PENGUIN_')) {
+      const lower = raw.slice(8).toLowerCase();
+      if (DIAG_CODES.has(lower)) return lower;
+    }
+    return null;
+  }
+  const install = () => {
+    db.exec(schema);
+    if (!db.prepare('PRAGMA table_info(gate_attempt)').all().some(col => col.name === 'diag_code')) {
+      db.exec('ALTER TABLE gate_attempt ADD COLUMN diag_code TEXT');
+    }
+    recoverAt(clock());
+  };
   if (db.isTransaction) install(); else atomic(install);
 
   // A terminal, metering-unknown handoff keeps its entire charge and attempt
@@ -375,17 +398,19 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
     return livePolicy && error?.code==='PENGUIN_METER' && get('SELECT 1 FROM gate_handoff WHERE id=?',attemptId);
   }
 
-  function freeze(attemptId, breach = false) {
+  function freeze(attemptId, breach = false, diagCode = null) {
     // Persist the violation and the circuit breaker independently. Either
     // surviving write must stop new work, even after process death. Recovery
     // cannot classify a crashed dynamic handoff as an ordinary transport loss.
+    const safeDiag = safeDiagCode(diagCode);
     try {
       atomic(() => {
         const route=breach && dynamic && get('SELECT contextWindow,inputPrice,outputPrice FROM gate_model WHERE id=?',attemptId);
         const exposure=route ? micro(route.contextWindow,route.inputPrice)+micro(p.outputUnits,route.outputPrice) : 0;
-        write(`UPDATE gate_attempt SET state='unknown',reason=?,worst=max(worst,?)
+        write(`UPDATE gate_attempt SET state='unknown',reason=?,worst=max(worst,?),
+          diag_code=coalesce(?,diag_code)
           WHERE id=? AND state IN ('possible','unknown') AND reason IS NOT 'meter-violation'`,
-          breach ? 'meter-violation' : 'NEEDS_ATTENTION', exposure, attemptId);
+          breach ? 'meter-violation' : 'NEEDS_ATTENTION', exposure, safeDiag, attemptId);
       });
     } finally {
       if (breach) atomic(()=>write('UPDATE gate_control SET quarantined=1'));
@@ -471,17 +496,17 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
       // The database is authoritative across startup failures, deadline
       // races, cancellation and transport errors. A late permit can only
       // claim a still-possible row. No exception flag can undo a handoff.
-      const interrupted=()=>{
+      const interrupted=(diagCode=null)=>{
         const unsent=livePolicy && atomic(()=>write(`UPDATE gate_attempt SET state='released',reason='unsent'
           WHERE id=? AND state='possible' AND reason='awaiting-permit'
           AND NOT EXISTS(SELECT 1 FROM gate_handoff WHERE id=?)`,attemptId,attemptId));
-        return unsent?fail('disabled'):freeze(attemptId);
+        return unsent?fail('disabled'):freeze(attemptId,false,diagCode);
       };
       let timer, timedOut = false;
       const timeout = new Promise(resolve => {
         timer = setTimeout(() => {
           timedOut = true;
-          try { resolve(interrupted()); } catch { resolve(fail('storage')); }
+          try { resolve(interrupted('expired')); } catch { resolve(fail('storage')); }
           controller.abort();
         }, remaining);
       });
@@ -534,8 +559,8 @@ export function createGate({ db, tx, now, authorize, policy, admit, accepted, se
             signal: controller.signal, deadline, route: p.route, maxRetries: 0, fallback: false,
             maxOutputUnits: r.maxOutputUnits, includesReasoning: true, ...(livePolicy && {permit}), ...(model && {model}) }));
         } catch (error) {
-          if (liveMeterBreach(error,attemptId)) return freeze(attemptId,true);
-          return refusal?fail(refusal):interrupted();
+          if (liveMeterBreach(error,attemptId)) return freeze(attemptId,true,'meter');
+          return refusal?fail(refusal):interrupted(safeDiagCode(error));
         }
         if (refusal) return fail(refusal);
         return receipt(c, r, a, response, timedOut);

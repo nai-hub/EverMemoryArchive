@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.8';
+const APP_VERSION = '0.6.9';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -103,6 +103,16 @@ const replies = {
   waiting:'等待处理', processing:'正在处理', delivered:'回复已送达', declined:'对方选择不回复', silent:'本次未回复',
   failed:'回复失败', unavailable:'回复暂不可用', unknown:'回复结果未知', limited:'回复受限', expired:'回复机会已过期',
 };
+const replyDiag = {
+  rate_limited:'模型请求限流 · 请稍后重试',
+  invalid_request:'模型参数或工具格式被拒 · 请检查兼容配置',
+  auth_error:'模型鉴权失败 · 请检查密钥配置',
+  expired:'模型响应超时 · 请稍后重试',
+  protocol:'模型返回格式异常',
+  meter:'模型输出超出预算上限',
+  unavailable:'所选模型暂不可用',
+  transport:'模型网络通信失败',
+};
 const actionResults = {committed:'行动已生效', accepted:'行动已受理', rejected:'行动请求被拒绝', unknown:'行动结果未知'};
 function messageFeedback(m) {
   if (m.sender !== null || m.external || m.room === 'public') return;
@@ -113,7 +123,11 @@ function messageFeedback(m) {
   const actions = Array.isArray(f.actions) ? f.actions : [];
   if (!caution && !actions.length) return;
   const result = node('div','feedback');
-  if (caution) result.append(node('div','caution',replies[reply]));
+  if (caution) {
+    const diagText = reply === 'unknown' && typeof f.diagCode === 'string' && Object.hasOwn(replyDiag, f.diagCode)
+      ? replyDiag[f.diagCode] : replies[reply];
+    result.append(node('div','caution',diagText));
+  }
   for (const action of actions) {
     const status = Object.hasOwn(actionResults,action?.status) ? action.status : 'unknown';
     const detail = typeof action?.label === 'string' && action.label.trim();

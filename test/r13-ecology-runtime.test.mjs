@@ -346,9 +346,9 @@ test('R13-06 runtime: 7-day offline fast-forward + town.pulse(true) never backfi
   assert.equal(stDay8.world.environment?.phase, 'night');
 });
 
-test('service.mjs: parses seaside-r13-ecology approval and matches plugin version 0.6.8', () => {
+test('service.mjs: parses seaside-r13-ecology approval and matches plugin version 0.6.9', () => {
   const pkg = JSON.parse(readFileSync('plugin/package.json', 'utf8'));
-  assert.equal(pkg.version, '0.6.8');
+  assert.equal(pkg.version, '0.6.9');
   const svcSource = readFileSync('plugin/workbenches/ema-friends/lib/service.mjs', 'utf8');
   assert.match(svcSource, /approved\('seaside-r13-ecology'\)/);
   assert.match(svcSource, /ecologyApproval:\s*ecology\?\.approval/);

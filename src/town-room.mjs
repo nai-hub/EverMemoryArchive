@@ -286,6 +286,16 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
       if (action) bySeq.get(row.seq)?.feedback.actions.push(action);
     }
   }
+  let hasGateDiagColumn = false;
+  function gateDiagCode(turnId) {
+    if (!turnId) return null;
+    if (!hasGateDiagColumn) {
+      hasGateDiagColumn = all("PRAGMA table_info(gate_attempt)").some(col => col.name === "diag_code");
+      if (!hasGateDiagColumn) return null;
+    }
+    const row = one("SELECT diag_code FROM gate_attempt WHERE task=? ORDER BY seq DESC LIMIT 1", digest([turnId]));
+    return typeof row?.diag_code === "string" && row.diag_code.length > 0 ? row.diag_code : null;
+  }
   function feedback(messages,room) {
     const shared=room==='public',bySeq=new Map();
     for (const m of messages) if (m.sender===null) {
@@ -322,7 +332,12 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
           BUDGET_DENIED:'limited',ROOT_LIMIT:'limited',STALE_VERSION:'unavailable',failed:'failed',completed:'failed'})[state]??'unknown';
       if (!shared) {
         if (blocked) m.status='failed';
-        Object.assign(m.feedback,{read:!!seen,reply});continue;
+        Object.assign(m.feedback,{read:!!seen,reply});
+        if (reply==='unknown' && turnId) {
+          const diagCode=gateDiagCode(turnId);
+          if (diagCode) m.feedback.diagCode=diagCode;
+        }
+        continue;
       }
       const a=m.attention;
       a.pending ||= reply==='waiting' || reply==='processing';

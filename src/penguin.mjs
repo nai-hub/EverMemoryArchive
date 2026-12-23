@@ -32,7 +32,18 @@ function commonOptions(options) {
   return { sdkPath, root, projectId };
 }
 
-function workerFailure(code) {
+const DIAG_CODES = new Set([
+  'unavailable', 'expired', 'aborted', 'protocol', 'meter',
+  'transport', 'rate_limited', 'invalid_request', 'auth_error',
+]);
+
+function safeDiagCode(diagCode, fallback) {
+  if (typeof diagCode === 'string' && DIAG_CODES.has(diagCode)) return diagCode;
+  if (typeof fallback === 'string' && DIAG_CODES.has(fallback)) return fallback;
+  return 'protocol';
+}
+
+function workerFailure(code, diagCode) {
   const messages = {
     unavailable: 'Penguin configuration is unavailable',
     expired: 'Penguin submission expired',
@@ -41,8 +52,10 @@ function workerFailure(code) {
     meter: 'Penguin reported usage beyond the request bounds',
     transport: 'Penguin request failed',
   };
+  const resolvedCode = typeof code === 'string' && Object.hasOwn(messages, code) ? code : undefined;
   const error = new Error(messages[code] ?? messages.protocol);
   error.code = `PENGUIN_${String(code ?? 'protocol').toUpperCase()}`;
+  error.diagCode = safeDiagCode(diagCode, resolvedCode ?? 'protocol');
   return error;
 }
 
@@ -63,8 +76,8 @@ function runWorker(workerData, { signal, deadline, permit } = {}) {
       fn(value);
     };
     let handedOff = false;
-    const fail = code => {
-      const error=workerFailure(code);
+    const fail = (code, diagCode) => {
+      const error=workerFailure(code, diagCode);
       error.unsent=!handedOff;
       finish(reject,error);
     };
@@ -97,7 +110,7 @@ function runWorker(workerData, { signal, deadline, permit } = {}) {
       } else if (message?.ok === true && handedOff) {
         finish(resolve, message.value);
       } else {
-        fail(message?.code);
+        fail(message?.code, message?.diagCode);
       }
     });
     worker.once('error', () => inspect ? finish(resolve, false) : fail('transport'));

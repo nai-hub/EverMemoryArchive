@@ -31,7 +31,8 @@ if (parentPort && workerData?.kind==='ema-bilibili-browser') {
         const {qrDataUrl,expiresAt}=session.info;
         send({info:{qrDataUrl:png(qrDataUrl)?qrDataUrl:null,expiresAt}});
         const r=await session.waitForScan(180000);
-        result={success:r.success===true,uid:r.uid,message:/expired|timed out/i.test(r.message)?'expired':'QR_FAILED'};
+        const uid=r?.uid!==undefined && r?.uid!==null && String(r.uid).trim()?String(r.uid).trim():undefined;
+        result={success:r?.success===true,uid,message:/expired|timed out/i.test(r?.message)?'expired':'QR_FAILED'};
       } finally {await session.close();}
       send({result});
     } else {
@@ -160,9 +161,10 @@ export function companionBilibili({folder,worldInstanceId,now=Date.now,connectio
     if (!s || s.closing) return;
     if (s.issue || s.account) return s.issue;
     const st=s.world.getAuthStatus(),q=st.qr;
-    if (account(st) || q.state==='success') return 'QR_CONFIRM';
+    if (account(st)) return 'QR_CONFIRM';
     if (q.state==='error') return failure(q.message);
     if (q.state==='expired' || (q.expiresAt && q.expiresAt<=now())) return 'QR_EXPIRED';
+    if (q.state==='success') return 'QR_CONFIRM';
     if (q.state==='scanned_waiting_confirm') return 'QR_SCANNED';
     if (q.active && q.state!=='starting' && !png(q.qrDataUrl)) return 'QR_MISSING';
   }
@@ -193,7 +195,7 @@ export function companionBilibili({folder,worldInstanceId,now=Date.now,connectio
         rmSync(join(s.dir,'.bilibili-login-qrcode.png'),{force:true});
         return {status:'CONNECTED',ownerId:'owner',accountRef:ref};
       }
-      if (!s.account && (qr(c) || (st.qr.state==='success' && !st.authenticated && st.qr.expiresAt>now()))) return {status:'PENDING'};
+      if (!s.account && (qr(c) || (st.qr.state==='success' && !st.authenticated && !s.issue && (!st.qr.expiresAt || st.qr.expiresAt>now())))) return {status:'PENDING'};
       const why=reason(c);
       await release(s);
       return {status:'EXPIRED',reason:why && why!=='QR_CONFIRM'?why:'LOGIN_EXPIRED'};

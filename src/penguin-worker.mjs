@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
-import { parentPort, workerData } from 'node:worker_threads';
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -9,14 +9,103 @@ import { fitsPenguinInput, penguinPolicy, modelReservation } from './gate.mjs';
 const MAX_TOKENS = penguinPolicy.outputUnits;
 const THINKING = new Set(['low', 'high', 'max']);
 const NON_CHAT = /(?:^|[-_/:])(image|video|tts|asr|search|fetch|embedding|embed|rerank|whisper|moderation|nano-banana)(?:$|[-_/:])/i;
-// Only Penguin project connections can supply credentials and overrides.
-for (const name of Object.keys(process.env)) {
-  if (/_(?:CUSTOM_HEADERS|BASE_URL|API_KEY|LOG_LEVEL)$/i.test(name)) delete process.env[name];
-}
+const DIAG_CODES = new Set([
+  'unavailable', 'expired', 'protocol', 'meter',
+  'transport', 'rate_limited', 'invalid_request', 'auth_error',
+]);
 const send = globalThis.fetch;
-globalThis.fetch = async () => unavailable();
-for (const method of ['debug','info','log','warn','error']) {
-  Object.defineProperty(console, method, { value() {}, configurable: false, writable: false });
+if (!isMainThread && parentPort) {
+  // Only Penguin project connections can supply credentials and overrides.
+  for (const name of Object.keys(process.env)) {
+    if (/_(?:CUSTOM_HEADERS|BASE_URL|API_KEY|LOG_LEVEL)$/i.test(name)) delete process.env[name];
+  }
+  globalThis.fetch = async () => unavailable();
+  for (const method of ['debug','info','log','warn','error']) {
+    Object.defineProperty(console, method, { value() {}, configurable: false, writable: false });
+  }
+}
+
+function normalizeSchemaNode(node) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return structuredClone(node);
+  const needsStringType = Object.hasOwn(node, 'enum') && node.type === undefined &&
+    Array.isArray(node.enum) && node.enum.length > 0 && node.enum.every(v => typeof v === 'string');
+  const dropBooleanEnum = node.type === 'boolean' && Object.hasOwn(node, 'enum');
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === 'enum' && dropBooleanEnum) continue;
+    if (k === 'enum' && needsStringType) {
+      out.type = 'string';
+      out.enum = structuredClone(v);
+      continue;
+    }
+    if ((k === 'properties' || k === '$defs' || k === 'definitions' || k === 'patternProperties') &&
+        v && typeof v === 'object' && !Array.isArray(v)) {
+      const mapped = {};
+      for (const [pk, pv] of Object.entries(v)) mapped[pk] = normalizeSchemaNode(pv);
+      out[k] = mapped;
+    } else if (k === 'items') {
+      out[k] = Array.isArray(v) ? v.map(normalizeSchemaNode)
+        : v && typeof v === 'object' ? normalizeSchemaNode(v) : structuredClone(v);
+    } else if ((k === 'anyOf' || k === 'oneOf' || k === 'allOf' || k === 'prefixItems') && Array.isArray(v)) {
+      out[k] = v.map(normalizeSchemaNode);
+    } else if ((k === 'additionalProperties' || k === 'not' || k === 'if' || k === 'then' || k === 'else') &&
+        v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = normalizeSchemaNode(v);
+    } else {
+      out[k] = structuredClone(v);
+    }
+  }
+  return out;
+}
+
+export function normalizeOutboundTools(tools) {
+  if (!Array.isArray(tools)) return structuredClone(tools);
+  return tools.map(tool => {
+    if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return structuredClone(tool);
+    const out = {};
+    for (const [k, v] of Object.entries(tool)) {
+      out[k] = k === 'parameters' && v && typeof v === 'object' && !Array.isArray(v)
+        ? normalizeSchemaNode(v)
+        : structuredClone(v);
+    }
+    return out;
+  });
+}
+
+export function classifyDiagCode(error, code) {
+  if (code === 'expired' || ['ModelIdleTimeoutError', 'TimeoutError', 'AbortError'].includes(error?.name)) {
+    return 'expired';
+  }
+  if (code === 'protocol') return 'protocol';
+  if (code === 'meter') return 'meter';
+  if (code === 'unavailable') return 'unavailable';
+  let status;
+  let errorType;
+  let errorName = error?.name;
+  let message = typeof error?.message === 'string' ? error.message : '';
+  for (let cur = error, depth = 0; cur && typeof cur === 'object' && depth < 5; cur = cur.cause, depth++) {
+    if (status === undefined) {
+      if (typeof cur.status === 'number') status = cur.status;
+      else if (typeof cur.statusCode === 'number') status = cur.statusCode;
+    }
+    if (errorType === undefined && typeof cur.errorType === 'string') errorType = cur.errorType;
+    if (depth > 0 && typeof cur.message === 'string' && !message) message = cur.message;
+  }
+  if (errorType === 'RateLimitExceeded' || errorName === 'RateLimitExceeded' ||
+      status === 429 || /rate\s*limit|\b429\b/i.test(message)) {
+    return 'rate_limited';
+  }
+  if (errorType === 'InvalidRequestError' || errorType === 'UnsupportedParameterError' ||
+      errorName === 'InvalidRequestError' || errorName === 'UnsupportedParameterError' ||
+      status === 400) {
+    return 'invalid_request';
+  }
+  if (errorType === 'AuthenticationError' || errorType === 'PermissionDeniedError' ||
+      errorName === 'AuthenticationError' || errorName === 'PermissionDeniedError' ||
+      status === 401 || status === 403) {
+    return 'auth_error';
+  }
+  return 'transport';
 }
 function fail(code) { throw Object.assign(new Error(code), {code}); }
 function unavailable() { fail('unavailable'); }
@@ -95,8 +184,14 @@ function parseWire(wire) {
 // retries and redirects, and obtain the persistent permit at actual handoff.
 function requirePermit(window) {
   let attempted = false;
+  let firstStatus;
   globalThis.fetch = async (input, init = {}) => {
-    if (attempted) fail('transport');
+    if (attempted) {
+      throw Object.assign(new Error('transport'), {
+        code: 'transport',
+        ...(firstStatus !== undefined ? { status: firstStatus } : {}),
+      });
+    }
     attempted = true;
     const body = init.body ?? (input instanceof Request && await input.clone().arrayBuffer());
     // Only the SDK's plain UTF-8 text transport has the byte bound used by
@@ -111,7 +206,9 @@ function requirePermit(window) {
     parentPort.postMessage({type:'submit', bytes});
     if (await approval !== true) unavailable();
     if (Date.now() >= workerData.submitBefore) fail('expired');
-    return send(input, {...init, redirect:'error'});
+    const response = await send(input, {...init, redirect:'error'});
+    firstStatus = response?.status;
+    return response;
   };
 }
 
@@ -121,7 +218,8 @@ async function generate(sdk, config, route) {
   if (input.messages.at(-1)?.payload?.role !== 'user' || input.messages.some(({type,payload}) =>
     type !== 'model_msg' || !['text','tool_call','tool_call_output'].includes(payload?.type) || payload.images?.length)) protocol();
   const messages = sdk.groupHistoryToUniMessages(input.messages);
-  const uniConfig = sdk.buildUniConfig({...input, maxTokens:MAX_TOKENS});
+  const outboundTools = normalizeOutboundTools(input.tools);
+  const uniConfig = sdk.buildUniConfig({...input, tools: outboundTools, maxTokens:MAX_TOKENS});
   if (route.effort) uniConfig.thinking_level = sdk.mapThinkingLevel(input.thinking);
   const window = route.model.contextWindow;
   if (!fitsPenguinInput(Buffer.byteLength(workerData.wire), window) ||
@@ -154,19 +252,23 @@ async function generate(sdk, config, route) {
   return {value, inputUnits, outputUnits};
 }
 
-try {
-  const {sdk,config} = await load();
-  const routes = catalog(sdk,config);
-  if (workerData.mode === 'list') {
-    parentPort.postMessage({ok:true, value:routes.map(r => r.model)});
-  } else {
-    const route = workerData.model === undefined ? legacy(sdk,config,routes) :
-      routes.find(r => isDeepStrictEqual(r.model, workerData.model));
-    if (!route) unavailable();
-    const value = workerData.mode === 'inspect' || await generate(sdk,config,route);
-    parentPort.postMessage({ok:true, value});
+if (!isMainThread && parentPort) {
+  try {
+    const {sdk,config} = await load();
+    const routes = catalog(sdk,config);
+    if (workerData.mode === 'list') {
+      parentPort.postMessage({ok:true, value:routes.map(r => r.model)});
+    } else {
+      const route = workerData.model === undefined ? legacy(sdk,config,routes) :
+        routes.find(r => isDeepStrictEqual(r.model, workerData.model));
+      if (!route) unavailable();
+      const value = workerData.mode === 'inspect' || await generate(sdk,config,route);
+      parentPort.postMessage({ok:true, value});
+    }
+  } catch (error) {
+    const code = ['unavailable','expired','protocol','meter'].includes(error?.code) ? error.code : 'transport';
+    const rawDiag = classifyDiagCode(error, code);
+    const diagCode = DIAG_CODES.has(rawDiag) ? rawDiag : 'transport';
+    parentPort?.postMessage({ok:false, code, diagCode});
   }
-} catch (error) {
-  const code = ['unavailable','expired','protocol','meter'].includes(error?.code) ? error.code : 'transport';
-  parentPort?.postMessage({ok:false,code});
 }

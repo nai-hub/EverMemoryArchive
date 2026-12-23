@@ -3309,8 +3309,101 @@ async function loadChromiumLauncher(explicitExecutablePath) {
 async function loadPlaywrightChromium(explicitExecutablePath) {
   return loadChromiumLauncher(explicitExecutablePath);
 }
-async function checkInPageBilibiliNav(page) {
+function normalizeBilibiliUid(val) {
+  if (val === void 0 || val === null)
+    return void 0;
+  const s = String(val).trim();
+  return /^[1-9]\d{0,19}$/.test(s) ? s : void 0;
+}
+async function extractSetCookiesFromResponse(res) {
+  const setCookies = [];
+  const pushVal = (v) => {
+    if (Array.isArray(v)) {
+      for (const item of v)
+        pushVal(item);
+    } else if (typeof v === "string" && v.trim()) {
+      for (const line of v.split(/\r?\n/)) {
+        if (line.trim())
+          setCookies.push(line.trim());
+      }
+    }
+  };
   try {
+    if (typeof res?.headerValues === "function") {
+      pushVal(await res.headerValues("set-cookie"));
+    }
+  } catch {
+  }
+  if (setCookies.length === 0) {
+    try {
+      if (typeof res?.headersArray === "function") {
+        const arr = await res.headersArray();
+        if (Array.isArray(arr)) {
+          for (const h of arr) {
+            if (typeof h?.name === "string" && h.name.toLowerCase() === "set-cookie") {
+              pushVal(h.value);
+            }
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  if (setCookies.length === 0) {
+    try {
+      if (typeof res?.allHeaders === "function") {
+        const all = await res.allHeaders();
+        if (all && typeof all === "object") {
+          for (const [k, v] of Object.entries(all)) {
+            if (k.toLowerCase() === "set-cookie")
+              pushVal(v);
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  if (setCookies.length === 0) {
+    try {
+      const h = typeof res?.headers === "function" ? res.headers() : res?.headers;
+      if (h) {
+        if (typeof h.all === "function") {
+          const all = await h.all();
+          if (Array.isArray(all)) {
+            for (const item of all) {
+              if (typeof item?.name === "string" && item.name.toLowerCase() === "set-cookie")
+                pushVal(item.value);
+            }
+          } else if (all && typeof all === "object") {
+            for (const [k, v] of Object.entries(all)) {
+              if (k.toLowerCase() === "set-cookie")
+                pushVal(v);
+            }
+          }
+        }
+        if (setCookies.length === 0 && typeof h.getSetCookie === "function") {
+          pushVal(h.getSetCookie());
+        }
+        if (setCookies.length === 0 && typeof h.get === "function") {
+          pushVal(h.get("set-cookie"));
+        }
+        if (setCookies.length === 0 && typeof h === "object") {
+          for (const [k, v] of Object.entries(h)) {
+            if (k.toLowerCase() === "set-cookie")
+              pushVal(v);
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  return setCookies;
+}
+async function checkInPageBilibiliNav(page) {
+  if (!page || typeof page.evaluate !== "function") {
+    return { authenticated: false };
+  }
+  const runEval = async () => {
     const res = await page.evaluate(async () => {
       try {
         const r = await fetch("https://api.bilibili.com/x/web-interface/nav", {
@@ -3326,11 +3419,28 @@ async function checkInPageBilibiliNav(page) {
     if (res && res.code === 0 && res.data?.isLogin === true) {
       return {
         authenticated: true,
-        uid: res.data.mid ? String(res.data.mid) : void 0,
+        uid: normalizeBilibiliUid(res.data.mid),
         uname: typeof res.data.uname === "string" && res.data.uname ? res.data.uname : void 0
       };
     }
-  } catch {
+    return { authenticated: false };
+  };
+  try {
+    return await runEval();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    if (/Execution context was destroyed|Cannot find context|navigation/i.test(msg)) {
+      try {
+        if (typeof page.waitForLoadState === "function") {
+          await page.waitForLoadState("domcontentloaded", { timeout: 1500 }).catch(() => {
+          });
+        } else {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        return await runEval();
+      } catch {
+      }
+    }
   }
   return { authenticated: false };
 }
@@ -3469,20 +3579,73 @@ var BilibiliLoginManager = class _BilibiliLoginManager {
       });
     }
     let keyFromPageResponse = false;
+    let pagePollState = null;
+    let lastPagePollEventAt = 0;
+    let pendingPagePollWork = Promise.resolve();
     const page = context.pages().length > 0 ? context.pages()[0] : await context.newPage();
-    page.on("response", async (res) => {
-      const url = res.url();
+    page.on("response", (res) => {
+      const url = typeof res?.url === "function" ? res.url() : "";
+      if (!url)
+        return;
       if (url.includes("qrcode/generate")) {
-        try {
-          const json = await res.json();
-          if (json?.data) {
-            capturedKey = json.data.qrcode_key || capturedKey;
-            capturedUrl = json.data.url || capturedUrl;
-            if (capturedKey)
-              keyFromPageResponse = true;
+        const task = (async () => {
+          try {
+            const json = await res.json();
+            if (json?.data) {
+              const nextKey = json.data.qrcode_key || capturedKey;
+              if (nextKey && nextKey !== capturedKey) {
+                pagePollState = null;
+                lastPagePollEventAt = 0;
+              }
+              capturedKey = nextKey;
+              capturedUrl = json.data.url || capturedUrl;
+              if (capturedKey)
+                keyFromPageResponse = true;
+            }
+          } catch {
           }
-        } catch {
-        }
+        })();
+        pendingPagePollWork = pendingPagePollWork.then(() => task, () => task);
+        return;
+      }
+      if (url.includes("qrcode/poll")) {
+        lastPagePollEventAt = Date.now();
+        const task = (async () => {
+          try {
+            let pollKey;
+            try {
+              pollKey = new URL(url, "https://passport.bilibili.com").searchParams.get("qrcode_key") || void 0;
+            } catch {
+            }
+            if (capturedKey && pollKey && pollKey !== capturedKey) {
+              return;
+            }
+            const json = await res.json();
+            const pollCode = json?.data?.code ?? json?.code;
+            if (typeof pollCode !== "number")
+              return;
+            const pollMsg = json?.data?.message || json?.message || "";
+            const redirectUrl = typeof json?.data?.url === "string" && json.data.url ? json.data.url : void 0;
+            const setCookies = await extractSetCookiesFromResponse(res);
+            if (pagePollState?.code === 0 && (!pollKey || !pagePollState.qrcodeKey || pollKey === pagePollState.qrcodeKey)) {
+              if (!pagePollState.url && redirectUrl)
+                pagePollState.url = redirectUrl;
+              if (setCookies.length > 0)
+                pagePollState.setCookies.push(...setCookies);
+              return;
+            }
+            pagePollState = {
+              code: pollCode,
+              message: pollMsg,
+              url: redirectUrl,
+              setCookies,
+              qrcodeKey: pollKey || capturedKey || void 0,
+              at: Date.now()
+            };
+          } catch {
+          }
+        })();
+        pendingPagePollWork = pendingPagePollWork.then(() => task, () => task);
       }
     });
     try {
@@ -3522,6 +3685,7 @@ var BilibiliLoginManager = class _BilibiliLoginManager {
       } catch {
       }
     }
+    await pendingPagePollWork;
     if ((!capturedKey || !capturedUrl) && !qrData?.dataUrl) {
       try {
         const apiRes = await fetch("https://passport.bilibili.com/x/passport-login/web/qrcode/generate", {
@@ -3592,51 +3756,124 @@ var BilibiliLoginManager = class _BilibiliLoginManager {
     const waitForScan = async (timeoutMs) => {
       const maxWait = timeoutMs ?? this.options.timeoutMs ?? 18e4;
       const pollInterval = this.options.pollIntervalMs ?? 1500;
+      const pagePollRecentMs = this.options.pagePollRecentMs ?? 4e3;
+      const expireSettleMs = this.options.expireSettleMs ?? 2200;
+      const expireSettleStepMs = 250;
       const startTime = Date.now();
       while (Date.now() - startTime < maxWait && !isClosed) {
         try {
+          await pendingPagePollWork;
           let dataCode = 86101;
           let dataMessage = "Waiting for scan";
           let pollSetCookieHeaders = [];
           let pollRedirectUrl;
-          const browserCookies = await context.cookies().catch(() => []);
-          const hasBrowserSession = browserCookies.some((c) => c.name === "SESSDATA" && Boolean(c.value)) && browserCookies.some((c) => c.name === "DedeUserID" && Boolean(c.value));
-          const inPageNav = hasBrowserSession ? { authenticated: true } : await checkInPageBilibiliNav(page);
-          if (hasBrowserSession || inPageNav.authenticated) {
+          let inPageNav = { authenticated: false };
+          if (pagePollState?.code === 0) {
             dataCode = 0;
-            dataMessage = "Login confirmed in browser session";
-          } else if (keyFromPageResponse && capturedKey) {
-            const pollUrl = `https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(capturedKey)}`;
-            const pollRes = await fetch(pollUrl, {
-              headers: {
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                Referer: "https://passport.bilibili.com/login"
-              }
-            });
-            const pollJson = await pollRes.json();
-            dataCode = pollJson?.data?.code ?? pollJson.code;
-            dataMessage = pollJson?.data?.message || "Unknown";
-            pollRedirectUrl = pollJson?.data?.url;
-            pollSetCookieHeaders = typeof pollRes.headers.getSetCookie === "function" ? pollRes.headers.getSetCookie() : [];
+            dataMessage = pagePollState.message || "Login confirmed via page qrcode/poll";
+            pollRedirectUrl = pagePollState.url;
+            pollSetCookieHeaders = [...pagePollState.setCookies];
           } else {
-            const domState = await page.evaluate(() => {
-              const txt = (document.body?.innerText || "").slice(0, 2e3);
-              if (txt.includes("\u5DF2\u626B\u63CF") || txt.includes("\u8BF7\u5728\u624B\u673A") || txt.includes("\u786E\u8BA4\u767B\u5F55")) {
-                return "scanned";
+            const browserCookies = await context.cookies().catch(() => []);
+            const hasBrowserSession = browserCookies.some((c) => c.name === "SESSDATA" && Boolean(c.value)) && browserCookies.some((c) => c.name === "DedeUserID" && Boolean(c.value));
+            inPageNav = hasBrowserSession ? { authenticated: true } : await checkInPageBilibiliNav(page);
+            if (pagePollState?.code === 0) {
+              dataCode = 0;
+              dataMessage = pagePollState.message || "Login confirmed via page qrcode/poll";
+              pollRedirectUrl = pagePollState.url;
+              pollSetCookieHeaders = [...pagePollState.setCookies];
+            } else if (hasBrowserSession || inPageNav.authenticated) {
+              dataCode = 0;
+              dataMessage = "Login confirmed in browser session";
+            } else if (keyFromPageResponse && capturedKey) {
+              const lastPagePollAt = Math.max(lastPagePollEventAt, pagePollState?.at || 0);
+              const pagePolledRecently = lastPagePollAt > 0 && Date.now() - lastPagePollAt <= pagePollRecentMs;
+              if (pagePolledRecently) {
+                if (pagePollState) {
+                  dataCode = pagePollState.code;
+                  dataMessage = pagePollState.message || (dataCode === 86090 ? "Scanned, waiting for confirmation on phone" : dataCode === 86038 ? "QR code expired" : "Waiting for scan");
+                  pollRedirectUrl = pagePollState.url;
+                  pollSetCookieHeaders = [...pagePollState.setCookies];
+                }
+              } else {
+                const pollUrl = `https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(capturedKey)}`;
+                const pollRes = await fetch(pollUrl, {
+                  headers: {
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    Referer: "https://passport.bilibili.com/login"
+                  }
+                });
+                const pollJson = await pollRes.json();
+                dataCode = pollJson?.data?.code ?? pollJson.code;
+                dataMessage = pollJson?.data?.message || "Unknown";
+                pollRedirectUrl = pollJson?.data?.url;
+                pollSetCookieHeaders = typeof pollRes.headers?.getSetCookie === "function" ? pollRes.headers.getSetCookie() : [];
               }
-              if (txt.includes("\u4E8C\u7EF4\u7801\u5DF2\u5931\u6548") || txt.includes("\u5DF2\u8FC7\u671F")) {
-                return "expired";
+            } else {
+              const domState = await page.evaluate(() => {
+                const txt = (document.body?.innerText || "").slice(0, 2e3);
+                if (txt.includes("\u5DF2\u626B\u63CF") || txt.includes("\u8BF7\u5728\u624B\u673A") || txt.includes("\u786E\u8BA4\u767B\u5F55")) {
+                  return "scanned";
+                }
+                if (txt.includes("\u4E8C\u7EF4\u7801\u5DF2\u5931\u6548") || txt.includes("\u5DF2\u8FC7\u671F")) {
+                  return "expired";
+                }
+                return "waiting";
+              }).catch(() => "waiting");
+              if (domState === "scanned") {
+                dataCode = 86090;
+                dataMessage = "Scanned, waiting for confirmation on phone";
+              } else if (domState === "expired") {
+                dataCode = 86038;
+                dataMessage = "QR code expired";
               }
-              return "waiting";
-            }).catch(() => "waiting");
-            if (domState === "scanned") {
-              dataCode = 86090;
-              dataMessage = "Scanned, waiting for confirmation on phone";
-            } else if (domState === "expired") {
-              dataCode = 86038;
-              dataMessage = "QR code expired";
             }
           }
+          if (dataCode === 86038 && !isClosed) {
+            const settleDeadline = Date.now() + expireSettleMs;
+            while (Date.now() < settleDeadline && !isClosed) {
+              await pendingPagePollWork;
+              if (pagePollState?.code === 0) {
+                dataCode = 0;
+                dataMessage = pagePollState.message || "Login confirmed via page qrcode/poll";
+                pollRedirectUrl = pagePollState.url;
+                pollSetCookieHeaders = [...pagePollState.setCookies];
+                break;
+              }
+              const settleCookies = await context.cookies().catch(() => []);
+              const hasFullCookies = settleCookies.some((c) => c.name === "SESSDATA" && Boolean(c.value)) && settleCookies.some((c) => c.name === "DedeUserID" && Boolean(c.value));
+              if (hasFullCookies) {
+                inPageNav = { authenticated: true };
+                dataCode = 0;
+                dataMessage = "Login confirmed in browser session";
+                break;
+              }
+              const settleNav = await checkInPageBilibiliNav(page);
+              if (settleNav.authenticated) {
+                inPageNav = settleNav;
+                dataCode = 0;
+                dataMessage = "Login confirmed in browser session";
+                break;
+              }
+              const hasSessData = settleCookies.some((c) => c.name === "SESSDATA" && Boolean(c.value));
+              if (hasSessData) {
+                const cookieStr = settleCookies.map((c) => `${c.name}=${c.value}`).join("; ");
+                const verified = await _BilibiliLoginManager.verifySession(cookieStr);
+                if (verified.valid) {
+                  inPageNav = { authenticated: true, uid: verified.uid, uname: verified.uname };
+                  dataCode = 0;
+                  dataMessage = "Login confirmed via session cookie";
+                  break;
+                }
+              }
+              const remaining = settleDeadline - Date.now();
+              if (remaining <= 0)
+                break;
+              await new Promise((resolve) => setTimeout(resolve, Math.min(expireSettleStepMs, remaining)));
+            }
+          }
+          if (isClosed)
+            break;
           let statusType = "unknown";
           if (dataCode === 86101)
             statusType = "not_scanned";
@@ -3685,7 +3922,10 @@ var BilibiliLoginManager = class _BilibiliLoginManager {
               } catch {
               }
             }
-            await page.waitForTimeout(1e3);
+            if (typeof page.waitForTimeout === "function") {
+              await page.waitForTimeout(1e3).catch(() => {
+              });
+            }
             try {
               const cookiesList = await context.cookies();
               for (const c of cookiesList) {
@@ -3693,12 +3933,10 @@ var BilibiliLoginManager = class _BilibiliLoginManager {
               }
             } catch {
             }
-            const cookieString = Object.entries(cookieMap).map(([k, v]) => `${k}=${v}`).join("; ");
-            const uid = cookieMap["DedeUserID"] || inPageNav.uid;
-            const sessData = cookieMap["SESSDATA"];
-            const biliJct = cookieMap["bili_jct"];
-            let uname = inPageNav.uname || `User_${uid || "bilibili"}`;
-            if (!inPageNav.uname && cookieString) {
+            let cookieString = Object.entries(cookieMap).map(([k, v]) => `${k}=${v}`).join("; ");
+            let uid = normalizeBilibiliUid(cookieMap["DedeUserID"]) || normalizeBilibiliUid(inPageNav?.uid);
+            let uname = typeof inPageNav?.uname === "string" && inPageNav.uname ? inPageNav.uname : void 0;
+            if ((!uid || !uname) && cookieString) {
               try {
                 const userRes = await fetch("https://api.bilibili.com/x/web-interface/nav", {
                   headers: {
@@ -3708,12 +3946,50 @@ var BilibiliLoginManager = class _BilibiliLoginManager {
                   }
                 });
                 const userJson = await userRes.json();
-                if (userJson.code === 0 && userJson.data?.uname) {
-                  uname = userJson.data.uname;
+                if (userJson?.code === 0 && userJson.data) {
+                  if (!uid) {
+                    uid = normalizeBilibiliUid(userJson.data.mid);
+                  }
+                  if (!uname && typeof userJson.data.uname === "string" && userJson.data.uname) {
+                    uname = userJson.data.uname;
+                  }
                 }
               } catch {
               }
             }
+            if (!uid) {
+              let postNav = await checkInPageBilibiliNav(page);
+              if (!postNav.authenticated || !postNav.uid) {
+                const currentUrl = typeof page.url === "function" ? page.url() : "";
+                if (!currentUrl.includes("www.bilibili.com")) {
+                  try {
+                    await page.goto("https://www.bilibili.com/", { waitUntil: "domcontentloaded", timeout: 15e3 });
+                  } catch {
+                  }
+                }
+                postNav = await checkInPageBilibiliNav(page);
+              }
+              if (postNav.uid) {
+                uid = normalizeBilibiliUid(postNav.uid);
+              }
+              if (!uname && postNav.uname) {
+                uname = postNav.uname;
+              }
+              try {
+                const refreshedCookies = await context.cookies();
+                for (const c of refreshedCookies) {
+                  cookieMap[c.name] = c.value;
+                }
+                cookieString = Object.entries(cookieMap).map(([k, v]) => `${k}=${v}`).join("; ");
+                if (!uid) {
+                  uid = normalizeBilibiliUid(cookieMap["DedeUserID"]);
+                }
+              } catch {
+              }
+            }
+            const sessData = cookieMap["SESSDATA"];
+            const biliJct = cookieMap["bili_jct"];
+            uname = uname || `User_${uid || "bilibili"}`;
             const result = {
               success: true,
               uid,
@@ -6735,8 +7011,9 @@ var BilibiliWorld = class extends EmaWorld {
           if (this.activeQrSession !== qrRecord)
             return;
           if (auth.success) {
+            const normalizedUid = normalizeBilibiliUid(auth.uid) ?? (auth.uid !== void 0 && auth.uid !== null && String(auth.uid).trim() ? String(auth.uid).trim() : null);
             this.lastBrowseAuthenticated = true;
-            this.authUid = auth.uid || this.authUid;
+            this.authUid = normalizedUid || this.authUid;
             this.authUname = auth.uname || this.authUname;
             this.authCheckedOnDisk = true;
             if (auth.cookies) {
@@ -6744,7 +7021,7 @@ var BilibiliWorld = class extends EmaWorld {
             }
             qrRecord.state = "success";
             qrRecord.qrDataUrl = null;
-            qrRecord.message = `\u767B\u5F55\u6210\u529F\uFF1A${auth.uname || auth.uid || "B\u7AD9\u7528\u6237"}`;
+            qrRecord.message = `\u767B\u5F55\u6210\u529F\uFF1A${auth.uname || normalizedUid || "B\u7AD9\u7528\u6237"}`;
           } else {
             qrRecord.state = auth.message && auth.message.toLowerCase().includes("expired") ? "expired" : "error";
             qrRecord.qrDataUrl = null;
