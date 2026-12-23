@@ -51,7 +51,7 @@ if (!process.argv[2]) {
   const solo=join(repo,'dist/ema-friends-upXshy/package');
   const legacy=!online && existsSync(solo);
   const host={dataPaths:()=>({dataDir:sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')})};
-  const currentService=()=>import(join(target,'lib-v067/service.mjs'));
+  const currentService=()=>import(join(target,'lib-v068/service.mjs'));
   const oldService=()=>import(join(target,'lib-v065/service.mjs'));
   const flash='deepseek/deepseek-v4-flash',pro='deepseek/deepseek-v4-pro';
   const defaults={chatModel:flash,lifeModel:flash};
@@ -99,9 +99,9 @@ output = 0.28
     assertWriterHeld();
     const result=await run({apply:true});
     assert.equal(result.from,'0.6.5');
-    assert.equal(result.to,'0.6.7');
+    assert.equal(result.to,'0.6.8');
     assert.equal(result.rollbackVersion,'0.6.5');
-    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v067']);
+    assert.deepEqual(readdirSync(target).filter(name=>name.startsWith('lib')),['lib-v068']);
     assertWriterHeld();
     verifyNewBackups(1,version);
     // Mimic Penguin starting the new module before disposing the old one.
@@ -175,7 +175,7 @@ output = 0.28
     });
   }
   async function rehearseApproval(before,legacyState) {
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {service}=await currentService();
     const {previewM2M3Upgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
@@ -241,10 +241,10 @@ output = 0.28
     api=await service(host);assertWriterHeld();
     checkContinuity(await state(),after);
     assert.deepEqual(migrationState(),converted);
-    console.log('0.5.6 seed → 0.6.5 → 0.6.7 · no implicit grant · approved tools v2 → v3 / body 1 → 2 · idempotent reopen · two isolated restores');
+    console.log('0.5.6 seed → 0.6.5 → 0.6.8 · no implicit grant · approved tools v2 → v3 / body 1 → 2 · idempotent reopen · two isolated restores');
   }
   async function rehearseChatUpgrade(before) {
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {service}=await currentService();
     const {previewChatUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r11-chat.json');
@@ -278,10 +278,10 @@ output = 0.28
     // Reopen idempotently with same still-valid approval
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --chat · ema-tools/3 → ema-tools/4 · chat_thread_state · idempotent reopen');
+    console.log('0.6.8 online --chat · ema-tools/3 → ema-tools/4 · chat_thread_state · idempotent reopen');
   }
   async function rehearseMemoryUpgrade(before) {
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {service}=await currentService();
     const {previewMemoryUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r12-memory.json');
@@ -312,10 +312,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --memory · ema-tools/4 → ema-tools/5 · remember · idempotent reopen');
+    console.log('0.6.8 online --memory · ema-tools/4 → ema-tools/5 · remember · idempotent reopen');
   }
   async function rehearseLivingUpgrade(before) {
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {service}=await currentService();
     const {previewLivingUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
@@ -341,10 +341,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --living · seaside-r13-living · 3 beds/lamp/desk/cookware/shelf/noteboard · idempotent reopen');
+    console.log('0.6.8 online --living · seaside-r13-living · 3 beds/lamp/desk/cookware/shelf/noteboard · idempotent reopen');
   }
   async function rehearseEntitiesUpgrade(before) {
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {service}=await currentService();
     const {previewEntitiesUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
@@ -372,10 +372,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --entities · seaside-r13-entities · world_entities + traits · idempotent reopen');
+    console.log('0.6.8 online --entities · seaside-r13-entities · world_entities + traits · idempotent reopen');
   }
   async function rehearseEcologyUpgrade(before) {
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {service}=await currentService();
     const {previewEcologyUpgrade,applyEcologyUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {openStore}=await import(join(lib,'engine/store.mjs'));
@@ -412,10 +412,10 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --ecology · seaside-r13-ecology · solar/weather/wetness/world_sources · idempotent reopen');
+    console.log('0.6.8 online --ecology · seaside-r13-ecology · solar/weather/wetness/world_sources · idempotent reopen');
   }
   async function rehearseCraftUpgrade(before) {
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {service}=await currentService();
     const {previewCraftUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {toolCatalogDigest}=await import(join(lib,'engine/tool-catalog.mjs'));
@@ -454,11 +454,11 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --craft · ema-tools/5 → ema-tools/6 · cookbook/ingredients/world_notes/plant · idempotent reopen');
+    console.log('0.6.8 online --craft · ema-tools/5 → ema-tools/6 · cookbook/ingredients/world_notes/plant · idempotent reopen');
   }
   async function rehearseCulinaryUpgrade(before) {
     const {service}=await currentService();
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {previewCulinaryUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {toolCatalogDigest}=await import(join(lib,'engine/tool-catalog.mjs'));
     const {SEASIDE_COOKBOOK_PAGES}=await import(join(lib,'engine/craft-recipes.mjs'));
@@ -490,11 +490,11 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --culinary · ema-tools/6 → ema-tools/7 · 5-slot cookware & 15-page cookbook · idempotent reopen');
+    console.log('0.6.8 online --culinary · ema-tools/6 → ema-tools/7 · 5-slot cookware & 15-page cookbook · idempotent reopen');
   }
   async function rehearsePerceptionUpgrade(before) {
     const {service}=await currentService();
-    const lib=join(target,'lib-v067');
+    const lib=join(target,'lib-v068');
     const {previewPerceptionUpgrade}=await import(join(lib,'engine/town-upgrade.mjs'));
     const {toolCatalogDigest}=await import(join(lib,'engine/tool-catalog.mjs'));
     const worldInstanceId='seaside-town-1',request=join(folder,'seaside-r15-perception.json');
@@ -524,7 +524,7 @@ output = 0.28
     verifyNewBackups(1,after.version);
     api=await service(host);assertWriterHeld();
     assert.equal((await state()).version,after.version);
-    console.log('0.6.7 online --perception · ema-tools/7 → ema-tools/8 · perception Layer 2 & dialogue protection · idempotent reopen');
+    console.log('0.6.8 online --perception · ema-tools/7 → ema-tools/8 · perception Layer 2 & dialogue protection · idempotent reopen');
   }
   async function post(op,version,fields) {
     const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
@@ -540,7 +540,7 @@ output = 0.28
     assert.equal(predecessor.workbenches[0].version,'2026.12.21.6');
     await sdk.installPluginWorkbenches(root,projectId,agentId,predecessor);
     const handoff=await run();
-    assert.equal(handoff.action,'upgrade');assert.equal(handoff.from,'0.6.5');assert.equal(handoff.to,'0.6.7');
+    assert.equal(handoff.action,'upgrade');assert.equal(handoff.from,'0.6.5');assert.equal(handoff.to,'0.6.8');
   }
   // Separate HOME per case. Write both intentions through the 0511 engine's
   // actual tool path, then hand the same archive to the installed 0.5.13 service.
@@ -567,7 +567,7 @@ output = 0.28
     const {localArchive}=await import(join(lib,'local.mjs'));
     const {default:world}=await import(join(lib,'seaside.json'),{with:{type:'json'}});
     const {default:card}=await import(join(lib,'atori.json'),{with:{type:'json'}});
-    const {previewM2M3Upgrade}=await import(join(bundle,'workbenches/ema-friends/lib-v067/engine/town-upgrade.mjs'));
+    const {previewM2M3Upgrade}=await import(join(bundle,'workbenches/ema-friends/lib-v068/engine/town-upgrade.mjs'));
     const lock=acquireWriter(folder);
     const queue=['solo-a','solo-b',null];
     api=openTown({...localArchive(),projectId,worldInstanceId,world,card,sdk,automatic:false,clock:()=>ms,
@@ -602,7 +602,7 @@ output = 0.28
       assert.equal(inspect(folder,db=>db.prepare('SELECT count(*) n FROM tool_migrations').get().n),drift?0:1);
       await api.close();if (!i) api=await service(host);
     }
-    console.log('062 two solo intentions → 0.6.7 staged online ·',drift?'private drift: original grants preserved':'approved once','· reopen · no extra attempts');
+    console.log('062 two solo intentions → 0.6.8 staged online ·',drift?'private drift: original grants preserved':'approved once','· reopen · no extra attempts');
   }
   if (soloProbe) await soloCase(process.argv[2]==='solo-drift');
   else   try {
@@ -613,7 +613,7 @@ output = 0.28
       await sdk.installPluginWorkbenches(root,projectId,agentId,plugin);
     }
     const plan=await run();assert.equal(plan.action,online || legacy?'upgrade':'install');
-    assert.equal(plan.to,'0.6.7');
+    assert.equal(plan.to,'0.6.8');
     if (online) {
       // New 0511 roles already have catalog 3 / rule 2. Create the legacy role
       // using the verified 056 service, not by editing a database or a package.
@@ -717,7 +717,7 @@ output = 0.28
     assert.ok(loaded.people[0].channels.every(c=>c.configured && !c.connected));
     for(const {channel} of platforms) await change({channel,remove:true});
     assert.equal((await state()).people[0].usage.attempts,0);
-    const scenario=online?'0.6.5 online → 0.6.7 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.6.7 → 0.2.0 → 0.6.7':'0.6.7 install + reopen';
+    const scenario=online?'0.6.5 online → 0.6.8 · incompatible rollback blocked · reopen':legacy?'0.2.0 → 0.6.8 → 0.2.0 → 0.6.8':'0.6.8 install + reopen';
     await api.close();
     acquireWriter(folder)();
     console.log(scenario,'· single writer · same role and settings · zero attempts · verified backups',verified.size);
@@ -774,7 +774,7 @@ async function rehearseHold(sdk,target) {
   assert.equal(hold.length,1);assert.equal(hold[0].actual,null);
   assert.equal(hold[0].input_units,1000000);assert.equal(hold[0].worst,1588224);
 
-  const {openTown}=await import(join(target,'lib-v067/engine/town.mjs'));
+  const {openTown}=await import(join(target,'lib-v068/engine/town.mjs'));
   town=openTown(args);
   async function checkHold(attempts) {
     const snapshot=await call('state'),person=snapshot.people[0],usage=person.usage;

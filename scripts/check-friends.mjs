@@ -6,15 +6,15 @@ const [, ,lib,bundle]=process.argv;
 const sdk=join(lib,'node_modules/@prismshadow/penguin-core/dist');
 const {readLibraryPackage,assertPluginWorkbenchesInstallable,installPluginWorkbenches,workbenchDataDir,workbenchesDir}=await import(join(sdk,'index.js'));
 const plugin=readLibraryPackage(bundle);
-assert.equal(plugin.version,'0.6.7');
+assert.equal(plugin.version,'0.6.8');
 assert.deepEqual(plugin.workbenches.map(w=>w.name),['ema-friends']);
-assert.equal(plugin.workbenches[0].version,'2026.12.22.2');
+assert.equal(plugin.workbenches[0].version,'2026.12.23.1');
 await assertPluginWorkbenchesInstallable(process.cwd(),'demo','demo',[plugin]);
 const project='default_project',agent='ema_leader',home=process.env.PENGUIN_HOME;
 await assertPluginWorkbenchesInstallable(home,project,agent,[plugin]);
 await installPluginWorkbenches(home,project,agent,plugin);
 const wk=join(workbenchesDir(home,project,agent),'ema-friends');
-assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v067']);
+assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v068']);
 assert.ok(readFileSync(join(wk,'ui/town.html'),'utf8').includes('data-workbench-base'));
 assert.ok(readFileSync(join(wk,'ui/town.js'),'utf8').includes(`APP_VERSION = '${plugin.version}'`));
 const {parseManifest,bootModules}=await import(join(sdk,'kernel/index.js'));
@@ -32,7 +32,7 @@ const tree=await bootModules(root,{ifaces,resources:{},published:{
   values:{Host:{host},WebModule:{web:{}}}}});
 try {
   const main=tree.api('Workbench','main');
-  const {folder}=await import(join(wk,'lib-v067/local.mjs'));
+  const {folder}=await import(join(wk,'lib-v068/local.mjs'));
   const headers={'content-type':'application/json','sec-fetch-site':'same-origin'};
   const get=()=>main.handle({method:'GET',path:'/town/state'});
   const send=(path,body)=>main.handle({method:'POST',path:'/town/'+path,body,headers});
