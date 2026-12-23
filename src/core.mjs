@@ -256,7 +256,8 @@ export function openCore(options) {
     const limits = callLimitsOf(policy);
     const live = isPenguinPolicy(policy);
     const cleanup=cleanupLedger(db);
-    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority:options.authority,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
+    const authority = options.authority && (c => options.authority(c)===true);
+    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
     db.exec(`CREATE TABLE IF NOT EXISTS world_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),tick INTEGER NOT NULL);
       INSERT OR IGNORE INTO world_clock VALUES(1,0);
       CREATE TABLE IF NOT EXISTS world_agent_turns(
@@ -321,9 +322,9 @@ export function openCore(options) {
     const worldAgent=createWorldAgent({...shared,body,publish:events.publish,enabled:!!options.worldAgentEnabled});
     const gateCtx = c => c?.subjectKind === 'world_agent' ? { ...c, personaId: c.subjectId ?? 'world_agent' } : c;
     function authorizeWorldAgent(c) {
-      if (!c || (options.authority && !options.authority(c)) || c.projectId !== projectId ||
+      if (!c || (authority && !authority(c)) || c.projectId !== projectId ||
           c.worldInstanceId !== worldInstanceId || c.schemaVersion !== 1 ||
-          c.subjectKind !== 'world_agent' || !worldAgent.isEnabled()) return false;
+          c.subjectKind !== 'world_agent' || c.subjectId !== 'world_agent' || !worldAgent.isEnabled()) return false;
       const row = db.prepare(`SELECT t.*, o.state oppState, o.leaseId oppLeaseId, o.leaseUntilMs
         FROM world_agent_turns t JOIN world_opportunities o USING(opportunityId)
         WHERE t.turnId=? AND t.leaseId=? AND t.rootEventId=? AND t.state='running'
@@ -333,7 +334,9 @@ export function openCore(options) {
       return row.oppState === 'leased' ? row.leaseUntilMs > now() : row.oppState === 'resolved';
     }
     const authorizeSubject = c => c?.subjectKind === 'world_agent' ? authorizeWorldAgent(c) : actors.authorize(c);
-    const gate = createGate({db,tx,now,policy,authorize:authorizeSubject,admit:options.admit,accepted:options.accepted,selectModel:options.selectModel,spendingLimits:options.spendingLimits,recordQuote:options.recordQuote});
+    const gate = createGate({db,tx,now,worldInstanceId,policy,appGate:options.appGate,authorize:authorizeSubject,
+      admit:options.admit,accepted:options.accepted,selectModel:options.selectModel,
+      spendingLimits:options.spendingLimits,recordQuote:options.recordQuote});
     const write=fn=>db.isTransaction?fn():tx(fn);
     const world = createWorld({db,pageSize:16,person:actors.person,privateLetter:options.conversation?.privateLetter,tx:write,now,clock,plans,body,memory,goals,social,worldAgent,worldInstanceId,publish:events.publish,
       authorize:c => authorizeSubject(c) && (c.attemptId == null || gate.valid(gateCtx(c)))});
@@ -1305,6 +1308,11 @@ export function openCore(options) {
             continue;
           }
 
+          if (!gate.valid({...c,attemptId:res.attemptId})) {
+            finalStatus='degraded';
+            finalReason='stale';
+            break;
+          }
           memory.commitSleepConsolidation({
             personaId,
             permissionVersion: plan.permissionVersion,

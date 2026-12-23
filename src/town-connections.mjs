@@ -16,8 +16,8 @@ const unsafe='私有配置不可用，请检查文件权限和内容';
 
 // I11. The workbench writer lock serializes changes. Only view/configure go
 // to openTown. Neither the route nor the town store receives a client or key.
-export function hostConnections({folder,worldInstanceId,plugin,legacy=false,qqAccess,now,fetchImpl,webSocketFactory}) {
-  const records=new Map(),accounts=new Map(),clients=new Map();
+export function hostConnections({folder,worldInstanceId,plugin,accounts=new Map(),legacy=false,qqAccess,now,fetchImpl,webSocketFactory}) {
+  const records=new Map(),clients=new Map();
   const root=lstatSync(folder,{throwIfNoEntry:false});
   function checkRoot() {
     privateDir(folder);
@@ -36,7 +36,7 @@ export function hostConnections({folder,worldInstanceId,plugin,legacy=false,qqAc
     if (ch==='qq') {
       qqPolicy(entry,worldInstanceId);
       valid(!accounts.has(c.appId));
-      accounts.set(c.appId,who);
+      accounts.set(c.appId,k);
     } else {
       valid(exact(c,['schemaVersion','worldInstanceId','personaId','remember','browse']) && c.schemaVersion===1 &&
         c.worldInstanceId===worldInstanceId && typeof c.remember==='boolean' && typeof c.browse==='boolean');
@@ -212,7 +212,7 @@ export function hostConnections({folder,worldInstanceId,plugin,legacy=false,qqAc
         exclusiveSender:true,dedicatedAccount:true,authorizationVersion:(old?.authorizationVersion??0)+1,
         proactiveDailyLimit:prior?.proactiveDailyLimit??4,...(shareTarget && {shareTarget})};
       try {qqPolicy({config:c},worldInstanceId);} catch {fail('INVALID_ARGUMENT');}
-      if (accounts.has(appId) && accounts.get(appId)!==who) fail('CONFLICT');
+      if (accounts.has(appId) && accounts.get(appId)!==k) fail('CONFLICT');
     } else if (!remove) {
       valid(typeof b.remember==='boolean' && typeof b.browse==='boolean');
       c={...c,remember:b.remember,browse:b.browse};
@@ -274,6 +274,9 @@ export function hostConnections({folder,worldInstanceId,plugin,legacy=false,qqAc
   return Object.freeze({connections:Object.freeze({bind,settle,view,configure}),access,
     attach(api){if (closed || gateway || typeof api.gateway!=='function') fail('NOT_AVAILABLE');gateway=api.gateway;},
     close(){closed=true;gateway=undefined;for (const client of clients.values()) client.close();
-      for (const r of records.values()) if (r.config?.appSecret) r.config.appSecret='';
-      clients.clear();records.clear();accounts.clear();}});
+      for (const [slot,r] of records) if (r.config?.appSecret) {
+        if (accounts.get(r.config.appId)===slot) accounts.delete(r.config.appId);
+        r.config.appSecret='';
+      }
+      clients.clear();records.clear();}});
 }

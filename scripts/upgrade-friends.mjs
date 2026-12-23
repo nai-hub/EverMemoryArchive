@@ -4,11 +4,11 @@ import {backup as sqliteBackup, DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {chmodSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
-import {folder,projectId,localArchive} from '../plugin/workbenches/ema-friends/lib/local.mjs';
+import {folder,projectId} from '../plugin/workbenches/ema-friends/lib/local.mjs';
 import world from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
 import {previewTownUpgrade,previewM2M3Upgrade,previewChatUpgrade,previewMemoryUpgrade,previewLivingUpgrade,previewEntitiesUpgrade,applyEntitiesUpgrade,previewEcologyUpgrade,applyEcologyUpgrade,previewCraftUpgrade,previewCulinaryUpgrade,previewMemoryDedupeUpgrade,previewPerceptionUpgrade,cutoverSeconds} from '../src/town-upgrade.mjs';
-import {protectTown,recoverTown} from '../src/town-archive.mjs';
-import {exists,privateDir,privateFile} from '../src/town-maintenance.mjs';
+import {inspectInstallation,recoverTown} from '../src/town-archive.mjs';
+import {exists,privateDir,privateFile,withMaintenance} from '../src/town-maintenance.mjs';
 const args=process.argv.slice(2);
 const memoryDedupe=args[0]==='--memory-dedupe';
 const perception=!memoryDedupe && args[0]==='--perception';
@@ -29,7 +29,7 @@ if (scene && args[0]==='--cutover') {
   else throw Error('USAGE');
 }
 if (args.length && (args.length!==2 || args[0]!=='--stage' || !/^[a-f0-9]{64}$/.test(args[1]))) throw Error('USAGE');
-const {file}=localArchive();
+const file=join(folder,'town.sqlite');
 const scope={projectId,worldInstanceId:'seaside-town-1'};
 const hasTable=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 function approved(feature) {
@@ -79,6 +79,12 @@ async function inspect() {
     }
   }
 }
+const {layout,hasRoot}=inspectInstallation({folder,projectId});
+if (!hasRoot) {
+  if (args.length) throw Error('NO_LEGACY_WORLD');
+  console.log(JSON.stringify({status:'not-applicable',reason:'NO_LEGACY_WORLD'}));
+  process.exit(0);
+}
 const plan=await inspect();
 const {status,approval}=plan;
 if (status==='applied') console.log(JSON.stringify({status,approval}));
@@ -107,9 +113,13 @@ else {
   if (!args.length) console.log(JSON.stringify({...summary,status:'preview'}));
   else {
     if (approval!==args[1]) throw Error('STALE_UPGRADE');
-    const backup=await protectTown({folder,...scope});
-    if (recoverTown({folder,...scope,name:backup.name}).status!=='verified' || (await inspect()).approval!==approval) throw Error('STALE_UPGRADE');
-    writeFileSync(join(folder,memoryDedupe?'seaside-r14-memory-dedupe.json':perception?'seaside-r15-perception.json':culinary?'seaside-r14-culinary.json':craft?'seaside-r13-craft.json':ecology?'seaside-r13-ecology.json':entities?'seaside-r13-entities.json':living?'seaside-r13-living.json':memory?'seaside-r12-memory.json':chat?'seaside-r11-chat.json':scene?(cutover===undefined?'seaside-m2-m3.json':'seaside-m2-m3-058.json'):'seaside-life-054.json'),JSON.stringify({approval,cutover,expires:Date.now()+300000}),{flag:'wx',mode:0o600,flush:true});
-    console.log(JSON.stringify({...summary,status:'staged',backup:backup.name}));
+    await withMaintenance(folder,async snapshot=>{
+      const batch=layout==='universe';
+      const backup=batch?snapshot?.members?.find(m=>m.worldInstanceId===scope.worldInstanceId):snapshot;
+      if (!backup || batch!==(snapshot.status==='verified') || inspectInstallation({folder,projectId}).layout!==layout ||
+          recoverTown({folder,...scope,name:backup.name}).status!=='verified' || (await inspect()).approval!==approval) throw Error('STALE_UPGRADE');
+      writeFileSync(join(folder,memoryDedupe?'seaside-r14-memory-dedupe.json':perception?'seaside-r15-perception.json':culinary?'seaside-r14-culinary.json':craft?'seaside-r13-craft.json':ecology?'seaside-r13-ecology.json':entities?'seaside-r13-entities.json':living?'seaside-r13-living.json':memory?'seaside-r12-memory.json':chat?'seaside-r11-chat.json':scene?(cutover===undefined?'seaside-m2-m3.json':'seaside-m2-m3-058.json'):'seaside-life-054.json'),JSON.stringify({approval,cutover,expires:Date.now()+300000}),{flag:'wx',mode:0o600,flush:true});
+      console.log(JSON.stringify({...summary,status:'staged',backup:backup.name,...(batch && {batch:snapshot.name})}));
+    },{online:layout==='legacy'});
   }
 }

@@ -34,8 +34,15 @@ try {
   const main=tree.api('Workbench','main');
   const {folder}=await import(join(wk,'lib-v069/local.mjs'));
   const headers={'content-type':'application/json','sec-fetch-site':'same-origin'};
-  const get=()=>main.handle({method:'GET',path:'/town/state'});
+  const worlds=async()=> (await main.handle({method:'GET',path:'/town/worlds'})).body;
+  const get=()=>main.handle({method:'GET',path:'/town/state',headers});
   const send=(path,body)=>main.handle({method:'POST',path:'/town/'+path,body,headers});
+  const initial=await worlds();
+  assert.deepEqual(initial.worlds,[]);
+  assert.equal(existsSync(join(folder,'town.sqlite')),false);
+  assert.equal((await send('world/create',{requestId:randomUUID(),presetId:initial.presets[0].id,version:initial.presets[0].version})).status,200);
+  const [instance]=(await worlds()).worlds;
+  Object.assign(headers,{'x-ema-world':instance.worldInstanceId,'x-ema-scope':instance.scope,'x-ema-generation':String(instance.runGeneration)});
   const first=await get();
   assert.equal(first.status,200);
   assert.equal(existsSync(join(folder,'owner.pair')),false);

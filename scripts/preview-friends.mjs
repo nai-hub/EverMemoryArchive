@@ -21,20 +21,20 @@ const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',mode
 const plugin=await import(join(sourcePreview?repo:lib,'vendor/companion/qqbot.mjs'));
 const {companionBilibili}=await import(join(engine,'town-bilibili.mjs'));
 const {hostConnections}=await import(join(engine,'town-connections.mjs'));
-export async function preview({town=false,choose,sceneTools=false}={}) {
+export async function preview({town=false,choose,sceneTools=false,multiworld=false}={}) {
   const {sceneCatalogVersion} = sceneTools ? await import(join(engine,'tool-catalog.mjs')) : {};
   const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
   // The packaged host persists and validates fixture settings in the temp
   // directory. No platform transport or browser adapter is attached.
   const offline=()=>{throw Error('offline preview');};
   const worldInstanceId='seaside-town-1';
-  const host=town && hostConnections({folder:dir,worldInstanceId,plugin,fetchImpl:offline,webSocketFactory:offline});
-  const access=town?{connections:host.connections,companion:{plugin,access:host.access},
+  const host=town && !multiworld && hostConnections({folder:dir,worldInstanceId,plugin,fetchImpl:offline,webSocketFactory:offline});
+  const access=multiworld?{models,cards:characterCards(null,avatar)}:town?{connections:host.connections,companion:{plugin,access:host.access},
     adapters:{bilibili:companionBilibili({folder:dir,worldInstanceId,connections:host.connections,loginSessionFactory:offline,feedBrowser:offline})},authorized:()=>true,models,cards:characterCards(null,avatar)}:{pair:randomUUID()};
   const ui=town?folder:join(import.meta.dirname,'../plugin/workbenches/ema-friends');
   const read=name=>JSON.parse(readFileSync(join(lib,`${name}.json`)));
   let count=0;
-  const api=(town?openTown:openSolo)({projectId:'preview',file:join(dir,town?'town.sqlite':'solo.sqlite'),card:read('atori'),world:read('seaside'),sdk,...access,
+  const options={projectId:'preview',file:join(dir,town?'town.sqlite':'solo.sqlite'),card:read('atori'),world:read('seaside'),sdk,...access,
     ...(sceneTools && {catalogVersion:sceneCatalogVersion}),
     generate:async ({wire,permit})=>{
       if (!permit(Buffer.byteLength(wire))) throw Error('DENIED');
@@ -43,7 +43,9 @@ export async function preview({town=false,choose,sceneTools=false}={}) {
       const itemRef=scene.items.find(i=>i.uses?.includes('read'))?.itemRef;
       const record=choose?choose(sdk,scene,input.tools,input.messages.at(-1)):!town && count++===0?sdk.toolCall({name:'read',arguments:JSON.stringify({itemRef}),toolCallId:'reading'}):sdk.assistantText('收到啦。');
       return {inputUnits:1000,outputUnits:100,value:[record]};
-    }});
+    }};
+  const api=multiworld ? await (await import(join(engine,'universe.mjs'))).openUniverse({folder:dir,projectId:'preview',options})
+    : (town?openTown:openSolo)(options);
   const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml','icon.webp':'image/webp'};
   let origin;
   const server=createServer(async(req,res)=>{
@@ -69,6 +71,9 @@ export async function preview({town=false,choose,sceneTools=false}={}) {
         if (text.length+chunk.length>262144) return finish(413);
         text+=chunk;
       }
+      // Original single-town fixtures still exercise their direct HTTP contract.
+      if (town && !multiworld && req.method==='GET' && req.url==='/api/town/worlds')
+        return finish(200,JSON.stringify({legacy:true,worlds:[{worldInstanceId}]}));
       const {status,body}=await api.handle({path:req.url.slice(4),method:req.method,headers:req.headers,body:text?JSON.parse(text):null});
       return finish(status,JSON.stringify(body));
     } catch {return finish(400);}

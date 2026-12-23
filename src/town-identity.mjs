@@ -181,3 +181,39 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
   }
   return {expireTraining,deferIdle,pushNextAt,models,person,must,train,training,session,save,renameIdentity,configure,budgets,admit:budgets.admit,view};
 }
+
+// This projection is written only by identity. STAGED rows are resumable if
+// the host stops between committing a birth and registering its residence.
+export function townPresence(db,residence,{legacy=false}={}) {
+  db.exec(`CREATE TABLE IF NOT EXISTS town_presence(
+    personaId TEXT PRIMARY KEY REFERENCES town_people(id),soulId TEXT UNIQUE NOT NULL,
+    generation INTEGER NOT NULL,state TEXT NOT NULL,transferId TEXT) STRICT;
+    CREATE TABLE IF NOT EXISTS town_pause(singleton INTEGER PRIMARY KEY CHECK(singleton=1),at INTEGER NOT NULL) STRICT;`);
+  function stage(id,soulId=randomUUID()) {
+    db.prepare("INSERT INTO town_presence VALUES(?,?,1,'STAGED',NULL)").run(id,soulId);
+  }
+  for (const {id} of db.prepare('SELECT id FROM town_people WHERE id NOT IN (SELECT personaId FROM town_presence)').all()) {
+    requireThat(legacy,'NEEDS_ATTENTION');
+    stage(id,`legacy:${id}`);
+  }
+  function sync() {
+    for (const row of db.prepare('SELECT * FROM town_presence').all()) {
+      requireThat(['STAGED','PRESENT'].includes(row.state) && residence.claim(row),'NEEDS_ATTENTION');
+      if (row.state==='STAGED') db.prepare("UPDATE town_presence SET state='PRESENT' WHERE personaId=?").run(row.personaId);
+    }
+  }
+  function present(id) {
+    const row=db.prepare("SELECT * FROM town_presence WHERE personaId=? AND state='PRESENT'").get(id);
+    return !!row && residence.current(row);
+  }
+  function pause(at) {
+    if (at!==null) db.prepare('INSERT OR IGNORE INTO town_pause VALUES(1,?)').run(at);
+    else {
+      const prior=db.prepare('SELECT at FROM town_pause').get();
+      if (!prior) return;
+      db.prepare('UPDATE town_people SET nextAt=?+max(0,nextAt-?)').run(residence.resumedAt(),prior.at);
+      db.exec('DELETE FROM town_pause');
+    }
+  }
+  return {stage,sync,present,pause};
+}

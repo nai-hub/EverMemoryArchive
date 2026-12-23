@@ -26,6 +26,7 @@ if (!process.argv[2]) {
   }
   assert.ok(existsSync(seed),'Required 0.5.6 seed missing: 8O5aQI');
   assert.ok(existsSync(previous),'Required 0.6.6 predecessor missing: F83Wpx');
+  rehearse('legacy-069');
   rehearse('isolated');
   rehearse('online-060');
   rehearse('solo-ok');
@@ -33,7 +34,7 @@ if (!process.argv[2]) {
 } else {
   const soloProbe=['solo-ok','solo-drift'].includes(process.argv[2]);
   const online=process.argv[2]==='online-060'||soloProbe;
-  assert.ok(online || process.argv[2]==='isolated');
+  assert.ok(online || ['isolated','legacy-069'].includes(process.argv[2]));
   assert.match(process.cwd(),/\/ema-rehearsal-[a-zA-Z0-9]{6}$/);
   assert.equal(process.env.HOME,process.cwd());assert.equal(process.env.PENGUIN_HOME,resolve('host'));
   assert.equal(process.env.PENGUIN_MACHINE_HOME,resolve('machine'));
@@ -117,8 +118,13 @@ output = 0.28
     }
     assertWriterHeld();
   }
+  async function scopeHeaders() {
+    if (!api.pulse) return {};
+    const scope=(await api.handle({method:'GET',path:'/town/worlds'})).body?.worlds?.[0];
+    return scope?{'x-ema-world':scope.worldInstanceId,'x-ema-generation':String(scope.runGeneration),'x-ema-scope':scope.scope}:{};
+  }
   async function state() {
-    const res=await api.handle({path:'/town/state',method:'GET'});
+    const res=await api.handle({path:'/town/state',method:'GET',headers:await scopeHeaders()});
     assert.equal(res.status,200);return res.body;
   }
   // Compare the fields retained in observation mode and the entire usage history.
@@ -527,7 +533,7 @@ output = 0.28
     console.log('0.6.9 online --perception · ema-tools/7 → ema-tools/8 · perception Layer 2 & dialogue protection · idempotent reopen');
   }
   async function post(op,version,fields) {
-    const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json'},
+    const res=await api.handle({method:'POST',path:'/town/'+op,headers:{'content-type':'application/json',...await scopeHeaders()},
       body:{requestId:randomUUID(),version,...fields}});
     assert.equal(res.status,200);return res.body;
   }
@@ -604,7 +610,8 @@ output = 0.28
     }
     console.log('062 two solo intentions → 0.6.9 staged online ·',drift?'private drift: original grants preserved':'approved once','· reopen · no extra attempts');
   }
-  if (soloProbe) await soloCase(process.argv[2]==='solo-drift');
+  if (process.argv[2]==='legacy-069') await upgradeLegacy069({repo,bundle,folder,projectId,sdk,acquireWriter,DatabaseSync});
+  else if (soloProbe) await soloCase(process.argv[2]==='solo-drift');
   else   try {
     if (online || legacy) {
       const plugin=sdk.readLibraryPackage(online?seed:solo);
@@ -625,6 +632,11 @@ output = 0.28
       api=await (await currentService()).service(host);
     }
     assertWriterHeld();
+    if (!online) {
+      assert.deepEqual((await state()).worlds,[]);
+      await post('world/create','1.0.0',{presetId:'preset.seaside'});
+      assert.equal(existsSync(join(folder,'town.sqlite')),false);
+    }
     const initial=await state();assert.deepEqual(initial.people,[]);
     const created=await post('create',initial.version,{id:'sea',name:'小海',address:'朋友',profile:'海边读书',training:'',avatar:''});
     const settings={thinking:created.people[0].settings.thinking,sharing:false,...defaults};
@@ -691,7 +703,27 @@ output = 0.28
         assert.equal((await run()).from,'0.2.0');
         await run({apply:true});
       } else await withMaintenance(folder,()=>{});
-      verifyNewBackups(1,before.version);
+      const {verifyUniverse,recoverUniverse}=await import('../src/town-archive.mjs');
+      const batches=readdirSync(join(folder,'universe-backups','backups'));
+      assert.ok(batches.length);
+      for (const name of batches) {
+        const batch=verifyUniverse({folder,projectId,name});assert.equal(batch.status,'verified');
+        assert.equal(batch.members.length,1);
+        const [m]=batch.members;
+        const restored=recoverTown({...m,projectId,folder:join(folder,'worlds',m.worldInstanceId)});
+        assert.equal(restored.version,before.version);assert.equal(restored.counts.town_people,1);assert.equal(restored.counts.gate_attempt,0);
+        verified.add(name);
+      }
+      const spec={folder,projectId,name:batches.at(-1),target:resolve('isolated-universe')};
+      assert.equal(recoverUniverse(spec).status,'ready');
+      assert.equal(existsSync(spec.target),false);
+      const copy=recoverUniverse({...spec,apply:true});
+      assert.equal(copy.dispatch,'blocked');
+      for (const path of ['universe.sqlite',join('worlds',copy.members[0].worldInstanceId,'town.sqlite')]) {
+        const db=new DatabaseSync(join(spec.target,path),{readOnly:true});
+        try {assert.equal(db.prepare('SELECT recovery_generation n FROM ema_store').get().n,2);} finally {db.close();}
+      }
+      console.log('M2 verified batch preview and isolated restore, dispatch blocked');
       api=await (await currentService()).service(host);
     }
     assert.equal((await run()).action,'verify');
@@ -799,4 +831,66 @@ async function rehearseHold(sdk,target) {
       [['base','settled',0.001789],['leisure','unknown',amount]]);
   } finally {await town.close();}
   console.log('0.5.0 → 0.6.5 · hold.sqlite · $1.588224 unchanged · independent chat settled · two simulated attempts, no replay');
+}
+
+// Exercise the shipped 0.6.9 writer on synthetic data, then load the candidate
+// from its actual package twice. No credentials or external services involved.
+async function upgradeLegacy069({repo,bundle,folder,projectId,sdk,acquireWriter,DatabaseSync}) {
+  const old=join(repo,'dist/ema-friends-v13Kly/package/workbenches/ema-friends/lib-v069');
+  const {openTown}=await import(join(old,'engine/town.mjs'));
+  const {openUniverse}=await import(join(bundle,'workbenches/ema-friends/lib-v069/engine/universe.mjs'));
+  const card=(await import(join(old,'atori.json'),{with:{type:'json'}})).default;
+  const world=(await import(join(old,'seaside.json'),{with:{type:'json'}})).default;
+  const file=join(folder,'town.sqlite'),clock=()=>Date.UTC(2026,10,7);
+  const headers={'content-type':'application/json'};
+  let calls=0;
+  const options={sdk,card,world,async generate({permit,wire}) {
+    assert.ok(permit(Buffer.byteLength(wire)));
+    if (++calls===2) throw Error('simulated loss after handoff');
+    return {inputUnits:1000,outputUnits:12,value:[sdk.assistantText('收到')]};
+  }};
+  const unlock=acquireWriter(folder);
+  try {
+    const town=openTown({...options,file,projectId,automatic:false,clock,authorized:()=>true});
+    try {
+      let version=0;
+      const send=async(op,fields)=>{
+        const response=await town.handle({method:'POST',path:'/town/'+op,headers,body:{version,requestId:randomUUID(),...fields}});
+        assert.equal(response.status,200);version=response.body.version;return response.body;
+      };
+      const birth=await send('create',{id:'sea',name:'海',profile:'爱看书',address:'朋友',training:'',avatar:''});
+      for (const text of ['你好','在读什么？']) {
+        version=(await town.handle({method:'GET',path:'/town/state'})).body.version;
+        await send('message',{room:birth.people[0].session,text,mention:null});await town.pulse(false);
+      }
+    } finally {await town.close();}
+  } finally {unlock();}
+  const snapshot=()=>{
+    const db=new DatabaseSync(file,{readOnly:true});
+    try {return Object.fromEntries(['people','town_people','town_sessions','town_messages','gate_attempt','town_budget_shared',
+      'town_model_preferences','town_channel_links','world_actors','cognition_history','persona_cognitions','relationship_evidence']
+      .map(table=>[table,db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]));} finally {db.close();}
+  };
+  const original=snapshot();assert.equal(calls,2);
+  const [settled,unknown]=original.gate_attempt;
+  assert.equal(settled.state,'settled');assert.equal(unknown.state,'unknown');
+  let identity;
+  for (let i=0;i<2;i++) {
+    const host=await openUniverse({folder,projectId,automatic:false,clock,options});
+    try {
+      const {body}=await host.handle({method:'GET',path:'/town/worlds'});
+      assert.equal(body.worlds.length,1);assert.equal(body.worlds[0].worldInstanceId,'seaside-town-1');
+      assert.equal(body.budget.ledgerIssue,undefined);assert.equal(body.attention,0);
+      assert.equal(body.budget.spent,settled.actual/1e6);assert.equal(body.budget.pending,unknown.worst/1e6);
+      assert.equal(body.budget.review,false);assert.equal(body.budget.dayCap,null);
+      const db=new DatabaseSync(join(folder,'universe.sqlite'),{readOnly:true});
+      try {
+        const rows=db.prepare('SELECT * FROM soul_world_bindings').all();
+        assert.equal(rows.length,1);identity??=rows;assert.deepEqual(rows,identity);
+        assert.equal(db.prepare('SELECT count(*) n FROM universe_attempts').get().n,2);
+      } finally {db.close();}
+    } finally {await host.close();}
+    assert.deepEqual(snapshot(),original);assert.equal(calls,2);
+  }
+  console.log('0.6.9 → M2 · root and same soul retained twice · 1 settled + 1 unknown · zero replays');
 }

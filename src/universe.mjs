@@ -1,0 +1,369 @@
+// I11 installation manager. Only this host resolves a world ID to a path.
+import {randomUUID} from 'node:crypto';
+import {readdirSync} from 'node:fs';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {openStore} from './store.mjs';
+import {acquireWriter,archiveLayout,databaseExists,exists,privateDir,privateFile} from './town-maintenance.mjs';
+import {digest} from './runtime.mjs';
+import {applicationBudget,checkLedger} from './gate.mjs';
+import {openTown} from './town.mjs';
+import {exact,requireThat} from './town-identity.mjs';
+import {SEASIDE_INSTANCE as legacy,SEASIDE_PACK as seaside,validateWorldPack} from './world-pack.mjs';
+
+const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
+const running=mode=>mode==='normal'||mode==='eco';
+const reply=(body,status=200)=>({status,body});
+const errorStatus={INVALID_ARGUMENT:400,INVALID_WORLD_PACK:400,FORBIDDEN:403,NOT_FOUND:404,
+  STALE_VERSION:409,CONFLICT:409,PAUSED:409,NEEDS_ATTENTION:503};
+const schema=`CREATE TABLE IF NOT EXISTS world_registry(
+  worldInstanceId TEXT PRIMARY KEY,packId TEXT NOT NULL,packVersion TEXT NOT NULL,name TEXT NOT NULL,
+  databaseId TEXT UNIQUE,mode TEXT NOT NULL,revision INTEGER NOT NULL,runGeneration INTEGER NOT NULL,
+  lifecycle TEXT NOT NULL,anchorTick INTEGER NOT NULL,anchorMs INTEGER NOT NULL,draft TEXT, residents INTEGER NOT NULL DEFAULT 0) STRICT;
+  CREATE TABLE IF NOT EXISTS soul_registry(soulId TEXT PRIMARY KEY,birthWorldId TEXT NOT NULL,createdAt INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS soul_world_bindings(soulId TEXT NOT NULL REFERENCES soul_registry,worldInstanceId TEXT NOT NULL REFERENCES world_registry,
+    personaId TEXT NOT NULL,PRIMARY KEY(soulId,worldInstanceId),UNIQUE(worldInstanceId,personaId)) STRICT;
+  CREATE TABLE IF NOT EXISTS soul_residency(soulId TEXT PRIMARY KEY REFERENCES soul_registry,worldInstanceId TEXT NOT NULL REFERENCES world_registry,
+    generation INTEGER NOT NULL,state TEXT NOT NULL,transferId TEXT) STRICT;
+  CREATE TABLE IF NOT EXISTS universe_commands(requestId TEXT PRIMARY KEY,commandDigest TEXT NOT NULL,result TEXT NOT NULL) STRICT;`;
+
+function inspectWorld(file,id,projectId,expected,{creating=false,verify}={}) {
+  requireThat(databaseExists(file),'NEEDS_ATTENTION');
+  const db=new DatabaseSync(file,{readOnly:true});
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
+    const row=db.prepare('SELECT * FROM ema_store WHERE singleton=1').get();
+    requireThat(row?.project_id===projectId && row.world_instance_id===id && row.recovery_generation===1 &&
+      (!expected || row.database_id===expected),'NEEDS_ATTENTION');
+    // A crash may leave just the scoped store header before town's first
+    // transaction. Only a pending creation can resume from that exact state.
+    if (creating && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name!='ema_store'").get()) return;
+    const tick=db.prepare('SELECT tick FROM world_clock').get().tick;
+    verify?.(db,id);
+    return {databaseId:row.database_id,tick};
+  } finally {db.close();}
+}
+function validateDesign(body) {
+  const pack=validateWorldPack(body.worldPack);
+  requireThat(pack!==seaside,'INVALID_WORLD_PACK');
+  const warnings=[],info=[];
+  const warn=(path,message,hint,requiresConfirmation=true)=>warnings.push({path,message,hint,requiresConfirmation});
+  const defs=new Map(pack.catalog.defs.map(d=>[d.defId,d]));
+  const placed=[...pack.catalog.systemFixtures,...pack.entities??[]];
+  const fixtures=placed.map(e=>defs.get(e.defId)).filter(d=>d.template);
+  const available=new Set(),tags=new Set();
+  function add(id) {
+    const d=defs.get(id);
+    if (available.has(id) || !['material','consumable','item'].includes(d.kind)) return false;
+    available.add(id);
+    for (const tag of d.tags) tags.add(tag);
+    return true;
+  }
+  for (const item of placed) add(item.defId);
+  if (pack.environment.enabled) for (const item of pack.ecology.spawnPool) if (item.limit!==0) add(item.defId);
+  const station=r=>fixtures.some(d=>r.applianceTemplates.includes(d.template) && d.affordances.includes(r.affordance));
+  const recipes=pack.recipes.filter(station);
+  // This is a source hint. Quantity, future ecology and the actual operation
+  // are still resolved by the world at the time of use.
+  let changed;
+  do {
+    changed=false;
+    for (const r of recipes) if (r.requiredTags.every(tag=>tags.has(tag)) && add(r.outputDefId)) changed=true;
+  } while (changed);
+  if (pack.environment.cycleMode==='perpetual_night' && !placed.some(e=>defs.get(e.defId).template==='lamp' && e.lit!==false))
+    warn('environment.cycleMode','永夜世界没有点亮的灯','请在物品与设施中摆放一盏灯');
+  if (![...available].some(id=>defs.get(id).consumable?.kind==='water'))
+    warn('entities','没有饮水来源','请在物品与设施中摆放饮水');
+  if (!fixtures.some(d=>['bed','chair','sofa'].includes(d.template)))
+    warn('entities','没有休息设施','请在物品与设施中摆放床');
+  for (const [i,r] of pack.recipes.entries()) {
+    if (!station(r)) warn(`recipes[${i}]`,`${r.name} 缺少工位`,'请摆放对应设施',false);
+    else if (!r.requiredTags.every(tag=>tags.has(tag))) warn(`recipes[${i}]`,`${r.name} 缺少材料来源`,'请核对材料标签和初始摆放',false);
+  }
+  info.push({path:'places[0]',message:`出生点为${pack.places[0].name}，共 ${pack.places.length} 个可达地点`});
+  return {pack,warnings,info,summary:digest(pack)};
+}
+
+export async function openUniverse({folder,projectId,clock=Date.now,automatic=true,options={},createTown=openTown,
+  rootLocked=false,legacyEnforced=options.budgetMode==='enforced'?true:'configured',authorized=()=>true}) {
+  const unlock=rootLocked?()=>{}:acquireWriter(folder);
+  const file=join(folder,'universe.sqlite'),rootFile=join(folder,'town.sqlite'),worlds=join(folder,'worlds');
+  const handles=new Map(),issues=new Set(),scopes=new Map(),inflight=new Set();
+  let store,budget,timer,ready=false,ledgerIssue,closing=false,stop,cursor=0,management=Promise.resolve();
+  const get=(sql,...args)=>store.db.prepare(sql).get(...args);
+  const all=(sql,...args)=>store.db.prepare(sql).all(...args);
+  const write=(sql,...args)=>store.db.prepare(sql).run(...args);
+  const rows=()=>all('SELECT * FROM world_registry ORDER BY rowid');
+  const lookup=id=>get('SELECT * FROM world_registry WHERE worldInstanceId=?',id);
+  const scope=id=>{
+    if (!scopes.has(id)) scopes.set(id,randomUUID());
+    return scopes.get(id);
+  };
+  const now=()=>store.now();
+  // Keep healthy worlds usable, but never admit an attempt against a
+  // partial ledger. Only a new verified boot may lift this restriction.
+  function verify(local,id) {
+    try {checkLedger(local,store.db,id);}
+    catch {ledgerIssue='INCOMPLETE_LEDGER';}
+  }
+  function appBudget() {
+    const snapshot=budget.view();
+    return ledgerIssue?{...snapshot,ledgerIssue,denied:true,remaining:0}:snapshot;
+  }
+  function schedule() {
+    if (ready && !closing && automatic && handles.size && !timer) timer=setInterval(pulse,5000).unref();
+  }
+  function insert(id,pack,record) {
+    const ms=now();
+    write(`INSERT INTO world_registry(worldInstanceId,packId,packVersion,name,databaseId,mode,revision,runGeneration,lifecycle,anchorTick,anchorMs,draft)
+      VALUES(?,?,?,?,?,'normal',1,0,?,?,?,?)`,id,pack.id,pack.version,pack.meta.name,record?.databaseId??null,
+      record?'READY':'CREATING',record?.tick??Math.floor(ms/1000),ms,record||pack===seaside?null:JSON.stringify(pack));
+  }
+  function residence(id) {
+    const current=({personaId,soulId,generation})=>!!get(`SELECT 1 FROM soul_residency r JOIN soul_world_bindings b USING(soulId,worldInstanceId)
+      WHERE r.soulId=? AND r.worldInstanceId=? AND b.personaId=? AND r.generation=? AND r.state='RESIDENT'`,soulId,id,personaId,generation);
+    function claim(row) {
+      return store.tx(()=>{
+        const {personaId,soulId,generation}=row;
+        if (!get('SELECT 1 FROM soul_registry WHERE soulId=?',soulId)) {
+          requireThat(row.state==='STAGED' && generation===1,'NEEDS_ATTENTION');
+          write('INSERT INTO soul_registry VALUES(?,?,?)',soulId,id,now());
+          write('INSERT INTO soul_world_bindings VALUES(?,?,?)',soulId,id,personaId);
+          write("INSERT INTO soul_residency VALUES(?,?,1,'RESIDENT',NULL)",soulId,id);
+        }
+        return current(row);
+      });
+    }
+    const subject=who=>get('SELECT soulId FROM soul_world_bindings WHERE worldInstanceId=? AND personaId=?',id,who)?.soulId;
+    return {current,claim,subject};
+  }
+  async function start(row,unarchive) {
+    const id=row.worldInstanceId,old=id===legacy,fresh=row.lifecycle==='CREATING';
+    requireThat(old || uuid(id),'NEEDS_ATTENTION');
+    const dir=old?folder:join(worlds,id),path=join(dir,'town.sqlite');
+    if (!old) {privateDir(worlds,fresh);privateDir(dir,fresh);}
+    requireThat(fresh || !!row.databaseId,'NEEDS_ATTENTION');
+    const release=old?()=>{}:acquireWriter(dir);
+    let api;
+    try {
+      if (databaseExists(path) || !fresh) inspectWorld(path,id,projectId,row.databaseId,{creating:fresh});
+      const h={id,row,release,busy:false,lastEco:0,requests:new Set()};
+      const live=()=>ready && !closing && !h.busy && handles.get(id)===h && running(h.row.mode);
+      const binding=residence(id);
+      const gate=budget.forWorld(id,binding.subject,c=>!ledgerIssue && live() && c.worldInstanceId===id);
+      const wake=()=>{if (automatic) setImmediate(()=>{if (live()) h.api.pulse(false);});};
+      const universe={...binding,now,gate,wake,running:live,enforced:old && legacyEnforced,
+        pausedAt:()=>running(h.row.mode)?null:h.row.anchorMs,resumedAt:()=>h.row.anchorMs};
+      const worldClock=()=>Math.max(api?.tick()??0,h.row.anchorTick+(running(h.row.mode)?Math.floor(Math.max(0,now()-h.row.anchorMs)/1000):0));
+      api=await createTown({...options,projectId,worldInstanceId:id,file:path,clock,worldClock,universe,automatic:false,
+        budgetMode:'observe',world:old?options.world:undefined,worldPack:fresh?(row.draft?JSON.parse(row.draft):seaside):undefined,
+        authorized:()=>{try {privateDir(folder);privateDir(dir);privateFile(path);return !closing && authorized()===true;} catch {return false;}}},dir,old);
+      requireThat(!row.databaseId || api.databaseId===row.databaseId,'NEEDS_ATTENTION');
+      // Check after local recovery and legacy import, under both writer locks.
+      inspectWorld(path,id,projectId,api.databaseId,{verify});
+      if (unarchive) store.tx(unarchive);
+      else store.tx(()=>write(`UPDATE world_registry SET databaseId=?,lifecycle='READY',draft=NULL,runGeneration=runGeneration+1 WHERE worldInstanceId=?`,api.databaseId,id));
+      h.row=lookup(id);h.api=api;handles.set(id,h);issues.delete(id);
+      schedule();
+    } catch(e) {try {await api?.close();} finally {release();}throw e;}
+  }
+  async function detach(h) {
+    handles.delete(h.id);
+    try {await Promise.allSettled([...h.requests]);await h.api.close();} finally {h.release();}
+  }
+  function describe(row) {
+    const {worldInstanceId:id,name,packId,mode,revision,runGeneration}=row,h=handles.get(id);
+    return {worldInstanceId:id,name,packId,mode,revision,runGeneration,scope:scope(id),
+      tick:h?.api.tick()??row.anchorTick,residents:h?.api.residents()??row.residents,
+      ...(issues.has(id) && {issue:'NEEDS_ATTENTION'})};
+  }
+  function list() {
+    return {worlds:rows().filter(r=>r.lifecycle==='READY').map(describe),attention:issues.size,
+      presets:[{id:seaside.id,version:seaside.version,...seaside.meta}],budget:appBudget()};
+  }
+  function checkScope(row,b) {
+    requireThat(row && b.scope===scope(row.worldInstanceId) && b.runGeneration===row.runGeneration,'STALE_VERSION');
+  }
+  async function mode(b,save) {
+    requireThat(exact(b,['worldInstanceId','mode','revision','runGeneration','requestId','scope']) &&
+      ['normal','eco','paused','archived'].includes(b.mode));
+    const id=b.worldInstanceId,row=lookup(id);checkScope(row,b);
+    requireThat(row.revision===b.revision && !issues.has(id),'STALE_VERSION');
+    const h=handles.get(id);
+    const result={worldInstanceId:id,mode:b.mode};
+    // The mode and its command receipt commit together. The world projection
+    // is replayable from this anchor, including after an interrupted resume.
+    function commit() {
+      requireThat(!closing && authorized()===true,'FORBIDDEN');
+      requireThat(write(`UPDATE world_registry SET mode=?,revision=revision+1,runGeneration=runGeneration+1,
+        anchorTick=?,anchorMs=?,residents=? WHERE worldInstanceId=? AND revision=? AND runGeneration=?`,
+        b.mode,row.anchorTick,row.anchorMs,row.residents,id,b.revision,b.runGeneration).changes===1,'STALE_VERSION');
+      save(result);
+    }
+    if (row.mode==='archived') {
+      requireThat(b.mode==='paused','PAUSED');
+      await start({...row,mode:'paused'},commit);
+      return result;
+    }
+    requireThat(h && !h.busy,'CONFLICT');
+    h.busy=true;
+    try {
+      await Promise.allSettled([...h.requests]);await h.api.idle();
+      if (running(row.mode)) h.api.physical();
+      if (running(row.mode) || running(b.mode)) row.anchorMs=now();
+      row.anchorTick=h.api.tick();row.residents=h.api.residents();
+      store.tx(commit);
+      try {
+        h.row=lookup(id);
+        h.api.pause(running(b.mode)?null:row.anchorMs);
+        if (b.mode==='archived') await detach(h);
+      } catch(error) {
+        // Keep dispatch closed until the committed command can be replayed.
+        issues.add(id);
+        if (handles.has(id)) await detach(h);
+        throw error;
+      }
+      return result;
+    } finally {h.busy=false;}
+  }
+  async function manage(op,b) {
+    requireThat(!closing && authorized()===true,'FORBIDDEN');
+    requireThat(b && uuid(b.requestId));
+    if (op==='app/budget') requireThat(!ledgerIssue,'NEEDS_ATTENTION');
+    const key=digest([op,b]);
+    const prior=get('SELECT * FROM universe_commands WHERE requestId=?',b.requestId);
+    const save=result=>{write('INSERT INTO universe_commands VALUES(?,?,?)',b.requestId,key,JSON.stringify(result));return result;};
+    if (prior) {
+      requireThat(prior.commandDigest===key,'CONFLICT');
+      const result=JSON.parse(prior.result);
+      const id=result.worldInstanceId;
+      if (op==='world/create' && lookup(id)?.lifecycle==='CREATING') await start(lookup(id));
+      if (op==='world/mode' && issues.has(id) && !handles.has(id) && lookup(id)?.mode!=='archived') await start(lookup(id));
+      return result;
+    }
+    if (op==='app/budget') {
+      requireThat(exact(b,['requestId','version','dayCap']) || exact(b,['requestId','version','dayCap','confirm']));
+      return store.tx(()=>save(budget.configure(b)));
+    }
+    if (op==='world/mode') return mode(b,save);
+    let pack;
+    if (exact(b,['requestId','presetId','version'])) {
+      requireThat(b.presetId===seaside.id && b.version===seaside.version,'STALE_VERSION');pack=seaside;
+    } else {
+      requireThat(exact(b,['requestId','worldPack','summary','confirmed']));
+      const design=validateDesign(b);
+      requireThat(design.summary===b.summary && typeof b.confirmed==='boolean' && (!design.warnings.some(w=>w.requiresConfirmation) || b.confirmed));pack=design.pack;
+    }
+    const id=randomUUID();
+    const result=store.tx(()=>{insert(id,pack);return save({worldInstanceId:id});});
+    try {await start(lookup(id));} catch(e) {issues.add(id);throw e;}
+    return result;
+  }
+  async function dispatch(req) {
+    const {method,path,headers={},body:b,query={}}=req;
+    try {
+      requireThat(!closing && authorized()===true && !Object.keys(query).length &&
+        [undefined,'none','same-origin'].includes(headers['sec-fetch-site']),'FORBIDDEN');
+      try {privateDir(folder);privateFile(file);} catch {throw Error('FORBIDDEN');}
+      if (method==='POST') requireThat(/^application\/json(?:\s*;|$)/i.test(headers['content-type']),'FORBIDDEN');
+      requireThat(typeof path==='string' && path.startsWith('/town/'),'NOT_FOUND');
+      const op=path.slice(6);
+      requireThat((options.viewer??'owner')==='owner','FORBIDDEN');
+      if (method==='GET' && op==='worlds') return reply(list());
+      if (method==='GET' && op==='app/budget') return reply(appBudget());
+      if (method==='POST' && op==='world-pack/validate') {
+        try {const {summary,warnings,info}=validateDesign(b);return reply({summary,warnings,errors:[],info});}
+        catch {return reply({errors:[{path:'worldPack',message:'请检查地点连通、区域、物品与环境设置'}],warnings:[],info:[]});}
+      }
+      if (method==='POST' && ['world/create','world/mode','app/budget'].includes(op)) {
+        const task=management.then(()=>manage(op,b));management=task.catch(()=>{});
+        return reply(await task);
+      }
+      if (op==='budget') return reply({error:'NOT_FOUND'},404);
+      const id=headers['x-ema-world']??(method==='GET' && op==='state'?legacy:null);
+      if (!headers['x-ema-world'] && method==='GET' && op==='state' && !lookup(legacy)) return reply(list());
+      const h=handles.get(id);
+      requireThat(h && !h.busy,'STALE_VERSION');
+      if (headers['x-ema-world'] || method!=='GET') checkScope(h.row,{scope:headers['x-ema-scope'],runGeneration:Number(headers['x-ema-generation'])});
+      requireThat(running(h.row.mode) || (method==='GET' && op==='state'),'PAUSED');
+      const request=h.api.handle(req);h.requests.add(request);
+      try {
+        const response=await request;
+        if (response.status===200 && response.body?.recoveryScope) response.body.appBudget=appBudget();
+        if (response.status===200 && ['message','channel'].includes(op) && automatic)
+          setImmediate(()=>{if (!closing && handles.get(id)===h && !h.busy && running(h.row.mode)) h.api.pulse(false);});
+        return response;
+      } finally {h.requests.delete(request);}
+    } catch(e) {
+      const code=Object.hasOwn(errorStatus,e.message)?e.message:'NEEDS_ATTENTION';
+      return reply({error:code},errorStatus[code]);
+    }
+  }
+  function handle(req) {
+    const task=dispatch(req);inflight.add(task);
+    return task.finally(()=>inflight.delete(task));
+  }
+  function pulse() {
+    if (!ready || closing) return;
+    const batch=[...handles.values()].filter(h=>!h.busy && running(h.row.mode));
+    const offset=cursor++%Math.max(1,batch.length);
+    return Promise.allSettled([...batch.slice(offset),...batch.slice(0,offset)].map(h=>{
+      const t=now(),autonomy=h.row.mode==='normal'||t>=h.lastEco+60000;
+      if (autonomy) h.lastEco=t;
+      return h.api.pulse(autonomy);
+    }));
+  }
+  function close() {
+    closing=true;clearInterval(timer);
+    return stop??=(async()=>{
+      try {
+        await Promise.allSettled([...inflight]);
+        const results=await Promise.allSettled([...handles.values()].map(detach));
+        for (const result of results) if (result.status==='rejected') throw result.reason;
+      } finally {try {store?.close();} finally {unlock();}}
+    })();
+  }
+  try {
+    privateDir(folder);
+    let layout;
+    try {layout=archiveLayout(folder);} catch {throw Error('NEEDS_ATTENTION');}
+    if (exists(worlds)) {
+      privateDir(worlds);
+      requireThat(exists(file) || !readdirSync(worlds).length,'NEEDS_ATTENTION');
+    }
+    const original=layout==='legacy' && inspectWorld(rootFile,legacy,projectId);
+    store=openStore({file,worldInstanceId:'ema-universe-v1',projectId,clock});
+    store.tx(()=>{
+      const initialized=get("SELECT 1 FROM sqlite_schema WHERE name='world_registry'");
+      store.db.exec(schema);
+      if (exists(rootFile) && !lookup(legacy)) {
+        requireThat(!initialized,'NEEDS_ATTENTION');
+        insert(legacy,seaside,original || inspectWorld(rootFile,legacy,projectId));
+      }
+    });
+    budget=applicationBudget(store);
+    verify(store.db,null);
+    if (get(`SELECT 1 FROM universe_attempts a LEFT JOIN world_registry w USING(worldInstanceId)
+      WHERE a.worldInstanceId IS NOT NULL AND w.worldInstanceId IS NULL LIMIT 1`)) ledgerIssue='INCOMPLETE_LEDGER';
+    if (exists(worlds)) for (const name of readdirSync(worlds)) requireThat(uuid(name) && lookup(name),'NEEDS_ATTENTION');
+    for (const row of rows()) {
+      try {
+        if (row.mode!=='archived') await start(row);
+        else {
+          const id=row.worldInstanceId,dir=id===legacy?folder:join(worlds,id);
+          privateDir(dir);
+          const release=id===legacy?()=>{}:acquireWriter(dir);
+          try {inspectWorld(join(dir,'town.sqlite'),id,projectId,row.databaseId,{verify});}
+          finally {release();}
+        }
+      } catch(e) {
+        if (row.worldInstanceId===legacy && layout==='legacy') throw e;
+        if (row.lifecycle==='READY') ledgerIssue='INCOMPLETE_LEDGER';
+        issues.add(row.worldInstanceId);
+      }
+    }
+
+    ready=true;schedule();
+    return {handle,pulse,close};
+  } catch(e) {await close();throw e;}
+}

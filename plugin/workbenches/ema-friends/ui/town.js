@@ -191,7 +191,12 @@ function failure(error) {
 }
 
 // I11: this tab keeps only an expiring lookup key, never a replayable command.
-const recoveryKey = 'ema.town.world-receipt.v1';
+const worldHeaders = new WeakMap();
+const pendingInTab = new Set();
+function receiptKey(signal) {
+  const id = worldHeaders.get(signal)?.['x-ema-world'];
+  return 'ema.town.world-receipt.v1' + (id ? '.' + id : '');
+}
 const recoveryTTL = 24 * 60 * 60 * 1000;
 const hex64 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 function currentRecovery(pending, state) {
@@ -199,39 +204,48 @@ function currentRecovery(pending, state) {
   return hex64(pending.scope) && pending.scope === state.recoveryScope && pending.version <= state.version &&
     Number.isSafeInteger(pending.timestamp) && age >= 0 && age < recoveryTTL;
 }
-function removeRecovery() {
-  try { sessionStorage.removeItem(recoveryKey); } catch { /* Storage may be disabled. */ }
+function removeRecovery(signal) {
+  const key = receiptKey(signal);
+  pendingInTab.delete(key);
+  try { sessionStorage.removeItem(key); } catch { /* Storage may be disabled. */ }
 }
-function restoreRecovery(state) {
+function restoreRecovery(state, signal) {
   try {
-    const raw = sessionStorage.getItem(recoveryKey);
+    const key = receiptKey(signal);
+    const raw = sessionStorage.getItem(key);
     if (raw === null) return;
     // A newly opened tab may inherit a copy of its opener's sessionStorage.
     const navigation = performance.getEntriesByType('navigation')[0]?.type;
-    if (raw.length <= 512 && ['reload','back_forward'].includes(navigation)) {
+    if (raw.length <= 512 && (pendingInTab.has(key) || ['reload','back_forward'].includes(navigation))) {
       const saved = JSON.parse(raw);
       if (saved && Object.keys(saved).length === 6 && ['build','restock','book','connect','place-sight','bulletin','remove-entity'].includes(saved.kind) &&
           typeof saved.requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved.requestId) &&
           hex64(saved.digest) && Number.isSafeInteger(saved.version) && saved.version >= 0 && currentRecovery(saved,state)) return saved;
     }
   } catch { /* Corrupt or inaccessible data must never start a lookup. */ }
-  removeRecovery();
+  removeRecovery(signal);
 }
-function saveRecovery(kind, {requestId,version}, digest, scope) {
+function saveRecovery(kind, {requestId,version}, digest, scope, signal) {
   const pending = {kind,requestId,digest,version,timestamp:Date.now(),scope};
   const raw = JSON.stringify(pending);
   try {
-    sessionStorage.setItem(recoveryKey,raw);
-    if (sessionStorage.getItem(recoveryKey) === raw) return pending;
+    const key = receiptKey(signal);
+    sessionStorage.setItem(key,raw);
+    if (sessionStorage.getItem(key) === raw) {
+      pendingInTab.add(key);
+      return pending;
+    }
   } catch { /* Fail before dispatch if this tab cannot retain the key. */ }
-  removeRecovery();
+  removeRecovery(signal);
 }
 
 let lifetime;
+
 function leave() {
   lifetime?.abort();
   lifetime = undefined;
   $('app').replaceChildren();
+  for (const key of ['view','hasRoom','threadOpen']) delete $('app').dataset[key];
   $('app').inert = false;
   show('loading', false);
   $('access-dialog').close();
@@ -244,14 +258,14 @@ function showAccessError(message) {
 }
 async function request(signal, path, body) {
   const response = await fetch(`../api/town/${path}`, {
-    method:body ? 'POST' : 'GET', headers:body ? {'content-type':'application/json'} : undefined,
+    method:body ? 'POST' : 'GET', headers:{...(body ? {'content-type':'application/json'} : {}), ...worldHeaders.get(signal)},
     body:body && JSON.stringify(body), cache:'no-store', redirect:'error', credentials:'same-origin',
     signal:AbortSignal.any([signal, AbortSignal.timeout(path === 'message' ? 90000 : 20000)]),
   });
   signal.throwIfAborted();
   const status = response.status;
   if (status === 401 || (status === 403 && path !== 'growth-edit')) {
-    removeRecovery();
+    if (worldHeaders.has(signal)) removeRecovery(signal);
     showAccessError(status === 401
       ? '请回到 Penguin 登录，完成后再重试。'
       : '当前账号没有访问小镇的权限，请在 Penguin 确认权限后重试。');
@@ -265,31 +279,386 @@ async function request(signal, path, body) {
   }
   return data;
 }
-async function enter() {
+const modeName={normal:'正常',eco:'节能',paused:'暂停',archived:'已封存'};
+const incompleteLedger = budget => budget.ledgerIssue === 'INCOMPLETE_LEDGER';
+function budgetReason(budget) {
+  if (incompleteLedger(budget)) return '应用账目不完整，已暂停所有世界的新增付费调用。请核对档案与备份。';
+  const reasons = [];
+  if (budget.review) reasons.push('旧版细分限制待确认，已暂停新增付费调用。');
+  if (budget.dayCap === 0) reasons.push('应用每日上限为 0，已停止新增付费调用。');
+  else if (budget.remaining === 0 || budget.denied) {
+    reasons.push(`应用预算余额不足（剩余 ${dollars(budget.remaining)}），无法支付新请求。`);
+  }
+  if (budget.pending > 0) reasons.push(`预留及待核对 ${dollars(budget.pending)}，结算或确认未发送前仍占用额度。`);
+  return reasons.join('');
+}
+function budgetPanel(signal, budget) {
+  const section = node('details','panel inset universe-budget');
+  const summary = node('summary'), reason = node('p','budget-reason'), info = node('p'), status = node('p');
+  const input = Object.assign(node('input'), {type:'number',min:'0',step:'0.000001',required:true,id:'app-cap',placeholder:'尚未设置'});
+  const form = node('form','stack');
+  const save = node('button','primary','保存应用预算');
+  const review = Object.assign(node('input'), {type:'checkbox',id:'app-review'});
+  const acknowledgment = node('label','check warning',review,
+    '我确认所有世界共用以上每日金额。旧版个人、用途和次数限制将停止生效，部分调用可能因此不再受原限制。');
+  status.role = 'status';
+  function update(next) {
+    budget = next;
+    reason.textContent = budgetReason(budget);
+    if (incompleteLedger(budget)) {
+      reason.role = 'alert';
+      summary.replaceChildren('应用设置 · 预算',reason);
+      form.replaceWith(node('p','','账目核对完成前，暂不显示金额，也无法修改预算。'));
+      return;
+    }
+    input.value = budget.dayCap ?? '';
+    acknowledgment.hidden = !budget.review;
+    review.required = budget.review;
+    review.checked = false;
+    save.disabled = budget.review;
+    summary.replaceChildren(`应用设置 · 预算　${budget.remaining === null ? '未设上限' : `剩余 ${dollars(budget.remaining)}`}`,reason);
+    info.textContent = `今日已结算 ${dollars(budget.spent)}，预留及待核对 ${dollars(budget.pending)}。下次重置时间为 ${new Date(budget.resetAt).toLocaleString('zh-CN')}（本地时间）。`;
+  }
+  form.append(info,node('label','','EMA 每日总上限（美元）',input),
+    node('small','','所有世界、角色和应用任务共享。填 0 停止新增付费调用。调低上限不清账，未设上限时已授权的调用可能持续收费。'),acknowledgment,save,status);
+  review.onchange = () => { save.disabled = budget.review && !review.checked; };
+  input.oninput = () => { status.textContent = ''; };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (incompleteLedger(budget) || save.disabled || (budget.review && !review.checked)) return;
+    const command = {requestId:crypto.randomUUID(),version:budget.version,dayCap:input.valueAsNumber};
+    if (budget.review) command.confirm = true;
+    save.disabled = input.disabled = review.disabled = true;
+    status.textContent = '';
+    try {
+      update(await request(signal,'app/budget',command));
+      status.textContent = '应用预算已保存';
+    } catch (error) {
+      if (signal.aborted) return;
+      status.textContent = failure(error);
+      if (error.conflict || error.status === 503) {
+        try {
+          const latest = await request(signal,'app/budget');
+          if (incompleteLedger(latest)) update(latest);
+          else if (error.conflict) {
+            update(latest);
+            status.textContent = '应用预算已变化，已载入最新金额，请核对后重新保存。';
+          }
+        } catch (readError) { status.textContent = failure(readError); }
+      }
+    } finally {
+      input.disabled = review.disabled = false;
+      save.disabled = budget.review && !review.checked;
+    }
+  };
+  section.append(summary,form);
+  update(budget);
+  section.open = budget.review;
+  return section;
+}
+const cycleOptions = {solar_24h:'普通昼夜',perpetual_day:'永昼',perpetual_night:'永夜'};
+const itemOptions = {item:'普通物品',material:'材料',water:'饮水',food:'食物',lamp:'灯（点亮）',bed:'床',workbench:'工作台'};
+function diagnostic(issue) {
+  if (typeof issue === 'string') return issue;
+  return [issue.path,issue.message,issue.hint].filter(Boolean).join(' · ');
+}
+function designNotes(pack, result) {
+  const places = new Map(pack.places.map(site => [site.id,site.name]));
+  const regions = new Map(pack.regions.map(region => [region.id,region.name]));
+  const items = new Map(pack.catalog.defs.map(d => [d.defId,`${d.name}（${itemOptions[d.template ?? d.consumable?.kind ?? d.kind]}）`]));
+  return [node('p','',pack.meta.loreSummary),
+    node('p','',`${cycleOptions[pack.environment.cycleMode]} · ${pack.environment.weatherKinds.length ? '可降雨' : '晴朗'}`),
+    node('h3','',`可达地图 · 出生点为${pack.places[0].name}`),
+    ...pack.places.map(site => node('div','paper',node('strong','',`${regions.get(site.regionId)} · ${site.name} · ${site.sheltered ? '室内' : '露天'}`),
+      node('small','',site.connectIds.length ? `双向连路 · ${site.connectIds.map(id => places.get(id)).join('、')}` : '独立地点'))),
+    node('h3','',`物品与设施目录 · ${items.size} 项`),node('p','',[...items.values()].join('、') || '未定义物品或设施'),
+    node('h3','',`初始摆放 · ${pack.entities.length} 件`),
+    ...pack.entities.map(e => node('p','',`${items.get(e.defId)} → ${places.get(e.placeId)}`)),
+    node('small','','资源仅来自以上初始摆放，未设置自动生成或配方。'),
+    ...result.info.map(i => node('small','',diagnostic(i))),
+    ...result.warnings.map(w => node('p','warning',diagnostic(w)))];
+}
+function worldLibrary(list, signal, openBudget) {
+  const page = node('main','world-library'), content = node('div','library-inner stack');
+  const shelf = node('div','stack'), editor = node('div','stack');
+  const header = node('div','library-cover',node('small','eyebrow','EMA · 异世界朋友收集'),
+    node('h1','',list.worlds.length ? '我的世界' : '第一个世界，从这里开始'));
+  const budget = budgetPanel(signal,list.budget);
+  if (openBudget) budget.open = true;
+  page.append(content);
+  $('app').append(page);
+  content.append(header,shelf,editor);
+  shelf.append(budget);
+  if (list.attention) shelf.append(node('p','warning','有存档需要核对，请保留原文件并从备份核对归属。其他可用世界仍能进入。'));
+  function edit(...elements) {
+    shelf.hidden = elements.length > 0;
+    editor.replaceChildren(...elements);
+    page.scrollTop = 0;
+  }
+  function preview(title, notes, command, back, needsConfirmation = false) {
+    const error = node('p','warning');
+    error.role = 'alert';
+    const accept = Object.assign(node('input'), {type:'checkbox',id:'confirm-warnings'});
+    const cancel = button('取消',() => edit());
+    const backButton = button('返回修改',back,'outline');
+    const submit = button('确认创建世界',async () => {
+      if (submit.disabled || (needsConfirmation && !accept.checked)) return;
+      submit.disabled = cancel.disabled = backButton.disabled = accept.disabled = true;
+      error.textContent = '';
+      try {
+        if (command.worldPack) command.confirmed = accept.checked;
+        const result = await request(signal,'world/create',command);
+        if (!signal.aborted) enter(result.worldInstanceId);
+      } catch (e) {
+        error.textContent = failure(e);
+        submit.disabled = cancel.disabled = backButton.disabled = accept.disabled = false;
+      }
+    },'primary');
+    if (needsConfirmation) {
+      submit.disabled = true;
+      accept.onchange = () => { submit.disabled = !accept.checked; };
+      notes.push(node('label','check',accept,'我已核对以上风险，仍按当前设计创建世界'));
+    }
+    edit(node('section','panel inset stack world-preview',node('small','eyebrow','创建前预览'),node('h2','',title),...notes,
+      node('p','','将创建一个没有居民的世界，稍后可自行添加角色。'),error,node('div','inline',cancel,backButton,submit)));
+  }
+  for (const w of list.worlds) {
+    const {worldInstanceId,scope,runGeneration,revision} = w;
+    const actions = node('div','inline'), error = node('p','warning');
+    error.role = 'alert';
+    if (!w.issue && w.mode !== 'archived') actions.append(button(w.mode === 'paused' ? '只读查看' : '进入世界',() => enter(worldInstanceId),'primary'));
+    const modes = w.mode === 'archived' ? [['paused','解封为暂停']] : [['normal','正常运行'],['eco','节能'],['paused','暂停'],['archived','封存']];
+    for (const [mode,label] of modes) if (mode !== w.mode && !w.issue) actions.append(button(label,async () => {
+      shelf.inert = true;
+      try {
+        await request(signal,'world/mode',{requestId:crypto.randomUUID(),worldInstanceId,scope,runGeneration,revision,mode});
+        if (!signal.aborted) enter('library');
+      } catch (e) {
+        shelf.inert = false;
+        error.replaceChildren(failure(e),button('刷新列表',() => enter('library')));
+      }
+    },'outline'));
+    if (w.issue) error.textContent = '存档待恢复，已停止运行。请核对登记信息和备份。';
+    const entry = node('article','panel inset stack world-entry',node('div','row',node('h2','',w.name),node('small','eyebrow',w.issue ? '待恢复' : modeName[w.mode])),
+      node('p','',`${w.residents} 位居民 · ${stamp(w.tick)} · ${worldInstanceId.slice(0,8)}`),actions,error);
+    entry.dataset.world = worldInstanceId;
+    shelf.append(entry);
+  }
+  const choices = node('div','creation-paths');
+  choices.append(button('自己设计世界',() => {
+    const form = designForm(signal,(pack,result) => {
+      const serious = result.warnings.some(w => typeof w === 'string' || w.severity === 'severe' || w.requiresConfirmation);
+      preview(pack.meta.name,designNotes(pack,result),{worldPack:pack,requestId:crypto.randomUUID(),summary:result.summary},() => edit(form),serious);
+    },() => edit());
+    edit(form);
+  },'outline'),button('选择预设世界卡',() => {
+    const cards = list.presets.map(p => node('article','panel inset stack',node('h2','',p.name),node('p','',p.loreSummary),
+      button('预览世界',() => preview(p.name,[node('small','',`预设世界卡 · ${p.version}`),node('p','',p.loreSummary)],
+        {requestId:crypto.randomUUID(),presetId:p.id,version:p.version},() => edit()),'outline')));
+    edit(...cards,button('返回世界列表',() => edit()));
+  },'outline'));
+  shelf.append(node('h2','',list.worlds.length ? '创建另一个世界' : '选择创建方式'),choices);
+}
+function designForm(signal,onPreview,cancel) {
+  const form=node('form','panel inset stack world-editor');
+  const input=(id,placeholder,maxLength=64)=>Object.assign(node('input'),{id,placeholder,maxLength,required:true});
+  function select(items) {
+    const field=node('select');for (const [key,label] of items) field.add(new Option(label,key));return field;
+  }
+  const name=input('world-name','世界名称'),lore=Object.assign(node('textarea'),{id:'world-lore',rows:3,maxLength:512,required:true});
+  const cycle=select(Object.entries(cycleOptions));
+  const weather=select([['clear','晴朗'],['rain','可降雨']]);
+  const grid=node('div','stack'),stock=node('div','stack'),sites=[],items=[];
+  const label=(title,field)=>node('label','',title,field);
+  const birth=select([]);
+  cycle.id='world-cycle';weather.id='world-weather';birth.id='world-birth';
+  const error=node('p','warning'),submit=node('button','primary','预览世界');error.role='alert';
+  const addSite=button('添加地点',addPlace,'outline');
+  const removeSite=button('移除末尾地点',()=>{
+    if (sites.length>1) {sites.pop().row.remove();sync();}
+  });
+  const addStock=button('添加物品或设施',addItem,'outline');
+  let validation;
+  function invalidate() {
+    validation?.abort();
+    validation=undefined;
+    submit.disabled=false;
+    error.textContent='';
+  }
+  form.oninput=invalidate;
+  function sync() {
+    invalidate();
+    addSite.disabled=sites.length>=64;
+    removeSite.disabled=sites.length===1;
+    addStock.disabled=items.length>=1024;
+    for (const field of [birth,...items.map(i=>i.where)]) {
+      const value=field.value, first=!field.length;
+      const options=sites.map((s,i)=>new Option(s.name.value.trim()||`地点 ${i+1}`,s.id));
+      if (field!==birth) options.push(new Option('仅定义，暂不摆放','catalog'));
+      // Deleting a site must not silently relocate its items or the birth point.
+      if (!first && !options.some(o=>o.value===value)) options.unshift(new Option('请重新选择地点',''));
+      field.replaceChildren(...options);
+      if (!first) field.value=value;
+      field.required=true;
+    }
+    for (const s of sites) for (const [j,c] of s.links.entries()) c.lastChild.textContent=sites[j].name.value.trim()||`地点 ${j+1}`;
+  }
+  function addPlace() {
+    const id='p'+sites.length,title=input('site-'+id,'地点名称'),region=input('region-'+id,'区域名称');
+    const shelter=select([['inside','室内'],['outside','露天']]);
+    const links=sites.map((s,i)=>{
+      const box=Object.assign(node('input'),{type:'checkbox',checked:i===sites.length-1});
+      return node('label','check',box,node('span'));
+    });
+    const row=node('div','design-row stack',node('div','fields',label('地点名称',title),label('所在区域',region),label('遮蔽',shelter)));
+    if (sites.length) row.append(node('small','','双向连接到'),node('div','inline',...links));
+    title.oninput=sync;
+    sites.push({id,name:title,region,shelter,links,row});grid.append(row);sync();
+  }
+  function addItem() {
+    const title=input('thing-'+crypto.randomUUID(),'物品或设施名称'),where=select([]);
+    const kind=select(Object.entries(itemOptions));
+    const item={title,where,kind};items.push(item);
+    const row=node('div','fields design-row stock-row',label('名称',title),label('种类',kind),label('摆放地点',where),button('移除',()=>{items.splice(items.indexOf(item),1);row.remove();sync();}));
+    stock.append(row);sync();
+  }
+  addPlace();
+  form.append(node('h2','','自己设计世界'),label('世界名称',name),label('客观背景',lore),node('div','fields',label('昼夜',cycle),label('天气',weather)),
+    node('h2','','地图'),node('small','','同名区域会合并，跨区连路会允许两区相邻。每个地点都要有路通往出生点。'),grid,
+    node('div','inline',addSite,removeSite),label('出生点',birth),
+    node('h2','','物品与初始摆放'),node('small','','每项可放置一件，也可只收录到目录。食物和饮水各为一份。'),stock,addStock,
+    error,node('div','inline',button('取消',()=>{invalidate();cancel();}),submit));
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if (validation) return;
+    const blank=[name,lore,...sites.flatMap(site=>[site.name,site.region]),...items.map(item=>item.title)].find(field=>!field.value.trim());
+    if (blank) {
+      error.textContent=`${blank.parentElement.firstChild.textContent}不能只包含空格。`;
+      blank.focus();return;
+    }
+    validation=new AbortController();
+    const draft=AbortSignal.any([signal,validation.signal]);
+    error.textContent='';submit.disabled=true;
+    try {
+      const regionNames=[...new Set(sites.map(s=>s.region.value.trim()))];
+      if (regionNames.length>32) {error.textContent='地图最多支持 32 个区域，请合并相邻区域或修改区域名称。';return;}
+      const regions=regionNames.map((name,i)=>({id:`r${i}`,name,allowedNeighbors:[`r${i}`],availableSights:[]}));
+      const places=sites.map(s=>({id:s.id,name:s.name.value.trim(),regionId:regions[regionNames.indexOf(s.region.value.trim())].id,sheltered:s.shelter.value==='inside',connectIds:[]}));
+      sites.forEach((site,i)=>site.links.forEach((link,j)=>{
+        if (!link.firstChild.checked) return;
+        for (const [a,b] of [[places[i],places[j]],[places[j],places[i]]]) {
+          a.connectIds.push(b.id);
+          const allowed=regions.find(r=>r.id===a.regionId).allowedNeighbors;
+          if (!allowed.includes(b.regionId)) allowed.push(b.regionId);
+        }
+      }));
+      const start=places.find(s=>s.id===birth.value);
+      const reached=new Set([start.id]);
+      for (const id of reached) for (const next of places.find(p=>p.id===id).connectIds) reached.add(next);
+      const isolated=places.filter(p=>!reached.has(p.id));
+      if (isolated.length) {
+        error.textContent=`地图中 ${isolated.map(p=>p.name).join('、')} 无法到达出生点「${start.name}」，请在地点下方勾选双向连接。`;
+        return;
+      }
+      const defs=items.map(({title,kind},i)=>{
+        const type=kind.value,d={defId:`d${i}`,name:title.value.trim(),tags:[],salienceTier:2,affordances:[]};
+        if (type==='water'||type==='food') return {...d,kind:'consumable',consumable:{kind:type,total:1,portions:1}};
+        if (type==='item'||type==='material') return {...d,kind:type};
+        return {...d,kind:'fixture',template:type,affordances:type==='workbench'?['assemble']:[]};
+      });
+      const rain=weather.value==='rain';
+      const pack={schema:'ema.world-pack/v1',id:`owner.${crypto.randomUUID()}`,version:'1.0.0',meta:{name:name.value.trim(),loreSummary:lore.value.trim()},
+        environment:{enabled:true,cycleMode:cycle.value,weatherKinds:rain?[{kind:'rain',label:'雨',wetDeltaPerHour:30}]:[]},
+        regions,sights:[],places:[start,...places.filter(p=>p!==start)],catalog:{templates:[...new Set(defs.map(d=>d.template).filter(Boolean))],tagGroups:{},defs,systemFixtures:[]},
+        entities:items.flatMap((item,i)=>item.where.value==='catalog'?[]:[{id:`e${i}`,defId:`d${i}`,placeId:item.where.value,...(item.kind.value==='lamp' && {lit:true})}]),
+        recipes:[],ecology:{weatherWeights:rain?{rain:1}:{},spawnPool:[]}};
+      const checked=await request(draft,'world-pack/validate',{worldPack:pack});
+      if (draft.aborted || !form.isConnected) return;
+      if (checked.errors.length) error.textContent=checked.errors.map(diagnostic).join('。');
+      else onPreview(pack,checked);
+    } catch(e) {
+      if (!draft.aborted) error.textContent=failure(e);
+    } finally {
+      if (!draft.aborted) {validation=undefined;submit.disabled=false;}
+    }
+  };
+  return form;
+}
+function showBudgetReason(budget) {
+  const banner = $('app-budget-notice');
+  if (!banner || !budget) return;
+  const reason = budgetReason(budget);
+  if (banner.firstChild.textContent !== reason) banner.firstChild.textContent = reason;
+  banner.hidden = !reason;
+}
+async function enter(target) {
   leave();
   lifetime = new AbortController();
   const {signal} = lifetime;
-  show('loading', true);
+  show('loading',true);
   $('retry').disabled = true;
   try {
-    const initial = await request(signal, 'state');
+    const list = await request(signal,'worlds');
     if (signal.aborted) return;
-    if (!hex64(initial.recoveryScope)) removeRecovery();
+    // A target that disappeared must never redirect a tab into a different world.
+    const w = target === undefined && list.worlds.length === 1 ? list.worlds[0] : list.worlds.find(w => w.worldInstanceId === target);
+    if (!w || w.issue || w.mode === 'archived') {
+      show('loading',false);
+      worldLibrary(list,signal,target === 'budget');
+      return;
+    }
+    worldHeaders.set(signal,list.legacy ? {} : {'x-ema-world':w.worldInstanceId,'x-ema-scope':w.scope,'x-ema-generation':String(w.runGeneration)});
+    const initial = await request(signal,'state');
+    if (signal.aborted) return;
+    if (!hex64(initial.recoveryScope)) removeRecovery(signal);
     checkSnapshot(initial);
-    show('loading', false);
+    show('loading',false);
     $('app').append($('workshop').content.cloneNode(true));
-    mount(initial, signal);
+    if (!list.legacy) {
+      const manage = () => enter('library');
+      const budget = () => enter('budget');
+      const banner = node('div','warning',node('p'),button('查看应用预算',budget));
+      banner.id = 'app-budget-notice';
+      banner.role = 'status';
+      const notices = node('div','world-notices',banner);
+      $('notice').before(notices);
+      notices.append($('notice'));
+      showBudgetReason(initial.appBudget ?? list.budget);
+      if (w.mode === 'paused') {
+        const notice = node('div','row paused-banner',node('strong','',w.name+' · 已暂停'),button('返回世界管理',manage,'outline'));
+        $('app').replaceChildren(notice,notices,node('main','panel inset stack',node('h1','',w.name),
+          node('p','',`只读查看 · 世界时间停在 ${stamp(initial.world.tick)}`),
+          node('p','',initial.people.map(p => p.name).join('、') || '暂无居民'),...initial.world.places.map(p => node('p','paper',p.name))));
+        return;
+      }
+      const brand = document.querySelector('.brand');
+      const title = `${w.name} · ${modeName[w.mode]}`;
+      brand.replaceChildren(node('strong','world-title',title));
+      brand.title = title;
+      const open = button('世界管理',manage,'outline');
+      open.id = 'world-manager';
+      document.querySelector('.toolbar').prepend(open);
+      $('role-settings').prepend(button('世界管理与应用预算',manage,'outline'));
+      $('welcome').firstElementChild.append(button('稍后再建',() => document.querySelector('nav [data-view=world]').click()));
+      $('welcome').querySelector('h1').textContent = w.name+' · 还没有居民';
+      $('welcome').querySelector('p').textContent = '可以自己设计一位朋友，也可以从角色卡开始。';
+      $('first').textContent = '自己设计角色';
+      $('first').after(button('选择角色卡',() => { $('first').click(); $('cards').scrollIntoView(); },'outline'));
+      $('cost-observer').querySelector('h2').textContent = '本世界费用明细';
+      $('cost-observer').querySelector('.warning').textContent = '此处仅统计本世界。可在「世界管理与应用预算」查看全应用的剩余额度。';
+    }
+    mount(initial,signal,w.worldInstanceId);
   } catch (error) {
     if (!signal.aborted) showAccessError(failure(error));
   }
 }
 on('access-dialog', 'cancel', e => e.preventDefault());
-click('retry', enter);
+click('retry', () => enter());
 window.addEventListener('pagehide', leave);
 window.addEventListener('pageshow', event => { if (event.persisted) enter(); });
 enter();
 
-function mount(state, signal) {
+function mount(state, signal, worldInstanceId) {
   const api = (path, body) => request(signal, path, body);
   const person = id => state.people.find(p => p.id === id);
   const place = id => state.world.places.find(p => p.id === id);
@@ -304,7 +673,7 @@ function mount(state, signal) {
     { id: 'town_view', name: '小镇街景', allowedRegions: ['town', 'hillside'], focusable: true },
   ];
   const worldRegions = () => state.world.regions && typeof state.world.regions === 'object' ? state.world.regions : FALLBACK_REGIONS;
-  const sightCatalog = () => Array.isArray(state.world.sightCatalog) && state.world.sightCatalog.length ? state.world.sightCatalog : FALLBACK_SIGHTS;
+  const sightCatalog = () => Array.isArray(state.world.sightCatalog) ? state.world.sightCatalog : FALLBACK_SIGHTS;
   const placeRegionId = site => (site?.regionId && Object.hasOwn(worldRegions(), site.regionId)) ? site.regionId : 'town';
   const placeRegionName = site => site?.regionName || worldRegions()[placeRegionId(site)]?.name || '镇内街区';
   const sightsForRegion = regionId => sightCatalog().filter(item => Array.isArray(item.allowedRegions) && item.allowedRegions.includes(regionId));
@@ -321,10 +690,10 @@ function mount(state, signal) {
   const members = () => state.people.map(p => [p.id, personLabel(p)]);
   const roomDrafts = new Map(), preferences = new Map(), history = new Map();
   const archives = new Map(), positions = new Map();
-  let returnFocus, pendingWorld = restoreRecovery(state), restockBusy = false;
+  let returnFocus, pendingWorld = restoreRecovery(state, signal), restockBusy = false;
   function clearPending() {
     pendingWorld = undefined;
-    removeRecovery();
+    removeRecovery(signal);
   }
   function checkScope(data) {
     if (data.recoveryScope === state.recoveryScope) return;
@@ -572,7 +941,7 @@ function mount(state, signal) {
         const digest = await worldDigest(path,body);
         if (signal.aborted) return;
         if (!hex64(state.recoveryScope)) return problem('无法核对小镇权限，未提交操作。请刷新后再试。');
-        pending = saveRecovery(path,body,digest,state.recoveryScope);
+        pending = saveRecovery(path,body,digest,state.recoveryScope,signal);
         if (!pending) return problem('无法保存核对编号，未提交操作。请允许本页使用会话存储。');
         pendingWorld = pending;
       }
@@ -658,6 +1027,7 @@ function mount(state, signal) {
       pages.set(key,{...cache,messages,loading:false});
     }
     state = data;
+    if (data.appBudget) showBudgetReason(data.appBudget);
     done?.(data);
     syncGrowthEditFromState(data);
     // Authorization changes bump the town version. A late page must never revive old feedback.
@@ -1606,6 +1976,7 @@ function mount(state, signal) {
     const envTick = Number.isFinite(env?.tick) ? env.tick : tick;
     const envKey = env ? [true, env.phase ?? null, env.lightLevel ?? null, env.weather ?? null] : null;
     const kitchen = place('kitchen');
+    if (worldHeaders.get(signal)?.['x-ema-world']) show('kitchen-supply',Boolean(kitchen));
     const stock = {food:0,water:0};
     for (const item of items) {
       if (item.placeId === 'kitchen' && Object.hasOwn(stock,item.kind) && Number.isSafeInteger(item.portions) && item.portions > 0)
@@ -1840,7 +2211,7 @@ function mount(state, signal) {
   // still authorizes the lookup; keep only the correlation, never raw pages.
   async function worldDigest(kind,body) {
     const sorted = Object.fromEntries(Object.keys(body).sort().map(key => [key,body[key]]));
-    const payload = JSON.stringify(['seaside-town-1','owner',kind,sorted]);
+    const payload = JSON.stringify([worldInstanceId,'owner',kind,sorted]);
     const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(payload));
     return Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2,'0')).join('');
   }
@@ -1946,7 +2317,7 @@ function mount(state, signal) {
   ];
   function ingredientCatalog() {
     const list = state.world?.ingredientCatalog;
-    return Array.isArray(list) && list.length ? list : FALLBACK_INGREDIENT_CATALOG;
+    return Array.isArray(list) ? list : FALLBACK_INGREDIENT_CATALOG;
   }
   function ingredientById(defId) {
     return ingredientCatalog().find(item => item.defId === defId) || null;
@@ -2347,7 +2718,7 @@ function mount(state, signal) {
     options('target', state.world.places.map(p => [p.id, [placeRegionName(p), p.name].filter(Boolean).join(' / ')]), currentTarget);
     text('target-label', mode === 'place' ? '与哪个地点相连' : '放置地点');
 
-    show('place-presets', mode === 'place');
+    show('place-presets', mode === 'place' && Object.hasOwn(worldRegions(),'coastal'));
     show('place-fields', mode === 'place');
     show('place-extra-field', mode === 'place');
     $('place-kind').disabled = mode !== 'place';
@@ -2358,10 +2729,10 @@ function mount(state, signal) {
       const connectedIds = [$('target').value, ...buildDraft.connectIds].filter(Boolean);
       const hasCoastalNeighbor = connectedIds.some(id => placeRegionId(place(id)) === 'coastal');
       if (!hasCoastalNeighbor && buildDraft.regionId === 'coastal') buildDraft.regionId = 'town';
-      if (!Object.hasOwn(worldRegions(), buildDraft.regionId)) buildDraft.regionId = 'town';
+      if (!Object.hasOwn(worldRegions(), buildDraft.regionId)) buildDraft.regionId = placeRegionId(place(currentTarget));
       options('region-id', Object.values(worldRegions()).map(r => [r.id, r.name]), buildDraft.regionId);
       for (const opt of $('region-id').options) opt.disabled = opt.value === 'coastal' && !hasCoastalNeighbor;
-      text('region-id-hint', !hasCoastalNeighbor
+      text('region-id-hint', Object.hasOwn(worldRegions(),'coastal') && !hasCoastalNeighbor
         ? '需先连接至少一处沿海地点才可设为沿海带'
         : (worldRegions()[buildDraft.regionId]?.description || ''));
     }
@@ -2690,7 +3061,7 @@ function mount(state, signal) {
       const allowedIds = new Set(sightsForRegion(modal.regionId).map(s => s.id));
       const conflictingPanels = state.world.items.filter(i => i.placeId === site.id && i.kind === 'panel' && Array.isArray(i.sights) &&
         i.sights.some(sn => { const sid = sightIdByName(sn); return sid && !allowedIds.has(sid); }));
-      text('sight-region-hint', !neighborCoastal
+      text('sight-region-hint', Object.hasOwn(worldRegions(),'coastal') && !neighborCoastal
         ? '需先连接至少一处沿海地点才可设为沿海带'
         : conflictingPanels.length
           ? `窗户「${conflictingPanels.map(i => i.name).join('、')}」当前绑定的景观与「${worldRegions()[modal.regionId]?.name}」不兼容，请先调整或清空窗户视野。`
@@ -4025,6 +4396,6 @@ function mount(state, signal) {
   navigate(pendingWorld ? 'world' : 'chat');
   if (pendingWorld) {
     recoverWorld();
-    checkWorld(); // One read after an authorized reload; further checks are explicit.
+    checkWorld(); // One read on return to this authorized world. Further checks are explicit.
   }
 }

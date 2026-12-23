@@ -23,7 +23,7 @@ import {DEFAULT_ECOLOGY_SOURCES,applyTownUpgrade,applyM2M3Upgrade,applyChatUpgra
 import {seedCraftResources,upgradeLegacyCookware,ensureSystemFixtures} from './object-rules.mjs';
 import {syncEnvironmentLights} from './material.mjs';
 import {isEnvironmentEnabled,ensureEnvironmentTables,enableEnvironment,seedPlaceEnvironment} from './environment-rules.mjs';
-import {townIdentity,text,exact,requireThat} from './town-identity.mjs';
+import {townPresence,townIdentity,text,exact,requireThat} from './town-identity.mjs';
 
 const {SEASIDE_INSTANCE,SEASIDE_PACK,validateWorldPack,worldSeed}=packProtocol;
 const commands={train:['id','corpus'],create:['id','name','address','avatar','profile','training'],
@@ -36,10 +36,10 @@ const statuses={CHANNEL_PASSWORD:422,FORBIDDEN:403,NOT_FOUND:404,INVALID_ARGUMEN
   NOT_AVAILABLE:404,CAPABILITY_UNAVAILABLE:503,LIMIT:429,NEEDS_ATTENTION:503};
 const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 
-// Only the host supplies scope, model and channel ports. One installation
-// owns one shared world. HTTP fields are never authority, clocks or leases.
+// Only the host supplies scope, model and channel ports. One handle
+// owns one world. HTTP fields are never authority, clocks or leases.
 export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,cards=[],world,worldPack,sdk,generate,models:entries,refreshModels,
-  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,culinaryApproval,memoryDedupeApproval,perceptionApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,idleRhythm,clock=Date.now,worldClock,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
+  upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,culinaryApproval,memoryDedupeApproval,perceptionApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,idleRhythm,clock=Date.now,worldClock,universe,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
   requireThat(['observe','enforced'].includes(budgetMode));
@@ -47,13 +47,14 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
   if (requested && requested!==SEASIDE_PACK && worldInstanceId===SEASIDE_INSTANCE) throw Error('WORLD_PACK_CONFLICT');
   let rhythm=idleRhythm??([bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(catalogVersion)?'smart':'legacy30m');
   requireThat(['smart','legacy30m'].includes(rhythm));
-  const observeOnly=budgetMode==='observe';
+  const observeOnly=!!universe || budgetMode==='observe';
   requireThat(typeof authorized==='function' && ['owner','member','guest','ops'].includes(viewer));
   requireThat(worldClock===undefined || (!automatic && typeof worldClock==='function'));
   const policy=callLimits!==undefined?createPenguinPolicy(callLimits):penguinPolicy;
   const activeLimits=callLimitsOf(policy);
   const store=openStore({file,projectId,worldInstanceId,clock});
   const {db,now}=store;
+  let presence;
   const recoveryScope=digest(['world-receipt-v1',projectId,worldInstanceId,store.databaseId,viewer]);
   const tx=fn=>db.isTransaction?fn(db):store.tx(fn);
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
@@ -100,7 +101,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       room.sourceOk({...o,contentRef:`letter:${m.seq}`},m);
   }
   function authority(c) {
-    if (!active() || !identity.person(c.personaId) || !turns.current(c.turnId)) return false;
+    if (!active() || (universe && !universe.running()) || (presence && !presence.present(c.personaId)) || !identity.person(c.personaId) || !turns.current(c.turnId)) return false;
     if (channels.owns(c.turnId)) return channels.authorize(c);
     if (c.contentRef?.startsWith('life-change:')) return observeOnly && core.validLifeWake(c,currentLifeSource);
     if (c.contentRef==='plan-due') return !!core.scopeOf(c.turnId)?.reminderId;
@@ -189,7 +190,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
           !!one(`SELECT 1 FROM cognition_history WHERE personaId=? AND occurredAt>=? AND source IN ('activity.ended','object.changed','social.spoken') LIMIT 1`,pid,cutoff);
         return {sharing:tp?.sharing===1,lastMomentAt:lastMoment?.lastAt??null,hasRecentHighlight};
       };
-      core=openCore({store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,onCognitionChanged:()=>bumpVersion(),selectModel:c=>models.select(c),
+      core=openCore({appGate:universe?.gate,store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,onCognitionChanged:()=>bumpVersion(),selectModel:c=>models.select(c),
         conversation,personalInChat:true,notesLookup,momentContext,chatInbox:c=>room.inboxSnapshot(c),
         onActivityCommitted:(c,name,visible)=>{
           if (['move','sleep','startJoint'].includes(name) && visible?.status!=='rejected') room.clearFocus(c.personaId);
@@ -202,11 +203,14 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       turns=turnControl(db,cleanup);
       geography=townWorld({...shared,bodyRule});
       identity=townIdentity({...shared,observeOnly,callLimits:activeLimits,catalogVersion,core,geography,turns,entries,cards,onJoin:(personaId,at)=>room.initMember(personaId,at),initialNextAt:(personaId,at)=>at+nextAutonomousIntervalMs(personaId,at,'create')});
+      if (universe) presence=townPresence(db,universe,{legacy:worldInstanceId===SEASIDE_INSTANCE});
       models=identity.models;
       if (connections) admin=channelAdmin(db,requireThat);
       if (companion?.access && viewer==='owner') {
         const qq=companionQQ({...companion,now:clock,receive:event=>{
-          requireThat(active(),'FORBIDDEN');return channels.receive('qq',event);
+          requireThat(active() && (!universe || universe.running()),'FORBIDDEN');
+          const result=channels.receive('qq',event);
+          universe?.wake();return result;
         },content:e=>{
           requireThat(room.grant({...e,phase:'send'}) && one(`SELECT 1 FROM town_channel_outbox WHERE deliveryKey=? AND
             status='SENDING' AND claimed=1 AND operation='share' AND json_extract(envelope,'$.contentRef')=?`,e.deliveryKey,e.contentRef),'FORBIDDEN');
@@ -216,8 +220,8 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
         }});
         adapters={...adapters,qq};
       }
-      channels=townChannels({...shared,active,adapters,allowQQGroups,grant:e=>room.grant(e),incoming:({text:body,...signal})=>{
-        requireThat(text(body,1024) && active() && identity.person(signal.personaId),'FORBIDDEN');
+      channels=townChannels({...shared,active:()=>active() && (!universe || universe.running()),adapters,allowQQGroups,grant:e=>room.grant(e),incoming:({text:body,...signal})=>{
+        requireThat(text(body,1024) && active() && (!presence || presence.present(signal.personaId)) && identity.person(signal.personaId),'FORBIDDEN');
         return core.incoming(core.signal(signal));
       }});
       db.exec(`CREATE TRIGGER IF NOT EXISTS town_authorization_version AFTER UPDATE OF permissionVersion,runtimeGeneration,enabled ON people
@@ -294,6 +298,10 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       requireThat(!one(`SELECT 1 FROM people p LEFT JOIN town_people t ON t.id=p.personaId
         LEFT JOIN world_actors a ON a.id=t.id WHERE a.id IS NULL`),'NEEDS_ATTENTION');
     });
+    if (universe) {
+      tx(()=>{presence.sync();presence.pause(universe.pausedAt());});
+      universe.gate.reconcile(db,worldInstanceId===SEASIDE_INSTANCE,universe.enforced);
+    }
     connections?.bind?.(db);
   } catch (e) {store.close();throw e;}
   const bumpVersion=()=>run('UPDATE town_revision SET version=version+1');
@@ -330,7 +338,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     }
     if (viewer==='ops') return {tick:time,fault,attention:base.attention,unknown:base.unknown,available:base.available};
     if (!member()) return {tick:time};
-    const actors=all('SELECT t.* FROM town_people t JOIN people p ON p.personaId=t.id WHERE p.enabled=1 ORDER BY t.rowid');
+    const actors=all('SELECT t.* FROM town_people t JOIN people p ON p.personaId=t.id WHERE p.enabled=1 ORDER BY t.rowid').filter(p=>!presence || presence.present(p.id));
     const pub=room.history('public',0,viewer==='member');
     if (viewer==='member') return {messages:pub.messages,more:pub.more,people:actors.map(({id,name,avatar})=>({id,name,avatar}))};
     const people=actors.map(p=>({...identity.view(p,ms),external:channels.sessions(p.id).map(s=>({...s,at:seconds(s.at)})),
@@ -339,7 +347,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
         return {...(admin?safe:v),...connections?.view(p.id,v.channel),
           deliveries:v.deliveries.map(d=>({...d,at:seconds(d.at)}))};
       })}));
-    const map=people.length?geography.view(people[0].id,true):emptyWorld(time);
+    const map=people.length?geography.view(people[0].id,true):presence && !one('SELECT 1 FROM town_people')?geography.emptyMap():emptyWorld(time);
     const histories=[pub,...people.map(p=>room.history(p.session))];
     const shared=identity.budgets.shared(ms);
     if (admin) base.channelAdmin=admin.status();
@@ -408,7 +416,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     let receiptId=randomUUID(),result={};
     switch(path) {
       case 'train': result=identity.train(b);break;
-      case 'create': case 'profile': identity.save(path,b,receiptId);break;
+      case 'create': case 'profile': identity.save(path,b,receiptId);if (path==='create') presence?.stage(b.id);break;
       case 'session': identity.session(b.id);break;
       case 'message': room.message(b);break;
       case 'restock':
@@ -588,6 +596,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       }
       requireThat(Object.hasOwn(commands,op),'NOT_FOUND');
       const {fresh,...result}=tx(()=>{requireThat(active(),'FORBIDDEN');return mutate(op,b);});
+      if (presence && op==='create') tx(presence.sync);
       if (automatic && fresh && ['message','channel'].includes(op)) setImmediate(()=>pulse(false));
       requireThat(active(),'FORBIDDEN');
       if (op==='train') return reply(200,result);
@@ -749,7 +758,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
         }
       });
     }
-    if (adv.pending) return;
+    if (adv.pending || (presence && !one("SELECT 1 FROM town_presence WHERE state='PRESENT'"))) return;
     core.drain();
     if (autonomy && core.worldAgent.isEnabled() && isEnvironmentEnabled(db) && !core.worldAgent.backlogged()) {
       await stepEcology();
@@ -773,7 +782,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     return result.outcome;
   }
   function pulse(autonomy=true) {
-    if (closing || working) return working;
+    if (closing || working || (universe && !universe.running())) return working;
     working=work(autonomy).then(outcome=>{fault=false;return outcome;},()=>{fault=true;return 'NEEDS_ATTENTION';}).finally(()=>{working=null;});
     return working;
   }
@@ -784,7 +793,11 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       try {await adapters?.bilibili?.close?.();} finally {core.close();}
     });
   }
-  return {handle,close,pulse,...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};
+  return {handle,close,pulse,...(universe && {
+    databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
+    residents:()=>all("SELECT personaId FROM town_presence WHERE state='PRESENT'").filter(r=>presence.present(r.personaId)).length,
+    physical:()=>core.advance(worldClock()),
+  }),...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && (!universe || universe.running()) && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};
 }
 
 export function computeAutonomousIntervalMs({rhythm='smart',clockMs,personaId,refMs,kind='initiative',hints=null}) {

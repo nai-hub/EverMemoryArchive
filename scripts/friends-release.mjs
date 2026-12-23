@@ -176,6 +176,8 @@ if rename(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), int(sy
 // The archived writers cannot interpret newer grants, objects or life dispatch.
 // Recheck the migration guard under writer.lock before any rollback.
 async function migratedTown(folder) {
+  if (['universe.sqlite','universe.sqlite-wal','universe.sqlite-shm','universe.sqlite-journal','universe-backups','worlds']
+    .some(name=>stat(join(folder,name)))) return true;
   const file=join(folder,'town.sqlite');
   if (!stat(file)) return false;
   directory(folder);
@@ -185,7 +187,7 @@ async function migratedTown(folder) {
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
     return !!db.prepare(`SELECT 1 FROM sqlite_schema WHERE name IN
-      ('cleanup_failures','world_stage_grants','joint_consents','mat_reading','schedule_index','turn_cutoff',
+      ('town_presence','town_pause','ema_recovery','cleanup_failures','world_stage_grants','joint_consents','mat_reading','schedule_index','turn_cutoff',
        'life_opportunities','life_dispatch','commitments','world_objects','town_baselines','turn_tool_sets','mat_body_dimension_registry','town_action_views',
        'mat_body_rule_state','mat_focus_targets','world_facilities','facility_occupancy','world_plant_states',
        'world_sights','world_sight_vias','chat_thread_state','persona_cognitions','cognition_memory_meta','memory_associations','cognition_summaries','cognition_sleep_jobs','cognition_fts',
@@ -278,7 +280,13 @@ export async function release({sdk,root,projectId,agentId,folder,bundle,withMain
   if (rollback) check(recorded && (before===id || resumeRollback),'Rollback requires a recorded predecessor of this release');
   const next=rollback?digests.get(recorded):id;
   const online=(before===prior068Digest || before===prior067Digest || before===prior066Digest || before===prior066hfDigest || before===directDigest || before===prior064Digest) && next===id;
+  // The archived solo application uses its own separate store. No archived
+  // town writer can enforce registry residence or the application budget.
   const townRollback=rollback && recorded!==solo;
+  if (!townRollback && stat(folder)) {
+    const {inspectInstallation}=await import('../src/town-archive.mjs');
+    inspectInstallation({folder,projectId});
+  }
   const rollbackBlocked=!!(townRollback && await migratedTown(folder));
   if (rollback) inspect(oldCopy,next);
   const action=rollback?'rollback':before===null?'install':before===id?'verify':'upgrade';

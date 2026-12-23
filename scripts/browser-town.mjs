@@ -15,6 +15,8 @@ const browser = await chromium.launch({
 });
 try {
   for (const width of [1366,390]) {
+    await worldLibraryFlow(width);
+    if (process.env.EMA_M2_ONLY==='1') continue;
     await sceneReceipt(width);
     await windowReceipt(width);
     await growthEditEasterEgg(width);
@@ -722,11 +724,11 @@ async function exercise(page,{origin},width) {
   }
   await page.goto(origin+'/ui/town.html');
   await entered();
-  assert.deepEqual(requests.map(r => [r.method,r.path]),[['GET','state']]);
+  assert.deepEqual(requests.map(r => [r.method,r.path]),[['GET','worlds'],['GET','state']]);
   await checkFetches();
   await page.reload();
   await entered();
-  assert.deepEqual(requests.map(r => [r.method,r.path]),[['GET','state'],['GET','state']]);
+  assert.deepEqual(requests.map(r => [r.method,r.path]),[['GET','worlds'],['GET','state'],['GET','worlds'],['GET','state']]);
   await screenshot('welcome');
   await click('#first');
   const chooseCard = id => click(`#card-list [data-card="${id}"]`);
@@ -2712,21 +2714,22 @@ async function exercise(page,{origin},width) {
 
   await tab('chat');
   // Simulate the I04 projections independently of provider pricing and the current UTC bucket.
-  async function verifyCosts(fixture) {
-    const [owner] = fixture.people, when = 1751396400;
-    fixture.available = true;
-    fixture.unknown = 2;
-    fixture.shared = {attempts:5,spent:0.16,month:0.2,monthReserved:0.05,pending:0.07};
-    for (const role of fixture.people) {
-      role.settings = {
-        thinking:role.settings.thinking,
-        sharing:role.settings.sharing,
-        chatModel:role.settings.chatModel,
-        lifeModel:role.settings.lifeModel,
-      };
-    }
-    const project = route => route.fulfill({json:fixture});
-    await page.route(stateRoute,project);
+  async function verifyCosts() {
+    const when = 1751396400;
+    let fixture;
+    // The settings receipt predates the refresh above. Overlay costs on the
+    // current authorized snapshot, keeping its version and watermark intact.
+    await page.route(stateRoute,async route => {
+      if (!fixture) {
+        const current = await route.fetch();
+        assert.equal(current.status(),200);
+        fixture = await current.json();
+        fixture.available = true;
+        fixture.unknown = 2;
+        fixture.shared = {attempts:5,spent:0.16,month:0.2,monthReserved:0.05,pending:0.07};
+      }
+      await route.fulfill({json:fixture});
+    });
     await page.route(base+'ledger',route => route.fulfill({json:{models:[pro],more:false,next:0,items:[
       {at:when,kind:'base',state:'unknown',cost:0.03,model:pro},
       {at:when,kind:'leisure',state:'settled',cost:0.01,model:flash},
@@ -2749,6 +2752,7 @@ async function exercise(page,{origin},width) {
     assert.match(detail,/聊天.*待核对.*待核对占用 \$0.030000.*尚未确认结算/s);
     assert.match(detail,/自主活动.*已结算.*实际费用 \$0.010000/s);
     assert.doesNotMatch(detail,/待核对占用 \$0.030000[^]*实际费用 \$0.030000/);
+    const [owner] = fixture.people;
     const previousBudgetPosts = bodies('budget').length;
     await page.route(base+'settings',route => {
       const body = route.request().postDataJSON();
@@ -2767,7 +2771,7 @@ async function exercise(page,{origin},width) {
     await page.unroute(stateRoute); await page.unroute(base+'ledger'); await page.unroute(base+'settings');
     await page.reload(); await entered();
   }
-  await verifyCosts(structuredClone(retained.result));
+  await verifyCosts();
   await checkHostDefense();
   await openThreadOnMobile();
   await fill('draft','断线草稿');
@@ -2893,4 +2897,321 @@ async function exercise(page,{origin},width) {
   assert.ok(requests.every(r => !r.body || !('appSecret' in r.body) || r.path === 'connection'));
   assert.deepEqual(errors,[]); assert.deepEqual(external,[]);
   console.log('town browser verified',width,'px');
+}
+
+async function worldLibraryFlow(width) {
+  const app = await preview({town:true,multiworld:true});
+  const page = await browser.newPage({viewport:{width,height:850},locale:'zh-CN',hasTouch:width<500,serviceWorkers:'block'});
+  const base = app.origin+'/api/town/';
+  const errors = [], writes = [];
+  page.setDefaultTimeout(8000);
+  page.on('pageerror',e => errors.push(e.message));
+  page.on('response',r => { if (r.status()>=400) errors.push(`${r.url()} ${r.status()}`); });
+  page.on('request',r => {
+    if (r.url().startsWith(base) && r.method()==='POST') {
+      writes.push({path:r.url().slice(base.length),world:r.headers()['x-ema-world'],body:r.postDataJSON()});
+    }
+  });
+  const posts = path => writes.filter(r => r.path===path);
+  const button = name => page.getByRole('button',{name,exact:true});
+  const click = name => button(name).click();
+  const worlds = async () => (await (await page.request.get(base+'worlds')).json()).worlds;
+  const entry = id => page.locator(`.world-entry[data-world="${id}"]`);
+  const enterWorld = id => entry(id).getByRole('button',{name:'进入世界'}).click();
+  const saveRole = async () => {
+    await page.click('#save-only');
+    await page.waitForSelector('#sheet:not([open])',{state:'attached'});
+  };
+  async function layout(stage) {
+    const overflow = await page.evaluate(() => {
+      const elements = [document.documentElement,...document.querySelectorAll('#app,main,.world-library .panel,.world-notices,.design-row,.world-library button,.toolbar')];
+      return elements.filter(el => el.clientWidth && el.scrollWidth>el.clientWidth+1).map(el => [el.id||el.className,el.clientWidth,el.scrollWidth]);
+    });
+    assert.deepEqual(overflow,[],`${stage} at ${width}px ${JSON.stringify(overflow)}`);
+  }
+  const incomplete = {ledgerIssue:'INCOMPLETE_LEDGER',denied:true,remaining:0,spent:3.2,pending:0.2,review:true};
+  const ledgerWarning = '应用账目不完整，已暂停所有世界的新增付费调用。请核对档案与备份。';
+  async function checkBudgetWarning(selector) {
+    const area = page.locator(selector);
+    await area.getByText(ledgerWarning,{exact:true}).waitFor();
+    assert.doesNotMatch(await area.innerText(),/余额不足|剩余|上限为 0|未设上限|已结算|预留|旧版|\$/);
+    assert.equal(await area.locator('#app-cap:enabled,#app-review:enabled,button:enabled:has-text("保存应用预算")').count(),0);
+    await layout('incomplete ledger '+selector);
+  }
+  // Hold JSON after the HTTP response has arrived, including when the tab has
+  // since aborted the old fetch. The UI must ignore a decoded stale snapshot.
+  async function delayNext(path) {
+    await page.evaluate(url => {
+      const fetch = window.fetch;
+      window.fetch = async (...args) => {
+        if (new URL(args[0],location.href).href!==url) return fetch(...args);
+        window.fetch = fetch;
+        const response = await fetch(...args);
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const data = await json();
+          await new Promise(resolve => { window.releaseTownResponse = resolve; });
+          return data;
+        };
+        return response;
+      };
+    },base+path);
+  }
+  const held = () => page.waitForFunction(() => Boolean(window.releaseTownResponse));
+  const release = () => page.evaluate(async () => {
+    window.releaseTownResponse();
+    delete window.releaseTownResponse;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  try {
+    assert.equal(new URL(app.origin).hostname,'127.0.0.1');
+    await page.route('**/*',route => {
+      if (route.request().url().startsWith(app.origin+'/')) return route.continue();
+      errors.push('Unexpected external request');
+      return route.abort();
+    });
+    await page.goto(app.origin);
+    await page.waitForSelector('.world-library');
+    assert.deepEqual(await worlds(),[]);
+    await page.click('.universe-budget summary');
+    await page.fill('#app-cap','3.5');
+    await click('保存应用预算');
+    await page.getByText('应用预算已保存').waitFor();
+    assert.equal(posts('app/budget')[0].world,undefined);
+    assert.deepEqual(Object.keys(posts('app/budget')[0].body).sort(),['dayCap','requestId','version']);
+    await layout('empty library');
+    await click('选择预设世界卡');
+    await click('预览世界');
+    await click('返回修改');
+    assert.deepEqual(await worlds(),[]);
+    await click('自己设计世界');
+    await page.fill('#world-name','已取消的设计');
+    await page.fill('#world-lore','不创建此档');
+    await page.fill('#site-p0','大厅');
+    await page.fill('#region-p0','室内');
+    await delayNext('world-pack/validate');
+    await click('预览世界');
+    await held();
+    await click('取消');
+    await click('自己设计世界');
+    await release();
+    assert.equal(await page.inputValue('#world-name'),'');
+    assert.deepEqual(await worlds(),[]);
+    await page.fill('#world-name','暮光群岛');
+    await page.fill('#world-lore','岛屿间架着木桥。');
+    await page.fill('#site-p0','港口');
+    await page.fill('#region-p0','南岛');
+    await page.selectOption('#world-cycle','perpetual_night');
+    await page.selectOption('#world-weather','rain');
+    await delayNext('world-pack/validate');
+    await click('预览世界');
+    await held();
+    await click('添加地点');
+    await release();
+    assert.equal(await page.locator('.world-preview').count(),0);
+    await page.fill('#site-p1','码头');
+    await page.fill('#region-p1','北岛');
+    await page.selectOption('#world-birth','p1');
+    await page.uncheck('.design-row .check input');
+    await click('预览世界');
+    await page.getByText(/港口.*无法到达出生点/).waitFor();
+    assert.deepEqual(await worlds(),[]);
+    await page.check('.design-row .check input');
+    await click('添加物品或设施');
+    await page.fill('[id^=thing-]','星灯');
+    await page.locator('.stock-row select').first().selectOption('lamp');
+    await page.locator('.stock-row select').last().selectOption('p1');
+    await click('添加物品或设施');
+    await page.locator('[id^=thing-]').last().fill('雨水');
+    await page.locator('.stock-row').last().locator('select').first().selectOption('water');
+    await page.locator('.stock-row select').last().selectOption('catalog');
+    await layout('world editor');
+    await click('预览世界');
+    await page.waitForSelector('#confirm-warnings');
+    const previewText = await page.innerText('.world-preview');
+    assert.match(previewText,/永夜.*可降雨/);
+    assert.match(previewText,/出生点为码头/);
+    assert.match(previewText,/北岛.*码头/);
+    assert.match(previewText,/星灯.*→ 码头/);
+    assert.match(previewText,/初始摆放 · 1 件/);
+    assert.match(previewText,/没有饮水/);
+    assert.ok(await button('确认创建世界').isDisabled());
+    await layout('custom preview');
+    await click('返回修改');
+    assert.equal(await page.inputValue('#world-birth'),'p1');
+    assert.equal(await page.locator('.stock-row select').last().inputValue(),'catalog');
+    assert.equal(posts('world/create').length,0);
+    await click('预览世界');
+    await page.check('#confirm-warnings');
+    await click('确认创建世界');
+    await page.waitForSelector('#first');
+    const design = posts('world/create')[0].body;
+    assert.equal(design.confirmed,true);
+    assert.equal(design.worldPack.places[0].id,'p1');
+    assert.deepEqual(design.worldPack.places.map(p => p.connectIds),[['p0'],['p1']]);
+    const [first] = await worlds();
+    assert.equal(first.residents,0);
+    await click('稍后再建');
+    await page.waitForSelector('#world:visible');
+    assert.ok(await page.isHidden('#kitchen-supply'));
+    await page.click('#build');
+    await page.click('#mode-place');
+    assert.ok(['r0','r1'].includes(await page.inputValue('#region-id')));
+    assert.ok(await page.isHidden('#place-presets'));
+    await page.click('#close');
+
+    // Synthetic projections cover a positive balance below the request quote,
+    // unresolved charges and legacy review. Saves use the local registry API.
+    await page.route(base+'state',async route => {
+      const response = await route.fetch(), data = await response.json();
+      assert.equal(data.appBudget.dayCap,3.5);
+      data.appBudget = {...data.appBudget,denied:true,remaining:0.1,spent:3.2,pending:0.2};
+      await route.fulfill({response,json:data});
+    },{times:1});
+    await page.reload();
+    await page.waitForSelector('#first');
+    assert.match(await page.innerText('#app-budget-notice'),/余额不足.*0\.100000.*待核对.*0\.200000/s);
+    assert.equal((await worlds())[0].worldInstanceId,first.worldInstanceId);
+    await layout('single world budget');
+    await page.route(base+'state',async route => {
+      const response = await route.fetch(), data = await response.json();
+      Object.assign(data.appBudget,incomplete);
+      await route.fulfill({response,json:data});
+    },{times:1});
+    await page.reload();
+    await page.waitForSelector('#first');
+    await checkBudgetWarning('#app-budget-notice');
+    await page.route(base+'worlds',async route => {
+      const response = await route.fetch(), data = await response.json();
+      data.budget.review = true;
+      await route.fulfill({response,json:data});
+    },{times:1});
+    await click('查看应用预算');
+    await page.waitForSelector('#app-review');
+    assert.match(await page.innerText('.universe-budget'),/个人、用途和次数限制/);
+    assert.ok(await button('保存应用预算').isDisabled());
+    await layout('budget review');
+    await page.check('#app-review');
+    await page.fill('#app-cap','0');
+    await click('保存应用预算');
+    await page.getByText('应用预算已保存').waitFor();
+    assert.ok(await page.isHidden('#app-review'));
+    assert.equal(posts('app/budget').length,2);
+    assert.equal(posts('app/budget')[1].body.confirm,true);
+    assert.equal(posts('app/budget')[1].body.version,1);
+    await page.reload();
+    await page.waitForSelector('#first');
+    assert.match(await page.innerText('#app-budget-notice'),/上限为 0/);
+    await click('自己设计角色');
+    for (const [id,value] of Object.entries({identifier:'luna',name:'小月',address:'朋友',profile:'喜欢在码头看书'})) await page.fill('#'+id,value);
+    await saveRole();
+    assert.equal(posts('create')[0].world,first.worldInstanceId);
+    assert.equal(posts('create')[0].body.templateRef,undefined);
+    assert.equal((await worlds())[0].residents,1);
+    assert.match(await page.innerText('#app-budget-notice'),/上限为 0/);
+    await page.click('nav [data-view=settings]');
+    await click('世界管理与应用预算');
+    await page.click('.universe-budget summary');
+    await page.fill('#app-cap','3.5');
+    await click('保存应用预算');
+    await page.getByText('应用预算已保存').waitFor();
+    assert.equal(posts('app/budget')[2].body.confirm,undefined);
+    assert.equal(await page.locator('.budget-reason').innerText(),'');
+    await click('暂停');
+    await click('只读查看');
+    assert.equal(await page.locator('#add,#draft,#build').count(),0);
+    await layout('paused');
+    await click('返回世界管理');
+    await click('封存');
+    await button('解封为暂停').waitFor();
+    await page.reload();
+    await click('解封为暂停');
+    await button('只读查看').waitFor();
+    await click('正常运行');
+    await button('暂停').waitFor();
+    await click('选择预设世界卡');
+    await click('预览世界');
+    await click('确认创建世界');
+    await page.waitForSelector('#first');
+    await click('选择角色卡');
+    await page.click('.card-tile:first-child');
+    await saveRole();
+    await page.reload();
+    await page.waitForSelector('.world-entry');
+    const pair = await worlds();
+    assert.deepEqual(pair.map(w => w.residents),[1,1]);
+    const second = pair.find(w => w.worldInstanceId!==first.worldInstanceId);
+    assert.equal(posts('create')[1].world,second.worldInstanceId);
+    await layout('multiple worlds');
+    await page.click('.universe-budget summary');
+    assert.equal(await page.inputValue('#app-cap'),'3.5');
+
+    // A previously editable budget can become unavailable between read and save.
+    await page.route(base+'app/budget',async route => {
+      if (route.request().method()==='POST') return route.fulfill({status:503,json:{error:'NEEDS_ATTENTION'}});
+      const response = await route.fetch();
+      await route.fulfill({response,json:{...await response.json(),...incomplete}});
+    },{times:2});
+    await click('保存应用预算');
+    await checkBudgetWarning('.universe-budget');
+    assert.deepEqual(errors.splice(0),[base+'app/budget 503']);
+    await page.route(base+'worlds',async route => {
+      const response = await route.fetch(), data = await response.json();
+      Object.assign(data.budget,incomplete);
+      await route.fulfill({response,json:data});
+    },{times:1});
+    await page.reload();
+    await checkBudgetWarning('.universe-budget');
+    assert.equal(posts('app/budget').length,4);
+    await enterWorld(first.worldInstanceId);
+    await page.click('#add');
+    await page.click('.card-tile:first-child');
+    await saveRole();
+    assert.equal(posts('create')[2].body.templateRef,posts('create')[1].body.templateRef);
+    assert.equal(posts('create')[2].world,first.worldInstanceId);
+    await page.locator('#contacts .contact').first().click();
+    await page.fill('#draft','只留在暮光群岛的公开草稿');
+    if (width<500) await page.click('#chat-back');
+    await delayNext('state');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await held();
+    await click('世界管理');
+    await enterWorld(second.worldInstanceId);
+    await page.waitForSelector('#world-manager');
+    await release();
+    assert.ok(await page.isHidden('#access-dialog'));
+    assert.doesNotMatch(await page.innerText('#contacts'),/小月/);
+    await page.locator('#contacts .contact').first().click();
+    assert.equal(await page.inputValue('#draft'),'');
+    assert.equal(posts('message').length,0);
+
+    // A lost reply in a newly created preset must use that world's receipt,
+    // even if a different world is viewed before the user checks the result.
+    if (width<500) await page.click('#chat-back');
+    await page.click('nav [data-view=world]');
+    await page.route(base+'restock',async route => {
+      const response = await route.fetch();
+      if (!response.ok()) errors.push(`restock ${response.status()}`);
+      await route.abort();
+    },{times:1});
+    await page.click('#restock');
+    await page.waitForSelector('#check-build:enabled');
+    await page.click('#close');
+    await click('世界管理');
+    await enterWorld(first.worldInstanceId);
+    await page.waitForSelector('#world-manager');
+    assert.equal(posts('receipt').length,0);
+    await click('世界管理');
+    await enterWorld(second.worldInstanceId);
+    await page.waitForSelector('#receipt:has-text("回执")');
+    assert.equal(posts('restock').length,1);
+    assert.equal(posts('receipt').length,1);
+    assert.equal(posts('receipt')[0].world,second.worldInstanceId);
+    assert.equal(posts('receipt')[0].body.requestId,posts('restock')[0].body.requestId);
+    assert.deepEqual(errors,[]);
+    console.log(`R16-05 universe library verified at ${width}px`);
+  } catch (e) {
+    console.error(errors,(await page.locator('body').innerText()).slice(0,400));
+    throw e;
+  } finally { await page.close(); await app.close(); }
 }

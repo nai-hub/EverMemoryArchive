@@ -5,10 +5,11 @@ import {avatar} from './engine/town-identity.mjs';
 import {generatePenguin,listPenguinModels} from './engine/penguin.mjs';
 import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
 import {perceptionCatalogVersion} from './engine/tool-catalog.mjs';
+import {openUniverse} from './engine/universe.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
 import {hostConnections} from './engine/town-connections.mjs';
-import {localArchive,folder,projectId,agentId,root,sdkPath} from './local.mjs';
+import {folder,projectId,agentId,root,sdkPath} from './local.mjs';
 import card from './atori.json' with {type:'json'};
 import world from './seaside.json' with {type:'json'};
 
@@ -51,42 +52,54 @@ async function start(sdk,qqAccess,signal) {
     pending=listPenguinModels(options).catch(()=>[]).finally(()=>{pending=undefined;});
     return pending;
   }
-  const models=await refreshModels();
-  signal?.throwIfAborted();
-  const worldInstanceId='seaside-town-1',archive=localArchive();
-  const plugin=await import('./vendor/companion/qqbot.mjs');
-  const qq=hostConnections({plugin,folder,worldInstanceId,qqAccess,legacy:process.env.EMA_FRIENDS_QQ==='1'});
-  const {access,connections}=qq;
-  let api;
-  try {
+  const accounts=new Map();
+  let catalog=[];
+  async function createTown(base,folder,old) {
+    const {worldInstanceId}=base;
+    let seen;
+    async function updates() {
+      const fresh=await refreshModels();
+      if (fresh) catalog=fresh;
+      if (seen!==catalog) return seen=catalog;
+    }
+    const models=await updates();
     signal?.throwIfAborted();
-    function approved(feature) {
-      const request=join(folder,feature+'.json');
-      if (!exists(request)) return;
-      if (privateFile(request).size>512) throw Error('INVALID_UPGRADE');
-      const {approval,expires,cutover}=JSON.parse(readFileSync(request,'utf8'));
-      const now=Date.now();
-      if (Number.isSafeInteger(expires) && expires>now && expires<=now+300000 && /^[a-f0-9]{64}$/.test(approval)) return {approval,cutover};
-    }
-    const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058'),chat=approved('seaside-r11-chat'),memory=approved('seaside-r12-memory'),living=approved('seaside-r13-living'),entities=approved('seaside-r13-entities'),ecology=approved('seaside-r13-ecology'),craft=approved('seaside-r13-craft'),culinary=approved('seaside-r14-culinary'),memoryDedupe=approved('seaside-r14-memory-dedupe'),perception=approved('seaside-r15-perception');
-    if ([upgrade,exact,online].filter(Boolean).length>1 || (online && !Number.isSafeInteger(online.cutover))) throw Error('INVALID_UPGRADE');
-    const config={...archive,bodyRule:2,catalogVersion:perceptionCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world,sdk,
-      cards:characterCards(sdk,avatar,root),models,refreshModels,connections,companion:{plugin,access},
-      adapters:{bilibili:companionBilibili({folder,worldInstanceId,connections})},
-      generate:request=>generatePenguin({...options,...request})};
+    const plugin=await import('./vendor/companion/qqbot.mjs');
+    const qq=hostConnections({plugin,folder,worldInstanceId,accounts,qqAccess:old?qqAccess:undefined,legacy:old && process.env.EMA_FRIENDS_QQ==='1'});
+    const {access,connections}=qq;
+    let api;
     try {
-      api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover,chatApproval:chat?.approval,memoryApproval:memory?.approval,livingApproval:living?.approval,entitiesApproval:entities?.approval,ecologyApproval:ecology?.approval,craftApproval:craft?.approval,culinaryApproval:culinary?.approval,memoryDedupeApproval:memoryDedupe?.approval,perceptionApproval:perception?.approval});
-    } catch (error) {
-      // A natural turn may have started during live handoff. Never refresh the
-      // approval on its behalf. Reopen unchanged only for a stale/idle fence.
-      if (!(online || chat || memory || living || entities || ecology || craft || culinary || memoryDedupe || perception) || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
-      console.warn(perception ? 'R15 perception upgrade not applied: new operator review required' : memoryDedupe ? 'R14 memory dedupe upgrade not applied: new operator review required' : culinary ? 'R14 culinary upgrade not applied: new operator review required' : craft ? 'R13 craft upgrade not applied: new operator review required' : ecology ? 'R13 ecology upgrade not applied: new operator review required' : entities ? 'R13 entities upgrade not applied: new operator review required' : living ? 'R13 living upgrade not applied: new operator review required' : memory ? 'R12 memory upgrade not applied: new operator review required' : chat ? 'R11 chat upgrade not applied: new operator review required' : 'M2/M3 not applied: new operator review required');
-      api=openTown(config);
+      signal?.throwIfAborted();
+      function approved(feature) {
+        if (!old) return;
+        const request=join(folder,feature+'.json');
+        if (!exists(request)) return;
+        if (privateFile(request).size>512) throw Error('INVALID_UPGRADE');
+        const {approval,expires,cutover}=JSON.parse(readFileSync(request,'utf8'));
+        const now=Date.now();
+        if (Number.isSafeInteger(expires) && expires>now && expires<=now+300000 && /^[a-f0-9]{64}$/.test(approval)) return {approval,cutover};
+      }
+      const upgrade=approved('seaside-life-054'),exact=approved('seaside-m2-m3'),online=approved('seaside-m2-m3-058'),chat=approved('seaside-r11-chat'),memory=approved('seaside-r12-memory'),living=approved('seaside-r13-living'),entities=approved('seaside-r13-entities'),ecology=approved('seaside-r13-ecology'),craft=approved('seaside-r13-craft'),culinary=approved('seaside-r14-culinary'),memoryDedupe=approved('seaside-r14-memory-dedupe'),perception=approved('seaside-r15-perception');
+      if ([upgrade,exact,online].filter(Boolean).length>1 || (online && !Number.isSafeInteger(online.cutover))) throw Error('INVALID_UPGRADE');
+      const config={...base,bodyRule:2,catalogVersion:perceptionCatalogVersion,viewer:'owner',projectId,worldInstanceId,card,world:old?world:undefined,sdk,
+        cards:characterCards(sdk,avatar,root),models,refreshModels:updates,connections,companion:{plugin,access},
+        adapters:{bilibili:companionBilibili({folder,worldInstanceId,connections})},
+        generate:request=>generatePenguin({...options,...request})};
+      try {
+        api=openTown({...config,upgradeApproval:upgrade?.approval,m2m3Approval:(online??exact)?.approval,m2m3Cutover:online?.cutover,chatApproval:chat?.approval,memoryApproval:memory?.approval,livingApproval:living?.approval,entitiesApproval:entities?.approval,ecologyApproval:ecology?.approval,craftApproval:craft?.approval,culinaryApproval:culinary?.approval,memoryDedupeApproval:memoryDedupe?.approval,perceptionApproval:perception?.approval});
+      } catch (error) {
+        // A natural turn may have started during live handoff. Never refresh the
+        // approval on its behalf. Reopen unchanged only for a stale/idle fence.
+        if (!(online || chat || memory || living || entities || ecology || craft || culinary || memoryDedupe || perception) || !['STALE_UPGRADE','UPGRADE_NOT_IDLE'].includes(error.message)) throw error;
+        console.warn(perception ? 'R15 perception upgrade not applied: new operator review required' : memoryDedupe ? 'R14 memory dedupe upgrade not applied: new operator review required' : culinary ? 'R14 culinary upgrade not applied: new operator review required' : craft ? 'R13 craft upgrade not applied: new operator review required' : ecology ? 'R13 ecology upgrade not applied: new operator review required' : entities ? 'R13 entities upgrade not applied: new operator review required' : living ? 'R13 living upgrade not applied: new operator review required' : memory ? 'R12 memory upgrade not applied: new operator review required' : chat ? 'R11 chat upgrade not applied: new operator review required' : 'M2/M3 not applied: new operator review required');
+        api=openTown(config);
+      }
+      qq.attach(api);
+      return {...api,async close(){try {await api.close();} finally {qq.close();}}};
+    } catch(error) {
+      try {qq.close();} finally {await api?.close();}
+      throw error;
     }
-    qq.attach(api);
-    return {...api,async close(){try {await api.close();} finally {qq.close();}}};
-  } catch(error) {
-    try {qq.close();} finally {await api?.close();}
-    throw error;
   }
+  return openUniverse({folder,projectId,createTown,rootLocked:true,legacyEnforced:'configured'});
 }

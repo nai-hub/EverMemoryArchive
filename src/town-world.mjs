@@ -296,9 +296,16 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
   }
 
   function view(personaId,allPlans=false) {
-    const at = tick();
     member(personaId);
     if (!get('SELECT 1 FROM world_actors WHERE id=?', personaId)) throw Error('FORBIDDEN');
+    return project(personaId,allPlans);
+  }
+  function emptyMap() {
+    if (get('SELECT 1 FROM world_actors')) throw Error('FORBIDDEN');
+    return project(null,false);
+  }
+  function project(personaId,allPlans) {
+    const at=tick();
     const envEnabled = isEnvironmentEnabled(db);
     const hasRev = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_revision'");
     const hasPlaceRegions = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_place_regions'");
@@ -442,5 +449,5 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     }
     return out;
   }
-  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, view, currentJoint };
+  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, view, emptyMap, currentJoint };
 }

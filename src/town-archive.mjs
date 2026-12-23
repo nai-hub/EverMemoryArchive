@@ -1,10 +1,11 @@
 // Operator-only. No HTTP, credential directory walk, model, gateway or scheduler.
 import {createCipheriv,createDecipheriv,createHash,randomBytes,randomUUID} from 'node:crypto';
-import {linkSync,mkdtempSync,readFileSync,readdirSync,rmSync,unlinkSync,writeFileSync} from 'node:fs';
-import {join,dirname} from 'node:path';
+import {linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmdirSync,rmSync,unlinkSync,writeFileSync} from 'node:fs';
+import {basename,join,dirname,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {checkLedger} from './gate.mjs';
 import {backupExistingStore,openStore} from './store.mjs';
-import {exists,privateDir,privateFile} from './town-maintenance.mjs';
+import {acquireWriter,archiveLayout,databaseExists,exists,privateDir,privateFile} from './town-maintenance.mjs';
 
 const magic=Buffer.from('EMA-TOWN-1\n');
 const limit=256*1024*1024;
@@ -76,45 +77,54 @@ function unseal(bytes,secret) {
   return {header,body};
 }
 
+function prepareTown({folder,projectId,worldInstanceId},copy,path,batchId) {
+  const details=inspect(copy,{projectId,worldInstanceId}),body=read(copy,limit-8192);
+  const header={format:1,layout:1,migrationHead:'town-1',generation:1,compatible:'0.4.0',batchId,
+    retentionPolicyVersion:1,deletions:0,objects:[],created:Date.now(),projectId,worldInstanceId,details,sha256:sha(body)};
+  // Batches rehearse all members together before publishing the manifest.
+  if (!batchId) quarantine(copy,header,header.sha256);
+  const secret=key(folder,true),sealed=seal(header,body,secret);
+  write(path,sealed);
+  unseal(read(path),secret);
+  return {name:randomUUID()+'.ema',sha256:sha(sealed),counts:details.counts,created:header.created};
+}
+
 export async function protectTown({folder,projectId,worldInstanceId}) {
   privateDir(folder);
   const file=join(folder,'town.sqlite');
-  privateFile(file);
+  check(databaseExists(file),'MISSING_DATABASE');
   const dir=join(folder,'backups');privateDir(dir,true);
   const temp=mkdtempSync(join(dir,'.snapshot-'));
   try {
-    const copy=join(temp,'town.sqlite');
+    const copy=join(temp,'town.sqlite'),path=join(temp,'archive');
     await backupExistingStore({file,projectId,worldInstanceId},copy);
-    const details=inspect(copy,{projectId,worldInstanceId}),body=read(copy,limit-8192);
-    // Earliest compatible reader for this unchanged archive layout.
-    const header={format:1,layout:1,migrationHead:'town-1',generation:1,compatible:'0.4.0',
-      retentionPolicyVersion:1,deletions:0,objects:[],created:Date.now(),projectId,worldInstanceId,details,sha256:sha(body)};
-    // A backup is publishable only after the same recovery used by apply has succeeded.
-    quarantine(copy,header,header.sha256);
-    const secret=key(folder,true),sealed=seal(header,body,secret),path=join(temp,'archive');
-    write(path,sealed);
-    unseal(read(path),secret);
-    const name=randomUUID()+'.ema';
-    linkSync(path,join(dir,name));unlinkSync(path);
-    return {name,sha256:sha(sealed),counts:details.counts,created:header.created};
+    const result=prepareTown({folder,projectId,worldInstanceId},copy,path);
+    linkSync(path,join(dir,result.name));unlinkSync(path);
+    return result;
   } finally {rmSync(temp,{recursive:true,force:true});}
 }
 
 // A restoration never replaces a live file. A distinct recovery generation
 // marks the copy, preserves the source ledger, and prevents any live dispatch.
-function quarantine(file,scope,source) {
+function quarantine(file,scope,source,{registry=false,standalone=false}={}) {
   const store=openStore({file,projectId:scope.projectId,worldInstanceId:scope.worldInstanceId});
   try {
     store.tx(db=>{
-      db.exec(`CREATE TABLE ema_recovery(generation INTEGER PRIMARY KEY,source TEXT NOT NULL) STRICT;
-        UPDATE turns SET state='STALE_VERSION',revision=revision+1 WHERE state IN ('running','queued');
+      db.exec('CREATE TABLE ema_recovery(generation INTEGER PRIMARY KEY,source TEXT NOT NULL) STRICT');
+      // No evidence of a non-send can be inferred from a historical reserve.
+      const freeze=` SET state=CASE WHEN state='metered' THEN 'settled' ELSE 'unknown' END
+        WHERE state IN ('reserved','possible','metered')`;
+      if (registry) db.exec('UPDATE universe_attempts'+freeze);
+      if (!registry || db.prepare("SELECT 1 FROM sqlite_schema WHERE name='gate_attempt'").get())
+        db.exec('UPDATE gate_attempt'+freeze);
+      if (standalone && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='town_presence'").get())
+        db.exec("UPDATE town_presence SET state='AWAY' WHERE state='PRESENT'");
+      if (!registry) db.exec(`UPDATE turns SET state='STALE_VERSION',revision=revision+1 WHERE state IN ('running','queued');
         UPDATE town_inputs SET status='STALE_VERSION' WHERE status='pending';
         UPDATE town_channel_outbox SET due=NULL,status=CASE WHEN claimed=1 THEN 'DELIVERY_UNKNOWN' ELSE 'REJECTED' END
           WHERE due IS NOT NULL;
         UPDATE town_channel_links SET status='EXPIRED',audience=NULL,action=NULL,untilMs=NULL,controlActor=NULL,
           cursor=NULL,bindingVersion=bindingVersion+1 WHERE status<>'DISCONNECTED';
-        UPDATE gate_attempt SET state=CASE state WHEN 'reserved' THEN 'released' WHEN 'metered' THEN 'settled' ELSE 'unknown' END,
-          reason='isolated recovery' WHERE state IN ('reserved','possible','metered');
         UPDATE town_commands SET result='{}' WHERE kind='train';
         DELETE FROM town_training;`);
       db.prepare('INSERT INTO ema_recovery VALUES(2,?)').run(source);
@@ -127,31 +137,45 @@ function quarantine(file,scope,source) {
         DROP TABLE ema_store;
         ALTER TABLE restored_store RENAME TO ema_store;`);
     });
-    inventory(store.db);
     store.db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE');
   } finally {store.close();}
   const reader=new DatabaseSync(file,{readOnly:true});
   try {
     reader.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
-    check(reader.prepare('SELECT 1 FROM ema_store WHERE recovery_generation=2 AND database_id=?').get(scope.details.databaseId));
-    check(JSON.stringify(inventory(reader).counts)===JSON.stringify(scope.details.counts));
+    check(reader.prepare('SELECT 1 FROM ema_store WHERE recovery_generation=2 AND database_id=?').get(registry?scope.databaseId:scope.details.databaseId));
+    if (registry) inventoryRegistry(reader);
+    else check(JSON.stringify(inventory(reader).counts)===JSON.stringify(scope.details.counts));
   } finally {reader.close();}
 }
-export function recoverTown({folder,projectId,worldInstanceId,name,target,apply=false}) {
+function safeTarget(folder,target) {
+  check(typeof target==='string' && target===resolve(target) && target!==folder &&
+    !target.split('/').some(n=>['.ema_dev','.penguin','worlds','backups','universe-backups'].includes(n)) &&
+    (!target.startsWith(folder+'/') || (dirname(target)===folder && /^[a-zA-Z0-9_-]+$/.test(basename(target)))),'UNSAFE_TARGET');
+  privateDir(dirname(target));
+}
+
+function unpackTown({folder,projectId,worldInstanceId,name},file,path) {
   privateDir(folder);privateDir(join(folder,'backups'));
   check(typeof name==='string' && /^[a-f0-9-]{36}\.ema$/.test(name));
-  const bytes=read(join(folder,'backups',name)),source=sha(bytes);
+  const bytes=read(path??join(folder,'backups',name)),source=sha(bytes);
   const {header,body}=unseal(bytes,key(folder));
   check(header.projectId===projectId && header.worldInstanceId===worldInstanceId,'SCOPE_MISMATCH');
+  write(file,body);
+  check(JSON.stringify(inspect(file,header))===JSON.stringify(header.details),'INVALID_SNAPSHOT');
+  return {header,source};
+}
+
+export function recoverTown({folder,projectId,worldInstanceId,name,target,apply=false}) {
+  privateDir(folder);
+  check(typeof apply==='boolean');
   const temp=mkdtempSync(join(folder,'.verify-'));
   try {
-    const file=join(temp,'copy.sqlite');write(file,body);
-    check(JSON.stringify(inspect(file,header))===JSON.stringify(header.details),'INVALID_SNAPSHOT');
-    quarantine(file,header,source);
+    const file=join(temp,'copy.sqlite');
+    const {header,source}=unpackTown({folder,projectId,worldInstanceId,name},file);
+    quarantine(file,header,source,{standalone:true});
     const result={name,sha256:source,created:header.created,counts:header.details.counts,version:header.details.version};
     if (!target) {check(!apply);return {...result,status:'verified'};}
-    privateDir(dirname(target));
-    check(target!==folder && !target.startsWith(folder+'/backups/') && !target.split('/').some(n=>['.ema_dev','.penguin'].includes(n)),'UNSAFE_TARGET');
+    safeTarget(folder,target);
     const dest=join(target,'town.sqlite');
     if (exists(target)) {
       privateDir(target);
@@ -171,4 +195,257 @@ export function recoverTown({folder,projectId,worldInstanceId,name,target,apply=
     linkSync(file,dest);unlinkSync(file);
     return {...result,status:'restored-isolated',generation:2};
   } finally {rmSync(temp,{recursive:true,force:true});}
+}
+
+// The registry is a separate store. Its encrypted manifest is the commit point
+// for the batch, including installations which have never had a root town.
+const registryId='ema-universe-v1',legacy='seaside-town-1';
+const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function worldFolder(folder,id) {
+  if (id===legacy) return folder;
+  check(uuid(id),'INVALID_WORLD');
+  privateDir(join(folder,'worlds'));
+  const dir=join(folder,'worlds',id);privateDir(dir);return dir;
+}
+function reader(file,fn) {
+  check(databaseExists(file),'MISSING_DATABASE');
+  const db=new DatabaseSync(file,{readOnly:true});
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
+    return fn(db);
+  } finally {db.close();}
+}
+function inventoryRegistry(db) {
+  const one=sql=>db.prepare(sql).get();
+  check(one('PRAGMA integrity_check').integrity_check==='ok' && !one('PRAGMA foreign_key_check'));
+  const rows=db.prepare(`SELECT worldInstanceId,databaseId,packId,packVersion,lifecycle,runGeneration
+    FROM world_registry ORDER BY worldInstanceId`).all();
+  check(rows.every(r=>r.lifecycle==='READY' && r.databaseId && r.runGeneration>0 &&
+    (r.worldInstanceId===legacy || uuid(r.worldInstanceId))),'INCOMPLETE_WORLD');
+  check(!one(`SELECT 1 FROM soul_registry s LEFT JOIN soul_residency r USING(soulId)
+    LEFT JOIN soul_world_bindings b USING(soulId,worldInstanceId)
+    WHERE r.state IS NOT 'RESIDENT' OR r.generation<1 OR r.transferId IS NOT NULL OR b.personaId IS NULL
+      OR NOT EXISTS(SELECT 1 FROM soul_world_bindings WHERE soulId=s.soulId AND worldInstanceId=s.birthWorldId)`),
+    'INCOMPLETE_RESIDENCE');
+  if (one("SELECT 1 FROM sqlite_schema WHERE name='soul_transfers'"))
+    check(!one('SELECT 1 FROM soul_transfers'),'UNSUPPORTED_TRANSFER');
+  const budget=one('SELECT * FROM app_budget WHERE singleton=1');
+  check(budget && budget.revision>=0 && budget.imported===Number(rows.some(r=>r.worldInstanceId===legacy)) &&
+    [0,1].includes(budget.review),'INCOMPLETE_BUDGET');
+  check(!one(`SELECT 1 FROM universe_attempts a LEFT JOIN world_registry w USING(worldInstanceId)
+    WHERE (a.worldInstanceId IS NOT NULL AND w.databaseId IS NULL) OR a.bucket<0 OR a.worst<0
+      OR a.budgetRevision<0 OR a.budgetRevision>(SELECT revision FROM app_budget WHERE singleton=1)
+      OR a.state NOT IN ('reserved','possible','unknown','metered','settled','released')
+      OR (a.state IN ('settled','metered')) != (a.actual IS NOT NULL) OR a.actual<0`),'INCOMPLETE_LEDGER');
+  checkLedger(db,db,null);
+  return rows;
+}
+function checkProjection(db,registry,row) {
+  const {worldInstanceId:id,databaseId,packId,packVersion}=row;
+  const project=registry.prepare('SELECT project_id FROM ema_store').get().project_id;
+  check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND database_id=? AND project_id=? AND
+    world_instance_id=? AND recovery_generation=1`).get(databaseId,project,id),'SCOPE_MISMATCH');
+  check(db.prepare('SELECT 1 FROM world_pack_manifests WHERE worldInstanceId=? AND packId=? AND packVersion=?')
+    .get(id,packId,packVersion),'WORLD_PACK_CONFLICT');
+  const expected=registry.prepare(`SELECT b.personaId,b.soulId,r.generation,r.worldInstanceId FROM soul_world_bindings b
+    JOIN soul_residency r USING(soulId) WHERE b.worldInstanceId=? ORDER BY b.personaId`).all(id);
+  const actual=db.prepare(`SELECT t.id,p.* FROM town_people t LEFT JOIN town_presence p ON p.personaId=t.id ORDER BY t.id`).all();
+  check(actual.length===expected.length && actual.length===db.prepare('SELECT count(*) n FROM town_presence').get().n &&
+    actual.every((a,i)=>{
+      const b=expected[i];
+      return a.id===b.personaId && a.soulId===b.soulId && a.transferId===null && a.generation>=1 &&
+        (b.worldInstanceId===id ? a.state==='PRESENT' && a.generation===b.generation : a.state==='AWAY' && a.generation<b.generation);
+    }),'INCOMPLETE_RESIDENCE');
+  checkLedger(db,registry,id);
+}
+function currentRegistry(folder,projectId,verifiedWatermark) {
+  return reader(join(folder,'universe.sqlite'),db=>{
+    check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND project_id=? AND world_instance_id=? AND
+      recovery_generation=1`).get(projectId,registryId),'SCOPE_MISMATCH');
+    const rows=inventoryRegistry(db),hasRoot=rows.some(r=>r.worldInstanceId===legacy);
+    // Only readBatch supplies a watermark. It binds the registry database ID,
+    // membership, residency and ledger before any absent source file is allowed.
+    const restoring=verifiedWatermark!==undefined;
+    if (restoring) check(recoveryWatermark(db)===verifiedWatermark,'STALE_BATCH');
+    const dir=join(folder,'worlds'),hasWorlds=exists(dir);
+    if (hasWorlds) privateDir(dir);
+    const ids=rows.map(r=>r.worldInstanceId).filter(id=>id!==legacy);
+    check(same(ids,hasWorlds?readdirSync(dir).sort():[]),'INCOMPLETE_WORLD');
+    if (!hasRoot) {
+      check(!databaseExists(join(folder,'town.sqlite')),'INCOMPLETE_WORLD');
+      check(!['backups','recovery.key','recovery.sha256'].some(name=>exists(join(folder,name))),'ORPHAN_DATABASE');
+    }
+    let missing=false;
+    for (const row of rows) {
+      const file=join(worldFolder(folder,row.worldInstanceId),'town.sqlite');
+      if (!databaseExists(file)) {
+        check(restoring,row.worldInstanceId===legacy?'INCOMPLETE_WORLD':'MISSING_DATABASE');
+        missing=true;
+        continue;
+      }
+      reader(file,world=>checkProjection(world,db,row));
+    }
+    return {rows,missing};
+  });
+}
+
+export function inspectInstallation({folder,projectId}) {
+  const layout=archiveLayout(folder);
+  if (layout!=='universe') return {layout,hasRoot:layout==='legacy'};
+  const {rows}=currentRegistry(folder,projectId);
+  return {layout,hasRoot:rows.some(r=>r.worldInstanceId===legacy)};
+}
+
+function residence(db,id) {
+  return db.prepare(`SELECT soulId,generation FROM soul_residency WHERE worldInstanceId=? ORDER BY soulId`).all(id);
+}
+function recoveryWatermark(db) {
+  const hash=createHash('sha256');
+  for (const sql of ['SELECT database_id FROM ema_store','SELECT * FROM app_budget',
+    'SELECT * FROM universe_attempts ORDER BY attemptId','SELECT worldInstanceId,databaseId FROM world_registry ORDER BY worldInstanceId',
+    'SELECT * FROM soul_residency ORDER BY soulId','SELECT * FROM soul_world_bindings ORDER BY soulId,worldInstanceId']) {
+    for (const row of db.prepare(sql).iterate()) hash.update(JSON.stringify(row)+'\n');
+  }
+  return hash.digest('hex');
+}
+
+// Hold the root lease first, then each child lease in registry order. Check
+// data_version and file identity as well, including archived worlds.
+async function capture(folder,projectId,temp,locks) {
+  const {rows}=currentRegistry(folder,projectId);
+  const guards=[];
+  const sources=[{folder,worldInstanceId:registryId,file:join(folder,'universe.sqlite')},...rows.map(row=>{
+    const root=worldFolder(folder,row.worldInstanceId);
+    return {...row,folder:root,file:join(root,'town.sqlite')};
+  })];
+  try {
+    for (const [i,source] of sources.entries()) {
+      if (source.folder!==folder) locks.push(acquireWriter(source.folder));
+      const before=privateFile(source.file),db=new DatabaseSync(source.file,{readOnly:true});
+      const guard={db,before,file:source.file};guards.push(guard);
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
+      guard.version=db.prepare('PRAGMA data_version').get().data_version;
+      source.copy=join(temp,`snapshot-${i}.sqlite`);
+    }
+    for (const source of sources) {
+      const snapshot=await backupExistingStore({...source,projectId},source.copy);
+      check(!source.databaseId || source.databaseId===snapshot.databaseId,'SCOPE_MISMATCH');
+      source.databaseId=snapshot.databaseId;
+    }
+    for (const {db,before,file,version} of guards) {
+      const after=privateFile(file);
+      check(before.dev===after.dev && before.ino===after.ino && version===db.prepare('PRAGMA data_version').get().data_version,'STALE_BATCH');
+    }
+    return sources;
+  } finally {
+    for (const {db} of guards) db.close();
+  }
+}
+
+export async function protectUniverse({folder,projectId},onVerified) {
+  privateDir(folder);
+  const unlock=acquireWriter(folder),locks=[];
+  let temp;
+  try {
+    check(archiveLayout(folder)==='universe','MISSING_REGISTRY');
+    temp=mkdtempSync(join(folder,'.batch-'));
+    const [registry,...worlds]=await capture(folder,projectId,temp,locks);
+    const dir=join(folder,'universe-backups');privateDir(dir,true);privateDir(join(dir,'backups'),true);
+    const batchId=randomUUID(),name=batchId+'.universe.ema',members=[],staged=[];
+    reader(registry.copy,db=>{
+      for (const [i,world] of worlds.entries()) {
+        const {worldInstanceId,databaseId}=world,path=join(temp,`member-${i}`);
+        privateDir(join(world.folder,'backups'),true);
+        const archive=prepareTown({...world,projectId},world.copy,path,batchId);
+        members.push({worldInstanceId,databaseId,name:archive.name,sha256:archive.sha256,residence:residence(db,worldInstanceId)});
+        staged.push({path,dest:join(world.folder,'backups',archive.name)});
+      }
+    });
+    const body=read(registry.copy),index=Buffer.from(JSON.stringify(members));
+    const length=Buffer.alloc(4);length.writeUInt32BE(index.length);
+    const payload=Buffer.concat([length,index,body]);
+    const header={format:1,layout:1,generation:1,compatible:'0.4.0',retentionPolicyVersion:1,deletions:0,objects:[],
+      projectId,worldInstanceId:registryId,created:Date.now(),batchId,sha256:sha(payload),databaseId:registry.databaseId,registrySha256:sha(body)};
+    const path=join(temp,'batch');
+    write(path,seal(header,payload,key(dir,true)));
+    const {result}=readBatch({folder,projectId,name},mkdtempSync(join(temp,'.verify-')),{path,staged});
+    // No manifest is visible until every encrypted member has been verified.
+    for (const entry of [...staged,{path,dest:join(dir,'backups',name)}]) {
+      linkSync(entry.path,entry.dest);unlinkSync(entry.path);
+    }
+    return onVerified?await onVerified(result):result;
+  } finally {
+    try {if (temp) rmSync(temp,{recursive:true,force:true});}
+    finally {
+      try {for (const release of locks.reverse()) release();} finally {unlock();}
+    }
+  }
+}
+
+function readBatch({folder,projectId,name},temp,prepared) {
+  check(typeof name==='string' && name.endsWith('.universe.ema') && uuid(name.slice(0,-'.universe.ema'.length)));
+  const dir=join(folder,'universe-backups');privateDir(dir);privateDir(join(dir,'backups'));
+  const bytes=read(prepared?.path??join(dir,'backups',name)),source=sha(bytes);
+  const {header,body}=unseal(bytes,key(dir));
+  check(header.projectId===projectId && header.worldInstanceId===registryId && header.batchId+'.universe.ema'===name,'SCOPE_MISMATCH');
+  const end=4+body.readUInt32BE();
+  check(end<body.length && sha(body.subarray(end))===header.registrySha256,'INVALID_SNAPSHOT');
+  const members=JSON.parse(body.toString('utf8',4,end));
+  const copy=join(temp,'universe.sqlite');write(copy,body.subarray(end));
+  const registry=openStore({file:copy,projectId,worldInstanceId:registryId});
+  let watermark;
+  try {
+    const rows=inventoryRegistry(registry.db);
+    check(registry.databaseId===header.databaseId && Array.isArray(members) && members.length===rows.length);
+    watermark=recoveryWatermark(registry.db);
+    for (const [i,row] of rows.entries()) {
+      const member=members[i],id=row.worldInstanceId;
+      check(member.worldInstanceId===id && member.databaseId===row.databaseId &&
+        same(member.residence,residence(registry.db,id)),'INCOMPLETE_RESIDENCE');
+      const scope={folder:worldFolder(folder,id),projectId,worldInstanceId:id,name:member.name};
+      const dest=id===legacy?temp:join(temp,'worlds',id);privateDir(dest,true);
+      const file=join(dest,'town.sqlite'),town=unpackTown(scope,file,prepared?.staged[i].path);
+      check(town.source===member.sha256 && town.header.batchId===header.batchId,'MIXED_BATCH');
+      reader(file,db=>checkProjection(db,registry.db,row));
+      quarantine(file,town.header,town.source);
+    }
+  } finally {registry.close();}
+  quarantine(copy,header,source,{registry:true});
+  const result={name,status:'verified',sha256:source,databaseId:header.databaseId,
+    members:members.map(({worldInstanceId,databaseId,name,sha256})=>({worldInstanceId,databaseId,name,sha256}))};
+  return {result,watermark};
+}
+
+export function verifyUniverse({folder,projectId,name}) {
+  privateDir(folder);
+  const temp=mkdtempSync(join(folder,'.verify-'));
+  try {return readBatch({folder,projectId,name},temp).result;}
+  finally {rmSync(temp,{recursive:true,force:true});}
+}
+
+export function recoverUniverse({folder,projectId,name,target,apply=false}) {
+  privateDir(folder);safeTarget(folder,target);
+  check(typeof apply==='boolean' && !exists(target),'TARGET_EXISTS');
+  const temp=mkdtempSync(join(dirname(target),'.restore-'));
+  let unlock;
+  try {
+    const {result,watermark}=readBatch({folder,projectId,name},temp);
+    if (apply) unlock=acquireWriter(folder);
+    // A lost registry can only be reconstructed as a generation-2 copy for
+    // inspection. Its ledger and residence must never authorize dispatch.
+    if (databaseExists(join(folder,'universe.sqlite'))) {
+      if (currentRegistry(folder,projectId,watermark).missing) result.review='MISSING_WORLD';
+    } else {
+      result.review='MISSING_REGISTRY';
+    }
+    if (!apply) return {...result,status:'ready',generation:2,dispatch:'blocked'};
+    // Reserve the new name exclusively. Rename the complete private tree over
+    // our empty reservation so no partially recovered database is observable.
+    mkdirSync(target,{mode:0o700});
+    try {renameSync(temp,target);} catch(e) {rmdirSync(target);throw e;}
+    return {...result,status:'restored-isolated',generation:2,dispatch:'blocked'};
+  } finally {
+    try {unlock?.();} finally {rmSync(temp,{recursive:true,force:true});}
+  }
 }
