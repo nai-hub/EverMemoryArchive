@@ -1,0 +1,206 @@
+{
+  "schema": "ema.world-pack/v1",
+  "id": "preset.cyber_loft",
+  "version": "1.0.0",
+  "meta": {
+    "name": "雨夜霓虹公寓",
+    "tagline": "塔下是霓虹倒影，塔顶有整包回收的旧零件。",
+    "loreSummary": "这座城没有日出。悬轨穿过高楼，沿线的车站各有一色霓虹。塔里的修理铺把旧机器拆成零件，照着型号分包。酸雨会打湿露天的物件，楼里能避雨。",
+    "theme": { "accent": "#af397c", "surface": "neon" }
+  },
+  "environment": {
+    "enabled": true,
+    "cycleMode": "perpetual_night",
+    "weatherKinds": [
+      { "kind": "clear", "label": "雨歇", "wetDeltaPerHour": -180 },
+      { "kind": "acid_rain", "label": "酸雨", "wetDeltaPerHour": 600, "dampensOutdoor": true }
+    ]
+  },
+  "regions": [
+    {
+      "id": "tower",
+      "name": "悬轨塔楼",
+      "allowedNeighbors": ["tower", "rooftop", "neon"],
+      "availableSights": []
+    },
+    {
+      "id": "rooftop",
+      "name": "屋顶航道",
+      "allowedNeighbors": ["rooftop", "tower"],
+      "availableSights": ["airway"]
+    },
+    {
+      "id": "neon",
+      "name": "高架桥下",
+      "allowedNeighbors": ["neon", "tower"],
+      "availableSights": ["reflections"]
+    }
+  ],
+  "sights": [
+    { "id": "airway", "name": "楼顶连成虚线的红色航标", "allowedRegions": ["rooftop"], "focusable": true },
+    { "id": "reflections", "name": "运河里倒悬的霓虹站名", "allowedRegions": ["neon"], "focusable": true }
+  ],
+  "places": [
+    {
+      "id": "loft",
+      "name": "塔内公寓",
+      "regionId": "tower",
+      "sheltered": true,
+      "temperature": "mild",
+      "connectIds": ["helipad", "neon-street"]
+    },
+    {
+      "id": "helipad",
+      "name": "露天停机坪",
+      "regionId": "rooftop",
+      "sheltered": false,
+      "temperature": "cold",
+      "connectIds": ["loft"],
+      "sightIds": ["airway"]
+    },
+    {
+      "id": "neon-street",
+      "name": "霓虹街区",
+      "regionId": "neon",
+      "sheltered": false,
+      "temperature": "mild",
+      "connectIds": ["loft"],
+      "sightIds": ["reflections"]
+    }
+  ],
+  "catalog": {
+    "templates": ["workbench", "lamp", "bed", "seat"],
+    "tagGroups": {},
+    "defs": [
+      {
+        "defId": "fixture.workbench",
+        "kind": "fixture",
+        "name": "装配工作台",
+        "template": "workbench",
+        "tags": [],
+        "salienceTier": 1,
+        "affordances": ["assemble"]
+      },
+      {
+        "defId": "fixture.inspection_lamp",
+        "kind": "fixture",
+        "name": "回收区检修灯",
+        "template": "lamp",
+        "tags": [],
+        "salienceTier": 1,
+        "affordances": ["switch_on", "switch_off"]
+      },
+      {
+        "defId": "fixture.steady_lamp",
+        "kind": "fixture",
+        "name": "常亮灯",
+        "template": "lamp",
+        "tags": [],
+        "salienceTier": 1,
+        "affordances": []
+      },
+      {
+        "defId": "fixture.bunk",
+        "kind": "fixture",
+        "name": "壁龛床",
+        "template": "bed",
+        "tags": [],
+        "salienceTier": 1,
+        "affordances": ["lie_down", "get_up"]
+      },
+      {
+        "defId": "fixture.station_seat",
+        "kind": "fixture",
+        "name": "河岸候车长椅",
+        "template": "seat",
+        "tags": [],
+        "salienceTier": 2,
+        "affordances": ["sit", "stand"]
+      },
+      {
+        "defId": "book.repair_manual",
+        "kind": "book",
+        "name": "《夜班维修手册》",
+        "tags": ["book"],
+        "salienceTier": 1,
+        "affordances": [],
+        "pages": [
+          "露天停机坪的回收零件包，封口印着一道斜杠。那是老站的记号，意思是里面的基板、芯片和插针已经配齐，一包正好一套。",
+          "塔内公寓的装配工作台每次用一包回收零件，六十秒组好一块电路板。由开工的人回到原台取件。页脚画着一段悬轨，弯道恰好和板上的铜线重合。"
+        ]
+      },
+      {
+        "defId": "food.paste",
+        "kind": "consumable",
+        "name": "芝麻味营养膏",
+        "tags": ["food"],
+        "salienceTier": 2,
+        "affordances": [],
+        "consumable": { "kind": "food", "total": 24, "portions": 24 }
+      },
+      {
+        "defId": "water.filtered",
+        "kind": "consumable",
+        "name": "过滤饮用水",
+        "tags": ["water"],
+        "salienceTier": 2,
+        "affordances": [],
+        "consumable": { "kind": "water", "total": 36, "portions": 36 }
+      },
+      {
+        "defId": "material.parts_kit",
+        "kind": "material",
+        "name": "回收零件包",
+        "tags": ["parts_kit"],
+        "salienceTier": 1,
+        "affordances": [],
+        "consumable": { "kind": "ingredient", "total": 4, "portions": 4 }
+      },
+      {
+        "defId": "item.circuit_board",
+        "kind": "item",
+        "name": "电路板",
+        "tags": ["circuit_board"],
+        "salienceTier": 1,
+        "affordances": []
+      }
+    ],
+    "systemFixtures": [
+      { "id": "loft-light", "defId": "fixture.steady_lamp", "name": "公寓长明灯", "placeId": "loft", "role": "eternal_lamp", "lit": true },
+      { "id": "beacon", "defId": "fixture.steady_lamp", "name": "停机坪航标灯", "placeId": "helipad", "role": "eternal_lamp", "lit": true },
+      { "id": "station-light", "defId": "fixture.steady_lamp", "name": "霓虹站牌灯", "placeId": "neon-street", "role": "eternal_lamp", "lit": true }
+    ]
+  },
+  "entities": [
+    { "id": "workbench", "defId": "fixture.workbench", "placeId": "loft" },
+    { "id": "bunk", "defId": "fixture.bunk", "placeId": "loft" },
+    { "id": "manual", "defId": "book.repair_manual", "placeId": "loft" },
+    { "id": "paste", "defId": "food.paste", "placeId": "loft" },
+    { "id": "filtered-water", "defId": "water.filtered", "placeId": "loft" },
+    { "id": "inspection-lamp", "defId": "fixture.inspection_lamp", "placeId": "helipad", "lit": true },
+    { "id": "parts-kit", "defId": "material.parts_kit", "placeId": "helipad" },
+    { "id": "station-seat", "defId": "fixture.station_seat", "placeId": "neon-street", "capacity": 2 }
+  ],
+  "recipes": [
+    {
+      "id": "assemble_board",
+      "name": "组装电路板",
+      "applianceTemplates": ["workbench"],
+      "affordance": "assemble",
+      "durationSec": 60,
+      "minInputs": 1,
+      "maxInputs": 1,
+      "requiredTags": ["parts_kit"],
+      "outputDefId": "item.circuit_board",
+      "outputPortions": 1
+    }
+  ],
+  "ecology": {
+    "weatherWeights": { "clear": 1, "acid_rain": 4 },
+    "spawnPool": [
+      { "defId": "material.parts_kit", "weight": 1, "placeIds": ["helipad"], "limit": 1 },
+      { "defId": "food.paste", "weight": 1, "placeIds": ["loft"], "limit": 1 },
+      { "defId": "water.filtered", "weight": 1, "placeIds": ["loft"], "limit": 1 }
+    ]
+  }
+}

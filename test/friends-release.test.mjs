@@ -10,6 +10,7 @@ import {join,resolve,dirname} from 'node:path';
 import {parseOptions,release} from '../scripts/friends-release.mjs';
 
 const repo=resolve(import.meta.dirname,'..');
+const presetFiles=['seaside','cyber-loft','arcane-courtyard'].map(id=>`presets/${id}.pack.json`);
 const soloPackage=join(repo,'dist/ema-friends-upXshy/package');
 const townPackages={
   '0.6.8':join(repo,'dist/ema-friends-iSdlFn/package'),
@@ -77,6 +78,9 @@ function fixture(bundle,version='0.6.9') {
   if (!legacy) {
     put(join(code,lib,'cards.mjs'),'export default [];');
     put(join(code,lib,'cards.json'),'[]');
+    for (const file of presetFiles) {
+      put(join(code,lib,file),readFileSync(join(repo,'plugin/workbenches/ema-friends/lib',file)));
+    }
   }
   for (const file of engines) put(join(code,lib,'engine',file+'.mjs'),version);
   for (const file of ui) put(join(code,'ui',file),version);
@@ -392,7 +396,7 @@ if (process.argv[2]!=='isolated') {
     await assert.rejects(run({rollback:true}));
     const receipt=JSON.parse(readFileSync(join(target,'.plugin.json')));
     assert.equal(receipt.pluginVersion,'0.6.9');assert.equal(receipt.version,'2026.12.23.2');
-    for (const file of ['cards.mjs','cards.json']) assert.ok(receipt.files.includes('lib-v069/'+file));
+    for (const file of ['cards.mjs','cards.json',...presetFiles]) assert.ok(receipt.files.includes('lib-v069/'+file));
     put(join(target,'lib-v050','service.mjs'),'stale');
     await assert.rejects(run(apply),/Mixed library directories/);
     assert.equal(locks,1);
@@ -415,7 +419,7 @@ if (process.argv[2]!=='isolated') {
       await assert.rejects(run(apply),/Incompatible workbench/);
     }
     put(manifest,savedManifest);
-    for (const file of ['cards.mjs','cards.json']) {
+    for (const file of ['cards.mjs','cards.json',...presetFiles]) {
       const path=join(code,'lib-v069',file),saved=readFileSync(path);
       rmSync(path);
       await assert.rejects(run(apply),/Incompatible workbench/);

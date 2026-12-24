@@ -2915,7 +2915,28 @@ async function worldLibraryFlow(width) {
   const posts = path => writes.filter(r => r.path===path);
   const button = name => page.getByRole('button',{name,exact:true});
   const click = name => button(name).click();
-  const worlds = async () => (await (await page.request.get(base+'worlds')).json()).worlds;
+  const library = async () => (await page.request.get(base+'worlds')).json();
+  const worlds = async () => (await library()).worlds;
+  async function previewPreset({name,tagline,loreSummary,version}) {
+    const card = page.getByRole('article').filter({has:page.getByRole('heading',{name,exact:true})});
+    assert.equal(await card.locator('p').innerText(),tagline);
+    await card.getByRole('button',{name:`预览世界「${name}」`,exact:true}).click();
+    assert.equal(await page.innerText('.world-preview h2'),name);
+    const text = await page.innerText('.world-preview');
+    assert.ok(text.includes(loreSummary) && text.includes(version));
+    await layout('preview '+name);
+  }
+  async function createPreset(preset) {
+    await click('选择预设世界卡');
+    await previewPreset(preset);
+    await page.screenshot({path:join(out,`${preset.id}-preview-${width}.png`)});
+    await click('确认创建世界');
+    await page.waitForSelector('#first');
+    assert.equal(await page.innerText('#welcome h1'),preset.name+' · 还没有居民');
+    const {body} = posts('world/create').at(-1);
+    assert.deepEqual(body,{requestId:body.requestId,presetId:preset.id,version:preset.version});
+    assert.deepEqual((await worlds()).filter(w => w.packId===preset.id).map(w => w.residents),[0]);
+  }
   const entry = id => page.locator(`.world-entry[data-world="${id}"]`);
   const enterWorld = id => entry(id).getByRole('button',{name:'进入世界'}).click();
   const saveRole = async () => {
@@ -2993,7 +3014,10 @@ async function worldLibraryFlow(width) {
     });
     await page.goto(app.origin);
     await page.waitForSelector('.world-library');
-    assert.deepEqual(await worlds(),[]);
+    const {worlds:initial,presets} = await library();
+    assert.deepEqual(initial,[]);
+    assert.deepEqual(presets.map(p => p.id),['preset.seaside','preset.cyber_loft','preset.arcane_courtyard']);
+    const [seaside,...newPresets] = presets;
     await page.click('.universe-budget summary');
     await page.fill('#app-cap','3.5');
     await click('保存应用预算');
@@ -3002,8 +3026,14 @@ async function worldLibraryFlow(width) {
     assert.deepEqual(Object.keys(posts('app/budget')[0].body).sort(),['dayCap','requestId','version']);
     await layout('empty library');
     await click('选择预设世界卡');
-    await click('预览世界');
-    await click('返回修改');
+    assert.deepEqual(await page.locator('.world-library article h2').allTextContents(),['海边小镇','雨夜霓虹公寓','浮空魔法庭院']);
+    await layout('world presets');
+    await page.screenshot({path:join(out,`world-presets-${width}.png`)});
+    await previewPreset(seaside);
+    await click('返回预设选择');
+    await previewPreset(newPresets[0]);
+    await click('取消');
+    assert.equal(posts('world/create').length,0);
     assert.deepEqual(await worlds(),[]);
     await click('自己设计世界');
     await page.fill('#world-name','已取消的设计');
@@ -3151,10 +3181,7 @@ async function worldLibraryFlow(width) {
     await button('只读查看').waitFor();
     await click('正常运行');
     await button('暂停').waitFor();
-    await click('选择预设世界卡');
-    await click('预览世界');
-    await click('确认创建世界');
-    await page.waitForSelector('#first');
+    await createPreset(seaside);
     await click('让已有朋友穿越');
     assert.match(await page.innerText('.transfer-route'),/小月.*暮光群岛/s);
     await layout('empty world transfer');
@@ -3399,6 +3426,15 @@ async function worldLibraryFlow(width) {
     assert.equal(posts('world/transfer').length,4);
     assert.deepEqual(errors,[]);
     console.log(`R16-06 synthetic pending and landing projections verified at ${width}px`);
+
+    await page.click('#close');
+    for (const preset of newPresets) {
+      await click('世界管理');
+      await createPreset(preset);
+    }
+    assert.equal(posts('create').length,creates);
+    assert.deepEqual(errors,[]);
+    console.log(`R16-07 preset previews and zero-resident creation verified at ${width}px`);
   } catch (e) {
     console.error(errors,(await page.locator('body').innerText()).slice(0,400));
     throw e;

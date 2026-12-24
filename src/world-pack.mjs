@@ -1,6 +1,8 @@
 // WorldPack v1 is data, not a module loader. Paths and executable rules are never supplied by a pack.
 import { types } from 'node:util';
 import seaside from '../plugin/workbenches/ema-friends/lib/presets/seaside.pack.json' with {type:'json'};
+import cyberLoft from '../plugin/workbenches/ema-friends/lib/presets/cyber-loft.pack.json' with {type:'json'};
+import arcaneCourtyard from '../plugin/workbenches/ema-friends/lib/presets/arcane-courtyard.pack.json' with {type:'json'};
 import seed from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
 import {containsToolProtocol, digest} from './runtime.mjs';
 import {validTemperature} from './body-dimensions.mjs';
@@ -241,6 +243,9 @@ export function validateWorldPack(input) {
   validateCatalog(p,validateGeography(p));
   return freeze(p);
 }
+
+// Only new worlds use this catalog. Existing worlds reopen their own manifest.
+export const WORLD_PRESETS = Object.freeze([SEASIDE_PACK, validateWorldPack(cyberLoft), validateWorldPack(arcaneCourtyard)]);
 
 // Logical v1 JSON files, never filesystem paths. The archive/ZIP boundary is
 // separate. A section cannot override a header field, or another section.

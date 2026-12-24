@@ -400,7 +400,7 @@ function worldLibrary(list, signal, openBudget) {
     error.role = 'alert';
     const accept = Object.assign(node('input'), {type:'checkbox',id:'confirm-warnings'});
     const cancel = button('取消',() => edit());
-    const backButton = button('返回修改',back,'outline');
+    const backButton = button(command.presetId ? '返回预设选择' : '返回修改',back,'outline');
     const submit = button('确认创建世界',async () => {
       if (submit.disabled || (needsConfirmation && !accept.checked)) return;
       submit.disabled = cancel.disabled = backButton.disabled = accept.disabled = true;
@@ -419,8 +419,11 @@ function worldLibrary(list, signal, openBudget) {
       accept.onchange = () => { submit.disabled = !accept.checked; };
       notes.push(node('label','check',accept,'我已核对以上风险，仍按当前设计创建世界'));
     }
-    edit(node('section','panel inset stack world-preview',node('small','eyebrow','创建前预览'),node('h2','',title),...notes,
+    const heading = Object.assign(node('h2','',title),{id:'world-preview-title',tabIndex:-1});
+    submit.setAttribute('aria-describedby',heading.id);
+    edit(node('section','panel inset stack world-preview',node('small','eyebrow','创建前预览'),heading,...notes,
       node('p','','将创建一个没有居民的世界，稍后可自行添加角色。'),error,node('div','inline',cancel,backButton,submit)));
+    heading.focus({preventScroll:true});
   }
   for (const w of list.worlds) {
     const {worldInstanceId,scope,runGeneration,revision} = w;
@@ -454,10 +457,15 @@ function worldLibrary(list, signal, openBudget) {
     },() => edit());
     edit(form);
   },'outline'),button('选择预设世界卡',() => {
-    const cards = list.presets.map(p => node('article','panel inset stack',node('h2','',p.name),node('p','',p.loreSummary),
-      button('预览世界',() => preview(p.name,[node('small','',`预设世界卡 · ${p.version}`),node('p','',p.loreSummary)],
-        {requestId:crypto.randomUUID(),presetId:p.id,version:p.version},() => edit()),'outline')));
-    edit(...cards,button('返回世界列表',() => edit()));
+    const cards = node('div','stack');
+    for (const p of list.presets) {
+      const open = button('预览世界',() => preview(p.name,[node('small','',`预设世界卡 · ${p.version}`),node('p','',p.loreSummary)],
+        {requestId:crypto.randomUUID(),presetId:p.id,version:p.version},() => { edit(cards); open.focus(); }),'outline');
+      open.setAttribute('aria-label',`预览世界「${p.name}」`);
+      cards.append(node('article','panel inset section-head row',node('div','',node('h2','',p.name),node('p','',p.tagline || p.loreSummary)),open));
+    }
+    cards.append(button('返回世界列表',() => edit()));
+    edit(cards);
   },'outline'));
   shelf.append(node('h2','',list.worlds.length ? '创建另一个世界' : '选择创建方式'),choices);
 }

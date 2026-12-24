@@ -15,7 +15,8 @@ const engine=[
   'town-qq','town-room','town-training','town-world','world','world-agent','world-regions','world-pack','world-pack-context','universe','residents','soul-transfer','soul-provenance',
 ];
 const assets=[
-  'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json','lib/presets/seaside.pack.json','lib/local.mjs','lib/service.mjs',
+  'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json',
+  'lib/presets/seaside.pack.json','lib/presets/cyber-loft.pack.json','lib/presets/arcane-courtyard.pack.json','lib/local.mjs','lib/service.mjs',
   'ui/town-glyphs.png','ui/town-scene.png','ui/town-overworld.webp','ui/town-sources.txt',
   'ui/town.html','ui/town.js','ui/town.css','ui/town-garden.svg','ui/town-sea.svg','ui/icon.svg','ui/icon.webp',
 ];

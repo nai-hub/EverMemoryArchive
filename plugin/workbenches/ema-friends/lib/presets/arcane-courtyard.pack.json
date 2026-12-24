@@ -1,0 +1,198 @@
+{
+  "schema": "ema.world-pack/v1",
+  "id": "preset.arcane_courtyard",
+  "version": "1.0.0",
+  "meta": {
+    "name": "浮空魔法庭院",
+    "tagline": "云海之上，琥珀星与银星轮流照亮一座药草园。",
+    "loreSummary": "庭院浮在云海上空。琥珀星明亮，银星的光柔和些。双星每小时轮转一周，各照二十五分钟，交替时天黑五分钟。星雾会在露天的物件上凝成水珠。塔里的炼金师用草叶和露水调制饮品。",
+    "theme": { "accent": "#7053a5", "surface": "starlight" }
+  },
+  "environment": {
+    "enabled": true,
+    "cycleMode": "custom_cycle",
+    "cycleSeconds": 3600,
+    "lightCurve": [
+      { "startSec": 0, "endSec": 1500, "phase": "amber_star", "naturalLit": true, "sleepFactor": 0.5 },
+      { "startSec": 1500, "endSec": 1800, "phase": "amber_set", "naturalLit": false, "sleepFactor": 1.0 },
+      { "startSec": 1800, "endSec": 3300, "phase": "silver_star", "naturalLit": true, "sleepFactor": 0.8 },
+      { "startSec": 3300, "endSec": 3600, "phase": "silver_set", "naturalLit": false, "sleepFactor": 1.0 }
+    ],
+    "weatherKinds": [
+      { "kind": "clear", "label": "雾散", "wetDeltaPerHour": -120 },
+      { "kind": "star_mist", "label": "星雾", "wetDeltaPerHour": 300 }
+    ]
+  },
+  "regions": [
+    {
+      "id": "spire",
+      "name": "星盘塔",
+      "allowedNeighbors": ["spire", "sky-garden"],
+      "availableSights": ["star-tracks"]
+    },
+    {
+      "id": "sky-garden",
+      "name": "云上药园",
+      "allowedNeighbors": ["sky-garden", "spire"],
+      "availableSights": ["hanging-roots"]
+    }
+  ],
+  "sights": [
+    { "id": "hanging-roots", "name": "从浮岛边缘垂入云海的花藤", "allowedRegions": ["sky-garden"], "focusable": true },
+    { "id": "star-tracks", "name": "白石星盘上交错的两道星轨", "allowedRegions": ["spire"], "focusable": true }
+  ],
+  "places": [
+    {
+      "id": "hall",
+      "name": "塔厅",
+      "regionId": "spire",
+      "sheltered": true,
+      "temperature": "mild",
+      "connectIds": ["garden", "observatory"]
+    },
+    {
+      "id": "garden",
+      "name": "浮空花圃",
+      "regionId": "sky-garden",
+      "sheltered": false,
+      "temperature": "mild",
+      "connectIds": ["hall", "observatory"],
+      "sightIds": ["hanging-roots"]
+    },
+    {
+      "id": "observatory",
+      "name": "观星台",
+      "regionId": "spire",
+      "sheltered": false,
+      "temperature": "cold",
+      "connectIds": ["hall", "garden"],
+      "sightIds": ["star-tracks"]
+    }
+  ],
+  "catalog": {
+    "templates": ["alchemy_table", "lamp", "bed"],
+    "tagGroups": {},
+    "defs": [
+      {
+        "defId": "fixture.alchemy_table",
+        "kind": "fixture",
+        "name": "炼金台",
+        "template": "alchemy_table",
+        "tags": [],
+        "salienceTier": 1,
+        "affordances": ["brew"]
+      },
+      {
+        "defId": "fixture.tower_lamp",
+        "kind": "fixture",
+        "name": "琥珀长明灯",
+        "template": "lamp",
+        "tags": [],
+        "salienceTier": 1,
+        "affordances": []
+      },
+      {
+        "defId": "fixture.cot",
+        "kind": "fixture",
+        "name": "藤编卧榻",
+        "template": "bed",
+        "tags": [],
+        "salienceTier": 1,
+        "affordances": ["lie_down", "get_up"]
+      },
+      {
+        "defId": "book.herbal",
+        "kind": "book",
+        "name": "《双星本草》",
+        "tags": ["book"],
+        "salienceTier": 1,
+        "affordances": [],
+        "pages": [
+          "星辰草生在浮空花圃。叶有七尖，叶心微凹，恰好盛住一滴月光露。银星照来，七道叶脉便像小小的银匙柄。两星交替的五分钟里，叶和露都难辨。",
+          "星露饮剂一盏，取星辰草一株、月光露一份，在塔厅的炼金台上合制。一分半钟后，由调制的人亲手取回。旧抄本在这一页夹了一片叶子，七个尖角还在。"
+        ]
+      },
+      {
+        "defId": "food.oatcake",
+        "kind": "consumable",
+        "name": "蜂蜜燕麦饼",
+        "tags": ["food"],
+        "salienceTier": 2,
+        "affordances": [],
+        "consumable": { "kind": "food", "total": 24, "portions": 24 }
+      },
+      {
+        "defId": "water.spring",
+        "kind": "consumable",
+        "name": "云泉水",
+        "tags": ["water"],
+        "salienceTier": 2,
+        "affordances": [],
+        "consumable": { "kind": "water", "total": 36, "portions": 36 }
+      },
+      {
+        "defId": "material.stargrass",
+        "kind": "material",
+        "name": "星辰草",
+        "tags": ["stargrass"],
+        "salienceTier": 1,
+        "affordances": [],
+        "consumable": { "kind": "ingredient", "total": 4, "portions": 4 }
+      },
+      {
+        "defId": "material.moon_dew",
+        "kind": "material",
+        "name": "月光露",
+        "tags": ["moon_dew"],
+        "salienceTier": 1,
+        "affordances": [],
+        "consumable": { "kind": "ingredient", "total": 4, "portions": 4 }
+      },
+      {
+        "defId": "drink.stardew",
+        "kind": "consumable",
+        "name": "星露饮剂",
+        "tags": ["water"],
+        "salienceTier": 1,
+        "affordances": [],
+        "consumable": { "kind": "water", "total": 1, "portions": 1 }
+      }
+    ],
+    "systemFixtures": [
+      { "id": "hall-light", "defId": "fixture.tower_lamp", "name": "琥珀长明灯", "placeId": "hall", "role": "eternal_lamp", "lit": true }
+    ]
+  },
+  "entities": [
+    { "id": "alchemy-table", "defId": "fixture.alchemy_table", "placeId": "hall" },
+    { "id": "cot", "defId": "fixture.cot", "placeId": "hall" },
+    { "id": "herbal", "defId": "book.herbal", "placeId": "hall" },
+    { "id": "oatcake", "defId": "food.oatcake", "placeId": "hall" },
+    { "id": "spring-water", "defId": "water.spring", "placeId": "hall" },
+    { "id": "stargrass", "defId": "material.stargrass", "placeId": "garden" },
+    { "id": "moon-dew", "defId": "material.moon_dew", "placeId": "garden" },
+    { "id": "hammock", "defId": "fixture.cot", "name": "观星吊床", "placeId": "observatory" }
+  ],
+  "recipes": [
+    {
+      "id": "brew_stardew",
+      "name": "调制星露饮剂",
+      "applianceTemplates": ["alchemy_table"],
+      "affordance": "brew",
+      "durationSec": 90,
+      "minInputs": 2,
+      "maxInputs": 2,
+      "requiredTags": ["stargrass", "moon_dew"],
+      "outputDefId": "drink.stardew",
+      "outputPortions": 1
+    }
+  ],
+  "ecology": {
+    "weatherWeights": { "clear": 2, "star_mist": 3 },
+    "spawnPool": [
+      { "defId": "material.stargrass", "weight": 1, "placeIds": ["garden"], "limit": 1 },
+      { "defId": "material.moon_dew", "weight": 1, "placeIds": ["garden"], "limit": 1 },
+      { "defId": "food.oatcake", "weight": 1, "placeIds": ["hall"], "limit": 1 },
+      { "defId": "water.spring", "weight": 1, "placeIds": ["hall"], "limit": 1 }
+    ]
+  }
+}

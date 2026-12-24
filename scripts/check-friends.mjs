@@ -39,6 +39,7 @@ try {
   const send=(path,body)=>main.handle({method:'POST',path:'/town/'+path,body,headers});
   const initial=await worlds();
   assert.deepEqual(initial.worlds,[]);
+  assert.deepEqual(initial.presets.map(p=>p.id),['preset.seaside','preset.cyber_loft','preset.arcane_courtyard']);
   assert.equal(existsSync(join(folder,'town.sqlite')),false);
   assert.equal((await send('world/create',{requestId:randomUUID(),presetId:initial.presets[0].id,version:initial.presets[0].version})).status,200);
   const [instance]=(await worlds()).worlds;

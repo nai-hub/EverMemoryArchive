@@ -10,7 +10,7 @@ import {applicationBudget,checkLedger} from './gate.mjs';
 import {soulTransfers} from './soul-transfer.mjs';
 import {openTown} from './town.mjs';
 import {exact,requireThat} from './town-identity.mjs';
-import {SEASIDE_INSTANCE as legacy,SEASIDE_PACK as seaside,validateWorldPack} from './world-pack.mjs';
+import {SEASIDE_INSTANCE as legacy,SEASIDE_PACK as seaside,WORLD_PRESETS,validateWorldPack} from './world-pack.mjs';
 
 const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
 const running=mode=>mode==='normal'||mode==='eco';
@@ -46,7 +46,7 @@ function inspectWorld(file,id,projectId,expected,{creating=false,verify}={}) {
 }
 function validateDesign(body) {
   const pack=validateWorldPack(body.worldPack);
-  requireThat(pack!==seaside,'INVALID_WORLD_PACK');
+  requireThat(!WORLD_PRESETS.some(p=>p.id===pack.id),'INVALID_WORLD_PACK');
   const warnings=[],info=[];
   const warn=(path,message,hint,requiresConfirmation=true)=>warnings.push({path,message,hint,requiresConfirmation});
   const defs=new Map(pack.catalog.defs.map(d=>[d.defId,d]));
@@ -232,7 +232,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
   }
   function list() {
     return {worlds:rows().filter(r=>r.lifecycle==='READY').map(describe),attention:issues.size,
-      presets:[{id:seaside.id,version:seaside.version,...seaside.meta}],budget:appBudget()};
+      presets:WORLD_PRESETS.map(({id,version,meta})=>({id,version,...meta})),budget:appBudget()};
   }
   function checkScope(row,b) {
     requireThat(row && b.scope===scope(row.worldInstanceId) && b.runGeneration===row.runGeneration,'STALE_VERSION');
@@ -314,7 +314,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     if (op==='world/mode') return mode(b,save);
     let pack;
     if (exact(b,['requestId','presetId','version'])) {
-      requireThat(b.presetId===seaside.id && b.version===seaside.version,'STALE_VERSION');pack=seaside;
+      pack=WORLD_PRESETS.find(p=>p.id===b.presetId && p.version===b.version);
+      requireThat(pack,'STALE_VERSION');
     } else {
       requireThat(exact(b,['requestId','worldPack','summary','confirmed']));
       const design=validateDesign(b);
