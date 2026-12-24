@@ -15,7 +15,7 @@ function sql(db) {
     write:(s,...p)=>check(db.prepare(s).run(...p).changes===1,'CONFLICT')};
 }
 
-export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,core,room,channels,geography,growth}) {
+export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,core,room,channels,geography,growth,growthVersion,active}) {
   const {one,all,write}=sql(db),kernel=core.passage;
   db.exec(`CREATE TABLE IF NOT EXISTS town_passages(
     transferId TEXT PRIMARY KEY,proof TEXT NOT NULL,personaId TEXT NOT NULL,stage TEXT NOT NULL,
@@ -73,10 +73,17 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
       return publish(r,JSON.parse(prior.privateState).witnesses,'DEPARTED');
     });
   }
-  function snapshot(r) {
+  function review(r) {
+    // A source snapshot may have committed before the registry advanced.
+    // Reuse that packet through snapshot(), never replay its effects.
+    if (get(r)?.summary) return;
+    verify(r,true);
+    return kernel.review(r.sourceId,r.seq,r.transferId);
+  }
+  function snapshot(r,deliveryProof) {
     const row=get(r);
     check(row?.stage==='DEPARTED' && row.cutoff===r.seq,'NEEDS_ATTENTION');
-    if (!kernel.cutoff(r.sourceId,r.seq)) throw Error('PENDING_DELIVERY');
+    if (!kernel.cutoff(r.sourceId,r.seq,r.transferId,deliveryProof)) throw Error('PENDING_DELIVERY');
     return tx(()=>{
       if (row.summary) return JSON.parse(row.privateState);
       const c=ctx(r,true);
@@ -155,11 +162,31 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
       AND occurredAt=? AND rootEventId=?`,prior.cutoff,prior.eventId,prior.receipt,prior.kind,prior.tick,prior.rootEventId),'NEEDS_ATTENTION');
     return arrived;
   }
+  // An AWAY projection is never a resident. This narrow owner read only
+  // accepts the matching completed passage and its original permission.
+  const growthAuthority=id=>active()?one(`SELECT p.permissionVersion,p.runtimeGeneration,p.enabled,a.state,a.generation
+    FROM people p JOIN town_presence a USING(personaId) WHERE p.personaId=?`,id):null;
+  function growthAccess(r,source) {
+    if (r.stage!=='DONE' || !active()) return false;
+    verify(r,source);
+    const id=source?r.sourceId:r.targetId;
+    return !!one(`SELECT 1 FROM town_passages t JOIN people p USING(personaId)
+      JOIN outbox o ON o.eventId=t.eventId AND o.recipientRef=p.personaId AND o.permissionVersion=p.permissionVersion
+      WHERE t.transferId=? AND p.personaId=? AND p.enabled=1 AND o.consumerId='personal' AND o.purpose='memory'
+        AND json_extract(o.payload,'$.self')=1`,r.transferId,id) && (source || !!one(`SELECT 1 FROM cognition_soul_stages
+      WHERE soulId=? AND personaId=? AND generation=? AND transferId=? AND activatedTick IS NOT NULL`,
+      r.soulId,id,r.generation,r.transferId));
+  }
+  function exclusions(r,origin) {
+    return all(`SELECT sourceId FROM cognition_soul WHERE soulId=? AND personaId=? AND origin=?
+      AND category='cognition' AND status!='active'`,r.soulId,r.targetId,origin).map(x=>x.sourceId);
+  }
+  const pastGrowth=options=>tx(()=>growth.pastGrowth(options));
   const authorized=c=>presence.present(c.personaId) && !!one(`SELECT 1 FROM people WHERE personaId=? AND enabled=1
     AND permissionVersion=? AND runtimeGeneration=?`,c.personaId,c.permissionVersion,c.runtimeGeneration);
   const permits=(id,v,r)=>!!one('SELECT 1 FROM people WHERE personaId=? AND enabled=1 AND permissionVersion=?',id,v) &&
     (r.category==='note'?growth.permitsSoul(id,v,r):kernel.permits(id,v,r));
-  return {authorized,returning,verify,candidates,occupied,version,landings:geography.landings,prepare,depart,snapshot,stage,arrive,frozenPreferences,confirmPreferences,clear,permits,
+  return {authorized,returning,verify,growthAuthority,growthAccess,growthVersion,exclusions,pastGrowth,candidates,occupied,version,preflight:kernel.preflight,landings:geography.landings,prepare,depart,review,snapshot,stage,arrive,frozenPreferences,confirmPreferences,clear,permits,
     arrived:r=>get(r)?.stage==='ARRIVED'};
 }
 
@@ -192,7 +219,16 @@ export function soulTransfers({store,handles,scope,registry}) {
   }
   function status(id,target) {
     const r=get(id);check(r && r.toWorld===target,'NOT_FOUND');
-    return {transferId:id,stage:r.stage,version:r.version,issue:r.issue};
+    const result={transferId:id,stage:r.stage,version:r.version,issue:r.issue};
+    const src=handles.get(r.fromWorld);
+    if (r.stage==='DEPARTED' && r.issue==='PENDING_DELIVERY' && running(src)) {
+      try {
+        registry.validate(r);
+        const review=port(src).review(r);
+        if (review) result.review=review;
+      } catch {return {...result,issue:'NEEDS_ATTENTION'};}
+    }
+    return result;
   }
   function preview(h) {
     check(running(h),'PAUSED');
@@ -224,6 +260,7 @@ export function soulTransfers({store,handles,scope,registry}) {
     const old=registry.local(to,p.soulId);
     const id=old??(port(h).occupied(p.personaId) || reserved(to,p.personaId)?'s'+randomUUID().replaceAll('-','').slice(0,24):p.personaId);
     check(old?port(h).returning(id,p.soulId):!port(h).occupied(id),'CONFLICT');
+    check(port(src).preflight(p.personaId),'DELIVERY_REVIEW_REQUIRED');
     const transferId=randomUUID();
     registry.reserve(to,p.soulId,id);
     write(`INSERT INTO soul_transfers(transferId,requestId,commandDigest,soulId,fromWorld,toWorld,generation,sourceId,targetId,
@@ -233,18 +270,25 @@ export function soulTransfers({store,handles,scope,registry}) {
   }
   function resume(h,b) {
     const landing=Object.hasOwn(b,'placeId');
-    check(exact(b,['requestId','transferId','version',...(landing?['placeId']:[])]) && typeof b.transferId==='string');
+    const reviewed=Object.hasOwn(b,'deliveryProof');
+    check(exact(b,['requestId','transferId','version',...(landing?['placeId']:reviewed?['deliveryProof']:[])]) && typeof b.transferId==='string');
     const r=get(b.transferId);
     check(r?.toWorld===h.id && r.version===b.version &&
       (landing?r.issue==='LANDING_REQUIRED':r.issue==='PENDING_DELIVERY' && r.stage==='DEPARTED'),'STALE_VERSION');
     registry.validate(r);
     check(running(handles.get(r.fromWorld)) && running(h) && ['DEPARTED','STAGED','ASSIGNED'].includes(r.stage),'STALE_VERSION');
+    if (!landing) {
+      const review=port(handles.get(r.fromWorld)).review(r);
+      check(reviewed ? typeof b.deliveryProof==='string' && review?.proof===b.deliveryProof : !review,'STALE_VERSION');
+    }
     if (landing) check(port(h).landings().some(p=>p.id===b.placeId),'INVALID_ARGUMENT');
-    write(`UPDATE soul_transfers SET placeId=?,version=version+1,issue=NULL WHERE transferId=? AND version=?`,
+    // Keep the pending action visible if the process stops between the
+    // registry commit and the first source transaction, even after 3 boots.
+    write(`UPDATE soul_transfers SET placeId=?,version=version+1 WHERE transferId=? AND version=?`,
       landing?b.placeId:r.placeId,r.transferId,r.version);
     return r.transferId;
   }
-  function advance(id) {
+  function advance(id,deliveryProof) {
     let r=get(id);
     if (r.stage==='DONE') return status(id,r.toWorld);
     const src=handles.get(r.fromWorld),dest=handles.get(r.toWorld);
@@ -265,7 +309,7 @@ export function soulTransfers({store,handles,scope,registry}) {
         const seq=a.depart(r);tx(()=>step('DEPARTED',',seq=?',seq));r=get(id);
       }
       if (r.stage==='DEPARTED') {
-        const packet=a.snapshot(r);
+        const packet=a.snapshot(r,deliveryProof);
         check(b.landings().some(p=>p.id===r.placeId),'LANDING_REQUIRED');
         const receipt=b.stage(r,packet);
         tx(()=>step('STAGED',',summary=?,targetReceipt=?',packet.digest,receipt));r=get(id);

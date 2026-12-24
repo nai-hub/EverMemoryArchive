@@ -6,11 +6,13 @@ import {generatePenguin,listPenguinModels} from './engine/penguin.mjs';
 import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
 import {perceptionCatalogVersion} from './engine/tool-catalog.mjs';
 import {modelReservation} from './engine/gate.mjs';
+import {waitForUpdate,confirmUpdate,checkHandover} from './engine/hot-update.mjs';
 import {openUniverse} from './engine/universe.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
 import {hostConnections} from './engine/town-connections.mjs';
 import {folder,projectId,agentId,root,sdkPath} from './local.mjs';
+import pkg from '../package.json' with {type:'json'};
 import card from './atori.json' with {type:'json'};
 import world from './seaside.json' with {type:'json'};
 
@@ -19,6 +21,7 @@ export async function service(host,{qqAccess,signal}={}) {
   if (host.dataPaths().dataDir!==sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')) throw Error('UNBOUND_INSTALL');
   // Penguin starts the replacement module just before disposing the old one.
   // Only wait for its writer lock. No model, database or platform work here.
+  const update=await waitForUpdate(folder,pkg.version,signal);
   let release;
   for (let i=0;!release;i++) {
     signal?.throwIfAborted();
@@ -28,13 +31,26 @@ export async function service(host,{qqAccess,signal}={}) {
     }
   }
   try {
-    const api=await start(sdk,qqAccess,signal);
+    const handover=checkHandover(folder,update);
+    const api=await start(sdk,qqAccess,signal,handover);
+    let retire;
+    if (update) {
+      try {
+        signal?.throwIfAborted();
+        const healthy=api.healthy();
+        retire=confirmUpdate(folder,update,healthy);
+        if (!healthy) throw Error('HANDOVER_UNHEALTHY');
+      } catch(error) {await api.close();throw error;}
+    }
     let closing;
-    return {...api,close:()=>closing??=api.close().finally(release)};
+    async function close() {
+      try {retire?.();} finally {try {await api.close();} finally {release();}}
+    }
+    return {...api,close:()=>closing??=close()};
   } catch(error) {release();throw error;}
 }
 
-async function start(sdk,qqAccess,signal) {
+async function start(sdk,qqAccess,signal,handover) {
   const options={root,sdkPath,projectId};
   // Inspect only on startup or a changed project file. Connections remain in
   // the isolated SDK worker. It rechecks the selected model on every send.
@@ -111,5 +127,5 @@ async function start(sdk,qqAccess,signal) {
       throw error;
     }
   }
-  return openUniverse({folder,projectId,createTown,draftRoute,authorized:()=>!signal?.aborted,rootLocked:true,legacyEnforced:'configured'});
+  return openUniverse({folder,projectId,createTown,draftRoute,authorized:()=>!signal?.aborted,rootLocked:true,handover,legacyEnforced:'configured'});
 }

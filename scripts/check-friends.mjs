@@ -6,15 +6,15 @@ const [, ,lib,bundle]=process.argv;
 const sdk=join(lib,'node_modules/@prismshadow/penguin-core/dist');
 const {readLibraryPackage,assertPluginWorkbenchesInstallable,installPluginWorkbenches,workbenchDataDir,workbenchesDir}=await import(join(sdk,'index.js'));
 const plugin=readLibraryPackage(bundle);
-assert.equal(plugin.version,'0.6.10');
+assert.equal(plugin.version,'0.6.13');
 assert.deepEqual(plugin.workbenches.map(w=>w.name),['ema-friends']);
-assert.equal(plugin.workbenches[0].version,'2026.12.24.1');
+assert.equal(plugin.workbenches[0].version,'2026.12.24.4');
 await assertPluginWorkbenchesInstallable(process.cwd(),'demo','demo',[plugin]);
 const project='default_project',agent='ema_leader',home=process.env.PENGUIN_HOME;
 await assertPluginWorkbenchesInstallable(home,project,agent,[plugin]);
 await installPluginWorkbenches(home,project,agent,plugin);
 const wk=join(workbenchesDir(home,project,agent),'ema-friends');
-assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v0610']);
+assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v0613']);
 assert.ok(readFileSync(join(wk,'ui/town.html'),'utf8').includes('data-workbench-base'));
 assert.ok(readFileSync(join(wk,'ui/town.js'),'utf8').includes(`APP_VERSION = '${plugin.version}'`));
 const {parseManifest,bootModules}=await import(join(sdk,'kernel/index.js'));
@@ -32,7 +32,7 @@ const tree=await bootModules(root,{ifaces,resources:{},published:{
   values:{Host:{host},WebModule:{web:{}}}}});
 try {
   const main=tree.api('Workbench','main');
-  const {folder}=await import(join(wk,'lib-v0610/local.mjs'));
+  const {folder}=await import(join(wk,'lib-v0613/local.mjs'));
   const headers={'content-type':'application/json','sec-fetch-site':'same-origin'};
   const worlds=async()=> (await main.handle({method:'GET',path:'/town/worlds'})).body;
   const get=()=>main.handle({method:'GET',path:'/town/state',headers});
@@ -83,7 +83,7 @@ try {
   const policy=await command('settings',settings);
   assert.deepEqual(policy.people[0].settings,settings);
   const read={id:'sea',version:policy.version,before:0};
-  assert.ok((await send('growth',{...read,tab:'profile'})).body.items.length);
+  assert.ok((await send('growth',{...read,version:policy.growthVersion,tab:'profile'})).body.items.length);
   assert.deepEqual((await send('ledger',{...read,model:'',kind:'all',from:'',to:''})).body.items,[]);
   // The Node permission model forbids fsync even in a permitted folder.
   // This fixture checks rollback. The offline SDK rehearsal verifies commits.

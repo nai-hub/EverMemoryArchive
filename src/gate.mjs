@@ -745,13 +745,20 @@ export function applicationBudget({db,tx,now}) {
       coalesce(sum(worst) FILTER(WHERE state NOT IN ('settled','metered','released')),0) pending
       FROM universe_attempts WHERE bucket=? AND attemptId!=?`,bucket,except);
   }
-  function view() {
-    if (!db.isTransaction) return atomic(view);
+  function view({history=true}={}) {
+    if (!db.isTransaction) return atomic(()=>view({history}));
     const cfg=config(),bucket=day(cfg),{dayCap,revision,review}=cfg,{spent,pending}=totals(bucket);
     const denied=dayCap!==null && (spent+pending>=dayCap || (deniedQuote?.bucket===bucket &&
       deniedQuote.revision===revision && spent+pending+deniedQuote.worst>dayCap));
-    return {version:revision,review:!!review,denied,dayCap:dayCap===null?null:dayCap/1e6,spent:spent/1e6,pending:pending/1e6,
+    const snapshot={version:revision,review:!!review,denied,dayCap:dayCap===null?null:dayCap/1e6,spent:spent/1e6,pending:pending/1e6,
       remaining:dayCap===null?null:Math.max(0,dayCap-spent-pending)/1e6,resetAt:(bucket+1)*dayMs};
+    // Older holds are informational only. Never include them in today's totals.
+    if (history) {
+      const prior=one(`SELECT count(*) n,total(worst) amount FROM universe_attempts
+        WHERE bucket<? AND state IN ('reserved','possible','unknown')`,bucket);
+      if (prior.n) snapshot.priorPending={count:prior.n,amount:prior.amount/1e6};
+    }
+    return snapshot;
   }
   // The owner command may already own the registry transaction for request
   // deduplication. Direct callers get the same compare-and-set semantics.

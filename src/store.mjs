@@ -106,6 +106,14 @@ async function snapshot(db, destination, expected) {
   }
 }
 
+// The caller owns the read transaction for the entire multi-store cut.
+export async function backupPinnedStore(reader, destination, expected) {
+  if (!reader.isTransaction || !pragma(reader, 'query_only') || pragma(reader, 'journal_mode') !== 'wal') {
+    throw Error('Expected pinned WAL reader');
+  }
+  return snapshot(reader, destination, identity(reader, expected));
+}
+
 // Maintenance snapshots share no business writer or journal configuration.
 export async function backupExistingStore({file,projectId,worldInstanceId},destination) {
   if (!inspectPath(file, false)) throw Error('Missing database');

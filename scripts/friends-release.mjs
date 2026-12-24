@@ -5,8 +5,11 @@ import {closeSync,constants,fstatSync,linkSync,lstatSync,mkdirSync,mkdtempSync,o
 import {basename,dirname,join,resolve} from 'node:path';
 
 const name='ema-friends', receipt='.plugin.json';
-const current='0.6.10', prior069='0.6.9', prior068='0.6.8', prior067='0.6.7', prior066='0.6.6', prior066hf='0.6.6-hf', direct='0.6.5', prior064='0.6.4', prior063='0.6.3', prior062='0.6.2', prior062r14='0.6.2-r14', prior061='0.6.1', prior060='0.6.0', prior0518='0.5.18', prior0517='0.5.17', prior0516='0.5.16', prior0515='0.5.15', prior0514='0.5.14', prior0513='0.5.13', prior0512='0.5.12', prior0511='0.5.11', prior0510='0.5.10', prior059='0.5.9', prior058='0.5.8', prior057='0.5.7', prior056='0.5.6', prior055='0.5.5', priorE='0.5.4', priorD='0.5.3', priorAB='0.5.2', models='0.5.1', budgets='0.5.0', cardsRelease='0.4.2', prior='0.4.1', paired='0.4.0', previous='0.3.1', solo='0.2.0';
+const current='0.6.13', prior0612='0.6.12', prior0611='0.6.11', prior0610='0.6.10', prior069='0.6.9', prior068='0.6.8', prior067='0.6.7', prior066='0.6.6', prior066hf='0.6.6-hf', direct='0.6.5', prior064='0.6.4', prior063='0.6.3', prior062='0.6.2', prior062r14='0.6.2-r14', prior061='0.6.1', prior060='0.6.0', prior0518='0.5.18', prior0517='0.5.17', prior0516='0.5.16', prior0515='0.5.15', prior0514='0.5.14', prior0513='0.5.13', prior0512='0.5.12', prior0511='0.5.11', prior0510='0.5.10', prior059='0.5.9', prior058='0.5.8', prior057='0.5.7', prior056='0.5.6', prior055='0.5.5', priorE='0.5.4', priorD='0.5.3', priorAB='0.5.2', models='0.5.1', budgets='0.5.0', cardsRelease='0.4.2', prior='0.4.1', paired='0.4.0', previous='0.3.1', solo='0.2.0';
 // F83Wpx (live 0.6.4), Da75lV (0.6.3), f7v7OW (0.6.2), & 1q88B2 (0.6.2-r14) with SDK receipts. Only forward exchange from these builds can be live.
+const prior0612Digest='4189b22ef68fec9a074234c2e9df3e3cccf9f5e5be628b3fd46b0f2558306459';
+const prior0611Digest='19fc7c93e44a1f0a819bcc4a1c8204def22b5a710a26c68d55328c1275ca2328';
+const prior0610Digest='0efd8c7244906c9a0446d71f4e538cd3951c42cf6bf9d88bbc164b6a1e4420f6';
 const prior069Digest='fb68497b8e4965d54fcbdcc034fa3ce93c87f67f81d91e53dba27a31bc1beae7';
 const prior068Digest='f63e458e180edfe01fc58f5d7d2134fd8a7480c3d7e38fad95ca966c4857cb92';
 const prior067Digest='d2e6be82ce14161810d99923bd6f4cf4673e8418b36d016b65fbf1b1948032a6';
@@ -54,6 +57,7 @@ function check(ok,reason) {if (!ok) throw Error(reason);}
 
 export function parseOptions(args) {
   if (args[0]==='--') args=args.slice(1);
+  check(!args.includes('--passage'),'--passage is disabled for 0.6.13');
   check(new Set(args).size===args.length && args.every(arg=>['--apply','--rollback','--host-stopped'].includes(arg)),
     'Usage: pnpm friends:install [--rollback] [--apply] [--host-stopped]');
   return {apply:args.includes('--apply'),rollback:args.includes('--rollback'),stopped:args.includes('--host-stopped')};
@@ -82,7 +86,7 @@ export function readBundle(dist) {
 
 // Never derive read paths from a receipt. Reject extra entries before opening files.
 const caches=['.build','.harness'];
-const cards=['lib-v0610/cards.mjs','lib-v0610/cards.json'];
+const cards=['lib-v0613/cards.mjs','lib-v0613/cards.json'];
 const presets=['seaside','cyber-loft','arcane-courtyard'].map(name=>`presets/${name}.pack.json`);
 const assets=new Set(['index.ts','package.json','lib/local.mjs','lib/service.mjs','lib/atori.json','lib/seaside.json',
   ...presets.map(path=>`lib/${path}`),
@@ -105,9 +109,9 @@ function inventory(dir,installed=false,live=false) {
       if (live && caches.includes(rel) && entry.isDirectory()) continue;
       if (live && rel==='state.json' && entry.isFile()) continue;
       // Match the shared asset list without rewriting the actual digest paths.
-      const key=rel.replace(/^lib-v(?:04[012]|05[0-9]|051[0-8]|06[0-9]|0610)(?=\/|$)/,'lib');
+      const key=rel.replace(/^lib-v(?:04[012]|05[0-9]|051[0-8]|06[0-9]|061[0123])(?=\/|$)/,'lib');
       if (key==='lib') {
-        check(installed || rel==='lib-v0610','Incompatible legacy lib in 0.6.10');
+        check(installed || rel==='lib-v0613','Incompatible legacy lib in 0.6.13');
         check(!library,'Mixed library directories');
         library=rel;
       }
@@ -115,7 +119,7 @@ function inventory(dir,installed=false,live=false) {
         check(['lib','lib/engine','lib/presets','lib/vendor','lib/vendor/companion','ui'].includes(key),'Unmanaged directory');
         visit(rel+'/');
       } else {
-        check(entry.isFile() && (cards.includes(rel) || (installed && /^lib-v(?:042|05[0-9]|051[0-8]|06[0-9])\/cards\.(mjs|json)$/.test(rel)) || assets.has(key) || /^lib\/engine\/[a-z][a-z0-9-]*\.mjs$/.test(key) ||
+        check(entry.isFile() && (cards.includes(rel) || (installed && /^lib-v(?:042|05[0-9]|051[0-8]|06[0-9]|061[012])\/cards\.(mjs|json)$/.test(rel)) || assets.has(key) || /^lib\/engine\/[a-z][a-z0-9-]*\.mjs$/.test(key) ||
           (installed && rel===receipt)),'Unmanaged or unsafe file');
         paths.push(rel);
       }
@@ -129,18 +133,21 @@ function exact(dir,keys) {
   directory(dir);
   check(JSON.stringify(readdirSync(dir).sort())===JSON.stringify(keys.sort()),'Unexpected package contents');
 }
-function candidate(sdk,bundle) {
+function candidate(sdk,bundle,hot) {
   exact(bundle,['package.json','ifaces.json','icon.svg','workbenches']);
   exact(join(bundle,'workbenches'),[name]);
   for (const file of ['package.json','ifaces.json','icon.svg']) read(join(bundle,file));
   const files=inventory(join(bundle,'workbenches',name));
   const pkg=JSON.parse(files['package.json']);
-  check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.24.1' &&
-    [...cards,...presets.map(path=>`lib-v0610/${path}`),
-      ...['life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai'].map(k=>`lib-v0610/engine/${k}.mjs`),
-      ...['budget','growth','admin','connections','upgrade'].map(k=>`lib-v0610/engine/town-${k}.mjs`),'index.ts','lib-v0610/service.mjs','lib-v0610/local.mjs','lib-v0610/engine/town-maintenance.mjs','lib-v0610/engine/town-archive.mjs',
-      'lib-v0610/engine/town.mjs','lib-v0610/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
+  check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.24.4' &&
+    [...cards,...presets.map(path=>`lib-v0613/${path}`),
+      ...['life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai'].map(k=>`lib-v0613/engine/${k}.mjs`),
+      ...['budget','growth','admin','connections','upgrade'].map(k=>`lib-v0613/engine/town-${k}.mjs`),'index.ts','lib-v0613/service.mjs','lib-v0613/local.mjs','lib-v0613/engine/town-maintenance.mjs','lib-v0613/engine/town-archive.mjs',
+      'lib-v0613/engine/town.mjs','lib-v0613/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
     'Incompatible workbench package');
+  if (hot) check(files['lib-v0613/engine/hot-update.mjs']?.length &&
+    files['lib-v0613/service.mjs'].includes('await waitForUpdate(') && files['lib-v0613/service.mjs'].includes('confirmUpdate(') &&
+    files['index.ts'].includes('lib-v0613/service.mjs'),'Missing hot update support');
   const plugin=sdk.readLibraryPackage(bundle);
   const [wb]=plugin.workbenches;
   check(plugin.name===name && plugin.packageName==='@local/ema-friends' && plugin.version===current &&
@@ -200,11 +207,13 @@ async function migratedTown(folder) {
 }
 
 export async function release({sdk,root,projectId,agentId,folder,bundle,withMaintenance,
-  apply=false,rollback=false,stopped=false,legacyDigest=previousDigest,soloDigest=pinnedSolo}) {
-  const {plugin,id}=candidate(sdk,bundle);
+  apply=false,hot=false,expectedPlan,rollback=false,passage=false,stopped=false,legacyDigest=previousDigest,soloDigest=pinnedSolo}) {
+  check(typeof passage==='boolean','Invalid passage option');
+  check(!passage,'--passage is disabled for 0.6.13');
+  const {plugin,id}=candidate(sdk,bundle,hot);
   const base=sdk.workbenchesDir(root,projectId,agentId), parent=dirname(base), target=join(base,name);
   const history=join(parent,'.ema-friends-releases'), archive=join(history,id);
-  const versions=new Map([[id,current],[prior069Digest,prior069],[prior068Digest,prior068],[prior067Digest,prior067],[prior066Digest,prior066],[prior066hfDigest,prior066hf],[directDigest,direct],[prior064Digest,prior064],[prior063Digest,prior063],[prior062Digest,prior062],[prior062r14Digest,prior062r14],[prior061Digest,prior061],[prior060Digest,prior060],[prior0518Digest,prior0518],[prior0517Digest,prior0517],[prior0516Digest,prior0516],[prior0515Digest,prior0515],[prior0514Digest,prior0514],[prior0513Digest,prior0513],[prior0512Digest,prior0512],[prior0511Digest,prior0511],[prior0510Digest,prior0510],[prior059Digest,prior059],[prior058Digest,prior058],[prior057Digest,prior057],[prior056Digest,prior056],[prior055Digest,prior055],[priorEDigest,priorE],[priorDDigest,priorD],[priorABDigest,priorAB],[modelsDigest,models],[budgetsDigest,budgets],[cardsDigest,cardsRelease],[priorDigest,prior],
+  const versions=new Map([[id,current],[prior0612Digest,prior0612],[prior0611Digest,prior0611],[prior0610Digest,prior0610],[prior069Digest,prior069],[prior068Digest,prior068],[prior067Digest,prior067],[prior066Digest,prior066],[prior066hfDigest,prior066hf],[directDigest,direct],[prior064Digest,prior064],[prior063Digest,prior063],[prior062Digest,prior062],[prior062r14Digest,prior062r14],[prior061Digest,prior061],[prior060Digest,prior060],[prior0518Digest,prior0518],[prior0517Digest,prior0517],[prior0516Digest,prior0516],[prior0515Digest,prior0515],[prior0514Digest,prior0514],[prior0513Digest,prior0513],[prior0512Digest,prior0512],[prior0511Digest,prior0511],[prior0510Digest,prior0510],[prior059Digest,prior059],[prior058Digest,prior058],[prior057Digest,prior057],[prior056Digest,prior056],[prior055Digest,prior055],[priorEDigest,priorE],[priorDDigest,priorD],[priorABDigest,priorAB],[modelsDigest,models],[budgetsDigest,budgets],[cardsDigest,cardsRelease],[priorDigest,prior],
     [pairedDigest,paired],[legacyDigest,previous],[soloDigest,solo]]);
   const digests=new Map([...versions].map(([hash,version])=>[version,hash]));
   const pointer=join(archive,'rollback.json');
@@ -283,9 +292,9 @@ export async function release({sdk,root,projectId,agentId,folder,bundle,withMain
   const resumeRollback=pending?.restoring && from===recorded;
   if (rollback) check(recorded && (before===id || resumeRollback),'Rollback requires a recorded predecessor of this release');
   const next=rollback?digests.get(recorded):id;
-  const online=(before===prior069Digest || before===prior068Digest || before===prior067Digest || before===prior066Digest || before===prior066hfDigest || before===directDigest || before===prior064Digest) && next===id;
-  // The archived solo application uses its own separate store. No archived
-  // town writer can enforce registry residence or the application budget.
+  const online=(before===prior0612Digest || before===prior0611Digest || before===prior0610Digest || before===prior069Digest || before===prior068Digest || before===prior067Digest || before===prior066Digest || before===prior066hfDigest || before===directDigest || before===prior064Digest) && next===id;
+  // The archived solo application uses its own separate store. Keep the conservative
+  // migration guard until a predecessor is explicitly certified for downgrade.
   const townRollback=rollback && recorded!==solo;
   if (!townRollback && stat(folder)) {
     const {inspectInstallation}=await import('../src/town-archive.mjs');
@@ -296,12 +305,14 @@ export async function release({sdk,root,projectId,agentId,folder,bundle,withMain
   const action=rollback?'rollback':before===null?'install':before===id?'verify':'upgrade';
   const report={action,dryRun:!apply,from,to:versions.get(next),rollbackVersion:fallback,
     recoverStateLink:!!pending,...(rollback && {rollbackBlocked}),sha256:next,requiresHostStopped:before===legacyDigest || next===legacyDigest};
+  if (hot && apply) check(!rollback && !stopped && expectedPlan?.dryRun===true &&
+    Object.keys(report).every(key=>key==='dryRun' || report[key]===expectedPlan[key]),'HOT_SCOPE_CHANGED');
   const backup=before && join(archive,report.from);
   if (before && before!==next && stat(backup)) inspect(backup,before);
   if (!apply || (before===next && !pending)) return report;
   check(!rollbackBlocked,'INCOMPATIBLE_TOWN_ROLLBACK');
   check(!report.requiresHostStopped || stopped,'Stop the host and declare --host-stopped before changing legacy code');
-  await withMaintenance(folder,async()=>{
+  await withMaintenance(folder,async ()=>{
     check(active()===before && rollbackVersion()===recorded,'Release changed before maintenance');
     if (townRollback) check(!await migratedTown(folder),'INCOMPATIBLE_TOWN_ROLLBACK');
     if (before) check(pendingLink()?.other===pending?.other,'Host state changed before maintenance');

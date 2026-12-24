@@ -12,6 +12,27 @@ import {
 import { resolveDefId, defaultTagsFor, getDef } from './item-catalog.mjs';
 import { isEnvironmentEnabled, evaluatePlaceEnvironment, sleepLightFactor } from './environment-rules.mjs';
 
+// I08 shares one publication order across both effect ledgers. Bare kernel
+// adapters without delivery have no facts ledger and retain their old order.
+export function publicationOrder(db, streamId, fallback) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='facts'").get()) return { seq: fallback };
+  const { seq } = db.prepare('SELECT coalesce(max(streamSeq),0)+1 seq FROM facts WHERE streamId=?').get(streamId);
+  if (!Number.isSafeInteger(seq) || seq < 1) throw Error('INVALID_SEQUENCE');
+  return { seq, sequenceBasis: 'published' };
+}
+
+// SQL aliases f (facts) and b (mat_effects). A silent upgrade advances
+// physical revision without issuing an event or changing the stream.
+export const activityFactMatch = `b.activityId=f.streamId AND b.eventId=f.eventId AND b.receiptId=f.receiptId
+  AND CASE WHEN json_valid(b.fact) THEN
+    json_extract(b.fact,'$.eventId')=f.eventId AND json_extract(b.fact,'$.receiptId')=f.receiptId
+    AND json_extract(b.fact,'$.seq')=f.streamSeq AND json_extract(b.fact,'$.afterRevision')=b.revision
+    AND json_extract(b.fact,'$.beforeRevision')=b.revision-1
+    AND (json_extract(b.fact,'$.sequenceBasis')='published'
+      OR (json_type(b.fact,'$.sequenceBasis') IS NULL AND b.revision=f.streamSeq))
+  ELSE 0 END`;
+
 export { bodyRules };
 export const YIELDABLE_ACTIVITIES = new Set(['focus', 'rest']);
 const ACTIVITY_LABELS = Object.freeze({ read: '阅读', sleep: '睡眠', rest: '休息', focus: '专注' });
@@ -127,16 +148,15 @@ export function activitySource(db, a) {
     turnId, origin.callId, sourceReceipt);
   if (!native || native.attemptId !== origin.attemptId || native.digest !== call.payload_digest ||
       response.payloadDigest !== native.digest) return null;
-  const event = seq => get(`SELECT f.*, e.fact, e.evidenceId, s.sessionId, s.bindingVersion, o.payload, i.commitRef
-    FROM facts f JOIN mat_effects e ON e.activityId=f.streamId AND e.revision=f.streamSeq
-      AND e.eventId=f.eventId AND e.receiptId=f.receiptId
+  const event = physicalRevision => get(`SELECT f.*, b.fact, b.evidenceId, s.sessionId, s.bindingVersion, o.payload, i.commitRef
+    FROM facts f JOIN mat_effects b ON ${activityFactMatch}
     JOIN fact_scope s USING(eventId) JOIN outbox o USING(eventId)
     JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
-    WHERE f.streamId=? AND f.streamSeq=? AND f.schemaVersion=1 AND f.turnId=? AND f.rootEventId=?
+    WHERE f.streamId=? AND b.revision=? AND f.schemaVersion=1 AND f.turnId=? AND f.rootEventId=?
       AND f.kind IN ('activity.started','activity.progressed') AND o.consumerId='personal' AND o.purpose='memory'
       AND o.recipientRef=? AND o.permissionVersion=? AND o.state='confirmed' AND i.filtered=0 AND i.cursor=f.seq`,
-    activityId, seq, turnId, rootEventId, personaId, a.permissionVersion);
-  if (!Number.isSafeInteger(response.afterRevision) || response.afterRevision > revision) return null;
+    activityId, physicalRevision, turnId, rootEventId, personaId, a.permissionVersion);
+  if (!Number.isSafeInteger(response.afterRevision) || response.beforeRevision !== response.afterRevision - 1 || response.afterRevision > revision) return null;
   const start = event(response.afterRevision), current = response.afterRevision === revision ? start : event(revision);
   if (!start || !current || start.receiptId !== sourceReceipt || start.eventId !== response.eventIds?.[0] ||
       start.kind !== (generation === 1 ? 'activity.started' : 'activity.progressed') || current.occurredAt !== since ||
@@ -145,7 +165,7 @@ export function activitySource(db, a) {
   try { fact = JSON.parse(current.fact); } catch { return null; }
   const v = fact?.visible;
   if (fact?.schemaVersion !== 1 || fact.worldInstanceId !== origin.worldInstanceId || fact.personaId !== personaId ||
-      fact.activityId !== activityId || fact.streamId !== activityId || fact.seq !== revision || fact.afterRevision !== revision ||
+      fact.activityId !== activityId || fact.streamId !== activityId || fact.seq !== current.streamSeq || fact.afterRevision !== revision ||
       fact.turnId !== turnId || fact.rootEventId !== rootEventId || fact.generation !== generation || fact.rule !== a.rule ||
       fact.eventId !== current.eventId || fact.receiptId !== current.receiptId || fact.type !== current.kind ||
       fact.occurredAt !== since || fact.stage !== stage || (fact.sessionId ?? '') !== current.sessionId ||
@@ -838,10 +858,11 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
     if (!source) throw Error('MISSING_SCOPE');
     const { activityId, beforeRevision, afterRevision } = meta;
     const eventId = uid(), evidenceId = effect ? uid() : null;
+    const streamId = activityId ?? digest([worldInstanceId, 'item.transferred', effect.itemId]);
     const event = { schemaVersion: 1, eventId, receiptId, worldInstanceId, personaId, turnId, rootEventId,
       sessionId: source.sessionId, bindingVersion: source.bindingVersion,
-      type, occurredAt: at, visible, streamId: activityId ?? digest([worldInstanceId, 'item.transferred', effect.itemId]),
-      seq: activityId ? afterRevision : beforeRevision };
+      type, occurredAt: at, visible, streamId,
+      ...publicationOrder(db, streamId, activityId ? afterRevision : beforeRevision) };
     const bRule = body(personaId)?.rule ?? bodyRule;
     if (!run('INSERT INTO mat_effects VALUES(?,?,?,?,?,?)', eventId, receiptId, evidenceId, activityId ?? null,
       afterRevision, JSON.stringify({ ...event, ...meta, rule: bRule, evidenceId, effect,

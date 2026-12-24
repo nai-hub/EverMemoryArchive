@@ -33,6 +33,12 @@ test('R16-06 · idempotent round trip, distinct local names, one residence, orig
   assert.equal(done.stage,'DONE',JSON.stringify(done));assert.equal(done.issue,null);
   assert.deepEqual(await req('world/transfer',b,command),done);
   assert.deepEqual(await req('world/transfer/status',b,null,200,{transferId:done.transferId}),done);
+  // Penguin's HTTP adapter returns a null-prototype query dictionary.
+  const query=Object.assign(Object.create(null),{transferId:done.transferId});
+  assert.deepEqual(await req('world/transfer/status',b,null,200,query),done);
+  await req('world/transfer/status',a,null,404,query);
+  await req('world/transfer/status',b,null,403,Object.assign(Object.create(null),query,{extra:'1'}));
+  await req('world/transfer/status',b,null,403,{transferId:'invalid'});
   await req('world/transfer',b,{...command,placeId:preview.landings[0].id},409);
   const absent=await state(a);assert.deepEqual(absent.people.map(p=>p.id),['bob']);
   assert.equal(absent.world.actors.some(p=>p.id==='alice'),false);
@@ -168,6 +174,10 @@ test('R16-06 · native order, personal reflection, return, retrieve deposit and 
   assert.ok(one(a,"SELECT 1 FROM cognition_soul WHERE category='cognition' AND body LIKE '%海蓝色纸鹤%'"));
   assert.ok(one(a,"SELECT 1 FROM cognition_soul WHERE category='history' AND json_extract(body,'$.source')='resident.arrived'"));
   const diary=await req('growth',a,{id:'alice',tab:'diary',before:0,version:(await state(a)).growthVersion});
+  const query={id:'alice',tab:'profile',before:0,version:(await state(a)).growthVersion,ref:diary.origins[0].ref,mode:'carried'};
+  const past=await req('world/growth',a,query);
+  assert.equal(past.groupedCognitions.preferences[0].value,'喜欢海蓝色纸鹤');
+  assert.doesNotMatch(JSON.stringify(past),/不公开的纸鹤|离线样本私信|editTarget|sourceEventId|cognitionId/);
   assert.match(JSON.stringify(diary),/分享的纸鹤/);assert.doesNotMatch(JSON.stringify(diary),/不公开的纸鹤/);
   assert.equal(one(a,'SELECT count(*) n FROM town_soul_notes').n,2);
   assert.equal(order().startReceiptId,job.startReceiptId);

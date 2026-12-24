@@ -16,19 +16,22 @@ export const exists=path=>!!lstatSync(path,{throwIfNoEntry:false});
 
 // A dedicated SQLite lock, independent of town transactions. Process death
 // releases it without trusting a PID file or a timeout. Never unlink this file.
-function acquireLock(folder,name,busy) {
+function acquireLock(folder,name,busy,timeout=0) {
   privateDir(folder,true);
   const path=join(folder,name);
   if (!exists(path)) {
     try {writeFileSync(path,'',{mode:0o600,flag:'wx'});} catch(e) {if(e.code!=='EEXIST') throw e;}
   }
   privateFile(path);
-  const lock=new DatabaseSync(path,{timeout:0});
+  const lock=new DatabaseSync(path,{timeout});
   try {lock.exec('PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE');}
   catch {lock.close();throw Error(busy);}
   return ()=>{if (lock.isOpen) lock.close();};
 }
 
+// Only short synchronous receipt transitions. Never hold across service startup.
+export const acquireHandover=folder=>acquireLock(folder,'handover.lock','HANDOVER_BUSY',3000);
+export const acquireRelease=folder=>acquireLock(folder,'release.lock','RELEASE_BUSY');
 export const acquireWriter=folder=>acquireLock(folder,'writer.lock','WRITER_BUSY');
 
 // Check sidecars before SQLite can follow them, even for read-only previews.
@@ -65,15 +68,18 @@ export function archiveLayout(folder) {
 
 // Online legacy exchanges keep their existing read-only snapshot path. A
 // registered installation needs the host lock through the entire cutover.
-export async function withMaintenance(folder,change,{online=false}={}) {
-  const unlock=acquireLock(folder,'release.lock','RELEASE_BUSY');
+export async function withMaintenance(folder,change,{online=false,passage=false}={}) {
+  if (typeof passage!=='boolean') throw Error('INVALID_MODE');
+  const unlock=acquireRelease(folder);
   let release;
   try {
-    const scope={folder,projectId:'default_project'};
+    if (exists(join(folder,'hot-update.json'))) throw Error('HANDOVER_PENDING');
+    const scope={folder,projectId:'default_project',...(passage && {passage:true})};
     if (exists(join(folder,'universe.sqlite'))) {
       const {protectUniverse}=await import('./town-archive.mjs');
       return await protectUniverse(scope,change);
     }
+    if (passage) throw Error('MISSING_REGISTRY');
     if (!online) release=acquireWriter(folder);
     const layout=archiveLayout(folder);
     if (layout==='universe') throw Error('STALE_BATCH');
@@ -87,4 +93,21 @@ export async function withMaintenance(folder,change,{online=false}={}) {
   } finally {
     try {release?.();} finally {unlock();}
   }
+}
+
+// Owner status and the local handoff use the same persistent failure count.
+export function attentionCount(db) {
+  return db.prepare(`SELECT (SELECT count(*) FROM native_calls WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM world_agent_calls WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM cleanup_failures WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM joint_activities WHERE stage='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM environment_advance WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM social_expiry_failures WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM world_expiry_failures WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM mat_activities WHERE status='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM mat_body_dimension_registry WHERE status='needs_attention')+
+        (SELECT count(*) FROM world_entities e LEFT JOIN entity_origins b ON b.entityId=e.id WHERE e.rule<>1 OR (b.entityId IS NOT NULL AND b.rule<>1))+
+        (SELECT count(*) FROM due_dispatch WHERE state='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM reconsider WHERE outcome='NEEDS_ATTENTION')+
+        (SELECT count(*) FROM outbox WHERE state='NEEDS_ATTENTION') n`).get().n;
 }

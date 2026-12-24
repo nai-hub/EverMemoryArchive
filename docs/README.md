@@ -1,6 +1,6 @@
 # EMA 文档总索引
 
-本目录统一收拢工作区全部文档，分为**设计文档（`docs/design/`）**与**阶段开发文档（`docs/stages/`）**两大类。
+本目录按设计、阶段开发和工程操作组织文档。Agent 从[工作守则](../AGENTS.md)按任务选择工程规范。
 
 - **唯一产品与架构基准**：[设计哲学与架构原则（L0）](design/设计哲学与架构原则.md)
 
@@ -17,3 +17,8 @@
 - [项目状态与发布记录](stages/STATUS.md) · [总开发计划（01–15 阶段总览）](stages/rebuild/开发计划.md) · [文档维护规范](stages/GOVERNANCE.md)
 - [团队协作契约（EMA_CODEX_TEAM）](stages/coordination/EMA_CODEX_TEAM.md) · [文档登记表](stages/document-registry.json)
 - `stages/rebuild/`：各阶段开发计划、开发指南、审计记录、数据保护与切换台账（`08`）、额外优化记录与问题修补记录
+
+## 3. 工程规范（`docs/engineering/`）
+
+- [开发与验收规范](engineering/开发与验收规范.md) · [多智能体协作规范](engineering/多智能体协作规范.md)
+- [实库安全与数据保护](engineering/实库安全与数据保护.md) · [受管发布与热更新](engineering/受管发布与热更新.md) · [事故防复发规范](engineering/事故防复发规范.md)

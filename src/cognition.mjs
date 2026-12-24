@@ -576,16 +576,22 @@ function appearance(d) {
 // Assertions concern the local view (including an empty view), never a
 // global object identity, destination or cause inferred from a missing item.
 function perception(d, at, evidence) {
-  requireEvidence(d.source === 'world' && d.scope === 'local' && time(d.observedAt) && text(d.version) &&
+  requireEvidence(d.source === 'world' && (d.scope === 'local' || (d.scope === 'container' && d.status === 'observed')) && time(d.observedAt) && text(d.version) &&
     object(evidence) && evidence.observedAt === d.observedAt && text(evidence.scopeKey, 512) &&
     typeof evidence.ambiguous === 'boolean' && typeof evidence.partial === 'boolean');
-  const base = {status:d.status, observedAt:d.observedAt, scope:'local',
+  const base = {status:d.status, observedAt:d.observedAt, scope:d.scope,
     ...(evidence.ambiguous && {ambiguous:true}), ...(evidence.partial && {partial:true})};
   if (d.status === 'observed') {
     requireEvidence(text(d.place?.name));
     // Darkness does not establish a new empty-room claim.
     if (d.visibility === 'limited') return {category:'direct',
       description:{...base,place:d.place.name,visibility:'limited'}};
+    // A container page is never evidence about all items in the room.
+    if (d.scope === 'container') {
+      requireEvidence(text(d.container?.name));
+      return {category:'direct', description:{...base, place:d.place.name,
+        container:d.container.name, items:names(d.items)}};
+    }
     const items = names(d.items);
     const result = {category:'direct', description:{...base, place:d.place.name, items,
       inventory:names(d.inventory), destinations:names(d.destinations)}};
@@ -597,9 +603,10 @@ function perception(d, at, evidence) {
       attribute:'visibleItems', value:items.toSorted(), scopeKey:evidence.scopeKey};
     return result;
   }
-  requireEvidence(d.status === 'inspected' && ['item','place','actor'].includes(d.kind) && text(d.name));
+  if (evidence.legacyHere) return {category:'direct', description:{...base, kind:'place'}};
+  requireEvidence(d.status === 'inspected' && ['item','place','actor','facility','sight'].includes(d.kind) && text(d.name));
   const description = {...base, kind:d.kind, name:d.name};
-  if (d.kind === 'place') return {category:'direct', description};
+  if (['place','facility','sight'].includes(d.kind)) return {category:'direct', description};
   if (d.kind === 'actor') {
     return {category:'direct', description:{...description,...appearance(d),...(text(d.place) && {place:d.place})}};
   }
@@ -939,6 +946,10 @@ function baseSummarizeMemoryWhat(frag) {
     case 'perception.local': {
       if (d.status === 'observed') {
         if (d.visibility === 'limited') return `在${d.place ?? '某处'}视线受限`;
+        if (d.scope === 'container') {
+          const items = d.items?.slice(0, 4).join('、');
+          return `查看了${d.place}的${d.container}${d.partial ? '（部分）' : ''}${items ? `，看到${items}` : ''}`;
+        }
         const parts = [];
         if (Array.isArray(d.items) && d.items.length) parts.push(`物品[${d.items.slice(0, 4).join('、')}]`);
         if (Array.isArray(d.actors) && d.actors.length) parts.push(`同伴[${d.actors.slice(0, 4).map(a => a?.name).filter(Boolean).join('、')}]`);
@@ -946,7 +957,9 @@ function baseSummarizeMemoryWhat(frag) {
       }
       if (d.kind === 'actor') return `查看了${d.name ?? '同伴'}（${d.posture ?? ''}${d.place ? `·${d.place}` : ''}）`;
       if (d.kind === 'item') return `查看了${d.name ?? '物品'}（${d.held ? '手持' : '未持有'}）`;
-      if (d.kind === 'place') return `查看了地点${d.name ?? ''}`;
+      if (d.kind === 'facility') return `查看了设施${d.name}`;
+      if (d.kind === 'sight') return `查看了景观${d.name}`;
+      if (d.kind === 'place') return Object.hasOwn(d,'name') ? `查看了地点${d.name}` : '查看了所在地点';
       return `在${d.place ?? '某处'}观察周围`;
     }
     case 'intent.changed':
@@ -1334,8 +1347,11 @@ export function soulMemoryPolicy({db,worldInstanceId,person,soulFor,localFor,sou
       ...(category==='commitment' && {commitmentId:body.commitmentId,revision:body.revision})};
   }
   function valid(personaId,pv,r) {
+    // History is checked only as a dependency of a proven growth item.
+    const growth=domain==='cognition' && r?.purpose==='growth' &&
+      (r.category==='history' || (['cognition','summary'].includes(r.category) && text(r.proof,128)));
     if (!id(personaId) || !time(pv) || !pv || !id(r?.sourceId) || !id(r.category) ||
-        !['transfer','memory','context','recall'].includes(r.purpose) ||
+        (!growth && !['transfer','memory','context','recall'].includes(r.purpose)) ||
         (r.worldInstanceId!==undefined && r.worldInstanceId!==worldInstanceId)) return false;
     const p=person(personaId),key=bound(personaId);
     return !!key && (!r.soulId || r.soulId===key) && !!p?.enabled && p.personaId===personaId && p.permissionVersion===pv;
@@ -1391,6 +1407,10 @@ function personalDescription(d,source) {
   }
   for (const key of ['items','inventory','destinations']) {
     if (Array.isArray(d[key])) result[key] = d[key].filter(v=>typeof v==='string');
+  }
+  if (source === 'perception.local' && d.scope === 'container') {
+    result.scope = 'container';
+    if (text(d.container)) result.container = d.container;
   }
   if (Array.isArray(d.actors)) result.actors = d.actors.map(({name})=>({name}));
   if (d.output?.name) result.output = {name:d.output.name};
@@ -1802,6 +1822,64 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       .map(r=>({...r,body:JSON.parse(read.get(r.rowid,soulId).body)}))
       .filter(r=>soul.sources(soulId,r,purpose));
   }
+  const independentKinds = new Set(['self_alias','preference','habit','growth_trait','trait','wish','boundary']);
+
+  // I11 owner only. The caller establishes viewer scope. Never add this projection
+  // to model context, recall, or the manager's view of a resident.
+  function growthProjection({personaId,permissionVersion,origin,tab,before=0,limit=20,independentOnly=false}={}) {
+    const empty={rows:[],nextBefore:null};
+    if (!id(origin) || origin===worldInstanceId || !['profile','relations','growth'].includes(tab) ||
+        !time(before) || !time(limit) || !limit || limit>64 || !time(before+2*limit)) return empty;
+    const soulId=personalReader({personaId,permissionVersion});
+    if (!soulId) return empty;
+    const stage=db.prepare('SELECT * FROM cognition_soul_stages WHERE soulId=? AND personaId=?').get(soulId,personaId);
+    if (!stage || !id(stage.transferId) || !time(stage.generation) || !stage.generation || !text(stage.digest,128) ||
+        !time(stage.stagedTick) || !time(stage.activatedTick) || stage.activatedTick<stage.stagedTick) return empty;
+    if (hasTable('town_presence') && !db.prepare(`SELECT 1 FROM town_presence WHERE personaId=? AND soulId=?
+      AND generation=? AND state='PRESENT'`).get(personaId,soulId,stage.generation)) return empty;
+
+    const category=tab==='growth'?'summary':'cognition';
+    const date=category==='summary'?'$.createdAt':'$.updatedAt';
+    // Offset counts candidates consumed, including withdrawals. A run of denials
+    // may yield a short page with a continuation, never an unbounded source scan.
+    const candidates=db.prepare(`SELECT origin,category,sourceId,permissionVersion,independent,authority,body
+      FROM cognition_soul WHERE personaId=? AND soulId=? AND localPermission=? AND category=? AND status='active'
+      AND origin=? AND atTick=? AND json_valid(body) AND authority IS NOT NULL
+      ${independentOnly?'AND independent=1':''}
+      ${tab==='relations'?"AND json_extract(body,'$.kind') IN ('relation_fact','relationship_note')":''}
+      ORDER BY json_extract(body,?) DESC,sourceId LIMIT ? OFFSET ?`)
+      .all(personaId,soulId,permissionVersion,category,origin,stage.stagedTick,date,2*limit+1,before);
+    const rows=[];
+    let used=0;
+    for (const r of candidates) {
+      if (used===2*limit || rows.length===limit) break;
+      used++;
+      try {
+        const b=JSON.parse(r.body);
+        if (!object(b) || !id(r.sourceId) || !time(r.permissionVersion) || !r.permissionVersion ||
+            Object.keys(b).some(k=>!soulFields[category].split(' ').includes(k)) ||
+            JSON.parse(r.authority)?.proof!==soul.evidence(category,b).proof || !time(b.createdAt)) continue;
+        let row;
+        if (category==='summary') {
+          const {createdAt,summaryText,semanticTags,sourceEventIds}=b;
+          if (r.independent!==0 || !text(summaryText,1024) || !Array.isArray(semanticTags) || semanticTags.length>16 ||
+              !semanticTags.every(tag=>text(tag,64)) || !Array.isArray(sourceEventIds) || !sourceEventIds.length ||
+              sourceEventIds.length>24 || !sourceEventIds.every(id)) continue;
+          row={createdAt,summaryText,semanticTags};
+        } else {
+          const {kind,subject,value,salience,visibility,updatedAt,sourceEventId}=b;
+          if (!COGNITION_KINDS.includes(kind) || !text(subject,128) || !text(value,512) || visibility!=='personal' ||
+              !Number.isFinite(salience) || salience<0 || salience>1 || !time(updatedAt) ||
+              !(sourceEventId===null || id(sourceEventId)) ||
+              (r.independent!==0 && !(r.independent===1 && sourceEventId===null && independentKinds.has(kind)))) continue;
+          row={kind,subject,value,salience,visibility,updatedAt};
+        }
+        if (!r.independent && (!soul.permits(soulId,r,'growth') || !soul.sources(soulId,{...r,body:b},'growth'))) continue;
+        rows.push(row);
+      } catch { /* Malformed proof or legacy body cannot authorize this candidate. */ }
+    }
+    return {rows,nextBefore:used<candidates.length?before+used:null};
+  }
   const grantFingerprint = r => digest([r.personaId,r.kind,r.subject,r.value,r.targetHint,r.visibility,r.sourceEventId,r.sourceSessionId]);
   const relationGrant = (owner,peer,version,pv) => 'relation:'+digest([owner,peer,version,pv]);
   function portableSource(turnId,personaId,pv,wakeId) {
@@ -1860,7 +1938,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const d = JSON.parse(row.payload);
     const {commitRef,source,occurredAt,projection} = row;
     if (digest([worldInstanceId,personaId,pv,'',eventId,commitRef,source,occurredAt,d])!==row.fingerprint) return null;
-    const original = project(source,d,occurredAt,observationEvidence({personaId,eventId,source},d));
+    const original = project(source,d,occurredAt,observationEvidence({personaId,eventId,source,occurredAt,permissionVersion:pv},d));
     if (original.claim) { delete original.claim.value; delete original.claim.scopeKey; }
     if (digest(original)!==digest(JSON.parse(projection)) || (derived && !derivable(source,original.description))) return null;
     return {...row,category:original.category,description:personalDescription(original.description,source)};
@@ -1880,7 +1958,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     try {
       if (!soul.valid(personaId,pv,request)) return false;
       const {category,sourceId,peerSoul,version} = request;
-      if (category==='history') return soul.matches(request,episode(personaId,pv,sourceId));
+      if (category==='history') return soul.matches(request,episode(personaId,pv,sourceId,request.purpose==='growth'));
       if (category==='summary') {
         const row = db.prepare(`SELECT summaryText,semanticTags,sourceEventIds,createdAt FROM cognition_summaries
           WHERE summaryId=? AND ${scope}`).get(sourceId,worldInstanceId,personaId,pv,'');
@@ -1964,7 +2042,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const sessionless = r.fingerprint===grantFingerprint(r) && !!r.sourceEventId &&
         portableSource(r.turnId,personaId,permissionVersion,r.sourceEventId);
       if (!sessionless && !eligible(r.sourceEventId)) continue;
-      const independent = sessionless && ['self_alias','preference','habit','growth_trait','trait','wish','boundary'].includes(r.kind);
+      const independent = sessionless && independentKinds.has(r.kind);
       const {kind,subject,value,confidence,visibility,salience,evidenceCount,lastReinforcedAt,targetHint,
         staleHint,contradictedAt,createdAt,updatedAt,supersedesId} = r;
       const body = {kind,subject,value,confidence,visibility,salience,evidenceCount,lastReinforcedAt,targetHint,
@@ -2081,7 +2159,26 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       WHERE receiptId=? AND personaId=?`).get(e.eventId, e.personaId);
     requireEvidence(!!row && text(row.scopeKey, 512) && [0,1].includes(row.ambiguous) &&
       [0,1].includes(row.partial) && time(row.observedAt) && row.observedAt === d.observedAt);
-    return {scopeKey:row.scopeKey, ambiguous:Boolean(row.ambiguous), partial:Boolean(row.partial), observedAt:row.observedAt};
+    const legacyHere = d.status === 'inspected' && d.kind === 'place' && d.scope === 'local' && !Object.hasOwn(d,'name');
+    if (legacyHere || d.scope === 'container' || ['facility','sight'].includes(d.kind)) {
+      // Recheck the frozen I08 view on ingest and when rebuilding a transfer snapshot.
+      requireEvidence(e.occurredAt === row.observedAt && !row.ambiguous && row.partial === +!!d.partial &&
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_calls'").get());
+      const call = db.prepare('SELECT origin,response FROM world_calls WHERE receipt_id=?').get(e.eventId);
+      requireEvidence(call);
+      const origin = JSON.parse(call.origin), response = JSON.parse(call.response);
+      requireEvidence(origin?.worldInstanceId === worldInstanceId && origin.personaId === e.personaId &&
+        origin.permissionVersion === e.permissionVersion && origin.name === (d.scope === 'container' ? 'observe' : 'inspect') &&
+        response?.receiptId === e.eventId && response.callId === origin.callId && object(response.visible));
+      // Old current-place inspect serialized exactly six fields. Compare before stripping refs.
+      if (legacyHere) {
+        requireEvidence(id(origin.callId) && d.source === 'world' && Object.keys(d).length === 6 &&
+          digest(response.visible) === digest(d));
+      }
+      const frozen = JSON.parse(JSON.stringify(response.visible, (k,v) => /Ref$/.test(k) ? undefined : v));
+      requireEvidence(digest(frozen) === digest(d));
+    }
+    return {legacyHere, scopeKey:row.scopeKey, ambiguous:Boolean(row.ambiguous), partial:Boolean(row.partial), observedAt:row.observedAt};
   }
 
   function ingest(e) {
@@ -6321,7 +6418,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   const microDream = () => ({status:'disabled'});
-  return Object.freeze({soulSnapshot,stageSoul,activateSoul,permitsSoul,soulRelations,ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,editCognition,editSummary,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,reindexSummary,syncEditedChatEvent,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob,canShortContinue,markIntentionContinuation});
+  return Object.freeze({growthProjection,soulSnapshot,stageSoul,activateSoul,permitsSoul,soulRelations,ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,editCognition,editSummary,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,reindexSummary,syncEditedChatEvent,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob,canShortContinue,markIntentionContinuation});
 }
 
 // I05/I06: only a v2 create in solitude may cross this specific host grant.

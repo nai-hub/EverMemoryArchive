@@ -1,3 +1,4 @@
+import {activityFactMatch} from './material.mjs';
 import {randomUUID} from 'node:crypto';
 import {isResident,residentSQL} from './residents.mjs';
 import {sessionKey,digest,id,containsToolProtocol} from './runtime.mjs';
@@ -244,7 +245,8 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     LEFT JOIN fact_scope fs ON fs.eventId=f.eventId
     LEFT JOIN world_effects e ON e.event_id=f.eventId AND e.receipt_id=f.receiptId
       AND e.evidence_id=json_extract(w.response,'$.evidenceIds[0]') AND e.stream_id=f.streamId AND e.seq=f.streamSeq
-    LEFT JOIN mat_effects b ON b.eventId=f.eventId AND b.receiptId=f.receiptId AND b.activityId=f.streamId AND b.revision=f.streamSeq
+    LEFT JOIN mat_effects b ON ${activityFactMatch}
+      AND b.revision=json_extract(w.response,'$.afterRevision') AND b.revision-1=json_extract(w.response,'$.beforeRevision')
     WHERE i.seenAt IS NOT NULL AND i.persona=t.personaId AND m.sender IS NULL AND m.room!='public'`;
   function actionResult(row,place,floor) {
     const origin=JSON.parse(row.origin),response=JSON.parse(row.response),name=origin.name;

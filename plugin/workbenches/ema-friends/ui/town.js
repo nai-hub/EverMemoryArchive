@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.10';
+const APP_VERSION = '0.6.13';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -281,20 +281,33 @@ async function request(signal, path, body) {
 }
 const modeName={normal:'正常',eco:'节能',paused:'暂停',archived:'已封存'};
 const incompleteLedger = budget => budget.ledgerIssue === 'INCOMPLETE_LEDGER';
-function budgetReason(budget) {
-  if (incompleteLedger(budget)) return '应用账目不完整，已暂停所有世界的新增付费调用。请核对档案与备份。';
+function budgetNotice(budget) {
+  const {review,dayCap,remaining,denied} = budget;
+  if (incompleteLedger(budget)) return {level:'blocked',message:'应用账目不完整，已暂停所有世界的新增付费调用。请核对档案与备份。'};
   const reasons = [];
-  if (budget.review) reasons.push('旧版细分限制待确认，已暂停新增付费调用。');
-  if (budget.dayCap === 0) reasons.push('应用每日上限为 0，已停止新增付费调用。');
-  else if (budget.remaining === 0 || budget.denied) {
-    reasons.push(`应用预算余额不足（剩余 ${dollars(budget.remaining)}），无法支付新请求。`);
+  if (review) reasons.push('旧版细分限制待确认，已暂停新增付费调用。');
+  if (dayCap === 0) reasons.push('应用每日上限为 0，已停止新增付费调用。');
+  else if (remaining === 0) reasons.push('今日应用预算已用尽，已暂停新增付费调用。');
+  else if (denied) reasons.push(`应用预算余额不足（剩余 ${dollars(remaining)}），无法支付本次请求。`);
+  if (reasons.length) return {level:'blocked',message:reasons.join('')};
+  // Compare in microdollars so a balance of exactly 10% is included.
+  if (dayCap > 0 && remaining > 0 && Math.round(remaining * 1e6) * 10 <= Math.round(dayCap * 1e6)) {
+    return {level:'low',message:`今日应用预算即将用尽，剩余 ${dollars(remaining)}。`};
   }
-  if (budget.pending > 0) reasons.push(`预留及待核对 ${dollars(budget.pending)}，结算或确认未发送前仍占用额度。`);
-  return reasons.join('');
+  return {level:'none',message:''};
+}
+function renderBudgetNotice(element, budget) {
+  const {level,message} = budgetNotice(budget);
+  if (element.dataset.level !== level) {
+    element.dataset.level = level;
+    element.role = level === 'blocked' ? 'alert' : 'status';
+  }
+  if (element.textContent !== message) element.textContent = message;
 }
 function budgetPanel(signal, budget) {
   const section = node('details','panel inset universe-budget');
   const summary = node('summary'), reason = node('p','budget-reason'), info = node('p'), status = node('p');
+  const history = node('small');
   const input = Object.assign(node('input'), {type:'number',min:'0',step:'0.000001',required:true,id:'app-cap',placeholder:'尚未设置'});
   const form = node('form','stack');
   const save = node('button','primary','保存应用预算');
@@ -304,9 +317,8 @@ function budgetPanel(signal, budget) {
   status.role = 'status';
   function update(next, keepForm = false) {
     budget = next;
-    reason.textContent = budgetReason(budget);
+    renderBudgetNotice(reason,budget);
     if (incompleteLedger(budget)) {
-      reason.role = 'alert';
       summary.replaceChildren('应用设置 · 预算',reason);
       form.replaceWith(node('p','','账目核对完成前，暂不显示金额，也无法修改预算。'));
       return;
@@ -319,9 +331,12 @@ function budgetPanel(signal, budget) {
       save.disabled = budget.review;
     }
     summary.replaceChildren(`应用设置 · 预算　${budget.remaining === null ? '未设上限' : `剩余 ${dollars(budget.remaining)}`}`,reason);
-    info.textContent = `今日已结算 ${dollars(budget.spent)}，预留及待核对 ${dollars(budget.pending)}。下次重置时间为 ${new Date(budget.resetAt).toLocaleString('zh-CN')}（本地时间）。`;
+    const prior = budget.priorPending;
+    history.textContent = prior?.count ? `往日有 ${prior.count} 笔待核对，预留合计 ${dollars(prior.amount)}，不占用今日额度。` : '';
+    const pendingNote = budget.pending > 0 ? '这部分金额在结算或确认未发送前仍占用额度。' : '';
+    info.textContent = `今日已结算 ${dollars(budget.spent)}，预留及待核对 ${dollars(budget.pending)}。${pendingNote}下次重置时间为 ${new Date(budget.resetAt).toLocaleString('zh-CN')}（本地时间）。`;
   }
-  form.append(info,node('label','','EMA 每日总上限（美元）',input),
+  form.append(info,history,node('label','','EMA 每日总上限（美元）',input),
     node('small','','所有世界、角色和应用任务共享。填 0 停止新增付费调用。调低上限不清账，未设上限时已授权的调用可能持续收费。'),acknowledgment,save,status);
   review.onchange = () => { save.disabled = budget.review && !review.checked; };
   input.oninput = () => { status.textContent = ''; };
@@ -517,15 +532,79 @@ function designNotes(pack, result) {
     ...result.warnings.map(w => node('p','warning',diagnostic(w))));
   return notes;
 }
+function openWorldGuide(topic) {
+  const dialog = $('world-guide-template').content.firstElementChild.cloneNode(true);
+  // Keep chapter navigation outside the editor's scroll container.
+  $('app').append(dialog);
+  const reader = dialog.querySelector('.guide-reader'), search = $('guide-search');
+  const topics = $('guide-topics'), select = $('guide-select'), prev = $('guide-prev'), next = $('guide-next');
+  const chapters = [...reader.querySelectorAll('section')].map((section,i) => {
+    const title = section.querySelector('h3').textContent;
+    const link = button(title,() => display(chapter));
+    link.dataset.number = String(i+1).padStart(2,'0');
+    const chapter = {section,title,link,lines:[...section.querySelectorAll('p,li,h4')]};
+    topics.append(link);
+    return chapter;
+  });
+  const initial = chapters.find(c => c.section.dataset.topic===topic) ?? chapters[0];
+  let matches, current;
+  function display(chapter) {
+    current = matches.indexOf(chapter);
+    for (const c of chapters) {
+      c.section.hidden = c!==chapter;
+      c.link.setAttribute('aria-current',String(c===chapter));
+    }
+    select.selectedIndex = current;
+    select.disabled = !chapter;
+    prev.disabled = current<=0;
+    next.disabled = current===matches.length-1;
+    $('guide-empty').hidden = !!chapter;
+    $('guide-count').textContent = chapter ? `${search.value.trim()?'匹配':'章节'} ${current+1} / ${matches.length}` : '没有匹配项';
+    reader.scrollTop = 0;
+    chapter?.link.scrollIntoView({block:'nearest'});
+    chapter?.section.querySelector('.guide-hit')?.scrollIntoView({block:'nearest'});
+  }
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    matches = chapters.filter(c => {
+      c.link.hidden = !c.section.textContent.toLowerCase().includes(query);
+      for (const line of c.lines) line.classList.toggle('guide-hit',!!query && line.textContent.toLowerCase().includes(query));
+      return !c.link.hidden;
+    });
+    select.replaceChildren(...matches.map(c => new Option(c.title)));
+    display(query ? matches[0] : initial);
+  }
+  search.oninput = filter;
+  select.onchange = () => display(matches[select.selectedIndex]);
+  prev.onclick = () => display(matches[current-1]);
+  next.onclick = () => display(matches[current+1]);
+  $('guide-close').onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  dialog.showModal();
+  filter();
+}
 function worldLibrary(list, signal, openBudget) {
   const page = node('main','world-library'), content = node('div','library-inner stack');
   const shelf = node('div','stack'), editor = node('div','stack');
-  const header = node('div','library-cover',node('small','eyebrow','EMA · 异世界朋友收集'),
+  function guideTopic() {
+    const tab = editor.querySelector('.creator-tabs [aria-pressed=true]');
+    if (tab) return tab.dataset.guide;
+    if (editor.querySelector('.world-preview')) return 'preview';
+    if (editor.querySelector('.world-editor')) return 'basic';
+    if (editor.querySelector('.world-idea')) return 'idea';
+    if (shelf.hidden) return 'presets';
+    return budget.open ? 'budget' : 'start';
+  }
+  const guide = button('使用指南',() => openWorldGuide(guideTopic()),'outline');
+  guide.prepend(icon('map'));
+  guide.setAttribute('aria-haspopup','dialog');
+  const tools = node('div','library-tools row',node('small','eyebrow','EMA · 世界管理'),guide);
+  const header = node('div','library-cover',node('small','eyebrow','异世界朋友收集'),
     node('h1','',list.worlds.length ? '我的世界' : '第一个世界，从这里开始'));
   const {section:budget,refreshBudget} = budgetPanel(signal,list.budget);
   if (openBudget) budget.open = true;
   page.append(content);
-  $('app').append(page);
+  $('app').append(tools,page);
   content.append(header,shelf,editor);
   shelf.append(budget);
   if (list.attention) shelf.append(node('p','warning','有存档需要核对，请保留原文件并从备份核对归属。其他可用世界仍能进入。'));
@@ -839,7 +918,7 @@ function advancedDesign(signal,pack,source,onPreview,cancel) {
   const menu = node('div','creator-tabs'), body = node('div','stack creator-body');
   const error = Object.assign(node('div','creator-errors stack-sm'),{role:'alert',tabIndex:-1});
   const submit = node('button','primary','预览世界');
-  const tabs = [['世界与节律',rhythm],['地图与观景',mapEditor],['目录与摆放',inventory],['配方与资源',rules]];
+  const tabs = [['世界与节律',rhythm,'rhythm'],['地图与观景',mapEditor,'map'],['目录与摆放',inventory,'inventory'],['配方与资源',rules,'rules']];
   const selected = new Map(), reserved = new Set(), pendingIds = new Map();
   let cycleChanged = false;
   let tab = 0, validation, captions;
@@ -1342,10 +1421,14 @@ function advancedDesign(signal,pack,source,onPreview,cancel) {
       if (!draft.aborted) {validation=undefined;submit.disabled=false;}
     }
   };
-  tabs.forEach(([title],i)=>menu.append(button(title,()=>{
-    if (tab!==i) { tab=i; draw(); }
-    menu.scrollIntoView({block:'nearest'});
-  })));
+  tabs.forEach(([title,,topic],i)=>{
+    const entry = button(title,()=>{
+      if (tab!==i) { tab=i; draw(); }
+      menu.scrollIntoView({block:'nearest'});
+    });
+    entry.dataset.guide = topic;
+    menu.append(entry);
+  });
   form.append(node('div','stack-xs',node('h2','','进阶编辑'),hint(`${source} · 只修改本页草稿，不影响原世界。`)),
     menu,body,error,node('div','creator-footer inline',button('取消',()=>{invalidate();cancel();}),submit));
   draw();
@@ -1354,9 +1437,8 @@ function advancedDesign(signal,pack,source,onPreview,cancel) {
 function showBudgetReason(budget) {
   const banner = $('app-budget-notice');
   if (!banner || !budget) return;
-  const reason = budgetReason(budget);
-  if (banner.firstChild.textContent !== reason) banner.firstChild.textContent = reason;
-  banner.hidden = !reason;
+  renderBudgetNotice(banner.firstChild,budget);
+  banner.hidden = !banner.firstChild.textContent;
 }
 async function enter(target) {
   leave();
@@ -1384,9 +1466,8 @@ async function enter(target) {
     if (!list.legacy) {
       const manage = () => enter('library');
       const budget = () => enter('budget');
-      const banner = node('div','warning',node('p'),button('查看应用预算',budget));
+      const banner = node('div','',node('p','budget-reason'),button('查看应用预算',budget));
       banner.id = 'app-budget-notice';
-      banner.role = 'status';
       const notices = node('div','world-notices',banner);
       $('notice').before(notices);
       notices.append($('notice'));
@@ -1690,7 +1771,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       apply(data);
     } catch (e) {
       if (signal.aborted || revision !== epoch) return;
-      offline = true;
+      offline = true; clearGrowth();
       text('sync', `连接中断 · 版本 ${APP_VERSION} · 上次读取 ${stamp(state.world.tick)}`);
       if (view === 'settings' && panel === 'status') renderSettings();
       problem(`${failure(e)} 当前显示上次读取的内容，已暂停提交。`);
@@ -1757,7 +1838,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       if (path === 'restock') text('restock-result',e.conflict ? '小镇已更新，本次未补给。请核对库存后再操作。' : failure(e));
       if (reload && e.code !== 'CONTAINER_FULL') {
         draft.uncertain = true;
-        offline = true;
+        offline = true; clearGrowth();
         getting = false;
       }
       const message = reload && !e.conflict ? '操作结果未知，请核对状态，避免重复提交。'
@@ -2520,20 +2601,24 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
         renderPanel(node('div','row transfer-stage',heading,check),node('p','warning','原落点已不可用，请在这里重新选择落点。'),
           ...landing(places,true,placeId => run({path:'world/transfer/resume',body:{transferId,version,requestId:crypto.randomUUID(),placeId}})));
       } else {
-        const message = issue === 'LANDING_REQUIRED' ? '目前没有可用的落点，请稍后查询进度。'
+        const review = issue === 'PENDING_DELIVERY' && status.review;
+        const message = review?.residents ? `原世界另有 ${review.residents} 位朋友的 ${review.count} 条旧记录待核对，其中 ${review.filtered} 条因权限变化将被过滤。本次只补齐他们各自的经历，之后再确认穿越朋友的记录。`
+          : review ? `离开前有 ${review.count} 条旧记录待核对。继续后会按原回执补齐经历，其中 ${review.filtered} 条因权限变化将被过滤。不会重新执行过去的动作。`
+          : issue === 'LANDING_REQUIRED' ? '目前没有可用的落点，请稍后查询进度。'
           : issue === 'PENDING_DELIVERY' ? '离开前的经历还没整理完，朋友尚未到达。'
           : issue === 'NEEDS_ATTENTION' ? '这次穿越需要人工核对。请联系管理员，核对完成后再查询进度。'
           : '这次穿越还需核对，请稍后查询进度，不要重新发起穿越。';
         const actions = node('div','inline actions',back);
         if (issue === 'PENDING_DELIVERY') {
-          const original = retryTransfers.get(transferId);
-          const retry = button(original ? '按原单重试' : '继续交接',() => run(original ?? {
-            path:'world/transfer/resume',body:{requestId:crypto.randomUUID(),transferId,version},
+          const original = review ? undefined : retryTransfers.get(transferId);
+          const retry = button(review?.residents ? '确认补齐留在原世界的朋友记录' : review ? '确认补齐并继续交接' : original ? '按原单重试' : '继续交接',() => run(original ?? {
+            path:'world/transfer/resume',body:{requestId:crypto.randomUUID(),transferId,version,...(review && {deliveryProof:review.proof})},
           }),'primary');
           retry.id = 'retry-transfer';
           actions.append(retry);
         }
-        renderPanel(node('div','row transfer-stage',heading,check),node('p',issue === 'NEEDS_ATTENTION' ? 'warning' : '',message),actions);
+        renderPanel(node('div','row transfer-stage',heading,check),node('p',issue === 'NEEDS_ATTENTION' ? 'warning' : '',message),
+          ...(review?.unavailable ? [node('p','warning',`另有 ${review.unavailable} 位朋友的记录需要单独核对，本次不会改动。`)] : []),actions);
       }
     }
     async function run(command) {
@@ -2572,6 +2657,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       } catch (e) {
         if (signal.aborted) return;
         const message = done ? '穿越已完成，但未能更新居民列表，请重新查看目标世界。'
+          : e.code === 'DELIVERY_REVIEW_REQUIRED' ? '这位朋友的经历需要核对，仍在原世界，尚未发起穿越。'
           : e.code === 'PAUSED' ? '请先将两个世界恢复为正常或节能运行。'
           : e.conflict ? '朋友或世界的状态已变化，请重新查看并确认。'
           : pending ? '暂时无法核对这次穿越，请稍后查询进度。' : '穿越结果尚未确认，请先查看目标世界，不要重复提交。';
@@ -4517,7 +4603,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   }
   for (const category of categories) category.onclick = () => {
     const next = category.getAttribute('aria-controls').slice(0,-6);
-    if (next === 'growth') {
+    if (next === 'growth' && !growth?.mode) {
       const clickNow = Date.now();
       growthEasterClicks = (clickNow - growthEasterLastClick <= 1500) ? growthEasterClicks + 1 : 1;
       growthEasterLastClick = clickNow;
@@ -4727,6 +4813,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       }
       return;
     }
+    if (growth?.mode) { text('growth-edit-banner',''); show('growth-edit-banner',false); return; }
     text('growth-edit-banner', `测试编辑模式已开启 · 剩余 ${formatGrowthCountdown(remaining)}，到期后自动关闭并恢复只读`);
     show('growth-edit-banner', true);
   }
@@ -4753,8 +4840,10 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     text('growth-edit-banner', '');
     show('growth-edit-banner', false);
     if (modal && ['growth-item-edit', 'growth-easter-egg'].includes(modal.id)) closeSheet();
-    clearGrowth();
-    if (activePanel('growth')) renderGrowth();
+    if (!growth?.mode) {
+      clearGrowth();
+      if (activePanel('growth')) renderGrowth();
+    }
     controls();
     if (wasActive) toast('5 分钟记忆编辑模式已结束，已恢复只读原样');
   }
@@ -4781,7 +4870,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     }
   }
   for (const [id,title] of Object.entries({profile:'档案',memory:'共同记忆',plans:'待办与约定',diary:'日记',memos:'备忘',growth:'成长',relations:'关系'})) {
-    const tab = button(title, () => { growthTab = id; renderGrowth(); });
+    const tab = button(title, () => { growthTab = id; renderGrowth(localGrowthTab() ? '' : growth?.mode); });
     tab.dataset.tab = id;
     $('growth-tabs').append(tab);
   }
@@ -4810,7 +4899,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     return node('label', '', labelText, control);
   }
   function openGrowthEditModal(target) {
-    if (!isGrowthEditActive() || !target || !current()) return;
+    if (growth?.mode || !isGrowthEditActive() || !target || !current()) return;
     openSheet('growth-item-edit', '修改记忆内容', { owner: selected, editTarget: target });
     text('growth-edit-kind-hint', growthEditKindHints[target.kind] || '修改记忆内容。');
     const fields = [];
@@ -4944,7 +5033,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   });
   click('cancel-growth-edit', closeSheet);
   submit('growth-item-edit', () => {
-    if (!modal || modal.id !== 'growth-item-edit') return;
+    if (growth?.mode || !modal || modal.id !== 'growth-item-edit') return;
     if (!isGrowthEditActive()) { expireGrowthEdit(); return; }
     const target = modal.editTarget;
     if (!target || !modal.owner) return;
@@ -5008,7 +5097,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       show('growth-cognitions', false);
       return;
     }
-    const editableMode = isGrowthEditActive();
+    const editableMode = !growth?.mode && isGrowthEditActive();
     const buildCard = (item, fallbackKind) => {
       const kindText = cognitionKindLabels[item?.kind] || fallbackKind;
       const visText = item?.visibility === 'public' ? '公开' : '个人';
@@ -5053,43 +5142,109 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     $('growth-cognitions').replaceChildren(...sections);
     show('growth-cognitions', true);
   }
+  const localGrowthTab = () => ['plans','diary','memos'].includes(growthTab);
+  function drawGrowthScope(page) {
+    const {origins,index,mode} = page;
+    const origin = origins[index];
+    if (!origin) return;
+    const labels = origins.map((o,i) => origins.some((other,j) => i !== j && other.name === o.name)
+      ? `${o.name}（来源 ${i+1}）` : o.name);
+    const picker = node('select');
+    picker.id = 'growth-origin';
+    picker.setAttribute('aria-label','来源世界');
+    picker.append(...labels.map((label,i) => new Option(`来源世界 · ${label}`,String(i))));
+    picker.selectedIndex = index;
+    picker.onchange = () => {
+      if (growth !== page) return;
+      const i = picker.selectedIndex;
+      renderGrowth(mode === 'archive' && !origins[i].available ? 'carried' : mode,i);
+    };
+    const modes = node('div','growth-modes');
+    const names = {'':'当前世界',carried:'随身记录',archive:'原世界档案'};
+    for (const [key,title] of Object.entries(names)) {
+      const control = button(title,() => {
+        if (growth !== page) return;
+        if (key && localGrowthTab()) growthTab = 'profile';
+        renderGrowth(key,index);
+      },'outline');
+      control.dataset.mode = key;
+      control.setAttribute('aria-pressed',key === mode);
+      control.disabled = key === 'archive' && !origin.available;
+      modes.append(control);
+    }
+    const scope = node('strong','',mode ? `${names[mode]} · ${labels[index]} · 只读` : '当前世界');
+    const hint = !origin.available ? '原世界可能已暂停或封存，档案暂不可用。仍可查看获准独立保留的随身记录。'
+      : mode === 'archive' ? '仅回查当地档案。共同记录包含当地共同交流和公开动态，查阅不会把内容带到当前世界。'
+      : '缺少跨界授权的稳定认知、共同记录和睡眠摘要，可在原世界档案中查看，无需送朋友回去。';
+    $('growth-scope').replaceChildren(modes,...(origins.length > 1 ? [picker] : []),scope,
+      node('small','',(!mode && origins.length === 1 ? `来源世界 · ${labels[index]}。` : '') + hint),
+      ...(mode ? [node('small','','待办与约定、日记和备忘始终在当前世界查看。')] : []));
+    show('growth-scope',true);
+  }
   function clearGrowth() {
     if (!growth) return;
     growth = undefined;
+    $('growth-scope').replaceChildren(); show('growth-scope',false);
     renderGroupedCognitions(null);
     $('growth-items').replaceChildren(); text('growth-status',''); show('more-growth',false);
   }
-  function renderGrowth() {
-    if (growth?.id === selected && growth?.tab === growthTab && growth?.version === (state.growthVersion ?? state.version)) return;
-    for (const b of $('growth-tabs').children) b.setAttribute('aria-pressed',b.dataset.tab === growthTab);
+  function renderGrowth(mode = growth?.mode || '',index = growth?.index ?? 0,refresh = false) {
+    if (!activePanel('growth') || offline || signal.aborted) { clearGrowth(); return; }
+    const version = state.growthVersion ?? state.version;
+    const same = growth?.id === selected && growth.version === version;
+    if (!same) { mode = ''; index = 0; }
+    if (!refresh && same && growth.tab === growthTab && growth.mode === mode && growth.index === index) return;
+    const origins = same ? growth.origins : [];
+    if (mode) { growthEasterClicks = 0; growthEasterLastClick = 0; }
     clearGrowth();
-    growth = {id:selected,tab:growthTab,version:state.growthVersion ?? state.version,next:0};
+    growth = {id:selected,tab:growthTab,version,next:0,mode,index,origins};
+    for (const b of $('growth-tabs').children) {
+      b.setAttribute('aria-pressed',b.dataset.tab === growthTab);
+      if (b.dataset.tab === 'memory') b.textContent = mode === 'carried' ? '穿越里程碑' : mode ? '共同记录' : '共同记忆';
+    }
+    if (isGrowthEditActive()) syncGrowthEditBanner();
+    drawGrowthScope(growth);
     loadGrowth();
   }
   async function loadGrowth() {
     const page = growth;
-    if (!page || page.busy) return;
+    if (!page || page.failed || page.busy) return;
     const {id,tab,version,next:before} = page;
     page.busy = true;
     show('more-growth',false); text('growth-status','正在读取记录…');
     try {
-      const data = await api('growth',{id,tab,before,version});
+      const args = {id,tab,before,version};
+      const data = page.mode ? await api('world/growth',{...args,ref:page.origins[page.index].ref,mode:page.mode})
+        : await api('growth',args);
       if (signal.aborted || growth !== page) return;
-      if (!Array.isArray(data.items) || (data.more && (!Number.isSafeInteger(data.next) || data.next <= 0 || data.next === before))) throw Error('growth');
-      if (tab === 'profile' && before === 0) {
-        page.hasGrouped = Boolean(data.groupedCognitions && typeof data.groupedCognitions === 'object');
-        renderGroupedCognitions(data.groupedCognitions);
+      const validNext = page.mode ? typeof data.next === 'string' && data.next.length === 36
+        : Number.isSafeInteger(data.next) && data.next > 0;
+      if (!Array.isArray(data.items) || (data.more && (!validNext || data.next === before))) throw Error('growth');
+      if (!page.mode && !before) {
+        const ref = page.origins[page.index]?.ref;
+        page.origins = data.origins ?? [];
+        page.index = Math.max(0,page.origins.findIndex(o => o.ref === ref));
+        $('growth-scope').replaceChildren(); show('growth-scope',false);
+        drawGrowthScope(page);
+      }
+      if (tab === 'profile' && (!before || page.mode) && data.groupedCognitions) {
+        page.groups ??= Object.create(null);
+        for (const [kind,rows] of Object.entries(data.groupedCognitions)) {
+          if (Array.isArray(rows)) (page.groups[kind] ??= []).push(...rows);
+        }
+        page.hasGrouped = true;
+        renderGroupedCognitions(page.groups);
       }
       const p = current();
       const items = tab === 'profile' && page.hasGrouped
         ? data.items.filter(item => item.source !== '跨场景稳定认知 · 只读')
         : data.items;
-      const editableMode = isGrowthEditActive();
+      const editableMode = !page.mode && isGrowthEditActive();
       const entries = items.map(item => {
         const entry = node('article','record',node('strong','',item.title),node('p','',item.text),
           node('small','',[ `来源 · ${item.source || '未注明'}`,item.at && stamp(item.at),item.status].filter(Boolean).join(' · ')));
         const actions = [];
-        if (item.room && (p.session === item.room || p.sessions.some(s => s.id === item.room))) {
+        if (!page.mode && item.room && (p.session === item.room || p.sessions.some(s => s.id === item.room))) {
           actions.push(button('查看原会话', () => openHistory(item.room),'outline'));
         }
         if (editableMode && item.editable !== false && item.editTarget) {
@@ -5104,12 +5259,14 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       show('more-growth',data.more);
     } catch (e) {
       if (!signal.aborted && growth === page) {
-        text('growth-status',`读取失败。${failure(e)}`);
-        show('more-growth',before > 0);
+        clearGrowth();
+        growth = {id,tab,version,mode:'',index:0,origins:[],failed:true};
+        $('growth-tabs').querySelector('[data-tab=memory]').textContent = '共同记忆';
+        text('growth-status',`读取失败。${failure(e)} 请刷新重试。`);
       }
     } finally { page.busy = false; }
   }
-  click('refresh-growth', () => { clearGrowth(); renderGrowth(); });
+  click('refresh-growth', () => renderGrowth(undefined,undefined,true));
   click('more-growth',loadGrowth);
 
   // Channel secrets live only in the active editor, never in a saved draft or confirmation.

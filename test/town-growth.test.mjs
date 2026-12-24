@@ -383,6 +383,16 @@ test('M3 · profile/growth/relations 只读投影跨场景认知与公开或个�
   );
   assert.equal(await api.pulse(false), 'completed');
 
+  // Native sendChat has no explicit replyTo here. Its real receipt and
+  // same-turn reading, not proximity in the conversation, prove the exchange.
+  const nativeMemory=await page('memory');
+  assert.equal(nativeMemory.items.length,1);
+  assert.match(nativeMemory.items[0].source,/已读与发送回执/);
+  assert.doesNotMatch(JSON.stringify(nativeMemory),/以后叫你小星|记住啦，阿明/);
+  db.exec('UPDATE town_readings SET at=at+60000');
+  assert.deepEqual((await page('memory')).items,[]);
+  db.exec('UPDATE town_readings SET at=at-60000');
+
   const gvAfterAlias = (await call('state')).growthVersion;
   const profile1 = await page('profile');
   assert.ok(profile1.items.some(i => i.title === '本人稳定认知 · 自我称呼' && i.text === '小星' && i.source === '跨场景稳定认知 · 只读' && i.at === Math.floor(ms / 1000)));

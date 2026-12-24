@@ -8,7 +8,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {openUniverse} from '../src/universe.mjs';
 import {openTown} from '../src/town.mjs';
 import {openStore} from '../src/store.mjs';
-import {protectTown,recoverTown,protectUniverse,verifyUniverse,recoverUniverse,inspectInstallation} from '../src/town-archive.mjs';
+import {protectTown,recoverTown,previewUniverseBackup,protectUniverse,verifyUniverse,recoverUniverse,inspectInstallation} from '../src/town-archive.mjs';
 import {acquireWriter,withMaintenance} from '../src/town-maintenance.mjs';
 import {card,create,sdk,world} from './ab-fixture.mjs';
 
@@ -60,6 +60,46 @@ async function addWorld(api) {
   await request(api,'create',{...create('friend'),version:0},w);
   return w;
 }
+
+test('0.6.13 · online batch leaves writer leases with the running universe',async t=>{
+  const f=fixture(t),api=await f.open(),a=await addWorld(api),b=await addWorld(api);
+  const batch=await previewUniverseBackup(f.scope);
+  assert.equal(batch.status,'verified');
+  assert.deepEqual(batch.members.map(m=>m.worldInstanceId),[a.worldInstanceId,b.worldInstanceId].sort());
+  assert.deepEqual(verifyUniverse({...f.scope,name:batch.name}),batch);
+  await assert.rejects(protectUniverse({...f.scope,online:true}),/WRITER_BUSY/);
+  await assert.rejects(previewUniverseBackup({...f.scope,projectId:'other'}),/SCOPE_MISMATCH/);
+  assert.throws(()=>acquireWriter(f.folder),/WRITER_BUSY/);
+});
+
+test('0.6.13 · reject changes between pins but keep the common cut during later WAL appends',async t=>{
+  const f=fixture(t),api=await f.open(),id=(await addWorld(api)).worldInstanceId;
+  await f.close();
+  const file=f.file(id),root=acquireWriter(f.folder),child=acquireWriter(dirname(file));
+  const writer=new DatabaseSync(file);
+  try {
+    writer.exec('CREATE TABLE snapshot_probe(n INTEGER)');
+    const prepare=DatabaseSync.prototype.prepare;
+    let pins=0;
+    const mock=t.mock.method(DatabaseSync.prototype,'prepare',function(sql,...args){
+      if (sql==='SELECT 1 FROM sqlite_schema LIMIT 1' && ++pins===2) writer.exec('INSERT INTO snapshot_probe VALUES(1)');
+      return prepare.call(this,sql,...args);
+    });
+    await assert.rejects(previewUniverseBackup(f.scope),/STALE_BATCH/);
+    mock.mock.restore();
+    const pending=previewUniverseBackup(f.scope);
+    writer.exec('INSERT INTO snapshot_probe VALUES(2)');
+    const batch=await pending,target=join(f.folder,'preview-copy');
+    const changed=previewUniverseBackup(f.scope);
+    writer.exec("UPDATE ema_store SET database_id='changed'");
+    await assert.rejects(changed,/SCOPE_MISMATCH/);
+    writer.prepare('UPDATE ema_store SET database_id=?').run(batch.members[0].databaseId);
+    writer.close();child();root();
+    recoverUniverse({...f.scope,name:batch.name,target,apply:true});
+    assert.deepEqual(query(join(target,'worlds',id,'town.sqlite'),'SELECT n FROM snapshot_probe').map(r=>r.n),[1]);
+    assert.equal(query(file,'SELECT n FROM snapshot_probe').length,2);
+  } finally {if (writer.isOpen) writer.close();child();root();}
+});
 
 test('R16-05 · registry-only CLI backup, verification, preview and exclusive isolated apply never seed a root world',async t=>{
   const f=fixture(t),api=await f.open();
@@ -167,6 +207,7 @@ for (const root of [false,true]) test(`R16-05 · missing ${root?'legacy root':'o
   const strict=root?/INCOMPLETE_WORLD/:/MISSING_DATABASE/;
   assert.throws(()=>inspectInstallation(f.scope),strict);
   await assert.rejects(protectUniverse(f.scope),strict);
+  await assert.rejects(previewUniverseBackup(f.scope),/MISSING_DATABASE/);
   for (const apply of [false,true]) {
     const result=recoverUniverse({...spec,apply});
     assert.equal(result.status,apply?'restored-isolated':'ready');assert.equal(result.review,'MISSING_WORLD');
@@ -364,6 +405,7 @@ test('R16-06 · an interrupted transfer blocks maintenance until the coordinator
   edit(f.registry,`CREATE TRIGGER hold_assign BEFORE UPDATE OF stage ON soul_transfers WHEN NEW.stage='ASSIGNED'
     BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
   const id=await passage(f,a,b,1,'STAGED');
+  await assert.rejects(previewUniverseBackup({...f.scope,passage:true}),/INCOMPLETE_(TRANSFER|RESIDENCE)/);
   await assert.rejects(withMaintenance(f.folder,()=>assert.fail()),/INCOMPLETE_(TRANSFER|RESIDENCE)/);
   const spec={...f.scope,name:before.name,target:join(f.folder,'refused')};
   for (const apply of [false,true]) assert.throws(()=>recoverUniverse({...spec,apply}),/INCOMPLETE_(TRANSFER|RESIDENCE)/);

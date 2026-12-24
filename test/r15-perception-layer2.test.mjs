@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { openStore } from '../src/store.mjs';
 import { createGate, createPenguinPolicy } from '../src/gate.mjs';
 import { runtime } from '../src/runtime.mjs';
-import { cognition } from '../src/cognition.mjs';
+import { cognition, summarizeMemoryWhat } from '../src/cognition.mjs';
 import { delivery } from '../src/delivery.mjs';
 import { planning } from '../src/planning.mjs';
 import { material } from '../src/material.mjs';
@@ -38,6 +38,7 @@ import { sdk, world as seaside, card } from './ab-fixture.mjs';
 const repo = resolve(import.meta.dirname, '..');
 
 function createPerceptionFixture(t, {
+  transfer = false,
   catalogVersion = perceptionCatalogVersion,
   tools = perceptionTownTools,
   tick = 1_700_000_000,
@@ -53,6 +54,11 @@ function createPerceptionFixture(t, {
   createGate(store);
   const scopeOf = () => ({ sessionId: null, bindingVersion: null });
   const shared = { ...store, clock: () => at, person: people.person, scopeOf };
+  if (transfer) Object.assign(shared, {
+    soulFor: key => key === 'pa' ? 'traveller' : null,
+    localFor: key => key === 'traveller' ? 'pa' : null,
+    soulAuthority: r => memory.permitsSoul('pa', r.permissionVersion, r),
+  });
   const memory = cognition(shared);
   const events = delivery({ ...shared, ingest: memory.ingest });
   const publish = (e, views) => { events.publish(e, views); return true; };
@@ -119,6 +125,7 @@ function createPerceptionFixture(t, {
     body,
     world,
     social,
+    memory,
     events,
     makeCtx,
     setTick(next) { at = next; ms = next * 1000; },
@@ -658,4 +665,105 @@ test('R15-P08 · sceneChanges <= 3 with P03 isolation, plus seaside-r15-percepti
   });
   assert.equal((await town.handle({ method: 'GET', path: '/town/state' })).status, 200);
   await town.close();
+});
+
+test('I08 · original facility, sight and container receipts yield scoped personal memories', t => {
+  const f = createPerceptionFixture(t);
+  seedDenseRoom(f);
+  f.tx(() => f.db.exec("INSERT INTO world_sights(id,name,placeId,focusable,direct) VALUES('garden','庭园','study',1,1)"));
+  const c = f.makeCtx();
+  const scene = f.act(c, 'observe', {}).visible;
+  const shelf = scene.facilities.find(x => x.name === '公共书架').facilityRef;
+  const sight = f.act(c, 'observe', { focus: 'sights' }).visible.sights.find(x => x.name === '庭园');
+  function deliver({ receiptId, visible }, corrupt = false) {
+    f.tx(() => f.events.publish({ ...c, schemaVersion: 1, eventId: receiptId, receiptId, type: 'perception.local',
+      occurredAt: visible.observedAt, visible }));
+    f.events.drain();
+    const row = f.db.prepare(`SELECT state,attempts,projection,claimKey FROM outbox LEFT JOIN cognition_history
+      USING(eventId) WHERE eventId=?`).get(receiptId);
+    if (corrupt) {
+      assert.equal(row.attempts, 1);
+      assert.equal(row.projection, null);
+      return;
+    }
+    assert.equal(row.state, 'confirmed');
+    assert.equal(row.attempts, 0);
+    assert.equal(row.claimKey, null);
+    const { description } = JSON.parse(row.projection);
+    return { description, summary: summarizeMemoryWhat({source:'perception.local', description}) };
+  }
+  const facility = deliver(f.act(c, 'inspect', { targetRef: shelf }));
+  assert.equal(facility.summary, '查看了设施公共书架');
+  assert.equal(facility.description.held, undefined);
+  assert.equal(deliver(f.act(c, 'inspect', { targetRef: sight.sightRef })).summary, '查看了景观庭园');
+  const page = f.act(c, 'observe', { containerRef: shelf });
+  const view = deliver(page);
+  assert.equal(view.description.scope, 'container');
+  assert.deepEqual(view.description.items, page.visible.items.map(x => x.name));
+  assert.match(view.summary, /公共书架（部分）/);
+  const forged = f.act(c, 'observe', { containerRef: shelf });
+  f.body.light('study', false, 'dark-memory');
+  const dark = deliver(f.act(c, 'observe', { containerRef: shelf }));
+  assert.match(dark.summary, /视线受限/);
+  assert.equal(dark.description.items, undefined);
+  assert.equal(dark.description.container, undefined);
+  const mismatched = f.act(c, 'observe', { containerRef: shelf });
+  f.tx(() => f.db.prepare('UPDATE world_observations SET observedAt=observedAt+1 WHERE receiptId=?').run(mismatched.receiptId));
+  deliver(mismatched, true);
+  forged.visible.items[0].name = '伪造';
+  deliver(forged, true);
+  f.events.drain();
+  f.events.drain();
+  for (const { receiptId } of [mismatched, forged]) {
+    const row = f.db.prepare('SELECT state,attempts FROM outbox WHERE eventId=?').get(receiptId);
+    assert.equal(row.state, 'NEEDS_ATTENTION');
+    assert.equal(row.attempts, 3);
+    assert.equal(f.db.prepare('SELECT 1 FROM cognition_history WHERE eventId=?').get(receiptId), undefined);
+  }
+});
+
+test('I08 · legacy current-place inspect requires the frozen unnamed receipt through transfer', t => {
+  const f = createPerceptionFixture(t, { transfer: true });
+  const c = f.makeCtx();
+  const { place } = f.act(c, 'observe', {}).visible;
+  function legacy(change = () => {}) {
+    const { receiptId, visible } = f.act(c, 'inspect', { targetRef: place.destinationRef });
+    assert.equal(visible.kind, 'place');
+    assert.equal(visible.name, place.name);
+    const view = { ...visible };
+    delete view.name;
+    const frozen = { ...view };
+    change(frozen, receiptId);
+    f.tx(() => {
+      f.db.prepare("UPDATE world_calls SET response=json_set(response,'$.visible',json(?)) WHERE receipt_id=?")
+        .run(JSON.stringify(frozen), receiptId);
+      f.events.publish({ ...c, schemaVersion: 1, eventId: receiptId, receiptId, type: 'perception.local',
+        occurredAt: view.observedAt, visible: view });
+    });
+    return receiptId;
+  }
+  const good = legacy();
+  const bad = [legacy(v => { v.name = place.name; }), legacy(v => { v.targetRef = place.destinationRef; }),
+    legacy((_, key) => f.tx(() => f.db.prepare('UPDATE world_observations SET partial=1 WHERE receiptId=?').run(key)))];
+  f.events.drain();
+  const history = key => f.db.prepare('SELECT projection,claimKey FROM cognition_history WHERE eventId=?').get(key);
+  const row = history(good);
+  assert.equal(row.claimKey, null);
+  const { description } = JSON.parse(row.projection);
+  assert.deepEqual(description, { status:'inspected', scope:'local', observedAt:1700000000, kind:'place' });
+  assert.equal(summarizeMemoryWhat({source:'perception.local', description}), '查看了所在地点');
+  const snapshot = () => f.tx(() => f.memory.soulSnapshot({ personaId:'pa', soulId:'traveller', transferId:'transfer-1',
+    generation:1, fromWorld:c.worldInstanceId, toWorld:'other', sourceTick:1700000000, tick:1700000000,
+    seq:f.db.prepare('SELECT max(seq) n FROM facts').get().n }));
+  assert.deepEqual(snapshot().records.find(r => r.sourceId === good).body.description, { status:'inspected', kind:'place' });
+  for (const key of bad) assert.equal(history(key), undefined);
+  bad.push(legacy());
+  // Keep observation rows and their foreign keys intact while hiding the native receipts.
+  f.tx(() => f.db.exec('ALTER TABLE world_calls RENAME TO saved_calls; CREATE TABLE world_calls AS SELECT * FROM saved_calls WHERE 0'));
+  assert.equal(snapshot().records.some(r => r.sourceId === good), false);
+  for (let i = 0; i < 3; i++) f.events.drain();
+  for (const key of bad) {
+    assert.equal(history(key), undefined);
+    assert.equal(f.db.prepare('SELECT state FROM outbox WHERE eventId=?').get(key).state, 'NEEDS_ATTENTION');
+  }
 });

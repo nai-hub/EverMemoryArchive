@@ -1,6 +1,6 @@
 import { isResident, residentSQL } from './residents.mjs';
 import { digest } from './runtime.mjs';
-import { activityCarries } from './material.mjs';
+import { activityCarries, activityFactMatch } from './material.mjs';
 import { publicFloorEntities, publicFacilities, checkEntityRemovable } from './object-rules.mjs';
 import { fixtureTemplatesList, ingredientCatalogList } from './item-catalog.mjs';
 import { worldManagement } from './world-management.mjs';
@@ -224,7 +224,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
         AND m.runtimeGeneration=u.runtimeGeneration AND m.rule IN (1,2) AND m.since<=? AND m.due>?
         AND coalesce((SELECT value FROM json_each(?) WHERE key=m.activityId),
           EXISTS (SELECT 1 FROM mat_grants g JOIN facts f ON f.turnId=g.turnId
-          AND f.streamId=m.activityId AND f.streamSeq=m.revision AND f.occurredAt=m.since
+          AND f.streamId=m.activityId AND f.occurredAt=m.since
+          JOIN mat_effects b ON b.revision=m.revision AND ${activityFactMatch}
           JOIN outbox o ON o.eventId=f.eventId AND o.consumerId='personal' AND o.purpose='memory'
             AND o.recipientRef=a.id AND o.permissionVersion=u.permissionVersion AND o.state IN ('pending','confirmed')
           WHERE g.activityId=m.activityId AND g.generation=m.generation
@@ -236,7 +237,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       if (jointId && currentJoint(id, placeId, jointId, at)) activity = 'joint_activity';
       if (activity === 'focus') {
         const factRow = get(`SELECT f.eventId FROM mat_activities m JOIN mat_grants g ON g.activityId=m.activityId AND g.generation=m.generation
-          JOIN facts f ON f.turnId=g.turnId AND f.streamId=m.activityId AND f.streamSeq=m.revision AND f.occurredAt=m.since
+          JOIN facts f ON f.turnId=g.turnId AND f.streamId=m.activityId AND f.occurredAt=m.since
+          JOIN mat_effects b ON b.revision=m.revision AND ${activityFactMatch}
           WHERE m.activityId=? AND f.schemaVersion=1 AND f.kind IN ('activity.started','activity.progressed') LIMIT 1`, activityId);
         const ft = hasFocusTargets ? get('SELECT * FROM mat_focus_targets WHERE activityId=?', activityId) : null;
         const pubTarget = publicFocusTarget(placeId, ft);

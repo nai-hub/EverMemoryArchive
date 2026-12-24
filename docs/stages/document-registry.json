@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-21",
+  "updatedAt": "2026-12-24",
   "canonicalPlan": "docs/design/设计哲学与架构原则.md",
   "entries": [
     {
@@ -199,7 +199,37 @@
       "path": "AGENTS.md",
       "status": "reference",
       "owner": "ema_leader",
-      "purpose": "项目开发入口与协作规范"
+      "purpose": "Agent 常驻约束与工程规范任务入口"
+    },
+    {
+      "path": "docs/engineering/开发与验收规范.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "开发前置、行为证据、独立验收与阶段留痕"
+    },
+    {
+      "path": "docs/engineering/多智能体协作规范.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "领域分工、并行边界、委派及验收责任"
+    },
+    {
+      "path": "docs/engineering/实库安全与数据保护.md",
+      "status": "active",
+      "owner": "ema_ops",
+      "purpose": "各世界数据库、单写者、隔离测试与前向迁移"
+    },
+    {
+      "path": "docs/engineering/受管发布与热更新.md",
+      "status": "active",
+      "owner": "ema_ops",
+      "purpose": "发布门禁、两份整批备份、热更新续办与实库核验"
+    },
+    {
+      "path": "docs/engineering/事故防复发规范.md",
+      "status": "active",
+      "owner": "ema_qa",
+      "purpose": "调用门禁、恢复上界、执行幂等与真实修复条件"
     },
     {
       "path": "docs/design/README.md",
@@ -457,13 +487,13 @@
       "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段开发计划（四层扩展方向已确认，未编码）。保留 Bilibili 只读修复，交付 L1/L2 可安装 Mod、CCv2/CCv3、L3 玩法契约与 L4 宿主注册校验、创作者工具和 R17-01～12 验收范围"
+      "purpose": "第十七阶段开发计划（四层扩展与视觉资源方案已确认，未编码）。保留 Bilibili 只读修复，规划 L1/L2、VisualPack v1、CCv2/CCv3、L3 玩法契约、L4 宿主注册校验、创作者工具及 R17-01～12 与视觉子项"
     },
     {
       "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段开发指南。Bilibili 只读修复、按世界锁定与启停、L1 内容和 L2 规则实现、具身回执、角色卡导入、L3 静态契约检查、L4 宿主授权、CLI 与隔离验收路径"
+      "purpose": "第十七阶段开发指南。Bilibili 只读修复、按世界启停、L1 内容与 VisualPack v1 绑定和回退、I11 只读场景、L2 规则与具身回执、角色卡导入、L3 静态契约、L4 宿主授权、CLI 与隔离验收路径"
     },
     {
       "path": "docs/README.md",

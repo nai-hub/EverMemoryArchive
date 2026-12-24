@@ -1,5 +1,6 @@
 import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { agentLimit, checkAgentDocs } from "./agent-docs.mjs";
 
 const root = process.cwd();
 const failures = [];
@@ -14,6 +15,7 @@ const suiteRoot = "docs/design";
 const suiteSections = ["architecture", "contracts", "verification"];
 const requiredPaths = [
   "docs/README.md",
+  "docs/engineering",
   suiteGuide,
   ...suiteSections.map((name) => `${suiteRoot}/${name}`),
   principles,
@@ -71,6 +73,7 @@ try {
   registry = { entries: [] };
 }
 
+let agentLength;
 const seen = new Set();
 let canonicalCount = 0;
 for (const entry of registry.entries) {
@@ -90,6 +93,12 @@ for (const entry of registry.entries) {
     continue;
   }
   const text = await readFile(abs(file), "utf8");
+  if (file === "AGENTS.md") agentLength = checkAgentDocs(text, registry.entries, fail);
+  if (file.startsWith("docs/engineering/") && file.endsWith(".md")) {
+    if (!text.replaceAll("\r\n", "\n").startsWith(`# ${path.basename(file, ".md")}\n`) || !text.includes("](../../AGENTS.md)")) {
+      fail(`missing engineering title or return link: ${file}`);
+    }
+  }
   for (const [, link] of text.matchAll(/\]\(([^)]+)\)/g)) {
     if (/^(?:[a-z]+:|#)/i.test(link)) continue;
     const target = path.posix.join(path.posix.dirname(file), link.split("#")[0]);
@@ -159,4 +168,4 @@ if (failures.length) {
   for (const failure of failures) console.error(`- ${failure}`);
   process.exit(1);
 }
-console.log(`Document governance check passed (${seen.size} registered documents).`);
+console.log(`Document governance check passed (${seen.size} registered documents, AGENTS.md ${agentLength}/${agentLimit} characters).`);

@@ -632,7 +632,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.6\.10(?!\.\d)/);
+    assert.match(sync, /版本 0\.6\.13(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -3023,6 +3023,11 @@ async function worldLibraryFlow(width) {
     const [seaside,...newPresets] = presets;
     await page.click('.universe-budget summary');
     await page.fill('#app-cap','3.5');
+    await click('使用指南');
+    await page.waitForSelector('.world-guide [data-topic=budget]');
+    await click('关闭指南');
+    assert.equal(await page.inputValue('#app-cap'),'3.5');
+    assert.equal(posts('app/budget').length,0);
     await click('保存应用预算');
     await page.getByText('应用预算已保存').waitFor();
     assert.equal(posts('app/budget')[0].world,undefined);
@@ -3115,26 +3120,52 @@ async function worldLibraryFlow(width) {
     assert.ok(await page.isHidden('#place-presets'));
     await page.click('#close');
 
-    // Synthetic projections cover a positive balance below the request quote,
-    // unresolved charges and legacy review. Saves use the local registry API.
-    await page.route(base+'state',async route => {
+    // Only the projection is synthetic. Saving still uses the local registry.
+    const banner = page.locator('#app-budget-notice');
+    async function budgetView(values,level,message) {
+      await page.route(base+'state',async route => {
+        const response = await route.fetch(), data = await response.json();
+        assert.equal(data.appBudget.dayCap,3.5);
+        Object.assign(data.appBudget,values);
+        await route.fulfill({response,json:data});
+      },{times:1});
+      await page.reload();
+      await page.waitForSelector('#first');
+      const reason = banner.locator('p');
+      assert.equal(await reason.getAttribute('data-level'),level);
+      assert.equal(await banner.isVisible(),level!=='none');
+      assert.doesNotMatch(await banner.textContent(),/预留|待核对/);
+      if (message) {
+        assert.match(await reason.innerText(),message);
+        assert.equal(await reason.getAttribute('role'),level==='blocked'?'alert':'status');
+        const colors = await reason.evaluate(el => [getComputedStyle(el).color,getComputedStyle(el.parentElement).backgroundColor]);
+        assert.deepEqual(colors,level==='blocked' ? ['rgb(255, 184, 184)','rgb(80, 34, 46)'] : ['rgb(255, 226, 138)','rgb(71, 54, 18)']);
+        await layout('budget '+level);
+      }
+    }
+    const pending = {dayCap:3.5,spent:0.4,pending:0.125,remaining:2.975};
+    await budgetView({},'none');
+    await budgetView(pending,'none');
+    await page.route(base+'worlds',async route => {
       const response = await route.fetch(), data = await response.json();
-      assert.equal(data.appBudget.dayCap,3.5);
-      data.appBudget = {...data.appBudget,denied:true,remaining:0.1,spent:3.2,pending:0.2};
+      Object.assign(data.budget,pending,{priorPending:{count:2,amount:0.06}});
       await route.fulfill({response,json:data});
     },{times:1});
-    await page.reload();
-    await page.waitForSelector('#first');
-    assert.match(await page.innerText('#app-budget-notice'),/余额不足.*0\.100000.*待核对.*0\.200000/s);
+    await page.click('#world-manager');
+    const summary = page.locator('.universe-budget summary');
+    assert.doesNotMatch(await summary.innerText(),/预留|待核对|0\.125000/);
+    await summary.click();
+    assert.match(await page.innerText('.universe-budget form'),/预留及待核对 \$0\.125000.*仍占用额度/);
+    assert.match(await page.innerText('.universe-budget form'),/往日有 2 笔待核对.*0\.060000.*不占用今日额度/);
+    await budgetView({dayCap:null,remaining:null,pending:1},'none');
+    await budgetView({remaining:0.350001,spent:3.149999},'none');
+    await budgetView({remaining:0.35,spent:3.15},'low',/即将用尽.*0\.350000/);
+    await budgetView({remaining:0.1,spent:3.2,pending:0.2},'low',/即将用尽.*0\.100000/);
+    await budgetView({denied:true,remaining:0.1,spent:3.2,pending:0.2},'blocked',/余额不足.*0\.100000/);
+    await budgetView({remaining:0,spent:3.5,denied:true},'blocked',/已用尽/);
+    await budgetView({review:true},'blocked',/旧版细分限制待确认/);
     assert.equal((await worlds())[0].worldInstanceId,first.worldInstanceId);
-    await layout('single world budget');
-    await page.route(base+'state',async route => {
-      const response = await route.fetch(), data = await response.json();
-      Object.assign(data.appBudget,incomplete);
-      await route.fulfill({response,json:data});
-    },{times:1});
-    await page.reload();
-    await page.waitForSelector('#first');
+    await budgetView(incomplete,'blocked',/应用账目不完整/);
     await checkBudgetWarning('#app-budget-notice');
     await page.route(base+'worlds',async route => {
       const response = await route.fetch(), data = await response.json();
@@ -3335,6 +3366,71 @@ async function worldLibraryFlow(width) {
     await page.click('nav [data-view=chat]');
     await travel(home,second,1);
     await friendSettings(outbound,returning);
+    // R16-06 · inspect the actual arrival through the owner's growth panel.
+    {
+      const read = async (path,selector) => {
+        const [response] = await Promise.all([page.waitForResponse(base+path),page.click(selector)]);
+        assert.equal(response.status(),200);
+        assert.equal(response.request().headers()['x-ema-world'],second.worldInstanceId);
+        const data = await response.json();
+        await page.waitForFunction(() => !document.querySelector('#growth-status').textContent.includes('正在读取'));
+        assert.doesNotMatch(await page.innerText('#growth-status'),/失败/);
+        return {data,body:response.request().postDataJSON()};
+      };
+      const local = await read('growth','#categories [aria-controls="growth-panel"]');
+      const [origin] = local.data.origins;
+      assert.equal(origin.name,home.name);
+      assert.equal(origin.available,true);
+      await page.waitForSelector('#growth-scope [data-mode=""][aria-pressed=true]');
+      const inspect = async (mode,tab,selector) => {
+        const {body,data} = await read('world/growth',selector);
+        assert.deepEqual(body,{...local.body,tab,ref:origin.ref,mode});
+        await page.waitForSelector(`#growth-scope [data-mode="${mode}"][aria-pressed=true]`);
+        const scope = await page.innerText('#growth-scope strong');
+        assert.ok(scope.includes(home.name) && scope.includes('只读') && !scope.includes(origin.ref));
+        assert.equal(await page.locator('#growth-cognitions button,#growth-items button').count(),0);
+        if (tab === 'profile') {
+          assert.equal(await page.locator('#growth-cognitions .cog-item').count(),Object.values(data.groupedCognitions).flat().length);
+          assert.equal(await page.locator('#growth-items .record').count(),0);
+        }
+      };
+      await inspect('archive','profile','#growth-scope [data-mode=archive]');
+      await inspect('archive','memory','#growth-tabs [data-tab=memory]');
+      await inspect('carried','memory','#growth-scope [data-mode=carried]');
+      assert.match(await page.innerText('#growth-items'),/离开原世界.*穿越已完成/s);
+      await inspect('carried','profile','#growth-tabs [data-tab=profile]');
+      await layout('growth sources');
+      assert.ok(await page.locator('#growth-scope').evaluate(el => el.scrollWidth <= el.clientWidth+1));
+      await delayNext('world/growth');
+      await page.click('#growth-scope [data-mode=archive]');
+      await held();
+      assert.equal(await page.locator('#growth-cognitions details,#growth-items .record').count(),0);
+      const backHere = await read('growth','#growth-scope [data-mode=""]');
+      await release();
+      assert.deepEqual(backHere.body,local.body);
+      assert.equal(await page.innerText('#growth-scope strong'),'当前世界');
+      assert.deepEqual(await page.locator('#growth-items .record strong').allTextContents(),
+        local.data.items.filter(item => item.source !== '跨场景稳定认知 · 只读').map(item => item.title));
+      // A second owner view pauses the source while an archive response is
+      // in flight. The next state refresh must drop both the page and reply.
+      const sourceMode=async mode=>{
+        const {worldInstanceId,revision,scope,runGeneration}=home;
+        const response=await page.request.post(base+'world/mode',{headers:{origin:app.origin},data:{worldInstanceId,revision,scope,runGeneration,mode,requestId:crypto.randomUUID()}});
+        assert.equal(response.status(),200);
+        Object.assign(home,(await worlds()).find(w=>w.worldInstanceId===worldInstanceId));
+        await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+      };
+      const priorMode=home.mode;
+      await inspect('archive','profile','#growth-scope [data-mode=archive]');
+      await delayNext('world/growth');
+      await page.click('#growth-tabs [data-tab=memory]');await held();
+      await sourceMode('paused');
+      await page.waitForSelector('#growth-scope [data-mode=archive]:disabled');
+      await release();
+      assert.equal(await page.innerText('#growth-scope strong'),'当前世界');
+      await sourceMode(priorMode);
+      await page.waitForSelector('#growth-scope [data-mode=archive]:enabled');
+    }
     await click('世界管理');
     await enterWorld(home.worldInstanceId);
     await page.waitForSelector('#invite');
@@ -3428,6 +3524,26 @@ async function worldLibraryFlow(width) {
     assert.doesNotMatch(await page.innerText('#sheet'),/NEEDS_ATTENTION|LANDING_REQUIRED|DEPARTED|transferId/);
     assert.equal(posts('world/transfer').length,4);
     assert.deepEqual(errors,[]);
+    const recovery = {...delayed,review:{count:63,filtered:37,proof:'a'.repeat(64)}};
+    const others = {...delayed,version:2,review:{count:115,filtered:49,residents:2,proof:'b'.repeat(64)}};
+    await reopenPending(others);
+    await page.getByText(/2 位朋友的 115 条旧记录.*49 条因权限变化/).waitFor();
+    await layout('review resident delivery');
+    assert.equal(posts('world/transfer/resume').length,2);
+    await page.route(base+'world/transfer/resume',route => route.fulfill({json:recovery}),{times:1});
+    await click('确认补齐留在原世界的朋友记录');
+    await page.getByText(/63 条旧记录.*37 条因权限变化/).waitFor();
+    await layout('review historical delivery');
+    assert.equal(posts('world/transfer/resume').length,3);
+    const residents = posts('world/transfer/resume')[2];
+    assert.deepEqual(residents.body,{requestId:residents.body.requestId,transferId,version:others.version,deliveryProof:others.review.proof});
+    await page.route(base+'world/transfer/resume',route => route.fulfill({json:review}),{times:1});
+    await click('确认补齐并继续交接');
+    await page.getByText(/人工核对/).waitFor();
+    const third = posts('world/transfer/resume')[3];
+    assert.equal(third.world,home.worldInstanceId);
+    assert.deepEqual(third.body,{requestId:third.body.requestId,transferId,version:delayed.version,deliveryProof:recovery.review.proof});
+    assert.deepEqual(errors,[]);
     console.log(`R16-06 synthetic pending and landing projections verified at ${width}px`);
 
     await page.click('#close');
@@ -3460,9 +3576,43 @@ async function creatorFlow(width) {
     const select=(id,value)=>page.selectOption('#'+id,value);
     const layout=async()=>assert.deepEqual(await page.evaluate(()=>[document.documentElement,...document.querySelectorAll('.world-library, .world-editor, .creator-group, .world-preview, .world-library button')]
       .filter(el=>el.clientWidth && el.scrollWidth>el.clientWidth+1).map(el=>[el.className,el.scrollWidth,el.clientWidth])),[]);
+    async function checkGuide(topic, explore=false) {
+      const scroll = () => page.locator('.world-library').evaluate(el=>el.scrollTop);
+      const before = await scroll();
+      const help = page.getByRole('button',{name:'使用指南',exact:true});
+      const box = await help.boundingBox();
+      assert.ok(box.y>=0 && box.y<40 && box.x+box.width>width/2);
+      await help.click();
+      const guide = page.getByRole('dialog',{name:'世界管理使用指南'});
+      const current = () => guide.locator('section:visible').getAttribute('data-topic');
+      assert.equal(await current(),topic);
+      if (explore) {
+        assert.equal(await guide.locator('section').count(),12);
+        await click('下一章');assert.equal(await current(),'manage');
+        await click('上一章');assert.equal(await current(),'start');
+        if (width===390) await select('guide-select',{label:'进阶 · 目录与摆放'});
+        else await guide.getByRole('button',{name:/目录与摆放/}).click();
+        assert.equal(await current(),'inventory');
+        await fill('guide-search','工位动作');
+        assert.ok(await guide.locator('.guide-hit:visible').count()>0);
+        await fill('guide-search','地面库存上限');assert.equal(await current(),'rules');
+        await fill('guide-search','可选主题贴图');assert.equal(await current(),'share');
+        await fill('guide-search','无匹配的词');assert.ok(await page.isVisible('#guide-empty'));
+        await fill('guide-search','');assert.equal(await current(),topic);
+      }
+      assert.deepEqual(await guide.evaluate(el=>[el,...el.querySelectorAll('.guide-reader,.guide-index,#guide-topics,section:not([hidden])')]
+        .filter(n=>n.clientWidth && n.scrollWidth>n.clientWidth+1).map(n=>n.className)),[]);
+      if (topic==='rules' || explore) await guide.screenshot({path:join(out,`guide-${topic}-${width}.png`)});
+      if (explore) await page.keyboard.press('Escape'); else await click('关闭指南');
+      await page.waitForSelector('.world-guide',{state:'detached'});
+      assert.equal(await scroll(),before);
+      assert.equal(await page.evaluate(()=>document.activeElement.textContent),'使用指南');
+    }
     try {
       await page.goto(app.origin);
+      if (enabled) await checkGuide('start',true);
       await click('AI 草案');
+      if (enabled) await checkGuide('idea');
       await fill('world-idea','带观测台的环形空间站');await click('确认生成草案');
       if (!enabled) {
         await page.getByText(/未自动重试/).waitFor();
@@ -3472,21 +3622,22 @@ async function creatorFlow(width) {
       await page.waitForSelector('.world-advanced');
       assert.equal(await page.inputValue('#world-name'),'轨道站');
       assert.equal(calls.length,1);assert.deepEqual(calls[0].tools,[]);
-      await click('取消');await click('选择预设世界卡');
+      await click('取消');await click('选择预设世界卡');await checkGuide('presets');
       await page.locator('article').filter({hasText:'浮空魔法庭院'}).getByRole('button',{name:'复制为草稿'}).click();
       await page.waitForSelector('.world-advanced');assert.equal(await page.inputValue('#world-cycle'),'custom_cycle');
-      await click('取消');await click('自己设计世界');await click('进阶编辑');
+      await click('取消');await click('自己设计世界');await checkGuide('basic');await click('进阶编辑');
       await page.waitForSelector('.world-advanced');
       await fill('world-name','风帆岛');await fill('world-lore','两座风车之间有一座木桥。');
+      await checkGuide('rhythm');assert.equal(await page.inputValue('#world-name'),'风帆岛');
       await page.check('#world-theme');await fill('theme-surface','wind');
       await select('world-cycle','custom_cycle');await fill('cycle-seconds','3600');await fill('curve-end','3600');
       await click('添加时段');assert.equal(await page.inputValue('#curve-start'),'1800');
       await click('添加天气');await fill('weather-label','海雾');await fill('weather-weight','3');await fill('weather-wet','50');
-      await layout();await click('地图与观景');await fill('region-name','海岸');await fill('place-name','船坞');
+      await layout();await click('地图与观景');await checkGuide('map');await fill('region-name','海岸');await fill('place-name','船坞');
       await click('添加景物');await fill('sight-name','风车');await click('添加地点');await fill('place-name','栈桥');
       await page.uncheck('#place-shelter');await page.check('#place-sights-0');await select('world-birth','p1');
       await fill('place-id','p0');await click('预览世界');await page.locator('.creator-errors').getByText(/重复/).waitFor();
-      await fill('place-id','p1');await layout();await click('目录与摆放');
+      await fill('place-id','p1');await layout();await click('目录与摆放');await checkGuide('inventory');
       for (const [name,kind] of [['装配台','fixture'],['帆布','material'],['风帆','item'],['航海志','book']]) {
         await click('添加定义');await fill('def-name',name);await select('def-kind',kind);
         if (kind==='material') await fill('def-tags','cloth');
@@ -3506,8 +3657,10 @@ async function creatorFlow(width) {
       await click('添加配方');await fill('recipe-name','缝制风帆');
       await fill('recipe-tags','cloth');await fill('recipe-duration','45');await select('recipe-output','d2');
       await click('添加资源');await fill('pool-weight','2');await fill('pool-limit','3');await layout();
+      await checkGuide('rules');assert.equal(await page.inputValue('#recipe-name'),'缝制风帆');
       await page.screenshot({path:join(out,`world-rules-${width}.png`)});
       await click('预览世界');await page.waitForSelector('.world-preview');await layout();
+      await checkGuide('preview');assert.deepEqual(await worlds(),[]);assert.equal(calls.length,1);
       const text=await page.innerText('.world-preview');
       for (const part of ['出生点为栈桥','周期 3600 秒','海雾','风车','北风起时','缝制风帆','资源池','初始摆放 · 3 件']) assert.ok(text.includes(part),part);
       const texture=await page.evaluate(()=>{

@@ -3,9 +3,10 @@ import {createCipheriv,createDecipheriv,createHash,randomBytes,randomUUID} from 
 import {linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmdirSync,rmSync,unlinkSync,writeFileSync} from 'node:fs';
 import {basename,join,dirname,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {reviewMaintenance} from './delivery.mjs';
 import {checkLedger} from './gate.mjs';
 import {digest} from './runtime.mjs';
-import {backupExistingStore,openStore} from './store.mjs';
+import {backupExistingStore,backupPinnedStore,openStore} from './store.mjs';
 import {acquireWriter,archiveLayout,databaseExists,exists,privateDir,privateFile} from './town-maintenance.mjs';
 
 const magic=Buffer.from('EMA-TOWN-1\n');
@@ -78,9 +79,14 @@ function unseal(bytes,secret) {
   return {header,body};
 }
 
-function prepareTown({folder,projectId,worldInstanceId},copy,path,batchId) {
+const maintenance={passage:true,dispatch:'blocked'};
+function checkMode(header,passage) {
+  check(passage ? header.passage===true && header.dispatch==='blocked' :
+    !Object.hasOwn(header,'passage') && !Object.hasOwn(header,'dispatch'),'ARCHIVE_MODE_MISMATCH');
+}
+function prepareTown({folder,projectId,worldInstanceId,passage=false},copy,path,batchId) {
   const details=inspect(copy,{projectId,worldInstanceId}),body=read(copy,limit-8192);
-  const header={format:1,layout:1,migrationHead:'town-1',generation:1,compatible:'0.4.0',batchId,
+  const header={format:1,layout:1,migrationHead:'town-1',generation:1,compatible:'0.4.0',batchId,...(passage && maintenance),
     retentionPolicyVersion:1,deletions:0,objects:[],created:Date.now(),projectId,worldInstanceId,details,sha256:sha(body)};
   // Batches rehearse all members together before publishing the manifest.
   if (!batchId) quarantine(copy,header,header.sha256);
@@ -90,7 +96,8 @@ function prepareTown({folder,projectId,worldInstanceId},copy,path,batchId) {
   return {name:randomUUID()+'.ema',sha256:sha(sealed),counts:details.counts,created:header.created};
 }
 
-export async function protectTown({folder,projectId,worldInstanceId}) {
+export async function protectTown({folder,projectId,worldInstanceId,passage=false}) {
+  check(passage===false,'MISSING_REGISTRY');
   privateDir(folder);
   const file=join(folder,'town.sqlite');
   check(databaseExists(file),'MISSING_DATABASE');
@@ -144,7 +151,7 @@ function quarantine(file,scope,source,{registry=false,standalone=false}={}) {
   try {
     reader.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
     check(reader.prepare('SELECT 1 FROM ema_store WHERE recovery_generation=2 AND database_id=?').get(registry?scope.databaseId:scope.details.databaseId));
-    if (registry) inventoryRegistry(reader);
+    if (registry) inventoryRegistry(reader,scope.passage===true);
     else check(JSON.stringify(inventory(reader).counts)===JSON.stringify(scope.details.counts));
   } finally {reader.close();}
 }
@@ -155,11 +162,12 @@ function safeTarget(folder,target) {
   privateDir(dirname(target));
 }
 
-function unpackTown({folder,projectId,worldInstanceId,name},file,path) {
+function unpackTown({folder,projectId,worldInstanceId,name},file,path,passage=false) {
   privateDir(folder);privateDir(join(folder,'backups'));
   check(typeof name==='string' && /^[a-f0-9-]{36}\.ema$/.test(name));
   const bytes=read(path??join(folder,'backups',name)),source=sha(bytes);
   const {header,body}=unseal(bytes,key(folder));
+  checkMode(header,passage);
   check(header.projectId===projectId && header.worldInstanceId===worldInstanceId,'SCOPE_MISMATCH');
   write(file,body);
   check(JSON.stringify(inspect(file,header))===JSON.stringify(header.details),'INVALID_SNAPSHOT');
@@ -225,7 +233,8 @@ const checkTransfer=ok=>check(ok,'INCOMPLETE_TRANSFER');
 
 // Only the coordinator may finish a pending passage. Reconstruct the chain in
 // residence order, not by comparing ticks or assuming that local IDs travel.
-function transferHistory(db,rows) {
+function transferHistory(db,rows,passage) {
+  let pending;
   const worlds=new Map(rows.map(w=>[w.worldInstanceId,[]])),paths=new Map(),commands=new Map();
   for (const c of db.prepare(transferCommands).iterate()) {
     checkTransfer(uuid(c.transferId) && uuid(c.requestId) && isDigest(c.commandDigest));
@@ -242,27 +251,43 @@ function transferHistory(db,rows) {
       const requests=commands.get(r.transferId);
       // PREPARED -> ... -> DONE takes six steps; each scoped resume
       // increments the version once and has its own I11 request receipt.
-      checkTransfer(r.stage==='DONE' && r.issue===null && requests && requests.get(r.requestId)===r.commandDigest &&
-        r.version===6+requests.size && r.source===r.sourceId && r.target===r.targetId && r.fromWorld!==r.toWorld &&
-        uuid(r.preparation) && uuid(r.targetReceipt) && r.preparation!==r.targetReceipt &&
-        r.sourceTick!==null && r.sourceTick>=0 && r.seq>0 && isDigest(r.summary));
+      checkTransfer(requests && requests.get(r.requestId)===r.commandDigest && r.source===r.sourceId &&
+        r.target===r.targetId && r.fromWorld!==r.toWorld && uuid(r.preparation) &&
+        r.sourceTick!==null && r.sourceTick>=0 && r.seq>0);
+      if (r.stage==='DONE') {
+        checkTransfer(r.issue===null && r.version===6+requests.size && uuid(r.targetReceipt) &&
+          r.preparation!==r.targetReceipt && isDigest(r.summary));
+      } else {
+        checkTransfer(passage && !pending && r.stage==='DEPARTED' && r.issue==='PENDING_DELIVERY' &&
+          r.isReturn===0 && r.targetReceipt===null && r.summary===null && r.version===2+requests.size &&
+          Number.isInteger(r.autoAttempts) && r.autoAttempts>=0 && r.autoAttempts<=3);
+        pending=r;
+      }
       commands.delete(r.transferId);
       const path=paths.get(r.soulId)??{world:r.birthWorldId,generation:1,visited:new Set([r.birthWorldId])};
-      checkTransfer(r.fromWorld===path.world && r.generation===path.generation+1 && r.isReturn===Number(path.visited.has(r.toWorld)));
-      path.world=r.toWorld;path.generation=r.generation;path.visited.add(r.toWorld);paths.set(r.soulId,path);
-      worlds.get(r.fromWorld).push(r);worlds.get(r.toWorld).push(r);
+      checkTransfer(!path.pending && r.fromWorld===path.world && r.generation===path.generation+1 && r.isReturn===Number(path.visited.has(r.toWorld)));
+      // A reserved binding counts in the chain, but has no local arrival.
+      if (r===pending) path.pending=r;
+      else {
+        path.world=r.toWorld;
+        worlds.get(r.toWorld).push(r);
+      }
+      path.generation=r.generation;path.visited.add(r.toWorld);paths.set(r.soulId,path);
+      worlds.get(r.fromWorld).push(r);
     }
   }
-  checkTransfer(!commands.size);
+  checkTransfer(!commands.size && !!pending===passage);
   for (const r of db.prepare(`SELECT r.*,s.birthWorldId,count(*) AS bindings FROM soul_residency r
     JOIN soul_registry s USING(soulId) JOIN soul_world_bindings b USING(soulId) GROUP BY r.soulId`).iterate()) {
     const path=paths.get(r.soulId);
+    check(path?.pending ? r.state==='IN_TRANSIT' && r.transferId===path.pending.transferId :
+      r.state==='RESIDENT' && r.transferId===null,'INCOMPLETE_RESIDENCE');
     if (path) checkTransfer(path.generation===r.generation && path.world===r.worldInstanceId && path.visited.size===r.bindings);
     // Pre-passage archives may contain historical null-receipt AWAY bindings.
     else check(r.generation===1 ? r.bindings===1 && r.worldInstanceId===r.birthWorldId :
       r.bindings>1 && r.bindings<=r.generation,'INCOMPLETE_RESIDENCE');
   }
-  return worlds;
+  return {worlds,pending};
 }
 
 // Each completed I11 has one local receipt, one finalized crossing and one
@@ -276,7 +301,10 @@ function checkPassages(db,id,transfers,actual) {
   const hash=createHash('sha256').update(JSON.stringify(actual)),last=new Map();
   if (transfers.length) {
     const evidence=db.prepare(`SELECT p.proof,p.personaId,p.stage,p.tick,p.receipt,p.eventId,p.rootEventId,p.kind,p.cutoff,
-        p.privateState IS NULL AS cleared,p.summary,x.direction,x.soulId,x.binding,x.receiptId,x.placeId,x.actorRevision
+        p.privateState IS NULL AS cleared,
+        CASE WHEN p.privateState IS NOT NULL THEN
+          json_type(p.privateState,'$.identity') IS NOT NULL AND json_type(p.privateState,'$.body') IS NOT NULL
+          AND json_type(p.privateState,'$.notes') IS NOT NULL END AS snapshot,p.summary,x.direction,x.soulId,x.binding,x.receiptId,x.placeId,x.actorRevision
       FROM town_passages p JOIN world_crossings x ON x.transferId=p.transferId AND x.personaId=p.personaId AND x.at=p.tick AND x.final=1
       JOIN world_actors a ON a.id=x.personaId AND x.actorRevision<=a.revision
       JOIN world_clock w ON p.tick BETWEEN 0 AND w.tick
@@ -288,7 +316,8 @@ function checkPassages(db,id,transfers,actual) {
     for (const r of transfers) {
       const p=evidence.get(r.transferId),depart=r.fromWorld===id,kind=depart?'resident.departed':'resident.arrived';
       const prior=last.get(r.soulId);
-      checkTransfer(p && p.cleared && p.summary===r.summary && p.soulId===r.soulId && uuid(p.eventId) && uuid(p.receiptId) &&
+      const pending=r.stage==='DEPARTED';
+      checkTransfer(p && (pending ? depart && p.snapshot : p.cleared) && p.summary===r.summary && p.soulId===r.soulId && uuid(p.eventId) && uuid(p.receiptId) &&
         p.kind===kind && p.rootEventId===digest(['I11',r.commandDigest,r.transferId,kind]) &&
         p.proof===digest([r.transferId,r.soulId,r.fromWorld,r.toWorld,r.generation,r.sourceId,r.targetId]) &&
         p.binding===digest([r.fromWorld,r.toWorld,r.generation,r.sourceTick]) &&
@@ -296,6 +325,10 @@ function checkPassages(db,id,transfers,actual) {
         (depart ? p.direction==='depart' && p.stage==='DEPARTED' && p.personaId===r.sourceId &&
           p.receipt===r.preparation && p.tick===r.sourceTick && p.cutoff===r.seq :
           p.direction==='arrive' && p.stage==='ARRIVED' && p.personaId===r.targetId && p.receipt===r.targetReceipt && p.placeId===r.placeId));
+      if (pending) {
+        const review=reviewMaintenance(db,id,r.sourceId,r.seq,r.transferId);
+        checkTransfer(Number.isSafeInteger(review?.count) && review.count>0);
+      }
       last.set(r.soulId,{cutoff:p.cutoff,actorRevision:p.actorRevision,departure:depart?r:null});
       hash.update(JSON.stringify(p)+'\n');
     }
@@ -303,7 +336,7 @@ function checkPassages(db,id,transfers,actual) {
   return {last,watermark:hash.digest('hex')};
 }
 
-function inventoryRegistry(db) {
+function inventoryRegistry(db,passage=false) {
   const one=sql=>db.prepare(sql).get();
   check(one('PRAGMA integrity_check').integrity_check==='ok' && !one('PRAGMA foreign_key_check'));
   const rows=db.prepare(`SELECT worldInstanceId,databaseId,packId,packVersion,lifecycle,runGeneration
@@ -312,7 +345,9 @@ function inventoryRegistry(db) {
     (r.worldInstanceId===legacy || uuid(r.worldInstanceId))),'INCOMPLETE_WORLD');
   check(!one(`SELECT 1 FROM soul_registry s LEFT JOIN soul_residency r USING(soulId)
     LEFT JOIN soul_world_bindings b USING(soulId,worldInstanceId)
-    WHERE r.state IS NOT 'RESIDENT' OR r.generation<1 OR r.transferId IS NOT NULL OR b.personaId IS NULL
+    WHERE r.soulId IS NULL OR r.generation<1 OR b.personaId IS NULL
+      OR (r.state IS NOT 'RESIDENT' OR r.transferId IS NOT NULL) AND
+        NOT (${passage?1:0} AND r.state IS 'IN_TRANSIT' AND r.transferId IS NOT NULL)
       OR NOT EXISTS(SELECT 1 FROM soul_world_bindings WHERE soulId=s.soulId AND worldInstanceId=s.birthWorldId)`),
     'INCOMPLETE_RESIDENCE');
   const budget=one('SELECT * FROM app_budget WHERE singleton=1');
@@ -324,7 +359,7 @@ function inventoryRegistry(db) {
       OR a.state NOT IN ('reserved','possible','unknown','metered','settled','released')
       OR (a.state IN ('settled','metered')) != (a.actual IS NOT NULL) OR a.actual<0`),'INCOMPLETE_LEDGER');
   checkLedger(db,db,null);
-  return {rows,history:transferHistory(db,rows)};
+  return {rows,history:transferHistory(db,rows,passage)};
 }
 function checkProjection(db,registry,row,history) {
   const {worldInstanceId:id,databaseId,packId,packVersion}=row;
@@ -336,11 +371,20 @@ function checkProjection(db,registry,row,history) {
   const expected=registry.prepare(`SELECT b.personaId,b.soulId,r.generation,r.worldInstanceId FROM soul_world_bindings b
     JOIN soul_residency r USING(soulId) WHERE b.worldInstanceId=? ORDER BY b.personaId`).all(id);
   const actual=db.prepare(`SELECT t.id,p.* FROM town_people t LEFT JOIN town_presence p ON p.personaId=t.id ORDER BY t.id`).all();
-  const {last,watermark}=checkPassages(db,id,history.get(id),actual);
+  const {pending,worlds}=history;
+  if (pending?.toWorld===id) {
+    const reservation=expected.findIndex(b=>b.soulId===pending.soulId && b.personaId===pending.targetId);
+    checkTransfer(reservation>=0 && !db.prepare(`SELECT 1 FROM people WHERE personaId=?
+      UNION ALL SELECT 1 FROM world_actors WHERE id=?`).get(pending.targetId,pending.targetId));
+    expected.splice(reservation,1);
+  }
+  const {last,watermark}=checkPassages(db,id,worlds.get(id),actual);
   check(actual.length===expected.length && actual.length===db.prepare('SELECT count(*) n FROM town_presence').get().n &&
     actual.every((a,i)=>{
       const b=expected[i],departure=last.get(b.soulId)?.departure;
       if (a.id!==b.personaId || a.soulId!==b.soulId || !(a.generation>=1)) return false;
+      if (pending?.fromWorld===id && pending.soulId===b.soulId)
+        return departure===pending && a.state==='AWAY' && a.generation===b.generation-1 && a.transferId===pending.transferId;
       if (b.worldInstanceId===id) return a.state==='PRESENT' && a.generation===b.generation && a.transferId===null;
       return a.state==='AWAY' && a.generation<b.generation && (departure ?
         a.transferId===departure.transferId && a.generation===departure.generation-1 : a.transferId===null);
@@ -348,24 +392,29 @@ function checkProjection(db,registry,row,history) {
   checkLedger(db,registry,id);
   return watermark;
 }
-function currentRegistry(folder,projectId,verifiedWatermark) {
+function checkWorldLayout(folder,rows) {
+  const hasRoot=rows.some(r=>r.worldInstanceId===legacy);
+  const dir=join(folder,'worlds'),hasWorlds=exists(dir);
+  if (hasWorlds) privateDir(dir);
+  const ids=rows.map(r=>r.worldInstanceId).filter(id=>id!==legacy);
+  check(same(ids,hasWorlds?readdirSync(dir).sort():[]),'INCOMPLETE_WORLD');
+  if (!hasRoot) {
+    check(!databaseExists(join(folder,'town.sqlite')),'INCOMPLETE_WORLD');
+    check(!['backups','recovery.key','recovery.sha256'].some(name=>exists(join(folder,name))),'ORPHAN_DATABASE');
+  }
+}
+
+function currentRegistry(folder,projectId,verifiedWatermark,passage=false) {
   return reader(join(folder,'universe.sqlite'),db=>{
     check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND project_id=? AND world_instance_id=? AND
       recovery_generation=1`).get(projectId,registryId),'SCOPE_MISMATCH');
-    const {rows,history}=inventoryRegistry(db),hasRoot=rows.some(r=>r.worldInstanceId===legacy);
+    const {rows,history}=inventoryRegistry(db,passage);
     // Only readBatch supplies a watermark. It binds the registry database ID,
     // membership, residency, transfer history and ledger. Surviving worlds
     // must also match the local receipts not recorded in the registry.
     const restoring=verifiedWatermark!==undefined;
     if (restoring) check(recoveryWatermark(db)===verifiedWatermark.registry,'STALE_BATCH');
-    const dir=join(folder,'worlds'),hasWorlds=exists(dir);
-    if (hasWorlds) privateDir(dir);
-    const ids=rows.map(r=>r.worldInstanceId).filter(id=>id!==legacy);
-    check(same(ids,hasWorlds?readdirSync(dir).sort():[]),'INCOMPLETE_WORLD');
-    if (!hasRoot) {
-      check(!databaseExists(join(folder,'town.sqlite')),'INCOMPLETE_WORLD');
-      check(!['backups','recovery.key','recovery.sha256'].some(name=>exists(join(folder,name))),'ORPHAN_DATABASE');
-    }
+    checkWorldLayout(folder,rows);
     let missing=false;
     for (const row of rows) {
       const file=join(worldFolder(folder,row.worldInstanceId),'town.sqlite');
@@ -381,10 +430,12 @@ function currentRegistry(folder,projectId,verifiedWatermark) {
   });
 }
 
-export function inspectInstallation({folder,projectId}) {
+export function inspectInstallation({folder,projectId,passage=false}) {
+  check(typeof passage==='boolean');
   const layout=archiveLayout(folder);
+  check(!passage || layout==='universe','MISSING_REGISTRY');
   if (layout!=='universe') return {layout,hasRoot:layout==='legacy'};
-  const {rows}=currentRegistry(folder,projectId);
+  const {rows}=currentRegistry(folder,projectId,undefined,passage);
   return {layout,hasRoot:rows.some(r=>r.worldInstanceId===legacy)};
 }
 
@@ -403,54 +454,105 @@ function recoveryWatermark(db) {
   return hash.digest('hex');
 }
 
-// Hold the root lease first, then each child lease in registry order. Check
-// data_version and file identity as well, including archived worlds.
-async function capture(folder,projectId,temp,locks) {
-  const {rows}=currentRegistry(folder,projectId);
-  const guards=[];
+function previewRegistry(db,folder,projectId) {
+  const databaseId=db.prepare(`SELECT database_id FROM ema_store WHERE singleton=1 AND project_id=?
+    AND world_instance_id=? AND recovery_generation=1`).get(projectId,registryId)?.database_id;
+  check(databaseId,'SCOPE_MISMATCH');
+  const {rows,history}=inventoryRegistry(db);
+  checkWorldLayout(folder,rows);
+  return {identity:{databaseId,rows},history};
+}
+
+async function capture(folder,projectId,temp,locks,passage) {
+  const online=locks===null,registryFile=join(folder,'universe.sqlite');
+  const discover=()=>reader(registryFile,db=>previewRegistry(db,folder,projectId).identity);
+  const initial=online?discover():currentRegistry(folder,projectId,undefined,passage);
+  const {rows}=initial,guards=[];
   const sources=[{folder,worldInstanceId:registryId,file:join(folder,'universe.sqlite')},...rows.map(row=>{
     const root=worldFolder(folder,row.worldInstanceId);
     return {...row,folder:root,file:join(root,'town.sqlite')};
   })];
   try {
     for (const [i,source] of sources.entries()) {
-      if (source.folder!==folder) locks.push(acquireWriter(source.folder));
+      if (!online && source.folder!==folder) locks.push(acquireWriter(source.folder));
+      check(databaseExists(source.file),'MISSING_DATABASE');
       const before=privateFile(source.file),db=new DatabaseSync(source.file,{readOnly:true});
       const guard={db,before,file:source.file};guards.push(guard);
       db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON');
       guard.version=db.prepare('PRAGMA data_version').get().data_version;
       source.copy=join(temp,`snapshot-${i}.sqlite`);
     }
-    for (const source of sources) {
-      const snapshot=await backupExistingStore({...source,projectId},source.copy);
+    function recheck(versions) {
+      for (const {db,before,file,version} of guards) {
+        check(databaseExists(file),'MISSING_DATABASE');
+        const after=privateFile(file);
+        check(before.dev===after.dev && before.ino===after.ino,'STALE_BATCH');
+        if (versions) check(version===db.prepare('PRAGMA data_version').get().data_version,'STALE_BATCH');
+      }
+    }
+    if (online) {
+      // All baseline reads precede every pin. A pinned connection cannot see
+      // later commits, so compare versions only on the original observers.
+      for (const guard of guards) {
+        check(databaseExists(guard.file),'MISSING_DATABASE');
+        guard.pin=new DatabaseSync(guard.file,{readOnly:true});
+        guard.pin.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN');
+        guard.pin.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
+      }
+      recheck(true);
+      const registry=guards[0].pin;
+      const {identity,history}=previewRegistry(registry,folder,projectId);
+      check(same(initial,identity),'STALE_BATCH');
+      rows.forEach((row,i)=>checkProjection(guards[i+1].pin,registry,row,history));
+    }
+    for (const [i,source] of sources.entries()) {
+      const snapshot=online?await backupPinnedStore(guards[i].pin,source.copy,{...source,projectId}):
+        await backupExistingStore({...source,projectId},source.copy);
       check(!source.databaseId || source.databaseId===snapshot.databaseId,'SCOPE_MISMATCH');
       source.databaseId=snapshot.databaseId;
     }
-    for (const {db,before,file,version} of guards) {
-      const after=privateFile(file);
-      check(before.dev===after.dev && before.ino===after.ino && version===db.prepare('PRAGMA data_version').get().data_version,'STALE_BATCH');
-    }
-    return sources;
+    // Ordinary backups retain the entire locked version window. Live writes
+    // after the common cut do not invalidate a pinned snapshot.
+    recheck(!online);
+    const validate=()=>{
+      check(same(initial,discover()),'STALE_BATCH');
+      for (const {file,worldInstanceId,databaseId} of sources.slice(1)) {
+        reader(file,db=>check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND database_id=?
+          AND project_id=? AND world_instance_id=? AND recovery_generation=1`).get(databaseId,projectId,worldInstanceId),
+          'SCOPE_MISMATCH'));
+      }
+      recheck(false);
+    };
+    return {sources,validate:online?validate:undefined};
   } finally {
-    for (const {db} of guards) db.close();
+    for (const {db,pin} of guards) {pin?.close();db.close();}
   }
 }
 
-export async function protectUniverse({folder,projectId},onVerified) {
+export async function previewUniverseBackup({folder,projectId}) {
+  return archiveUniverse(folder,projectId,false,true);
+}
+
+export async function protectUniverse({folder,projectId,passage=false},onVerified) {
+  check(typeof passage==='boolean');
+  return archiveUniverse(folder,projectId,passage,false,onVerified);
+}
+
+async function archiveUniverse(folder,projectId,passage,online,onVerified) {
   privateDir(folder);
-  const unlock=acquireWriter(folder),locks=[];
+  const unlock=online?null:acquireWriter(folder),locks=[];
   let temp;
   try {
     check(archiveLayout(folder)==='universe','MISSING_REGISTRY');
     temp=mkdtempSync(join(folder,'.batch-'));
-    const [registry,...worlds]=await capture(folder,projectId,temp,locks);
+    const {sources:[registry,...worlds],validate}=await capture(folder,projectId,temp,online?null:locks,passage);
     const dir=join(folder,'universe-backups');privateDir(dir,true);privateDir(join(dir,'backups'),true);
-    const batchId=randomUUID(),name=batchId+'.universe.ema',members=[],staged=[];
+    const batchId=randomUUID(),name=batchId+(passage?'.passage.ema':'.universe.ema'),members=[],staged=[];
     reader(registry.copy,db=>{
       for (const [i,world] of worlds.entries()) {
         const {worldInstanceId,databaseId}=world,path=join(temp,`member-${i}`);
         privateDir(join(world.folder,'backups'),true);
-        const archive=prepareTown({...world,projectId},world.copy,path,batchId);
+        const archive=prepareTown({...world,projectId,passage},world.copy,path,batchId);
         members.push({worldInstanceId,databaseId,name:archive.name,sha256:archive.sha256,residence:residence(db,worldInstanceId)});
         staged.push({path,dest:join(world.folder,'backups',archive.name)});
       }
@@ -459,10 +561,11 @@ export async function protectUniverse({folder,projectId},onVerified) {
     const length=Buffer.alloc(4);length.writeUInt32BE(index.length);
     const payload=Buffer.concat([length,index,body]);
     const header={format:1,layout:1,generation:1,compatible:'0.4.0',retentionPolicyVersion:1,deletions:0,objects:[],
-      projectId,worldInstanceId:registryId,created:Date.now(),batchId,sha256:sha(payload),databaseId:registry.databaseId,registrySha256:sha(body)};
+      projectId,worldInstanceId:registryId,created:Date.now(),batchId,...(passage && maintenance),sha256:sha(payload),databaseId:registry.databaseId,registrySha256:sha(body)};
     const path=join(temp,'batch');
     write(path,seal(header,payload,key(dir,true)));
     const {result}=readBatch({folder,projectId,name},mkdtempSync(join(temp,'.verify-')),{path,staged});
+    validate?.();
     // No manifest is visible until every encrypted member has been verified.
     for (const entry of [...staged,{path,dest:join(dir,'backups',name)}]) {
       linkSync(entry.path,entry.dest);unlinkSync(entry.path);
@@ -471,17 +574,20 @@ export async function protectUniverse({folder,projectId},onVerified) {
   } finally {
     try {if (temp) rmSync(temp,{recursive:true,force:true});}
     finally {
-      try {for (const release of locks.reverse()) release();} finally {unlock();}
+      try {for (const release of locks.reverse()) release();} finally {unlock?.();}
     }
   }
 }
 
 function readBatch({folder,projectId,name},temp,prepared) {
-  check(typeof name==='string' && name.endsWith('.universe.ema') && uuid(name.slice(0,-'.universe.ema'.length)));
+  check(typeof name==='string');
+  const passage=name.endsWith('.passage.ema'),suffix=passage?'.passage.ema':'.universe.ema';
+  check(name.endsWith(suffix) && uuid(name.slice(0,-suffix.length)));
   const dir=join(folder,'universe-backups');privateDir(dir);privateDir(join(dir,'backups'));
   const bytes=read(prepared?.path??join(dir,'backups',name)),source=sha(bytes);
   const {header,body}=unseal(bytes,key(dir));
-  check(header.projectId===projectId && header.worldInstanceId===registryId && header.batchId+'.universe.ema'===name,'SCOPE_MISMATCH');
+  checkMode(header,passage);
+  check(header.projectId===projectId && header.worldInstanceId===registryId && header.batchId+suffix===name,'SCOPE_MISMATCH');
   const end=4+body.readUInt32BE();
   check(end<body.length && sha(body.subarray(end))===header.registrySha256,'INVALID_SNAPSHOT');
   const members=JSON.parse(body.toString('utf8',4,end));
@@ -489,7 +595,7 @@ function readBatch({folder,projectId,name},temp,prepared) {
   const registry=openStore({file:copy,projectId,worldInstanceId:registryId});
   let watermark;
   try {
-    const {rows,history}=inventoryRegistry(registry.db);
+    const {rows,history}=inventoryRegistry(registry.db,passage);
     check(registry.databaseId===header.databaseId && Array.isArray(members) && members.length===rows.length);
     watermark={registry:recoveryWatermark(registry.db),worlds:new Map()};
     for (const [i,row] of rows.entries()) {
@@ -498,14 +604,14 @@ function readBatch({folder,projectId,name},temp,prepared) {
         same(member.residence,residence(registry.db,id)),'INCOMPLETE_RESIDENCE');
       const scope={folder:worldFolder(folder,id),projectId,worldInstanceId:id,name:member.name};
       const dest=id===legacy?temp:join(temp,'worlds',id);privateDir(dest,true);
-      const file=join(dest,'town.sqlite'),town=unpackTown(scope,file,prepared?.staged[i].path);
+      const file=join(dest,'town.sqlite'),town=unpackTown(scope,file,prepared?.staged[i].path,passage);
       check(town.source===member.sha256 && town.header.batchId===header.batchId,'MIXED_BATCH');
       watermark.worlds.set(id,reader(file,db=>checkProjection(db,registry.db,row,history)));
       quarantine(file,town.header,town.source);
     }
   } finally {registry.close();}
   quarantine(copy,header,source,{registry:true});
-  const result={name,status:'verified',sha256:source,databaseId:header.databaseId,
+  const result={name,status:'verified',...(passage && maintenance),sha256:source,databaseId:header.databaseId,
     members:members.map(({worldInstanceId,databaseId,name,sha256})=>({worldInstanceId,databaseId,name,sha256}))};
   return {result,watermark};
 }
@@ -518,6 +624,7 @@ export function verifyUniverse({folder,projectId,name}) {
 }
 
 export function recoverUniverse({folder,projectId,name,target,apply=false}) {
+  check(typeof name==='string' && name.endsWith('.universe.ema'),'RESTORE_BLOCKED');
   privateDir(folder);safeTarget(folder,target);
   check(typeof apply==='boolean' && !exists(target),'TARGET_EXISTS');
   const temp=mkdtempSync(join(dirname(target),'.restore-'));

@@ -1399,6 +1399,7 @@ export function openCore(options) {
       scopeOf: subjectScopeOf,
       context: c => context(c),
       cognition: Object.freeze({
+        growthProjection: memory.growthProjection,
         record: memory.recordCognition,
         editCognition: memory.editCognition,
         editSummary: memory.editSummary,
@@ -1440,6 +1441,8 @@ export function openCore(options) {
         },
         publish:events.residentFact,
         cutoff:events.cutoff,
+        review:events.review,
+        preflight:events.preflight,
         snapshot:ctx=>({memory:memory.soulSnapshot(ctx),goals:goals.soulSnapshot(ctx)}),
         stage(ctx,data) {memory.stageSoul(ctx,data.memory);goals.stageSoul(ctx,data.goals);},
       },

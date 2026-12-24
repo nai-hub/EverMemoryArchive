@@ -29,6 +29,227 @@ export function publishConstruction(db,world,eventId) {
     VALUES(?,'world-map',?,'view',0,'{}')`).run(eventId,world);
 }
 
+// Only an explicit owner resume may reconcile these two historical producer
+// formats. Ordinary delivery, startup, and progress queries never retry them.
+const record=value=>value!==null && typeof value==='object' && !Array.isArray(value);
+const frozenView=value=>JSON.stringify(value,(k,v)=>/Ref$/.test(k)?undefined:v);
+function supportedObservation(d) {
+  return d?.source==='world' && ((d.status==='inspected' && d.scope==='local' && (['facility','sight'].includes(d.kind) || d.kind==='place' && !Object.hasOwn(d,'name'))) ||
+    (d.status==='observed' && d.scope==='container'));
+}
+
+// Activity revisions include approved migrations. Water revisions also count
+// portions spent on other objects. Check the adjacent published effects and
+// account for every intervening revision without inventing missing events.
+function materialStream(db,world,row,item,streams) {
+  const stream=row.streamId;
+  if (streams.has(stream)) return streams.get(stream).has(row.seq);
+  const events=db.prepare(`SELECT f.seq,f.streamSeq,f.schemaVersion,f.kind,f.occurredAt,json_extract(m.fact,'$.visible.action') action,o.permissionVersion,o.recipientRef,
+      m.eventId material,w.event_id movement
+    FROM facts f LEFT JOIN mat_effects m ON m.eventId=f.eventId AND m.receiptId=f.receiptId
+      AND m.revision=f.streamSeq+? AND json_extract(m.fact,'$.streamId')=f.streamId
+    LEFT JOIN world_effects w ON w.event_id=f.eventId AND w.receipt_id=f.receiptId AND w.stream_id=f.streamId AND w.seq=f.streamSeq
+    LEFT JOIN outbox o ON o.eventId=f.eventId AND o.consumerId='personal' AND o.purpose='memory'
+    WHERE f.streamId=? AND f.streamSeq<=? ORDER BY f.streamSeq LIMIT 513`).all(+!!item,stream,row.streamSeq);
+  if (!events.length || events.length>512 || (!item && events[0].streamSeq!==1) || events.at(-1).seq!==row.seq) return false;
+  let prev=item?{seq:0,streamSeq:0}:null,gaps=0;
+  const covered=new Set();
+  for (const e of events) {
+    if (e.schemaVersion!==1 || !e.recipientRef || !(item ? (e.kind==='item.consumed' && e.material || e.kind==='item.transferred' && e.movement) :
+        e.recipientRef===row.recipientRef && e.material && ['activity.started','activity.paused','activity.progressed','activity.ended'].includes(e.kind))) return false;
+    if (prev) {
+      const missing=e.streamSeq-prev.streamSeq-1;
+      if (e.seq<=prev.seq || missing<0) return false;
+      if (missing) {
+        gaps+=missing;
+        if (gaps>128 || db.prepare(`SELECT 1 FROM mat_effects WHERE json_extract(fact,'$.streamId')=?
+            AND revision BETWEEN ? AND ? UNION ALL SELECT 1 FROM world_effects WHERE stream_id=? AND seq BETWEEN ? AND ? LIMIT 1`)
+          .get(stream,prev.streamSeq+1+Number(!!item),e.streamSeq-1+Number(!!item),stream,prev.streamSeq+1,e.streamSeq-1)) return false;
+        if (!item) {
+          const bodyUpgrade=prev.kind==='activity.progressed' && prev.action==='rest' && e.action==='rest' &&
+            e.kind==='activity.paused' && missing===1 && db.prepare(`SELECT 1 FROM town_feature_upgrades WHERE at BETWEEN ? AND ?`)
+              .get(prev.occurredAt,e.occurredAt);
+          if (!(prev.kind==='activity.paused' || bodyUpgrade) || e.permissionVersion-prev.permissionVersion!==missing ||
+              db.prepare(`SELECT count(*) n FROM tool_migrations WHERE source='host' AND personaId=? AND permissionVersion>? AND permissionVersion<=?`)
+              .get(row.recipientRef,prev.permissionVersion,e.permissionVersion).n!==missing) return false;
+        } else {
+          const receipts=db.prepare(`SELECT f.schemaVersion,w.fact,c.response,w.event_id,w.receipt_id,w.evidence_id FROM facts f JOIN world_effects w
+            ON f.eventId=w.event_id AND f.receiptId=w.receipt_id AND f.streamId=w.stream_id AND f.streamSeq=w.seq
+            JOIN world_calls c ON c.receipt_id=w.receipt_id WHERE f.seq>? AND f.seq<? AND f.kind IN ('object.changed','item.transferred')
+            AND (json_extract(w.fact,'$.changes.splitFrom')=? OR json_extract(w.fact,'$.changes.water.itemId')=? OR EXISTS(SELECT 1 FROM json_each(w.fact,'$.changes.craft.consumed') j
+              WHERE json_extract(j.value,'$.id')=?)) ORDER BY f.seq LIMIT 129`).all(prev.seq,e.seq,item,item,item);
+          if (receipts.length!==missing || !receipts.every(({schemaVersion,fact,response,event_id,receipt_id,evidence_id},i)=>{
+            const a=JSON.parse(fact),b=JSON.parse(response);
+            if (!record(a?.changes) || !Array.isArray(b?.eventIds) || !Array.isArray(b.evidenceIds)) return false;
+            const versions=a.changes.versions;
+            if (versions!==undefined && (!Array.isArray(versions) || !versions.every(Array.isArray))) return false;
+            const v=versions?.find(([id])=>id===item);
+            const split=a.type==='item.transferred' && a.effectKind==='take' && a.changes.splitFrom===item && v && a.objectRef!==item;
+            return schemaVersion===1 && a.worldInstanceId===world && (split || (a.type==='object.changed' && a.effectKind==='use')) &&
+              a.eventId===event_id && a.receiptId===receipt_id && a.evidenceId===evidence_id &&
+              b.receiptId===a.receiptId && b.eventIds[0]===a.eventId && b.evidenceIds[0]===a.evidenceId &&
+              (!v || (v[1]===prev.streamSeq+1+i && v[2]===v[1]+1));
+          })) return false;
+        }
+      }
+    }
+    if (gaps) covered.add(e.seq);
+    prev=e;
+  }
+  streams.set(stream,covered);
+  return covered.has(row.seq);
+}
+
+function passageEvidence(db,world,r,streams) {
+  const get=(s,...args)=>db.prepare(s).get(...args);
+  if (r.schemaVersion!==1 || r.purpose!=='memory' || r.known || r.busy || r.failed || r.recorded) return false;
+  const observation=r.kind==='perception.local';
+  const movement=r.kind==='item.transferred';
+  const m=movement?get(`SELECT fact,evidence_id FROM world_effects WHERE event_id=? AND receipt_id=? AND stream_id=? AND seq=?`,
+    r.eventId,r.receiptId,r.streamId,r.streamSeq):observation?null:get('SELECT * FROM mat_effects WHERE eventId=? AND receiptId=?',r.eventId,r.receiptId);
+  const a=m && JSON.parse(m.fact);
+  if (!observation && (!record(a?.visible) || (a.sourceReceipt!==undefined && typeof a.sourceReceipt!=='string'))) return false;
+  const receipt=a?.sourceReceipt??r.receiptId;
+  const call=get(`SELECT c.origin,c.response,n.callId,n.attemptId,s.permissionVersion FROM world_calls c JOIN native_calls n ON n.receiptId=c.receipt_id
+    JOIN turns t ON t.turnId=n.turnId JOIN stimuli s USING(wakeId)
+    WHERE n.state='returned' AND n.digest=c.payload_digest AND n.turnId=? AND c.receipt_id=? AND t.rootEventId=?
+    AND t.personaId=? AND s.personaId=t.personaId`,r.turnId,receipt,r.rootEventId,r.recipientRef);
+  if (!call) return false;
+  const o=JSON.parse(call.origin),b=JSON.parse(call.response);
+  if (!record(o) || !record(b) || o.worldInstanceId!==world || o.personaId!==r.recipientRef || o.permissionVersion!==call.permissionVersion ||
+      o.turnId!==r.turnId || o.rootEventId!==r.rootEventId || o.callId!==call.callId || o.attemptId!==call.attemptId ||
+      b.receiptId!==receipt || b.callId!==o.callId) return false;
+  // A legacy rest grant may pause immediately after a host migration.
+  // Never promote its former authority to the current generation.
+  if (call.permissionVersion!==r.permissionVersion && !(a?.sourceReceipt && r.kind==='activity.paused' &&
+      a.visible?.action==='rest' && a.visible.reasonCode==='NOT_AVAILABLE' && call.permissionVersion+1===r.permissionVersion &&
+      get(`SELECT 1 FROM people p JOIN tool_migrations t USING(personaId) WHERE p.personaId=? AND p.permissionVersion>?
+        AND t.permissionVersion=? AND t.source='host'`,r.recipientRef,r.permissionVersion,r.permissionVersion))) return false;
+  if (observation) {
+    const d=b.visible;
+    if (d?.kind==='place' && (Object.keys(d).length!==6 || !d.version)) return false;
+    return r.state==='NEEDS_ATTENTION' && r.attempts===3 && r.streamSeq===1 && r.streamId===r.eventId && r.eventId===receipt &&
+      supportedObservation(d) && o.name===(d.scope==='container'?'observe':'inspect') && d.observedAt===r.occurredAt &&
+      frozenView(d)===r.payload && !!get(`SELECT 1 FROM world_observations WHERE receiptId=? AND personaId=? AND observedAt=?
+        AND ambiguous=0 AND partial=? AND length(scopeKey)>0`,receipt,r.recipientRef,r.occurredAt,+!!d.partial);
+  }
+  if (r.state!=='pending' || r.attempts!==0 || !a || a.schemaVersion!==1 || a.worldInstanceId!==world || a.type!==r.kind ||
+      a.turnId!==r.turnId || a.rootEventId!==r.rootEventId || a.personaId!==r.recipientRef || a.occurredAt!==r.occurredAt ||
+      a.eventId!==r.eventId || a.receiptId!==r.receiptId || a.streamId!==r.streamId || a.seq!==r.streamSeq ||
+      a.afterRevision!==a.beforeRevision+1 || a.afterRevision!==(movement?a.revision:m.revision) || frozenView(a.visible)!==r.payload ||
+      (a.sourceReceipt ? !get(`SELECT 1 FROM mat_grants WHERE activityId=? AND generation=? AND sourceReceipt=? AND turnId=? AND rootEventId=?`,
+        a.activityId,a.generation,receipt,r.turnId,r.rootEventId) : b.eventIds?.[0]!==r.eventId)) return false;
+  if (movement) {
+    return !a.sourceReceipt && a.objectRef && a.subjectRef===r.recipientRef && a.targetRef===a.objectRef &&
+      a.permissionVersion===r.permissionVersion && a.evidenceId===m.evidence_id && b.evidenceIds?.[0]===a.evidenceId &&
+      a.effectKind==='take' && o.name==='take' && a.visible.action==='take' && a.visible.status==='committed' &&
+      a.beforeRevision===r.streamSeq && r.streamId===digest([world,r.kind,a.objectRef]) && materialStream(db,world,r,a.objectRef,streams);
+  }
+  if (r.kind==='item.consumed') {
+    const item=a.effect?.itemId;
+    return !!item && !m.activityId && !a.sourceReceipt && o.name==='drink' && a.visible.action==='drink' &&
+      r.streamSeq===a.beforeRevision && r.streamId===digest([world,'item.transferred',item]) && materialStream(db,world,r,item,streams);
+  }
+  return ['activity.progressed','activity.paused','activity.ended'].includes(r.kind) && m.activityId===r.streamId &&
+    a.activityId===r.streamId && r.streamSeq===a.afterRevision && materialStream(db,world,r,null,streams);
+}
+
+// Only a new-format publication may extend an explicitly reviewed sparse
+// prefix. Other recipients' legacy rows on the same stream still need proof.
+function publishedOffset(db) {
+  if (db.prepare(`SELECT count(*) n FROM sqlite_schema WHERE type='table' AND
+      name IN ('delivery_continuity','mat_effects','world_effects')`).get().n!==3) return '0';
+  return `coalesce((SELECT skipped FROM delivery_continuity k WHERE k.streamId=f.streamId AND k.throughSeq<f.streamSeq
+    AND (EXISTS(SELECT 1 FROM mat_effects m WHERE m.eventId=f.eventId AND m.receiptId=f.receiptId
+      AND json_extract(m.fact,'$.sequenceBasis')='published' AND json_extract(m.fact,'$.streamId')=f.streamId
+      AND json_extract(m.fact,'$.seq')=f.streamSeq)
+      OR EXISTS(SELECT 1 FROM world_effects w WHERE w.event_id=f.eventId AND w.receipt_id=f.receiptId
+        AND w.stream_id=f.streamId AND w.seq=f.streamSeq AND json_extract(w.fact,'$.sequenceBasis')='published'))),0)`;
+}
+
+// Read-only preview. No payload, actor identifier or receipt leaves the source.
+function reviewPassage(db,world,id,seq,transferId,scopeOf,blockedOnly=false) {
+  const offset=publishedOffset(db);
+  const ordinary=`o.state='pending' AND f.schemaVersion=1 AND x.source IS NULL AND f.streamSeq-1=
+    (SELECT count(*) FROM facts p WHERE p.streamId=f.streamId AND p.streamSeq<f.streamSeq)+${offset}`;
+  // Select blockers before pagination, so an ordinary backlog cannot hide a
+  // terminal failure from the preflight. A new publication behind a legacy
+  // gap stays with the normal consumer until the older page is confirmed.
+  let rows=db.prepare(`SELECT o.*,f.seq,f.streamId,f.streamSeq,f.kind,f.schemaVersion,f.turnId,f.rootEventId,f.receiptId,f.occurredAt,
+    i.commitRef IS NOT NULL known,c.token IS NOT NULL busy,x.source IS NOT NULL failed,h.eventId IS NOT NULL recorded,
+    (${ordinary}) ordinary
+    FROM outbox o JOIN facts f USING(eventId) LEFT JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
+    LEFT JOIN delivery_claim c USING(eventId,consumerId,recipientRef,purpose)
+    LEFT JOIN cleanup_failures x ON x.job='delivery' AND x.source=json_array(o.eventId,o.consumerId,o.recipientRef,o.purpose)
+    LEFT JOIN cognition_history h ON h.personaId=o.recipientRef AND h.eventId=f.eventId
+    WHERE o.consumerId='personal' AND o.recipientRef=? AND f.seq<=? AND (o.state!='confirmed' OR i.commitRef IS NULL OR i.cursor!=f.seq)
+      ${blockedOnly?`AND NOT (${ordinary})`:''} ORDER BY f.seq LIMIT ?`).all(id,seq,transferId===null?129:128);
+  if (rows.length>128) throw Error('NEEDS_ATTENTION');
+  if (!rows.length || rows.some(r=>r.ordinary)) return null;
+  const streams=new Map(),prefixes=new Map();
+  const published=db.prepare(`SELECT 1 FROM mat_effects WHERE eventId=? AND receiptId=? AND json_extract(fact,'$.sequenceBasis')='published'
+    UNION ALL SELECT 1 FROM world_effects WHERE event_id=? AND receipt_id=? AND json_extract(fact,'$.sequenceBasis')='published'`);
+  rows=rows.filter(r=>{
+    const prev=prefixes.get(r.streamId);
+    prefixes.set(r.streamId,r.streamSeq);
+    return !(r.state==='pending' && r.schemaVersion===1 && !r.failed && prev+1===r.streamSeq &&
+      published.get(r.eventId,r.receiptId,r.eventId,r.receiptId));
+  });
+  const binding=db.prepare('SELECT sessionId,bindingVersion FROM fact_scope WHERE eventId=?');
+  for (const r of rows.slice().reverse()) {
+    const source=scopeOf?.(r.turnId),frozen=binding.get(r.eventId);
+    if (!source || !frozen || frozen.sessionId!==(source.sessionId??'') || frozen.bindingVersion!==(source.bindingVersion??0) ||
+        !passageEvidence(db,world,r,streams)) throw Error('NEEDS_ATTENTION');
+  }
+  const p=db.prepare('SELECT permissionVersion,enabled FROM people WHERE personaId=?').get(id);
+  return {rows,review:{count:rows.length,filtered:rows.filter(r=>!p.enabled || r.permissionVersion!==p.permissionVersion).length,
+    proof:digest([world,transferId,id,blockedOnly?rows.at(-1).seq:seq,p,rows])}};
+}
+
+// Review residents separately. A page stays within the same four batches as
+// the ordinary cutoff. Do not advance the traveller until the last page.
+function sourcePlan(db,world,id,seq,transferId,scopeOf) {
+  const traveller=reviewPassage(db,world,id,seq,transferId,scopeOf);
+  if (!traveller) return;
+  const residents=db.prepare(`SELECT personaId,generation FROM town_presence WHERE state='PRESENT'
+    AND transferId IS NULL AND personaId<>? ORDER BY personaId LIMIT 16`).all(id);
+  const pages=[];
+  let unavailable=0;
+  for (const {personaId,generation} of residents) {
+    // Bind each resident to the last reviewed receipt, including events
+    // after departure. An unrelated broken queue cannot veto this passage.
+    try {
+      const page=reviewPassage(db,world,personaId,Number.MAX_SAFE_INTEGER,transferId,scopeOf,true);
+      if (page) pages.push({...page,generation});
+    } catch (error) {
+      if (error.message!=='NEEDS_ATTENTION' && !(error instanceof SyntaxError) &&
+          !(error.code==='ERR_SQLITE_ERROR' && error.message==='malformed JSON')) throw error;
+      unavailable++;
+    }
+  }
+  if (!pages.length) {
+    if (unavailable) traveller.review.unavailable=unavailable;
+    return traveller;
+  }
+  const rows=[],proofs=[];
+  let filtered=0;
+  for (const p of pages) {
+    if (rows.length+p.rows.length>128) break;
+    rows.push(...p.rows);filtered+=p.review.filtered;proofs.push([p.generation,p.review.proof]);
+  }
+  return {rows,review:{count:rows.length,filtered,residents:proofs.length,...(unavailable && {unavailable}),
+    proof:digest([world,transferId,id,seq,traveller.review.proof,proofs])}};
+}
+
+// The offline archive verifier cannot open a runtime or migrate the source.
+export function reviewMaintenance(db,world,id,seq,transferId) {
+  const scopeOf=turn=>{
+    const row=db.prepare('SELECT w.* FROM wake_scope w JOIN turns t USING(wakeId) WHERE t.turnId=?').get(turn);
+    if (row && db.prepare('SELECT proof FROM scope_proof WHERE wakeId=?').get(row.wakeId)?.proof===digest(row)) return row;
+  };
+  return sourcePlan(db,world,id,seq,transferId,scopeOf)?.review;
+}
+
 // World and personal storage share a consistency domain, not an authority.
 export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
   db.exec(`
@@ -55,7 +276,10 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       version INTEGER NOT NULL,token TEXT NOT NULL,untilMs INTEGER NOT NULL,
       PRIMARY KEY(eventId,consumerId,recipientRef,purpose),
       FOREIGN KEY(eventId,consumerId,recipientRef,purpose) REFERENCES outbox) STRICT;
-    CREATE TABLE IF NOT EXISTS delivery_filter(commitRef TEXT PRIMARY KEY REFERENCES inbox(commitRef),reason TEXT NOT NULL) STRICT`);
+    CREATE TABLE IF NOT EXISTS delivery_filter(commitRef TEXT PRIMARY KEY REFERENCES inbox(commitRef),reason TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS delivery_continuity(streamId TEXT PRIMARY KEY,throughSeq INTEGER NOT NULL,
+      eventId TEXT UNIQUE NOT NULL REFERENCES facts(eventId),skipped INTEGER NOT NULL CHECK(skipped>0 AND skipped<throughSeq),
+      proof TEXT NOT NULL) STRICT`);
   const key = d => [d.eventId,d.consumerId,d.recipientRef,d.purpose];
   const where = 'eventId=? AND consumerId=? AND recipientRef=? AND purpose=?';
   const isPublicEnv = e => ['environment.applied', 'environment.expired', 'object.changed'].includes(e.type) &&
@@ -92,7 +316,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     for (const v of views) {
       const p = person(v.recipientRef);
       if (!p?.enabled || !['memory','view'].includes(v.purpose)) throw Error('INVALID_AUDIENCE');
-      const visible = JSON.stringify(v.visible,(k,value) => /Ref$/.test(k) ? undefined : value);
+      const visible = frozenView(v.visible);
       if(db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
         VALUES(?,'personal',?,?,?,?)`).run(e.eventId,v.recipientRef,v.purpose,p.permissionVersion,visible).changes!==1) throw Error('MISSING_DELIVERY');
     }
@@ -117,7 +341,8 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
           WHERE p.streamId=f.streamId AND p.streamSeq<f.streamSeq AND prev.state='pending'
             AND prev.consumerId=o.consumerId AND prev.recipientRef=o.recipientRef AND prev.purpose=o.purpose
             AND (l.untilMs>? OR x.state='NEEDS_ATTENTION' OR x.retryAt>?)) AND
-        (f.streamSeq=1 OR f.streamSeq-1=(SELECT count(*) FROM facts p WHERE p.streamId=f.streamId AND p.streamSeq<f.streamSeq))
+        (f.streamSeq=1 OR f.streamSeq-1=(SELECT count(*) FROM facts p WHERE p.streamId=f.streamId AND p.streamSeq<f.streamSeq)
+          +${publishedOffset(db)})
       ORDER BY (SELECT min(k.seq) FROM facts k WHERE k.streamId=f.streamId),f.streamSeq,o.rowid LIMIT 32`).all(personaId,personaId,through,t,t,t,t);
   }
   const lease=d=>db.prepare(`SELECT * FROM delivery_claim WHERE ${where}`).get(...key(d));
@@ -147,8 +372,8 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     return db.prepare(`DELETE FROM delivery_claim WHERE ${where} AND token=? AND version=?`)
       .run(...key(d),d.token,d.deliveryVersion).changes;
   }
-  function consume(d) {
-    return tx(() => {
+  const consume=d=>tx(()=>consumeInTransaction(d));
+  function consumeInTransaction(d,reviewed=false) {
       const row = db.prepare(`SELECT * FROM outbox JOIN facts USING(eventId) WHERE ${where}`).get(...key(d));
       if (!row || !validLease(lease(d),d) || row.deliveryVersion !== d.deliveryVersion || row.state === 'NEEDS_ATTENTION') return null;
       const ack = {eventId:d.eventId,consumerId:d.consumerId,recipientRef:d.recipientRef,purpose:d.purpose,
@@ -157,13 +382,17 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       if (known) return {...ack,commitRef:known.commitRef};
       const prior = db.prepare(`SELECT count(*) n FROM facts WHERE streamId=? AND streamSeq<? AND schemaVersion=1`)
         .get(row.streamId,row.streamSeq);
+      // A verified legacy prefix accounts only for its own physical revisions.
+      // Later gaps, unknown schemas and outstanding recipients still block.
+      const offset=prior.n===row.streamSeq-1?0:db.prepare(`SELECT ${publishedOffset(db)} skipped FROM facts f WHERE f.eventId=?`).get(d.eventId).skipped;
+      const complete=prior.n+offset===row.streamSeq-1;
       const gap = db.prepare(`SELECT o.state FROM facts f JOIN outbox o USING(eventId) WHERE f.streamId=? AND f.streamSeq<?
         AND consumerId=? AND recipientRef=? AND purpose=? AND state!='confirmed' ORDER BY f.streamSeq LIMIT 1`)
         .get(row.streamId,row.streamSeq,d.consumerId,d.recipientRef,d.purpose);
-      if (gap?.state === 'pending' && row.schemaVersion === 1 && prior.n === row.streamSeq-1) return null;
-      if (prior.n !== row.streamSeq-1 && !db.prepare(`SELECT 1 FROM facts WHERE streamId=? AND streamSeq<? AND schemaVersion<>1`)
+      if (gap?.state === 'pending' && row.schemaVersion === 1 && complete) return null;
+      if (!reviewed && !complete && !db.prepare(`SELECT 1 FROM facts WHERE streamId=? AND streamSeq<? AND schemaVersion<>1`)
           .get(row.streamId,row.streamSeq)) return null;
-      if (row.schemaVersion !== 1 || prior.n !== row.streamSeq-1 || gap) {
+      if (row.schemaVersion !== 1 || (!reviewed && !complete) || gap) {
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;
       }
@@ -216,17 +445,15 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
           commitRef,source:row.kind,occurredAt:row.occurredAt,description:JSON.parse(row.payload)});
       }
       return {...ack,commitRef};
-    });
   }
-  function confirm(d) {
-    return tx(() => {
+  const confirm=d=>tx(()=>confirmInTransaction(d));
+  function confirmInTransaction(d) {
       if (!validLease(lease(d),d)) return false;
       const ok=!!db.prepare(`UPDATE outbox SET state='confirmed' WHERE ${where} AND state<>'NEEDS_ATTENTION' AND deliveryVersion=?
       AND EXISTS (SELECT 1 FROM inbox WHERE ${where} AND commitRef=? AND cursor=?)`)
       .run(...key(d),d.deliveryVersion,...key(d),d.commitRef,d.cursor).changes;
       if (ok && d.token) release(d);
       return ok;
-    });
   }
   function renew(d) {
     return tx(() => !lease(d) && !!db.prepare(`UPDATE outbox SET deliveryVersion=deliveryVersion+1 WHERE ${where}
@@ -293,13 +520,60 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     }
     return db.prepare('SELECT seq FROM facts WHERE eventId=?').get(eventId).seq;
   }
-  function cutoff(id,seq) {
+  function preflight(id) {
+    // Check terminal receipts even if there is a page of ordinary work ahead
+    // of them. No authority or target binding has changed at this point.
+    try {
+      const unsafe=db.prepare(`SELECT 1 FROM outbox o JOIN facts f USING(eventId)
+        LEFT JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
+        LEFT JOIN fact_scope s USING(eventId) LEFT JOIN cleanup_failures x ON x.job='delivery' AND x.source=${failureKey('o')}
+        WHERE o.consumerId='personal' AND o.recipientRef=? AND
+        ((o.state='confirmed' AND (i.commitRef IS NULL OR i.cursor!=f.seq)) OR
+         (o.state!='confirmed' AND (s.eventId IS NULL OR f.schemaVersion!=1 OR x.state='NEEDS_ATTENTION' OR
+           EXISTS(SELECT 1 FROM facts z WHERE z.streamId=f.streamId AND z.streamSeq<f.streamSeq AND z.schemaVersion!=1)))) LIMIT 1`).get(id);
+      if (unsafe) return false;
+      reviewPassage(db,worldInstanceId,id,Number.MAX_SAFE_INTEGER,null,scopeOf,true);
+      return true;
+    } catch {return false;}
+  }
+  function review(id,seq,transferId) {
+    return sourcePlan(db,worldInstanceId,id,seq,transferId,scopeOf)?.review;
+  }
+  function cutoff(id,seq,transferId,proof) {
     const left=db.prepare(`SELECT 1 FROM outbox o JOIN facts f USING(eventId)
       LEFT JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
       WHERE o.consumerId='personal' AND o.recipientRef=? AND f.seq<=?
         AND (o.state!='confirmed' OR i.commitRef IS NULL OR i.cursor!=f.seq) LIMIT 1`);
-    for (let n=0;n<4 && left.get(id,seq);n++) if (!drain(id,seq)) break;
+    if (proof!==undefined) {
+      // Recheck inside the sole writer transaction. Bump the delivery fence,
+      // keep the old attempt count, and roll back the full page on any failure.
+      let validated=false;
+      try {tx(()=>{
+        const plan=sourcePlan(db,worldInstanceId,id,seq,transferId,scopeOf);
+        if (!plan || plan.review.proof!==proof || !ingest || !scopeOf) throw Error('NEEDS_ATTENTION');
+        validated=true;
+        for (let offset=0;offset<plan.rows.length;offset+=32) for (const d of plan.rows.slice(offset,offset+32)) {
+          const changed=db.prepare(`UPDATE outbox SET state='pending',deliveryVersion=deliveryVersion+1
+            WHERE ${where} AND state=? AND deliveryVersion=? AND attempts=?`)
+            .run(...key(d),d.state,d.deliveryVersion,d.attempts);
+          if (changed.changes!==1) throw Error('STALE_VERSION');
+          const ack=consumeInTransaction({...d,deliveryVersion:d.deliveryVersion+1},true);
+          if (!ack || !confirmInTransaction(ack)) throw Error('NEEDS_ATTENTION');
+          if (d.kind!=='perception.local') {
+            const n=db.prepare('SELECT count(*) n FROM facts WHERE streamId=? AND streamSeq<=?').get(d.streamId,d.streamSeq).n;
+            if (n>=d.streamSeq) throw Error('NEEDS_ATTENTION');
+            db.prepare(`INSERT INTO delivery_continuity VALUES(?,?,?,?,?) ON CONFLICT(streamId) DO UPDATE SET
+              throughSeq=excluded.throughSeq,eventId=excluded.eventId,skipped=excluded.skipped,proof=excluded.proof
+              WHERE throughSeq<excluded.throughSeq`).run(d.streamId,d.streamSeq,d.eventId,d.streamSeq-n,proof);
+          }
+        }
+      });} catch (error) {
+        // Only an unchanged, fully rolled-back page can be offered again.
+        if (validated && !db.isTransaction && review(id,seq,transferId)?.proof===proof) throw Error('PENDING_DELIVERY');
+        throw error;
+      }
+    } else for (let n=0;n<4 && left.get(id,seq);n++) if (!drain(id,seq)) break;
     return !left.get(id,seq);
   }
-  return {residentFact,cutoff,publish,batch,claim,consume,confirm,renew,drain,memories,repairExperiences};
+  return {residentFact,cutoff,review,preflight,publish,batch,claim,consume,confirm,renew,drain,memories,repairExperiences};
 }

@@ -19,7 +19,7 @@ const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]
 const running=mode=>mode==='normal'||mode==='eco';
 const reply=(body,status=200)=>({status,body});
 const errorStatus={INVALID_ARGUMENT:400,INVALID_WORLD_PACK:400,FORBIDDEN:403,NOT_FOUND:404,
-  STALE_VERSION:409,CONFLICT:409,PAUSED:409,NEEDS_ATTENTION:503,UNSUPPORTED_TEMPLATE:400,
+  DELIVERY_REVIEW_REQUIRED:409,STALE_VERSION:409,CONFLICT:409,PAUSED:409,NEEDS_ATTENTION:503,UNSUPPORTED_TEMPLATE:400,
   BUDGET_DENIED:429,TIMEOUT:504,ALREADY_ACCEPTED:409,CAPABILITY_UNAVAILABLE:503};
 function decodeBytes(value,max) {
   requireThat(typeof value==='string' && value.length<=Math.ceil(max/3)*4,'INVALID_WORLD_PACK');
@@ -55,7 +55,7 @@ function inspectWorld(file,id,projectId,expected,{creating=false,verify}={}) {
   } finally {db.close();}
 }
 export async function openUniverse({folder,projectId,clock=Date.now,automatic=true,options={},createTown=openTown,draftRoute,
-  rootLocked=false,legacyEnforced=options.budgetMode==='enforced'?true:'configured',authorized=()=>true}) {
+  rootLocked=false,handover,legacyEnforced=options.budgetMode==='enforced'?true:'configured',authorized=()=>true}) {
   const unlock=rootLocked?()=>{}:acquireWriter(folder);
   const file=join(folder,'universe.sqlite'),rootFile=join(folder,'town.sqlite'),worlds=join(folder,'worlds');
   const handles=new Map(),issues=new Set(),scopes=new Map(),inflight=new Set();
@@ -76,8 +76,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     try {checkLedger(local,store.db,id);}
     catch {ledgerIssue='INCOMPLETE_LEDGER';}
   }
-  function appBudget() {
-    const snapshot=budget.view();
+  function appBudget({history=true}={}) {
+    const snapshot=budget.view({history:history && !ledgerIssue});
     return ledgerIssue?{...snapshot,ledgerIssue,denied:true,remaining:0}:snapshot;
   }
   function schedule() {
@@ -153,9 +153,25 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     }
     const soulAuthority=({worldInstanceId,soulId,permissionVersion,...record})=>{
       const local=registry.local(worldInstanceId,soulId),source=handles.get(worldInstanceId);
-      return !!local && !!source && source.api.passage.permits(local,permissionVersion,record);
+      return !!local && !!source && (record.purpose!=='growth' || (!source.busy && running(source.row.mode))) &&
+        source.api.passage.permits(local,permissionVersion,record);
     };
-    return {current,claim,subject,historical,transferring:row=>transfers.transferring(row.soulId),
+    // Observe the actual departed identities as well as world mode. The
+    // owner page learns only that its scope changed, never a private count.
+    let priorScope='[]',revision=0;
+    function growthRevision() {
+      const origins=all(`SELECT DISTINCT t.fromWorld,t.sourceId,w.runGeneration FROM soul_transfers t
+        JOIN soul_residency r USING(soulId) JOIN world_registry w ON w.worldInstanceId=t.fromWorld
+        WHERE r.worldInstanceId=? AND t.stage='DONE' AND t.fromWorld!=r.worldInstanceId ORDER BY 1,2`,id);
+      const snapshot=JSON.stringify(origins.map(o=>{
+        const h=handles.get(o.fromWorld);
+        const allowed=h && !h.busy && running(h.row.mode);
+        return [o,allowed?h.api.passage.growthAuthority(o.sourceId):null];
+      }));
+      if (priorScope!==snapshot) {priorScope=snapshot;revision++;}
+      return revision;
+    }
+    return {current,claim,subject,historical,growthRevision,transferring:row=>transfers.transferring(row.soulId),
       reserved:persona=>transfers.reserved(id,persona),reservations:()=>transfers.reservations(id),soulAccess:{soulFor:subject,localFor:soul=>registry.local(id,soul),soulAuthority}};
   }
   async function start(row,unarchive) {
@@ -184,7 +200,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       // Check after local recovery and legacy import, under both writer locks.
       inspectWorld(path,id,projectId,api.databaseId,{verify});
       if (unarchive) store.tx(unarchive);
-      else store.tx(()=>write(`UPDATE world_registry SET databaseId=?,lifecycle='READY',draft=NULL,runGeneration=runGeneration+1 WHERE worldInstanceId=?`,api.databaseId,id));
+      else if (!handover || ready) store.tx(()=>write(`UPDATE world_registry SET databaseId=?,lifecycle='READY',draft=NULL,runGeneration=runGeneration+1 WHERE worldInstanceId=?`,api.databaseId,id));
       h.row=lookup(id);h.api=api;handles.set(id,h);issues.delete(id);
       schedule();
     } catch(e) {try {await api?.close();} finally {release();}throw e;}
@@ -268,6 +284,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
   async function manage(op,b,h,headers) {
     requireThat(!closing && authorized()===true,'FORBIDDEN');
     requireThat(b && uuid(b.requestId));
+    // Block new topology changes during subsequent managed exchanges.
+    requireThat(!exists(join(folder,'hot-update.json')),'CONFLICT');
     if (op==='app/budget') requireThat(!ledgerIssue,'NEEDS_ATTENTION');
     const design=op==='world/create' && Object.hasOwn(b,'worldPack') ? validateDesign(b) : null;
     const key=digest([op,b]);
@@ -279,11 +297,16 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       if (prior) {
         requireThat(prior.commandDigest===key,'CONFLICT');
         const {transferId}=JSON.parse(prior.result);
-        transfers.status(transferId,h.id);
+        const status=transfers.status(transferId,h.id);
+        if (Object.hasOwn(b,'deliveryProof')) {
+          if (status.version!==b.version+1 || status.issue!=='PENDING_DELIVERY') return status;
+          if (status.review && status.review.proof!==b.deliveryProof) return status;
+          return transfers.advance(transferId,status.review?.proof);
+        }
         return transfers.advance(transferId);
       }
       const {transferId}=store.tx(()=>save({transferId:op==='world/transfer'?transfers.start(h,b,key):transfers.resume(h,b)}));
-      return transfers.advance(transferId);
+      return transfers.advance(transferId,op==='world/transfer/resume'?b.deliveryProof:undefined);
     }
     if (prior) {
       requireThat(prior.commandDigest===key,'CONFLICT');
@@ -311,10 +334,67 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     try {await start(lookup(id));} catch(e) {issues.add(id);throw e;}
     return result;
   }
+  // The installation owner selects a past residence through the current
+  // resident. Never accept an origin world, local ID or generation as proof.
+  function growthOrigins(h,id) {
+    const arrival=get(`SELECT t.* FROM soul_residency r JOIN soul_transfers t USING(soulId,generation)
+      JOIN soul_world_bindings b USING(soulId,worldInstanceId)
+      WHERE r.worldInstanceId=? AND b.personaId=? AND r.state='RESIDENT' AND r.transferId IS NULL
+        AND t.toWorld=r.worldInstanceId AND t.targetId=b.personaId AND t.stage='DONE'
+        AND NOT EXISTS (SELECT 1 FROM soul_transfers x WHERE x.soulId=r.soulId AND x.stage!='DONE')`,h.id,id);
+    if (!arrival || !h.api.passage.growthAccess(arrival,false)) return [];
+    const origins=[];
+    const trips=all(`SELECT t.*,w.name,w.runGeneration FROM soul_transfers t JOIN world_registry w ON w.worldInstanceId=t.fromWorld
+      JOIN soul_world_bindings b ON b.worldInstanceId=t.fromWorld AND b.soulId=t.soulId AND b.personaId=t.sourceId
+      WHERE t.soulId=? AND t.stage='DONE' AND t.generation<=? AND t.fromWorld!=? ORDER BY t.generation DESC`,
+      arrival.soulId,arrival.generation,h.id);
+    const seen=new Set();
+    for (const r of trips) {
+      if (seen.has(r.fromWorld)) continue;
+      seen.add(r.fromWorld);
+      const source=handles.get(r.fromWorld);
+      let available=false;
+      if (source && !source.busy && running(source.row.mode)) {
+        try {available=source.api.passage.growthAccess(r,true);} catch { /* deny only this archive */ }
+      }
+      const ref=digest(['owner-growth',scope(h.id),h.row.runGeneration,id,arrival.soulId,arrival.transferId,
+        r.fromWorld,r.runGeneration,r.transferId,r.generation,available]);
+      origins.push({view:{ref,name:r.name,available},source,r,arrival});
+    }
+    return origins;
+  }
+  // Continuations contain neither body text nor candidate counts. Bound the
+  // in-memory cache and recheck the entire scope before using any position.
+  const positions=new Map();
+  function pastGrowth(h,b) {
+    requireThat(exact(b,['id','tab','before','version','ref','mode']) && typeof b.id==='string' && typeof b.ref==='string' &&
+      ['carried','archive'].includes(b.mode) && ['profile','relations','growth','memory'].includes(b.tab) &&
+      (b.before===0 || uuid(b.before)) && Number.isSafeInteger(b.version));
+    const current=h.api.passage;
+    requireThat(b.version===current.growthVersion(),'STALE_VERSION');
+    const entry=growthOrigins(h,b.id).find(x=>x.view.ref===b.ref);
+    requireThat(entry,'STALE_VERSION');
+    const {view,source,r,arrival}=entry,archive=b.mode==='archive';
+    requireThat(!archive || view.available,'PAUSED');
+    const port=archive?source.api.passage:current;
+    const key=digest([b.ref,b.mode,b.tab,b.version]);
+    const position=b.before && positions.get(b.before);
+    requireThat(!b.before || position?.key===key,'STALE_VERSION');
+    const body=port.pastGrowth({id:archive?r.sourceId:b.id,tab:b.tab,before:position?.offset??0,origin:r.fromWorld,independentOnly:!view.available,
+      departure:r.sourceTick,archive,excluded:archive && ['profile','relations'].includes(b.tab)?current.exclusions(arrival,r.fromWorld):[]});
+    if (body.more) {
+      const cursor=randomUUID();
+      if (positions.size>=256) positions.delete(positions.keys().next().value);
+      positions.set(cursor,{key,offset:body.next});body.next=cursor;
+    }
+    return {status:200,headers:{'cache-control':'no-store, private'},body};
+  }
   async function dispatch(req) {
     const {method,path,headers={},body:b,query={}}=req;
     try {
-      requireThat(!closing && authorized()===true && (!Object.keys(query).length || (method==='GET' && path==='/town/world/transfer/status' && exact(query,['transferId']) && uuid(query.transferId))) &&
+      requireThat(!closing && authorized()===true && (!Object.keys(query).length || (method==='GET' && path==='/town/world/transfer/status' &&
+        (Object.getPrototypeOf(query)===null || Object.getPrototypeOf(query)===Object.prototype) &&
+        Object.keys(query).length===1 && Object.hasOwn(query,'transferId') && uuid(query.transferId))) &&
         [undefined,'none','same-origin'].includes(headers['sec-fetch-site']),'FORBIDDEN');
       try {privateDir(folder);privateFile(file);} catch {throw Error('FORBIDDEN');}
       if (method==='POST') requireThat(/^application\/json(?:\s*;|$)/i.test(headers['content-type']),'FORBIDDEN');
@@ -355,6 +435,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       requireThat(h && !h.busy,'STALE_VERSION');
       if (headers['x-ema-world'] || method!=='GET') checkScope(h.row,{scope:headers['x-ema-scope'],runGeneration:Number(headers['x-ema-generation'])});
       requireThat(running(h.row.mode) || (method==='GET' && op==='state'),'PAUSED');
+      if (method==='POST' && op==='world/growth') return pastGrowth(h,b);
       if (method==='GET' && op==='world/transfer/preview') return reply(transfers.preview(h));
       if (method==='GET' && op==='world/transfer/status' && uuid(query.transferId)) return reply(transfers.status(query.transferId,id));
       if (method==='POST' && ['world/transfer','world/transfer/resume'].includes(op)) {
@@ -364,7 +445,13 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       const request=h.api.handle(req);h.requests.add(request);
       try {
         const response=await request;
-        if (response.status===200 && response.body?.recoveryScope) response.body.appBudget=appBudget();
+        if (response.status===200 && method==='POST' && op==='growth' && b.before===0) {
+          requireThat(!closing && !h.busy && handles.get(id)===h && authorized()===true &&
+            b.version===h.api.passage.growthVersion(),'STALE_VERSION');
+          const origins=growthOrigins(h,b.id);
+          if (origins.length) response.body.origins=origins.map(x=>x.view);
+        }
+        if (response.status===200 && response.body?.recoveryScope) response.body.appBudget=appBudget({history:false});
         if (response.status===200 && ['message','channel'].includes(op) && automatic)
           setImmediate(()=>{if (!closing && handles.get(id)===h && !h.busy && running(h.row.mode)) h.api.pulse(false);});
         return response;
@@ -450,8 +537,25 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       }
     }
 
-    transfers.recover();
+    if (handover) {
+      // No externally accessible handles or timers yet. A failed open must
+      // never leave only a prefix of the worlds at the new generation.
+      requireThat(['advance','resume'].includes(handover) && !issues.size && !ledgerIssue &&
+        rows().every(row=>row.lifecycle==='READY' && (row.mode==='archived' ||
+          handles.get(row.worldInstanceId)?.api.healthy()===true)) && authorized()===true &&
+        !get("SELECT 1 FROM soul_transfers WHERE stage!='DONE' LIMIT 1"),'HANDOVER_UNHEALTHY');
+      if (handover==='advance') store.tx(()=>{
+        requireThat(write("UPDATE world_registry SET runGeneration=runGeneration+1 WHERE mode!='archived'").changes===handles.size,
+          'HANDOVER_UNHEALTHY');
+      });
+      for (const h of handles.values()) h.row=lookup(h.id);
+    } else transfers.recover();
     ready=true;schedule();
-    return {handle,pulse,close};
+    // Local readiness only. This cannot impersonate a logged-in viewer or
+    // make any API request on behalf of a user.
+    const healthy=()=>ready && !closing && !issues.size && !ledgerIssue &&
+      rows().every(row=>row.lifecycle==='READY' && (row.mode==='archived' ||
+        handles.get(row.worldInstanceId)?.api.healthy()===true));
+    return {handle,pulse,close,healthy};
   } catch(e) {await close();throw e;}
 }

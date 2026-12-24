@@ -38,6 +38,167 @@
       <button class="primary" id="retry" autofocus><svg><use href="#i-sync"/></svg>重试</button>
     </div>
   </dialog>
+  <template id="world-guide-template">
+    <dialog class="world-guide" aria-labelledby="guide-title">
+      <div class="guide-head row">
+        <h2 id="guide-title">世界管理使用指南</h2>
+        <button type="button" class="outline" id="guide-close" autofocus>关闭指南</button>
+      </div>
+      <div class="guide-index">
+        <input id="guide-search" type="search" aria-label="搜索按钮或输入框" placeholder="搜按钮或输入框，如工位动作">
+        <div id="guide-topics" role="group" aria-label="指南目录"></div>
+        <select id="guide-select" aria-label="选择指南章节"></select>
+      </div>
+      <div class="guide-reader" tabindex="0" aria-label="教程正文" role="region">
+        <p id="guide-empty" hidden>没有找到相关章节。试试更短的词，如「配方」，或清空搜索框查看全部。</p>
+        <section data-topic="start">
+          <h3>第一次创建世界</h3>
+          <p class="guide-tip">想先体验一下？选一张现成的世界卡就可以开始。想自己画地图？翻到「自己设计世界」，跟着搭一座风帆岛。</p>
+          <ol>
+            <li>点<strong>选择预设世界卡</strong>，在喜欢的卡片下点<strong>预览世界</strong>。此时可以放心查看，点「返回预设选择」还能换一张。</li>
+            <li>点<strong>确认创建世界</strong>，得到一个还没有居民的新存档。每次创建都会多一个世界，即使选的是同一张卡。</li>
+            <li>点<strong>自己设计角色</strong>或<strong>选择角色卡</strong>添加第一位朋友。想先看看地图，点「稍后再建」，之后可以从「添加朋友」继续。</li>
+          </ol>
+          <h4>换个起点</h4>
+          <p>想改现成的地图，选「复制为草稿」。手里有分享文件，选「导入 .emaworld」。只有一句构想，试试「AI 草案」，生成可能收费。</p>
+          <p>在编辑页打开指南会直接讲当前步骤。也可以在搜索框输入界面上的词，查完点「关闭指南」或按 Esc，继续填写。</p>
+        </section>
+        <section data-topic="manage">
+          <h3>管理世界与朋友</h3>
+          <p>只有一个可进入的世界时，打开工坊会直接进入。点右上方的<strong>世界管理</strong>回到列表，也可以在角色设置点「世界管理与应用预算」。多个世界会分别列出模式、居民数、世界时间和短编号，用编号区分同名存档。</p>
+          <h4>想让这个世界怎么运行？</h4>
+          <p><strong>进入世界</strong>切换到所选档案。离开页面后，其他运行中的世界仍会继续生活。</p>
+          <p><strong>正常运行</strong>让时间和自主活动照常进行。<strong>节能</strong>降低自主唤醒频率，时间和已开始的活动照常推进，仍能聊天。</p>
+          <p><strong>暂停</strong>让时间停下，点「只读查看」可以看当时的世界。想继续，先「返回世界管理」，再选正常或节能。</p>
+          <p><strong>封存</strong>保留档案并关闭世界。要再进入，先点「解封为暂停」，再选运行模式。暂停或封存期间会停止该世界的外部收发。</p>
+          <h4>已有朋友怎么过来？</h4>
+          <p>先让两个世界都处于正常或节能模式。进入<strong>目标世界</strong>，在添加朋友时选「让已有朋友穿越」，选人和落点，核对原地活动及寄存物后确认。只在有合适人选时显示入口。穿越保留同一身份，原地的物品不会跟来。重复使用角色卡会新建另一位朋友。</p>
+          <p>穿越结果还没确认？先查看目标世界，在添加朋友处点<strong>穿越待恢复</strong>，再点「查询进度」。按提示选择「按原单重试」「继续交接」或重新选择落点。暂时没有落点就稍后再查，提示人工核对时请联系管理员。请勿重复发起穿越。</p>
+          <p>切换运行模式失败时可点「刷新列表」。若存档标为「待恢复」，请保留原档并核对备份，其他正常世界仍可进入。</p>
+        </section>
+        <section data-topic="budget">
+          <h3>应用设置 · 预算</h3>
+          <p>展开<strong>应用设置 · 预算</strong>，在「EMA 每日总上限（美元）」填金额，点「保存应用预算」。所有世界、朋友和 AI 草案合用这笔额度。填 0 会停止新增付费调用。未设上限时，已有授权的调用可能持续收费。</p>
+          <p>如果看到旧版确认框，先核对金额。只有同意旧版个人、用途和次数限制停止生效时，才勾选确认并保存。设置已变化时，先核对新金额再保存。</p>
+          <h4>为什么余额比预想的少？</h4>
+          <p>今日可用金额要扣掉今日已结算和暂时预留的费用。例如每日 20 美元，已结算 3 美元、预留 1 美元，还可用 16 美元。待核对金额可能随回执更新，往日未决单列，不占今日额度。</p>
+          <p>黄色表示剩余不超过上限的 10%。红色表示有调用受阻或账目需要检查。点「查看应用预算」看原因。账目不完整时请核对备份。每日按 UTC 零点重置，详情显示本地时间。换世界或修改金额都不会清账。</p>
+        </section>
+        <section data-topic="presets">
+          <h3>预设卡与复制草稿</h3>
+          <p>点<strong>选择预设世界卡</strong>。海边小镇适合体验原有生活，雨夜霓虹公寓适合尝试永夜照明和装配，浮空魔法庭院可以体验双星昼夜与调制。</p>
+          <p><strong>预览世界</strong>可以查看卡片介绍和版本。喜欢原样就确认创建。想改几处，先返回预设选择，再点<strong>复制为草稿</strong>进入进阶编辑。海边小镇使用专用规则，只能直接开档。</p>
+          <p>想沿用已建世界，回到列表点<strong>编辑初始模板副本</strong>。它从开档时的设计开始，后来的建筑、居民和聊天不会复制。原世界保持原样。已封存的档案先解封为暂停。</p>
+          <p class="guide-tip">想把已有世界的设计发给别人？打开初始模板副本，点「预览世界」，再下载分享包。无需再建一个世界。</p>
+        </section>
+        <section data-topic="basic">
+          <h3>自己设计世界</h3>
+          <p class="guide-tip">先做一张能走通的小地图。下面的「风帆岛」只需两个地点，配方、天气和观景都可以稍后再加。</p>
+          <ol>
+            <li><strong>世界名称</strong>填「风帆岛」。<strong>客观背景</strong>填「岛上有一座船坞，一条木桥通往海边的栈桥。」写世界里真实存在的事物，具体的路和物品还要在下面设置。</li>
+            <li><strong>昼夜</strong>先选普通昼夜。永昼一直有自然光，永夜需要准备灯。<strong>天气</strong>选晴朗或可降雨，后者让雨有机会出现。</li>
+            <li>第一个<strong>地点名称</strong>填「船坞」，<strong>所在区域</strong>填「海岸」，<strong>遮蔽</strong>选室内。点「添加地点」，填「栈桥」，也放在「海岸」，改为露天。相同的区域名会合并。</li>
+            <li>在栈桥下方的<strong>双向连接到</strong>勾选船坞。把<strong>出生点</strong>选为栈桥。每个地点都要能沿路走到出生点。「移除末尾地点」只删最后一处，删后记得重新选择受影响的位置。</li>
+            <li>点<strong>添加物品或设施</strong>，名称填「水壶」，种类选「饮水」，摆放地点选栈桥。再给船坞放床、灯或食物。每行摆一件，饮水和食物各一份。「仅定义，暂不摆放」会把它留在目录。「移除」删除这一行。</li>
+          </ol>
+          <p>点「预览世界」核对。还想加景物或制作方法？在表单顶部点<strong>进阶编辑</strong>，刚才填的内容会带过去。取消会退出草稿，想留副本请先预览并下载设计初态。</p>
+        </section>
+        <section data-topic="rhythm">
+          <h3>进阶 · 世界与节律</h3>
+          <p class="guide-tip">四个页签共用一份草稿。每组下拉框一次显示一项，选中后直接改。点「添加」新建一项，点「移除」删掉当前项。切页会保留输入。</p>
+          <p><strong>世界名称、客观背景、一句话介绍</strong>分别是标题、世界的基本事实和选填的简短介绍。背景最多 512 字。<strong>模板标识</strong>是设计的代号，建议保留自动值。<strong>版本号</strong>用三段数字，如 <code>1.0.0</code>。</p>
+          <p>点<strong>自定义主题</strong>可选主题色，主题样式标识可以沿用 <code>night</code>。分享贴图在预览时选。<strong>启用环境演变</strong>让环境规则运行，关闭后资源池也不再投放。</p>
+          <h4>做一个一小时的昼夜循环</h4>
+          <ol>
+            <li>昼夜选「自定义周期」。把<strong>一轮周期（秒）</strong>和第一个时段的<strong>结束秒数</strong>都设为 3600，开始秒数为 0。</li>
+            <li>点「添加时段」把当前段对半分。用下拉框切换时段，前段 0～1800，后段 1800～3600。相邻的结束和开始必须接上，不能留空或重叠。</li>
+            <li><strong>时段标识</strong>分别填 <code>day</code> 和 <code>night</code>。前段勾「有自然光」，后段取消。金条是明段，蓝条是暗段。<strong>睡眠系数</strong>从 0 到 1，越高睡觉时恢复越多，可分别试 0.5 和 1。</li>
+          </ol>
+          <h4>添加天气</h4>
+          <p><strong>天气名称</strong>填「海雾」，<strong>天气标识</strong>可用 <code>mist</code>。<strong>出现权重</strong>越大越常被选中，留空或 0 不投放。<strong>每小时湿度变化</strong>正数变湿，负数变干。勾「仅在遮蔽处」限制在室内。「露天受潮」可按湿度变化自动判断，或手动启用、关闭。</p>
+        </section>
+        <section data-topic="map">
+          <h3>进阶 · 地图与观景</h3>
+          <p class="guide-tip">区域像街区，地点是能走到的具体位置，景物是站在那里能看见的东西。想让朋友站在栈桥看风车，按下面的顺序设置。</p>
+          <ol>
+            <li><strong>区域</strong>里选海岸，填写区域名称和选填的区域介绍。区域标识可沿用默认值。在「允许相邻的区域」勾选海岸本身，才允许同区连路。跨区时也勾上对方区域。</li>
+            <li><strong>地点</strong>里选择船坞、栈桥，分别核对地点名称、地点标识和所在区域。气温可选寒冷、温和、炎热，留空默认温和。栈桥取消「有遮蔽（室内）」。</li>
+            <li>在栈桥的<strong>双向连路</strong>勾船坞，另一端会同步。区域相邻只表示允许连路，地点之间还得实际勾选。选好出生点，确保沿路能到每一处。</li>
+            <li>点<strong>添加景物</strong>，景物名称填「风车」，保留自动的景物标识。「可观景的区域」选海岸。勾「可持续观察」允许朋友花时间专门观察它。</li>
+            <li>回到地点下拉框，选栈桥，在<strong>此处可见的景物</strong>勾风车。只有露天地点能观景。若改了区域或遮蔽，记得取消已不适用的景物。</li>
+          </ol>
+          <p>想让朋友走到风车旁边？另建一个叫「风车下」的地点，再接一条路。仅添加景物不会增加目的地。</p>
+        </section>
+        <section data-topic="inventory">
+          <h3>进阶 · 目录与摆放</h3>
+          <p class="guide-tip">「定义」决定这是什么，「摆放」决定它在哪里。例如先定义一本《航海志》，再摆放两次，就能在船坞和栈桥各放一本。</p>
+          <h4>先点「添加定义」</h4>
+          <p>填<strong>名称</strong>，保留自动的<strong>定义标识</strong>。<strong>显眼程度</strong>从 1 到 4，数字小的物品观察时更靠前。<strong>材料标签</strong>告诉配方它能当什么用，如 <code>cloth</code>。多个标签用顿号或逗号隔开。</p>
+          <p><strong>种类</strong>选普通物品可做成品，选材料可做原料。勾「按份消耗材料」可以分次用。消耗品的「用途」可选饮水、食物或食材，「每件初始份数」决定能用多少份。更换种类会清掉原来专属的设置。</p>
+          <p><strong>书籍</strong>要填第 1 页，点「添加书页」续写，用下拉框选页再改或移除。每页 1～1024 字，不要留空白页。</p>
+          <h4>设施模板标识与工位动作怎么填？</h4>
+          <p>种类选「设施」。模板标识决定用途，工位动作填相应的英文代号，最多 8 个。装配台直接用默认的 <code>workbench</code> 和 <code>assemble</code> 即可。</p>
+          <ul>
+            <li>床填 <code>bed</code>，动作填 <code>lie_down、get_up</code>。座椅填 <code>seat</code>，动作填 <code>sit、stand</code>。</li>
+            <li>灯填 <code>lamp</code>，动作填 <code>switch_on、switch_off</code>。公告栏填 <code>bulletin</code>，清空动作，使用系统设施摆放。</li>
+            <li>储物箱 <code>storage</code>、容器 <code>vessel</code>、面板 <code>panel</code> 都要清空工位动作。</li>
+          </ul>
+          <h4>让物品出现在地图上</h4>
+          <p>点<strong>添加摆放</strong>，选物品或设施和摆放地点。摆放标识要唯一，「另取名称」只改这一件。「保护此实例」防止开档后在管理界面误删。编辑草稿时仍可移除，请先核对选中的是哪一件。容量控制设施能容纳的数量，灯可勾「初始点亮」。换模板后按提示清除不再适用的容量或灯光设置。</p>
+          <p><strong>添加系统设施</strong>要先定义灯或公告栏。选设施定义、填设施名称、选地点，可设常亮灯或全世界唯一的公告栏。改过模板时点「按新模板更新系统设施用途」。常亮灯只负责照明，制作还得另摆工位。</p>
+          <p><strong>另设独立食谱书</strong>可填写食谱书名、摆放位置和各页内容。它是给朋友读的书，真正的制作规则要到「配方与资源」配置。</p>
+        </section>
+        <section data-topic="rules">
+          <h3>进阶 · 配方与资源</h3>
+          <p class="guide-tip">试着做一张「缝制风帆」配方。先让岛上有装配台和帆布，再告诉世界怎样把帆布做成风帆。</p>
+          <ol>
+            <li>回「目录与摆放」，添加三项定义。装配台选设施，保留 <code>workbench</code> 和 <code>assemble</code>。帆布选材料，材料标签填 <code>cloth</code>。风帆选普通物品。把装配台和帆布分别摆在船坞。</li>
+            <li>回「配方与资源」，点<strong>添加配方</strong>。配方名称填「缝制风帆」，保留配方标识。在「可用工位模板」中取消默认勾选的床、灯等其他模板，只勾 <code>workbench</code>。把「工位动作」改为 <code>assemble</code>，要和装配台的动作一致。</li>
+            <li><strong>最少输入件数</strong>和<strong>最多输入件数</strong>都填 1，表示只用一件原料。允许范围是 1～5。必需材料标签填 <code>cloth</code>。风味标签选填，可给菜谱写 <code>sweet</code> 等特点。</li>
+            <li><strong>产物</strong>选风帆，产出数量或份数填 1。耗时（世界秒）填 45，表示做完要等 45 秒再取件。填 0 可即时完成。多条配方按顺序匹配。</li>
+          </ol>
+          <h4>标签组和资源池什么时候用？</h4>
+          <p><strong>添加标签组</strong>能让多种材料通用。原标签填 <code>cloth</code>、扩展标签填 <code>fabric</code>，帆布就也能满足要求 <code>fabric</code> 的配方。仅扩展一层，每个原标签只填一次。</p>
+          <p><strong>添加资源</strong>让世界有机会补充物品。投放物品选帆布，投放权重填 2，地面库存上限填 3。权重越高越容易被选中，不能保证按时出现。只可投放普通物品、材料和消耗品。</p>
+          <p>打开「限定投放地点」后在「投放地点」勾选船坞。关闭则可投放到所有公共地点。上限为 0、限定后未勾地点或关闭环境演变都会停止投放。</p>
+          <p>按钮点不动？先定义可携带的物品。配方还需要有动作的工位。制作前再检查工位是否已经摆放、材料是否有来源。</p>
+        </section>
+        <section data-topic="preview">
+          <h3>预览、排错与确认</h3>
+          <p>直接预览预设卡时只显示介绍和版本。想换卡点「返回预设选择」。自己设计时，点<strong>预览世界</strong>检查填写结果。基础编辑按表单提示修改，进阶编辑可点「定位到…」跳到出错的条目。改好后再次预览。</p>
+          <ul>
+            <li><strong>标识重复或无效</strong>　名称可以写中文，标识是用来区分条目的代号。用英文字母、数字或下划线开头，中间还可用点或短横线，如 <code>dock_2</code>。同组不要重名。</li>
+            <li><strong>引用已失效</strong>　删掉或更换了别处用到的条目。重新选出生点、地点、工位或产物，取消失效的勾选。</li>
+            <li><strong>无法到达</strong>　从出生点沿路检查，先核对区域允许相邻，再核对地点双向连路。</li>
+            <li><strong>时段不连续</strong>　第一段从 0 开始，后一段接前一段的结束秒数，最后一段结束于周期总秒数。</li>
+          </ul>
+          <h4>最后核对一次</h4>
+          <p>看可达地图、昼夜、系统设施和初始摆放。展开「模板、工位动作与材料标签」和书页审阅，再看「资源来源与诊断」。缺水时可添饮水，永夜看不清时可摆一盏初始点亮的灯。</p>
+          <p>需要改动点<strong>返回修改</strong>。若有必须确认的风险，读完后决定是否勾选。只有点<strong>确认创建世界</strong>才会建档。点「取消」会退出本次设计，刷新页面也可能丢失草稿。想留到下次，请先下载设计初态。</p>
+        </section>
+        <section data-topic="share">
+          <h3>导入、下载与分享</h3>
+          <p>在手动设计、复制、导入或生成草案后的预览页找到<strong>分享设计 · .emaworld</strong>。可以只下载，不创建世界。</p>
+          <p><strong>下载规则模板</strong>适合请别人重新布置。保留地图、环境、物品目录和书页、系统设施、配方与资源池。导入后记得重新摆放普通物品和工位。</p>
+          <p><strong>下载设计初态</strong>适合下次接着编辑。它还保存开局摆放、独立食谱书和相应的保护设置。两种文件都不含居民、聊天或开档后的变化。分享前请检查背景、名称、书页和贴图里有没有私人内容。</p>
+          <p><strong>可选主题贴图</strong>要先开「自定义主题」。预览时选不超过 1024 × 1024、2 MiB 的静态 PNG，使用非交错 8 位 RGB 或 RGBA。点「移除贴图」可取消。图片只随分享包保存，建档保留主题设置。</p>
+          <p>回世界列表点<strong>导入 .emaworld</strong>，选择分享包，进入进阶编辑。压缩前后都不能超过 16 MiB。若读取失败请核对文件和引用。加密备份 <code>.ema</code> 需通过恢复流程处理，不能在这里导入。</p>
+        </section>
+        <section data-topic="idea">
+          <h3>AI 草案</h3>
+          <p>点<strong>AI 草案</strong>，在「世界构想」写 1～500 字。说清想去哪、有哪些地点、希望在那里做什么，避免写入私人信息。</p>
+          <p class="guide-tip">试着写「一座多雾的小岛。船坞和栈桥相连，站在栈桥能看到风车。船坞里有装配台，可以用帆布缝制风帆。」</p>
+          <p>点<strong>确认生成草案</strong>会使用项目中首个兼容模型，每次确认最多调用一次，可能产生费用，计入应用总预算。离开页面不会撤回已发出的请求。</p>
+          <p>生成后会进入进阶编辑，先核对地图、摆放和配方，再预览并确认创建。生成失败不会自动重试。超时先查预算。也可点「继续手动设计」从空白开始，或「取消」返回列表。</p>
+        </section>
+      </div>
+      <div class="guide-pager row">
+        <button type="button" id="guide-prev" class="outline">上一章</button>
+        <small role="status" id="guide-count"></small>
+        <button type="button" id="guide-next" class="outline">下一章</button>
+      </div>
+    </dialog>
+  </template>
   <template id="world-idea-panel">
     <section class="panel inset stack world-idea">
       <h2>AI 草案</h2>
@@ -243,6 +404,7 @@
               <article id="growth-panel" class="panel inset stack" hidden>
                 <div class="row"><h2><i class="glyph sun" aria-hidden="true"></i>成长与记忆</h2><button id="refresh-growth" class="outline"><svg><use href="#i-sync"/></svg>刷新</button></div>
                 <small>这里只展示能回查的共同经历，以及朋友主动分享的记录。待办与约定由本人更新，私人笔记和内心独白不会显示。</small>
+                <section id="growth-scope" aria-label="记录来源" hidden></section>
                 <div id="growth-edit-banner" class="growth-edit-banner" role="status" hidden></div>
                 <div id="growth-tabs" role="group" aria-label="成长分类"></div>
                 <div id="growth-cognitions" class="stack" hidden></div>

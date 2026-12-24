@@ -285,6 +285,27 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
     WHERE m.sender=$id AND i.permissionVersion=$pv AND i.runtimeGeneration=$rg AND i.seenAt IS NOT NULL
       AND i.status='completed' AND t.state='completed' AND (m.room='public' OR EXISTS(
         SELECT 1 FROM town_sessions h WHERE h.id=m.room AND h.persona=$id))`;
+  // sendChat may omit replyTo. Only show the confirmed interaction, never
+  // infer a quotation, publish the private text or issue an edit handle.
+  const nativeExchanges=`SELECT m.at,3 rank,m.seq ord,
+      CASE WHEN m.room='public' THEN '公开聊天室交流' ELSE '私聊交流' END title,
+      '读过主人的来信，并在同一会话中发了消息。' text,'已读与发送回执 · 只读' source,NULL progress,NULL dueAt,
+      CASE WHEN m.room!='public' THEN m.room END room,m.seq,NULL tags,
+      NULL rawKind,NULL rawId,NULL noteKind,NULL cogKind,NULL cogSubject,NULL cogValue,NULL userText,NULL replyText
+    FROM town_messages m JOIN town_tools u ON u.receipt=m.receipt
+    JOIN native_calls k ON k.turnId=u.turnId AND k.callId=u.callId AND k.receiptId=m.receipt AND k.state='returned'
+    JOIN town_inputs i ON i.turnId=u.turnId AND i.persona=m.sender
+    JOIN town_messages x ON x.seq=i.seq AND x.room=m.room AND x.sender IS NULL
+    JOIN town_readings rd ON rd.seq=x.seq AND rd.turnId=i.turnId AND rd.at/1000<=m.at
+    JOIN turns t ON t.turnId=i.turnId AND t.personaId=m.sender
+    JOIN stimuli s ON s.wakeId=t.wakeId AND s.personaId=m.sender AND s.permissionVersion=i.permissionVersion
+      AND s.runtimeGeneration=i.runtimeGeneration
+    WHERE m.sender=$id AND i.permissionVersion=$pv AND i.runtimeGeneration=$rg AND i.seenAt IS NOT NULL
+      AND i.status='completed' AND t.state='completed' AND (m.room='public' OR EXISTS(
+        SELECT 1 FROM town_sessions h WHERE h.id=m.room AND h.persona=$id))
+      AND m.seq>x.seq AND (m.replyTo IS NULL OR m.replyTo=x.seq) AND json_extract(u.result,'$.status')='sent'
+      AND json_extract(u.result,'$.seq')=m.seq AND json_extract(u.result,'$.room')=m.room AND json_extract(u.result,'$.at')=m.at`;
+  const interactions=hasTable('town_readings')?[exchanges,nativeExchanges]:[exchanges];
   const moments=`SELECT m.at,2 rank,m.seq ord,'发布朋友圈动态' title,d.body text,
       '本人发布 · 朋友圈 #' || m.seq source,NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags,
       'moment' rawKind,CAST(m.seq AS TEXT) rawId,NULL noteKind,NULL cogKind,NULL cogSubject,NULL cogValue,NULL userText,NULL replyText
@@ -302,7 +323,7 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
   // reply says nothing about the author's personality or the other party.
   const earliest=scope=>`SELECT at,rank,ord,'最早可回查的' || title title,text,source,progress,dueAt,room,seq,NULL tags,
       rawKind,rawId,noteKind,cogKind,cogSubject,cogValue,userText,replyText
-    FROM (${exchanges} AND m.room${scope==='public'?'=':'!='}'public' ORDER BY m.seq LIMIT 1)`;
+    FROM (${interactions.map(sql=>`${sql} AND m.room${scope==='public'?'=':'!='}'public'`).join(' UNION ALL ')} ORDER BY ord LIMIT 1)`;
   const profileCognitions=`SELECT CAST(updatedAt/1000 AS INTEGER) at,2 rank,rowid ord,
       CASE kind
         WHEN 'self_alias' THEN '本人稳定认知 · 自我称呼'
@@ -330,21 +351,12 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
       'summary' rawKind,summaryId rawId,NULL noteKind,NULL cogKind,NULL cogSubject,NULL cogValue,NULL userText,NULL replyText
     FROM cognition_summaries
     WHERE personaId=$id AND permissionVersion=$pv AND session IN ('', $pubKey)`;
-  const sources={memory:[exchanges,moments],relations:[exchanges,sessions],growth:[moments,earliest('private'),earliest('public')]};
+  const sources={memory:[...interactions,moments],relations:[...interactions,sessions],growth:[moments,earliest('private'),earliest('public')]};
 
   const makeEditRef=(nonce,personaId,targetKind,rawId)=>digest([nonce,personaId,targetKind,String(rawId)]);
 
   function groupedCognitionsFor(personaId, editSession) {
-    const grouped = {
-      aliases: [],
-      preferences: [],
-      traits: [],
-      boundaries: [],
-      relationships: [],
-      wishes: [],
-      facts: [],
-    };
-    if (!hasTable('persona_cognitions')) return grouped;
+    if (!hasTable('persona_cognitions')) return groupCognitions([]);
     const nonce = typeof editSession?.nonce === 'string' && editSession.nonce ? editSession.nonce : null;
     const cols = new Set(all(`PRAGMA table_info('persona_cognitions')`).map(r => r.name));
     const hasSalience = cols.has('salience');
@@ -357,6 +369,18 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
           FROM persona_cognitions
           WHERE personaId = ? AND status = 'active'
           ORDER BY updatedAt DESC, rowid DESC`, personaId);
+    return groupCognitions(rows,nonce,personaId);
+  }
+  function groupCognitions(rows,nonce,personaId) {
+    const grouped = {
+      aliases: [],
+      preferences: [],
+      traits: [],
+      boundaries: [],
+      relationships: [],
+      wishes: [],
+      facts: [],
+    };
     for (const r of rows) {
       if (typeof r.subject !== 'string' || typeof r.value !== 'string') continue;
       if (containsToolProtocol(r.subject) || containsToolProtocol(r.value)) continue;
@@ -365,7 +389,7 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
         kind: r.kind,
         subject: r.subject,
         value: r.value,
-        salience: hasSalience && typeof r.salience === 'number' ? r.salience : defaultSalience,
+        salience: typeof r.salience === 'number' ? r.salience : defaultSalience,
         visibility: r.visibility === 'public' ? 'public' : 'personal',
         updatedAt: r.updatedAt,
       };
@@ -389,6 +413,64 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
       else if (r.kind === 'fact') grouped.facts.push(item);
     }
     return grouped;
+  }
+
+  // I11 reads a single time domain per request. No editing nonce, local
+  // references, raw event descriptions or model-facing recall handles.
+  function pastPage(tab,rows,next,archive) {
+    const page={items:[],more:next!==null,next:next??0};
+    if (tab==='profile') page.groupedCognitions=groupCognitions(rows);
+    else for (const row of rows) {
+      let {at,title,text}=row;
+      if (tab==='relations') {
+        at=Math.floor(row.updatedAt/1000);title='本人关系认知';
+        text=row.subject ? `${row.subject}：${row.value}` : row.value;
+      } else if (tab==='growth') {
+        at=Math.floor(row.createdAt/1000);title='入睡记忆整理摘要';
+        const tags=row.semanticTags;
+        text=row.summaryText+(Array.isArray(tags) && tags.length ? `\n标签：${tags.join('、')}` : '');
+      }
+      if (typeof text!=='string' || containsToolProtocol(text) || containsToolProtocol(title)) continue;
+      page.items.push({at,title,text,source:archive?'原世界档案 · 只读':'随身记录 · 只读'});
+    }
+    return page;
+  }
+  function pastGrowth({id,tab,before,origin,departure,archive,excluded,independentOnly}) {
+    requireThat(db.isTransaction && active(),'FORBIDDEN');
+    const person=author(id);
+    requireThat(person && isResident(db,id)===!archive,'STALE_VERSION');
+    const {pv,rg}=person;
+    if (!archive) {
+      // Only the confirmed management action is shared with the owner.
+      // Personal history (including the traveller's impressions) stays private.
+      if (tab==='memory') return pastPage(tab,before?[]:[{at:departure,title:'离开原世界',text:'穿越已完成。'}],null,false);
+      const {rows,nextBefore}=defaultCognition.growthProjection({personaId:id,permissionVersion:pv,origin,tab,before,limit:pageSize,independentOnly});
+      return pastPage(tab,rows,nextBefore,false);
+    }
+    // Same source-world audience as the local page. The departure retired
+    // exactly one runtime generation. Never reopen a foreign notebook here.
+    const params={id,before,limit:pageSize+1};
+    let sql;
+    if (tab==='memory') {
+      Object.assign(params,{pv,rg:rg-1});
+      sql=`SELECT at,title,CASE WHEN rank=3 THEN '读过主人的来信，并在同一会话中发了消息。' ELSE text END text
+        FROM (${sources.memory.join(' UNION ALL ')}) ORDER BY at DESC,rank DESC,ord DESC`;
+    } else if (tab==='growth') {
+      Object.assign(params,{pv,pubKey:publicMemoryKey(pv),world:worldInstanceId});
+      sql=`SELECT createdAt,summaryText,semanticTags FROM cognition_summaries WHERE worldInstanceId=$world
+        AND personaId=$id AND permissionVersion=$pv AND session IN ('', $pubKey) ORDER BY createdAt DESC,rowid DESC`;
+    } else {
+      // A correction or withdrawal made after leaving wins over the older
+      // active row, including across intermediate residences.
+      params.excluded=JSON.stringify(excluded);
+      sql=`SELECT kind,subject,value,salience,visibility,updatedAt FROM persona_cognitions
+        WHERE personaId=$id AND status='active' AND cognitionId NOT IN (SELECT value FROM json_each($excluded))
+        ${tab==='relations'?"AND kind IN ('relation_fact','relationship_note')":''}
+        ORDER BY coalesce(salience,0.8) DESC,updatedAt DESC,rowid DESC`;
+    }
+    const rows=all(`${sql} LIMIT $limit OFFSET $before`,params);
+    if (tab==='growth') for (const r of rows) r.semanticTags=JSON.parse(r.semanticTags);
+    return pastPage(tab,rows.slice(0,pageSize),rows.length>pageSize?before+pageSize:null,true);
   }
 
   function growth({id,tab,before,editSession}) {
@@ -662,5 +744,5 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
     return hits;
   }
 
-  return {execute,growth,searchNotes,edit,permitsSoul,soulSnapshot,stageSoul,carried};
+  return {execute,growth,pastGrowth,searchNotes,edit,permitsSoul,soulSnapshot,stageSoul,carried};
 }

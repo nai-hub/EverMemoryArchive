@@ -11,7 +11,7 @@ const writers={
   'town-upgrade':'town_feature_upgrades',
   cognition:'cognition_soul cognition_soul_grants cognition_soul_stages cognition_successors cognition_continuity life_habit_controls cognition_history cognition_memory_meta cognition_sleep_jobs cognition_summaries cognition_fts cognition_fts_config cognition_fts_content cognition_fts_data cognition_fts_docsize cognition_fts_idx intent_scope intent_continuations intentions memory_associations persona_cognitions relationship_evidence',
   core:'native_calls social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
-  delivery:'delivery_claim delivery_filter experiences fact_scope facts inbox outbox',
+  delivery:'delivery_claim delivery_continuity delivery_filter experiences fact_scope facts inbox outbox',
   'soul-transfer':'soul_transfers town_passages',
   'soul-provenance':'soul_turn_inputs',
   'world-pack-ai':'world_draft_tasks',

@@ -1,3 +1,4 @@
+import { publicationOrder } from './material.mjs';
 import { isResident } from './residents.mjs';
 import {customPack, bindWorldPack} from './world-pack-context.mjs';
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
@@ -1077,7 +1078,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
           return { kind: 'sight', name: sight.name, focusable: sight.focusable, sound: sight.sound, ...(sight.via && { via: sight.via }) };
         }
-        const place = ref === s.here.destinationRef ? s : exit(ref);
+        const place = ref === s.here.destinationRef ? s.here : exit(ref);
         if (place) {
           if (hasBrowseArgs) return { rejected: 'INVALID_ARGUMENT' };
           return { kind:'place', name:place.name };
@@ -1241,12 +1242,14 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           response.evidenceIds.push(...exit.evidenceIds);
         }
       }
+      const streamId = digest(type === 'object.changed' ? [worldInstanceId, type] : [worldInstanceId, type, objectRef]);
       event = { eventId, receiptId, worldInstanceId, personaId, turnId, rootEventId, type,
         sessionId: c.sessionId, bindingVersion: c.bindingVersion,
         occurredAt: clock(), visible: effect.visible, permissionVersion: c.permissionVersion,
-        streamId: type==='object.changed'?digest([worldInstanceId,type]):digest([worldInstanceId, type, objectRef]),
-        seq: type==='object.changed'?db.prepare('SELECT coalesce(max(seq),0)+1 n FROM world_effects WHERE stream_id=?')
-          .get(digest([worldInstanceId,type])).n:afterRevision-1,
+        streamId,
+        ...(type === 'object.changed'
+          ? db.prepare('SELECT coalesce(max(seq),0)+1 seq FROM world_effects WHERE stream_id=?').get(streamId)
+          : publicationOrder(db, streamId, beforeRevision)),
         revision: afterRevision, visibilityRef: 'self', evidenceId, schemaVersion: 1 };
     }
     if(db.prepare('INSERT INTO world_calls VALUES(?,?,?,?,?,?)')

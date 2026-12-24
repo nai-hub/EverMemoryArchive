@@ -7,7 +7,7 @@ export default {
     Workbench:{
       create({use,effect}) {
         const lifetime = new AbortController();
-        const app = import(new URL('lib-v0610/service.mjs',source).href)
+        const app = import(new URL('lib-v0613/service.mjs',source).href)
           .then(module=>module.service(use.host,{signal:lifetime.signal})).catch(()=>null);
         effect(()=>{
           lifetime.abort();

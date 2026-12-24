@@ -157,12 +157,16 @@ test('R16 I04 · late timeout exceptions and meters update only the original UTC
   };
   const [x,y]=await Promise.all([slow(a),slow(b)]);
   assert.equal(budget.view().pending,0.006344);
+  assert.equal(budget.view().priorPending,undefined);
   clock.ms=day+10;assert.equal(budget.view().pending,0);
+  assert.deepEqual(budget.view().priorPending,{count:2,amount:0.006344});
+  assert.equal(budget.view({history:false}).priorPending,undefined);
   y.wait.reject(Object.assign(Error('bad meter'),{code:'PENGUIN_METER'}));
   x.wait.resolve(reply);await new Promise(resolve=>setImmediate(resolve));
   assert.equal(attempt(host,x.id).actual,120);assert.equal(attempt(host,x.id).bucket,0);
   assert.equal(x.g.valid({...x.c,attemptId:x.id}),false);
   assert.equal(attempt(host,y.id).worst,1002048);
+  assert.deepEqual(budget.view().priorPending,{count:1,amount:1.002048});
   assert.equal(attempt(host,y.id).state,'unknown');assert.equal(y.g.stats().quarantined,1);
   clock.ms=500;assert.equal(budget.view().spent,0);assert.equal(budget.view().resetAt,2*day);
 });
@@ -215,6 +219,8 @@ test('R16 I04 · legacy high water survives an empty UTC day, host rollback and 
   const gate=s=>createGate({...s,...opts,appGate:next.forWorld(s.worldInstanceId,()=> 'alice',()=>true)});
   assert.equal(next.view().resetAt,2*day);
   assert.equal(next.view().pending,0);
+  assert.equal(next.view().remaining,0.001042);
+  assert.deepEqual(next.view().priorPending,{count:1,amount:hold.worst/1e6});
   const b=open('b');
   assert.equal((await gate(b).run(lease('b'),q,never)).reason,'shared-budget');
   assert.equal(last(b.db).state,'released');

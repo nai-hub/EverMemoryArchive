@@ -1,3 +1,4 @@
+import {attentionCount} from './town-maintenance.mjs';
 import {passagePort} from './soul-transfer.mjs';
 import {isResident,residentSQL} from './residents.mjs';
 import * as packProtocol from './world-pack.mjs';
@@ -271,7 +272,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
         }
       }});
       growth=townGrowth({db,now,active,worldInstanceId,soulAccess:universe?.soulAccess,changed:()=>bumpVersion(),cognition:core.cognition,editExchange:room.editExchange,editMoment:room.editMoment,renameIdentity:identity.renameIdentity});
-      if (universe) passage=passagePort({db,tx,tick,identity,core,channels,room,geography,growth,presence,
+      if (universe) passage=passagePort({db,tx,tick,identity,core,channels,room,geography,growth,presence,active,growthVersion:()=>growthVersion(),
         version:()=>version(),bumpVersion:()=>bumpVersion()});
       if (!one('SELECT 1 FROM world_seed')) {
         requireThat(!one('SELECT 1 FROM people') && !one('SELECT 1 FROM town_commands'),'NEEDS_ATTENTION');
@@ -319,6 +320,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       +coalesce((SELECT max(seq) FROM town_moments),0) n`).n;
     if (hasTable('persona_cognitions')) n+=one(`SELECT count(*) n FROM persona_cognitions WHERE status='active'`).n;
     if (hasTable('cognition_summaries')) n+=one(`SELECT count(*) n FROM cognition_summaries`).n;
+    n+=universe?.growthRevision?.()??0;
     return n;
   };
   const member=()=>viewer==='owner'||viewer==='member';
@@ -327,19 +329,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     const base={version:version(),fault,available:available(),unknown:core.stats().unknown,
       world:emptyWorld(time),messages:[],people:[],moments:[],more:false};
     if (viewer==='owner' || viewer==='ops') {
-      base.attention=one(`SELECT (SELECT count(*) FROM native_calls WHERE state='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM world_agent_calls WHERE state='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM cleanup_failures WHERE state='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM joint_activities WHERE stage='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM environment_advance WHERE state='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM social_expiry_failures WHERE state='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM world_expiry_failures WHERE state='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM mat_activities WHERE status='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM mat_body_dimension_registry WHERE status='needs_attention')+
-        (SELECT count(*) FROM world_entities e LEFT JOIN entity_origins b ON b.entityId=e.id WHERE e.rule<>1 OR (b.entityId IS NOT NULL AND b.rule<>1))+
-        (SELECT count(*) FROM due_dispatch WHERE state='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM reconsider WHERE outcome='NEEDS_ATTENTION')+
-        (SELECT count(*) FROM outbox WHERE state='NEEDS_ATTENTION') n`).n;
+      base.attention=attentionCount(db);
     }
     if (viewer==='ops') return {tick:time,fault,attention:base.attention,unknown:base.unknown,available:base.available};
     if (!member()) return {tick:time};
@@ -800,7 +790,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     });
   }
   return {handle,close,pulse,...(universe && {
-    passage,initialDesign:()=>worldPackOf(db),databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
+    healthy:()=>active() && !fault,passage,initialDesign:()=>worldPackOf(db),databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
     residents:()=>one(`SELECT count(*) n FROM town_presence WHERE ${residentSQL(db,'personaId')}`).n,
     physical:()=>core.advance(worldClock()),
   }),...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && (!universe || universe.running()) && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};
