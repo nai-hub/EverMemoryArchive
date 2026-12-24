@@ -7,7 +7,7 @@
       "path": "docs/design/设计哲学与架构原则.md",
       "status": "canonical",
       "owner": "ema_leader",
-      "purpose": "正式版唯一产品设计与架构基准"
+      "purpose": "正式版唯一产品设计与架构基准，1.4 明确灵魂身份与个人记忆连续性、世界事实边界和工坊倒序"
     },
     {
       "path": "docs/design/文档体系的成套性原则.md",
@@ -55,7 +55,7 @@
       "path": "docs/design/architecture/06-记忆与成长系统.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "L1 · 经历检索、梦境、遗忘与可修正偏好"
+      "purpose": "L1 · 按灵魂归属的连续历史、语义分类、检索、修订、强化、遗忘与睡眠整理"
     },
     {
       "path": "docs/design/architecture/07-意愿与自主生活系统.md",
@@ -103,7 +103,7 @@
       "path": "docs/design/architecture/14-工坊与世界可视化系统.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "L1 · 授权视图、诊断与未来 Godot 边界"
+      "purpose": "L1 · 授权视图、角色成长时间倒序、分页与阅读位置、诊断和未来 Godot 边界"
     },
     {
       "path": "docs/design/contracts/世界事件与行动回执契约.md",
@@ -475,13 +475,13 @@
       "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十六阶段多元世界开发计划（0.6.10），16-M1 世界包内核、16-M2 从零设计或选卡创建世界与角色、单世界与多世界管理及应用总预算、16-M3 唯一灵魂与穿越、16-M4 官方异世界与重逢、16-M5 进阶创世与分享，含 R16-01~12 验收准则"
+      "purpose": "第十六阶段多元世界开发计划，16-M1 世界包内核、16-M2 自主创建与管理、16-M3 唯一灵魂与穿越、16-M4 官方异世界、16-M5 进阶创世与分享、16-M6 统一角色记忆与成长时间线，R16-01~19"
     },
     {
       "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十六阶段多元世界开发指南（0.6.10），WorldPack v1、空列表启动与旧档承接、世界和角色分步自主设计或选卡、单档与多档运行、应用唯一预算与统一门禁、角色居住权与往返、官方预设、进阶创世、.emaworld、受控 AI 草案与恢复验收"
+      "purpose": "第十六阶段多元世界开发指南，WorldPack v1、应用预算、居住权与往返、官方预设、创世与分享、受管热更新，16-M6 个人域归属与投递、旧档迁移、时间倒序分页及恢复验证"
     },
     {
       "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发计划.md",
