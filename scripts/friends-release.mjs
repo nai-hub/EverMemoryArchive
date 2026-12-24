@@ -136,7 +136,7 @@ function candidate(sdk,bundle) {
   const pkg=JSON.parse(files['package.json']);
   check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.23.2' &&
     [...cards,...presets.map(path=>`lib-v069/${path}`),
-      ...['life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes'].map(k=>`lib-v069/engine/${k}.mjs`),
+      ...['life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai'].map(k=>`lib-v069/engine/${k}.mjs`),
       ...['budget','growth','admin','connections','upgrade'].map(k=>`lib-v069/engine/town-${k}.mjs`),'index.ts','lib-v069/service.mjs','lib-v069/local.mjs','lib-v069/engine/town-maintenance.mjs','lib-v069/engine/town-archive.mjs',
       'lib-v069/engine/town.mjs','lib-v069/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
     'Incompatible workbench package');

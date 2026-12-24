@@ -40,6 +40,14 @@ try {
   const initial=await worlds();
   assert.deepEqual(initial.worlds,[]);
   assert.deepEqual(initial.presets.map(p=>p.id),['preset.seaside','preset.cyber_loft','preset.arcane_courtyard']);
+  const preset=initial.presets[1];
+  const copy=await send('world/template',{presetId:preset.id,version:preset.version});
+  assert.equal(copy.status,200);
+  const shared=await send('world/export',{mode:'initial',worldPack:copy.body.worldPack});
+  assert.equal(shared.status,200);
+  const imported=await send('world/import',{archive:shared.body.archive});
+  assert.deepEqual(imported.body.worldPack,copy.body.worldPack);
+  assert.deepEqual((await worlds()).worlds,[]);
   assert.equal(existsSync(join(folder,'town.sqlite')),false);
   assert.equal((await send('world/create',{requestId:randomUUID(),presetId:initial.presets[0].id,version:initial.presets[0].version})).status,200);
   const [instance]=(await worlds()).worlds;

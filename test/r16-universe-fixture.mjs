@@ -12,7 +12,8 @@ import {card,world,sdk,create} from './ab-fixture.mjs';
 export async function universeFixture(t,options={},start=Date.UTC(2026,1,1)) {
   const tmp=mkdtempDisposableSync(join(tmpdir(),'ema-passage-')),folder=tmp.path;
   let api,time=start,calls=0;
-  const config={folder,projectId:'test',automatic:false,clock:()=>time,options:{world,card,sdk,generate:async()=>{calls++;throw Error('unexpected');},...options}};
+  const {draftRoute,...townOptions}=options;
+  const config={folder,draftRoute,projectId:'test',automatic:false,clock:()=>time,options:{world,card,sdk,generate:async()=>{calls++;throw Error('unexpected');},...townOptions}};
   const boot=async()=>{api=await openUniverse(config);};
   const close=()=>api.close();
   t.after(async()=>{await close();tmp.remove();});
@@ -23,10 +24,11 @@ export async function universeFixture(t,options={},start=Date.UTC(2026,1,1)) {
     try {const db=new DatabaseSync(path(w));try {db.exec(sql);} finally {db.close();}}finally {child?.();release();}
     await boot();
   }
+  const previews=new Set(['growth','world/template','world/import','world/export','world-pack/validate']);
   async function req(op,w,body,status=200,query) {
     const headers={'content-type':'application/json'};
     if (w) Object.assign(headers,{'x-ema-world':w.worldInstanceId,'x-ema-scope':w.scope,'x-ema-generation':String(w.runGeneration)});
-    const r=await api.handle({method:body?'POST':'GET',path:'/town/'+op,headers,body:body && (op==='growth'?body:{requestId:randomUUID(),...body}),query});
+    const r=await api.handle({method:body?'POST':'GET',path:'/town/'+op,headers,body:body && (previews.has(op)?body:{requestId:randomUUID(),...body}),query});
     assert.equal(r.status,status,`${op}: ${r.body.error}`);return r.body;
   }
   const list=async()=> (await req('worlds')).worlds;

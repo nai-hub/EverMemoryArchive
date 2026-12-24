@@ -1,4 +1,5 @@
 // Offline S-DET. The preview owns the temporary archive and synthetic Penguin responses.
+import {orbitPack} from '../test/r16-orbit-fixture.mjs';
 import {preview,sourcePreview} from './preview-friends.mjs';
 import assert from 'node:assert/strict';
 import {existsSync, mkdtempSync, readFileSync} from 'node:fs';
@@ -16,6 +17,8 @@ const browser = await chromium.launch({
 });
 try {
   for (const width of [1366,390]) {
+    await creatorFlow(width);
+    if (process.env.EMA_M5_ONLY==='1') continue;
     await worldLibraryFlow(width);
     if (process.env.EMA_M2_ONLY==='1') continue;
     await sceneReceipt(width);
@@ -3439,4 +3442,109 @@ async function worldLibraryFlow(width) {
     console.error(errors,(await page.locator('body').innerText()).slice(0,400));
     throw e;
   } finally { await page.close(); await app.close(); }
+}
+
+// Exercise the creator with actual owner APIs and downloads. Only the model
+// response is synthetic. A separate installation has no model route at all.
+async function creatorFlow(width) {
+  const calls=[];
+  for (const enabled of [false,true]) {
+    const app=await preview({town:true,multiworld:true,draft:enabled?input=>{calls.push(input);return orbitPack();}:undefined});
+    const page=await browser.newPage({viewport:{width,height:850},locale:'zh-CN',hasTouch:width<500,serviceWorkers:'block'});
+    page.setDefaultTimeout(8000);
+    const errors=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    const click=name=>page.getByRole('button',{name,exact:true}).click();
+    const worlds=async()=> (await (await page.request.get(app.origin+'/api/town/worlds')).json()).worlds;
+    const fill=(id,text)=>page.fill('#'+id,text);
+    const select=(id,value)=>page.selectOption('#'+id,value);
+    const layout=async()=>assert.deepEqual(await page.evaluate(()=>[document.documentElement,...document.querySelectorAll('.world-library, .world-editor, .creator-group, .world-preview, .world-library button')]
+      .filter(el=>el.clientWidth && el.scrollWidth>el.clientWidth+1).map(el=>[el.className,el.scrollWidth,el.clientWidth])),[]);
+    try {
+      await page.goto(app.origin);
+      await click('AI 草案');
+      await fill('world-idea','带观测台的环形空间站');await click('确认生成草案');
+      if (!enabled) {
+        await page.getByText(/未自动重试/).waitFor();
+        await click('继续手动设计');await page.waitForSelector('#world-name');
+        assert.deepEqual(await worlds(),[]);assert.deepEqual(errors,[]);continue;
+      }
+      await page.waitForSelector('.world-advanced');
+      assert.equal(await page.inputValue('#world-name'),'轨道站');
+      assert.equal(calls.length,1);assert.deepEqual(calls[0].tools,[]);
+      await click('取消');await click('选择预设世界卡');
+      await page.locator('article').filter({hasText:'浮空魔法庭院'}).getByRole('button',{name:'复制为草稿'}).click();
+      await page.waitForSelector('.world-advanced');assert.equal(await page.inputValue('#world-cycle'),'custom_cycle');
+      await click('取消');await click('自己设计世界');await click('进阶编辑');
+      await page.waitForSelector('.world-advanced');
+      await fill('world-name','风帆岛');await fill('world-lore','两座风车之间有一座木桥。');
+      await page.check('#world-theme');await fill('theme-surface','wind');
+      await select('world-cycle','custom_cycle');await fill('cycle-seconds','3600');await fill('curve-end','3600');
+      await click('添加时段');assert.equal(await page.inputValue('#curve-start'),'1800');
+      await click('添加天气');await fill('weather-label','海雾');await fill('weather-weight','3');await fill('weather-wet','50');
+      await layout();await click('地图与观景');await fill('region-name','海岸');await fill('place-name','船坞');
+      await click('添加景物');await fill('sight-name','风车');await click('添加地点');await fill('place-name','栈桥');
+      await page.uncheck('#place-shelter');await page.check('#place-sights-0');await select('world-birth','p1');
+      await fill('place-id','p0');await click('预览世界');await page.locator('.creator-errors').getByText(/重复/).waitFor();
+      await fill('place-id','p1');await layout();await click('目录与摆放');
+      for (const [name,kind] of [['装配台','fixture'],['帆布','material'],['风帆','item'],['航海志','book']]) {
+        await click('添加定义');await fill('def-name',name);await select('def-kind',kind);
+        if (kind==='material') await fill('def-tags','cloth');
+        if (kind==='book') await fill('book-page-text','北风起时，升起白帆。');
+        if (kind!=='item') await click('添加摆放');
+      }
+      await page.check('#world-cookbook');await fill('cookbook-name','航海食谱');
+      await page.locator('#cookbook-page-group').getByRole('button',{name:'添加书页'}).click();
+      await fill('cookbook-page-text','第二页');await click('预览世界');await click('定位到目录与摆放');
+      assert.equal(await page.evaluate(()=>document.activeElement.id),'cookbook-page-text');
+      assert.equal(await page.inputValue('#cookbook-page-index'),'0');
+      await fill('cookbook-page-text','第一页');await page.uncheck('#world-cookbook');
+      await layout();await click('配方与资源');await click('添加标签组');await fill('tag-key','bad tag');
+      await click('预览世界');await click('定位到配方与资源');
+      assert.equal(await page.evaluate(()=>document.activeElement.id),'tag-key');
+      await fill('tag-key','cloth');await fill('tag-values','fabric');
+      await click('添加配方');await fill('recipe-name','缝制风帆');
+      await fill('recipe-tags','cloth');await fill('recipe-duration','45');await select('recipe-output','d2');
+      await click('添加资源');await fill('pool-weight','2');await fill('pool-limit','3');await layout();
+      await page.screenshot({path:join(out,`world-rules-${width}.png`)});
+      await click('预览世界');await page.waitForSelector('.world-preview');await layout();
+      const text=await page.innerText('.world-preview');
+      for (const part of ['出生点为栈桥','周期 3600 秒','海雾','风车','北风起时','缝制风帆','资源池','初始摆放 · 3 件']) assert.ok(text.includes(part),part);
+      const texture=await page.evaluate(()=>{
+        const canvas=document.createElement('canvas');canvas.width=canvas.height=1;
+        canvas.getContext('2d').fillRect(0,0,1,1);
+        return canvas.toDataURL('image/png');
+      });
+      const image=page.locator('img[alt="分享包主题贴图"]');
+      await page.setInputFiles('#world-texture',{name:'surface.png',mimeType:'image/png',buffer:Buffer.from(texture.split(',')[1],'base64')});
+      await image.waitFor();await layout();
+      const downloads=[];
+      for (const mode of ['rules','initial']) {
+        const [download]=await Promise.all([page.waitForEvent('download'),page.click(`[data-export="${mode}"]`)]);
+        assert.ok(download.suggestedFilename().endsWith('.emaworld'));
+        downloads.push({name:download.suggestedFilename(),mimeType:'application/octet-stream',buffer:readFileSync(await download.path())});
+      }
+      await click('取消');
+      for (const [i,file] of downloads.entries()) {
+        await page.setInputFiles('#world-import',file);await page.waitForSelector('.world-advanced');
+        assert.equal(await page.inputValue('#world-name'),'风帆岛');
+        await click('预览世界');await page.waitForSelector('.world-preview');
+        assert.ok((await page.innerText('.world-preview')).includes(`初始摆放 · ${i?3:0} 件`));
+        assert.equal(await image.getAttribute('src'),texture);
+        if (!i) await click('取消');
+        else {
+          await click('返回修改');await click('预览世界');
+          const [request]=await Promise.all([page.waitForRequest('**/world/export'),page.waitForEvent('download'),page.click('[data-export="initial"]')]);
+          assert.equal(request.postDataJSON().texture,texture.split(',')[1]);
+          await click('移除贴图');await image.waitFor({state:'hidden'});
+        }
+      }
+      assert.deepEqual(await worlds(),[]);
+      await page.check('#confirm-warnings');await click('确认创建世界');await page.waitForSelector('#first');
+      assert.deepEqual((await worlds()).map(w=>[w.name,w.residents]),[['风帆岛',0]]);assert.deepEqual(errors,[]);
+      console.log(`R16-08/09/10 advanced design, sharing and optional draft verified at ${width}px`);
+    } catch(error) {
+      console.error(errors,(await page.locator('body').innerText()).slice(-1000));throw error;
+    } finally {await page.close();await app.close();}
+  }
 }

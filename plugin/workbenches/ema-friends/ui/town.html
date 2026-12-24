@@ -38,6 +38,36 @@
       <button class="primary" id="retry" autofocus><svg><use href="#i-sync"/></svg>重试</button>
     </div>
   </dialog>
+  <template id="world-idea-panel">
+    <section class="panel inset stack world-idea">
+      <h2>AI 草案</h2>
+      <label>世界构想（1～500 字）
+        <textarea id="world-idea" rows="5" maxlength="1000" placeholder="例如，一座每小时迎来两次日出的浮岛。" aria-describedby="idea-count idea-cost"></textarea>
+        <small id="idea-count">0 / 500 字</small>
+      </label>
+      <p id="idea-cost">将使用项目中首个兼容模型。只发送创世说明和你填写的构想，请勿写入隐私。每次确认最多调用一次，可能计费，费用计入应用总预算。不会自动重试。</p>
+      <small>生成后可继续手动修改。预览并确认创建前不会建档。</small>
+      <p role="status" class="warning"></p>
+      <div class="inline">
+        <button type="button" id="idea-cancel">取消</button>
+        <button type="button" id="idea-manual" class="outline">继续手动设计</button>
+        <button type="button" id="idea-submit" class="primary" disabled>确认生成草案</button>
+      </div>
+    </section>
+  </template>
+  <template id="world-share-panel">
+    <section class="world-share stack-sm">
+      <h3>分享设计 · .emaworld</h3>
+      <p>请先核对背景、名称和书页，移除私人内容。两种文件都不含居民、聊天或开档后的变化。</p>
+      <small>规则模板保留地图、环境、目录（含书页）、系统设施、配方和资源池。普通摆放和独立食谱书不会随包带走。</small>
+      <small>设计初态还保留上面列出的初始摆放、独立食谱书及相应的保护设置。</small>
+      <div class="inline">
+        <button class="outline" data-export="rules">下载规则模板</button>
+        <button class="outline" data-export="initial">下载设计初态</button>
+      </div>
+      <p role="status"></p>
+    </section>
+  </template>
   <template id="workshop">
     <header class="top">
       <div class="brand"><span>EMA</span>星渡邮局</div>

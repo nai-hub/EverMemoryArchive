@@ -2,7 +2,7 @@ import {passagePort} from './soul-transfer.mjs';
 import {isResident,residentSQL} from './residents.mjs';
 import * as packProtocol from './world-pack.mjs';
 import {installWorldPack} from './world.mjs';
-import {customPack} from './world-pack-context.mjs';
+import {customPack,worldPackOf} from './world-pack-context.mjs';
 import {packSources} from './world-agent.mjs';
 import {cleanupLedger,turnJobs} from './cleanup.mjs';
 import {turnControl,currentQueuedTurn} from './turn-control.mjs';
@@ -800,7 +800,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     });
   }
   return {handle,close,pulse,...(universe && {
-    passage,databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
+    passage,initialDesign:()=>worldPackOf(db),databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
     residents:()=>one(`SELECT count(*) n FROM town_presence WHERE ${residentSQL(db,'personaId')}`).n,
     physical:()=>core.advance(worldClock()),
   }),...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && (!universe || universe.running()) && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};

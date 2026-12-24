@@ -71,7 +71,7 @@ function fixture(bundle,version='0.6.9') {
   const lib=legacy?'lib':'lib-v069';
   const engines=version==='0.2.0'?['cognition','core','delivery','gate','life-tools','material','penguin',
     'penguin-worker','planning','runtime','solo','stages','store','world']:['town','store'];
-  if (!legacy) engines.push('town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
+  if (!legacy) engines.push('town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
   const ui=version==='0.2.0'?['app.js','icon.svg','index.html','style.css','window.svg']:['town.html','town.js','town.css'];
   put(join(code,'index.ts'),`import './${lib}/service.mjs';`);
   for (const file of ['service.mjs','local.mjs','atori.json','seaside.json']) put(join(code,lib,file),version);

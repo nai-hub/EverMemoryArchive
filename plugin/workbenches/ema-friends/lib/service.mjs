@@ -5,6 +5,7 @@ import {avatar} from './engine/town-identity.mjs';
 import {generatePenguin,listPenguinModels} from './engine/penguin.mjs';
 import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
 import {perceptionCatalogVersion} from './engine/tool-catalog.mjs';
+import {modelReservation} from './engine/gate.mjs';
 import {openUniverse} from './engine/universe.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
@@ -54,12 +55,21 @@ async function start(sdk,qqAccess,signal) {
   }
   const accounts=new Map();
   let catalog=[];
+  async function projectModels() {
+    const fresh=await refreshModels();
+    if (fresh) catalog=fresh;
+    return catalog;
+  }
+  async function draftRoute() {
+    const model=(await projectModels()).find(m=>modelReservation(m)!==undefined);
+    if (!model || signal?.aborted) return;
+    return {model,sdk,generate:request=>generatePenguin({...options,...request})};
+  }
   async function createTown(base,folder,old) {
     const {worldInstanceId}=base;
     let seen;
     async function updates() {
-      const fresh=await refreshModels();
-      if (fresh) catalog=fresh;
+      await projectModels();
       if (seen!==catalog) return seen=catalog;
     }
     const models=await updates();
@@ -101,5 +111,5 @@ async function start(sdk,qqAccess,signal) {
       throw error;
     }
   }
-  return openUniverse({folder,projectId,createTown,rootLocked:true,legacyEnforced:'configured'});
+  return openUniverse({folder,projectId,createTown,draftRoute,authorized:()=>!signal?.aborted,rootLocked:true,legacyEnforced:'configured'});
 }

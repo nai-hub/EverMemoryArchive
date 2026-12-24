@@ -14,6 +14,7 @@ const writers={
   delivery:'delivery_claim delivery_filter experiences fact_scope facts inbox outbox',
   'soul-transfer':'soul_transfers town_passages',
   'soul-provenance':'soul_turn_inputs',
+  'world-pack-ai':'world_draft_tasks',
   universe:'world_registry soul_registry soul_world_bindings soul_residency universe_commands',
   gate:'app_budget universe_attempts gate_attempt gate_control gate_handoff gate_model',
   'personal-goals':'goal_soul goal_soul_stages commitments commitment_actions commitment_effects personal_interpretations',

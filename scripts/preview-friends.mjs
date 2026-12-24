@@ -21,7 +21,7 @@ const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',mode
 const plugin=await import(join(sourcePreview?repo:lib,'vendor/companion/qqbot.mjs'));
 const {companionBilibili}=await import(join(engine,'town-bilibili.mjs'));
 const {hostConnections}=await import(join(engine,'town-connections.mjs'));
-export async function preview({town=false,choose,sceneTools=false,multiworld=false}={}) {
+export async function preview({town=false,choose,sceneTools=false,multiworld=false,draft}={}) {
   const {sceneCatalogVersion} = sceneTools ? await import(join(engine,'tool-catalog.mjs')) : {};
   const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
   // The packaged host persists and validates fixture settings in the temp
@@ -44,7 +44,13 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
       const record=choose?choose(sdk,scene,input.tools,input.messages.at(-1)):!town && count++===0?sdk.toolCall({name:'read',arguments:JSON.stringify({itemRef}),toolCallId:'reading'}):sdk.assistantText('收到啦。');
       return {inputUnits:1000,outputUnits:100,value:[record]};
     }};
-  const api=multiworld ? await (await import(join(engine,'universe.mjs'))).openUniverse({folder:dir,projectId:'preview',options})
+  // Only the explicitly configured offline creator fixture has a draft route.
+  const draftRoute=draft && (async()=>({model:originalModel,sdk,generate:async({wire,permit})=>{
+    if (!permit(Buffer.byteLength(wire))) throw Error('DENIED');
+    const worldPack=draft(JSON.parse(wire));
+    return {inputUnits:500,outputUnits:800,value:[sdk.assistantText(JSON.stringify(worldPack))]};
+  }}));
+  const api=multiworld ? await (await import(join(engine,'universe.mjs'))).openUniverse({folder:dir,projectId:'preview',options,draftRoute})
     : (town?openTown:openSolo)(options);
   const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml','icon.webp':'image/webp'};
   let origin;
@@ -66,11 +72,17 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
         }
       }
       if (!req.url.startsWith('/api/')) return finish(404);
-      let text='';
+      // The import envelope holds a bounded base64 ZIP. Decode UTF-8 only
+      // after joining chunks, including when a CJK character spans two reads.
+      const max=multiworld && req.url==='/api/town/world/import' ? 23*1024*1024 :
+        multiworld && ['/api/town/world-pack/validate','/api/town/world/create','/api/town/world/export'].includes(req.url) ? 8*1024*1024 : 262144;
+      const chunks=[];let length=0;
       for await (const chunk of req) {
-        if (text.length+chunk.length>262144) return finish(413);
-        text+=chunk;
+        length+=chunk.length;
+        if (length>max) return finish(413);
+        chunks.push(chunk);
       }
+      const text=Buffer.concat(chunks).toString('utf8');
       // Original single-town fixtures still exercise their direct HTTP contract.
       if (town && !multiworld && req.method==='GET' && req.url==='/api/town/worlds')
         return finish(200,JSON.stringify({legacy:true,worlds:[{worldInstanceId}]}));

@@ -10,13 +10,23 @@ import {applicationBudget,checkLedger} from './gate.mjs';
 import {soulTransfers} from './soul-transfer.mjs';
 import {openTown} from './town.mjs';
 import {exact,requireThat} from './town-identity.mjs';
-import {SEASIDE_INSTANCE as legacy,SEASIDE_PACK as seaside,WORLD_PRESETS,validateWorldPack} from './world-pack.mjs';
+import {SEASIDE_INSTANCE as legacy,SEASIDE_PACK as seaside,WORLD_PRESETS} from './world-pack.mjs';
+import {worldDrafts} from './world-pack-ai.mjs';
+import {designPreview,validateDesign} from './world-design.mjs';
+import {exportWorldPack,importWorldPack} from './world-pack-archive.mjs';
 
 const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
 const running=mode=>mode==='normal'||mode==='eco';
 const reply=(body,status=200)=>({status,body});
 const errorStatus={INVALID_ARGUMENT:400,INVALID_WORLD_PACK:400,FORBIDDEN:403,NOT_FOUND:404,
-  STALE_VERSION:409,CONFLICT:409,PAUSED:409,NEEDS_ATTENTION:503};
+  STALE_VERSION:409,CONFLICT:409,PAUSED:409,NEEDS_ATTENTION:503,UNSUPPORTED_TEMPLATE:400,
+  BUDGET_DENIED:429,TIMEOUT:504,ALREADY_ACCEPTED:409,CAPABILITY_UNAVAILABLE:503};
+function decodeBytes(value,max) {
+  requireThat(typeof value==='string' && value.length<=Math.ceil(max/3)*4,'INVALID_WORLD_PACK');
+  const bytes=Buffer.from(value,'base64');
+  requireThat(bytes.length<=max && bytes.toString('base64')===value,'INVALID_WORLD_PACK');
+  return bytes;
+}
 const schema=`CREATE TABLE IF NOT EXISTS world_registry(
   worldInstanceId TEXT PRIMARY KEY,packId TEXT NOT NULL,packVersion TEXT NOT NULL,name TEXT NOT NULL,
   databaseId TEXT UNIQUE,mode TEXT NOT NULL,revision INTEGER NOT NULL,runGeneration INTEGER NOT NULL,
@@ -44,53 +54,12 @@ function inspectWorld(file,id,projectId,expected,{creating=false,verify}={}) {
     return {databaseId:row.database_id,tick};
   } finally {db.close();}
 }
-function validateDesign(body) {
-  const pack=validateWorldPack(body.worldPack);
-  requireThat(!WORLD_PRESETS.some(p=>p.id===pack.id),'INVALID_WORLD_PACK');
-  const warnings=[],info=[];
-  const warn=(path,message,hint,requiresConfirmation=true)=>warnings.push({path,message,hint,requiresConfirmation});
-  const defs=new Map(pack.catalog.defs.map(d=>[d.defId,d]));
-  const placed=[...pack.catalog.systemFixtures,...pack.entities??[]];
-  const fixtures=placed.map(e=>defs.get(e.defId)).filter(d=>d.template);
-  const available=new Set(),tags=new Set();
-  function add(id) {
-    const d=defs.get(id);
-    if (available.has(id) || !['material','consumable','item'].includes(d.kind)) return false;
-    available.add(id);
-    for (const tag of d.tags) tags.add(tag);
-    return true;
-  }
-  for (const item of placed) add(item.defId);
-  if (pack.environment.enabled) for (const item of pack.ecology.spawnPool) if (item.limit!==0) add(item.defId);
-  const station=r=>fixtures.some(d=>r.applianceTemplates.includes(d.template) && d.affordances.includes(r.affordance));
-  const recipes=pack.recipes.filter(station);
-  // This is a source hint. Quantity, future ecology and the actual operation
-  // are still resolved by the world at the time of use.
-  let changed;
-  do {
-    changed=false;
-    for (const r of recipes) if (r.requiredTags.every(tag=>tags.has(tag)) && add(r.outputDefId)) changed=true;
-  } while (changed);
-  if (pack.environment.cycleMode==='perpetual_night' && !placed.some(e=>defs.get(e.defId).template==='lamp' && e.lit!==false))
-    warn('environment.cycleMode','永夜世界没有点亮的灯','请在物品与设施中摆放一盏灯');
-  if (![...available].some(id=>defs.get(id).consumable?.kind==='water'))
-    warn('entities','没有饮水来源','请在物品与设施中摆放饮水');
-  if (!fixtures.some(d=>['bed','chair','sofa'].includes(d.template)))
-    warn('entities','没有休息设施','请在物品与设施中摆放床');
-  for (const [i,r] of pack.recipes.entries()) {
-    if (!station(r)) warn(`recipes[${i}]`,`${r.name} 缺少工位`,'请摆放对应设施',false);
-    else if (!r.requiredTags.every(tag=>tags.has(tag))) warn(`recipes[${i}]`,`${r.name} 缺少材料来源`,'请核对材料标签和初始摆放',false);
-  }
-  info.push({path:'places[0]',message:`出生点为${pack.places[0].name}，共 ${pack.places.length} 个可达地点`});
-  return {pack,warnings,info,summary:digest(pack)};
-}
-
-export async function openUniverse({folder,projectId,clock=Date.now,automatic=true,options={},createTown=openTown,
+export async function openUniverse({folder,projectId,clock=Date.now,automatic=true,options={},createTown=openTown,draftRoute,
   rootLocked=false,legacyEnforced=options.budgetMode==='enforced'?true:'configured',authorized=()=>true}) {
   const unlock=rootLocked?()=>{}:acquireWriter(folder);
   const file=join(folder,'universe.sqlite'),rootFile=join(folder,'town.sqlite'),worlds=join(folder,'worlds');
   const handles=new Map(),issues=new Set(),scopes=new Map(),inflight=new Set();
-  let store,budget,transfers,timer,ready=false,ledgerIssue,closing=false,stop,cursor=0,management=Promise.resolve();
+  let store,budget,draft,transfers,timer,ready=false,ledgerIssue,closing=false,stop,cursor=0,management=Promise.resolve();
   const get=(sql,...args)=>store.db.prepare(sql).get(...args);
   const all=(sql,...args)=>store.db.prepare(sql).all(...args);
   const write=(sql,...args)=>store.db.prepare(sql).run(...args);
@@ -237,6 +206,22 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
   function checkScope(row,b) {
     requireThat(row && b.scope===scope(row.worldInstanceId) && b.runGeneration===row.runGeneration,'STALE_VERSION');
   }
+  // Template access never asks a town for its current inventory, history or residents.
+  function template(b) {
+    let pack;
+    if (exact(b,['presetId','version'])) {
+      pack=WORLD_PRESETS.find(p=>p.id===b.presetId && p.version===b.version);
+      requireThat(pack,'STALE_VERSION');
+    } else {
+      requireThat(exact(b,['worldInstanceId','scope','runGeneration']));
+      const h=handles.get(b.worldInstanceId);
+      requireThat(h && !h.busy && !issues.has(h.id),'STALE_VERSION');
+      checkScope(h.row,b);
+      pack=h.api.initialDesign();
+    }
+    requireThat(pack!==seaside,'UNSUPPORTED_TEMPLATE');
+    return {...pack,id:`owner.${randomUUID()}`};
+  }
   async function mode(b,save) {
     requireThat(exact(b,['worldInstanceId','mode','revision','runGeneration','requestId','scope']) &&
       ['normal','eco','paused','archived'].includes(b.mode));
@@ -284,6 +269,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     requireThat(!closing && authorized()===true,'FORBIDDEN');
     requireThat(b && uuid(b.requestId));
     if (op==='app/budget') requireThat(!ledgerIssue,'NEEDS_ATTENTION');
+    const design=op==='world/create' && Object.hasOwn(b,'worldPack') ? validateDesign(b) : null;
     const key=digest([op,b]);
     const prior=get('SELECT * FROM universe_commands WHERE requestId=?',b.requestId);
     const save=result=>{write('INSERT INTO universe_commands VALUES(?,?,?)',b.requestId,key,JSON.stringify(result));return result;};
@@ -318,8 +304,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       requireThat(pack,'STALE_VERSION');
     } else {
       requireThat(exact(b,['requestId','worldPack','summary','confirmed']));
-      const design=validateDesign(b);
-      requireThat(design.summary===b.summary && typeof b.confirmed==='boolean' && (!design.warnings.some(w=>w.requiresConfirmation) || b.confirmed));pack=design.pack;
+      requireThat(design && design.summary===b.summary && typeof b.confirmed==='boolean' && (!design.warnings.some(w=>w.requiresConfirmation) || b.confirmed));pack=design.pack;
     }
     const id=randomUUID();
     const result=store.tx(()=>{insert(id,pack);return save({worldInstanceId:id});});
@@ -338,9 +323,26 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       requireThat((options.viewer??'owner')==='owner','FORBIDDEN');
       if (method==='GET' && op==='worlds') return reply(list());
       if (method==='GET' && op==='app/budget') return reply(appBudget());
-      if (method==='POST' && op==='world-pack/validate') {
-        try {const {summary,warnings,info}=validateDesign(b);return reply({summary,warnings,errors:[],info});}
-        catch {return reply({errors:[{path:'worldPack',message:'请检查地点连通、区域、物品与环境设置'}],warnings:[],info:[]});}
+      if (method==='POST' && op==='world-pack/validate') return reply(designPreview(b));
+      if (method==='POST' && op==='world/ai-draft') {
+        requireThat(exact(b,['requestId','idea']) && uuid(b.requestId));
+        requireThat(!ledgerIssue && draft,'NEEDS_ATTENTION');
+        const result=await draft(b);
+        if (result.error) return reply(result,errorStatus[result.error]??503);
+        return reply({...result,...designPreview(result)});
+      }
+      if (method==='POST' && op==='world/template') return reply({worldPack:template(b)});
+      if (method==='POST' && op==='world/export') {
+        requireThat(b && ['rules','initial'].includes(b.mode));
+        const {mode,texture,...source}=b;
+        const image=texture===undefined?undefined:decodeBytes(texture,2*1024*1024);
+        const pack=exact(source,['worldPack'])?validateDesign(source).pack:template(source);
+        return reply({archive:exportWorldPack(pack,mode,image).toString('base64')});
+      }
+      if (method==='POST' && op==='world/import') {
+        requireThat(exact(b,['archive']),'INVALID_WORLD_PACK');
+        const {texture,...draft}=importWorldPack(decodeBytes(b.archive,16*1024*1024));
+        return reply({...draft,...designPreview(draft),...(texture && {texture:texture.toString('base64')})});
       }
       if (method==='POST' && ['world/create','world/mode','app/budget'].includes(op)) {
         const task=management.then(()=>manage(op,b));management=task.catch(()=>{});
@@ -416,6 +418,17 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     });
     transfers=soulTransfers({store,handles,scope,registry});
     budget=applicationBudget(store);
+    // Reconcile owner receipts before checking both sides of the ledger. A
+    // missing management receipt disables sends but must leave manual editing available.
+    try {
+      draft=worldDrafts({store,budget,route:draftRoute,authorized:()=>{
+        if (!ready || closing || ledgerIssue || (options.viewer??'owner')!=='owner' || authorized()!==true) return false;
+        privateDir(folder);privateFile(file);return true;
+      }});
+    } catch (e) {
+      if (!['MISSING_ATTEMPT','ATTEMPT_CONFLICT','INVALID_METER'].includes(e.message)) throw e;
+      ledgerIssue='INCOMPLETE_LEDGER';
+    }
     verify(store.db,null);
     if (get(`SELECT 1 FROM universe_attempts a LEFT JOIN world_registry w USING(worldInstanceId)
       WHERE a.worldInstanceId IS NOT NULL AND w.worldInstanceId IS NULL LIMIT 1`)) ledgerIssue='INCOMPLETE_LEDGER';

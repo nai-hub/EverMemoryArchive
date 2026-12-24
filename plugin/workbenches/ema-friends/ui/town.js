@@ -260,11 +260,11 @@ async function request(signal, path, body) {
   const response = await fetch(`../api/town/${path}`, {
     method:body ? 'POST' : 'GET', headers:{...(body ? {'content-type':'application/json'} : {}), ...worldHeaders.get(signal)},
     body:body && JSON.stringify(body), cache:'no-store', redirect:'error', credentials:'same-origin',
-    signal:AbortSignal.any([signal, AbortSignal.timeout(path === 'message' ? 90000 : 20000)]),
+    signal:AbortSignal.any([signal, AbortSignal.timeout(path === 'message' || path === 'world/ai-draft' ? 90000 : 20000)]),
   });
   signal.throwIfAborted();
   const status = response.status;
-  if (status === 401 || (status === 403 && path !== 'growth-edit')) {
+  if (status === 401 || (status === 403 && path !== 'growth-edit' && path !== 'world/ai-draft')) {
     if (worldHeaders.has(signal)) removeRecovery(signal);
     showAccessError(status === 401
       ? '请回到 Penguin 登录，完成后再重试。'
@@ -302,7 +302,7 @@ function budgetPanel(signal, budget) {
   const acknowledgment = node('label','check warning',review,
     '我确认所有世界共用以上每日金额。旧版个人、用途和次数限制将停止生效，部分调用可能因此不再受原限制。');
   status.role = 'status';
-  function update(next) {
+  function update(next, keepForm = false) {
     budget = next;
     reason.textContent = budgetReason(budget);
     if (incompleteLedger(budget)) {
@@ -311,11 +311,13 @@ function budgetPanel(signal, budget) {
       form.replaceWith(node('p','','账目核对完成前，暂不显示金额，也无法修改预算。'));
       return;
     }
-    input.value = budget.dayCap ?? '';
-    acknowledgment.hidden = !budget.review;
-    review.required = budget.review;
-    review.checked = false;
-    save.disabled = budget.review;
+    if (!keepForm) {
+      input.value = budget.dayCap ?? '';
+      acknowledgment.hidden = !budget.review;
+      review.required = budget.review;
+      review.checked = false;
+      save.disabled = budget.review;
+    }
     summary.replaceChildren(`应用设置 · 预算　${budget.remaining === null ? '未设上限' : `剩余 ${dollars(budget.remaining)}`}`,reason);
     info.textContent = `今日已结算 ${dollars(budget.spent)}，预留及待核对 ${dollars(budget.pending)}。下次重置时间为 ${new Date(budget.resetAt).toLocaleString('zh-CN')}（本地时间）。`;
   }
@@ -354,7 +356,16 @@ function budgetPanel(signal, budget) {
   section.append(summary,form);
   update(budget);
   section.open = budget.review;
-  return section;
+  async function refreshBudget() {
+    const previous = budget;
+    try {
+      const latest = await request(signal,'app/budget');
+      if (signal.aborted || previous!==budget) return;
+      // Only refresh totals for the same settings. Preserve unsaved edits.
+      if (latest.version===budget.version || incompleteLedger(latest)) update(latest,true);
+    } catch { /* The next visit to the library reads the budget again. */ }
+  }
+  return {section,refreshBudget};
 }
 const cycleOptions = {solar_24h:'普通昼夜',perpetual_day:'永昼',perpetual_night:'永夜'};
 const itemOptions = {item:'普通物品',material:'材料',water:'饮水',food:'食物',lamp:'灯（点亮）',bed:'床',workbench:'工作台'};
@@ -362,35 +373,166 @@ function diagnostic(issue) {
   if (typeof issue === 'string') return issue;
   return [issue.path,issue.message,issue.hint].filter(Boolean).join(' · ');
 }
+const advancedCycles = {...cycleOptions,custom_cycle:'自定义周期'};
+const definitionKinds = {item:'普通物品',material:'材料',consumable:'消耗品',book:'书籍',fixture:'设施或工位'};
+const seasideLimit = '海边小镇使用特殊规则，无法转换为可编辑或分享的模板。可直接使用预设开档。';
+const archiveLimit = 16 * 1024 * 1024;
+function readWorldFile(file) {
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',')[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+function draftFailure(path, e) {
+  const code = e.code || '';
+  if (code === 'UNSUPPORTED_TEMPLATE') return seasideLimit;
+  if (path === 'world/ai-draft') {
+    if (/(^|_)USED|ALREADY_ACCEPTED|DUPLICATE|REPLAY|CONFLICT/.test(code)) return '这次请求已使用，未再次生成。';
+    if (/TIMEOUT|EXPIRED|UNKNOWN/.test(code) || e.name === 'TimeoutError') return '生成超时或结果未知，请先核对应用预算。';
+    if (/BUDGET|QUOTA|LIMIT/.test(code)) return '应用预算或调用额度不足。';
+    if (code === 'NEEDS_ATTENTION') return '调用或账目状态待核对，请先查看应用预算。';
+    if (/UNAVAILABLE|DISABLED|AUTH|CONFIG|DENIED|FORBIDDEN/.test(code)) return 'AI 草案暂不可用，请检查模型配置与授权。';
+    if (/INVALID|REFUS/.test(code)) return '模型未返回可用的世界设计。';
+    return '未取得草案，请先核对调用结果和费用。';
+  }
+  if (path === 'world/import') return '导入失败，请检查分享包是否完整、内容和引用是否有效，解压前后均不得超过 16 MiB。';
+  if (path === 'world/export') return '无法导出，请核对设计和贴图。仅支持无附加内容的静态 8 位 RGB 或 RGBA PNG。';
+  return failure(e);
+}
+// A texture belongs only to the share archive. Never add it to a v1 pack or a creation command.
+function shareDesign(signal, worldPack, asset) {
+  const section = $('world-share-panel').content.firstElementChild.cloneNode(true);
+  const status = section.querySelector('[role=status]'), buttons = section.querySelectorAll('[data-export]');
+  const texture = worldPack.meta.theme && asset;
+  if (texture) {
+    const picker = Object.assign(node('input'),{type:'file',accept:'image/png',id:'world-texture'});
+    const image = Object.assign(node('img'),{width:80,height:80,alt:'分享包主题贴图'});
+    const remove = button('移除贴图',()=>{picker.value='';update('');},'outline');
+    function update(value) {
+      asset.value=value;
+      image.hidden=remove.hidden=!value;
+      if (value) image.src='data:image/png;base64,'+value;
+      else image.removeAttribute('src');
+      status.textContent='';
+    }
+    picker.onchange=async()=>{
+      const file=picker.files[0];
+      if (!file) return;
+      update('');
+      if (!file.size || file.size>2*1024*1024 || file.type!=='image/png') {
+        picker.value='';status.textContent='请选择不超过 2 MiB 的静态 PNG。';return;
+      }
+      picker.disabled=true;
+      for (const b of buttons) b.disabled=true;
+      try {
+        const header = new DataView(await file.slice(0,29).arrayBuffer());
+        if (header.byteLength < 29 || header.getUint32(0)!==0x89504e47 || header.getUint32(4)!==0x0d0a1a0a ||
+            header.getUint32(12)!==0x49484452 || ![16,20].every(i=>header.getUint32(i)>0 && header.getUint32(i)<=1024) ||
+            header.getUint8(24)!==8 || ![2,6].includes(header.getUint8(25)) || header.getUint8(28)) {
+          picker.value='';status.textContent='请选择最大 1024 × 1024 的非交错 8 位 RGB 或 RGBA PNG。';return;
+        }
+        const value=await readWorldFile(file);
+        if (section.isConnected && !signal.aborted) update(value);
+      } catch {status.textContent='读取贴图失败，请重新选择。';}
+      finally {picker.disabled=false;for (const b of buttons) b.disabled=false;}
+    };
+    update(asset.value);
+    section.querySelector('.inline').before(node('label','','可选主题贴图',picker),node('small','','静态 PNG，最大 1024 × 1024、2 MiB。仅随分享包保存，建档时保留主题设置。'),node('div','inline',image,remove));
+  } else if (asset.value) status.textContent='主题已关闭，下载时将不含贴图。';
+  for (const trigger of buttons) trigger.onclick = async () => {
+    if (trigger.disabled) return;
+    for (const b of buttons) b.disabled = true;
+    const mode = trigger.dataset.export;
+    status.textContent = '正在生成分享包…';
+    try {
+      const {archive} = await request(signal,'world/export',{mode,worldPack,...(texture?.value && {texture:texture.value})});
+      if (!section.isConnected || signal.aborted) return;
+      if (!archive || archive.length > 4 * Math.ceil(archiveLimit/3)) throw Error();
+      const binary = atob(archive);
+      if (!binary.length || binary.length > archiveLimit) throw Error();
+      const bytes = new Uint8Array(binary.length);
+      for (let i=0;i<binary.length;i++) bytes[i]=binary.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+      const link = Object.assign(node('a'),{href:url,download:`${worldPack.id}-${mode}.emaworld`});
+      try {
+        section.append(link);
+        link.click();
+        status.textContent = `已请求下载${mode==='rules'?'规则模板':'设计初态'}，请查看浏览器下载记录。`;
+      } finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url),30000);
+      }
+    } catch (e) { status.textContent = draftFailure('world/export',e); }
+    finally { for (const b of buttons) b.disabled = false; }
+  };
+  return section;
+}
 function designNotes(pack, result) {
+  const {meta,environment:env,catalog,ecology,entities=[]} = pack;
   const places = new Map(pack.places.map(site => [site.id,site.name]));
   const regions = new Map(pack.regions.map(region => [region.id,region.name]));
-  const items = new Map(pack.catalog.defs.map(d => [d.defId,`${d.name}（${itemOptions[d.template ?? d.consumable?.kind ?? d.kind]}）`]));
-  return [node('p','',pack.meta.loreSummary),
-    node('p','',`${cycleOptions[pack.environment.cycleMode]} · ${pack.environment.weatherKinds.length ? '可降雨' : '晴朗'}`),
-    node('h3','',`可达地图 · 出生点为${pack.places[0].name}`),
+  const sights = new Map(pack.sights.map(s => [s.id,s.name]));
+  const definitions = new Map(catalog.defs.map(d=>[d.defId,d]));
+  const items = new Map(catalog.defs.map(d => {
+    const type = d.template || d.consumable?.kind;
+    const kind = type ? (type==='workbench'?'工作台':label(type)) : definitionKinds[d.kind];
+    return [d.defId,`${d.name}（${kind}${d.consumable?` · ${d.consumable.total} 份`:''}）`];
+  }));
+  const books = catalog.defs.filter(d => d.pages);
+  if (catalog.cookbook) books.push(catalog.cookbook);
+  const placement = e => {
+    const def = definitions.get(e.defId);
+    return node('p','',`${e.name ? e.name+' · ' : ''}${items.get(e.defId)} → ${places.get(e.placeId)}`,
+      def?.template==='lamp' ? (e.lit===false?' · 熄灭':' · 点亮') : '',e.capacity?` · 容量 ${e.capacity}`:'',
+      catalog.protectedEntityIds?.includes(e.id)?' · 保护':'');
+  };
+  const weather = env.weatherKinds.map(w => `${w.kind==='rain' && w.label==='雨'?'可降雨':w.label}（权重 ${Object.hasOwn(ecology.weatherWeights,w.kind)?ecology.weatherWeights[w.kind]:0}）`);
+  const notes = [node('p','paper',meta.loreSummary),
+    node('small','',[meta.tagline,meta.theme && `主题 · ${meta.theme.surface} ${meta.theme.accent}`].filter(Boolean).join(' · ')),
+    node('p','',`${advancedCycles[env.cycleMode]} · ${weather.join('、') || '晴朗'}${env.enabled?'':' · 环境演变关闭'}`)];
+  if (env.cycleMode==='custom_cycle') notes.push(node('small','',`周期 ${env.cycleSeconds} 秒 · `,
+    env.lightCurve.map(t => `${t.startSec}–${t.endSec} ${t.phase}（${t.naturalLit?'明':'暗'}，睡眠 ×${t.sleepFactor}）`).join('、')));
+  notes.push(node('h3','',`可达地图 · 出生点为${pack.places[0].name}`),
     ...pack.places.map(site => node('div','paper',node('strong','',`${regions.get(site.regionId)} · ${site.name} · ${site.sheltered ? '室内' : '露天'}`),
-      node('small','',site.connectIds.length ? `双向连路 · ${site.connectIds.map(id => places.get(id)).join('、')}` : '独立地点'))),
+      node('small','',site.connectIds.length ? `双向连路 · ${site.connectIds.map(id => places.get(id)).join('、')}` : '独立地点'),
+      node('small','',site.sightIds?.length ? `观景 · ${site.sightIds.map(id=>sights.get(id)).join('、')}` : ''))),
     node('h3','',`物品与设施目录 · ${items.size} 项`),node('p','',[...items.values()].join('、') || '未定义物品或设施'),
-    node('h3','',`初始摆放 · ${pack.entities.length} 件`),
-    ...pack.entities.map(e => node('p','',`${items.get(e.defId)} → ${places.get(e.placeId)}`)),
-    node('small','','资源仅来自以上初始摆放，未设置自动生成或配方。'),
+    node('details','',node('summary','','模板、工位动作与材料标签'),
+      ...catalog.defs.map(d=>node('small','',[d.name,d.template,d.affordances.join('、'),d.tags.join('、')].filter(Boolean).join(' · '))),
+      ...Object.entries(catalog.tagGroups).map(([tag,tags])=>node('small','',`标签组 · ${tag} → ${tags.join('、')}`))),
+    node('h3','',`系统设施 · ${catalog.systemFixtures.length} 件`),...catalog.systemFixtures.map(placement),
+    node('h3','',`初始摆放 · ${entities.length} 件`),...entities.map(placement));
+  if (catalog.cookbook) notes.push(node('p','',`独立食谱书 · ${catalog.cookbook.name} → ${places.get(catalog.cookbook.placeId)}`,
+    catalog.protectedEntityIds?.includes(catalog.cookbook.entityId)?' · 保护':''));
+  if (books.length) notes.push(node('h3','','书页审阅'),...books.map(book => Object.assign(node('details','book-review',
+    node('summary','',`${book.name} · ${book.pages.length} 页`),
+    ...book.pages.map((page,i)=>node('p','paper',`第 ${i+1} 页 · ${page}`))),{open:books.length<=3 && book.pages.length<=4})));
+  notes.push(node('h3','','资源来源与诊断'),
+    ...pack.recipes.map(r=>node('p','',`${r.name} · ${r.applianceTemplates.join('、')} / ${r.affordance} · ${r.minInputs}–${r.maxInputs} 件（${r.requiredTags.join('、')}） · ${r.durationSec} 秒 → ${items.get(r.outputDefId)} × ${r.outputPortions}`)),
+    ...ecology.spawnPool.map(s=>node('p','',`资源池 · ${items.get(s.defId)} · 权重 ${s.weight} · ${s.placeIds ? s.placeIds.map(id=>places.get(id)).join('、') || '未选地点' : '所有公共地点'}${s.limit==null?'':` · 上限 ${s.limit}`}`)),
+    node('small','','资源来源只表示可能取得，实际投放和合成由世界运行时判定。'),
     ...result.info.map(i => node('small','',diagnostic(i))),
-    ...result.warnings.map(w => node('p','warning',diagnostic(w)))];
+    ...result.warnings.map(w => node('p','warning',diagnostic(w))));
+  return notes;
 }
 function worldLibrary(list, signal, openBudget) {
   const page = node('main','world-library'), content = node('div','library-inner stack');
   const shelf = node('div','stack'), editor = node('div','stack');
   const header = node('div','library-cover',node('small','eyebrow','EMA · 异世界朋友收集'),
     node('h1','',list.worlds.length ? '我的世界' : '第一个世界，从这里开始'));
-  const budget = budgetPanel(signal,list.budget);
+  const {section:budget,refreshBudget} = budgetPanel(signal,list.budget);
   if (openBudget) budget.open = true;
   page.append(content);
   $('app').append(page);
   content.append(header,shelf,editor);
   shelf.append(budget);
   if (list.attention) shelf.append(node('p','warning','有存档需要核对，请保留原文件并从备份核对归属。其他可用世界仍能进入。'));
+  let loading;
   function edit(...elements) {
+    loading?.abort();
+    loading = undefined;
     shelf.hidden = elements.length > 0;
     editor.replaceChildren(...elements);
     page.scrollTop = 0;
@@ -425,6 +567,70 @@ function worldLibrary(list, signal, openBudget) {
       node('p','','将创建一个没有居民的世界，稍后可自行添加角色。'),error,node('div','inline',cancel,backButton,submit)));
     heading.focus({preventScroll:true});
   }
+  function review(form,pack,result,asset={}) {
+    const serious = result.warnings.some(w => w.requiresConfirmation);
+    const notes = [...designNotes(pack,result),shareDesign(signal,pack,asset)];
+    preview(pack.meta.name,notes,{worldPack:pack,requestId:crypto.randomUUID(),summary:result.summary},() => edit(form),serious);
+  }
+  function advanced(pack,source,texture) {
+    if (pack.id==='preset.seaside' || pack.seed) throw Object.assign(Error(),{code:'UNSUPPORTED_TEMPLATE'});
+    const asset={value:texture};
+    if (texture) source += ' · 含分享贴图，预览时可核对或移除';
+    const form = advancedDesign(signal,pack,source,(value,result) => review(form,value,result,asset),() => edit());
+    edit(form);
+  }
+  function blank() {
+    const form = designForm(signal,(pack,result) => review(form,pack,result),() => edit(),advanced);
+    edit(form);
+  }
+  // Ignore late decodes from a file, template or AI request once its owner leaves.
+  async function loadDraft(path,body,status,trigger,source) {
+    if (loading || trigger.disabled) return;
+    loading = new AbortController();
+    const current = AbortSignal.any([signal,loading.signal]);
+    const ai = path==='world/ai-draft';
+    trigger.disabled = true;
+    status.textContent = ai ? '正在生成，离开此页不会撤销已发出的调用。' : '正在读取设计…';
+    try {
+      if (path==='world/import') body = {archive:await readWorldFile(body)};
+      current.throwIfAborted();
+      const response = await request(current,path,body);
+      const {worldPack,mode} = response;
+      current.throwIfAborted();
+      if (mode) source = mode==='rules'?'导入 · 规则模板':'导入 · 设计初态';
+      advanced(structuredClone(worldPack),source,response.texture);
+    } catch (e) {
+      if (!current.aborted) status.textContent = draftFailure(path,e) + (ai?' 未自动重试，可继续手动设计。':'');
+    } finally {
+      if (!current.aborted) loading = undefined;
+      else status.textContent = '';
+      if (!ai) trigger.disabled = false;
+      else void refreshBudget();
+    }
+  }
+  function copyButton(title,body,status,source) {
+    const copy = button(title,() => loadDraft('world/template',body,status,copy,source),'outline template-copy');
+    return copy;
+  }
+  function ideaPanel() {
+    const panel = $('world-idea-panel').content.firstElementChild.cloneNode(true);
+    edit(panel);
+    const idea = $('world-idea'), send = $('idea-submit'), status = panel.querySelector('[role=status]');
+    $('idea-cancel').onclick = () => edit();
+    $('idea-manual').onclick = blank;
+    const validIdea = () => idea.value.trim() && [...idea.value].length<=500;
+    idea.oninput = () => {
+      send.disabled = !validIdea();
+      $('idea-count').textContent = `${[...idea.value].length} / 500 字`;
+    };
+    send.onclick = async () => {
+      if (send.disabled || !validIdea()) return;
+      idea.disabled = true;
+      await loadDraft('world/ai-draft',{requestId:crypto.randomUUID(),idea:idea.value.trim()},status,send,'AI 草案');
+      idea.disabled = false;
+    };
+    idea.focus({preventScroll:true});
+  }
   for (const w of list.worlds) {
     const {worldInstanceId,scope,runGeneration,revision} = w;
     const actions = node('div','inline'), error = node('p','warning');
@@ -446,30 +652,45 @@ function worldLibrary(list, signal, openBudget) {
       node('p','',`${w.residents} 位居民 · ${stamp(w.tick)} · ${worldInstanceId.slice(0,8)}`),actions,error);
     if (list.worlds.length > 1 && ['paused','archived'].includes(w.mode))
       actions.before(node('small','','要让朋友穿越，请先将两个世界恢复为正常或节能运行。'));
+    if (w.packId==='preset.seaside') entry.append(node('small','',seasideLimit));
+    else if (!w.issue && w.mode!=='archived') actions.append(copyButton('编辑初始模板副本',
+      {worldInstanceId,scope,runGeneration},error,`初始模板副本 · ${w.name}`));
     entry.dataset.world = worldInstanceId;
     shelf.append(entry);
   }
   const choices = node('div','creation-paths');
-  choices.append(button('自己设计世界',() => {
-    const form = designForm(signal,(pack,result) => {
-      const serious = result.warnings.some(w => typeof w === 'string' || w.severity === 'severe' || w.requiresConfirmation);
-      preview(pack.meta.name,designNotes(pack,result),{worldPack:pack,requestId:crypto.randomUUID(),summary:result.summary},() => edit(form),serious);
-    },() => edit());
-    edit(form);
-  },'outline'),button('选择预设世界卡',() => {
+  choices.append(button('自己设计世界',blank,'outline'),button('选择预设世界卡',() => {
     const cards = node('div','stack');
     for (const p of list.presets) {
       const open = button('预览世界',() => preview(p.name,[node('small','',`预设世界卡 · ${p.version}`),node('p','',p.loreSummary)],
         {requestId:crypto.randomUUID(),presetId:p.id,version:p.version},() => { edit(cards); open.focus(); }),'outline');
       open.setAttribute('aria-label',`预览世界「${p.name}」`);
-      cards.append(node('article','panel inset section-head row',node('div','',node('h2','',p.name),node('p','',p.tagline || p.loreSummary)),open));
+      const actions = node('div','inline',open), status = node('small','warning');
+      status.role = 'status';
+      const card = node('article','panel inset stack-sm',node('h2','',p.name),node('p','',p.tagline || p.loreSummary),actions,status);
+      if (p.id==='preset.seaside') card.append(node('small','',seasideLimit));
+      else actions.append(copyButton('复制为草稿',{presetId:p.id,version:p.version},status,`预设副本 · ${p.name}`));
+      cards.append(card);
     }
     cards.append(button('返回世界列表',() => edit()));
     edit(cards);
   },'outline'));
-  shelf.append(node('h2','',list.worlds.length ? '创建另一个世界' : '选择创建方式'),choices);
+  const file = Object.assign(node('input'),{id:'world-import',type:'file',accept:'.emaworld',hidden:true});
+  const status = node('p','warning'), choose = button('导入 .emaworld',() => file.click(),'outline');
+  status.role = 'status';
+  file.onchange = () => {
+    const selected = file.files[0];
+    file.value = '';
+    if (!selected) return;
+    if (!/\.emaworld$/i.test(selected.name)) status.textContent = '请选择 .emaworld 分享包，不能导入 .ema 备份。';
+    else if (!selected.size || selected.size>archiveLimit) status.textContent = '分享包不能为空或超过 16 MiB。';
+    else loadDraft('world/import',selected,status,choose,'导入设计');
+  };
+  shelf.append(node('h2','',list.worlds.length ? '创建另一个世界' : '选择创建方式'),choices,
+    node('div','stack-sm',node('div','inline',file,choose,button('AI 草案',ideaPanel,'outline')),
+      node('small','','分享包上限 16 MiB。导入或生成后可先编辑，确认创建前不会建档。'),status));
 }
-function designForm(signal,onPreview,cancel) {
+function designForm(signal,onPreview,cancel,advanced) {
   const form=node('form','panel inset stack world-editor');
   const input=(id,placeholder,maxLength=64)=>Object.assign(node('input'),{id,placeholder,maxLength,required:true});
   function select(items) {
@@ -533,7 +754,49 @@ function designForm(signal,onPreview,cancel) {
     stock.append(row);sync();
   }
   addPlace();
-  form.append(node('h2','','自己设计世界'),label('世界名称',name),label('客观背景',lore),node('div','fields',label('昼夜',cycle),label('天气',weather)),
+  function basicPack(checkRoute) {
+    const regionNames=[...new Set(sites.map(s=>s.region.value.trim()))];
+    if (regionNames.length>32) {error.textContent='地图最多支持 32 个区域，请合并相邻区域或修改区域名称。';return;}
+    const regions=regionNames.map((name,i)=>({id:`r${i}`,name,allowedNeighbors:[`r${i}`],availableSights:[]}));
+    const places=sites.map(s=>({id:s.id,name:s.name.value.trim(),regionId:regions[regionNames.indexOf(s.region.value.trim())].id,sheltered:s.shelter.value==='inside',connectIds:[]}));
+    sites.forEach((site,i)=>site.links.forEach((link,j)=>{
+      if (!link.firstChild.checked) return;
+      for (const [a,b] of [[places[i],places[j]],[places[j],places[i]]]) {
+        a.connectIds.push(b.id);
+        const allowed=regions.find(r=>r.id===a.regionId).allowedNeighbors;
+        if (!allowed.includes(b.regionId)) allowed.push(b.regionId);
+      }
+    }));
+    const start=places.find(s=>s.id===birth.value);
+    if (!start || items.some(i=>!i.where.value)) {error.textContent='请重新选择出生点和摆放地点。';return;}
+    const reached=new Set([start.id]);
+    for (const id of reached) for (const next of places.find(p=>p.id===id).connectIds) reached.add(next);
+    const isolated=places.filter(p=>!reached.has(p.id));
+    if (checkRoute && isolated.length) {
+      error.textContent=`地图中 ${isolated.map(p=>p.name).join('、')} 无法到达出生点「${start.name}」，请在地点下方勾选双向连接。`;
+      return;
+    }
+    const defs=items.map(({title,kind},i)=>{
+      const type=kind.value,d={defId:`d${i}`,name:title.value.trim(),tags:[],salienceTier:2,affordances:[]};
+      if (type==='water'||type==='food') return {...d,kind:'consumable',consumable:{kind:type,total:1,portions:1}};
+      if (type==='item'||type==='material') return {...d,kind:type};
+      return {...d,kind:'fixture',template:type,affordances:type==='workbench'?['assemble']:type==='bed'?['lie_down','get_up']:['switch_on','switch_off']};
+    });
+    const rain=weather.value==='rain';
+    return {schema:'ema.world-pack/v1',id:`owner.${crypto.randomUUID()}`,version:'1.0.0',meta:{name:name.value.trim(),loreSummary:lore.value.trim()},
+      environment:{enabled:true,cycleMode:cycle.value,weatherKinds:rain?[{kind:'rain',label:'雨',wetDeltaPerHour:30}]:[]},
+      regions,sights:[],places:[start,...places.filter(p=>p!==start)],catalog:{templates:[...new Set(defs.map(d=>d.template).filter(Boolean))],tagGroups:{},defs,systemFixtures:[]},
+      entities:items.flatMap((item,i)=>item.where.value==='catalog'?[]:[{id:`e${i}`,defId:`d${i}`,placeId:item.where.value,...(item.kind.value==='lamp' && {lit:true})}]),
+      recipes:[],ecology:{weatherWeights:rain?{rain:1}:{},spawnPool:[]}};
+  }
+  const more=button('进阶编辑',()=>{
+    invalidate();
+    const pack=basicPack(false);
+    if (pack) advanced(pack,'手动设计');
+    else error.scrollIntoView({block:'center'});
+  },'outline');
+  form.append(node('div','row',node('h2','','自己设计世界'),more),
+    node('small','','进阶编辑会带上已填内容，可继续设计光照、观景、书籍、配方与资源池。'),label('世界名称',name),label('客观背景',lore),node('div','fields',label('昼夜',cycle),label('天气',weather)),
     node('h2','','地图'),node('small','','同名区域会合并，跨区连路会允许两区相邻。每个地点都要有路通往出生点。'),grid,
     node('div','inline',addSite,removeSite),label('出生点',birth),
     node('h2','','物品与初始摆放'),node('small','','每项可放置一件，也可只收录到目录。食物和饮水各为一份。'),stock,addStock,
@@ -550,38 +813,8 @@ function designForm(signal,onPreview,cancel) {
     const draft=AbortSignal.any([signal,validation.signal]);
     error.textContent='';submit.disabled=true;
     try {
-      const regionNames=[...new Set(sites.map(s=>s.region.value.trim()))];
-      if (regionNames.length>32) {error.textContent='地图最多支持 32 个区域，请合并相邻区域或修改区域名称。';return;}
-      const regions=regionNames.map((name,i)=>({id:`r${i}`,name,allowedNeighbors:[`r${i}`],availableSights:[]}));
-      const places=sites.map(s=>({id:s.id,name:s.name.value.trim(),regionId:regions[regionNames.indexOf(s.region.value.trim())].id,sheltered:s.shelter.value==='inside',connectIds:[]}));
-      sites.forEach((site,i)=>site.links.forEach((link,j)=>{
-        if (!link.firstChild.checked) return;
-        for (const [a,b] of [[places[i],places[j]],[places[j],places[i]]]) {
-          a.connectIds.push(b.id);
-          const allowed=regions.find(r=>r.id===a.regionId).allowedNeighbors;
-          if (!allowed.includes(b.regionId)) allowed.push(b.regionId);
-        }
-      }));
-      const start=places.find(s=>s.id===birth.value);
-      const reached=new Set([start.id]);
-      for (const id of reached) for (const next of places.find(p=>p.id===id).connectIds) reached.add(next);
-      const isolated=places.filter(p=>!reached.has(p.id));
-      if (isolated.length) {
-        error.textContent=`地图中 ${isolated.map(p=>p.name).join('、')} 无法到达出生点「${start.name}」，请在地点下方勾选双向连接。`;
-        return;
-      }
-      const defs=items.map(({title,kind},i)=>{
-        const type=kind.value,d={defId:`d${i}`,name:title.value.trim(),tags:[],salienceTier:2,affordances:[]};
-        if (type==='water'||type==='food') return {...d,kind:'consumable',consumable:{kind:type,total:1,portions:1}};
-        if (type==='item'||type==='material') return {...d,kind:type};
-        return {...d,kind:'fixture',template:type,affordances:type==='workbench'?['assemble']:[]};
-      });
-      const rain=weather.value==='rain';
-      const pack={schema:'ema.world-pack/v1',id:`owner.${crypto.randomUUID()}`,version:'1.0.0',meta:{name:name.value.trim(),loreSummary:lore.value.trim()},
-        environment:{enabled:true,cycleMode:cycle.value,weatherKinds:rain?[{kind:'rain',label:'雨',wetDeltaPerHour:30}]:[]},
-        regions,sights:[],places:[start,...places.filter(p=>p!==start)],catalog:{templates:[...new Set(defs.map(d=>d.template).filter(Boolean))],tagGroups:{},defs,systemFixtures:[]},
-        entities:items.flatMap((item,i)=>item.where.value==='catalog'?[]:[{id:`e${i}`,defId:`d${i}`,placeId:item.where.value,...(item.kind.value==='lamp' && {lit:true})}]),
-        recipes:[],ecology:{weatherWeights:rain?{rain:1}:{},spawnPool:[]}};
+      const pack=basicPack(true);
+      if (!pack) return;
       const checked=await request(draft,'world-pack/validate',{worldPack:pack});
       if (draft.aborted || !form.isConnected) return;
       if (checked.errors.length) error.textContent=checked.errors.map(diagnostic).join('。');
@@ -592,6 +825,530 @@ function designForm(signal,onPreview,cancel) {
       if (!draft.aborted) {validation=undefined;submit.disabled=false;}
     }
   };
+  return form;
+}
+// Work on the complete v1 copy. Only the selected row of each collection is
+// mounted, so even a large imported catalog has the same keyboard/touch flow.
+function advancedDesign(signal,pack,source,onPreview,cancel) {
+  const {meta,environment:env,regions,places,sights,catalog,recipes,ecology} = pack;
+  const {defs,systemFixtures} = catalog, entities = pack.entities ?? [];
+  const weights = new Map(env.weatherKinds.map(w => [w,{weight:Object.hasOwn(ecology.weatherWeights,w.kind)?ecology.weatherWeights[w.kind]:undefined}]));
+  const groups = Object.entries(catalog.tagGroups).map(([tag,tags])=>({tag,tags}));
+  const birth = {placeId:places[0].id};
+  const form = node('form','panel inset stack world-editor world-advanced');
+  const menu = node('div','creator-tabs'), body = node('div','stack creator-body');
+  const error = Object.assign(node('div','creator-errors stack-sm'),{role:'alert',tabIndex:-1});
+  const submit = node('button','primary','预览世界');
+  const tabs = [['世界与节律',rhythm],['地图与观景',mapEditor],['目录与摆放',inventory],['配方与资源',rules]];
+  const selected = new Map(), reserved = new Set(), pendingIds = new Map();
+  let cycleChanged = false;
+  let tab = 0, validation, captions;
+  function invalidate() {
+    validation?.abort();
+    validation = undefined;
+    submit.disabled = false;
+    error.replaceChildren();
+  }
+  function draw(focusId) {
+    captions = [];
+    for (const [i,b] of [...menu.children].entries()) b.setAttribute('aria-pressed',String(i===tab));
+    body.replaceChildren(...tabs[tab][1]());
+    if (focusId) $(focusId)?.focus({preventScroll:true});
+  }
+  function action(title,change,focusId) {
+    return button(title,()=>{ invalidate(); change(); draw(focusId); },'outline');
+  }
+  const fields = (...content) => node('div','fields',...content);
+  const hint = value => node('small','',value);
+  const caption = (element,read) => {
+    const refresh = () => {
+      const value = read();
+      if (element.textContent!==value) element.textContent=value;
+    };
+    captions.push(refresh); refresh(); return element;
+  };
+  function field(id,title,row,key,config={}) {
+    const {choices,rows,words,optional,after,redraw,min,max,step=1,placeholder='',length=64} = config;
+    const control = node(choices?'select':rows?'textarea':'input');
+    control.id = id;
+    if (choices) {
+      if (!choices.some(([value])=>value===(row[key]??''))) {
+        const missing = new Option(row[key]?`引用已失效 · ${row[key]}`:'请选择',row[key]??'');
+        missing.disabled=true;
+        control.add(missing);
+      }
+      for (const [value,name,reference] of choices) {
+        const option = new Option('',value);
+        control.add(typeof name==='function'?caption(option,name):Object.assign(option,{text:name}));
+        if (reference) captions.push(()=>{if (option.value!==reference()) option.value=reference();});
+      }
+    } else {
+      if (rows) control.rows = rows;
+      if (min!=null) Object.assign(control,{type:'number',min,max,step});
+      else if (!words) control.maxLength = length;
+      control.placeholder = placeholder;
+      if (config.list) control.setAttribute('list',config.list);
+    }
+    control.value = (words?row[key]?.join('、'):row[key]) ?? '';
+    control.oninput = () => {
+      const value = control.value, old = row[key];
+      if (optional && !value) delete row[key];
+      else if (words) row[key] = value.split(/[\s,，、]+/).filter(Boolean);
+      else if (min!=null) row[key] = value===''?null:Number(value);
+      else row[key] = value;
+      if (!choices || row[key]!==old) after?.(row[key],old);
+      for (const update of captions) update();
+    };
+    if (redraw) control.onchange = () => draw(id);
+    return node('label','',title,control);
+  }
+  const number = (id,title,row,key,min,max,optional=false,step=1) => field(id,title,row,key,{min,max,optional,step});
+  const words = (id,title,row,key,placeholder,optional=false) => field(id,title,row,key,{words:true,placeholder,optional});
+  const choose = (id,title,row,key,choices,after,redraw=false) => field(id,title,row,key,{choices,after,redraw});
+  const choicesFor = (rows,key='id') => rows.map(r=>[r[key],()=>`${r.name || '未命名'} · ${r[key]}`,()=>r[key]]);
+  function toggle(id,title,checked,change,redraw=false) {
+    const box = Object.assign(node('input'),{id,type:'checkbox',checked});
+    box.onchange = () => { change(box.checked); if (redraw) draw(id); };
+    return node('label','check',box,typeof title==='function'?caption(node('span'),title):title);
+  }
+  const flag = (id,title,row,key) => toggle(id,title,!!row[key],v=>{row[key]=v;});
+  function setMember(row,key,value,enabled) {
+    if (enabled) {
+      const list = row[key] ??= [];
+      if (!list.includes(value)) list.push(value);
+    } else if (row[key]) row[key] = row[key].filter(v=>v!==value);
+  }
+  function checks(id,title,row,key,options,reciprocal) {
+    const values = row[key] || [];
+    const missing = values.filter(v=>!options.some(([value])=>v===value));
+    const all = [...options,...missing.map(v=>[v,`引用已失效 · ${v}`])];
+    const list = node('div','creator-checks');
+    for (const [i,[value,name,reference]] of all.entries()) list.append(toggle(`${id}-${i}`,name,values.includes(value),enabled=>{
+      const current = reference?.() ?? value;
+      setMember(row,key,current,enabled);
+      reciprocal?.(current,enabled);
+    },true));
+    if (!all.length) list.append(hint('暂无可选项'));
+    return Object.assign(node('fieldset','',node('legend','',title),list),{id});
+  }
+  function fresh(prefix,rows,key='id') {
+    let i = rows.length;
+    while (reserved.has(prefix+i) || rows.some(r=>(r[key]??r.entityId)===prefix+i)) i++;
+    reserved.add(prefix+i);
+    return prefix+i;
+  }
+  const index = (id,rows) => Math.max(0,Math.min(selected.get(id)??0,rows.length-1));
+  function collection(id,title,rows,max,create,render,options={}) {
+    const at = index(id,rows), row = rows[at];
+    const picker = Object.assign(node('select'),{id:`${id}-index`,disabled:!rows.length});
+    if (!rows.length) picker.add(new Option(`暂无${title}`,''));
+    rows.forEach((r,i)=>picker.add(caption(new Option('',String(i)),()=>`${i+1} · ${options.describe?.(r) || r.name || r.label || r.id || r.defId || '未命名'}`)));
+    picker.selectedIndex = at;
+    picker.onchange = () => { selected.set(id,picker.selectedIndex); draw(picker.id); };
+    const add = action(`添加${title}`,()=>{
+      const next = create(row,at);
+      const insert = options.insertAfter && row ? at+1 : rows.length;
+      rows.splice(insert,0,next); selected.set(id,insert);
+    },picker.id);
+    add.disabled = rows.length>=max || !!options.disabled;
+    const remove = action(`移除${title}`,()=>{
+      options.remove?.(row,at);
+      if (row.id || row.defId) reserved.add(row.id || row.defId);
+      pendingIds.delete(row);
+      rows.splice(at,1); selected.set(id,Math.max(0,at-1));
+    },picker.id);
+    remove.disabled = rows.length<=(options.min || 0);
+    return Object.assign(node('section','creator-group stack-sm',
+      node('div','creator-list',node('label','',`${title} · ${rows.length}`,picker),add,remove),
+      ...(rows.length?render(row,at):[])),{id:`${id}-group`});
+  }
+  // A partially typed ID can coincide with another row. Keep its old references
+  // until the new value is unambiguous, including across page changes.
+  function identifier(id,title,row,key,rows,rename) {
+    const draft = pendingIds.get(row) ?? {value:row[key],id};
+    return field(id,title,draft,'value',{after:value=>{
+      if (!value || rows.some(other=>other!==row && (other[key]??other.id??other.entityId)===value)) {
+        pendingIds.set(row,draft); return;
+      }
+      pendingIds.delete(row);
+      if (value!==row[key]) rename?.(row[key],value);
+      row[key] = value;
+    }});
+  }
+  function replaceRefs(rows,key,old,value) {
+    for (const row of rows) {
+      if (Array.isArray(row[key])) row[key] = row[key].map(v=>v===old?value:v);
+      else if (row[key]===old) row[key]=value;
+    }
+  }
+  function suggestions(id,values) {
+    return Object.assign(node('datalist','',...[...new Set(values)].map(v=>new Option(v,v))),{id});
+  }
+  function daylight() {
+    const svg = tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
+    const strip = svg('svg');
+    strip.setAttribute('viewBox','0 0 1000 16');
+    strip.setAttribute('preserveAspectRatio','none');
+    strip.setAttribute('aria-hidden','true');
+    const paint = () => {
+      const scale = 1000/Math.max(1,env.cycleSeconds);
+      strip.replaceChildren(...env.lightCurve.map(t=>{
+        const segment = svg('rect');
+        segment.setAttribute('x',String(t.startSec*scale));
+        segment.setAttribute('width',String(Math.max(0,t.endSec-t.startSec)*scale));
+        segment.setAttribute('height','16');
+        segment.setAttribute('class',t.naturalLit?'lit':'dark');
+        return segment;
+      }));
+    };
+    captions.push(paint); paint();
+    return node('div','creator-daylight stack-xs',strip,hint('金色为自然光，蓝色为暗段。按秒从左到右覆盖一轮周期。'));
+  }
+  function rhythm() {
+    const controls = [fields(field('world-name','世界名称',meta,'name'),field('world-tagline','一句话介绍（选填）',meta,'tagline',{length:160,optional:true})),
+      field('world-lore','客观背景',meta,'loreSummary',{rows:3,length:512}),
+      fields(field('pack-id','模板标识',pack,'id'),field('pack-version','版本号',pack,'version')),
+      hint('标识使用字母、数字、下划线、点或短横线。首字符只能是字母、数字或下划线。'),
+      toggle('world-theme','自定义主题',!!meta.theme,enabled=>{
+        if (enabled) meta.theme={accent:'#ffdc99',surface:'night'};
+        else delete meta.theme;
+      },true)];
+    if (meta.theme) {
+      const accent = Object.assign(node('input'),{id:'theme-accent',type:'color',value:meta.theme.accent});
+      accent.oninput = () => { meta.theme.accent = accent.value; };
+      controls.push(fields(node('label','','主题色',accent),field('theme-surface','主题样式标识',meta.theme,'surface')));
+    }
+    controls.push(fields(choose('world-cycle','昼夜',env,'cycleMode',Object.entries(advancedCycles),mode=>{
+      cycleChanged=true;
+      if (mode!=='custom_cycle' || env.lightCurve?.length) return;
+      env.cycleSeconds ??= 86400;
+      env.lightCurve = [{startSec:0,endSec:env.cycleSeconds,phase:'day',naturalLit:true,sleepFactor:0.5}];
+      selected.set('curve',0);
+    },true),flag('environment-enabled','启用环境演变',env,'enabled')));
+    if (env.cycleMode==='custom_cycle') {
+      controls.push(number('cycle-seconds','一轮周期（秒）',env,'cycleSeconds',1,31536000),daylight(),
+        hint('从第 0 秒开始，不留空隙。添加时段会拆分当前段，睡眠系数范围为 0～1。'),
+        collection('curve','时段',env.lightCurve,64,(current,i)=>{
+          const endSec = current.endSec;
+          current.endSec = Math.floor((current.startSec+endSec)/2);
+          return {startSec:current.endSec,endSec,phase:`phase_${i+2}`,naturalLit:!current.naturalLit,sleepFactor:current.naturalLit?1:0.5};
+        },t=>[
+          fields(number('curve-start','开始秒数',t,'startSec',0,31535999),number('curve-end','结束秒数',t,'endSec',1,31536000)),
+          fields(field('curve-phase','时段标识',t,'phase'),number('curve-sleep','睡眠系数',t,'sleepFactor',0,1,false,'any')),
+          toggle('curve-lit','有自然光',t.naturalLit,enabled=>{t.naturalLit=enabled;},true),
+        ],{min:1,insertAfter:true,describe:t=>`${t.startSec}–${t.endSec} 秒 · ${t.phase} · ${t.naturalLit?'明':'暗'}`,
+          remove:(t,i)=>{if (i) env.lightCurve[i-1].endSec=t.endSec; else env.lightCurve[1].startSec=0;}}));
+    }
+    controls.push(collection('weather','天气',env.weatherKinds,16,()=>{
+      const w = {kind:fresh('weather',env.weatherKinds,'kind'),label:'',wetDeltaPerHour:0};
+      weights.set(w,{weight:1}); return w;
+    },w=>[
+      fields(field('weather-label','天气名称',w,'label'),identifier('weather-kind','天气标识',w,'kind',env.weatherKinds)),
+      fields(number('weather-weight','出现权重',weights.get(w),'weight',0,100000,true),number('weather-wet','每小时湿度变化',w,'wetDeltaPerHour',-1000,1000)),
+      fields(flag('weather-sheltered','仅在遮蔽处',w,'shelteredOnly'),
+        choose('weather-dampens','露天受潮', {mode:w.dampensOutdoor==null?'auto':String(w.dampensOutdoor)},'mode',
+          [['auto','按湿度变化'],['true','启用'],['false','关闭']],mode=>{
+            if (mode==='auto') delete w.dampensOutdoor; else w.dampensOutdoor=mode==='true';
+          })),
+      hint('权重越大越常见，留空或设为 0 不投放。湿度变化可填负数。'),
+    ],{remove:w=>weights.delete(w)}));
+    return controls;
+  }
+  function mapEditor() {
+    const paired = (row,others,key) => (id,enabled) => {
+      const other = others.find(r=>r.id===id);
+      if (other) setMember(other,key,row.id,enabled);
+    };
+    return [choose('world-birth','出生点',birth,'placeId',choicesFor(places)),
+      hint('相邻许可和连路均为双向。同区连路需允许本区相邻。首个地点将按出生点重新排列。'),
+      collection('region','区域',regions,32,()=>{
+        const id = fresh('r',regions);
+        return {id,name:'',allowedNeighbors:[id],availableSights:[]};
+      },r=>[
+        fields(field('region-name','区域名称',r,'name'),identifier('region-id','区域标识',r,'id',regions,(old,value)=>{
+          replaceRefs(regions,'allowedNeighbors',old,value); replaceRefs(places,'regionId',old,value); replaceRefs(sights,'allowedRegions',old,value);
+        })),
+        field('region-desc','区域介绍（选填）',r,'description',{rows:2,length:512,optional:true}),
+        checks('region-neighbors','允许相邻的区域',r,'allowedNeighbors',choicesFor(regions),paired(r,regions,'allowedNeighbors')),
+      ],{min:1,remove:r=>{
+        for (const other of regions) setMember(other,'allowedNeighbors',r.id,false);
+        for (const sight of sights) setMember(sight,'allowedRegions',r.id,false);
+      }}),
+      collection('sight','景物',sights,128,()=>{
+        const id = fresh('s',sights), r = regions[index('region',regions)];
+        setMember(r,'availableSights',id,true);
+        return {id,name:'',allowedRegions:[r.id],focusable:true};
+      },s=>[
+        fields(field('sight-name','景物名称',s,'name'),identifier('sight-id','景物标识',s,'id',sights,(old,value)=>{
+          replaceRefs(regions,'availableSights',old,value); replaceRefs(places,'sightIds',old,value);
+        })),flag('sight-focus','可持续观察',s,'focusable'),
+        checks('sight-regions','可观景的区域',s,'allowedRegions',choicesFor(regions),paired(s,regions,'availableSights')),
+      ],{remove:s=>{
+        for (const region of regions) setMember(region,'availableSights',s.id,false);
+        for (const place of places) setMember(place,'sightIds',s.id,false);
+      }}),
+      collection('place','地点',places,64,previous=>{
+        const id = fresh('p',places), region = regions[index('region',regions)];
+        const connected = region.allowedNeighbors.includes(previous.regionId);
+        if (connected) setMember(previous,'connectIds',id,true);
+        return {id,name:'',regionId:region.id,sheltered:true,connectIds:connected?[previous.id]:[]};
+      },p=>[
+        fields(field('place-name','地点名称',p,'name'),identifier('place-id','地点标识',p,'id',places,(old,value)=>{
+          replaceRefs(places,'connectIds',old,value); replaceRefs([...instances(),birth],'placeId',old,value);
+          replaceRefs(ecology.spawnPool,'placeIds',old,value);
+        })),
+        fields(choose('place-region','所在区域',p,'regionId',choicesFor(regions),null,true),
+          field('place-temperature','气温',p,'temperature',{choices:[['','默认（温和）'],['cold','寒冷'],['mild','温和'],['hot','炎热']],optional:true})),
+        toggle('place-shelter','有遮蔽（室内）',p.sheltered,value=>{p.sheltered=value;},true),
+        checks('place-links','双向连路',p,'connectIds',choicesFor(places.filter(other=>other!==p)),paired(p,places,'connectIds')),
+        hint('仅露天地点可以观景。切换区域或改为室内后，请取消不再适用的景物。'),
+        checks('place-sights','此处可见的景物',p,'sightIds',choicesFor(sights.filter(s=>!p.sheltered && s.allowedRegions.includes(p.regionId)))),
+      ],{min:1,remove:p=>{
+        for (const other of places) setMember(other,'connectIds',p.id,false);
+        if (birth.placeId===p.id) birth.placeId='';
+      }}),
+    ];
+  }
+  function pages(book,id) {
+    return collection(id,'书页',book.pages,256,()=>'',(_,i)=>[
+      field(`${id}-text`,`第 ${i+1} 页`,book.pages,i,{rows:4,length:1024}),
+    ],{min:1,describe:page=>page.slice(0,32) || '空白页'});
+  }
+  function definition(d,onTemplate) {
+    const controls = [
+      fields(field('def-name','名称',d,'name'),identifier('def-id','定义标识',d,'defId',defs,(old,value)=>{
+        replaceRefs([...entities,...systemFixtures,...ecology.spawnPool],'defId',old,value);
+        replaceRefs(recipes,'outputDefId',old,value);
+      })),
+      fields(choose('def-kind','种类',d,'kind',Object.entries(definitionKinds),kind=>{
+        delete d.template; delete d.consumable; delete d.pages; delete d.category;
+        d.affordances=[];
+        if (kind==='fixture') Object.assign(d,{template:'workbench',affordances:['assemble']});
+        if (kind==='book') d.pages=[''];
+        if (kind==='consumable') d.consumable={kind:'water',total:1,portions:1};
+      },true),number('def-tier','显眼程度（1～4）',d,'salienceTier',1,4)),
+      words('def-tags','材料标签（用顿号或逗号分隔）',d,'tags','例如 alloy、metal'),
+    ];
+    if (d.kind==='book') controls.push(pages(d,'book-page'));
+    if (d.kind==='fixture') controls.push(
+      fields(field('def-template','设施模板标识',d,'template',{list:'fixture-templates',after:onTemplate}),
+        words('def-actions','工位动作（最多 8 个）',d,'affordances','例如 assemble、brew')),
+      node('small','','休息用床请填写 lie_down、get_up，座椅填写 sit、stand，灯具填写 switch_on、switch_off。'),
+      suggestions('fixture-templates',['workbench','alchemy_table','lamp','bed','seat','bulletin','storage','vessel','panel',...defs.map(d=>d.template).filter(Boolean)]),
+      hint('模板随设施自动登记。配方按模板和动作匹配工位。灯用 lamp，床用 bed，公告栏用 bulletin。'));
+    if (d.kind==='material') controls.push(toggle('def-portioned','按份消耗材料',!!d.consumable,enabled=>{
+      if (enabled) d.consumable={kind:'ingredient',total:1,portions:1};
+      else delete d.consumable;
+    },true));
+    if (d.consumable) {
+      if (d.kind==='consumable') controls.push(choose('def-consumable','用途',d.consumable,'kind',
+        [['water','饮水'],['food','食物'],['ingredient','食材']],()=>{ delete d.category; }));
+      controls.push(field('def-total','每件初始份数',d.consumable,'total',{min:1,max:1000,after:n=>{d.consumable.portions=n;}}));
+    }
+    return controls;
+  }
+  const instances = () => [...entities,...systemFixtures,...(catalog.cookbook?[catalog.cookbook]:[])];
+  const instanceId = () => fresh('e',instances());
+  const findDef = id => defs.find(d=>d.defId===id);
+  function location(row,id) {
+    const key = id==='cookbook'?'entityId':'id';
+    return [fields(identifier(`${id}-id`,'摆放标识',row,key,instances(),(old,value)=>replaceRefs([catalog],'protectedEntityIds',old,value)),
+      choose(`${id}-place`,'摆放地点',row,'placeId',choicesFor(places))),
+      toggle(`${id}-protected`,'保护此实例',!!catalog.protectedEntityIds?.includes(row[key]),
+        enabled=>setMember(catalog,'protectedEntityIds',row[key],enabled))];
+  }
+  function inventory() {
+    const placements = node('div','stack');
+    const definitions = collection('def','定义',defs,1024,
+      ()=>({defId:fresh('d',defs,'defId'),name:'',kind:'item',salienceTier:2,tags:[],affordances:[]}),d=>definition(d,sync));
+    const fixed = captions.length;
+    // A template change can make a definition eligible for system placement.
+    // Refresh only its dependents, leaving focus and composition untouched.
+    function sync() {
+      captions.length = fixed;
+      placements.replaceChildren(...placementControls());
+    }
+    sync();
+    return [hint('目录只定义物品。要让它出现在地图上，请另行添加摆放。一本书可摆放多次。'),definitions,placements];
+  }
+  function placementControls() {
+    const ordinary = defs.filter(d=>d.template!=='bulletin');
+    const system = defs.filter(d=>['bulletin','lamp'].includes(d.template));
+    const unprotect = row => setMember(catalog,'protectedEntityIds',row.id ?? row.entityId,false);
+    const controls = [
+      collection('entity','摆放',entities,1024,()=>{
+        const chosen = defs[index('def',defs)];
+        return {id:instanceId(),defId:(ordinary.includes(chosen)?chosen:ordinary[0]).defId,placeId:birth.placeId};
+      },e=>{
+        const d = findDef(e.defId);
+        const result = [fields(choose('entity-def','物品或设施',e,'defId',choicesFor(ordinary,'defId'),()=>{
+          delete e.lit; delete e.capacity;
+        },true),field('entity-name','另取名称（选填）',e,'name',{optional:true})),...location(e,'entity')];
+        const capacity = d?.kind==='fixture' && d.template!=='panel';
+        if (capacity) result.push(number('entity-capacity','容量（选填）',e,'capacity',1,16,true));
+        if ((!capacity && 'capacity' in e) || (d?.template!=='lamp' && 'lit' in e)) {
+          result.push(action('清除不再适用的容量或灯光设置',()=>{
+            if (!capacity) delete e.capacity;
+            if (d?.template!=='lamp') delete e.lit;
+          }));
+        }
+        if (d?.template==='lamp') result.push(toggle('entity-lit','初始点亮',e.lit!==false,value=>{e.lit=value;}));
+        return result;
+      },{disabled:!ordinary.length,remove:unprotect,describe:e=>`${e.name || findDef(e.defId)?.name || e.defId} → ${places.find(p=>p.id===e.placeId)?.name || e.placeId}`}),
+      hint('系统设施在两种分享模式下都会保留。请先定义 lamp 灯或 bulletin 公告栏。'),
+      collection('system','系统设施',systemFixtures,64,()=>{
+        const chosen = defs[index('def',defs)];
+        const d = system.includes(chosen)?chosen:system[0];
+        return {id:instanceId(),defId:d.defId,placeId:birth.placeId,name:d.name,role:d.template==='lamp'?'eternal_lamp':'bulletin'};
+      },e=>[
+        fields(choose('system-def','设施定义',e,'defId',choicesFor(system,'defId'),value=>{
+          e.role=findDef(value)?.template==='lamp'?'eternal_lamp':'bulletin'; delete e.lit;
+        },true),field('system-name','设施名称',e,'name')),
+        hint(e.role==='eternal_lamp'?'常亮灯':'公告栏 · 每个世界限一处'),
+        ...(system.some(d=>d.defId===e.defId && d.template!==(e.role==='eternal_lamp'?'lamp':'bulletin')) ?
+          [action('按新模板更新系统设施用途',()=>{e.role=findDef(e.defId).template==='lamp'?'eternal_lamp':'bulletin'; delete e.lit;})] : []),
+        ...location(e,'system'),
+      ],{disabled:!system.length,remove:unprotect}),
+      toggle('world-cookbook','另设独立食谱书（仅随设计初态分享）',!!catalog.cookbook,enabled=>{
+        if (enabled) catalog.cookbook={entityId:instanceId(),name:'',placeId:birth.placeId,pages:['']};
+        else { unprotect(catalog.cookbook); pendingIds.delete(catalog.cookbook); delete catalog.cookbook; }
+      },true)];
+    if (catalog.cookbook) controls.push(field('cookbook-name','食谱书名',catalog.cookbook,'name'),
+      ...location(catalog.cookbook,'cookbook'),pages(catalog.cookbook,'cookbook-page'));
+    return controls;
+  }
+  function rules() {
+    const portable = defs.filter(d=>['item','material','consumable'].includes(d.kind));
+    const work = defs.filter(d=>d.template && d.template!=='bulletin' && d.affordances.length);
+    const templates = [...new Set(work.map(d=>d.template))];
+    const targets = choicesFor(portable,'defId');
+    return [hint('材料标签来自目录定义。标签组可以把原标签扩展一次，例如 alloy 同时算作 metal。'),
+      collection('tag','标签组',groups,4096,()=>({tag:fresh('tag',groups,'tag'),tags:[]}),g=>[
+        fields(identifier('tag-key','原标签',g,'tag',groups),words('tag-values','扩展标签',g,'tags','例如 metal、hard')),
+      ],{describe:g=>g.tag}),
+      hint('请先在目录定义带动作的工位和可携带的产物。配方按顺序匹配，耗时大于 0 时需完工后取件。'),
+      collection('recipe','配方',recipes,1024,()=>({id:fresh('recipe',recipes),name:'',applianceTemplates:[work[0].template],
+        affordance:work[0].affordances[0],durationSec:0,minInputs:1,maxInputs:1,requiredTags:[],outputDefId:portable[0].defId,outputPortions:1}),r=>[
+        fields(field('recipe-name','配方名称',r,'name'),identifier('recipe-id','配方标识',r,'id',recipes)),
+        checks('recipe-templates','可用工位模板',r,'applianceTemplates',templates.map(t=>[t,`${t} · ${work.filter(d=>d.template===t).map(d=>d.name).join('、')}`])),
+        fields(field('recipe-action','工位动作',r,'affordance',{list:'recipe-actions'}),number('recipe-duration','耗时（世界秒）',r,'durationSec',0,604800)),
+        suggestions('recipe-actions',work.flatMap(d=>d.affordances)),
+        fields(number('recipe-min','最少输入件数',r,'minInputs',1,5),number('recipe-max','最多输入件数',r,'maxInputs',1,5)),
+        fields(words('recipe-tags','必需材料标签',r,'requiredTags','例如 metal、wood'),words('recipe-flavors','风味标签（选填）',r,'flavorTags','例如 sweet',true)),
+        fields(choose('recipe-output','产物',r,'outputDefId',targets,null,true),number('recipe-portions','产出数量或份数',r,'outputPortions',1,findDef(r.outputDefId)?.consumable?1000:64)),
+      ],{disabled:!work.length || !portable.length}),
+      hint('资源池仅投放普通物品、消耗品或材料。环境演变关闭、库存上限为 0 或未选中任何限定地点时不投放。'),
+      collection('pool','资源',ecology.spawnPool,256,()=>({defId:portable[0].defId,weight:1}),item=>[
+        choose('pool-def','投放物品',item,'defId',targets),
+        fields(number('pool-weight','投放权重',item,'weight',1,100000),number('pool-limit','地面库存上限（选填）',item,'limit',0,64,true)),
+        toggle('pool-restrict','限定投放地点',!!item.placeIds,enabled=>{
+          if (enabled) item.placeIds=[]; else delete item.placeIds;
+        },true),
+        ...(item.placeIds?[checks('pool-places','投放地点',item,'placeIds',choicesFor(places))]:[hint('投放到所有公共地点')]),
+      ],{disabled:!portable.length,describe:item=>findDef(item.defId)?.name}),
+    ];
+  }
+  // Submit a snapshot, with the birth point first. Preserve optional sections,
+  // array order and every unedited field of a template or imported design.
+  function snapshot() {
+    const start = places.find(p=>p.id===birth.placeId);
+    const order = start?[start,...places.filter(p=>p!==start)]:places;
+    const edited = (rows,key='id')=>rows.map(row=>pendingIds.has(row)?{...row,[key]:pendingIds.get(row).value}:row);
+    const templates = new Set(defs.filter(d=>d.kind==='fixture').map(d=>d.template));
+    const copy = {...pack,places:edited(order),regions:edited(regions),sights:edited(sights),recipes:edited(recipes),
+      environment:{...env,weatherKinds:edited(env.weatherKinds,'kind')},
+      catalog:{...catalog,defs:edited(defs,'defId'),systemFixtures:edited(systemFixtures),
+        templates:[...new Set([...catalog.templates.filter(t=>templates.has(t)),...templates])],
+        tagGroups:Object.fromEntries(groups.map(g=>[g.tag,g.tags]))},
+      ecology:{...ecology,weatherWeights:Object.fromEntries(env.weatherKinds.filter(w=>weights.get(w).weight!==undefined).map(w=>[w.kind,weights.get(w).weight]))}};
+    if (cycleChanged && env.cycleMode!=='custom_cycle') {delete copy.environment.cycleSeconds;delete copy.environment.lightCurve;}
+    if (catalog.cookbook) copy.catalog.cookbook=edited([catalog.cookbook],'entityId')[0];
+    if (pack.entities || entities.length) copy.entities=edited(entities);
+    return {order,value:structuredClone(copy)};
+  }
+  const sections = [
+    ['environment.lightCurve','curve',0],['environment.weatherKinds','weather',0],['ecology.weatherWeights','weather',0],
+    ['regions','region',1],['sights','sight',1],['places','place',1],
+    ['catalog.tagGroups','tag',3],['catalog.systemFixtures','system',2],['catalog.cookbook','cookbook',2],
+    ['entities','entity',2],['catalog','def',2],['recipes','recipe',3],['ecology.spawnPool','pool',3],
+  ];
+  function missingField(order) {
+    const rows = [['regions',regions,'区域'],['places',order,'地点'],['sights',sights,'景物'],
+      ['environment.weatherKinds',env.weatherKinds,'天气','label'],['catalog.defs',defs,'定义'],
+      ['catalog.systemFixtures',systemFixtures,'系统设施'],['recipes',recipes,'配方']];
+    for (const [path,items,title,key='name'] of rows) {
+      const i = items.findIndex(item=>!item[key].trim());
+      if (i>=0) return {path:`${path}[${i}].${key}`,message:`请填写第 ${i+1} 项${title}的名称`};
+    }
+    for (const [i,d] of defs.entries()) {
+      const page = d.pages?.findIndex(content=>!content.trim());
+      if (page>=0) return {path:`catalog.defs[${i}].pages[${page}]`,message:`请填写《${d.name}》第 ${page+1} 页`};
+    }
+    const recipe=recipes.findIndex(r=>!r.requiredTags.length || !r.applianceTemplates.length);
+    if (recipe>=0) return {path:`recipes[${recipe}]`,message:'配方需要工位和至少一个材料标签'};
+  }
+  function problems(issues,order) {
+    error.replaceChildren(...issues.map(issue=>{
+      const path = issue.path || '';
+      const [,group,target] = sections.find(([prefix])=>path.startsWith(prefix)) ?? ['','',0];
+      const jump = button(`定位到${tabs[target][0]}`,()=>{
+        tab=target;
+        const match = path.match(/\[(\d+)\]/);
+        if (match && group) {
+          const i=Number(match[1]);
+          const rows={place:places,region:regions,sight:sights,def:defs,entity:entities,system:systemFixtures,weather:env.weatherKinds,recipe:recipes}[group];
+          const conflict = rows?.findIndex(row=>pendingIds.has(row));
+          selected.set(group,conflict>=0?conflict:group==='place'?places.indexOf(order[i]):i);
+          const page = path.match(/\.pages\[(\d+)\]/);
+          if (page) selected.set(group==='cookbook'?'cookbook-page':'book-page',Number(page[1]));
+        }
+        draw();
+        const pageEdit = path.includes('.pages[') ? $(group==='cookbook'?'cookbook-page-text':'book-page-text') : null;
+        const location = pageEdit || $(`${group}-group`) || body;
+        const activeId = [...pendingIds.values()].find(field=>field.id.startsWith(group+'-'));
+        const control = pageEdit || (activeId && $(activeId.id)) || (group==='tag' && $('tag-key')) ||
+          (group==='cookbook' && $('cookbook-name')) ||
+          location.querySelector('input,textarea,select');
+        control?.focus({preventScroll:true});
+        control?.scrollIntoView({block:'center'});
+      });
+      return node('div','warning',node('p','',diagnostic(issue)),jump);
+    }));
+    error.focus();
+  }
+  form.noValidate=true;
+  form.oninput=invalidate;
+  form.onkeydown=e=>{ if (e.key==='Enter' && (e.isComposing || e.keyCode===229)) e.preventDefault(); };
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    if (validation) return;
+    const {order,value}=snapshot();
+    if (!places.some(p=>p.id===birth.placeId)) return problems([{path:'places',message:'出生点已移除',hint:'请重新选择出生点'}],order);
+    const conflict=groups.findIndex(g=>pendingIds.has(g));
+    if (conflict>=0) return problems([{path:`catalog.tagGroups[${conflict}]`,message:'原标签为空或重复',hint:'请为标签组选择不同的原标签'}],order);
+    validation=new AbortController();
+    const draft=AbortSignal.any([signal,validation.signal]);
+    error.replaceChildren(); submit.disabled=true;
+    try {
+      const result=await request(draft,'world-pack/validate',{worldPack:value});
+      if (draft.aborted || !form.isConnected) return;
+      if (result.errors.length) {
+        const missing = missingField(order);
+        problems(missing?[missing,...result.errors]:result.errors,order);
+      } else onPreview(value,result);
+    } catch(e) {
+      if (!draft.aborted) problems([{message:failure(e)}],order);
+    } finally {
+      if (!draft.aborted) {validation=undefined;submit.disabled=false;}
+    }
+  };
+  tabs.forEach(([title],i)=>menu.append(button(title,()=>{
+    if (tab!==i) { tab=i; draw(); }
+    menu.scrollIntoView({block:'nearest'});
+  })));
+  form.append(node('div','stack-xs',node('h2','','进阶编辑'),hint(`${source} · 只修改本页草稿，不影响原世界。`)),
+    menu,body,error,node('div','creator-footer inline',button('取消',()=>{invalidate();cancel();}),submit));
+  draw();
   return form;
 }
 function showBudgetReason(budget) {
