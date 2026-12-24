@@ -1,20 +1,22 @@
 # 第十七阶段 · Bilibili 渠道接口修复与开源 Mod 开发者生态开发指南
 
-**文档状态：规划待审（配合 [第十七阶段开发计划](17-Bilibili接口修复与开源Mod生态开发计划.md) 使用，尚未开始编码 · 2026-12-23 · 基准：[L0 设计哲学与架构原则 v1.3](../../design/设计哲学与架构原则.md)、[具身工具接口契约](../../design/contracts/具身工具接口契约.md)、[开发守则](../../../AGENTS.md)）**
+**2026-12-24 · 四层扩展方向已确认，尚未编码。** 以下为实施路径和拟新增接口。第十七阶段实现 L1/L2，制定 L3 玩法模块契约，并保留 L4 宿主适配器注册校验。完整 Gameplay Mod SDK、可执行玩法模块和农牧业 DLC 留待后续独立立项。
 
 [返回第十七阶段开发计划](17-Bilibili接口修复与开源Mod生态开发计划.md) · [返回总开发计划](开发计划.md) · [状态与发布记录](../STATUS.md)
 
----
+依据 [设计哲学 P01–P10](../../design/设计哲学与架构原则.md)、[具身工具接口契约](../../design/contracts/具身工具接口契约.md)、[模块交互协议](../../design/contracts/模块交互协议.md)、[数据与权限契约](../../design/contracts/数据与权限契约.md)、[第十六阶段开发指南](16-异世界沙盒引擎与自由创世开发指南.md)与[开发守则](../../../AGENTS.md)。
 
 ## 1. 模块边界与开发组所有权分工
 
 | 版本里程碑 | 负责团队与明确文件所有权 |
 |---|---|
 | **`17-M1`**<br>Bilibili 渠道接口修复与交互闭环 | - `ema_channels`：`vendor/companion/bilibili.mjs`（更新 SHA-256 指纹至 `scripts/build-friends.mjs`：`storageStatePath` 登录态注入、新版首页卡片选择器、`inspectBilibiliVideoViaBrowser` 轻量适配）、`src/town-bilibili.mjs`（`profile` 残留 `SingletonLock` 安全清理、`maxItems: 8` 多候选过滤、Worker↔主线程登录态同步、`mode: home/search/video` 实现与本地短时 TTL 缓存）、`src/town-channels.mjs`（对齐 `policy.timeout` 与 `browse` 透传可选查询参数）<br>- `ema_runtime`：`src/tool-catalog.mjs`（`browseFeed` `timeoutMs: 30000`、`ema-tools/9` 定义与向后兼容）、`src/conversation-tools.mjs`（`browseFeed` 可选 `{ mode, query }` Schema 符合 Gemini/OpenAI 严格规范）、`src/core.mjs`（`browseDigest` 兼容任意合法参数指纹与 `reconcile` 同步、提示词补充 Bilibili 只读使用边界）<br>- `ema_life_world`：`src/town-room.mjs`（允许私聊与空闲唤醒开放 `browseFeed`、`grant()` 校验参数摘要、`browse()` 透传安全参数）、`src/town-upgrade.mjs`（`seaside-r17-bilibili` 显式升级）<br>- `ema_webui`：`plugin/workbenches/ema-friends/ui/town.js`（展示最近浏览反馈或风控验证引导文案）<br>- `ema_qa`：`test/r17-bilibili-browse.test.mjs`、`test/ab-runtime.test.mjs`、`test/town.test.mjs` |
-| **`17-M2`**<br>开源 Mod 三层标准 `EmaMod v1` 与 CCv3 导入 | - `ema_life_world`：`src/mod-loader.mjs`（新增：`EmaMod v1` 静态扫描、依赖解析与 L1 内容合并）、`src/mod-rules.mjs`（新增：L2 声明式条件-效果沙盒求值器与 `world_custom_meters`）、`src/world-pack.mjs`（支持叠加 L1 Mod 内容包）<br>- `ema_runtime` & `ema_webui`：`src/ccv3-import.mjs`（新增：PNG `ccv3`/`chara` chunk 解析与 CCv2/CCv3 → EMA 角色卡安全转换）、`plugin/workbenches/ema-friends/lib/cards.mjs`（支持读取已启用 Mod 角色卡）、`plugin/workbenches/ema-friends/ui/town.{html,js,css}`（Mod 管理列表与 CCv3 卡片一键导入）<br>- `ema_channels`：`src/town-connections.mjs`（L3 渠道/外设适配器安全注册校验）<br>- `ema_qa`：`test/r17-mod-loader.test.mjs`、`test/r17-mod-rules.test.mjs`、`test/r17-ccv3-import.test.mjs` |
-| **`17-M3`**<br>`ema-mod` CLI、开源文档与发包总验收 | - `ema_ops` & `ema_life_world`：`scripts/ema-mod.mjs`（`init`/`check`/`pack` CLI）、`package.json`（注册 `mod:check`/`mod:pack` 脚本）、`examples/mods/{cyber-extension,alchemy-rules}/`（2 个官方开源示例 Mod）<br>- `ema_leader` & 全组：`README.md`（开源版主文档更新）、`docs/modding/{README,world-pack-v1,ema-mod-v1,rule-dsl,adapters}.md`、`docs/stages/document-registry.json`<br>- `ema_qa` & `ema_ops`：发包前跨 Preset + 第三方 Mod 兼容性测试、冷启动测试、安全清洁度扫描与实库受管上线验收 |
+| `17-M2` · 加载与存档 | `ema_life_world` 负责 `src/mod-loader.mjs`、`src/mod-state.mjs`、`src/mod-rules.mjs` 及世界、物品、配方、环境接入。`ema_leader` 串行整合 `src/universe.mjs`、`src/town.mjs` 和宿主服务。`ema_ops` 负责 `src/town-archive.mjs`、打包清单及隔离恢复 |
+| `17-M2` · 权限与界面 | `ema_runtime` 负责 `src/ccv3-import.mjs`、工具快照复核和 `src/mod-contract.mjs` 静态检查。`ema_webui` 负责 `lib/cards.mjs`、`ui/town.{html,js,css}` 与工坊入口。`ema_channels` 在 `src/town-connections.mjs` 负责 L4 注册校验 |
+| `17-M3` · 创作者交付 | `ema_ops` 负责 `scripts/ema-mod.mjs` 与 `package.json`，`ema_life_world` 负责 `examples/mods/`，`ema_leader` 汇总 `README.md`、`docs/modding/` 和文档登记 |
+| 独立复验 | 领域主责先交付对应测试。`ema_qa` 独立只读核对 R17-01～12 的行为与证据，`ema_ops` 负责旧包基线、同档重开和授权后的受管核验 |
 
----
+`lib/`、`ui/` 相对 `plugin/workbenches/ema-friends/`。跨域按领域接口、宿主与 UI、独立 QA 依次交接。新增文件同步纳入 `scripts/build-friends.mjs`、`scripts/friends-release.mjs` 和测试包。新增表在 `test/ab-ownership.test.mjs` 登记唯一写入方。除已有渠道修复外，本阶段不扩展联网能力。
 
 ## 2. `17-M1` 具体实现路径：修复角色无法使用 Bilibili 接口
 
@@ -49,49 +51,139 @@
 
 ---
 
-## 3. `17-M2` 具体实现路径：`EmaMod v1` 三层规范与 CCv3 导入
+## 3. `17-M2` 实现路径 · 四层扩展体系
 
-### 3.1 `EmaMod v1` 包结构与静态安全装载（`src/mod-loader.mjs`）
-Mod 目录（如 `<root>/mods/<modId>/`）标准布局：
+先用一个 L1 增量包贯通扫描、预览、启用、停用和重开，再接 L2 及角色卡。L3 的描述文件单独检查，L4 由宿主登记。两者均不得进入普通包加载器。下文的层级专指 Mod 类型，与架构文档层级、记忆分层无关。
+
+### 3.1 包、依赖和离线校验（R17-04）
+
+`src/mod-loader.mjs` 接受作者目录或 `.emamod.zip` 的受限字节流，生成只读候选。工坊只接受用户明确选择的包或受管 `mods/` 目录中的候选，不接收任意磁盘路径。启动发现文件不等于启用。
+
 ```text
-my-ema-mod/
-├── mod.json            # 清单：id, version, emaApi: "^1.0", layers: ["L1","L2"], checksums
-├── world-pack.json     # 可选：完整新世界 Preset（L1）
-├── content.json        # 可选：增量扩展（附加 items/recipes/spawnPool/books，L1）
-├── rules.json          # 可选：Safe Rule DSL 钩子数组（L2）
-├── personas/           # 可选：纯静态角色卡 TOML/PNG（L1）
-└── assets/             # 可选：地图底图、图标 PNG/WEBP/SVG（L1）
+cyber-extension/
+├── mod.json             # 必需的发行清单
+├── world-pack.json      # L1 完整新世界模板
+├── content.json         # L1 增量目录、书籍、配方与资源池
+├── personas/            # L1 静态角色卡
+├── assets/              # L1 地图、图标与主题资源
+└── rules.json           # L2 条件与效果
 ```
-- **装载校验原则**（复用 `cards.mjs` 安全原语）：
-  - `realpathSync` 校验无符号链接越界、`nlink === 1`、文件大小上限、拒绝未在 `mod.json` 声明的额外文件；
-  - 多 Mod 合并时采用**显式命名空间 `modId:defId`**，禁止无声明覆盖核心内置 `defId`，若两 Mod 冲突则显式提示并按启用顺序 fail-closed 报错。
 
-### 3.2 L2 Safe Rule DSL 设计（`src/mod-rules.mjs`）
-- 新增内核表 `world_custom_meters(worldInstanceId TEXT NOT NULL, targetType TEXT NOT NULL, targetId TEXT NOT NULL, meterKey TEXT NOT NULL, value INTEGER NOT NULL, minVal INTEGER NOT NULL, maxVal INTEGER NOT NULL, updatedAt INTEGER NOT NULL, PRIMARY KEY(worldInstanceId, targetType, targetId, meterKey)) STRICT`。
-- `rules.json` 仅支持纯结构化 AST（白名单操作符 `all`/`any`/`not`/`placeTag`/`weatherIs`/`holdingTag`/`meterLt`/`meterGt` 与 `deltaMeter`/`setEntityProp`/`emitHint`），每轮最多触发有界次数（`<= 16` 条）防死循环，**绝对零动态代码执行（无 `eval`/`Function`）**。
+除 `mod.json` 外按声明选择文件。至少包含一项内容。只接受与所声明层级一致的文件。`world-pack.json` 供新建，`content.json` 供叠加，两者分开预览。用完整模板建档时，将独立有效的 v1 设计冻结进新档。移除模板只影响以后选卡，已有世界仍能按原清单重开。以下是一个仅含 L1 增量的清单结构示意，实际长度和摘要由打包器根据内容生成。
 
-### 3.3 Character Card V2/V3 导入（`src/ccv3-import.mjs`）
-- 纯 JS 解析 PNG `tEXt` chunk（读取 `ccv3` 或回退 `chara` base64 UTF-8 JSON，严格限制 PNG 体积 <= 8MB、JSON <= 512KB）；
-- 将 `name`、`personality`/`description` 映射为 EMA `profile`（<= 800 字，过 `containsToolProtocol` 过滤），`mes_example`/`first_mes` 仅作创建期语气参考（绝不伪造进 `cognition_history`），可选将 `character_book` 转为 `WorldPack` `loreSummary` 草案。
+```json
+{
+  "schema": "ema.mod/v1",
+  "id": "example.cyber",
+  "version": "1.0.0",
+  "emaApi": "^1.0.0",
+  "layers": ["L1"],
+  "requires": [],
+  "files": [{"path":"content.json","size":128,"sha256":"<由 pack 生成>"}]
+}
+```
 
----
+1. **先限量，再解析。** 复用 `src/world-pack-archive.mjs` 中规范路径、重复键、逐项解压限额、CRC 和摘要核对逻辑，提取公共读取函数，保留 `.emaworld` 独立的文件白名单。对包体、解压总量、文件数、单项、JSON 深度和节点数设置同源常量，CLI 与宿主共用并测试边界。世界 JSON 沿用 4 MiB 上限。目录逐层检查真实路径和文件类型，拒绝链接、设备、重复名、未声明文件与可执行入口。资源只接受能安全验证的静态格式。清单列全载荷文件，不含清单自身。另算整包摘要锁定版本，校验和不证明作者身份。
+2. **解析依赖。** `requires` 每项为 `{id, versionRange}`。从本地已校验候选解析，检测缺失、循环、API 不兼容、同版本不同摘要和不可同时满足的版本要求。按依赖拓扑排序，同层按稳定 ID 排序。多解时展示可选版本，确认后固定每项的精确版本与摘要。禁止静默下载、自动追新和按加载顺序覆盖。
+3. **验证内容。** 内部用 `(modId, localId)` 标识来源。映射到 v1 时使用合法且长度不超过 64 的标识，如 `example.cyber.coil`，同步转换全部引用。检查映射碰撞、保留 ID、跨包引用是否声明依赖、工位与配方是否匹配。复用 `validateWorldPack`、`validateDesign` 及目录求值器。普通包不得声明海边专用 `seed` 或覆盖核心定义。错误统一返回包、文件、字段路径、原因和修复建议。
+4. **校验动作。** 从 `src/object-rules.mjs` 的设施交互和 `src/craft-recipes.mjs` 的 `inputBounds` 提取共用的能力检查。工坊列出该模板能用的动作，允许有对应配方且能由通用制作处理器执行的自定义用途。无处理路径的字符串不获得 `affordanceRef`。区分“用途没有实现”和“有定义、当前未摆放或缺材料”。在校验新包时拒绝前者，不能因此拒绝打开原有 v1 存档。
 
-## 4. `17-M3` 具体实现路径：`ema-mod` CLI 与发包清洁度门禁
+### 3.2 每个世界独立启停与恢复（R17-04、07）
 
-1. **`scripts/ema-mod.mjs` CLI**：
-   - `node scripts/ema-mod.mjs init <dir> --type world|extension|persona`：生成带注释的最小可运行模板；
-   - `node scripts/ema-mod.mjs check <dir>`：运行与宿主同源的 `validateWorldPack` + `validateModPackage` + `validateRuleDsl` + `checkNoPrivateKeys` 检查；
-   - `node scripts/ema-mod.mjs pack <dir> --out <file>`：生成含 SHA-256 清单的 `.emamod.zip` / `.emaworld` 发行包。
-2. **开源发包前清洁度与回归门禁**：
-   - 扫描工作区无 `.vault.toml`/`.project_config.toml`/私密路径泄露、示例 Mod 全量通过 `ema-mod check`、冷启动空白库 + `0.6.9` 实库前向迁移全绿。
+**入口。** `src/universe.mjs` 在 I11 下提供拟新增的 `world/mods` 查询、`world/mods/preview` 预演与 `world/mods/apply` 确认。校验 owner、世界实例、作用域和运行代次。预演返回当前修订号、变更摘要、依赖闭包、权限、冲突、受影响对象和恢复办法。确认携带 `requestId`、目标修订号和预演摘要，提交前重新解析并比对。同号同参返回原回执，同号异参、过期预览或目标已变化均拒绝。预览、刷新、取消不写正式世界。封存档先解封，交接中的世界暂缓变更。
+
+**状态归属。** `src/mod-state.mjs` 在目标世界库中通过前向幂等迁移维护以下记录，空集合等价于未安装。包字节与不可变快照按摘要保存，程序更新不得覆盖用户包。模块拿不到数据库连接。
+
+| 拟新增记录 | 关键字段及用途 |
+|---|---|
+| `world_mods` | `(worldInstanceId, modId)` 唯一，记录精确版本、摘要、依赖锁定、状态版本、启停状态、修订号与结算水位 |
+| `world_mod_state`、`world_custom_meters` | `(worldInstanceId, modId, targetType, targetId, key)` 唯一，保存声明范围内的扩展属性和有上下界的整数值。原实体的归属、库存与身体字段仍由原领域维护 |
+| `world_mod_receipts` | 以世界、模块、来源事件或管理请求、规则与实际阶段去重，记录输入摘要、模块版本、处理结果与内核回执关联。换包或重启不能重置已处理来源 |
+
+**加载与切换。** `src/world.mjs` 和 `src/world-pack-context.mjs` 继续验证并单次绑定冻结的创建清单。另以世界库句柄和模块修订号缓存有效目录，供 `item-catalog`、`craft-recipes`、物件、生态与展示使用。保持 `worldPackOf(db)` 和 `initialDesign()` 原语义。海边保留原校验摘要、专用配方及历史规则，额外目录在外层按命名空间组合。禁止重写原清单、重放种子或用进程级全局目录串档。
+
+| 管理操作 | 实施顺序与失败处理 |
+|---|---|
+| 启用 | 预先校验并构建候选快照，固定内容摘要。目标世界暂停接收新提交并等待在途操作交接，其他世界继续。单写事务内写锁定记录、初始状态与回执。提交成功后发布快照并使旧观察失效，失败保留原版 |
+| 更新 | 展示差异和受影响依赖，先核对可恢复快照。兼容版本保留既有值。状态版本改变仅允许内核支持的确定性迁移，无法安全转换就维持原版。崩溃后按已提交的锁定记录重新加载 |
+| 停用与重新启用 | 展示依赖者，有活动中的依赖者时拒绝单独停用。停止新用途和投放，保留实例、库存、状态和历史引用。保留解释旧实例所需的只读定义，禁止用新默认值重建。未结算制作或占用无法安全暂停时，说明阻碍并等待领取或解除。重新启用不重复发货、不补算停用期间、不重复播种 |
+| 缺包与恢复 | 只从已核对的锁定副本恢复。缺包或摘要不符时保留数据、标记待修复，无法保证一致性时限制该世界写入。提示补回精确版本或恢复一致批次。禁止自动换版、删档、静默清空或运行残缺规则 |
+
+`src/town-archive.mjs` 将版本锁、模块状态、去重记录与所需包快照纳入同批次受管备份及隔离恢复验证。导出 `.emaworld` 沿用创建清单，遇到无法独立解析的扩展引用时明确拒绝并列明依赖，禁止夹带模组存档或静默丢弃必要内容。穿越保留获准经历，模块数据、物品及动作授权留在原世界。到达后重新按当地启用集合和现场观察判定能力。
+
+### 3.3 L2 确定性规则与具身回执（R17-05、10）
+
+`src/mod-rules.mjs` 只解释经过校验的 JSON 语法树。输入是内核裁剪后的只读快照，输出是待校验的效果列表。规则无法取得脚本执行器、文件、网络、SQL、宿主对象或模型接口。
+
+| 触发点 | 接入位置 | 唯一来源 |
+|---|---|---|
+| `onUse` | `object-rules.mjs` 校验目标、用途和输入后 | 已授权的具体使用动作，制作类走 `onCraft`，避免同一动作触发两遍 |
+| `onEnterPlace` | `world.mjs` 移动实际到达时 | 到达阶段，查看地图、计划和移动失败均不触发 |
+| `onCraft` | 内核提交制作产出时 | 即时结算或耗时订单完成阶段，只对同一份产出结算一次，重复取件不触发 |
+| `onEnvTick` | `environment-rules.mjs` 与世界推进调用方 | 世界时钟已受理的时间区间。按水位合并推进，暂停不走时，不启独立计时器，不逐秒补跑 |
+
+- 条件限定 `all`、`any`、`not`、时间区间、`placeTag`、`weatherIs`、`holdingTag`、`meterLt`、`meterGt`。条件只能读取声明范围内、与当前目标有关的数据。不得借条件或失败差异泄露隐藏信息。
+- `deltaMeter` 只改本模块声明的数值并核对上下界。`setEntityProp` 只改本模块定义的有类型扩展属性。`emitHint` 仅在事实提交后生成局部可感知提示，不能指派行为或写入个人记忆。多模块按锁定依赖顺序、稳定规则 ID 求值。每个来源在全部模块合计最多匹配 16 条，另限语法树深度、访问节点和输出大小。超限整笔拒绝，不截取前半部分结算。规则输出不递归触发规则。
+- 角色动作从 I05 原生调用进入 I07，重验租约、工具快照、对象版本、可达性、资源和模块修订号。I02 只推进已获授权的阶段。内核在同一世界事务内提交基础变更、模块状态、事实与去重回执。失败整笔回滚，环境推进失败保留原水位并报告，禁止无界重试。由 I08 按实际可见范围投递，调用方获得与 `callId` 对应的反馈。程序不得从聊天正文提取动作。
+
+**贯通样例。** `alchemy-rules` 为已获准的制作配方增加工位热度。角色观察到工位，主动用 `use` 提交材料。实际产出后热度增加一次，本人看到结果，远处居民没有这笔现场反馈。材料不足时库存、热度和产物均不变。核对一次重复请求和一次关闭重开即可。规则本身新增模型尝试为零。
+
+### 3.4 工坊与角色卡（R17-06、07）
+
+`ui/town.{html,js,css}` 在世界管理页提供导入、检查、选择目标世界、预览差异、确认启停、更新和修复。分别显示已导入、已启用、已停用及待修复。错误可定位到依赖或字段。切换世界时清除旧预演，过期回执不得刷新另一个世界。桌面与窄屏使用同一套授权和校验。
+
+`src/ccv3-import.mjs` 接收 CCv2/CCv3 JSON 或 PNG 的 `ccv3`、`chara` 元数据，限制 PNG 为 8 MiB、解码后 JSON 为 512 KiB。核对版本、编码和长度，歧义内容拒绝。`name`、`personality`、`description` 映射为可审阅资料，`profile` 上限 800 字，复用 `containsToolProtocol` 与 `lib/cards.mjs` 校验。过长时提示修改。`first_mes`、`mes_example` 只作语气参考，`character_book` 可选择转为世界常识草案。忽略授权、脚本和工具设置。确认建角走第十六阶段独立新生入口，停用来源包不得删除已出生的朋友。
+
+### 3.5 L3 玩法模块契约（R17-07、08）
+
+**本期产物**为 `docs/modding/gameplay-contract.md`、版本化描述格式、`src/mod-contract.mjs` 纯数据校验器和 `examples/contracts/` 中的正反例。契约声明使用独立的 `schema` 与 `apiVersion`，不放入 `mod.json` 的 `layers`。CLI 返回“契约有效，本版本不可运行”。安装器对 L3、未知层和混装代码返回不支持原因，禁止降级执行。
+
+| 后续 SDK 须支持的能力 | 本期固定的接口约束 |
+|---|---|
+| 实体与组件 | 描述 `moduleId`、组件类型、所属实体、字段类型、范围、默认值和 `stateVersion`。只操作模块自有状态，不能增加核心表字段或取得存储句柄 |
+| 具身用途 | 声明目标模板、所需观察、输入、可用条件、耗时、中断和失败反馈。优先让 `observe` / `inspect` 暴露用途，由原生 `use` 携带临时引用。扩展名不授予权限 |
+| 演化与生命周期 | 由世界提供时间区间、进度水位和输入版本。描述启停、迁移、缺包、恢复和跨世界隔离。禁用时不结算，重启不重复应用 |
+| 变更与回执 | 输入限定为已授权范围的快照。输出只允许声明的状态与资源变更提案、可感知提示。由内核绑定来源、验证版本并原子提交，统一生成事实、回执与分视角投递 |
+| 模块协作 | 通过版本依赖、公开能力、物品标签和有可见范围的事件通信。禁止读取其他模块私有状态、跨域直写和递归派发 |
+| 资源与隔离 | 声明输入输出、计算、内存及触发上限。运行环境不得直接访问宿主、网络或模型。后续阶段再评估隔离方案并验证资源限制，本期不引入执行引擎 |
+
+用一份虚构仪表描述验证组件、用途、时间区间与预期变化的结构。反例覆盖未声明状态写入、跨模块私读和直接注册顶层工具。静态检查只能证明接口约束可表达，不能作为真实执行、隔离强度或事务正确性的证据。将来确需新增通用工具时，单独提交参数、现实限制、授权与撤销、版本兼容、费用上界和失败反馈，按 P04、I04、I05 评审；未经批准不进入工具目录。
+
+### 3.6 L4 宿主适配器（R17-07、10）
+
+原三层方案的宿主插件调整为 L4。由受信宿主通过 Penguin 插件契约登记适配器标识、版本、类型、权限和撤权方式。`src/town-connections.mjs` 核对绑定、目标世界和授权代次，视图通过 I11 取得授权投影。撤权时撤销旧句柄，迟到结果复验，禁止继续发送。普通包不得提供第三方代码入口或请求宿主凭据。本期用已有适配器的隔离替身核对登记、拒绝和撤销，不新增外部渠道。
+
+## 4. `17-M3` 创作者交付与验收
+
+### 4.1 CLI 与示例（R17-08、09）
+
+`node scripts/ema-mod.mjs` 提供以下子命令，`package.json` 暴露对应脚本。`README.md` 与 `docs/modding/{README,world-pack-v1,ema-mod-v1,rule-dsl,gameplay-contract,adapters}.md` 同步登记。文档标明可运行、仅可检查、需要宿主授权三种状态。
+
+| 子命令 | 预期行为 |
+|---|---|
+| `init <dir> --type <type>` | `<type>` 支持 `world`、`extension`、`rules`、`persona`。生成合法最小源目录和单独说明。`extension` 与 `rules` 分别对应 `examples/mods/cyber-extension`、`examples/mods/alchemy-rules`，两例各自可运行，也能在兼容世界共存 |
+| `check <dir>` 或 `check <file>` | 与宿主共用目录扫描、清单、依赖、v1、规则、卡片和资源校验。作者目录按当前文件生成候选清单，已打包输入必须核实原摘要。输出可定位诊断，失败返回非零 |
+| `check --contract <file>` | 只调用 L3 契约静态校验器，不分配执行权限，不加载代码 |
+| `pack <dir> --out <file>` | 校验后生成载荷长度和 SHA-256 清单，回读核对。纯世界模板沿用 `world-pack-archive.mjs` 输出 `.emaworld`，L1/L2 扩展输出 `.emamod.zip`，不接受 L3/L4、私人存档和备份 |
+
+### 4.2 回归入口与发布边界（R17-01～12）
+
+| 拟新增或复用入口 | 最小证据 |
+|---|---|
+| `test/r17-bilibili-browse.test.mjs`、`test/{town,ab-runtime}.test.mjs` | R17-01～03，隔离替身核对超时、状态一致、授权及只读回执 |
+| `test/r17-mod-{loader,rules}.test.mjs` | R17-04～05，合法内容、拒绝路径、四个触发点、实际效果与失败回滚。核对 I05、I07、I08 的关联及零额外模型尝试 |
+| `test/r17-ccv3-import.test.mjs`、`test/r17-mod-lifecycle.test.mjs`、`scripts/browser-town.mjs` | R17-06～07，卡片预览、两个世界启停与穿越、缺包、升级失败保留旧版、隔离恢复。1366 / 390 px 均可完成管理操作 |
+| `test/r17-mod-{contract,cli}.test.mjs`、`test/ab-ownership.test.mjs` | R17-07～10，L3 静态正反例与安装拒绝、L4 授权撤销、两例打包回读、G04 表归属。独立 QA 区分静态检查、模拟 SDK、真实内核及待验项 |
+| `scripts/build-friends.mjs`、`scripts/rehearse-friends.mjs`、文档治理 | R17-09～12，空档冷启动、旧 `0.6.9` 合成档与第十六阶段多世界档升级、多预设与第三方样例混装、整批恢复和发布清单。核对启停和关闭后无遗留任务、进程或资源占用。检查仓库拟发布内容及产物不含私密配置、凭据、个人路径、实库或备份。只记录问题类别和位置 |
+
+以下为实现后的交付命令。每组使用独立临时 HOME，示例命令只处理仓库静态样例。`pnpm test` 包含上述新增测试，开发中可单跑对应文件。
 
 ```bash
-# 第十七阶段全量验证命令
 pnpm build
 pnpm test
-node --test test/r17-bilibili-browse.test.mjs test/r17-mod-loader.test.mjs test/r17-mod-rules.test.mjs test/r17-ccv3-import.test.mjs
 node scripts/ema-mod.mjs check examples/mods/cyber-extension
 node scripts/ema-mod.mjs check examples/mods/alchemy-rules
+node scripts/ema-mod.mjs check --contract examples/contracts/meter.json
 pnpm test:sdk
 pnpm build:friends
 pnpm test:town:browser
@@ -99,3 +191,5 @@ node scripts/rehearse-friends.mjs
 pnpm docs:governance
 git diff --check
 ```
+
+验收以可复现的功能路径、状态和回执为准。离线通过后在 [STATUS](../STATUS.md) 与 [数据保护与切换](08-数据保护与切换.md) 分别留证。真实渠道、真实模型、实库升级和受管发布须分别具备授权。切换时依开发守则重采基线、审批、验证加密备份、干跑、原子切换并复核单写者、宿主编译、只读服务和各库数据。未做的项目保留待验。

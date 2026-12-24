@@ -457,13 +457,13 @@
       "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段「Bilibili 渠道接口修复与开源 Mod 开发者生态」开发计划（发包前收官 · 规划待审）：17-M1（修复 Bilibili 超时/Profile死锁/登录态同步/首屏容错与开放私聊只读浏览）、17-M2（EmaMod v1 三层开源 Mod 规范、L2 Safe Rule DSL 与 CCv2/CCv3 角色卡导入）、17-M3（ema-mod CLI、开源文档与发包安全清洁度总验收），含 R17-01~12 验收准则"
+      "purpose": "第十七阶段开发计划（四层扩展方向已确认，未编码）。保留 Bilibili 只读修复，交付 L1/L2 可安装 Mod、CCv2/CCv3、L3 玩法契约与 L4 宿主注册校验、创作者工具和 R17-01～12 验收范围"
     },
     {
       "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段「Bilibili 渠道接口修复与开源 Mod 开发者生态」开发指南（规划待审）：给出 browseFeed 30s 超时对齐与 SingletonLock 清理、storageStatePath 回灌与 maxItems:8 容错、私聊可用与 home/search/video 参数扩展、mod-loader 安全装载、mod-rules AST 沙盒求值、ccv3-import PNG chunk 解析与 ema-mod CLI 落地实现路径"
+      "purpose": "第十七阶段开发指南。Bilibili 只读修复、按世界锁定与启停、L1 内容和 L2 规则实现、具身回执、角色卡导入、L3 静态契约检查、L4 宿主授权、CLI 与隔离验收路径"
     },
     {
       "path": "docs/README.md",
