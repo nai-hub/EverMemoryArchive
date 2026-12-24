@@ -1,3 +1,4 @@
+import { isResident, residentSQL } from './residents.mjs';
 import { digest } from './runtime.mjs';
 import { activityCarries } from './material.mjs';
 import { publicFloorEntities, publicFacilities, checkEntityRemovable } from './object-rules.mjs';
@@ -13,7 +14,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
   const {regions: WORLD_REGIONS, regionInfo, sightCatalogList} = createRegionRegistry(pack);
   const facilityTemplates = fixtureTemplatesList(db);
   const ingredientCatalog = ingredientCatalogList(db);
-  const { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
+  const { join, landings, depart, arrive, relocate, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
   db.exec(`
@@ -122,6 +123,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
   }
 
   function currentJoint(id, placeId, jointId, at = tick()) {
+    if (!isResident(db, id)) return false;
     return !!get(`SELECT 1 FROM joint_participants j JOIN joint_activities h USING(activityId)
       JOIN world_invitations i ON i.invitationId=h.invitationId AND i.revision=h.invitationRevision
       JOIN joint_consents c ON c.invitationId=i.invitationId AND c.revision=i.revision AND c.personaId=j.personaId
@@ -175,7 +177,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       const peer = get(`SELECT d.displayName FROM world_actors a JOIN people p ON p.personaId=a.id AND p.enabled=1
         JOIN social_actors d ON d.personaId=a.id
         JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.isolatedZone IS NULL
-        WHERE a.id=? AND a.place=?`, ft.targetId, placeId);
+        WHERE a.id=? AND a.place=? AND ${residentSQL(db, 'a.id')}`, ft.targetId, placeId);
       return peer ? { kind: 'actor', name: peer.displayName } : null;
     }
     return null;
@@ -191,7 +193,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     const facOccMap = new Map();
     if (hasFacOcc) {
       for (const r of all(`SELECT o.personaId,e.id AS facilityId,e.name AS facilityName FROM entity_occupancy o
-        JOIN world_entities e ON e.id=o.entityId JOIN world_actors a ON a.id=o.personaId AND a.place=e.placeId`)) {
+        JOIN world_entities e ON e.id=o.entityId JOIN world_actors a ON a.id=o.personaId AND a.place=e.placeId
+        WHERE ${residentSQL(db, 'a.id')}`)) {
         facOccMap.set(r.personaId, { facilityId: r.facilityId, facilityName: r.facilityName });
       }
     }
@@ -227,7 +230,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
           WHERE g.activityId=m.activityId AND g.generation=m.generation
             AND (m.stage<>'asleep' OR f.kind='activity.progressed')
             AND f.schemaVersion=1 AND f.kind IN ('activity.started','activity.progressed')))
-      ORDER BY a.id`, at, at, carries).map(({ id, placeId, activity, jointId, activityId, progress, total, stage, since, due }) => {
+      WHERE ${residentSQL(db, 'a.id')} ORDER BY a.id`, at, at, carries).map(({ id, placeId, activity, jointId, activityId, progress, total, stage, since, due }) => {
       const occ = facOccMap.get(id);
       const actor = { id, placeId, ...(occ && { using: occ.facilityName, usingFacilityId: occ.facilityId }) };
       if (jointId && currentJoint(id, placeId, jointId, at)) activity = 'joint_activity';
@@ -295,13 +298,28 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     return out;
   }
 
+  // Freeze the visual upper bound before departure / immediately after arrival.
+  // The subject may already be gated for transfer; observers must still be here.
+  function witnesses({ personaId }) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    return all(`SELECT a.id FROM world_actors subject
+      JOIN social_actor_state target ON target.personaId=subject.id AND target.occluded=0
+      JOIN mat_lights l ON l.place=subject.place AND l.lit=1
+      JOIN world_actors a ON a.place=subject.place AND a.id<>subject.id
+      JOIN people p ON p.personaId=a.id AND p.enabled=1
+      JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.asleep=0
+        AND s.isolatedZone IS target.isolatedZone
+      WHERE subject.id=? AND ${residentSQL(db, 'a.id')}
+        AND NOT EXISTS (SELECT 1 FROM mat_activities m WHERE m.personaId=a.id
+          AND m.status='active' AND m.action='sleep') ORDER BY a.id`, personaId).map(r => r.id);
+  }
   function view(personaId,allPlans=false) {
     member(personaId);
     if (!get('SELECT 1 FROM world_actors WHERE id=?', personaId)) throw Error('FORBIDDEN');
     return project(personaId,allPlans);
   }
   function emptyMap() {
-    if (get('SELECT 1 FROM world_actors')) throw Error('FORBIDDEN');
+    if (get(`SELECT 1 FROM world_actors a WHERE ${residentSQL(db, 'a.id')}`)) throw Error('FORBIDDEN');
     return project(null,false);
   }
   function project(personaId,allPlans) {
@@ -449,5 +467,5 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     }
     return out;
   }
-  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, view, emptyMap, currentJoint };
+  return { join, landings, depart, arrive, relocate, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, view, emptyMap, currentJoint, witnesses };
 }

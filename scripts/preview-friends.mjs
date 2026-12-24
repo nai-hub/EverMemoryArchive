@@ -74,7 +74,8 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
       // Original single-town fixtures still exercise their direct HTTP contract.
       if (town && !multiworld && req.method==='GET' && req.url==='/api/town/worlds')
         return finish(200,JSON.stringify({legacy:true,worlds:[{worldInstanceId}]}));
-      const {status,body}=await api.handle({path:req.url.slice(4),method:req.method,headers:req.headers,body:text?JSON.parse(text):null});
+      const {pathname,searchParams}=new URL(req.url,origin);
+      const {status,body}=await api.handle({path:pathname.slice(4),query:Object.fromEntries(searchParams),method:req.method,headers:req.headers,body:text?JSON.parse(text):null});
       return finish(status,JSON.stringify(body));
     } catch {return finish(400);}
   });

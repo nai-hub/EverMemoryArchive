@@ -1,0 +1,66 @@
+// P03/P07/P08, I03/I05. A sessionless wake is not an authorization to
+// export everything seen later in a turn. Store only the input class, never
+// the conversation, a tool argument, message body or a temporary reference.
+import {digest} from './runtime.mjs';
+
+export function portableTurn(db,turnId) {
+  if (!turnId) return false;
+  try {
+    const w=db.prepare(`SELECT w.* FROM soul_turn_inputs i
+      JOIN turns t ON t.turnId=i.turnId AND t.wakeId=i.wakeId AND t.personaId=i.personaId
+      JOIN stimuli s ON s.wakeId=t.wakeId AND s.personaId=t.personaId AND s.permissionVersion=i.permissionVersion
+      JOIN wake_scope w ON w.wakeId=t.wakeId
+      WHERE i.turnId=? AND i.portable=1 AND i.restrictedBy IS NULL AND w.sessionId IS NULL
+        AND w.bindingVersion IS NULL AND w.reminderId IS NULL`).get(turnId);
+    return !!w && db.prepare('SELECT proof FROM scope_proof WHERE wakeId=?').get(w.wakeId)?.proof===digest(w);
+  } catch { return false; } // Unknown turn, unavailable evidence or a pre-ledger record.
+}
+
+// These are structured fields of trusted scene/tool projections, not a
+// search of prose. Notes can appear on fixtures, in books and inside items.
+function includesNotes(value) {
+  if (!value || typeof value!=='object') return false;
+  if (value.notes?.length || value.bulletins?.length) return true;
+  return Object.values(value).some(includesNotes);
+}
+const physical=new Set(['observe','inspect','move','take','put','use','open','close','eat','drink','sleep',
+  'read','rest','focus','controlActivity','startJoint','leaveJoint','say','invite','respond','changePlan',
+  'rememberIntent','declineReply']);
+// A deduplication or forget receipt can disclose the old local value.
+const asserted = r=>r?.status==='remembered' || (r?.status==='revised' && !r.targetHint);
+
+export function soulProvenance(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS soul_turn_inputs(
+    turnId TEXT PRIMARY KEY REFERENCES turns,personaId TEXT NOT NULL,wakeId TEXT NOT NULL,
+    permissionVersion INTEGER NOT NULL,portable INTEGER NOT NULL CHECK(portable IN (0,1)),
+    restrictedBy TEXT) STRICT`);
+  const beginRow=db.prepare(`INSERT INTO soul_turn_inputs VALUES(?,?,?,?,?,?)
+    ON CONFLICT(turnId) DO UPDATE SET portable=0,restrictedBy='repeat'`);
+  const restrict=db.prepare(`UPDATE soul_turn_inputs SET portable=0,restrictedBy=? WHERE turnId=? AND portable=1`);
+  function begin(c,view,channel,restrictedMemory=Object.keys(view.memoryCues??{}).length>0) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    const reason=c.sessionId || c.bindingVersion || c.privateLifeRecall || channel?.background!==true ||
+        channel.portableBackground!==true || channel.scope || channel.identity || channel.prior?.length ? 'channel'
+      : channel.inFocusWindow || !Array.isArray(view.chatInbox) ||
+        view.chatInbox.some(row=>row.inFocusWindow || row.recentMessages?.length) ? 'focus'
+      : !view.scene || includesNotes(view.scene) || includesNotes(view.sceneChanges) || includesNotes(view.life) ? 'scene'
+      : !view.plan || view.plan.intentions?.length || view.plan.commitments?.length || view.plan.goalHistory?.length ||
+        view.plan.relations?.length || view.plan.items?.length || view.plan.sources?.some(r=>
+          r.source==='currentLetter' || r.description?.text) ? 'plan'
+      : restrictedMemory || !view.memoryCues || view.memories?.length ? 'memory' : null;
+    if (beginRow.run(c.turnId,c.personaId,c.triggerRef,c.permissionVersion,Number(!reason),reason).changes!==1) {
+      throw Error('INPUT_PROVENANCE_FENCE');
+    }
+  }
+  function returned(c,name,value) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    // A rejected call carries no content. Successful reads, including
+    // notebook review and unclassified future tools, narrow permanently.
+    if (value?.status==='rejected' && Object.keys(value).every(key=>key==='status' || key==='reasonCode')) return;
+    if (name==='notebook' && value?.status==='saved') return;
+    if (name==='remember' && (asserted(value) || (value?.status==='batch' && value.results?.every(asserted)))) return;
+    if (physical.has(name) && value && !includesNotes(value)) return;
+    restrict.run(name??'unknown',c.turnId);
+  }
+  return {begin,returned};
+}

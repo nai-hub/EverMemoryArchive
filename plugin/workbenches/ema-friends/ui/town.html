@@ -169,9 +169,10 @@
                       </div>
                     </div>
                     <small>聊天用于私聊、公开聊天室和 QQ 回复。日常行动用于空闲决策、提醒和现场回应。仅列出 Penguin 中兼容的文字模型。</small>
+                    <small id="friend-settings-note">穿越时，聊天模型、日常行动模型、聊天思考强度和朋友圈开关都跟随这位朋友。开启后，是否在当前世界分享由她决定。旧动态留在原来的世界。</small>
                   </div>
                   <div class="inset row save-row">
-                    <label class="check"><input type="checkbox" id="sharing">允许这位朋友自主发布朋友圈</label>
+                    <label class="check"><input type="checkbox" id="sharing" aria-describedby="friend-settings-note">允许这位朋友自主发布朋友圈</label>
                     <button id="save-settings" class="primary">保存设置</button>
                   </div>
                 </form>

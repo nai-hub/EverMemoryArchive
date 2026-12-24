@@ -1,3 +1,5 @@
+import {soulProvenance} from './soul-provenance.mjs';
+import {residentSQL} from './residents.mjs';
 import {personalGoals} from './personal-goals.mjs';
 import {lifeOpportunities} from './life-opportunities.mjs';
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
@@ -304,7 +306,7 @@ export function openCore(options) {
       return row ? { sessionId: null, bindingVersion: 0, subjectKind: 'world_agent' } : undefined;
     };
     const subjectScopeOf = turnId => actors.scopeOf(turnId) ?? worldAgentScopeOf(turnId);
-    const shared={db,tx,now,person:actors.person,scopeOf:subjectScopeOf,worldInstanceId,clock};
+    const shared={...options.soulAccess,db,tx,now,person:actors.person,scopeOf:subjectScopeOf,worldInstanceId,clock};
     const memory=cognition({...shared,notesLookup:options.notesLookup,onCognitionChanged:options.onCognitionChanged,relationPeer:(eventId,owner)=>social.relationPeer(eventId,owner)});
     const events=delivery({...shared,ingest:memory.ingest});
     // Read the I04 root counter without creating a reservation. This mirrors
@@ -343,6 +345,7 @@ export function openCore(options) {
     db.exec(`CREATE TABLE IF NOT EXISTS native_calls(
       turnId TEXT REFERENCES turns,callId TEXT,digest TEXT NOT NULL,attemptId TEXT NOT NULL,
       state TEXT NOT NULL,receiptId TEXT, PRIMARY KEY(turnId,callId))`);
+    const inputs=options.soulAccess?soulProvenance(db):null;
     const remainingCalls=turnId=>limits.toolCalls-db.prepare('SELECT count(*) n FROM native_calls WHERE turnId=?').get(turnId).n;
     const getCall = (c,k) => db.prepare('SELECT * FROM native_calls WHERE turnId=? AND callId=?').get(c.turnId,k);
     const getWorldAgentCall = (c,k) => db.prepare('SELECT * FROM world_agent_calls WHERE turnId=? AND callId=?').get(c.turnId,k);
@@ -407,6 +410,7 @@ export function openCore(options) {
           WHERE turnId=? AND callId=? AND state='pending'`).run(result.receiptId,c.turnId,callId).changes) {
           throw Error('INCOMPLETE_NATIVE_CALL');
         }
+        if (!agent) inputs?.returned(c,callName,result.visible);
         if (!agent && ['observed','inspected'].includes(result.visible.status)) {
           // A first-person perception is not a world mutation.
           events.publish({...c,eventId:result.receiptId,receiptId:result.receiptId,
@@ -664,6 +668,7 @@ export function openCore(options) {
           const view=context(c);
           offered=view.life.opportunities??[];
           const channel=host.resolve?.(c);
+          let restrictedMemory=true;
           if (live && !channel) throw Error('MISSING_INPUT');
           if (channel) {
             const pub = isPublicRoomCtx(c, channel);
@@ -686,6 +691,7 @@ export function openCore(options) {
             const unreadSenders = extractUnreadSenders(view.chatInbox);
             const isBionicMemory = c.bionicMemory === true || channel.bionicMemory === true;
             view.memoryCues = memory.emerge(c, stimuliText, {
+              onPortableInputs:inputs && channel.portableBackground ? ok=>{restrictedMemory=!ok;} : undefined,
               isPublic: pub,
               presentActors: view.scene.actors?.map(a => a.name) ?? [],
               isInitiative: isInit,
@@ -721,6 +727,12 @@ export function openCore(options) {
             }
             if (closingSoon) view.socialClosingSoon = true;
           }
+          // Seal the *final* I03 projection before the first generation. A
+          // later I05 receipt can only restrict this turn, never upgrade it.
+          if (inputs) write(()=>{
+            if (!actors.authorize(c)) throw Error('FORBIDDEN');
+            inputs.begin(c,view,channel,restrictedMemory);
+          });
           result=await session(host,c,view,gate,handle,now,live,channel,gateCtx,remainingCalls,limits,policy,actors.authorize);
         }
       } catch (e) { result = {outcome:e.message==='CAPABILITY_UNAVAILABLE'?'CAPABILITY_UNAVAILABLE':'NEEDS_ATTENTION'}; }
@@ -829,6 +841,11 @@ export function openCore(options) {
         ? opts.maxRootTurns : (options.socialMaxTurnsPerRoot ?? 5);
       const maxDepth = Number.isSafeInteger(opts.maxDepth) && opts.maxDepth > 0 ? opts.maxDepth : 3;
       const ttlMs = Number.isSafeInteger(opts.ttlMs) && opts.ttlMs > 0 ? opts.ttlMs : 60000;
+      // A return renews presence, not eligibility of an old social event.
+      // Standalone worlds do not have a passage ledger.
+      const departure=db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='town_passages'").get()
+        ? `AND f.seq>COALESCE((SELECT max(p.cutoff) FROM town_passages p WHERE p.personaId=i.recipientRef
+            AND p.kind='resident.departed' AND p.stage='DEPARTED'),0)` : '';
       const rows = db.prepare(`
         SELECT i.commitRef,i.eventId, i.recipientRef AS recipientId, i.purpose, f.kind, f.turnId AS sourceTurnId,
                f.rootEventId, f.occurredAt, e.permissionVersion, e.description
@@ -838,9 +855,9 @@ export function openCore(options) {
         JOIN fact_scope fs USING(eventId)
         JOIN experiences e USING(commitRef)
         LEFT JOIN social_wakes sw ON sw.recipientId=i.recipientRef AND sw.eventId=i.eventId AND sw.purpose=i.purpose
-        WHERE i.consumerId='personal' AND i.purpose='memory' AND i.filtered=0
+        WHERE i.consumerId='personal' AND ${residentSQL(db,'i.recipientRef')} AND i.purpose='memory' AND i.filtered=0
           AND o.state='confirmed' AND fs.sessionId='' AND fs.bindingVersion=0
-          AND f.kind IN ('social.spoken','invitation.changed')
+          AND f.kind IN ('social.spoken','invitation.changed') ${departure}
           AND sw.eventId IS NULL AND NOT EXISTS(SELECT 1 FROM cleanup_failures x WHERE x.job='social-wake'
             AND x.source=i.commitRef AND (x.state='NEEDS_ATTENTION' OR x.retryAt>?))
         ORDER BY f.seq ASC LIMIT ?
@@ -1318,6 +1335,7 @@ export function openCore(options) {
             permissionVersion: plan.permissionVersion,
             sleepActivityId,
             session: scope.session,
+            portableInputs: scope.portableInputs,
             summaryText: parsed.summary,
             semanticTags: parsed.tags,
             sourceEventIds: parsed.sourceEventIds,
@@ -1406,6 +1424,25 @@ export function openCore(options) {
       recover: gate.recover,
       advance,
       register: actors.register,
+      stageIdentity:actors.stageIdentity,
+      passage:{
+        depart(ctx) {
+          social.depart(ctx);plans.depart(ctx);
+          const state=body.depart(ctx);
+          actors.retireIdentity(ctx.personaId);
+          return state;
+        },
+        arrive:(ctx,data)=>body.arrive(ctx,data),
+        activate(ctx) {memory.activateSoul(ctx);goals.activateSoul(ctx);},
+        permits(id,pv,r) {
+          const owner=['intention','commitment'].includes(r.category)?goals:memory;
+          return owner.permitsSoul(id,pv,r);
+        },
+        publish:events.residentFact,
+        cutoff:events.cutoff,
+        snapshot:ctx=>({memory:memory.soulSnapshot(ctx),goals:goals.soulSnapshot(ctx)}),
+        stage(ctx,data) {memory.stageSoul(ctx,data.memory);goals.stageSoul(ctx,data.goals);},
+      },
       rotate: actors.rotate,
       previewToolMigration: actors.previewToolMigration,
       authorizeToolMigration: actors.authorizeToolMigration,

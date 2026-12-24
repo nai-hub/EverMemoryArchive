@@ -1,3 +1,4 @@
+import {isResident} from './residents.mjs';
 import {turnJobs} from './cleanup.mjs';
 import {penguinCallLimits,resolveCallLimits} from './gate.mjs';
 import {turnControl,currentQueuedTurn} from './turn-control.mjs';
@@ -96,6 +97,27 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     tx(() => run(`INSERT INTO people(personaId,profile,permissionVersion,runtimeGeneration,enabled,tools,toolCatalogVersion,toolCatalogDigest)
       VALUES(?,?,1,1,1,?,?,?)`,personaId,profile,JSON.stringify(policy.tools),policy.catalogVersion,policy.catalogDigest));
   }
+  // I11 handover only. Keep source policy semantics and never acquire a
+  // tool absent from the local catalog or an earlier local authorization.
+  function stageIdentity(personaId,source,supported,returning) {
+    const prior=person(personaId),policy=currentPolicy({...source,enabled:1});
+    if (!db.isTransaction || !policy || !!prior!==returning || (prior && prior.profile!==source.profile)) throw Error('INVALID_IDENTITY');
+    const old=prior && currentPolicy({...prior,enabled:1});
+    const tools=policy.tools.filter(t=>supported.includes(t) && (!prior || old?.tools.includes(t)));
+    if (!returning) {
+      register({personaId,profile:source.profile,tools,catalogVersion:policy.catalogVersion});
+      if (!source.enabled) run('UPDATE people SET enabled=0 WHERE personaId=?',personaId);
+    } else {
+      if (!old || old.catalogVersion!==policy.catalogVersion) throw Error('INVALID_POLICY');
+      run(`UPDATE people SET runtimeGeneration=runtimeGeneration+1,enabled=?,tools=? WHERE personaId=?`,
+        +(!!prior.enabled && !!source.enabled),JSON.stringify(tools),personaId);
+    }
+  }
+  function retireIdentity(personaId) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    control.invalidate(personaId);
+    run('UPDATE people SET runtimeGeneration=runtimeGeneration+1 WHERE personaId=?',personaId);
+  }
   function applyPolicy(personaId,expected,{enabled,tools,catalogVersion=null}) {
     if (typeof enabled !== 'boolean') throw Error('INVALID_POLICY');
     const policy=configuredToolPolicy(tools,{catalogVersion});
@@ -156,7 +178,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     const hash = digest({personaId,contentRef,deadline,parentTaskRef,route,...(reminder && {reminder}),...(worldCausal && {worldCausal:true})});
     return write(() => {
       const p = person(personaId);
-      if (!p?.enabled) throw Error('FORBIDDEN');
+      if (!p?.enabled || !isResident(db,personaId)) throw Error('FORBIDDEN');
       const prior = get('SELECT * FROM stimuli WHERE sourceKey=?',sourceKey);
       if (prior) {
         if (prior.payloadDigest !== hash) throw Error('CONFLICT');
@@ -197,7 +219,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     const row=scopeFor(s.wakeId);
     const original=get(`SELECT 1 FROM stimuli s JOIN people p USING(personaId) WHERE s.wakeId=? AND p.enabled=1
       AND p.permissionVersion=s.permissionVersion AND p.runtimeGeneration=s.runtimeGeneration`,s.wakeId);
-    return !!original && !!row && (!row.reminderId || !!validReminder?.(row.reminderId,s.personaId,s.parentTaskRef));
+    return !!original && !!row && isResident(db,s.personaId) && (!row.reminderId || !!validReminder?.(row.reminderId,s.personaId,s.parentTaskRef));
   }
   function consume(wakeId) {
     return write(() => {
@@ -231,7 +253,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       // selecting an exact turn. A direct runtime claimant has no scheduler.
       if (!expectedTurn) control.expire(time,personaId);
       const p = person(personaId);
-      if (!p?.enabled) return null;
+      if (!p?.enabled || !isResident(db,personaId)) return null;
       const current=get("SELECT * FROM turns WHERE personaId=? AND state='running'",personaId);
       if (current) {
         if (current.expiresAt<=time || permitted(current)) return null;
@@ -301,5 +323,5 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
         outcome,c.turnId,c.leaseId).changes;
     });
   }
-  return {register,rotate,previewToolMigration,authorizeToolMigration,bindToolSet,toolSetAllows,signal,consume,confirm,claim,authorize,finish,person,turn,scopeOf};
+  return {stageIdentity,retireIdentity,register,rotate,previewToolMigration,authorizeToolMigration,bindToolSet,toolSetAllows,signal,consume,confirm,claim,authorize,finish,person,turn,scopeOf};
 }

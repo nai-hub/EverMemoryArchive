@@ -1,4 +1,5 @@
-/* 星渡邮局 · palette and pixel art from EMA 正式版. See town-sources.txt. */
+/* 星渡邮局 · palette and pixel art from EMA 正式版. See town-sources.txt.
+   星渡行程单 · 同一张工坊纸页先看起讫与寄存，再确认落点。 */
 :root {
   color-scheme:dark;
   --bg:#11162b; --surface:#1b2240; --raised:#242d50; --hover:#303960; --line:#3a4365;
@@ -413,6 +414,22 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
 #portrait .avatar { width:62px; height:62px; }
 #sheet[open]:has(#persona:not([hidden]),#construction:not([hidden]),#book-revise:not([hidden])) { width:min(650px,94vw); }
 #cards h3 { margin:0; }
+#cards .design-person { margin:16px 0 -8px; }
+.transfer-menu:empty { display:none; }
+#cards .transfer-menu:not(:empty) { margin-bottom:12px; padding-bottom:16px; border-bottom:1px solid var(--line); }
+#welcome .transfer-menu:not(:empty) { margin-block:10px; }
+.transfer-menu button { flex:1 0 auto; }
+.transfer-stage button { flex:none; }
+.transfer-stage strong { color:var(--gold); }
+.transfer-route { display:grid; gap:8px; white-space:normal; }
+.transfer-route strong { color:var(--gold); font-size:17px; }
+.transfer-route>div { display:flex; align-items:flex-start; gap:8px; padding-bottom:12px; border-bottom:1px solid var(--line); }
+.transfer-route svg { margin-top:2px; color:var(--gold); }
+.transfer-progress { color:var(--gold); }
+#transfer .actions { gap:8px; }
+@media(max-width:460px) {
+  #transfer .actions button { flex:1 0 auto; padding-inline:12px; }
+}
 #card-list { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:6px 0 10px; }
 .card-tile { flex-direction:column; justify-content:flex-start; background:var(--raised); border-color:#56688f; color:var(--ink); gap:5px; padding:14px 5px; }
 .card-tile[aria-pressed=true] { background:#3a3550; color:var(--gold); border-color:var(--gold); box-shadow:inset 0 -3px var(--gold); }

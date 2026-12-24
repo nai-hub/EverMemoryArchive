@@ -46,5 +46,5 @@ export function townModels(db,entries,requireThat) {
     return model.thinking[0];
   }
   const choice=(id,chat)=>catalog.get(preferences(id)[chat?'chatModel':'lifeModel']);
-  return {update,initial,validate,preferences,choice,available:()=>catalog.size>0,view:()=>publicModels,select:c=>choice(c.personaId,isChat(c))};
+  return {inherit:(id,prefs)=>save.run(id,prefs.chatModel,prefs.lifeModel),update,initial,validate,preferences,choice,available:()=>catalog.size>0,view:()=>publicModels,select:c=>choice(c.personaId,isChat(c))};
 }

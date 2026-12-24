@@ -1,3 +1,5 @@
+import {portableTurn} from './soul-provenance.mjs';
+import {isResident} from './residents.mjs';
 import {randomUUID} from 'node:crypto';
 import {digest,sessionKey,containsToolProtocol,id as validId} from './runtime.mjs';
 const publicMemoryKey=bindingVersion=>digest([sessionKey({channelPluginId:'ema-town',accountRef:'local',ownerId:'owner',scope:'public',
@@ -32,7 +34,7 @@ export function validNote(a) {
 const unavailable=()=>({status:'rejected',reasonCode:'NOT_AVAILABLE'});
 const pageSize=20;
 const reviewSize=4;
-export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultCognition,roomOps:defaultRoomOps,identityOps:defaultIdentityOps,editExchange:defaultEditExchange,editMoment:defaultEditMoment,renameIdentity:defaultRenameIdentity}) {
+export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onNoteSaved,cognition:defaultCognition,roomOps:defaultRoomOps,identityOps:defaultIdentityOps,editExchange:defaultEditExchange,editMoment:defaultEditMoment,renameIdentity:defaultRenameIdentity}) {
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   db.exec(`CREATE TABLE IF NOT EXISTS town_notes(
     noteId TEXT PRIMARY KEY, noteRef TEXT UNIQUE NOT NULL, persona TEXT NOT NULL REFERENCES town_people,
@@ -45,6 +47,152 @@ export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultC
     CREATE INDEX IF NOT EXISTS town_sessions_author ON town_sessions(persona,at DESC);
     CREATE INDEX IF NOT EXISTS town_messages_author ON town_messages(sender,at DESC);
     CREATE INDEX IF NOT EXISTS town_moments_author ON town_moments(sender,at DESC);`);
+
+  // Stable origin + monotonically increasing personal revision; neither town's
+  // clock is a version. Original receipts stay put. A new native edit is
+  // certified by its own local receipt, never by a synthetic imported call.
+  if (soulAccess) {
+    db.exec(`CREATE TABLE IF NOT EXISTS town_soul_notes(
+      soulId TEXT NOT NULL,origin TEXT NOT NULL,sourceId TEXT NOT NULL,permissionVersion INTEGER NOT NULL,
+      persona TEXT NOT NULL,localPermission INTEGER NOT NULL,noteRef TEXT UNIQUE NOT NULL,body TEXT NOT NULL,
+      PRIMARY KEY(soulId,origin,sourceId)) STRICT;
+      CREATE TABLE IF NOT EXISTS town_note_revisions(
+        soulId TEXT NOT NULL,origin TEXT NOT NULL,sourceId TEXT NOT NULL,revision INTEGER NOT NULL,
+        receipt TEXT UNIQUE NOT NULL REFERENCES town_tools(receipt) DEFERRABLE INITIALLY DEFERRED,
+        proof TEXT NOT NULL, PRIMARY KEY(soulId,origin,sourceId,revision)) STRICT`);
+    const cols=new Set(all('PRAGMA table_info(town_soul_notes)').map(r=>r.name));
+    for (const [key,type] of Object.entries({revision:'INTEGER NOT NULL DEFAULT 1',basis:'TEXT',localGeneration:'INTEGER',localDue:'INTEGER'})) {
+      if (!cols.has(key)) db.exec(`ALTER TABLE town_soul_notes ADD COLUMN ${key} ${type}`);
+    }
+  }
+  const original=`SELECT n.noteId,n.kind,n.audience,n.title,n.text,n.progress,n.at,n.dueAt,r.turnId FROM town_notes n
+    JOIN town_tools r ON r.receipt=n.receipt JOIN native_calls k USING(turnId,callId)
+    JOIN turns t USING(turnId) JOIN stimuli s USING(wakeId)
+    WHERE n.persona=? AND t.personaId=n.persona AND n.permissionVersion=? AND s.personaId=n.persona
+      AND s.permissionVersion=n.permissionVersion AND s.runtimeGeneration=n.runtimeGeneration
+      AND k.state='returned' AND k.receiptId=n.receipt AND json_extract(r.result,'$.noteRef')=n.noteRef
+      AND json_extract(r.result,'$.kind')=n.kind AND json_extract(r.result,'$.audience')=n.audience
+      AND (json_extract(r.result,'$.status')='saved' OR (n.audience='self' AND json_extract(r.result,'$.status')='withdrawn'))`;
+  const author=id=>one('SELECT permissionVersion pv,runtimeGeneration rg FROM people WHERE personaId=? AND enabled=1',id);
+  function localNote({noteId,turnId,dueAt,...body},permissionVersion) {
+    return {origin:worldInstanceId,sourceId:noteId,permissionVersion,revision:1,body,
+      basis:{root:digest({noteId,...body}),audience:body.audience}};
+  }
+  // Source callbacks verify evidence locally. They must never recurse through
+  // soulAuthority, require the writer still to reside here, or return text.
+  function verify(id,pv,{origin,sourceId,revision,proof,purpose},local) {
+    if (purpose!=='notebook' || author(id)?.pv!==pv) return false;
+    if (revision===1) {
+      const row=one(`${original} AND n.noteId=?`,id,pv,sourceId);
+      return !!row && origin===worldInstanceId && localNote(row,pv).basis.root===proof &&
+        (portableTurn(db,row.turnId) || local);
+    }
+    const row=one(`SELECT r.turnId FROM town_note_revisions e JOIN town_tools r USING(receipt)
+      JOIN native_calls k USING(turnId,callId) JOIN turns t USING(turnId) JOIN stimuli s USING(wakeId)
+      WHERE e.soulId=? AND e.origin=? AND e.sourceId=? AND e.revision=? AND e.proof=?
+        AND k.state='returned' AND k.receiptId=e.receipt AND t.personaId=? AND s.personaId=t.personaId
+        AND s.permissionVersion=? AND json_extract(r.result,'$.status')='saved'`,
+      soulAccess.soulFor(id),origin,sourceId,revision,proof,id,pv);
+    return !!row && (portableTurn(db,row.turnId) || local);
+  }
+  const permitsSoul=(id,pv,r)=>verify(id,pv,r,false);
+  function permitted(id,soulId,r,exporting=false) {
+    const {origin,sourceId,permissionVersion,body,basis}=r;
+    if (!body || !basis || (body.audience!=='self' && body.audience!==basis.audience)) return false;
+    const check=(world,pv,revision,proof)=>{
+      const req={category:'note',purpose:'notebook',origin,sourceId,revision,proof};
+      return world===worldInstanceId ? verify(id,pv,req,!exporting) :
+        soulAccess.soulAuthority({...req,worldInstanceId:world,soulId,permissionVersion:pv})===true;
+    };
+    // A withdrawal only narrows the certified audience. No text from the
+    // withdrawing turn is needed or forwarded, even in a private conversation.
+    const proof=digest({noteId:sourceId,...body,audience:basis.audience});
+    if (!check(origin,permissionVersion,1,basis.root)) return false;
+    return basis.writer ? check(basis.writer,basis.pv,basis.revision,proof) : proof===basis.root;
+  }
+  function projections(id,pv,rg,soulId,ref=null) {
+    return all(`SELECT origin,sourceId,permissionVersion,revision,noteRef,body,basis,localDue FROM town_soul_notes
+      WHERE soulId=? AND persona=? AND localPermission=? AND localGeneration=? AND (? IS NULL OR noteRef=?)
+      ORDER BY rowid DESC`,soulId,id,pv,rg,ref,ref)
+      .map(r=>({...r,body:JSON.parse(r.body),basis:JSON.parse(r.basis)}));
+  }
+  // Recheck on both sides of the handoff. A replacement whose proof was
+  // lost in transit must still suppress any older shared projection.
+  function portableCopy(id,soulId,r) {
+    const {origin,sourceId,permissionVersion,revision}=r;
+    const key={origin,sourceId,permissionVersion,revision};
+    if (!r.basis?.homeOnly && permitted(id,soulId,r,true)) return {...key,body:r.body,basis:r.basis};
+    return {...key,body:null,basis:null};
+  }
+  function soulSnapshot({personaId:id,soulId}) {
+    const p=author(id);
+    if (!p || soulAccess.soulFor(id)!==soulId) return [];
+    const out=[];
+    for (const row of all(`${original} AND n.runtimeGeneration=?`,id,p.pv,p.rg)) {
+      if (portableTurn(db,row.turnId)) out.push(localNote(row,p.pv));
+    }
+    for (const r of projections(id,p.pv,p.rg,soulId)) {
+      if (!r.basis?.homeOnly) out.push(portableCopy(id,soulId,r));
+    }
+    return out;
+  }
+  function stageSoul({personaId:id,soulId},notes) {
+    const p=author(id);
+    if (!p) return;
+    requireThat(db.isTransaction && soulAccess.soulFor(id)===soulId,'CONFLICT');
+    const save=(r,due=null)=>run(`INSERT INTO town_soul_notes
+      (soulId,origin,sourceId,permissionVersion,persona,localPermission,noteRef,body,revision,basis,localGeneration,localDue)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(soulId,origin,sourceId) DO UPDATE SET
+        noteRef=excluded.noteRef,body=excluded.body,revision=excluded.revision,basis=excluded.basis,
+        localGeneration=excluded.localGeneration,localDue=excluded.localDue
+      WHERE persona=excluded.persona AND localPermission=excluded.localPermission
+        AND (revision<excluded.revision OR (localGeneration IS NULL AND basis IS NULL))`,
+      soulId,r.origin,r.sourceId,r.permissionVersion,id,p.pv,randomUUID(),JSON.stringify(r.body),r.revision,
+      JSON.stringify(r.basis),p.rg,due);
+    for (const r of notes) {
+      requireThat(Number.isSafeInteger(r.revision) && r.revision>0,'CONFLICT');
+      save(portableCopy(id,soulId,r));
+    }
+    // A non-portable original has never left this store. Reauthorize it
+    // against its own receipt and current permission, not an old turn lease.
+    for (const row of all(`${original} AND n.runtimeGeneration<?`,id,p.pv,p.rg)) {
+      if (portableTurn(db,row.turnId)) continue;
+      const r=localNote(row,p.pv);
+      r.basis.homeOnly=true;
+      save(r,row.dueAt);
+    }
+    for (const r of all(`SELECT sourceId,origin FROM town_soul_notes WHERE soulId=? AND persona=? AND localPermission=?
+        AND localGeneration<>?`,soulId,id,p.pv,p.rg)) {
+      run(`UPDATE town_soul_notes SET localGeneration=?,noteRef=? WHERE soulId=? AND origin=? AND sourceId=?`,
+        p.rg,randomUUID(),soulId,r.origin,r.sourceId);
+    }
+  }
+  function carried(id,pv,kind) {
+    const soulId=soulAccess?.soulFor(id);
+    if (!soulId || !isResident(db,id)) return [];
+    const p=author(id);
+    if (p?.pv!==pv) return [];
+    return projections(id,pv,p.rg,soulId).filter(r=>(!kind || r.body?.kind===kind) && permitted(id,soulId,r))
+      .map(r=>({...r.body,noteRef:r.noteRef,dueAt:r.localDue}));
+  }
+  function revise(c,a,noteRef,at,receipt) {
+    const {personaId:id,permissionVersion:pv,runtimeGeneration:rg}=c;
+    const soulId=soulAccess?.soulFor(id);
+    if (!soulId) return null;
+    const [r]=projections(id,pv,rg,soulId,a.noteRef);
+    const withdraw=a.operation==='withdraw';
+    if (!r || !permitted(id,soulId,r) || (withdraw?r.body.audience!=='owner':r.body.kind!==a.kind)) return null;
+    const revision=r.revision+1;
+    const body=withdraw?{...r.body,audience:'self'}:
+      {kind:a.kind,audience:a.audience,title:a.title,text:a.text,progress:a.progress??null,at};
+    const basis=withdraw?r.basis:{root:r.basis.root,writer:worldInstanceId,pv,revision,audience:a.audience,
+      ...(r.basis.homeOnly && {homeOnly:true})};
+    if (!run(`UPDATE town_soul_notes SET noteRef=?,revision=?,body=?,basis=?,localDue=?
+      WHERE soulId=? AND origin=? AND sourceId=? AND noteRef=? AND revision=?`,noteRef,revision,JSON.stringify(body),
+      JSON.stringify(basis),withdraw?r.localDue:a.dueAt??null,soulId,r.origin,r.sourceId,a.noteRef,r.revision).changes) return null;
+    run('INSERT INTO town_note_revisions VALUES(?,?,?,?,?,?)',soulId,r.origin,r.sourceId,revision,receipt,digest({noteId:r.sourceId,...body}));
+    return r.body;
+  }
 
   // core.handle checks the live gate before dispatch. The mutation, town_tools
   // receipt and native_calls completion share that same write transaction.
@@ -69,23 +217,32 @@ export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultC
             AND ((?=1 AND s.contentRef='initiative' AND s.confirmed=1 AND i.turnId IS NULL)
               OR (?=0 AND i.seenAt IS NOT NULL))`,
           c.turnId,callId,digest([name,a]),c.attemptId,c.personaId,c.leaseId,ms,c.permissionVersion,c.runtimeGeneration,+idle,+idle);
-    if (!gateOk) return unavailable();
+    if (!gateOk || !isResident(db,c.personaId)) return unavailable();
     const scope=[c.personaId,c.permissionVersion,c.runtimeGeneration];
     const own='persona=? AND permissionVersion=? AND runtimeGeneration=?';
     if (a.operation==='review') {
       const rows=all(`SELECT noteRef,at,kind,audience,title,text,progress,dueAt FROM town_notes WHERE ${own}
         AND (? IS NULL OR kind=?) ORDER BY at DESC,rowid DESC LIMIT ? OFFSET ?`,
         ...scope,a.kind??null,a.kind??null,reviewSize+1,reviewSize*a.page);
+      const offset=reviewSize*a.page;
+      const extra=carried(c.personaId,c.permissionVersion,a.kind);
+      if (extra.length && rows.length<=reviewSize) {
+        const count=one(`SELECT count(*) n FROM town_notes WHERE ${own} AND (? IS NULL OR kind=?)`,...scope,a.kind??null,a.kind??null).n;
+        rows.push(...extra.slice(Math.max(0,offset-count)));
+      }
       return {status:'notes',entries:rows.slice(0,reviewSize).filter(r=>!containsToolProtocol(r.title) && !containsToolProtocol(r.text)),more:rows.length>reviewSize};
     }
     const noteRef=randomUUID(),at=Math.floor(ms/1000);
-    const old=a.operation==='create'?null:one(`SELECT noteId,kind,audience FROM town_notes WHERE ${own} AND noteRef=?`,...scope,a.noteRef);
+    let old=a.operation==='create'?null:one(`SELECT noteId,kind,audience FROM town_notes WHERE ${own} AND noteRef=?`,...scope,a.noteRef);
     const withdraw=a.operation==='withdraw';
-    if (a.operation!=='create' && (!old || (withdraw?old.audience!=='owner':old.kind!==a.kind))) return unavailable();
-    if (!old) {
+    if (!old && a.operation!=='create') {
+      old=revise(c,a,noteRef,at,receipt);
+      if (!old) return unavailable();
+    } else if (!old) {
       run('INSERT INTO town_notes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',randomUUID(),noteRef,...scope,a.kind,a.audience,
         a.title,a.text,a.progress??null,a.dueAt??null,at,receipt);
-    } else if (withdraw) {
+    } else if (withdraw?old.audience!=='owner':old.kind!==a.kind) return unavailable();
+    else if (withdraw) {
       run(`UPDATE town_notes SET audience='self',noteRef=?,at=?,receipt=? WHERE noteId=?`,noteRef,at,receipt,old.noteId);
     } else {
       run(`UPDATE town_notes SET noteRef=?,audience=?,title=?,text=?,progress=?,dueAt=?,at=?,receipt=? WHERE noteId=?`,
@@ -241,11 +398,21 @@ export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultC
     const person=one(`SELECT t.name,t.address,t.trainingSource,p.permissionVersion pv,p.runtimeGeneration rg,
       (SELECT min(at) FROM town_sessions WHERE persona=t.id) created
       FROM town_people t JOIN people p ON p.personaId=t.id AND p.enabled=1 WHERE t.id=?`,id);
-    requireThat(person,'NOT_AVAILABLE');
+    requireThat(person && isResident(db,id),'NOT_AVAILABLE');
     const {name,address,trainingSource,pv,rg,created}=person;
     const streams=tab==='profile'?[]:[notes,...(sources[tab]??[])];
     const params={};
-    if (tab!=='profile') Object.assign(params,{id,tab,pv,rg});
+    if (tab!=='profile') {
+      Object.assign(params,{id,tab,pv,rg});
+      const shared=carried(id,pv,tab).filter(n=>n.audience==='owner');
+      if (shared.length) {
+        params.shared=JSON.stringify(shared);
+        streams.push(`SELECT value->>'at' at,4 rank,-1-key ord,value->>'title' title,value->>'text' text,
+          '本人主动分享 · 过往记录' source,value->>'progress' progress,NULL dueAt,NULL room,NULL seq,NULL tags,
+          NULL rawKind,NULL rawId,NULL noteKind,NULL cogKind,NULL cogSubject,NULL cogValue,NULL userText,NULL replyText
+          FROM json_each($shared)`);
+      }
+    }
     if (tab==='profile' && hasTable('persona_cognitions')) {
       params.id=id;
       streams.push(profileCognitions);
@@ -348,7 +515,7 @@ export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultC
     const doRenameIdentity=renameIdentity??identityOps?.renameIdentity??defaultRenameIdentity??defaultIdentityOps?.renameIdentity;
     const person=one(`SELECT t.id,t.name,t.address,p.permissionVersion pv,p.runtimeGeneration rg
       FROM town_people t JOIN people p ON p.personaId=t.id AND p.enabled=1 WHERE t.id=?`,personaId);
-    requireThat(person,'NOT_AVAILABLE');
+    requireThat(person && isResident(db,personaId),'NOT_AVAILABLE');
     const {pv,rg}=person;
 
     if (targetKind==='cognition') {
@@ -462,6 +629,10 @@ export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultC
     if ((typeof active === 'function' && !active()) || !validId(personaId) ||
         !Number.isSafeInteger(permissionVersion) || !Number.isSafeInteger(runtimeGeneration) ||
         typeof query !== 'string' || !query.trim()) return [];
+    if (soulAccess) {
+      const p=author(personaId);
+      if (p?.pv!==permissionVersion || p.rg!==runtimeGeneration || !isResident(db,personaId)) return [];
+    }
     const norm = s => s.normalize('NFKC').toLowerCase();
     const q = norm(query.trim());
     const terms = q.split(/\s+/).filter(Boolean);
@@ -469,6 +640,7 @@ export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultC
       WHERE persona=? AND permissionVersion=? AND runtimeGeneration=? AND (?=0 OR audience='owner')
       ORDER BY at DESC,rowid DESC LIMIT 256`,
       personaId, permissionVersion, runtimeGeneration, publicOnly ? 1 : 0);
+    rows.push(...carried(personaId,permissionVersion).filter(n=>!publicOnly || n.audience==='owner'));
     const hits = [];
     for (const r of rows) {
       if (containsToolProtocol(r.title) || containsToolProtocol(r.text)) continue;
@@ -490,5 +662,5 @@ export function townGrowth({db,now,active,changed,onNoteSaved,cognition:defaultC
     return hits;
   }
 
-  return {execute,growth,searchNotes,edit};
+  return {execute,growth,searchNotes,edit,permitsSoul,soulSnapshot,stageSoul,carried};
 }

@@ -410,7 +410,15 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
   }
   const schedule=planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarget,reminderDelivery,validReminder});
   const hasActiveRoute=personaId=>!!activeRouteOf(db,personaId,clock(),person?.(personaId));
-  return {view,page,resolve,apply,observeRoute:routes.observe,repairSchedule:schedule.repairSchedule,
+  function depart({personaId}) {
+    schedule.depart(personaId);
+    const plan=calendar({personaId});
+    if (!plan) return;
+    const changed=db.prepare(`UPDATE appointments SET state='expired',revision=revision+1
+      WHERE planId=? AND state IN ('scheduled','active')`).run(plan.planId);
+    if (changed.changes) run('UPDATE calendars SET revision=revision+1 WHERE planId=?',plan.planId);
+  }
+  return {depart,view,page,resolve,apply,observeRoute:routes.observe,repairSchedule:schedule.repairSchedule,
     due:schedule.due,acquire:schedule.acquire,settle,blockedMovement,remind:schedule.remind,validReminder,hasActiveRoute};
 }
 

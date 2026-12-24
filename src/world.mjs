@@ -1,3 +1,4 @@
+import { isResident } from './residents.mjs';
 import {customPack, bindWorldPack} from './world-pack-context.mjs';
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
 import {createCatalogRegistry, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
@@ -315,13 +316,14 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         now() < c.expiresAt && authorize(c) === true;
     }
     if (c.subjectKind && c.subjectKind !== 'persona') return false;
-    return [c.worldInstanceId, c.personaId, c.turnId, c.leaseId, c.rootEventId].every(text) &&
+    return [c.worldInstanceId, c.personaId, c.turnId, c.leaseId, c.rootEventId].every(text) && isResident(db, c.personaId) &&
       (snapshot && c.attemptId == null || text(c.attemptId)) &&
       version(c.permissionVersion) && version(c.runtimeGeneration) && Number.isFinite(c.expiresAt) &&
       now() < c.expiresAt && authorize(c) === true;
   }
 
   function scene(c) {
+    if (!isResident(db, c.personaId)) return null;
     const actor = db.prepare(`SELECT a.place,a.revision,p.name,s.ref_key FROM world_actors a
       JOIN world_places p ON p.id=a.place CROSS JOIN world_seed s WHERE a.id=?`).get(c.personaId);
     if (!actor) return null;
@@ -796,7 +798,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const fac = s.facilities?.find(f => f.facilityRef === targetRef);
     if (fac) return { kind: 'facility', id: fac.id, name: fac.name, revision: fac.revision };
     const item = [...s.items, ...s.inventory].find(i => i.itemRef === targetRef);
-    if (item) return { kind: item.object ? 'object' : 'item', id: item.id, name: item.name, revision: item.revision };
+    if (item && !item.deposit) return { kind: item.object ? 'object' : 'item', id: item.id, name: item.name, revision: item.revision };
     const peer = s.actors?.find(a => a.actorRef === targetRef && !a.ambiguous);
     if (peer) return { kind: 'actor', id: peer.personaId, name: peer.name };
     return null;

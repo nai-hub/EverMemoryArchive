@@ -1,3 +1,4 @@
+import {bindResidents,isResident,residentSQL} from './residents.mjs';
 import {townTools as tools,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,sceneTownTools,bionicTownTools,culinaryTownTools,perceptionTownTools} from './tool-catalog.mjs';
 import {digest,containsToolProtocol} from './runtime.mjs';
 import {cleanupLedger} from './cleanup.mjs';
@@ -49,7 +50,7 @@ export function avatar(url) {
   return false;
 }
 
-export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCallLimits,catalogVersion=lifeCatalogVersion,geography,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel],onJoin,initialNextAt}) {
+export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCallLimits,catalogVersion=lifeCatalogVersion,geography,reserved=()=>false,reservations=()=>0,cards=[],cleanup=cleanupLedger(db),turns=turnControl(db,cleanup),entries=[originalModel],onJoin,initialNextAt}) {
   requireThat([lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(catalogVersion));
   db.exec(`CREATE TABLE IF NOT EXISTS town_people(
     id TEXT PRIMARY KEY REFERENCES people, name TEXT NOT NULL, address TEXT NOT NULL,avatar TEXT NOT NULL,
@@ -96,7 +97,7 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
   }
   function train({id,corpus}) {
     requireThat(validId(id));
-    requireThat(!person(id),'CONFLICT');
+    requireThat(!person(id) && !reserved(id),'CONFLICT');
     const artifact=corpus===''?null:trainStyle(corpus,id);
     write('DELETE FROM town_training WHERE id=?',id);
     expireTraining(now());
@@ -113,11 +114,12 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
     write('UPDATE town_people SET session=? WHERE id=?',room,id);
     return room;
   }
+  const supported=catalogVersion===perceptionCatalogVersion?perceptionTownTools:catalogVersion===culinaryCatalogVersion?culinaryTownTools:[bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion)?bionicTownTools:[sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion)?sceneTownTools:tools;
   function save(path,b,authorization=randomUUID()) {
     const {id,name,address}=b;
     requireThat(validId(id) && [name,address].every(v=>text(v,24) && v.trim()===v && !/[\r\n]/.test(v)) && avatar(b.avatar));
     if (path==='create') {
-      requireThat(!person(id) && one('SELECT count(*) n FROM town_people').n<16,'CONFLICT');
+      requireThat(!person(id) && !reserved(id) && one(`SELECT count(*) n FROM town_people WHERE ${residentSQL(db,'id')}`).n+reservations()<16,'CONFLICT');
       requireThat(text(b.profile,800));
       const template=cards.find(t=>digest(t)===b.templateRef);
       requireThat(!Object.hasOwn(b,'templateRef') || !!template,'STALE_VERSION');
@@ -126,7 +128,7 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       // Check the approved projection before registration. No corpus is required.
       if (draft) requireThat(draft.source===trainingSource(draft.style),'STALE_VERSION');
       const profile=[name,b.profile,draft?.style].filter(Boolean).join('\n');
-      core.register({personaId:id,profile,tools:catalogVersion===perceptionCatalogVersion?perceptionTownTools:catalogVersion===culinaryCatalogVersion?culinaryTownTools:[bionicCatalogVersion,ecologyCatalogVersion].includes(catalogVersion)?bionicTownTools:[sceneCatalogVersion,chatCatalogVersion].includes(catalogVersion)?sceneTownTools:tools,catalogVersion});
+      core.register({personaId:id,profile,tools:supported,catalogVersion});
       geography.join(id);
       const t0=now();
       const firstNextAt=Number.isSafeInteger(b.initialNextAt)?b.initialNextAt
@@ -169,17 +171,62 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       b.limit,b.thinking,Math.round(b.budget*1e6),Math.round(b.leisure*1e6),+b.sharing,b.id);
     turns.invalidate(b.id);
   }
+  // The residence binding identifies the soul, not this world's display name
+  // or local ID. No recipient, draft, tool grant or budget belongs here.
+  function preferences(p) {
+    requireThat([0,1].includes(p.sharing),'NEEDS_ATTENTION');
+    return {...models.preferences(p.id),thinking:p.thinking,sharing:p.sharing===1};
+  }
   function view(p,ms) {
-    const prefs=models.preferences(p.id),usage=budgets.usage(p,ms,prefs);
-    const {id,name,address,avatar,session,thinking,budget,leisure,attempts:limit,sharing}=p;
+    const settings=preferences(p),usage=budgets.usage(p,ms,settings);
+    const {id,name,address,avatar,session,budget,leisure,attempts:limit}=p;
     const sessions=db.prepare('SELECT id,at FROM town_sessions WHERE persona=? ORDER BY rowid DESC LIMIT 100').all(id);
     // No creation evidence in a legacy archive. Never infer it from current settings.
     const baseline=one('SELECT source,lockVersion FROM town_baselines WHERE personaId=?',id)??{source:'unknown',lockVersion:null};
-    const settings={...prefs,thinking,sharing:!!sharing};
     if (!observeOnly) Object.assign(settings,budgets.fields(p),{budget:budget/1e6,leisure:leisure/1e6,limit});
     return {id,name,address,avatar,session,sessions,baseline,styleRef:p.trainingSource?.split(':')[1]?.slice(0,12),settings,usage};
   }
-  return {expireTraining,deferIdle,pushNextAt,models,person,must,train,training,session,save,renameIdentity,configure,budgets,admit:budgets.admit,view};
+  function soulSnapshot(id) {
+    const p=must(id),{name,address,avatar,trainingSource}=p;
+    const {thinking,sharing,...modelIds}=preferences(p);
+    const actor=one('SELECT profile,enabled,tools,toolCatalogVersion,toolCatalogDigest FROM people WHERE personaId=?',id);
+    const baseline=one(`SELECT revisionId,authorization,createdAtMs,source,templateDigest,fields,trainingDigest,baselineDigest
+      FROM town_baselines WHERE personaId=?`,id)??null;
+    return {name,address,avatar,trainingSource,thinking,sharing,actor,baseline,models:modelIds};
+  }
+  function stageSoul({personaId:id,returning},data) {
+    requireThat(validId(id) && db.isTransaction && !!person(id)===returning,'CONFLICT');
+    const {name,address,avatar,trainingSource,thinking,actor,baseline:b}=data;
+    // Older v1 packets omit sharing. Keep it off until both receipts agree.
+    const {sharing=false}=data;
+    requireThat(typeof sharing==='boolean','NEEDS_ATTENTION');
+    core.stageIdentity(id,actor,supported,returning);
+    const t=now(),next=initialNextAt(id,t);
+    if (!returning) {
+      write(`INSERT INTO town_people(id,name,address,avatar,trainingSource,session,nextAt,thinking,sharing)
+        VALUES(?,?,?,?,?,?,?,?,?)`,id,name,address,avatar,trainingSource,randomUUID(),next,thinking,+sharing);
+      if (b) write(`INSERT INTO town_baselines VALUES(?,1,1,?,NULL,'creation','owner',?,?,?,?,?,?,?)`,
+        id,b.revisionId,b.authorization,b.createdAtMs,b.source,b.templateDigest,b.fields,b.trainingDigest,b.baselineDigest);
+      budgets.initial(id);session(id);onJoin(id,t);
+    } else {
+      requireThat((one('SELECT revisionId FROM town_baselines WHERE personaId=?',id)?.revisionId??null)===(b?.revisionId??null),'NEEDS_ATTENTION');
+      write(`UPDATE town_people SET name=?,address=?,avatar=?,thinking=?,sharing=?,nextAt=?,version=version+1 WHERE id=?`,
+        name,address,avatar,thinking,+sharing,next,id);
+    }
+    models.inherit(id,data.models);
+  }
+  // An older coordinator may already have staged the destination with its
+  // former local switch, or even cleared the sealed packet before DONE.
+  function confirmPreferences(id,frozen,legacy) {
+    const current=preferences(must(id));
+    requireThat(db.isTransaction && current.chatModel===frozen.chatModel && current.lifeModel===frozen.lifeModel &&
+      current.thinking===frozen.thinking,'NEEDS_ATTENTION');
+    if (current.sharing!==frozen.sharing) {
+      requireThat(legacy,'NEEDS_ATTENTION');
+      write('UPDATE town_people SET sharing=? WHERE id=?',+frozen.sharing,id);
+    }
+  }
+  return {soulSnapshot,stageSoul,preferences,confirmPreferences,expireTraining,deferIdle,pushNextAt,models,person,must,train,training,session,save,renameIdentity,configure,budgets,admit:budgets.admit,view};
 }
 
 // This projection is written only by identity. STAGED rows are resumable if
@@ -189,6 +236,7 @@ export function townPresence(db,residence,{legacy=false}={}) {
     personaId TEXT PRIMARY KEY REFERENCES town_people(id),soulId TEXT UNIQUE NOT NULL,
     generation INTEGER NOT NULL,state TEXT NOT NULL,transferId TEXT) STRICT;
     CREATE TABLE IF NOT EXISTS town_pause(singleton INTEGER PRIMARY KEY CHECK(singleton=1),at INTEGER NOT NULL) STRICT;`);
+  bindResidents(db,residence.current);
   function stage(id,soulId=randomUUID()) {
     db.prepare("INSERT INTO town_presence VALUES(?,?,1,'STAGED',NULL)").run(id,soulId);
   }
@@ -198,14 +246,27 @@ export function townPresence(db,residence,{legacy=false}={}) {
   }
   function sync() {
     for (const row of db.prepare('SELECT * FROM town_presence').all()) {
+      if (row.state==='AWAY' || row.transferId || residence.transferring?.(row)) {
+        requireThat(residence.historical?.(row),'NEEDS_ATTENTION');continue;
+      }
       requireThat(['STAGED','PRESENT'].includes(row.state) && residence.claim(row),'NEEDS_ATTENTION');
       if (row.state==='STAGED') db.prepare("UPDATE town_presence SET state='PRESENT' WHERE personaId=?").run(row.personaId);
     }
   }
-  function present(id) {
-    const row=db.prepare("SELECT * FROM town_presence WHERE personaId=? AND state='PRESENT'").get(id);
-    return !!row && residence.current(row);
+  function depart({personaId,soulId,generation,transferId}) {
+    requireThat(db.prepare(`UPDATE town_presence SET state='AWAY',transferId=? WHERE personaId=? AND soulId=?
+      AND generation=? AND state='PRESENT'`).run(transferId,personaId,soulId,generation-1).changes===1,'STALE_VERSION');
   }
+  function receive({personaId,soulId,generation,transferId,returning}) {
+    if (returning) requireThat(db.prepare(`UPDATE town_presence SET state='STAGED',generation=?,transferId=?
+      WHERE personaId=? AND soulId=? AND state='AWAY' AND generation<?`).run(generation,transferId,personaId,soulId,generation).changes===1,'CONFLICT');
+    else db.prepare("INSERT INTO town_presence VALUES(?,?,?,'STAGED',?)").run(personaId,soulId,generation,transferId);
+  }
+  function arrive({personaId,soulId,generation,transferId}) {
+    requireThat(residence.current({personaId,soulId,generation,transferId}) && db.prepare(`UPDATE town_presence SET state='PRESENT',transferId=NULL
+      WHERE personaId=? AND soulId=? AND generation=? AND state='STAGED' AND transferId=?`).run(personaId,soulId,generation,transferId).changes===1,'STALE_VERSION');
+  }
+  const present=id=>isResident(db,id);
   function pause(at) {
     if (at!==null) db.prepare('INSERT OR IGNORE INTO town_pause VALUES(1,?)').run(at);
     else {
@@ -215,5 +276,5 @@ export function townPresence(db,residence,{legacy=false}={}) {
       db.exec('DELETE FROM town_pause');
     }
   }
-  return {stage,sync,present,pause};
+  return {stage,sync,present,pause,depart,receive,arrive};
 }

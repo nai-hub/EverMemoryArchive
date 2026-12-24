@@ -7,6 +7,7 @@ import {openStore} from './store.mjs';
 import {acquireWriter,archiveLayout,databaseExists,exists,privateDir,privateFile} from './town-maintenance.mjs';
 import {digest} from './runtime.mjs';
 import {applicationBudget,checkLedger} from './gate.mjs';
+import {soulTransfers} from './soul-transfer.mjs';
 import {openTown} from './town.mjs';
 import {exact,requireThat} from './town-identity.mjs';
 import {SEASIDE_INSTANCE as legacy,SEASIDE_PACK as seaside,validateWorldPack} from './world-pack.mjs';
@@ -89,7 +90,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
   const unlock=rootLocked?()=>{}:acquireWriter(folder);
   const file=join(folder,'universe.sqlite'),rootFile=join(folder,'town.sqlite'),worlds=join(folder,'worlds');
   const handles=new Map(),issues=new Set(),scopes=new Map(),inflight=new Set();
-  let store,budget,timer,ready=false,ledgerIssue,closing=false,stop,cursor=0,management=Promise.resolve();
+  let store,budget,transfers,timer,ready=false,ledgerIssue,closing=false,stop,cursor=0,management=Promise.resolve();
   const get=(sql,...args)=>store.db.prepare(sql).get(...args);
   const all=(sql,...args)=>store.db.prepare(sql).all(...args);
   const write=(sql,...args)=>store.db.prepare(sql).run(...args);
@@ -119,9 +120,40 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       VALUES(?,?,?,?,?,'normal',1,0,?,?,?,?)`,id,pack.id,pack.version,pack.meta.name,record?.databaseId??null,
       record?'READY':'CREATING',record?.tick??Math.floor(ms/1000),ms,record||pack===seaside?null:JSON.stringify(pack));
   }
+  const registry={
+    local:(world,soul)=>get('SELECT personaId FROM soul_world_bindings WHERE worldInstanceId=? AND soulId=?',world,soul)?.personaId,
+    validate(r) {
+      const state=get('SELECT * FROM soul_residency WHERE soulId=?',r.soulId);
+      const prepared=r.stage==='PREPARED',assigned=['ASSIGNED','ARRIVED'].includes(r.stage);
+      requireThat(state && state.generation===r.generation-Number(prepared) &&
+        state.worldInstanceId===(assigned?r.toWorld:r.fromWorld) && state.transferId===(prepared?null:r.transferId) &&
+        state.state===(prepared || assigned?'RESIDENT':'IN_TRANSIT') && this.local(r.toWorld,r.soulId)===r.targetId &&
+        this.local(r.fromWorld,r.soulId)===r.sourceId,'NEEDS_ATTENTION');
+    },
+    reserve(world,soul,persona) {
+      if (!this.local(world,soul)) write('INSERT INTO soul_world_bindings VALUES(?,?,?)',soul,world,persona);
+    },
+    revoke(r) {
+      requireThat(write(`UPDATE soul_residency SET generation=?,state='IN_TRANSIT',transferId=? WHERE soulId=? AND
+        worldInstanceId=? AND generation=? AND state='RESIDENT' AND transferId IS NULL`,r.generation,r.transferId,
+        r.soulId,r.fromWorld,r.generation-1).changes===1,'STALE_VERSION');
+    },
+    assign(r) {
+      requireThat(this.local(r.toWorld,r.soulId)===r.targetId && this.local(r.fromWorld,r.soulId)===r.sourceId &&
+        write(`UPDATE soul_residency SET worldInstanceId=?,state='RESIDENT' WHERE soulId=? AND worldInstanceId=?
+          AND state='IN_TRANSIT' AND transferId=? AND generation=?`,r.toWorld,r.soulId,r.fromWorld,r.transferId,r.generation).changes===1,'STALE_VERSION');
+    },
+    finish(r) {
+      requireThat(write(`UPDATE soul_residency SET transferId=NULL WHERE soulId=? AND worldInstanceId=? AND generation=?
+        AND state='RESIDENT' AND transferId=?`,r.soulId,r.toWorld,r.generation,r.transferId).changes===1,'STALE_VERSION');
+    },
+  };
   function residence(id) {
-    const current=({personaId,soulId,generation})=>!!get(`SELECT 1 FROM soul_residency r JOIN soul_world_bindings b USING(soulId,worldInstanceId)
-      WHERE r.soulId=? AND r.worldInstanceId=? AND b.personaId=? AND r.generation=? AND r.state='RESIDENT'`,soulId,id,personaId,generation);
+    // Only the arrival transaction can present the pending transfer ID.
+    // Ordinary edits and actions wait for the registry to commit DONE.
+    const current=({personaId,soulId,generation,transferId=null})=>!!get(`SELECT 1 FROM soul_residency r JOIN soul_world_bindings b USING(soulId,worldInstanceId)
+      WHERE r.soulId=? AND r.worldInstanceId=? AND b.personaId=? AND r.generation=? AND r.state='RESIDENT' AND r.transferId IS ?
+        AND NOT EXISTS(SELECT 1 FROM soul_transfers t WHERE t.soulId=r.soulId AND t.stage='PREPARED')`,soulId,id,personaId,generation,transferId);
     function claim(row) {
       return store.tx(()=>{
         const {personaId,soulId,generation}=row;
@@ -135,7 +167,27 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       });
     }
     const subject=who=>get('SELECT soulId FROM soul_world_bindings WHERE worldInstanceId=? AND personaId=?',id,who)?.soulId;
-    return {current,claim,subject};
+    function historical({soulId,personaId,generation,transferId,state}) {
+      if (registry.local(id,soulId)!==personaId) return false;
+      const life=get('SELECT * FROM soul_residency WHERE soulId=?',soulId);
+      if (!life || life.generation<generation) return false;
+      const r=get(`SELECT * FROM soul_transfers WHERE soulId=? AND stage!='DONE'`,soulId);
+      if (r) registry.validate(r);
+      if (state==='AWAY') return !!get(`SELECT 1 FROM soul_transfers WHERE transferId=? AND soulId=?
+        AND fromWorld=? AND sourceId=? AND generation=? AND stage!='PREPARED'`,transferId,soulId,id,personaId,generation+1)
+        && life.generation>generation && !(life.worldInstanceId===id && life.state==='RESIDENT');
+      if (state==='STAGED') return r && r.transferId===transferId && r.toWorld===id && r.generation===generation &&
+        ['DEPARTED','STAGED','ASSIGNED'].includes(r.stage);
+      if (state!=='PRESENT' || transferId || !r) return false;
+      return r.fromWorld===id && r.generation===generation+1 && ['PREPARED','IN_TRANSIT'].includes(r.stage) ||
+        r.toWorld===id && r.generation===generation && ['ASSIGNED','ARRIVED'].includes(r.stage);
+    }
+    const soulAuthority=({worldInstanceId,soulId,permissionVersion,...record})=>{
+      const local=registry.local(worldInstanceId,soulId),source=handles.get(worldInstanceId);
+      return !!local && !!source && source.api.passage.permits(local,permissionVersion,record);
+    };
+    return {current,claim,subject,historical,transferring:row=>transfers.transferring(row.soulId),
+      reserved:persona=>transfers.reserved(id,persona),reservations:()=>transfers.reservations(id),soulAccess:{soulFor:subject,localFor:soul=>registry.local(id,soul),soulAuthority}};
   }
   async function start(row,unarchive) {
     const id=row.worldInstanceId,old=id===legacy,fresh=row.lifecycle==='CREATING';
@@ -150,7 +202,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       const h={id,row,release,busy:false,lastEco:0,requests:new Set()};
       const live=()=>ready && !closing && !h.busy && handles.get(id)===h && running(h.row.mode);
       const binding=residence(id);
-      const gate=budget.forWorld(id,binding.subject,c=>!ledgerIssue && live() && c.worldInstanceId===id);
+      const gate=budget.forWorld(id,binding.subject,c=>!ledgerIssue && live() && c.worldInstanceId===id &&
+        (c.subjectKind==='world_agent' || h.api.passage.authorized(c)));
       const wake=()=>{if (automatic) setImmediate(()=>{if (live()) h.api.pulse(false);});};
       const universe={...binding,now,gate,wake,running:live,enforced:old && legacyEnforced,
         pausedAt:()=>running(h.row.mode)?null:h.row.anchorMs,resumedAt:()=>h.row.anchorMs};
@@ -188,6 +241,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     requireThat(exact(b,['worldInstanceId','mode','revision','runGeneration','requestId','scope']) &&
       ['normal','eco','paused','archived'].includes(b.mode));
     const id=b.worldInstanceId,row=lookup(id);checkScope(row,b);
+    requireThat(!transfers.active(id),'CONFLICT');
     requireThat(row.revision===b.revision && !issues.has(id),'STALE_VERSION');
     const h=handles.get(id);
     const result={worldInstanceId:id,mode:b.mode};
@@ -226,13 +280,25 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       return result;
     } finally {h.busy=false;}
   }
-  async function manage(op,b) {
+  async function manage(op,b,h,headers) {
     requireThat(!closing && authorized()===true,'FORBIDDEN');
     requireThat(b && uuid(b.requestId));
     if (op==='app/budget') requireThat(!ledgerIssue,'NEEDS_ATTENTION');
     const key=digest([op,b]);
     const prior=get('SELECT * FROM universe_commands WHERE requestId=?',b.requestId);
     const save=result=>{write('INSERT INTO universe_commands VALUES(?,?,?)',b.requestId,key,JSON.stringify(result));return result;};
+    if (op==='world/transfer' || op==='world/transfer/resume') {
+      checkScope(h.row,{scope:headers['x-ema-scope'],runGeneration:Number(headers['x-ema-generation'])});
+      requireThat(handles.get(h.id)===h && !h.busy && running(h.row.mode),'STALE_VERSION');
+      if (prior) {
+        requireThat(prior.commandDigest===key,'CONFLICT');
+        const {transferId}=JSON.parse(prior.result);
+        transfers.status(transferId,h.id);
+        return transfers.advance(transferId);
+      }
+      const {transferId}=store.tx(()=>save({transferId:op==='world/transfer'?transfers.start(h,b,key):transfers.resume(h,b)}));
+      return transfers.advance(transferId);
+    }
     if (prior) {
       requireThat(prior.commandDigest===key,'CONFLICT');
       const result=JSON.parse(prior.result);
@@ -262,7 +328,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
   async function dispatch(req) {
     const {method,path,headers={},body:b,query={}}=req;
     try {
-      requireThat(!closing && authorized()===true && !Object.keys(query).length &&
+      requireThat(!closing && authorized()===true && (!Object.keys(query).length || (method==='GET' && path==='/town/world/transfer/status' && exact(query,['transferId']) && uuid(query.transferId))) &&
         [undefined,'none','same-origin'].includes(headers['sec-fetch-site']),'FORBIDDEN');
       try {privateDir(folder);privateFile(file);} catch {throw Error('FORBIDDEN');}
       if (method==='POST') requireThat(/^application\/json(?:\s*;|$)/i.test(headers['content-type']),'FORBIDDEN');
@@ -286,6 +352,12 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       requireThat(h && !h.busy,'STALE_VERSION');
       if (headers['x-ema-world'] || method!=='GET') checkScope(h.row,{scope:headers['x-ema-scope'],runGeneration:Number(headers['x-ema-generation'])});
       requireThat(running(h.row.mode) || (method==='GET' && op==='state'),'PAUSED');
+      if (method==='GET' && op==='world/transfer/preview') return reply(transfers.preview(h));
+      if (method==='GET' && op==='world/transfer/status' && uuid(query.transferId)) return reply(transfers.status(query.transferId,id));
+      if (method==='POST' && ['world/transfer','world/transfer/resume'].includes(op)) {
+        const task=management.then(()=>manage(op,b,h,{...headers}));management=task.catch(()=>{});
+        return reply(await task);
+      }
       const request=h.api.handle(req);h.requests.add(request);
       try {
         const response=await request;
@@ -341,6 +413,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
         insert(legacy,seaside,original || inspectWorld(rootFile,legacy,projectId));
       }
     });
+    transfers=soulTransfers({store,handles,scope,registry});
     budget=applicationBudget(store);
     verify(store.db,null);
     if (get(`SELECT 1 FROM universe_attempts a LEFT JOIN world_registry w USING(worldInstanceId)
@@ -363,6 +436,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       }
     }
 
+    transfers.recover();
     ready=true;schedule();
     return {handle,pulse,close};
   } catch(e) {await close();throw e;}

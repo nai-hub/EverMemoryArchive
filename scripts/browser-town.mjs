@@ -5,6 +5,7 @@ import {existsSync, mkdtempSync, readFileSync} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
 
+const flash = 'deepseek/deepseek-v4-flash', pro = 'deepseek/deepseek-v4-pro';
 const cached = join(homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs');
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE ?? (existsSync(cached) ? cached : 'playwright'));
 const out = sourcePreview ? mkdtempSync(join(process.env.EMA_TOWN_SHOTS ?? tmpdir(),'town-browser-')) : readFileSync(new URL('../dist/friends-build.txt',import.meta.url),'utf8').trim();
@@ -511,7 +512,6 @@ async function exercise(page,{origin},width) {
   const select = (id,value) => page.selectOption('#'+id,value);
   const tab = async id => { if (width === 390 && id !== 'chat' && await page.isVisible('#chat-back')) await click('#chat-back'); await click(`[data-view="${id}"]`); };
   const category = id => click(`#categories [aria-controls="${id}-panel"]`);
-  const flash = 'deepseek/deepseek-v4-flash', pro = 'deepseek/deepseek-v4-pro';
   const bodies = path => requests.filter(r => r.path === path).map(r => r.body);
   const writes = () => requests.filter(r => r.method === 'POST' && !['feed','history','external','export','growth','qr','ledger','receipt','book-pages'].includes(r.path));
   const response = path => page.waitForResponse(r => r.url() === base+path);
@@ -2922,9 +2922,30 @@ async function worldLibraryFlow(width) {
     await page.click('#save-only');
     await page.waitForSelector('#sheet:not([open])',{state:'attached'});
   };
+  const outbound = {chatModel:pro,lifeModel:flash,thinking:'high',sharing:true};
+  const returning = {chatModel:flash,lifeModel:pro,thinking:'max',sharing:false};
+  async function friendSettings(expected,next) {
+    await page.click('nav [data-view=settings]');
+    await page.locator('#role-list button').filter({hasText:'小月'}).click();
+    await page.click('#categories [aria-controls="models-panel"]');
+    const note = page.locator('#friend-settings-note');
+    await page.locator('#sharing').scrollIntoViewIfNeeded();
+    assert.ok(await note.isVisible());
+    assert.match(await note.innerText(),/聊天模型、日常行动模型、聊天思考强度和朋友圈开关.*跟随这位朋友.*是否在当前世界分享由她决定.*旧动态留在原来的世界/);
+    assert.deepEqual({
+      chatModel:await page.inputValue('#chatModel'),lifeModel:await page.inputValue('#lifeModel'),
+      thinking:await page.inputValue('#thinking'),sharing:await page.isChecked('#sharing'),
+    },expected);
+    await layout('friend settings');
+    if (!next) return;
+    for (const key of ['chatModel','lifeModel','thinking']) await page.selectOption('#'+key,next[key]);
+    await page.setChecked('#sharing',next.sharing);
+    await page.click('#save-settings');
+    await page.getByText('设置已保存',{exact:true}).waitFor();
+  }
   async function layout(stage) {
     const overflow = await page.evaluate(() => {
-      const elements = [document.documentElement,...document.querySelectorAll('#app,main,.world-library .panel,.world-notices,.design-row,.world-library button,.toolbar')];
+      const elements = [document.documentElement,...document.querySelectorAll('#app,main,.world-library .panel,.world-notices,.design-row,.world-library button,.toolbar,#limits,.models,.save-row,#sheet[open],.sheet-body,.transfer-menu,#transfer,.transfer-route,#transfer button')];
       return elements.filter(el => el.clientWidth && el.scrollWidth>el.clientWidth+1).map(el => [el.id||el.className,el.clientWidth,el.scrollWidth]);
     });
     assert.deepEqual(overflow,[],`${stage} at ${width}px ${JSON.stringify(overflow)}`);
@@ -3045,6 +3066,7 @@ async function worldLibraryFlow(width) {
     await page.check('#confirm-warnings');
     await click('确认创建世界');
     await page.waitForSelector('#first');
+    assert.equal(await button('让已有朋友穿越').count(),0);
     const design = posts('world/create')[0].body;
     assert.equal(design.confirmed,true);
     assert.equal(design.worldPack.places[0].id,'p1');
@@ -3109,7 +3131,7 @@ async function worldLibraryFlow(width) {
     assert.equal(posts('create')[0].body.templateRef,undefined);
     assert.equal((await worlds())[0].residents,1);
     assert.match(await page.innerText('#app-budget-notice'),/上限为 0/);
-    await page.click('nav [data-view=settings]');
+    await friendSettings({chatModel:flash,lifeModel:flash,thinking:'low',sharing:false},outbound);
     await click('世界管理与应用预算');
     await page.click('.universe-budget summary');
     await page.fill('#app-cap','3.5');
@@ -3133,6 +3155,11 @@ async function worldLibraryFlow(width) {
     await click('预览世界');
     await click('确认创建世界');
     await page.waitForSelector('#first');
+    await click('让已有朋友穿越');
+    assert.match(await page.innerText('.transfer-route'),/小月.*暮光群岛/s);
+    await layout('empty world transfer');
+    await page.keyboard.press('Escape');
+    assert.equal(posts('world/transfer').length,0);
     await click('选择角色卡');
     await page.click('.card-tile:first-child');
     await saveRole();
@@ -3210,6 +3237,168 @@ async function worldLibraryFlow(width) {
     assert.equal(posts('receipt')[0].body.requestId,posts('restock')[0].body.requestId);
     assert.deepEqual(errors,[]);
     console.log(`R16-05 universe library verified at ${width}px`);
+
+    // R16-06: real, separate temp world databases. No route substitutes the
+    // preview, movement or arrival snapshot in either direction.
+    const home = pair.find(w => w.worldInstanceId===first.worldInstanceId);
+    const headers = w => ({'x-ema-world':w.worldInstanceId,'x-ema-scope':w.scope,'x-ema-generation':String(w.runGeneration)});
+    async function state(w) {
+      const response = await page.request.get(base+'state',{headers:headers(w)});
+      assert.equal(response.status(),200);
+      return response.json();
+    }
+    const original = (await state(home)).people.find(p => p.id==='luna');
+    const creates = posts('create').length;
+    async function travel(from, to, generation) {
+      const [response] = await Promise.all([page.waitForResponse(base+'world/transfer/preview'),page.click('#invite')]);
+      for (const [k,v] of Object.entries(headers(to))) assert.equal(response.request().headers()[k],v);
+      const {target,candidates,landings} = await response.json();
+      const index = candidates.findIndex(c => c.name==='小月');
+      const {source,ref} = candidates[index];
+      assert.equal(source.worldInstanceId,from.worldInstanceId);
+      assert.equal(candidates[index].generation,generation);
+      assert.ok(landings.length>1);
+      const entry = '让已有朋友穿越';
+      await button(entry).waitFor();
+      assert.match(await page.innerText('#persona'),/选择角色卡.*自己设计角色/s);
+      await page.fill('#name','未提交的草稿');
+      await click(entry);
+      await click('返回添加朋友');
+      assert.equal(await page.inputValue('#name'),'未提交的草稿');
+      await click(entry);
+      await page.selectOption('#transfer-friend',String(index));
+      const preview = await page.innerText('#transfer');
+      for (const value of ['小月',from.name,to.name,'原世界会继续运行','未完成活动','留在原地的物品']) assert.ok(preview.includes(value));
+      for (const value of [source.scope,target.scope,ref,'soulId','privateState','喜欢在码头看书']) assert.ok(!preview.includes(value));
+      const placeId = landings[1].id;
+      await page.selectOption('#transfer-place',placeId);
+      await layout('transfer preview');
+      await page.screenshot({path:join(out,`transfer-${generation}-${width}.png`)});
+      assert.equal(posts('world/transfer').length,generation-1);
+      await delayNext('world/transfer');
+      const result = page.waitForResponse(base+'world/transfer');
+      await click('确认穿越');
+      await held();
+      assert.ok(await button('确认穿越').isDisabled());
+      await page.evaluate(() => document.querySelector('#confirm-transfer').click());
+      assert.equal(posts('world/transfer').length,generation);
+      const {body,world} = posts('world/transfer').at(-1);
+      assert.equal(world,to.worldInstanceId);
+      assert.deepEqual(body,{requestId:body.requestId,source,target,ref,generation,placeId});
+      const receipt = await (await result).json();
+      assert.equal(receipt.stage,'DONE');
+      const status = await page.request.get(base+'world/transfer/status?transferId='+receipt.transferId,{headers:headers(to)});
+      assert.equal(status.status(),200);
+      assert.deepEqual(await status.json(),receipt);
+      await release();
+      await page.waitForSelector('#sheet:not([open])',{state:'attached'});
+      await page.locator('#contacts .contact').filter({hasText:'小月'}).waitFor();
+      const left = await state(from), arrived = await state(to);
+      assert.ok(!left.people.some(p => p.name==='小月'));
+      assert.equal(left.people.length,1);
+      const residents = arrived.people.filter(p => p.name==='小月');
+      assert.equal(residents.length,1);
+      assert.equal(arrived.world.actors.find(a => a.id===residents[0].id).placeId,placeId);
+      assert.equal(posts('create').length,creates);
+      return residents[0];
+    }
+    await page.click('nav [data-view=chat]');
+    await travel(home,second,1);
+    await friendSettings(outbound,returning);
+    await click('世界管理');
+    await enterWorld(home.worldInstanceId);
+    await page.waitForSelector('#invite');
+    assert.doesNotMatch(await page.innerText('#contacts'),/小月/);
+    const back = await travel(second,home,2);
+    assert.equal(back.id,original.id);
+    assert.equal(back.session,original.session);
+    await friendSettings(returning);
+    assert.deepEqual(posts('settings').map(r => r.world),[home.worldInstanceId,second.worldInstanceId]);
+    await page.screenshot({path:join(out,`friend-settings-${width}.png`)});
+    await page.click('nav [data-view=chat]');
+    assert.deepEqual((await worlds()).map(w => w.residents),[2,1]);
+    assert.deepEqual(errors,[]);
+    console.log(`R16-06 real transfer round trip and friend settings verified at ${width}px`);
+
+    // Synthetic interruptions only: exercising user-controlled recovery must
+    // not require corrupting an active temp database or calling a provider.
+    const transferId = crypto.randomUUID();
+    const delayed = {transferId,stage:'DEPARTED',issue:'PENDING_DELIVERY',version:3};
+    const moved = {...delayed,issue:'LANDING_REQUIRED',version:4};
+    const statusURL = base+'world/transfer/status?transferId='+transferId;
+    await page.route(base+'world/transfer',route => route.fulfill({json:delayed}),{times:2});
+    await page.click('#add');
+    await click('让已有朋友穿越');
+    await click('确认穿越');
+    await click('按原单重试');
+    await button('查询进度').waitFor();
+    assert.equal(posts('world/transfer').length,4);
+    assert.deepEqual(posts('world/transfer').at(-1),posts('world/transfer').at(-2));
+    async function reopenPending(status) {
+      await page.click('#close');
+      await page.reload();
+      await enterWorld(home.worldInstanceId);
+      await page.route(base+'world/transfer/preview',async route => {
+        const response = await route.fetch();
+        await route.fulfill({response,json:{...await response.json(),pending:[status],candidates:[]}});
+      },{times:1});
+      await page.click('#add');
+      await button('穿越待恢复').waitFor();
+      assert.equal(await button('让已有朋友穿越').count(),0);
+      await click('穿越待恢复');
+    }
+    // P1-02: after a reload the only authority is the current pending status.
+    await reopenPending(delayed);
+    assert.equal(await button('继续交接').count(),1);
+    assert.equal(await button('按原单重试').count(),0);
+    assert.equal(await page.locator('#transfer-place').count(),0);
+    assert.equal(posts('world/transfer/resume').length,0);
+    await layout('pending delivery after reload');
+    await page.screenshot({path:join(out,`transfer-continue-${width}.png`)});
+    await page.route(base+'world/transfer/resume',route => route.fulfill({json:delayed}),{times:1});
+    await delayNext('world/transfer/resume');
+    await click('继续交接');
+    await held();
+    assert.ok(await button('继续交接').isDisabled());
+    await release();
+    await page.waitForSelector('#retry-transfer:enabled');
+    const [delivery] = posts('world/transfer/resume');
+    assert.equal(delivery.world,home.worldInstanceId);
+    const deliveryId = delivery.body.requestId;
+    assert.match(deliveryId,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.notEqual(deliveryId,posts('world/transfer').at(-1).body.requestId);
+    assert.deepEqual(delivery.body,{requestId:deliveryId,transferId,version:delayed.version});
+    await page.route(statusURL,route => route.fulfill({json:moved}),{times:1});
+    const check = page.waitForRequest(statusURL);
+    await click('查询进度');
+    assert.equal((await check).headers()['x-ema-world'],home.worldInstanceId);
+    await button('确认改选落点').waitFor();
+    assert.ok(await button('确认改选落点').isDisabled());
+    await reopenPending(moved);
+    await layout('resume transfer');
+    await page.screenshot({path:join(out,`transfer-resume-${width}.png`)});
+    await page.selectOption('#transfer-place','p0');
+    const review = {...moved,issue:'NEEDS_ATTENTION',version:5};
+    await page.route(base+'world/transfer/resume',route => route.fulfill({json:review}),{times:1});
+    await click('确认改选落点');
+    await page.getByText(/人工核对/).waitFor();
+    assert.equal(await page.locator('#transfer-place,#confirm-transfer,#retry-transfer').count(),0);
+    await reopenPending(review);
+    await page.getByText(/人工核对/).waitFor();
+    assert.deepEqual(await page.locator('#transfer button').allTextContents(),['查询进度','返回添加朋友']);
+    await layout('manual review only');
+    await page.screenshot({path:join(out,`transfer-review-${width}.png`)});
+    const resume = posts('world/transfer/resume');
+    assert.equal(resume.length,2);
+    assert.equal(resume[1].world,home.worldInstanceId);
+    const {requestId} = resume[1].body;
+    assert.notEqual(requestId,deliveryId);
+    assert.notEqual(requestId,posts('world/transfer').at(-1).body.requestId);
+    assert.deepEqual(resume[1].body,{requestId,transferId,version:moved.version,placeId:'p0'});
+    assert.doesNotMatch(await page.innerText('#sheet'),/NEEDS_ATTENTION|LANDING_REQUIRED|DEPARTED|transferId/);
+    assert.equal(posts('world/transfer').length,4);
+    assert.deepEqual(errors,[]);
+    console.log(`R16-06 synthetic pending and landing projections verified at ${width}px`);
   } catch (e) {
     console.error(errors,(await page.locator('body').innerText()).slice(0,400));
     throw e;

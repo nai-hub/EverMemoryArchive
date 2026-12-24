@@ -1,3 +1,4 @@
+import { isResident, residentSQL } from './residents.mjs';
 // Unified entity + traits rule engine (world_entities + entity_* capability tables).
 import { randomUUID } from 'node:crypto';
 import { digest, id } from './runtime.mjs';
@@ -99,6 +100,14 @@ function createUnifiedSchema(db) {
     CREATE INDEX IF NOT EXISTS entities_place ON world_entities(placeId, id) WHERE placeId IS NOT NULL;
     CREATE INDEX IF NOT EXISTS entities_holder ON world_entities(holderId, id) WHERE holderId IS NOT NULL;
     CREATE INDEX IF NOT EXISTS entities_parent ON world_entities(parentId, id) WHERE parentId IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS entity_deposits(
+      entityId TEXT PRIMARY KEY REFERENCES world_entities,
+      personaId TEXT NOT NULL REFERENCES world_actors,
+      placeId TEXT NOT NULL REFERENCES world_places,
+      transferId TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS deposits_here ON entity_deposits(personaId,placeId,entityId);
 
     CREATE TABLE IF NOT EXISTS entity_containers(
       entityId TEXT PRIMARY KEY REFERENCES world_entities,
@@ -810,8 +819,26 @@ export function floorCount(db, place) {
     .get(place, place).n + fac;
 }
 
+// Transfer only each top-level location into private custody. A descendant
+// keeps its one parent, ownership, contents and version. No floor slot, fixture,
+// work order or material is created, consumed or transferred to another world.
+export function depositInventory(db, { personaId, transferId }) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  db.prepare('DELETE FROM entity_transient_occupancy WHERE personaId=?').run(personaId);
+  const roots = db.prepare(`INSERT INTO entity_deposits(entityId,personaId,placeId,transferId)
+    SELECT e.id,a.id,a.place,? FROM world_entities e JOIN world_actors a ON a.id=e.holderId
+    WHERE e.holderId=?`).run(transferId, personaId).changes;
+  if (db.prepare(`UPDATE world_entities SET holderId=NULL,revision=revision+1 WHERE holderId=?`)
+    .run(personaId).changes !== roots) throw Error('RESOURCE_FENCE');
+}
+
 export function handCount(db, personaId) {
   return db.prepare('SELECT count(*) n FROM world_entities WHERE holderId=?').get(personaId).n;
+}
+
+function presentOccupants(db, entityId) {
+  return db.prepare(`SELECT count(*) n FROM entity_occupancy o WHERE o.entityId=? AND ${residentSQL(db, 'o.personaId')}`)
+    .get(entityId).n;
 }
 
 export function entityById(db, entityId) {
@@ -826,7 +853,7 @@ export function entityById(db, entityId) {
   const occupied = e.template
     ? (e.template === 'shelf'
       ? db.prepare('SELECT count(*) n FROM world_entities WHERE parentId=?').get(entityId).n
-      : db.prepare('SELECT count(*) n FROM entity_occupancy WHERE entityId=?').get(entityId).n)
+      : presentOccupants(db, entityId))
     : (e.containerCapacity != null ? db.prepare('SELECT count(*) n FROM world_entities WHERE parentId=?').get(entityId).n : 0);
   return {
     ...e,
@@ -845,7 +872,7 @@ export function facilityById(db, facilityId) {
   if (!f) return null;
   const occupied = f.template === 'shelf'
     ? db.prepare('SELECT count(*) n FROM world_entities WHERE parentId=?').get(facilityId).n
-    : db.prepare('SELECT count(*) n FROM entity_occupancy WHERE entityId=?').get(facilityId).n;
+    : presentOccupants(db, facilityId);
   return { ...f, occupied, affordances: JSON.parse(f.affordances), state: f.state ? JSON.parse(f.state) : {} };
 }
 
@@ -854,7 +881,7 @@ export function acquireFacilityOccupancy(db, { facilityId, personaId, receiptId,
   ensureEntityTables(db);
   const f = db.prepare(`SELECT e.id,ef.template,ef.capacity FROM world_entities e
     JOIN entity_fixtures ef ON ef.entityId=e.id WHERE e.id=?`).get(facilityId);
-  if (!f || !OCCUPIABLE_TEMPLATES.has(f.template)) throw Error('NOT_AVAILABLE');
+  if (!f || !OCCUPIABLE_TEMPLATES.has(f.template) || !isResident(db, personaId)) throw Error('NOT_AVAILABLE');
   if (db.prepare('SELECT 1 FROM entity_occupancy WHERE personaId=? AND entityId<>?').get(personaId, facilityId)) throw Error('NOT_AVAILABLE');
   const existing = db.prepare('SELECT * FROM entity_occupancy WHERE entityId=? AND personaId=?').get(facilityId, personaId);
   if (existing) {
@@ -862,7 +889,7 @@ export function acquireFacilityOccupancy(db, { facilityId, personaId, receiptId,
     db.prepare('UPDATE entity_occupancy SET activityId=? WHERE entityId=? AND personaId=?').run(activityId, facilityId, personaId);
     return;
   }
-  const occupied = db.prepare('SELECT count(*) n FROM entity_occupancy WHERE entityId=?').get(facilityId).n;
+  const occupied = presentOccupants(db, facilityId);
   if (occupied >= f.capacity) throw Error('NOT_AVAILABLE');
   ensure(db.prepare('INSERT INTO entity_occupancy(entityId,personaId,receiptId,activityId,since) VALUES(?,?,?,?,?)')
     .run(facilityId, personaId, receiptId, activityId, since));
@@ -1225,7 +1252,7 @@ export function publicFacilities(db) {
       JOIN people u ON u.personaId=a.id AND u.enabled=1
       JOIN social_actors d ON d.personaId=a.id
       JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.isolatedZone IS NULL
-      ORDER BY o.since,o.personaId`).all()) {
+      WHERE ${residentSQL(db, 'a.id')} ORDER BY o.since,o.personaId`).all()) {
       let arr = occByFac.get(row.entityId);
       if (!arr) occByFac.set(row.entityId, arr = []);
       arr.push(row.displayName);
@@ -1236,7 +1263,7 @@ export function publicFacilities(db) {
       ef.template,ef.capacity,ef.affordances,
       ec.capacity AS containerCapacity,ec.opened,ec.acceptTags,
       p.name AS placeName,b.texture,
-      (SELECT count(*) FROM entity_occupancy o WHERE o.entityId=e.id) AS occCount,
+      (SELECT count(*) FROM entity_occupancy o WHERE o.entityId=e.id AND ${residentSQL(db, 'o.personaId')}) AS occCount,
       ps.hydrated,ps.waterUnits,ps.lastEvaluatedAt,ps.lastWateredAt
     FROM world_entities e
     JOIN entity_fixtures ef ON ef.entityId=e.id
@@ -1496,7 +1523,7 @@ export function objectRules(db, clock, body, limit) {
   };
 
   function extend(s, ms) {
-    if (!s.lit) return;
+    if (!s.lit || !isResident(db, s.viewer.personaId)) return;
     const envEnabled = isEnvironmentEnabled(db);
     const envAt = envEnabled ? clock() : null;
     const pack = customPack(db);
@@ -1548,7 +1575,7 @@ export function objectRules(db, clock, body, limit) {
           ? bulletins.length
           : isNoteboard
             ? boardNotes.length
-            : isShelf ? slots(o.id) : get('SELECT count(*) n FROM entity_occupancy WHERE entityId=?', o.id).n;
+            : isShelf ? slots(o.id) : presentOccupants(db, o.id);
         const selfSeated = anySeated === o.id;
         const affordances = JSON.parse(o.facAffordances);
         const job = jobAt?.get(o.id);
@@ -1798,6 +1825,20 @@ export function objectRules(db, clock, body, limit) {
       (o.holderId ? objInv : objItems).push(row);
     }
 
+    // A deposit is not a public floor object or an open container. Expose
+    // only the local holder's sealed root and a fresh, take-only reference.
+    if (!grants || grants.has('take')) {
+      for (const o of db.prepare(`SELECT e.*,rd.contentRevision,cm.kind consumableKind,cm.total consumableTotal,
+        cm.portions consumablePortions FROM entity_deposits d JOIN world_entities e ON e.id=d.entityId
+        LEFT JOIN entity_readables rd ON rd.entityId=e.id LEFT JOIN entity_consumables cm ON cm.entityId=e.id
+        WHERE d.personaId=? AND d.placeId=? AND e.placeId IS NULL AND e.holderId IS NULL AND e.parentId IS NULL
+          AND NOT EXISTS (SELECT 1 FROM entity_transient_occupancy t WHERE t.entityId=e.id AND t.untilMs>?)
+        ORDER BY e.id LIMIT ?`).all(who, s.actor.place, ms, limit)) {
+        if (!supported(o) || !usable(o, who)) continue;
+        const itemRef = s.ref('deposit', o.id, o.revision);
+        s.items.push({ ...o, itemRef, chain: [o], deposit: true, info: { inside: '个人寄存', uses: ['take'] } });
+      }
+    }
     s.items.push(...plainItems, ...objItems);
     s.inventory.push(...plainInv, ...objInv);
     if (facs.length) s.facilities = facs;
@@ -1973,6 +2014,9 @@ export function objectRules(db, clock, body, limit) {
     const list = [...s.items, ...s.inventory];
     const grants = grantsFor(s.viewer.personaId);
     const who = s.viewer.personaId;
+    if (!isResident(db, who)) return null;
+    if (name !== 'take' && list.some(i => i.deposit && (i.itemRef === args.targetRef || i.itemRef === args.itemRef ||
+        args.inputRefs?.includes(i.itemRef)))) return null;
 
     if (name === 'use') {
       let fac = s.facilities?.find(f => f.facilityRef === args.targetRef);
@@ -2178,7 +2222,7 @@ export function objectRules(db, clock, body, limit) {
           }
         }
       }
-      const splitOne = s.viewer.perceptionV8 === true && !o.isObject && o.consumableKind != null && o.consumablePortions > 1;
+      const splitOne = !o.deposit && s.viewer.perceptionV8 === true && !o.isObject && o.consumableKind != null && o.consumablePortions > 1;
       return { object: true, o, ...(splitOne && { splitOne: true }) };
     }
 
@@ -2243,7 +2287,7 @@ export function objectRules(db, clock, body, limit) {
   }
 
   function apply(c, name, target, s, receiptId, ms) {
-    valid(db.isTransaction && ms < c.expiresAt);
+    valid(db.isTransaction && ms < c.expiresAt && isResident(db, c.personaId));
     if (target.kind === 'seat') {
       const { fac, op } = target;
       if (op === 'sit' || op === 'lie_down') {
@@ -2253,7 +2297,7 @@ export function objectRules(db, clock, body, limit) {
         body?.reconcileFocus?.(s.actor.place, clock());
       }
       ensure(run('UPDATE world_entities SET revision=revision+1 WHERE id=? AND revision=?', fac.id, fac.revision));
-      const occupied = get('SELECT count(*) n FROM entity_occupancy WHERE entityId=?', fac.id).n;
+      const occupied = presentOccupants(db, fac.id);
       return {
         type: 'object.changed',
         visible: { status: 'committed', action: 'use', affordance: op, item: fac.name, place: s.actor.name, occupied, capacity: fac.capacity },
@@ -2684,6 +2728,10 @@ export function objectRules(db, clock, body, limit) {
       visible.portions = newPortions;
     } else if (name === 'take' || name === 'put') {
       settleEntitySurface(db, o.id, clock());
+      if (o.deposit) {
+        ensure(run('DELETE FROM entity_deposits WHERE entityId=? AND personaId=? AND placeId=?', o.id, c.personaId, s.actor.place));
+        changes.from.deposit = true;
+      }
       const simpleTransfer = !o.isObject && !o.parentId && !other;
       if (simpleTransfer) eventType = 'item.transferred';
       changes.to = {

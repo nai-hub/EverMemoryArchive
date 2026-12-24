@@ -441,6 +441,8 @@ function worldLibrary(list, signal, openBudget) {
     if (w.issue) error.textContent = '存档待恢复，已停止运行。请核对登记信息和备份。';
     const entry = node('article','panel inset stack world-entry',node('div','row',node('h2','',w.name),node('small','eyebrow',w.issue ? '待恢复' : modeName[w.mode])),
       node('p','',`${w.residents} 位居民 · ${stamp(w.tick)} · ${worldInstanceId.slice(0,8)}`),actions,error);
+    if (list.worlds.length > 1 && ['paused','archived'].includes(w.mode))
+      actions.before(node('small','','要让朋友穿越，请先将两个世界恢复为正常或节能运行。'));
     entry.dataset.world = worldInstanceId;
     shelf.append(entry);
   }
@@ -628,6 +630,7 @@ async function enter(target) {
         const notice = node('div','row paused-banner',node('strong','',w.name+' · 已暂停'),button('返回世界管理',manage,'outline'));
         $('app').replaceChildren(notice,notices,node('main','panel inset stack',node('h1','',w.name),
           node('p','',`只读查看 · 世界时间停在 ${stamp(initial.world.tick)}`),
+          node('p','',list.worlds.length > 1 ? '要让朋友穿越，请先恢复两个世界的运行。' : ''),
           node('p','',initial.people.map(p => p.name).join('、') || '暂无居民'),...initial.world.places.map(p => node('p','paper',p.name))));
         return;
       }
@@ -647,7 +650,7 @@ async function enter(target) {
       $('cost-observer').querySelector('h2').textContent = '本世界费用明细';
       $('cost-observer').querySelector('.warning').textContent = '此处仅统计本世界。可在「世界管理与应用预算」查看全应用的剩余额度。';
     }
-    mount(initial,signal,w.worldInstanceId);
+    mount(initial,signal,w.worldInstanceId,list.legacy ? [] : list.worlds.filter(other => other !== w));
   } catch (error) {
     if (!signal.aborted) showAccessError(failure(error));
   }
@@ -658,7 +661,7 @@ window.addEventListener('pagehide', leave);
 window.addEventListener('pageshow', event => { if (event.persisted) enter(); });
 enter();
 
-function mount(state, signal, worldInstanceId) {
+function mount(state, signal, worldInstanceId, otherWorlds) {
   const api = (path, body) => request(signal, path, body);
   const person = id => state.people.find(p => p.id === id);
   const place = id => state.world.places.find(p => p.id === id);
@@ -873,7 +876,12 @@ function mount(state, signal, worldInstanceId) {
     if ($('save-connection')) $('save-connection').disabled = locked;
     // A modal dialog escapes ancestor inertness.
     $('sheet').inert = writing;
-    if (modal?.id === 'build-recovery') {
+    if (modal?.id === 'transfer') {
+      // Transfers carry their own endpoint and residence versions, not a persona draft.
+      const confirm = $('confirm-transfer');
+      if (confirm) confirm.disabled = locked || !$('transfer-place').value;
+      if ($('retry-transfer')) $('retry-transfer').disabled = locked;
+    } else if (modal?.id === 'build-recovery') {
       $('check-build').disabled = writing;
       $('new-build').disabled = locked;
     } else if (modal) {
@@ -1092,6 +1100,11 @@ function mount(state, signal, worldInstanceId) {
     $('sheet').close();
     pendingFile = 0;
     if (modal) $(modal.id).reset?.();
+    if (modal?.id === 'transfer') {
+      transferPanel.replaceChildren();
+      if (modal.changed && !$('welcome').hidden) loadTransfers(welcomeMenu);
+    }
+    transferMenu.replaceChildren();
     modal = archiveRoom = crop = undefined;
     archives.clear();
     fingerprints.delete('history');
@@ -1224,6 +1237,10 @@ function mount(state, signal, worldInstanceId) {
     const p = current(), key = room();
     if (key && viewing === key && !positions.has(key) && changed('chat-layout',[actor(),publicChat,p?.name])) {
       positions.set(key,readingPosition($('scroll')));
+    }
+    if (otherWorlds.length && $('welcome').hidden !== Boolean(key)) {
+      if (key) welcomeMenu.replaceChildren();
+      else loadTransfers(welcomeMenu);
     }
     show('welcome', !key);
     show('conversation', key);
@@ -1618,6 +1635,201 @@ function mount(state, signal, worldInstanceId) {
     finally { feedLoading = false; if (!signal.aborted && view === 'feed') renderFeed(); }
   });
 
+  // I11 · The target owns the menu. Neither a card nor a local persona ID is a traveller.
+  const transferTitle = '让已有朋友穿越';
+  const transferPanel = node('section','stack');
+  const transferMenu = node('div','inline transfer-menu');
+  const welcomeMenu = node('div','inline transfer-menu');
+  const retryTransfers = new Map(); // Exact commands only while viewing this world; never persist them.
+  if (otherWorlds.length) {
+    $('add').title = '添加朋友';
+    $('add').setAttribute('aria-label','添加朋友');
+    for (const id of ['invite','add-role']) $(id).lastChild.textContent = '添加朋友';
+    transferPanel.id = 'transfer';
+    transferPanel.hidden = true;
+    $('persona').after(transferPanel);
+    $('cards').prepend(transferMenu);
+    $('cards').append(node('h3','design-person','自己设计角色'));
+    $('visit-public').before(welcomeMenu);
+  }
+  async function transferPreview() {
+    const view = await api('world/transfer/preview');
+    const headers = worldHeaders.get(signal);
+    if (view.target?.worldInstanceId !== worldInstanceId || view.target.scope !== headers['x-ema-scope'] ||
+        String(view.target.runGeneration) !== headers['x-ema-generation'] || ![view.candidates,view.landings,view.pending].every(Array.isArray))
+      throw Error('stale-view');
+    return view;
+  }
+  async function loadTransfers(menu) {
+    const loading = node('small','','正在查看穿越进度…');
+    loading.role = 'status';
+    menu.replaceChildren(loading);
+    try {
+      const view = await transferPreview();
+      if (signal.aborted || !loading.isConnected) return;
+      menu.replaceChildren();
+      for (const [i,status] of view.pending.entries()) {
+        const suffix = view.pending.length > 1 ? ` · ${i+1}` : '';
+        menu.append(button('穿越待恢复'+suffix,() => openTransfer(view,status),'outline'));
+      }
+      if (view.candidates.length && view.landings.length) {
+        const start = button(transferTitle,() => openTransfer(view),'outline');
+        start.prepend(icon('map'));
+        menu.append(start);
+      } else if (!view.landings.length) menu.append(node('small','','这里暂时没有可用的落点。'));
+      if (otherWorlds.some(w => ['paused','archived'].includes(w.mode)))
+        menu.append(node('small','','暂停或封存的世界需要先恢复运行，朋友才能穿越。'));
+      controls();
+    } catch (e) {
+      if (signal.aborted || !loading.isConnected) return;
+      if (e.status === 404) return menu.replaceChildren(); // Older previews have no transfer routes.
+      menu.replaceChildren(node('small','',e.code === 'PAUSED' ? '请先恢复两个世界的运行。' : '暂时无法查看穿越进度。'),
+        button('重新查看',() => loadTransfers(menu)));
+    }
+  }
+  function openTransfer(view, pending) {
+    if (pendingFile || writing || modal?.training) return;
+    const previous = modal;
+    const back = button(previous ? '返回添加朋友' : '取消',() => {
+      if (!previous) return closeSheet();
+      transferPanel.replaceChildren();
+      openSheet('persona','添加朋友',previous);
+      if (sheet.changed) loadTransfers(transferMenu);
+      (transferMenu.querySelector('button') || $('close')).focus();
+    },'outline');
+    const statusLine = node('p','transfer-progress');
+    statusLine.role = 'status';
+    openSheet('transfer',pending ? '穿越待恢复' : transferTitle);
+    const sheet = modal;
+    const renderPanel = (...parts) => {
+      transferPanel.replaceChildren(...parts,statusLine);
+      transferPanel.closest('.sheet-body').scrollTop = 0;
+      controls();
+    };
+    function landing(places, resume, submit) {
+      const select = node('select');
+      select.id = 'transfer-place';
+      if (resume) select.add(new Option('请选择新的落点',''));
+      for (const place of places) select.add(new Option(place.name,place.id));
+      select.onchange = controls;
+      const confirm = button(resume ? '确认改选落点' : '确认穿越',() => {
+        if (!confirm.disabled && select.value) submit(select.value);
+      },'primary');
+      confirm.id = 'confirm-transfer';
+      return [node('label','',resume ? '改选落点' : '落点',select),node('div','inline actions',back,confirm)];
+    }
+    function preview() {
+      const choose = node('select');
+      choose.id = 'transfer-friend';
+      const details = node('div','stack');
+      details.setAttribute('aria-live','polite');
+      for (const [i,c] of view.candidates.entries()) choose.add(new Option(`${c.name} · ${c.sourceName}`,String(i)));
+      choose.onchange = () => {
+        const c = view.candidates[choose.selectedIndex];
+        // Unfinished includes paused work. Never claim the friend is doing it right now.
+        const names = {read:'阅读',rest:'休息',sleep:'睡眠',focus:'持续观察',joint:'共同活动'};
+        const activityNames = c.activities.map(a => Object.hasOwn(names,a) ? names[a] : '其他活动');
+        const route = node('div','paper transfer-route',node('strong','',c.name),
+          node('div','',icon('map'),node('span','',`从「${c.sourceName}」前往「${view.targetName}」`)),
+          node('p','',`未完成活动：${activityNames.join('、') || '无'}`),
+          node('p','',`留在原地的物品：${c.items.join('、') || '无'}`));
+        details.replaceChildren(route,node('p','','朋友会离开原世界，带着记忆和身体状态来到这里。原世界会继续运行。'),
+          ...landing(view.landings,false,placeId => {
+            const {source,ref,generation} = c;
+            run({path:'world/transfer',body:{source,target:view.target,ref,generation,requestId:crypto.randomUUID(),placeId}});
+          }));
+        controls();
+      };
+      choose.onchange();
+      renderPanel(node('label','','选择朋友',choose),details);
+    }
+    function progress(status, places) {
+      pending = status;
+      text('sheet-title','穿越待恢复');
+      const {issue,transferId,version,stage} = status;
+      const stages = {PREPARED:'正在准备离开',IN_TRANSIT:'正在穿越',DEPARTED:'已离开原世界',STAGED:'正在准备到达',
+        ASSIGNED:'正在核对落点',ARRIVED:'正在核对到达记录'};
+      const heading = node('strong','',`${view.targetName} · ${Object.hasOwn(stages,stage) ? stages[stage] : '等待核对'}`);
+      const check = button('查询进度',() => run());
+      if (issue === 'LANDING_REQUIRED' && places.length) {
+        renderPanel(node('div','row transfer-stage',heading,check),node('p','warning','原落点已不可用，请在这里重新选择落点。'),
+          ...landing(places,true,placeId => run({path:'world/transfer/resume',body:{transferId,version,requestId:crypto.randomUUID(),placeId}})));
+      } else {
+        const message = issue === 'LANDING_REQUIRED' ? '目前没有可用的落点，请稍后查询进度。'
+          : issue === 'PENDING_DELIVERY' ? '离开前的经历还没整理完，朋友尚未到达。'
+          : issue === 'NEEDS_ATTENTION' ? '这次穿越需要人工核对。请联系管理员，核对完成后再查询进度。'
+          : '这次穿越还需核对，请稍后查询进度，不要重新发起穿越。';
+        const actions = node('div','inline actions',back);
+        if (issue === 'PENDING_DELIVERY') {
+          const original = retryTransfers.get(transferId);
+          const retry = button(original ? '按原单重试' : '继续交接',() => run(original ?? {
+            path:'world/transfer/resume',body:{requestId:crypto.randomUUID(),transferId,version},
+          }),'primary');
+          retry.id = 'retry-transfer';
+          actions.append(retry);
+        }
+        renderPanel(node('div','row transfer-stage',heading,check),node('p',issue === 'NEEDS_ATTENTION' ? 'warning' : '',message),actions);
+      }
+    }
+    async function run(command) {
+      if (writing || signal.aborted || modal !== sheet || (command && offline)) return;
+      writing = true;
+      epoch++;
+      problem('');
+      sheet.changed = true;
+      statusLine.textContent = command ? '正在办理穿越…' : '正在查询进度…';
+      controls();
+      let done = false;
+      try {
+        const status = command ? await api(command.path,command.body)
+          : await api('world/transfer/status?transferId='+encodeURIComponent(pending.transferId));
+        if (signal.aborted) return;
+        const {transferId,stage,issue} = status;
+        if (typeof transferId !== 'string' || !transferId || (pending && pending.transferId !== transferId) || !Number.isSafeInteger(status.version)) throw Error('status');
+        if (issue === 'PENDING_DELIVERY' && command?.path === 'world/transfer') retryTransfers.set(transferId,command);
+        else if (issue !== 'PENDING_DELIVERY') retryTransfers.delete(transferId);
+        done = stage === 'DONE' && issue === null;
+        if (done) {
+          statusLine.textContent = '正在更新目标世界…';
+          const data = await api('state');
+          if (signal.aborted) return;
+          checkScope(data);
+          checkSnapshot(data,state);
+          sheet.changed = false;
+          closeSheet();
+          apply(data);
+          toast(`穿越完成，已到达「${view.targetName}」。`);
+        } else {
+          pending = status;
+          const fresh = issue === 'LANDING_REQUIRED' ? await transferPreview() : view;
+          if (!signal.aborted) progress(status,fresh.landings);
+        }
+      } catch (e) {
+        if (signal.aborted) return;
+        const message = done ? '穿越已完成，但未能更新居民列表，请重新查看目标世界。'
+          : e.code === 'PAUSED' ? '请先将两个世界恢复为正常或节能运行。'
+          : e.conflict ? '朋友或世界的状态已变化，请重新查看并确认。'
+          : pending ? '暂时无法核对这次穿越，请稍后查询进度。' : '穿越结果尚未确认，请先查看目标世界，不要重复提交。';
+        const action = pending && !done ? button('查询进度',() => run(),'outline')
+          : button('查看目标世界',() => enter(worldInstanceId),'outline');
+        renderPanel(node('p','warning',message),node('div','inline actions',back,action));
+      } finally {
+        if (!signal.aborted) {
+          writing = false;
+          statusLine.textContent = '';
+          controls();
+          if (modal === sheet) focusTransfer();
+        }
+      }
+    }
+    function focusTransfer() {
+      (transferPanel.querySelector('select') || transferPanel.querySelector('button')).focus();
+    }
+    if (pending) progress(pending,view.landings);
+    else preview();
+    focusTransfer();
+  }
+
   // Creation-only card and training. Import just the displayed fields, never file paths.
   function persona(edit) {
     const p = edit ? current() : null;
@@ -1636,7 +1848,8 @@ function mount(state, signal, worldInstanceId) {
       tile.append(node('strong','',template.name),node('small','',template.source));
       return tile;
     })));
-    openSheet('persona', edit ? '编辑资料' : '创建角色', {edit, owner:p?.id, avatar:p?.avatar || ''});
+    openSheet('persona', edit ? '编辑资料' : otherWorlds.length ? '添加朋友' : '创建角色', {edit, owner:p?.id, avatar:p?.avatar || ''});
+    if (otherWorlds.length && !edit) loadTransfers(transferMenu);
     portrait();
   }
   for (const id of ['invite','first','add','add-role']) click(id, () => persona(false));

@@ -1,3 +1,4 @@
+import {residentSQL} from './residents.mjs';
 import {cleanupLedger} from './cleanup.mjs';
 import {randomUUID as uid} from 'node:crypto';
 
@@ -62,7 +63,8 @@ export function planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarge
       SELECT a.itemId,a.revision,a.startAt FROM appointments a LEFT JOIN schedule_index i USING(itemId,revision,startAt,state)
         WHERE a.state='scheduled' AND a.startAt<=? AND i.itemId IS NULL)
       SELECT c.itemId,c.revision FROM candidates c LEFT JOIN due_dispatch d USING(itemId,revision)
-      WHERE d.state IS NULL OR (d.state IN ('leased','executing') AND d.untilMs<=?)
+      WHERE (d.state IS NULL OR (d.state IN ('leased','executing') AND d.untilMs<=?))
+      AND EXISTS(SELECT 1 FROM appointments a JOIN calendars k USING(planId) WHERE a.itemId=c.itemId AND ${residentSQL(db,'k.personaId')})
       ORDER BY c.startAt,c.itemId LIMIT 32`,clock(),clock(),now());
   }
   function acquire({itemId,revision}) {
@@ -106,7 +108,7 @@ export function planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarge
     const cursor=get('SELECT pos FROM reminder_cursor')?.pos??0;
     const scan=(after,through,limit)=>rows(`SELECT r.rowid AS pos,r.*,t.rootEventId
       FROM reconsider r LEFT JOIN turns t ON t.turnId=r.parentTaskRef
-      WHERE r.outcome='pending' AND r.rowid>? AND r.rowid<=? ORDER BY r.rowid LIMIT ?`,after,through,limit);
+      WHERE r.outcome='pending' AND ${residentSQL(db,'r.personaId')} AND r.rowid>? AND r.rowid<=? ORDER BY r.rowid LIMIT ?`,after,through,limit);
     const pending=scan(cursor,Number.MAX_SAFE_INTEGER,32);
     if (cursor && pending.length<32) pending.push(...scan(0,cursor,32-pending.length));
     let attempted=0;
@@ -152,5 +154,10 @@ export function planSchedule({db,tx,clock,now,person,rootAvailable,reminderTarge
     if (pending.length) tx(()=>run('INSERT OR REPLACE INTO reminder_cursor VALUES(1,?)',pending.at(-1).pos));
     return attempted;
   }
-  return {due,acquire,start,finish,remind,repairSchedule};
+  function depart(id) {
+    run(`UPDATE reconsider SET outcome='expired' WHERE personaId=? AND outcome IN ('pending','queued')`,id);
+    run(`UPDATE due_dispatch SET state='expired' WHERE state IN ('leased','executing') AND itemId IN
+      (SELECT itemId FROM appointments JOIN calendars USING(planId) WHERE personaId=?)`,id);
+  }
+  return {depart,due,acquire,start,finish,remind,repairSchedule};
 }

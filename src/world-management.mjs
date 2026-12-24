@@ -1,3 +1,4 @@
+import { isResident, residentSQL } from './residents.mjs';
 import {customPack} from './world-pack-context.mjs';
 import { publishConstruction } from './delivery.mjs';
 import { socialDirectory } from './social-directory.mjs';
@@ -6,7 +7,7 @@ import { digest, id as validId, containsToolProtocol } from './runtime.mjs';
 import { floorCount, buildFacility, buildObject, reviseReadableEntity, detachPublicEntity } from './object-rules.mjs';
 import { createCatalogRegistry } from './item-catalog.mjs';
 import { worldLimit, worldText, ensureSightTables, ensureDefaultPlaceRegions, ensureCatalogSight } from './world.mjs';
-import { appendMaterial, validMaterialItem } from './material.mjs';
+import { appendMaterial, validMaterialItem, anchorArrival } from './material.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
 import { createRegionRegistry, isCoastalRegionHint, isHillsideRegionHint } from './world-regions.mjs';
 
@@ -188,6 +189,12 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     CREATE TABLE IF NOT EXISTS town_arrivals(
       personaId TEXT PRIMARY KEY REFERENCES world_actors, receiptId TEXT NOT NULL UNIQUE,
       placeId TEXT NOT NULL REFERENCES world_places, at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS world_crossings(
+      transferId TEXT NOT NULL, direction TEXT NOT NULL CHECK(direction IN ('depart','arrive')),
+      personaId TEXT NOT NULL REFERENCES world_actors, soulId TEXT NOT NULL, binding TEXT NOT NULL,
+      receiptId TEXT NOT NULL UNIQUE, placeId TEXT NOT NULL REFERENCES world_places,
+      at INTEGER NOT NULL, actorRevision INTEGER NOT NULL, final INTEGER NOT NULL CHECK(final IN (0,1)),
+      PRIMARY KEY(transferId,direction)) STRICT;
     CREATE TABLE IF NOT EXISTS town_builds(
       requestId TEXT PRIMARY KEY, payloadDigest TEXT NOT NULL, version INTEGER NOT NULL,
       receiptId TEXT NOT NULL UNIQUE, eventId TEXT NOT NULL UNIQUE, at INTEGER NOT NULL,
@@ -271,7 +278,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     return at;
   }
   function member(personaId) {
-    if (!validId(personaId) || !get('SELECT 1 FROM people WHERE personaId=? AND enabled=1', personaId)) {
+    if (!validId(personaId) || !isResident(db, personaId) || !get('SELECT 1 FROM people WHERE personaId=? AND enabled=1', personaId)) {
       throw Error('FORBIDDEN');
     }
   }
@@ -286,7 +293,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     }
     if (row.holderId) {
       if (!get(`SELECT 1 FROM world_actors a JOIN town_public_places p ON p.id=a.place
-        JOIN people u ON u.personaId=a.id AND u.enabled=1 WHERE a.id=?`, row.holderId)) {
+        JOIN people u ON u.personaId=a.id AND u.enabled=1 WHERE a.id=? AND ${residentSQL(db, 'a.id')}`, row.holderId)) {
         throw Error('NOT_AVAILABLE');
       }
       return;
@@ -306,15 +313,29 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     }
     throw Error('NOT_AVAILABLE');
   }
+  const spawn = pack ? pack.places[0].id : 'study';
+  // Only paths through public sites count. UNION also bounds cyclic maps.
+  function landings() {
+    return all(`WITH RECURSIVE reachable(id) AS (
+      SELECT id FROM town_public_places WHERE id=?
+      UNION SELECT p.id FROM reachable r JOIN world_edges e ON e.src=r.id
+        JOIN town_public_places p ON p.id=e.dst)
+      SELECT p.id,p.name FROM reachable r JOIN town_public_places p ON p.id=r.id
+      ORDER BY p.id<>?,p.id`, spawn, spawn).map(({ id, name }) => ({ id, name }));
+  }
   function join(personaId) {
     const at = tick();
-    member(personaId);
+    // New local identities have no residence proof until after this insert.
+    if (!validId(personaId) || !get('SELECT 1 FROM people WHERE personaId=? AND enabled=1', personaId)) throw Error('FORBIDDEN');
     const prior = get('SELECT receiptId FROM town_arrivals WHERE personaId=?', personaId);
-    if (prior) return { receiptId: prior.receiptId };
-    const arrival = pack ? pack.places[0].id : 'study';
+    if (prior) {
+      member(personaId);
+      return { receiptId: prior.receiptId };
+    }
+    const arrival = spawn;
     site(arrival);
     if (get('SELECT 1 FROM world_actors WHERE id=?', personaId)) throw Error('CONFLICT');
-    if (get('SELECT count(*) n FROM world_actors').n >= actorLimit) throw Error('NOT_AVAILABLE');
+    if (get(`SELECT count(*) n FROM world_actors a WHERE ${residentSQL(db, 'a.id')}`).n >= actorLimit) throw Error('NOT_AVAILABLE');
     const receiptId = randomUUID();
     run("INSERT INTO world_actors(id,place) VALUES(?,?)", personaId, arrival);
     appendMaterial(db, at, { actors: [{ personaId }], bodyRule });
@@ -324,6 +345,82 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     return { receiptId };
   }
 
+  // I11 only. The coordinator owns the reservation, identity and PRESENT
+  // transition. Historical actor rows and the original join receipt survive.
+  const binding = ({ fromWorld, toWorld, generation, sourceTick }) => digest([fromWorld, toWorld, generation, sourceTick]);
+  function crossing(ctx, direction) {
+    const { personaId, soulId, transferId, fromWorld, toWorld } = ctx;
+    if (!db.isTransaction || !validId(personaId) || !soulId || !transferId || !fromWorld || !toWorld ||
+        fromWorld === toWorld || !Number.isSafeInteger(ctx.generation) || !Number.isSafeInteger(ctx.sourceTick) ||
+        (direction === 'depart' ? fromWorld : toWorld) !== worldInstanceId) throw Error('FORBIDDEN');
+    const old = get('SELECT * FROM world_crossings WHERE transferId=? AND direction=?', transferId, direction);
+    if (old && (old.personaId !== personaId || old.soulId !== soulId || old.binding !== binding(ctx))) throw Error('CONFLICT');
+    return old;
+  }
+  function recordCrossing(ctx, direction, at) {
+    const { transferId, personaId, soulId } = ctx;
+    const receiptId = randomUUID();
+    if (!run(`INSERT INTO world_crossings SELECT ?,?,id,?,?,?,place,?,revision,? FROM world_actors WHERE id=?`,
+      transferId, direction, soulId, binding(ctx), receiptId, at, +(direction === 'depart'), personaId).changes) throw Error('CONFLICT');
+    return { receiptId };
+  }
+  function depart(ctx) {
+    const prior = crossing(ctx, 'depart');
+    if (prior) return { receiptId: prior.receiptId };
+    if (ctx.sourceTick > tick() || !run(`UPDATE world_actors SET revision=revision+1 WHERE id=?`, ctx.personaId).changes) {
+      throw Error('CONFLICT');
+    }
+    return recordCrossing(ctx, 'depart', ctx.sourceTick);
+  }
+  function checkLanding({ personaId, placeId, tick: at }) {
+    if (at !== tick() || !landings().some(p => p.id === placeId) ||
+        get(`SELECT count(*) n FROM world_actors a WHERE a.id<>? AND ${residentSQL(db, 'a.id')}`, personaId).n >= actorLimit) {
+      throw Error('NOT_AVAILABLE');
+    }
+  }
+  function arrive(ctx) {
+    const prior = crossing(ctx, 'arrive');
+    if (prior) {
+      if (prior.placeId !== ctx.placeId) throw Error('CONFLICT');
+      return { receiptId: prior.receiptId };
+    }
+    checkLanding(ctx);
+    const { personaId, name, placeId, returning } = ctx;
+    if (!get('SELECT 1 FROM people WHERE personaId=?', personaId) ||
+        !!get('SELECT 1 FROM world_actors WHERE id=?', personaId) !== !!returning) throw Error('CONFLICT');
+    if (returning) {
+      if (!run(`UPDATE world_actors SET place=?,revision=revision+1 WHERE id=? AND EXISTS (
+        SELECT 1 FROM world_crossings c WHERE c.personaId=world_actors.id AND c.soulId=?
+          AND c.direction='depart' AND c.actorRevision=world_actors.revision)`, placeId, personaId, ctx.soulId).changes) {
+        throw Error('CONFLICT');
+      }
+      directory.displayName(personaId, name);
+    } else {
+      run('INSERT INTO world_actors(id,place) VALUES(?,?)', personaId, placeId);
+      appendMaterial(db, ctx.tick, { actors: [{ personaId }], bodyRule });
+      directory.joinActor(personaId, name);
+    }
+    return recordCrossing(ctx, 'arrive', ctx.tick);
+  }
+  // Called even for an unchanged landing: time spent STAGED is not life time.
+  function relocate(ctx) {
+    const prior = crossing(ctx, 'arrive');
+    if (!prior) throw Error('CONFLICT');
+    if (prior.final) {
+      if (ctx.placeId !== prior.placeId) throw Error('CONFLICT');
+      return { receiptId: prior.receiptId };
+    }
+    checkLanding(ctx);
+    const { personaId, placeId, transferId, tick: at } = ctx;
+    if (at < prior.at || !run(`UPDATE world_actors SET place=?,revision=revision+(place<>?)
+      WHERE id=? AND place=? AND revision=?`, placeId, placeId, personaId, prior.placeId, prior.actorRevision).changes) {
+      throw Error('CONFLICT');
+    }
+    anchorArrival(db, personaId, at);
+    run(`UPDATE world_crossings SET final=1,placeId=?,at=?,actorRevision=(SELECT revision FROM world_actors WHERE id=?)
+      WHERE transferId=? AND direction='arrive'`, placeId, at, personaId, transferId);
+    return { receiptId: prior.receiptId };
+  }
   function build(command) {
     const at = tick();
     const material = validate(command, regions, catalog, pack);
@@ -757,5 +854,5 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     };
   }
 
-  return { join, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName: directory.displayName, tick, member };
+  return { join, landings, depart, arrive, relocate, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName: directory.displayName, tick, member };
 }

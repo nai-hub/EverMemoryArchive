@@ -1,3 +1,4 @@
+import { isResident } from './residents.mjs';
 import {randomUUID as uid} from 'node:crypto';
 
 // Deterministic execution port for I02. The authority supplies the finite
@@ -24,7 +25,7 @@ export function stages({db,tx,now,worldInstanceId,authorize,publish}) {
     return tx(()=>{
       if (!Array.isArray(schedule)) throw Error('INVALID_GRANT');
       schedule = Array.from(schedule);
-      if (!authorize(c,sourceReceipt) || !sourceReceipt || !Array.isArray(schedule) || schedule.length<1 || schedule.length>3 ||
+      if (!isResident(db,c.personaId) || !authorize(c,sourceReceipt) || !sourceReceipt || !Array.isArray(schedule) || schedule.length<1 || schedule.length>3 ||
           schedule.some((n,i)=>!Number.isSafeInteger(n) || n <= (i?schedule[i-1]:clock()))) throw Error('INVALID_GRANT');
       const turn = db.prepare(`SELECT * FROM turns WHERE turnId=? AND rootEventId=? AND personaId=?`).get(c.turnId,c.rootEventId,c.personaId);
       if (!turn || turn.state!=='running' || turn.leaseId!==c.leaseId || Math.min(turn.expiresAt,turn.rootDeadline)<=now()) throw Error('STALE_GRANT');
@@ -35,7 +36,7 @@ export function stages({db,tx,now,worldInstanceId,authorize,publish}) {
     });
   }
   function valid(a) {
-    return a && a.state==='running' && authorize(a,a.sourceReceipt) && JSON.parse(a.schedule)[a.stage-1]<=clock();
+    return a && a.state==='running' && isResident(db,a.personaId) && authorize(a,a.sourceReceipt) && JSON.parse(a.schedule)[a.stage-1]<=clock();
   }
   function acquire(activityId,stage,revision) {
     return tx(()=>{

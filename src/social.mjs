@@ -1,3 +1,4 @@
+import {residentSQL} from './residents.mjs';
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
 
@@ -462,7 +463,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     const peers = all(`SELECT a.id personaId, a.revision, coalesce(st.occluded,0) occluded,
       coalesce(st.soundproofed,0) soundproofed, st.isolatedZone, coalesce(st.asleep,0) asleep
       FROM world_actors a LEFT JOIN social_actor_state st ON st.personaId=a.id
-      WHERE a.place=? AND a.id<>? ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT + 1);
+      WHERE a.place=? AND a.id<>? AND ${residentSQL(db,'a.id')} ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT + 1);
     if (peers.length > LIMIT) throw new Error('world scene exceeds rules v1');
     return peers
       .filter(p => canSee(viewerState, p))
@@ -735,7 +736,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     if (target.meta.isPrivate || speaker.isolatedZone !== null || speaker.soundproofed) return;
     const adjacent = all(`SELECT a.id, a.place FROM world_edges e JOIN world_actors a ON a.place=e.src
       JOIN world_place_meta m ON m.placeId=a.place
-      WHERE e.dst=? AND m.isPrivate=0 AND m.acoustic IN ('open','muffled') ORDER BY a.id LIMIT ?`, s.actor.place, LIMIT + 1);
+      WHERE e.dst=? AND ${residentSQL(db,'a.id')} AND m.isPrivate=0 AND m.acoustic IN ('open','muffled') ORDER BY a.id LIMIT ?`, s.actor.place, LIMIT + 1);
     if (adjacent.length > LIMIT) return;
     for (const a of adjacent) {
       if (canHear(speaker, actorState(a.id), target.meta, a.id)) remember(a.id, a.place, true);
@@ -764,7 +765,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       const listenerRows = all(`SELECT a.id personaId, coalesce(st.occluded,0) occluded,
         coalesce(st.soundproofed,0) soundproofed, st.isolatedZone, coalesce(st.asleep,0) asleep
         FROM world_actors a LEFT JOIN social_actor_state st ON st.personaId=a.id
-        WHERE a.place=? AND a.id<>? ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT);
+        WHERE a.place=? AND a.id<>? AND ${residentSQL(db,'a.id')} ORDER BY a.id LIMIT ?`, s.actor.place, c.personaId, LIMIT);
       const views = [{ recipientRef: c.personaId, peerId: target.target?.personaId, purpose: 'memory', visible: speakerVisible }];
       const visibleHearingPeers = [];
       for (const l of listenerRows) {
@@ -1092,8 +1093,21 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     return completed;
   }
 
+  // I11 closes participation; this is not an I05 leaveJoint decision.
+  function depart({personaId,sourceTick,transferId}) {
+    writing();
+    for (const {activityId} of all("SELECT activityId FROM joint_participants WHERE personaId=? AND state='active'",personaId)) {
+      run(`UPDATE joint_participants SET state='left',leftAt=?,leaveReceiptId=?,endReason='left',endReceiptId=?
+        WHERE activityId=? AND personaId=? AND state='active'`,sourceTick,transferId,transferId,activityId,personaId);
+      run(`UPDATE joint_activities SET state='cancelled',stage='closed',endedAt=?,revision=revision+1
+        WHERE activityId=? AND state='active' AND NOT EXISTS(SELECT 1 FROM joint_participants WHERE activityId=? AND state='active')`,sourceTick,activityId,activityId);
+    }
+    run(`UPDATE world_invitations SET state='expired',updatedAt=? WHERE (proposerId=? OR recipientId=?)
+      AND state IN ('open','accepted')`,sourceTick,personaId,personaId);
+    run('UPDATE social_actor_state SET asleep=0,occluded=0,soundproofed=0,isolatedZone=NULL WHERE personaId=?',personaId);
+  }
   return {
-    seed,
+    depart,seed,
     setPlaceMeta,
     setActorState,
     leaveOnMove,

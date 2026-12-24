@@ -293,3 +293,126 @@ test('R16-05 · legacy observation, configured limits, owner confirmation and cu
     assert.deepEqual(record(),before);
   }
 });
+
+// Exercise the owner API. Both worlds already have a local 'friend'; only the
+// selected generation travels, and the destination must keep its original one.
+async function passage(f,from,to,generation,stage='DONE') {
+  const api=await f.open();
+  try {
+    const w=(await request(api,'worlds')).worlds.find(p=>p.worldInstanceId===to);
+    const {candidates,target}=await request(api,'world/transfer/preview',null,w);
+    const selected=candidates.find(p=>p.source.worldInstanceId===from && p.generation===generation);
+    assert.ok(selected);
+    const body={requestId:randomUUID(),source:selected.source,ref:selected.ref,generation,target};
+    const result=await request(api,'world/transfer',body,w);
+    assert.equal(result.stage,stage);
+    if (stage==='DONE') assert.deepEqual(await request(api,'world/transfer',body,w),result);
+    return result.transferId;
+  } finally {await f.close();}
+}
+
+test('R16-06 · two I11 round trips preserve every receipt, one residence and the original budget; old copies stay offline',async t=>{
+  const f=fixture(t),api=await f.open(),a=(await addWorld(api)).worldInstanceId,b=(await addWorld(api)).worldInstanceId;
+  await request(api,'app/budget',{version:0,dayCap:2});await f.close();
+  const presence=(id,file=f.file(id))=>query(file,'SELECT * FROM town_presence ORDER BY personaId');
+  const [{soulId}]=presence(a),original=presence(b)[0];
+  const budget=()=>query(f.registry,'SELECT * FROM app_budget');
+  const before=budget(),initial=await protectUniverse(f.scope);
+  const member=initial.members.find(m=>m.worldInstanceId===a);
+  const target=join(f.folder,'historical'),old={...member,projectId,folder:dirname(f.file(a)),target};
+  let prior=initial,remoteId;
+  for (let n=1;n<=4;n++) {
+    const [from,to]=n%2?[a,b]:[b,a],transferId=await passage(f,from,to,n);
+    const away=presence(from).find(p=>p.soulId===soulId),here=presence(to).find(p=>p.soulId===soulId);
+    if (n===1) {
+      remoteId=here.personaId;assert.notEqual(remoteId,'friend');
+      assert.equal(recoverTown(old).status,'ready');assert.equal(existsSync(target),false);
+      assert.equal(recoverTown({...old,apply:true}).status,'restored-isolated');
+      const file=join(target,'town.sqlite');
+      assert.equal(presence(a,file)[0].state,'AWAY');
+      assert.throws(()=>openStore({file,projectId,worldInstanceId:a}),/identity/);
+    }
+    assert.deepEqual([away.state,away.generation,away.transferId],['AWAY',n,transferId]);
+    assert.deepEqual([here.state,here.generation,here.transferId,here.personaId],['PRESENT',n+1,null,to===a?'friend':remoteId]);
+    assert.deepEqual(presence(b).find(p=>p.soulId===original.soulId),original);
+    assert.equal(query(f.registry,"SELECT count(*) n FROM soul_transfers WHERE stage='DONE'")[0].n,n);
+    for (const id of [from,to]) assert.equal(query(f.file(id),'SELECT count(*) n FROM town_passages WHERE privateState IS NULL')[0].n,n);
+    const stale={...f.scope,name:prior.name,target:join(f.folder,'stale')};
+    assert.equal(verifyUniverse(stale).status,'verified');
+    for (const apply of [false,true]) assert.throws(()=>recoverUniverse({...stale,apply}),/STALE_BATCH/);
+    assert.equal(existsSync(stale.target),false);
+    prior=await protectUniverse(f.scope);
+    assert.equal(prior.status,'verified');assert.equal(prior.members.length,2);
+    assert.equal(JSON.stringify(prior).includes(soulId),false);
+  }
+  assert.deepEqual(budget(),before);assert.equal(query(f.registry,'SELECT count(*) n FROM universe_attempts')[0].n,0);
+  const copy=join(f.folder,'roundtrip'),spec={...f.scope,name:prior.name,target:copy};
+  assert.equal(recoverUniverse(spec).dispatch,'blocked');assert.equal(existsSync(copy),false);
+  assert.equal(recoverUniverse({...spec,apply:true}).dispatch,'blocked');
+  for (const id of [a,b]) {
+    const file=join(copy,'worlds',id,'town.sqlite');
+    assert.deepEqual(presence(id,file),presence(id));
+    assert.throws(()=>openStore({file,projectId,worldInstanceId:id}),/identity/);
+  }
+  const sql='SELECT * FROM soul_transfers ORDER BY generation';
+  assert.deepEqual(query(join(copy,'universe.sqlite'),sql),query(f.registry,sql));
+});
+
+test('R16-06 · an interrupted transfer blocks maintenance until the coordinator resumes from staged receipts',async t=>{
+  const f=fixture(t),api=await f.open(),a=(await addWorld(api)).worldInstanceId,b=(await addWorld(api)).worldInstanceId;
+  await f.close();const before=await protectUniverse(f.scope);
+  edit(f.registry,`CREATE TRIGGER hold_assign BEFORE UPDATE OF stage ON soul_transfers WHEN NEW.stage='ASSIGNED'
+    BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  const id=await passage(f,a,b,1,'STAGED');
+  await assert.rejects(withMaintenance(f.folder,()=>assert.fail()),/INCOMPLETE_(TRANSFER|RESIDENCE)/);
+  const spec={...f.scope,name:before.name,target:join(f.folder,'refused')};
+  for (const apply of [false,true]) assert.throws(()=>recoverUniverse({...spec,apply}),/INCOMPLETE_(TRANSFER|RESIDENCE)/);
+  assert.equal(existsSync(spec.target),false);
+  assert.deepEqual(readdirSync(join(f.folder,'universe-backups','backups')),[before.name]);
+  assert.equal(query(f.registry,'SELECT stage FROM soul_transfers WHERE transferId=?',id)[0].stage,'STAGED');
+  edit(f.registry,'DROP TRIGGER hold_assign');await f.open();await f.close();
+  assert.equal(query(f.registry,'SELECT stage FROM soul_transfers WHERE transferId=?',id)[0].stage,'DONE');
+  assert.equal((await protectUniverse(f.scope)).status,'verified');
+});
+
+test('R16-06 · incomplete or altered I11 history cannot authorize a batch even after the soul returned',async t=>{
+  const f=fixture(t),api=await f.open(),a=(await addWorld(api)).worldInstanceId,b=(await addWorld(api)).worldInstanceId;
+  await f.close();const first=await passage(f,a,b,1);await passage(f,b,a,2);
+  const batch=await protectUniverse(f.scope),spec={...f.scope,name:batch.name,target:join(f.folder,'refused')};
+  const here=f.file(a),away=f.file(b);
+  async function changed(file,table,field,value,key=first,column='transferId',staleOnly=false) {
+    const where=`${table} WHERE ${column}=?`;
+    const [{old}]=query(file,`SELECT ${field} AS old FROM ${where}`,key);
+    assert.notEqual(old,value);
+    const set=v=>edit(file,`UPDATE ${table} SET ${field}=? WHERE ${column}=?`,v,key);
+    set(value);
+    try {
+      if (staleOnly) assert.equal(inspectInstallation(f.scope).layout,'universe');
+      else await assert.rejects(protectUniverse(f.scope),/INCOMPLETE_(TRANSFER|RESIDENCE)/);
+      const reason=staleOnly?/STALE_BATCH/:/INCOMPLETE_(TRANSFER|RESIDENCE)|STALE_BATCH/;
+      for (const apply of [false,true]) assert.throws(()=>recoverUniverse({...spec,apply}),reason);
+      assert.equal(existsSync(spec.target),false);
+    } finally {set(old);}
+  }
+  const [{eventId}]=query(here,'SELECT eventId FROM town_passages WHERE transferId=?',first);
+  const [{soulId,requestId}]=query(f.registry,'SELECT soulId,requestId FROM soul_transfers WHERE transferId=?',first);
+  await changed(away,'town_presence','transferId',first,soulId,'soulId');
+  await changed(away,'town_presence','generation',1,soulId,'soulId');
+  await changed(f.registry,'soul_transfers','stage','ARRIVED');
+  await changed(f.registry,'soul_transfers','sourceId','other');
+  await changed(f.registry,'soul_transfers','generation',4);
+  await changed(f.registry,'soul_transfers','isReturn',1);
+  await changed(f.registry,'universe_commands','commandDigest','1'.repeat(64),requestId,'requestId');
+  await changed(here,'town_passages','transferId',randomUUID(),eventId,'eventId');
+  await changed(here,'town_passages','proof','2'.repeat(64));
+  await changed(here,'town_passages','cutoff',0);
+  await changed(here,'town_passages','privateState','{}');
+  await changed(away,'town_passages','receipt',randomUUID());
+  await changed(away,'town_passages','summary','3'.repeat(64));
+  await changed(here,'facts','rootEventId','4'.repeat(64),eventId,'eventId');
+  await changed(away,'world_crossings','final',0);
+  // This receipt is opaque: it can only be compared against the verified batch.
+  await changed(away,'world_crossings','receiptId',randomUUID(),first,'transferId',true);
+  assert.deepEqual(readdirSync(join(f.folder,'universe-backups','backups')),[batch.name]);
+  assert.equal(recoverUniverse(spec).status,'ready');
+});

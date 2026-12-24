@@ -102,14 +102,14 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     }
   }
   const failureKey=alias=>`json_array(${alias}.eventId,${alias}.consumerId,${alias}.recipientRef,${alias}.purpose)`;
-  function batch() {
+  function batch(personaId=null,through=null) {
     // A gap is a durable wait for evidence. It consumes no attempt and
     // cannot fill a page with descendants of the same missing predecessor.
     const t=now();
     return db.prepare(`SELECT o.eventId,o.consumerId,o.recipientRef,o.purpose,o.deliveryVersion
       FROM outbox o JOIN facts f USING(eventId) LEFT JOIN delivery_claim c USING(eventId,consumerId,recipientRef,purpose)
       LEFT JOIN cleanup_failures b ON b.job='delivery' AND b.source=${failureKey('o')}
-      WHERE o.state='pending' AND (c.untilMs IS NULL OR c.untilMs<=?) AND
+      WHERE o.state='pending' AND (? IS NULL OR (o.consumerId='personal' AND o.recipientRef=? AND f.seq<=?)) AND (c.untilMs IS NULL OR c.untilMs<=?) AND
         (b.source IS NULL OR (b.state='retry' AND b.retryAt<=?)) AND
         NOT EXISTS(SELECT 1 FROM facts p JOIN outbox prev USING(eventId)
           LEFT JOIN delivery_claim l USING(eventId,consumerId,recipientRef,purpose)
@@ -118,7 +118,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
             AND prev.consumerId=o.consumerId AND prev.recipientRef=o.recipientRef AND prev.purpose=o.purpose
             AND (l.untilMs>? OR x.state='NEEDS_ATTENTION' OR x.retryAt>?)) AND
         (f.streamSeq=1 OR f.streamSeq-1=(SELECT count(*) FROM facts p WHERE p.streamId=f.streamId AND p.streamSeq<f.streamSeq))
-      ORDER BY (SELECT min(k.seq) FROM facts k WHERE k.streamId=f.streamId),f.streamSeq,o.rowid LIMIT 32`).all(t,t,t,t);
+      ORDER BY (SELECT min(k.seq) FROM facts k WHERE k.streamId=f.streamId),f.streamSeq,o.rowid LIMIT 32`).all(personaId,personaId,through,t,t,t,t);
   }
   const lease=d=>db.prepare(`SELECT * FROM delivery_claim WHERE ${where}`).get(...key(d));
   const validLease=(c,d)=>c ? c.token===d.token && c.version===d.deliveryVersion && c.untilMs>now() : !d.token;
@@ -178,6 +178,10 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
         return {...ack,commitRef};
       }
       const source=scopeOf?.(row.turnId);
+      const passage=!source && row.turnId==='' && ['resident.departed','resident.arrived'].includes(row.kind) &&
+        binding?.sessionId==='' && binding.bindingVersion===0 &&
+        db.prepare(`SELECT 1 FROM town_passages WHERE receipt=? AND eventId=? AND tick=? AND kind=? AND rootEventId=?`)
+          .get(row.receiptId,row.eventId,row.occurredAt,row.kind,row.rootEventId);
       const envPublic=!source && ['environment.applied','environment.expired','object.changed'].includes(row.kind) &&
         binding?.sessionId==='' && binding?.bindingVersion===0;
       const roomPublic=!source && row.kind==='message.received' && row.turnId==='' &&
@@ -185,7 +189,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       const worldShared = !!source && binding?.sessionId === '' && binding?.bindingVersion === 0 &&
         (['social.spoken', 'invitation.changed'].includes(row.kind) ||
           (['activity.started', 'activity.ended'].includes(row.kind) && JSON.parse(row.payload)?.action === 'joint'));
-      if (!binding || (scopeOf && !envPublic && !roomPublic && !worldShared && (!source || (source.sessionId??'')!==binding.sessionId ||
+      if (!binding || (scopeOf && !passage && !envPublic && !roomPublic && !worldShared && (!source || (source.sessionId??'')!==binding.sessionId ||
           (source.bindingVersion??0)!==binding.bindingVersion))) {
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;
@@ -228,8 +232,8 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     return tx(() => !lease(d) && !!db.prepare(`UPDATE outbox SET deliveryVersion=deliveryVersion+1 WHERE ${where}
       AND state='pending' AND deliveryVersion=?`).run(...key(d),d.deliveryVersion).changes);
   }
-  function drain() {
-    const pending = batch();
+  function drain(personaId=null,through=null) {
+    const pending = batch(personaId,through);
     for (const item of pending) {
       const d=claim(item);
       if (!d) continue;
@@ -278,5 +282,24 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       ORDER BY f.occurredAt DESC,f.streamSeq DESC,f.seq DESC LIMIT 8`)
       .all(personaId,p.permissionVersion).map(r => ({...r,description:JSON.parse(r.description)}));
   }
-  return {publish,batch,claim,consume,confirm,renew,drain,memories,repairExperiences};
+  function residentFact({receipt,eventId,kind,tick,rootEventId},views) {
+    if (!db.isTransaction || !['resident.departed','resident.arrived'].includes(kind)) throw Error('INVALID_MANAGEMENT_SOURCE');
+    db.prepare(`INSERT INTO facts VALUES(NULL,?,?,?,?,'',?,1,?,?,1)`).run(eventId,receipt,kind,tick,rootEventId,uid(),eventId);
+    db.prepare("INSERT INTO fact_scope VALUES(?,'',0)").run(eventId);
+    for (const {recipientRef,visible} of views) {
+      const p=person(recipientRef);
+      if (p?.enabled) db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
+        VALUES(?,'personal',?,'memory',?,?)`).run(eventId,recipientRef,p.permissionVersion,JSON.stringify(visible));
+    }
+    return db.prepare('SELECT seq FROM facts WHERE eventId=?').get(eventId).seq;
+  }
+  function cutoff(id,seq) {
+    const left=db.prepare(`SELECT 1 FROM outbox o JOIN facts f USING(eventId)
+      LEFT JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
+      WHERE o.consumerId='personal' AND o.recipientRef=? AND f.seq<=?
+        AND (o.state!='confirmed' OR i.commitRef IS NULL OR i.cursor!=f.seq) LIMIT 1`);
+    for (let n=0;n<4 && left.get(id,seq);n++) if (!drain(id,seq)) break;
+    return !left.get(id,seq);
+  }
+  return {residentFact,cutoff,publish,batch,claim,consume,confirm,renew,drain,memories,repairExperiences};
 }

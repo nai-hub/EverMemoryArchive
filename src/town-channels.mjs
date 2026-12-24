@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isResident, residentSQL } from './residents.mjs';
 import { digest, id, sessionKey, containsToolProtocol } from './runtime.mjs';
 
 const channels = ['qq', 'bilibili'];
@@ -100,6 +101,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     return {schemaVersion:1,worldInstanceId:world,personaId,channel,worldId,bindingVersion,accountRef,ownerId};
   }
   function actor(personaId) {
+    if (!isResident(db,personaId)) return;
     const p = local(()=>person(personaId));
     if ((p?.enabled===1 || p?.enabled===true) && positive(p.permissionVersion) && positive(p.runtimeGeneration)) {
       return {permissionVersion:p.permissionVersion,runtimeGeneration:p.runtimeGeneration};
@@ -129,6 +131,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     return current(e,'allow') ? digest(e) : null;
   }
   function projection(personaId,channel) {
+    if (!isResident(db,personaId)) return {channel,available:false,connected:false,sharing:false,status:'UNAVAILABLE',deliveries:[]};
     const a = adapter(channel), l = link(personaId,channel);
     const available = !!a && (!a.availableFor || local(()=>a.availableFor(personaId))===true) && (!l || l.status==='DISCONNECTED' || a.worldId===l.worldId);
     const connected = available && l?.status==='CONNECTED' && approved(a,'session',scope(l));
@@ -165,6 +168,21 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     run(`UPDATE town_channel_links SET ${retire},status=?,audience=NULL,action=NULL,untilMs=NULL
       WHERE world=? AND personaId=? AND channel=?`,status,world,l.personaId,l.channel);
   }
+  // I11 transfer owns this transaction. Revoke immediately; only a scoped
+  // logout may run afterwards, via tick, never inside the transfer itself.
+  function depart(personaId) {
+    if (!db.isTransaction) fail('TRANSACTION_REQUIRED');
+    if (!id(personaId)) invalid();
+    run(`UPDATE town_channel_links SET ${retire},status='DISCONNECTING',action='disconnect',
+      audience=NULL,cursor=NULL,controlActor=NULL,untilMs=NULL
+      WHERE world=? AND personaId=? AND status NOT IN ('DISCONNECTED','DISCONNECTING','CANCELLING')`,world,personaId);
+    run(`UPDATE town_channel_inbox SET state='REJECTED' WHERE world=? AND personaId=? AND state='PENDING'`,world,personaId);
+    // A claimed key may already have reached the platform. No more polling
+    // under the revoked binding and no second submission after a round trip.
+    run(`UPDATE town_channel_outbox SET due=NULL,at=?,status=CASE WHEN claimed=1 THEN 'DELIVERY_UNKNOWN' ELSE 'REJECTED' END
+      WHERE world=? AND personaId=? AND (status IN ('ACCEPTED','SENDING') OR (status='DELIVERY_UNKNOWN' AND due IS NOT NULL))`,
+    now(),world,personaId);
+  }
   function invalidate({personaId,channel,bindingVersion}={}) {
     if (!id(personaId) || !channels.includes(channel) || !positive(bindingVersion)) invalid();
     return tx(()=>{
@@ -180,6 +198,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     if (!id(personaId) || !channels.includes(channel) || !id(requestId) || !timestamp(version) ||
         ![...Object.keys(controlStates),'allow','deny'].includes(action)) invalid();
     return tx(()=>{
+      requireAccess(isResident(db,personaId));
       const fingerprint = digest([personaId,channel,action,version]);
       const prior = one('SELECT * FROM town_channel_requests WHERE world=? AND requestId=?',world,requestId);
       if (prior) {
@@ -364,14 +383,18 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
   }
   function sessions(personaId) {
     if (!id(personaId)) invalid();
-    return rows(`SELECT sessionId,channel,envelope,max(at) at FROM town_channel_inbox
+    if (!isResident(db,personaId)) return [];
+    return rows(`SELECT sessionId,channel,envelope,max(at) at FROM town_channel_inbox i
       WHERE world=? AND personaId=? AND state='ACCEPTED' AND (channel<>'qq' OR ? OR json_extract(envelope,'$.scope')='private')
+        AND EXISTS(SELECT 1 FROM town_channel_links l WHERE l.world=i.world AND l.personaId=i.personaId
+          AND l.channel=i.channel AND l.bindingVersion=i.bindingVersion AND l.status='CONNECTED')
       GROUP BY sessionId ORDER BY max(at) DESC LIMIT 100`,world,personaId,+groups)
       .filter(r=>current(JSON.parse(r.envelope),'owner'))
       .map(r=>({sessionId:r.sessionId,channel:r.channel,scope:JSON.parse(r.envelope).scope,at:r.at}));
   }
   function history(personaId,sessionId) {
     if (!id(personaId) || !id(sessionId)) invalid();
+    requireAccess(isResident(db,personaId));
     const list = rows(`SELECT envelope,body AS text,at,'in' AS direction,state AS status,rowid AS seq FROM town_channel_inbox
         WHERE world=? AND personaId=? AND sessionId=? AND state='ACCEPTED'
       UNION ALL SELECT o.envelope,o.body AS text,o.created AS at,'out' AS direction,o.status,i.rowid AS seq FROM town_channel_outbox o
@@ -476,6 +499,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
   function claim() {
     const t = now();
     const l = one(`SELECT * FROM town_channel_links WHERE world=? AND action IS NOT NULL
+      AND (action IN ('disconnect','cancel') OR ${residentSQL(db,'town_channel_links.personaId')})
       AND (untilMs IS NULL OR untilMs<=?) ORDER BY rowid LIMIT 1`,world,t);
     if (l) {
       if (l.untilMs!=null || adapter(l.channel)?.worldId!==l.worldId) {
@@ -487,7 +511,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
       return {control:{...scope(l),...JSON.parse(l.controlActor),bindingVersion:l.retiredVersion??l.bindingVersion,
         action:l.action,requestId:l.requestId,cursor:l.cursor}};
     }
-    const row = one(`SELECT * FROM town_channel_outbox o WHERE world=? AND due<=? AND
+    const row = one(`SELECT * FROM town_channel_outbox o WHERE world=? AND due<=? AND ${residentSQL(db,'o.personaId')} AND
       (claimed=1 OR NOT EXISTS (SELECT 1 FROM town_channel_outbox active WHERE active.world=o.world
         AND active.personaId=o.personaId AND active.channel=o.channel AND active.status='SENDING'))
       ORDER BY due,rowid LIMIT 1`,world,t);
@@ -579,10 +603,18 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     if (!work) return;
     const result = await work;
     tx(()=>{
-      if (!pending(job)) return;
+      const matched = result?.deliveryKey===e.deliveryKey && id(result.receiptRef);
+      if (!pending(job)) {
+        // The original in-flight call may still provide definitive evidence.
+        // Never arm another attempt or overwrite a newer check or terminal result.
+        if (matched && ['CONFIRMED','REJECTED'].includes(result.status)) {
+          run(`UPDATE town_channel_outbox SET status=?,at=?,receiptRef=? WHERE deliveryKey=? AND claimed=1
+            AND checks=? AND status='DELIVERY_UNKNOWN' AND due IS NULL`,result.status,now(),result.receiptRef,e.deliveryKey,checks);
+        }
+        return;
+      }
       if (!checks && result?.deliveryKey===e.deliveryKey && result.status==='REJECTED' &&
           (result.notSubmitted===true || result.httpStatus===401)) return settle(e,'REJECTED');
-      const matched = result?.deliveryKey===e.deliveryKey && id(result.receiptRef);
       if (matched && ['CONFIRMED','REJECTED'].includes(result.status)) return settle(e,result.status,result.receiptRef);
       const accepted = matched && result.status==='ACCEPTED';
       const status = checks>=policy.checks ? 'NEEDS_ATTENTION' : accepted ? 'ACCEPTED' : 'DELIVERY_UNKNOWN';
@@ -616,7 +648,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     } else if (job.e) await deliver(job);
     return true;
   }
-  return Object.freeze({view,configure,tick,invalidate,receive,owns,authorize,resolve,reply,shareTarget,share,browse,sessions,history});
+  return Object.freeze({view,configure,tick,invalidate,depart,receive,owns,authorize,resolve,reply,shareTarget,share,browse,sessions,history});
 }
 
 async function bounded(start) {

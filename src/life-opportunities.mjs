@@ -1,3 +1,4 @@
+import {residentSQL} from './residents.mjs';
 import {randomUUID as uid} from 'node:crypto';
 import {guardedLocal} from './cleanup.mjs';
 import {canDeriveTurn,digest,id} from './runtime.mjs';
@@ -358,7 +359,7 @@ export function lifeOpportunities({db,tx,now,clock,person,worldInstanceId,eligib
     return write(()=>{
       const at=now();
       const candidates=all(`SELECT o.* FROM life_opportunities o JOIN turns t ON t.turnId=o.sourceTurnId
-        WHERE o.state='pending' AND o.deadlineMs>? AND t.personaId=o.personaId AND t.state IN ('completed','silent')
+        WHERE o.state='pending' AND ${residentSQL(db,'o.personaId')} AND o.deadlineMs>? AND t.personaId=o.personaId AND t.state IN ('completed','silent')
         AND NOT EXISTS(SELECT 1 FROM life_dispatch d WHERE d.opportunityId=o.opportunityId)
         AND EXISTS(SELECT 1 FROM life_opportunity_sources s WHERE s.opportunityId=o.opportunityId
           AND s.reasonClass IN ('action_blocked','body_need_changed'))

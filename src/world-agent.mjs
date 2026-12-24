@@ -1,3 +1,4 @@
+import { residentSQL } from './residents.mjs';
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
 import { getDef, spawnPoolList } from './item-catalog.mjs';
@@ -503,7 +504,7 @@ export function createWorldAgent({ db, tx, clock, now, worldInstanceId, publish,
   }
 
   function audienceViews(placeId, visible, purpose = 'memory') {
-    const actors = all('SELECT id FROM world_actors WHERE place=? ORDER BY id LIMIT ?', placeId, LIMIT);
+    const actors = all(`SELECT a.id FROM world_actors a WHERE a.place=? AND ${residentSQL(db, 'a.id')} ORDER BY a.id LIMIT ?`, placeId, LIMIT);
     const views = [];
     for (const a of actors) {
       if (person && !person(a.id)?.enabled) continue;

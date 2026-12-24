@@ -4,6 +4,7 @@ import {linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmdir
 import {basename,join,dirname,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {checkLedger} from './gate.mjs';
+import {digest} from './runtime.mjs';
 import {backupExistingStore,openStore} from './store.mjs';
 import {acquireWriter,archiveLayout,databaseExists,exists,privateDir,privateFile} from './town-maintenance.mjs';
 
@@ -216,6 +217,92 @@ function reader(file,fn) {
     return fn(db);
   } finally {db.close();}
 }
+const hasTable=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+const transferCommands=`SELECT requestId,commandDigest,json_extract(result,'$.transferId') AS transferId
+  FROM universe_commands WHERE json_type(result,'$.transferId') IS NOT NULL ORDER BY requestId`;
+const isDigest=value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value);
+const checkTransfer=ok=>check(ok,'INCOMPLETE_TRANSFER');
+
+// Only the coordinator may finish a pending passage. Reconstruct the chain in
+// residence order, not by comparing ticks or assuming that local IDs travel.
+function transferHistory(db,rows) {
+  const worlds=new Map(rows.map(w=>[w.worldInstanceId,[]])),paths=new Map(),commands=new Map();
+  for (const c of db.prepare(transferCommands).iterate()) {
+    checkTransfer(uuid(c.transferId) && uuid(c.requestId) && isDigest(c.commandDigest));
+    if (!commands.has(c.transferId)) commands.set(c.transferId,new Map());
+    commands.get(c.transferId).set(c.requestId,c.commandDigest);
+  }
+  if (hasTable(db,'soul_transfers')) {
+    const transfers=db.prepare(`SELECT t.*,s.birthWorldId,a.personaId AS source,b.personaId AS target
+      FROM soul_transfers t JOIN soul_registry s USING(soulId)
+      LEFT JOIN soul_world_bindings a ON a.soulId=t.soulId AND a.worldInstanceId=t.fromWorld
+      LEFT JOIN soul_world_bindings b ON b.soulId=t.soulId AND b.worldInstanceId=t.toWorld
+      ORDER BY t.soulId,t.generation`);
+    for (const r of transfers.iterate()) {
+      const requests=commands.get(r.transferId);
+      // PREPARED -> ... -> DONE takes six steps; each scoped resume
+      // increments the version once and has its own I11 request receipt.
+      checkTransfer(r.stage==='DONE' && r.issue===null && requests && requests.get(r.requestId)===r.commandDigest &&
+        r.version===6+requests.size && r.source===r.sourceId && r.target===r.targetId && r.fromWorld!==r.toWorld &&
+        uuid(r.preparation) && uuid(r.targetReceipt) && r.preparation!==r.targetReceipt &&
+        r.sourceTick!==null && r.sourceTick>=0 && r.seq>0 && isDigest(r.summary));
+      commands.delete(r.transferId);
+      const path=paths.get(r.soulId)??{world:r.birthWorldId,generation:1,visited:new Set([r.birthWorldId])};
+      checkTransfer(r.fromWorld===path.world && r.generation===path.generation+1 && r.isReturn===Number(path.visited.has(r.toWorld)));
+      path.world=r.toWorld;path.generation=r.generation;path.visited.add(r.toWorld);paths.set(r.soulId,path);
+      worlds.get(r.fromWorld).push(r);worlds.get(r.toWorld).push(r);
+    }
+  }
+  checkTransfer(!commands.size);
+  for (const r of db.prepare(`SELECT r.*,s.birthWorldId,count(*) AS bindings FROM soul_residency r
+    JOIN soul_registry s USING(soulId) JOIN soul_world_bindings b USING(soulId) GROUP BY r.soulId`).iterate()) {
+    const path=paths.get(r.soulId);
+    if (path) checkTransfer(path.generation===r.generation && path.world===r.worldInstanceId && path.visited.size===r.bindings);
+    // Pre-passage archives may contain historical null-receipt AWAY bindings.
+    else check(r.generation===1 ? r.bindings===1 && r.worldInstanceId===r.birthWorldId :
+      r.bindings>1 && r.bindings<=r.generation,'INCOMPLETE_RESIDENCE');
+  }
+  return worlds;
+}
+
+// Each completed I11 has one local receipt, one finalized crossing and one
+// scoped I08 fact on each side. Never read or export the private handoff body.
+function checkPassages(db,id,transfers,actual) {
+  for (const table of ['town_passages','world_crossings']) {
+    const count=hasTable(db,table)?db.prepare(`SELECT count(*) n FROM ${table}`).get().n:0;
+    checkTransfer(count===transfers.length);
+  }
+  checkTransfer(db.prepare("SELECT count(*) n FROM facts WHERE kind IN ('resident.departed','resident.arrived')").get().n===transfers.length);
+  const hash=createHash('sha256').update(JSON.stringify(actual)),last=new Map();
+  if (transfers.length) {
+    const evidence=db.prepare(`SELECT p.proof,p.personaId,p.stage,p.tick,p.receipt,p.eventId,p.rootEventId,p.kind,p.cutoff,
+        p.privateState IS NULL AS cleared,p.summary,x.direction,x.soulId,x.binding,x.receiptId,x.placeId,x.actorRevision
+      FROM town_passages p JOIN world_crossings x ON x.transferId=p.transferId AND x.personaId=p.personaId AND x.at=p.tick AND x.final=1
+      JOIN world_actors a ON a.id=x.personaId AND x.actorRevision<=a.revision
+      JOIN world_clock w ON p.tick BETWEEN 0 AND w.tick
+      JOIN facts f ON f.seq=p.cutoff AND f.eventId=p.eventId AND f.kind=p.kind AND f.receiptId=p.receipt
+        AND f.occurredAt=p.tick AND f.rootEventId=p.rootEventId AND f.turnId='' AND f.schemaVersion=1
+        AND f.streamId=p.eventId AND f.streamSeq=1
+      JOIN fact_scope s ON s.eventId=f.eventId AND s.sessionId='' AND s.bindingVersion=0
+      WHERE p.transferId=?`);
+    for (const r of transfers) {
+      const p=evidence.get(r.transferId),depart=r.fromWorld===id,kind=depart?'resident.departed':'resident.arrived';
+      const prior=last.get(r.soulId);
+      checkTransfer(p && p.cleared && p.summary===r.summary && p.soulId===r.soulId && uuid(p.eventId) && uuid(p.receiptId) &&
+        p.kind===kind && p.rootEventId===digest(['I11',r.commandDigest,r.transferId,kind]) &&
+        p.proof===digest([r.transferId,r.soulId,r.fromWorld,r.toWorld,r.generation,r.sourceId,r.targetId]) &&
+        p.binding===digest([r.fromWorld,r.toWorld,r.generation,r.sourceTick]) &&
+        p.cutoff>(prior?.cutoff??0) && p.actorRevision>(prior?.actorRevision??0) &&
+        (depart ? p.direction==='depart' && p.stage==='DEPARTED' && p.personaId===r.sourceId &&
+          p.receipt===r.preparation && p.tick===r.sourceTick && p.cutoff===r.seq :
+          p.direction==='arrive' && p.stage==='ARRIVED' && p.personaId===r.targetId && p.receipt===r.targetReceipt && p.placeId===r.placeId));
+      last.set(r.soulId,{cutoff:p.cutoff,actorRevision:p.actorRevision,departure:depart?r:null});
+      hash.update(JSON.stringify(p)+'\n');
+    }
+  }
+  return {last,watermark:hash.digest('hex')};
+}
+
 function inventoryRegistry(db) {
   const one=sql=>db.prepare(sql).get();
   check(one('PRAGMA integrity_check').integrity_check==='ok' && !one('PRAGMA foreign_key_check'));
@@ -228,8 +315,6 @@ function inventoryRegistry(db) {
     WHERE r.state IS NOT 'RESIDENT' OR r.generation<1 OR r.transferId IS NOT NULL OR b.personaId IS NULL
       OR NOT EXISTS(SELECT 1 FROM soul_world_bindings WHERE soulId=s.soulId AND worldInstanceId=s.birthWorldId)`),
     'INCOMPLETE_RESIDENCE');
-  if (one("SELECT 1 FROM sqlite_schema WHERE name='soul_transfers'"))
-    check(!one('SELECT 1 FROM soul_transfers'),'UNSUPPORTED_TRANSFER');
   const budget=one('SELECT * FROM app_budget WHERE singleton=1');
   check(budget && budget.revision>=0 && budget.imported===Number(rows.some(r=>r.worldInstanceId===legacy)) &&
     [0,1].includes(budget.review),'INCOMPLETE_BUDGET');
@@ -239,9 +324,9 @@ function inventoryRegistry(db) {
       OR a.state NOT IN ('reserved','possible','unknown','metered','settled','released')
       OR (a.state IN ('settled','metered')) != (a.actual IS NOT NULL) OR a.actual<0`),'INCOMPLETE_LEDGER');
   checkLedger(db,db,null);
-  return rows;
+  return {rows,history:transferHistory(db,rows)};
 }
-function checkProjection(db,registry,row) {
+function checkProjection(db,registry,row,history) {
   const {worldInstanceId:id,databaseId,packId,packVersion}=row;
   const project=registry.prepare('SELECT project_id FROM ema_store').get().project_id;
   check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND database_id=? AND project_id=? AND
@@ -251,23 +336,28 @@ function checkProjection(db,registry,row) {
   const expected=registry.prepare(`SELECT b.personaId,b.soulId,r.generation,r.worldInstanceId FROM soul_world_bindings b
     JOIN soul_residency r USING(soulId) WHERE b.worldInstanceId=? ORDER BY b.personaId`).all(id);
   const actual=db.prepare(`SELECT t.id,p.* FROM town_people t LEFT JOIN town_presence p ON p.personaId=t.id ORDER BY t.id`).all();
+  const {last,watermark}=checkPassages(db,id,history.get(id),actual);
   check(actual.length===expected.length && actual.length===db.prepare('SELECT count(*) n FROM town_presence').get().n &&
     actual.every((a,i)=>{
-      const b=expected[i];
-      return a.id===b.personaId && a.soulId===b.soulId && a.transferId===null && a.generation>=1 &&
-        (b.worldInstanceId===id ? a.state==='PRESENT' && a.generation===b.generation : a.state==='AWAY' && a.generation<b.generation);
+      const b=expected[i],departure=last.get(b.soulId)?.departure;
+      if (a.id!==b.personaId || a.soulId!==b.soulId || !(a.generation>=1)) return false;
+      if (b.worldInstanceId===id) return a.state==='PRESENT' && a.generation===b.generation && a.transferId===null;
+      return a.state==='AWAY' && a.generation<b.generation && (departure ?
+        a.transferId===departure.transferId && a.generation===departure.generation-1 : a.transferId===null);
     }),'INCOMPLETE_RESIDENCE');
   checkLedger(db,registry,id);
+  return watermark;
 }
 function currentRegistry(folder,projectId,verifiedWatermark) {
   return reader(join(folder,'universe.sqlite'),db=>{
     check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND project_id=? AND world_instance_id=? AND
       recovery_generation=1`).get(projectId,registryId),'SCOPE_MISMATCH');
-    const rows=inventoryRegistry(db),hasRoot=rows.some(r=>r.worldInstanceId===legacy);
+    const {rows,history}=inventoryRegistry(db),hasRoot=rows.some(r=>r.worldInstanceId===legacy);
     // Only readBatch supplies a watermark. It binds the registry database ID,
-    // membership, residency and ledger before any absent source file is allowed.
+    // membership, residency, transfer history and ledger. Surviving worlds
+    // must also match the local receipts not recorded in the registry.
     const restoring=verifiedWatermark!==undefined;
-    if (restoring) check(recoveryWatermark(db)===verifiedWatermark,'STALE_BATCH');
+    if (restoring) check(recoveryWatermark(db)===verifiedWatermark.registry,'STALE_BATCH');
     const dir=join(folder,'worlds'),hasWorlds=exists(dir);
     if (hasWorlds) privateDir(dir);
     const ids=rows.map(r=>r.worldInstanceId).filter(id=>id!==legacy);
@@ -284,7 +374,8 @@ function currentRegistry(folder,projectId,verifiedWatermark) {
         missing=true;
         continue;
       }
-      reader(file,world=>checkProjection(world,db,row));
+      const mark=reader(file,world=>checkProjection(world,db,row,history));
+      if (restoring) check(mark===verifiedWatermark.worlds.get(row.worldInstanceId),'STALE_BATCH');
     }
     return {rows,missing};
   });
@@ -304,7 +395,9 @@ function recoveryWatermark(db) {
   const hash=createHash('sha256');
   for (const sql of ['SELECT database_id FROM ema_store','SELECT * FROM app_budget',
     'SELECT * FROM universe_attempts ORDER BY attemptId','SELECT worldInstanceId,databaseId FROM world_registry ORDER BY worldInstanceId',
-    'SELECT * FROM soul_residency ORDER BY soulId','SELECT * FROM soul_world_bindings ORDER BY soulId,worldInstanceId']) {
+    'SELECT * FROM soul_registry ORDER BY soulId','SELECT * FROM soul_residency ORDER BY soulId',
+    'SELECT * FROM soul_world_bindings ORDER BY soulId,worldInstanceId',transferCommands,
+    ...(hasTable(db,'soul_transfers')?['SELECT * FROM soul_transfers ORDER BY transferId']:[])]) {
     for (const row of db.prepare(sql).iterate()) hash.update(JSON.stringify(row)+'\n');
   }
   return hash.digest('hex');
@@ -396,9 +489,9 @@ function readBatch({folder,projectId,name},temp,prepared) {
   const registry=openStore({file:copy,projectId,worldInstanceId:registryId});
   let watermark;
   try {
-    const rows=inventoryRegistry(registry.db);
+    const {rows,history}=inventoryRegistry(registry.db);
     check(registry.databaseId===header.databaseId && Array.isArray(members) && members.length===rows.length);
-    watermark=recoveryWatermark(registry.db);
+    watermark={registry:recoveryWatermark(registry.db),worlds:new Map()};
     for (const [i,row] of rows.entries()) {
       const member=members[i],id=row.worldInstanceId;
       check(member.worldInstanceId===id && member.databaseId===row.databaseId &&
@@ -407,7 +500,7 @@ function readBatch({folder,projectId,name},temp,prepared) {
       const dest=id===legacy?temp:join(temp,'worlds',id);privateDir(dest,true);
       const file=join(dest,'town.sqlite'),town=unpackTown(scope,file,prepared?.staged[i].path);
       check(town.source===member.sha256 && town.header.batchId===header.batchId,'MIXED_BATCH');
-      reader(file,db=>checkProjection(db,registry.db,row));
+      watermark.worlds.set(id,reader(file,db=>checkProjection(db,registry.db,row,history)));
       quarantine(file,town.header,town.source);
     }
   } finally {registry.close();}

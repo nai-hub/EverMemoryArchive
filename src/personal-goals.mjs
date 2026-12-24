@@ -1,15 +1,25 @@
+import {portableTurn} from './soul-provenance.mjs';
 import {createHmac,randomUUID} from 'node:crypto';
-import {digest} from './runtime.mjs';
+import {digest,id} from './runtime.mjs';
+import {soulMemoryPolicy} from './cognition.mjs';
+import {isResident} from './residents.mjs';
 
 // I06 personal cognition. Each revision retains its original source and target.
 // Only the world can supply an effect. Its receipt, the association and the
 // projection commit together, including terminal pages after a restart.
-export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunities}) {
+export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunities,soulFor,localFor,soulAuthority}) {
+  const soul=soulMemoryPolicy({db,worldInstanceId,person,soulFor,localFor,soulAuthority},'goals');
   db.exec(`CREATE TABLE IF NOT EXISTS commitments(
     commitmentId TEXT, revision INTEGER, owner TEXT NOT NULL, scope TEXT NOT NULL,
     source TEXT NOT NULL, peer TEXT NOT NULL, goal TEXT NOT NULL, description TEXT NOT NULL,
     deadline INTEGER NOT NULL, withdrawn INTEGER NOT NULL, receipt TEXT UNIQUE NOT NULL,
     PRIMARY KEY(commitmentId,revision)) STRICT;
+    CREATE TABLE IF NOT EXISTS goal_soul(
+      personaId TEXT NOT NULL,soulId TEXT NOT NULL,origin TEXT NOT NULL,category TEXT NOT NULL,sourceId TEXT NOT NULL,
+      permissionVersion INTEGER NOT NULL,localPermission INTEGER NOT NULL,body TEXT NOT NULL,
+      PRIMARY KEY(soulId,origin,category,sourceId)) STRICT;
+    CREATE TABLE IF NOT EXISTS goal_soul_stages(
+      soulId TEXT PRIMARY KEY,personaId TEXT NOT NULL,generation INTEGER NOT NULL,digest TEXT NOT NULL) STRICT;
     CREATE INDEX IF NOT EXISTS commitment_owner ON commitments(owner,scope,deadline);
     CREATE TABLE IF NOT EXISTS commitment_actions(
       receipt TEXT PRIMARY KEY,commitmentId TEXT NOT NULL,revision INTEGER NOT NULL,activityId TEXT UNIQUE,
@@ -20,12 +30,169 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
     CREATE TABLE IF NOT EXISTS personal_interpretations(
       owner TEXT NOT NULL, scope TEXT NOT NULL,peer TEXT NOT NULL,version INTEGER NOT NULL,
       receipt TEXT UNIQUE NOT NULL,PRIMARY KEY(owner,scope,peer,version)) STRICT`);
+  const stageCols=new Set(db.prepare('PRAGMA table_info(goal_soul_stages)').all().map(r=>r.name));
+  if (!stageCols.has('transferId')) db.exec('ALTER TABLE goal_soul_stages ADD COLUMN transferId TEXT');
+  if (!stageCols.has('stagedTick')) db.exec('ALTER TABLE goal_soul_stages ADD COLUMN stagedTick INTEGER');
+  if (!stageCols.has('activatedTick')) db.exec('ALTER TABLE goal_soul_stages ADD COLUMN activatedTick INTEGER');
+  if (!db.prepare('PRAGMA table_info(goal_soul)').all().some(r=>r.name==='authority')) {
+    db.exec('ALTER TABLE goal_soul ADD COLUMN authority TEXT');
+  }
   const rows=(q,...a)=>db.prepare(q).all(...a);
   const get=(q,...a)=>db.prepare(q).get(...a);
   function write(q,...a) {
     if (!db.isTransaction || db.prepare(q).run(...a).changes!==1) throw Error('PERSONAL_EVIDENCE_FENCE');
   }
   const scope=c=>digest([worldInstanceId,c.personaId,c.permissionVersion,c.runtimeGeneration,c.sessionId??'',c.bindingVersion??0]);
+  const has=name=>!!get(`SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?`,name);
+  // A personal opt-in for local planning is not a transfer grant. Verify
+  // both the original and the latest scope; no letter, route or goalRef.
+  function solo(turnId) {
+    const source=turnId && scopeOf?.(turnId);
+    return !!source && !source.sessionId && !source.bindingVersion && portableTurn(db,turnId);
+  }
+  function selfReceipt(origin,personaId,permissionVersion) {
+    return origin.worldInstanceId===worldInstanceId && origin.personaId===personaId &&
+      origin.permissionVersion===permissionVersion && origin.name==='rememberIntent' && solo(origin.turnId);
+  }
+  function priorGoals(personaId,soulId,permissionVersion,purpose) {
+    if (!soulId) return [];
+    return rows(`SELECT rowid,origin,category,sourceId,permissionVersion,authority FROM goal_soul
+      WHERE soulId=? AND personaId=? AND localPermission=? ORDER BY rowid`,soulId,personaId,permissionVersion)
+      .filter(r=>(purpose!=='transfer' || r.origin!==worldInstanceId) && soul.permits(soulId,r,purpose))
+      .map(({rowid,authority,...key})=>({...key,body:JSON.parse(get('SELECT body FROM goal_soul WHERE rowid=?',rowid).body)}))
+      .filter(r=>soul.sources(soulId,r,purpose));
+  }
+  // Use the immutable command receipt and the *then-current* generation in
+  // its scope digest, not today's generation (retirement advances it).
+  const commitmentQuery=`SELECT k.*,w.origin,w.response,e.evidenceId,e.eventId,e.occurredAt,e.receipt AS effectReceipt
+    FROM commitments k JOIN world_calls w ON w.receipt_id=k.receipt
+    JOIN facts f ON f.eventId=k.source JOIN social_event_peers p ON p.eventId=f.eventId AND p.personaId=k.owner AND p.peerId=k.peer
+    LEFT JOIN commitment_effects e ON e.commitmentId=k.commitmentId AND EXISTS(
+      SELECT 1 FROM commitment_actions x WHERE x.receipt=e.receipt AND x.commitmentId=k.commitmentId AND x.revision=k.revision)
+    WHERE k.owner=? AND f.kind IN ('social.spoken','invitation.changed') AND f.seq<=?`;
+  const intentionQuery=`SELECT i.intentId,i.sourceEventId,i.revision,i.text,i.active,i.expiresAt,i.receiptId,w.origin,w.response,
+      f.eventId,f.turnId,first.turnId AS creator FROM intentions i JOIN intent_scope s USING(intentId)
+    JOIN world_calls w ON w.receipt_id=i.receiptId
+    JOIN facts f ON f.streamId=i.intentId AND f.streamSeq=i.revision AND f.receiptId=i.receiptId
+    JOIN facts first ON first.streamId=i.intentId AND first.streamSeq=1 AND first.kind='intent.changed'
+    WHERE i.personaId=? AND i.permissionVersion=? AND i.scope='personal' AND s.sessionId=''
+      AND f.kind='intent.changed' AND f.seq<=?`;
+  function sourceBody(category,r,personaId,pv,purpose,tick,seq) {
+    if (!r) return null;
+    const origin=JSON.parse(r.origin),response=JSON.parse(r.response);
+    if (!selfReceipt(origin,personaId,pv) || response.outcome!=='committed' || response.visible?.status!=='committed' ||
+        response.receiptId!==(r.receiptId??r.receipt)) return null;
+    const history=sourceId=>memory.permitsSoul(personaId,pv,{category:'history',sourceId,purpose});
+    if (category==='intention') {
+      if (r.creator!==r.sourceEventId || !solo(r.creator) || origin.turnId!==r.turnId ||
+          !response.eventIds?.includes(r.eventId) || !history(r.eventId)) return null;
+      return {revision:r.revision,text:r.text,expiresAt:r.expiresAt,
+        status:!r.active?'withdrawn':r.active===2?'suspended':r.expiresAt!=null && r.expiresAt<=tick?'expired':'open'};
+    }
+    const peerSoul=soul.bound(r.peer);
+    if (response.visible.revision!==r.revision || !peerSoul || scope(origin)!==r.scope || !history(r.source)) return null;
+    if (r.revision>1) {
+      const originals=rows(`SELECT w.origin FROM commitments k JOIN world_calls w ON w.receipt_id=k.receipt
+        WHERE k.commitmentId=? AND k.owner=? AND k.revision<?`,r.commitmentId,personaId,r.revision);
+      if (originals.length!==r.revision-1 || originals.some(k=>!selfReceipt(JSON.parse(k.origin),personaId,pv))) return null;
+    }
+    const {action}=JSON.parse(r.goal);
+    if (r.evidenceId) {
+      const effect=get(`SELECT f.receiptId FROM facts f WHERE f.eventId=? AND f.occurredAt=? AND f.seq<=?`,r.eventId,r.occurredAt,seq);
+      if (!effect || !history(r.eventId)) return null;
+      if (action==='read') {
+        if (!get(`SELECT 1 FROM mat_effects m JOIN commitment_actions x ON x.activityId=m.activityId WHERE
+          x.receipt=? AND m.receiptId=? AND m.eventId=? AND m.evidenceId=?`,r.effectReceipt,effect.receiptId,r.eventId,r.evidenceId)) return null;
+      } else {
+        const receipt=JSON.parse(get('SELECT response FROM world_calls WHERE receipt_id=?',r.effectReceipt).response);
+        if (effect.receiptId!==r.effectReceipt || receipt.outcome!=='committed' ||
+            receipt.eventIds?.[0]!==r.eventId || receipt.evidenceIds?.[0]!==r.evidenceId) return null;
+      }
+    }
+    return {commitmentId:r.commitmentId,revision:r.revision,action,peerSoul,source:r.source,text:r.description,deadline:r.deadline,
+      status:r.evidenceId?'fulfilled':r.withdrawn?'withdrawn':r.deadline>tick?'open':'expired',
+      ...(r.evidenceId && {evidenceId:r.evidenceId,eventId:r.eventId,occurredAt:r.occurredAt})};
+  }
+  function permitsSoul(personaId,pv,r) {
+    try {
+      if (!soul.valid(personaId,pv,r)) return false;
+      const {category,sourceId,commitmentId,revision,purpose}=r;
+      const upper=Number.MAX_SAFE_INTEGER;
+      let row;
+      if (category==='intention') {
+        row=get(`${intentionQuery} AND i.intentId=?`,personaId,pv,upper,sourceId);
+      } else if (category==='commitment' && id(commitmentId) && Number.isSafeInteger(revision) && revision>0 &&
+          sourceId===digest([commitmentId,revision])) {
+        row=get(`${commitmentQuery} AND k.commitmentId=? AND k.revision=?`,personaId,upper,commitmentId,revision);
+      } else return false;
+      return soul.matches(r,sourceBody(category,row,personaId,pv,purpose,clock(),upper));
+    } catch { return false; }
+  }
+  function soulSnapshot(ctx) {
+    soul.header(ctx,false);
+    const {personaId,soulId,seq}=ctx;
+    const {permissionVersion}=person(personaId);
+    const records=priorGoals(personaId,soulId,permissionVersion,'transfer');
+    const add=(category,sourceId,r)=>{
+      const body=sourceBody(category,r,personaId,permissionVersion,'transfer',ctx.sourceTick,seq);
+      if (!body) return;
+      const record={origin:worldInstanceId,category,sourceId,permissionVersion,body};
+      if (soul.permits(soulId,record,'transfer') && soul.sources(soulId,record,'transfer')) records.push(record);
+    };
+    if (has('world_calls') && has('facts')) {
+      if (has('social_event_peers')) for (const r of rows(`${commitmentQuery} ORDER BY k.rowid`,personaId,seq)) {
+        add('commitment',digest([r.commitmentId,r.revision]),r);
+      }
+      if (has('intent_scope') && rows('PRAGMA table_info(intentions)').some(col=>col.name==='scope')) {
+        for (const r of rows(`${intentionQuery} ORDER BY i.rowid`,personaId,permissionVersion,seq)) add('intention',r.intentId,r);
+      }
+    }
+    return soul.seal(ctx,records);
+  }
+  function stageSoul(ctx,data) {
+    const {personaId,soulId,generation}=ctx;
+    if (!soul.verify(ctx,data,get('SELECT * FROM goal_soul_stages WHERE soulId=?',soulId))) return;
+    const {permissionVersion}=person(personaId);
+    db.prepare('DELETE FROM goal_soul WHERE soulId=?').run(soulId);
+    for (const r of data.records) {
+      const {category,origin,sourceId,body}=r;
+      if (!['commitment','intention'].includes(category) || typeof body?.text!=='string' ||
+          !Number.isSafeInteger(body.revision) || body.revision<1 ||
+          !['open','expired','suspended','withdrawn','fulfilled'].includes(body.status) ||
+          (category==='commitment' && (!id(body.peerSoul) || !['read','put','say'].includes(body.action)))) throw Error('INVALID_ARGUMENT');
+      const allowed=category==='commitment'
+        ? ['commitmentId','revision','action','peerSoul','source','text','deadline','status','evidenceId','eventId','occurredAt']
+        : ['revision','text','expiresAt','status'];
+      if (Object.keys(body).some(key=>!allowed.includes(key))) throw Error('INVALID_ARGUMENT');
+      // The original commitment scope includes a retired runtime generation.
+      // Keep history on return, without reinstating executable authority.
+      if (origin===worldInstanceId && (category!=='commitment' || r.permissionVersion!==permissionVersion)) continue;
+      if (!soul.permits(soulId,r,'transfer') || !soul.sources(soulId,r,'transfer')) continue;
+      write('INSERT INTO goal_soul VALUES(?,?,?,?,?,?,?,?,?)',personaId,soulId,origin,category,sourceId,
+        r.permissionVersion,permissionVersion,JSON.stringify(body),JSON.stringify(soul.evidence(category,body)));
+    }
+    write(`INSERT INTO goal_soul_stages VALUES(?,?,?,?,?,?,NULL) ON CONFLICT(soulId) DO UPDATE SET
+      generation=excluded.generation,digest=excluded.digest,transferId=excluded.transferId,
+      stagedTick=excluded.stagedTick,activatedTick=NULL`,soulId,personaId,generation,data.digest,ctx.transferId,ctx.tick);
+  }
+  function activateSoul(ctx) {
+    if (!soul.activation(ctx,get('SELECT * FROM goal_soul_stages WHERE soulId=?',ctx.soulId))) return;
+    write(`UPDATE goal_soul_stages SET activatedTick=? WHERE soulId=? AND transferId=? AND generation=?
+      AND activatedTick IS NULL`,ctx.tick,ctx.soulId,ctx.transferId,ctx.generation);
+  }
+  function goalHistory(c) {
+    if (!soulFor || c.worldInstanceId!==worldInstanceId || !isResident(db,c.personaId) || c.sessionId || c.route || c.bindingVersion ||
+        c.isPublicRoom || ['public','group'].includes(c.scope) || c.room==='public' ||
+        (c.subjectId && c.subjectId!==c.personaId)) return [];
+    const p=person(c.personaId),key=soul.bound(c.personaId);
+    if (!p?.enabled || p.permissionVersion!==c.permissionVersion || p.runtimeGeneration!==c.runtimeGeneration ||
+        (c.soulId && c.soulId!==key)) return [];
+    if (!key || get('SELECT 1 FROM goal_soul_stages WHERE soulId=? AND activatedTick IS NULL',key)) return [];
+    return priorGoals(c.personaId,key,c.permissionVersion,'context').slice(-16).map(({category,body})=>({
+      category,pastWorld:true,text:body.text,revision:body.revision,statusAtDeparture:body.status,
+      ...(body.action && {action:body.action}),
+    }));
+  }
   const privateScope=c=>c.lifeV2 && (!c.sessionId || c.privateLifeRecall===true);
   const ref=(c,kind,...fields)=>createHmac('sha256',get('SELECT ref_key FROM world_seed').ref_key)
     .update(JSON.stringify([scope(c),c.turnId,c.leaseId,kind,...fields])).digest('base64url');
@@ -71,8 +238,11 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
     if (!privateScope(c)) return {habits};
     const sources=interactions(c).map(({sourceRef,source,description,occurredAt})=>({sourceRef,source,description,occurredAt}));
     if (c.privateLifeRecall) sources.push({source:'currentLetter',sourceRef:ref(c,'letter',c.triggerRef)});
-    return {habits,sources,relations:relations(c).map(r=>({dimension:r.dimension,polarity:r.polarity,
-      text:r.interpretation,uncertain:!!r.uncertain,...(r.uncertain && {priorRef:r.priorRef})})),
+    const history=goalHistory(c);
+    const earlier=memory.soulRelations?.(c).filter(r=>r.clarifiedByVersion==null) ?? [];
+    return {habits,sources,...(history.length && {goalHistory:history}),
+      relations:[...relations(c),...earlier].slice(0,8).map(r=>({dimension:r.dimension,polarity:r.polarity,
+      text:r.interpretation,uncertain:!!r.uncertain,...(r.pastWorld && {pastWorld:true}),...(r.uncertain && r.priorRef && {priorRef:r.priorRef})})),
       commitments:list(c).map(r=>({action:JSON.parse(r.goal).action,text:r.description,deadline:r.deadline,revision:r.revision,
         status:r.evidenceId?'fulfilled':r.withdrawn?'withdrawn':pending(r)?'open':'expired',
         ...(pending(r) && {commitmentRef:reference(c,r)})}))};
@@ -196,5 +366,5 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
       AND withdrawn=0 AND deadline>? AND ${current} AND NOT EXISTS(SELECT 1 FROM commitment_effects WHERE commitmentId=k.commitmentId)`,
       goal.commitmentId,goal.commitmentRevision,entry.personaId,scope(entry),Math.max(at,clock()));
   }
-  return {view,resolve,apply,associate,record,endReading,permits};
+  return {view,resolve,apply,associate,record,endReading,permits,soulSnapshot,stageSoul,activateSoul,permitsSoul};
 }
