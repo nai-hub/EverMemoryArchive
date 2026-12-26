@@ -141,8 +141,11 @@ test('ACTIVE sleep links only authorized endpoints and revoked links stop spread
   const prior=seed('old','梅花山');
   prior.body.consolidatedAt=1;
   const [scope]=memory.sleepConsolidationPlan(c.personaId,'sleep').scopes;
-  const receipt=memory.commitSleepConsolidation({...scope,summaryText:'春游',semanticTags:[],sourceEventIds:[first.memoryId],
-    associations:[{fromRef:'E01',toRef:'H01',weight:0.8},{fromRef:'E01',toRef:'missing',weight:1}]});
+  const request={...scope,summaryText:'春游',semanticTags:[],sourceEventIds:[first.memoryId]};
+  const link={fromRef:'E01',toRef:'H01',weight:0.8};
+  assert.throws(()=>memory.commitSleepConsolidation({...request,associations:[link,{fromRef:'E01',toRef:'missing',weight:1}]}),/STALE_VERSION/);
+  assert.equal([...records.values()].some(r=>r.category==='summary'),false);
+  const receipt=memory.commitSleepConsolidation({...request,associations:[link]});
   assert.equal(receipt.associatedCount,1);
   assert.equal(call('recall',{query:'紫藤桥'}).associatedMemories[0].description.to,'梅花山');
   assert.equal(prior.body.recallCount,1);

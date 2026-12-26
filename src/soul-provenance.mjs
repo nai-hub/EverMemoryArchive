@@ -1,7 +1,67 @@
 // P03/P07/P08, I03/I05. A sessionless wake is not an authorization to
 // export everything seen later in a turn. Store only the input class, never
 // the conversation, a tool argument, message body or a temporary reference.
-import {digest} from './runtime.mjs';
+import {digest,sessionKey} from './runtime.mjs';
+
+// Same route as town-room. A room name alone is not a session, especially
+// when the incoming turn belongs to an external account or group.
+export function townSession(room,bindingVersion) {
+  return sessionKey({channelPluginId:'ema-town',accountRef:'local',ownerId:'owner',
+    scope:room==='public'?'public':'private',externalConversationRef:room,
+    audienceRef:room==='public'?'members':'owner',bindingVersion});
+}
+
+export function focusedInbox(c,rows) {
+  return rows.map(row=>{
+    if (c.sessionId && row.room && c.sessionId===townSession(row.room,c.bindingVersion)) return row;
+    const {recentMessages,...metadata}=row;
+    return {...metadata,inFocusWindow:false};
+  });
+}
+
+// One SDK session retains its entire tool history. Intersect audiences as
+// originals enter it; never treat personal beliefs or a reminder as originals.
+export function turnDisclosure(c,channel,view) {
+  let ownerSession=c.privateLifeRecall ? c.sessionId : null;
+  let audience; // undefined: unrestricted, null: no common recipient
+  function narrow(key) {
+    if (!key || (audience!==undefined && audience!==key)) audience=null;
+    else audience=key;
+  }
+  const restrictSession=()=>narrow(c.sessionId);
+  const roomKey=room=>room && townSession(room,c.permissionVersion);
+  if (channel?.scope==='group' || (channel?.scope==='private' &&
+      (!c.privateLifeRecall || !c.chatV4 || channel.inFocusWindow || channel.prior?.length))) restrictSession();
+  for (const row of view.chatInbox??[]) {
+    if (row.room!=='public' && row.recentMessages?.length) narrow(roomKey(row.room));
+  }
+  function material(item) {
+    if (item.category==='cognition' || item.source==='persona_cognitions') return;
+    if (item.category==='note' || item.source==='town_notes') {
+      narrow(item.audience==='owner' ? ownerSession : null);
+    } else if (item.scope==='session' && !c.isPublicRoom) restrictSession();
+  }
+  for (const item of view.memories??[]) material(item);
+  function returned(name,value) {
+    if (value?.status==='rejected') return;
+    if (name==='readChat' && value?.status==='history' && value.entries?.length!==0) {
+      // The town port only returns the bound owner's room for readChat.
+      ownerSession=value.room!=='public' && roomKey(value.room);
+      narrow(ownerSession);
+    } else if (name==='notebook' && value?.status==='notes') {
+      for (const note of value.entries) material({category:'note',audience:note.audience});
+    } else if (name==='recall' && value?.status==='recalled') {
+      for (const item of [...value.memories,...(value.associatedMemories??[])]) material(item);
+    } else if (name==='readMoments' && value?.entries?.length) narrow(null);
+  }
+  function allows({name,args}) {
+    if (audience===undefined) return true;
+    if (name==='sendChat') return !!audience && audience===roomKey(args?.room);
+    if (name==='notebook' && args?.audience==='owner') return !!audience && audience===ownerSession;
+    return !['say','compose','share'].includes(name) && !(name==='invite' && args?.text);
+  }
+  return {returned,allows,material,canReply:()=>audience===undefined || (!!audience && audience===c.sessionId)};
+}
 
 export function portableTurn(db,turnId) {
   if (!turnId) return false;

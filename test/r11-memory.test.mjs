@@ -560,7 +560,7 @@ test('R11-15 & R11-16: 真实入睡语义整理支持同义词跨会话召回且
   assert.equal(toolOut(f.requests.at(-1)).status, 'recalled');
 });
 
-test('M4 hotfix: 口语问句尾缀（如“莉莉好不好”）准确提取称呼“莉莉”，且旧库“莉莉好不好”重启幂等修正', async t => {
+test('M4 hotfix: 口语问句尾缀（如“莉莉好不好”）准确提取称呼“莉莉”，重启保留旧称呼原值', async t => {
   const f = r11Fixture(t);
   const { db, core } = f;
   const privKey = sessionKey(routeFor('priv-alias-fix', 1));
@@ -581,9 +581,9 @@ test('M4 hotfix: 口语问句尾缀（如“莉莉好不好”）准确提取称
   assert.equal(active.some(c => c.value === '莉莉好不好'), false);
   assert.ok(active.some(c => c.kind === 'owner_alias' && c.value === '舟舟'));
 
-  // 2) 模拟线上存量“莉莉好不好”记录，重开 openCore 自动幂等修正为“主人给我取了昵称“莉莉”，我很喜欢这个名字”
+  // 2) R17-03：重开 openCore 不替角色解释旧称呼或补写喜好。
   db.prepare(`UPDATE persona_cognitions SET value='莉莉好不好' WHERE personaId='atori' AND kind='self_alias'`).run();
   const reopened = openCore({ store: f.store, projectId: 'r11-proj', worldInstanceId: 'r11-world', policy: penguinPolicy });
-  const fixed = reopened.cognition.list({ personaId: 'atori' }).find(c => c.kind === 'self_alias');
-  assert.equal(fixed.value, '主人给我取了昵称“莉莉”，我很喜欢这个名字');
+  const preserved = reopened.cognition.list({ personaId: 'atori' }).find(c => c.kind === 'self_alias');
+  assert.equal(preserved.value, '莉莉好不好');
 });

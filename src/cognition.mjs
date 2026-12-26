@@ -1707,13 +1707,6 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     if (!db.prepare('PRAGMA table_info(cognition_soul_grants)').all().some(r=>r.name==='turnId')) {
       db.exec('ALTER TABLE cognition_soul_grants ADD COLUMN turnId TEXT');
     }
-    const fixTs = now();
-    if (time(fixTs)) {
-      db.prepare(`UPDATE persona_cognitions
-        SET value=?, updatedAt=?
-        WHERE personaId='atori' AND kind='self_alias' AND status='active' AND value='莉莉好不好'`)
-        .run('主人给我取了昵称“莉莉”，我很喜欢这个名字', fixTs);
-    }
     db.exec(`UPDATE persona_cognitions
       SET lastReinforcedAt = coalesce(updatedAt, createdAt),
           salience = CASE WHEN kind IN ('self_alias','owner_alias') THEN 0.95 ELSE 0.80 END
@@ -2550,7 +2543,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const { summaryId, personaId, summaryText, semanticTags } = input;
       if (!id(summaryId) || !id(personaId)) throw Error('INVALID_ARGUMENT');
       if (!person(personaId)?.enabled) throw Error('FORBIDDEN');
-      if (!text(summaryText, 1024) || containsToolProtocol(summaryText)) throw Error('INVALID_ARGUMENT');
+      if ((!personal || summaryText!==undefined) && (!text(summaryText, personal?512:1024) || containsToolProtocol(summaryText))) throw Error('INVALID_ARGUMENT');
       let hasExplicitTags = false;
       const cleanTags = [];
       if (semanticTags !== undefined) {
@@ -2572,7 +2565,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const row = db.prepare('SELECT * FROM cognition_summaries WHERE summaryId=? AND worldInstanceId=? AND personaId=?')
         .get(summaryId, worldInstanceId, personaId);
       if (!row) throw Error('NOT_AVAILABLE');
-      const cleanSummary = summaryText.trim();
+      const cleanSummary = summaryText?.trim();
       let nextTags = cleanTags;
       let nextTagsJson;
       if (hasExplicitTags) {
@@ -3610,17 +3603,27 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       cognitionId:'soul:'+digest([r.origin,r.sourceId]),soulRow:r.rowid,
     }));
   }
+  function ownCognitions(c,options) {
+    return personal.ownCognitions ? personal.ownCognitions(c,options) : personal.list(c,'cognition',options);
+  }
   function availableCognitions(c,opts) {
     if (personal) {
       const ctx=personalContext(c);
-      const rows=personal.list(ctx,'cognition',{purpose:opts?.purpose ?? 'memory',limit:opts?.limit ?? 128,query:opts?.query ?? ''});
-      return rows.filter(r=>!r.body.habitControl).map(r=>({...r.body,status:'active',record:r,pastWorld:r.pastWorld,sourceSessionId:r.session || null,
+      const rows=ownCognitions(ctx,{purpose:opts?.purpose ?? 'memory',limit:opts?.limit ?? 128,
+        query:opts?.query ?? '',...(opts?.kind && {kind:opts.kind})});
+      return rows.filter(r=>!r.body.habitControl).map(r=>({...r.body,status:'active',record:r,pastWorld:r.pastWorld,
+        visibility:r.public ? r.body.visibility : 'personal',sourceSessionId:r.session || null,
         cognitionId:digest([r.memoryId,r.revision])})).sort((a,b)=>b.salience-a.salience || b.updatedAt-a.updatedAt);
     }
     const local = selectActiveCognitions(c.personaId,opts);
     const foreign = carriedCognitions(c);
     if (!foreign.length) return local;
     return [...local,...foreign].sort((a,b)=>(b.salience-a.salience) || (b.updatedAt-a.updatedAt));
+  }
+  // Do not make a self alias compete with owner aliases or recent facts.
+  function personalAliases(c,purpose) {
+    return ['self_alias','owner_alias'].flatMap(kind=>
+      availableCognitions(c,{purpose,kind,limit:3}).filter(r=>r.kind===kind).slice(0,3));
   }
   function replaceCognition(c,row,status,ts) {
     if (row.soulRow) {
@@ -4037,8 +4040,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   function rememberInputs(c,refs) {
     const pools=new Map();
     return refs.map(ref=>{
-      if (!pools.has(ref.category)) pools.set(ref.category,new Map(personal.list(c,ref.category,{limit:512})
-        .map(r=>[r.memoryId,r])));
+      if (!pools.has(ref.category)) {
+        const rows=ref.category==='cognition'
+          ? ownCognitions(c,{limit:512,ids:refs.filter(r=>r.category==='cognition').map(r=>r.memoryId)})
+          : personal.list(c,ref.category,{limit:512});
+        pools.set(ref.category,new Map(rows.map(r=>[r.memoryId,r])));
+      }
       return pools.get(ref.category).get(ref.memoryId);
     });
   }
@@ -4761,9 +4768,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         recallCount:(r.body.recallCount ?? 0)+1,lastRecalledAt:now(),elapsedSeconds:0},mode);
     }
   }
-  function adopt(c,view) {
+  function adopt(c,view,onMaterial) {
     if (!personal) return;
     const hits=[...(selections.get(view.memoryCues) ?? []),...(selections.get(view.memories) ?? [])];
+    // Inspect selected originals before prompt compaction drops source/scope.
+    // A stable assertion's old session is provenance, not a chat fragment.
+    if (onMaterial) for (const {fragment} of hits) if (fragment) onMaterial(fragment);
     turnSources(db,c.turnId,hits.flatMap(h=>[h.record,h.association?.source]));
     strengthen(c,hits,'emerge');
   }
@@ -4844,10 +4854,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         const san = sanitizeCognition(row, c);
         return promptCompact ? compactCognitionForPrompt(san) : san;
       };
-      const aliases = allCognitions
-        .filter(r => r.kind === 'self_alias' || r.kind === 'owner_alias')
-        .slice(0, 6)
-        .map(toCognitionItem);
+      const aliases = (personal ? personalAliases(c,'context') :
+        allCognitions.filter(r=>r.kind==='self_alias' || r.kind==='owner_alias').slice(0,6)).map(toCognitionItem);
 
       const prefKinds = new Set(['preference', 'trait', 'growth_trait', 'boundary', 'habit']);
       const rawPreferencesAndTraits = allCognitions
@@ -5241,7 +5249,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         };
         const isAllowedCogInScope = row => {
           if (row.staleHint) return false;
-          if (opts.isInitiative === true) return true;
+          if (personal || opts.isInitiative === true) return true;
           if (row.visibility === 'public') return true;
           if (!row.sourceSessionId) return c.privateLifeRecall === true || currentKey === '';
           if (row.sourceSessionId === currentKey || (typeof c?.sessionId === 'string' && row.sourceSessionId === c.sessionId)) return true;
@@ -5430,7 +5438,9 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const synsetTerms = expandSynsetTerms(q);
       const synsetTokens = synsetTerms.length ? tokenizeStimuli(synsetTerms.join(' ')) : [];
       if ((reqScope === 'all' || reqScope === 'cognitions') && hasTable('persona_cognitions')) {
-        const rows = availableCognitions(c, { limit: 128,purpose:'recall',query:q });
+        const aliases=personal ? personalAliases(c,'recall') : [];
+        const candidates=availableCognitions(c,{limit:128,purpose:'recall',query:q});
+        const rows=aliases.concat(candidates.filter(r=>!aliases.some(a=>a.cognitionId===r.cognitionId)));
         const qTokens = tokenizeStimuli(q);
         const cogMatches = [];
         for (let idx = 0; idx < rows.length; idx++) {
@@ -5668,7 +5678,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const fresh=history.filter(r=>r.body.consolidatedAt==null).slice(0,24).reverse();
     const anchors=history.filter(r=>r.body.consolidatedAt!=null).slice(0,12);
     const summaries=select('summary').slice(0,3);
-    const cognitions=select('cognition').filter(r=>!r.body.habitControl).slice(0,96);
+    const cognitions=ownCognitions(c,{purpose:'sleep',limit:96}).filter(r=>!r.body.habitControl);
     const inputs=[...fresh,...anchors,...summaries,...cognitions];
     const eventRefMap={},cogRefMap={};
     const ref=(prefix,i)=>prefix+String(i+1).padStart(2,'0');
@@ -5682,56 +5692,161 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       eventRefMap[eventRef]=memoryId;
       return {eventRef,occurredAt:body.occurredAt,summarySnippet:anchorSnippet(body.description)};
     });
-    const existingCognitions=cognitions.map(({memoryId,body},i)=>{
+    const existingCognitions=cognitions.map(({memoryId,body,public:shared},i)=>{
       const cogRef=ref('C',i),{kind,subject,value,visibility,salience,evidenceCount,updatedAt}=body;
       cogRefMap[cogRef]=memoryId;
-      return {cogRef,kind,subject,value,visibility,salience,evidenceCount,updatedAt};
+      return {cogRef,kind,subject,value,visibility:shared ? visibility : 'personal',salience,evidenceCount,updatedAt};
     });
-    const recentSummaries=summaries.map(({body})=>({summaryText:body.summaryText,tags:body.semanticTags}));
-    const inputProof=digest([worldInstanceId,c,inputs.map(r=>[r.memoryId,r.revision,r.independent,r.owner,r.session])]);
+    const recentSummaries=summaries.map(({body},i)=>({summaryRef:ref('S',i),summaryText:body.summaryText,tags:body.semanticTags}));
+    const inputProof=digest([worldInstanceId,c,personal.fence?.(personaId),inputs.map(r=>[r.memoryId,r.revision,r.independent,r.owner,r.public,r.session,r.body.consolidatedAt])]);
     const scope={...c,session:'',scopeKind:'personal',inputProof,portableInputs:inputs.every(r=>r.independent),
       events,recentAnchors,recentSummaries,existingCognitions,eventRefMap,cogRefMap};
-    return {scope,inputs,c,fresh,cognitions,anchors};
+    return {scope,inputs,c,fresh,cognitions,anchors,summaries};
   }
 
-  function commitPersonalSleep({personaId,p,sleepActivityId,inputProof,summaryText,semanticTags,sourceEventIds,
-    covered,items,ts,replayEventIds,associations}) {
-    const {scope,inputs,c,fresh,cognitions,anchors}=sleepInputs(personaId,p,sleepActivityId);
-    const eventIds=new Set(fresh.map(r=>r.memoryId));
-    if (scope.inputProof!==inputProof || !fresh.length || [...sourceEventIds,...covered].some(id=>!eventIds.has(id))) throw Error('STALE_VERSION');
-    const summaryId=digest(['sleep-summary',worldInstanceId,personaId,sleepActivityId]);
-    const sources=inputs.map(sourceOf);
-    const owner=inputs.every(ownerInput);
-    const common={owner,ownerProof:owner && digest([summaryId,inputProof,'owner-growth']),tick:clock(),independent:scope.portableInputs};
-    const links=[];
-    for (const entry of associations.slice(0,4)) {
-      const from=scope.eventRefMap[entry?.fromRef],to=scope.eventRefMap[entry?.toRef];
-      if (!id(from) || !id(to) || from===to || !(entry.weight>0 && entry.weight<=1)) continue;
-      links.push({from,to,weight:entry.weight});
+  function commitPersonalSleep({personaId,p,sleepActivityId,inputProof,summaryText,summaryRef,semanticTags,sourceEventIds,
+    covered,items,updates,merges,prunes,ts,replayEventIds,associations,sleepLease,proposal}) {
+    const {scope,inputs,c,fresh,cognitions,anchors,summaries}=sleepInputs(personaId,p,sleepActivityId);
+    if (scope.inputProof!==inputProof || !fresh.length) throw Error('STALE_VERSION');
+    const require=(ok,reason='INVALID_ARGUMENT')=>{if (!ok) throw Error(reason);};
+    const validText=(v,n)=>text(v,n) && !containsToolProtocol(v);
+    const unique=xs=>new Set(xs).size===xs.length;
+    const freshIds=new Set(fresh.map(r=>r.memoryId)),coverage=new Set(covered);
+    require(covered.every(id=>freshIds.has(id)) && sourceEventIds.every(id=>coverage.has(id)),'STALE_VERSION');
+    require(merges.length<=8 && prunes.length<=5 && updates.length<=8 && replayEventIds.length<=3 && associations.length<=4);
+    require(summaryText ? sourceEventIds.length : !summaryRef && !semanticTags.length && !associations.length);
+    require(covered.length || merges.length || prunes.length || replayEventIds.length);
+    const refs=(list,from,limit)=>{
+      require(Array.isArray(list) && list.length && list.length<=limit && unique(list));
+      return list.map(ref=>{
+        require(typeof ref==='string' && from.has(ref),'STALE_VERSION');return from.get(ref);
+      });
+    };
+    const events=new Map(scope.events.map(e=>[e.eventRef,e.eventId]));
+    const evidence=list=>{
+      const ids=list===undefined ? sourceEventIds : refs(list,events,24);
+      require(ids.length && ids.every(id=>coverage.has(id)));return ids;
+    };
+    const previous=summaryRef===undefined ? null : summaries[scope.recentSummaries.findIndex(r=>r.summaryRef===summaryRef)];
+    if (summaryRef!==undefined) require(previous,'STALE_VERSION');
+    const replay=replayEventIds.length ? refs(replayEventIds,new Map(scope.recentAnchors.map((a,i)=>[a.eventRef,anchors[i]])),3) : [];
+    const linked=new Set();
+    const links=associations.map(entry=>{
+      require(object(entry) && (entry.relation===undefined || entry.relation==='sleep_theme'));
+      const [from,to]=refs([entry.fromRef,entry.toRef],new Map(Object.entries(scope.eventRefMap)),2);
+      const weight=entry.weight===undefined?0.7:entry.weight,key=[from,to].sort().join(':');
+      require(!linked.has(key) && Number.isFinite(weight) && weight>0 && weight<=1);
+      linked.add(key);return {from,to,weight};
+    });
+    // Citations are content evidence. Protection always covers the complete
+    // prompt, including unquoted anchors, contrary views and prior summaries.
+    const sources=inputs.map(r=>({...sourceOf(r),...(r.category!=='history' && {inputRevision:r.revision})}));
+    const owner=inputs.every(ownerInput),root=digest(['sleep-summary',worldInstanceId,personaId,sleepActivityId]);
+    const common={author:'sleep',owner,ownerProof:owner && digest([root,inputProof,'owner-growth']),tick:clock(),
+      independent:scope.portableInputs,public:false};
+    const changes=[],targets=new Set();
+    const byRef=new Map(scope.existingCognitions.map((item,i)=>[item.cogRef,cognitions[i]]));
+    function target(ref) {
+      const row=byRef.get(ref);require(row,'STALE_VERSION');
+      require(!targets.has(ref),'CONFLICT');targets.add(ref);return row;
     }
-    personal.put(c,{...common,category:'summary',sourceId:summaryId,sources,
-      body:{summaryText,semanticTags,createdAt:ts,sourceEventIds,associations:links}});
-    let crystallizedCount=0;
+    const result={status:'committed',session:'',summaryId:null,sourceCount:sourceEventIds.length,coveredCount:covered.length,
+      crystallizedCount:0,mergedCount:0,prunedCount:0,archivedCount:0,demotedCount:0,revisedCount:0,reinforcedCount:0,
+      replayedCount:replay.length,associatedCount:links.length};
+    function revise(row,patch) {
+      const deps=sources.filter((_,i)=>inputs[i]!==row);
+      changes.push({...revisionOf(row),...common,body:{...row.body,...patch,updatedAt:ts},sources:deps});
+    }
+    // Similarity (including the broad retrieval synsets) cannot establish
+    // equivalence. Only accept a declared paraphrase if the whole sequence
+    // still matches after conservative, whole-word lexical normalization.
+    // This comparison never supplies text to write or creates a suggestion.
+    const words=new Intl.Segmenter('zh',{granularity:'word'});
+    const variants=new Map([['早晨','早上'],['晨间','早上'],['夜晚','晚上'],['每晚','每夜'],
+      ['每日','每天'],['时常','经常'],['有时','有时候'],['周末','双休日'],['一同','一起']]);
+    const wording=(v,kind)=>Array.from(words.segment(normalize(v.trim())),({segment:w})=>
+      kind==='preference' && w==='爱' ? '喜欢' : variants.get(w)??w);
+    const compatibleWording=(a,b,kind)=>!negPolarityMismatch(a,b) && !hasConflictingEntities(a,b) &&
+      digest(wording(a,kind))===digest(wording(b,kind));
+    for (const merge of merges) {
+      require(object(merge) && merge.equivalent===true && (merge.mergedValue===undefined || validText(merge.mergedValue,200)));
+      const keep=target(merge.keepRef),b=keep.body;
+      require(['fact','preference','relationship_note'].includes(b.kind) && !b.staleHint,'CONFLICT');
+      refs(merge.dropRefs,byRef,16);
+      const drops=merge.dropRefs.map(target);
+      const value=merge.mergedValue?.trim()??b.value;
+      require(compatibleWording(b.value,value,b.kind),'CONFLICT');
+      for (const row of drops) {
+        const d=row.body;
+        require(d.kind===b.kind && !d.staleHint && normalizeSubjectKey(d.subject)===normalizeSubjectKey(b.subject) &&
+          compatibleWording(b.value,d.value,b.kind) &&
+          (!keep.public || row.public) && ['targetHint','validFrom','validUntil','conditions'].every(k=>digest([b[k]])===digest([d[k]])),'CONFLICT');
+      }
+      revise(keep,{value,mergedInputs:drops.map(r=>r.memoryId),...(value!==b.value && {previousValue:b.value}),
+        salience:Math.max(...[keep,...drops].map(r=>r.body.salience??0.8))});
+      for (const row of drops) revise(row,{sleepState:'merged',mergedInto:keep.memoryId});
+      result.mergedCount++;
+    }
+    for (const prune of prunes) {
+      require(object(prune) && ['archive','demote'].includes(prune.action));
+      const row=target(prune.cogRef);
+      require(row.body.kind==='fact','CONFLICT');
+      if (prune.action==='archive') {revise(row,{sleepState:'archived'});result.archivedCount++;}
+      else {revise(row,{salience:(row.body.salience??0.8)*0.5});result.demotedCount++;}
+      result.prunedCount++;
+    }
+    for (const update of updates) {
+      require(object(update) && ['revise','reinforce'].includes(update.action) && Array.isArray(update.sourceRefs));
+      const row=target(update.cogRef),b=row.body;
+      require(['fact','preference','relationship_note'].includes(b.kind),'CONFLICT');
+      const ids=evidence(update.sourceRefs);
+      const known=new Set([...(b.evidenceIds??[]),b.sourceEventId]);
+      for (const r of fresh) if (r.origin===row.origin && r.sourceId===b.sourceEventId) known.add(r.memoryId);
+      const added=ids.filter(id=>!known.has(id));
+      if (update.action==='reinforce') {
+        require(update.value===undefined);
+        if (!added.length) continue;
+        revise(row,{evidenceIds:[...(b.evidenceIds??[]),...added],evidenceCount:(b.evidenceCount??1)+added.length,
+          lastReinforcedAt:ts,salience:Math.min(1,(b.salience??0.8)+0.05)});
+        result.reinforcedCount++;
+      } else {
+        require(validText(update.value,200));
+        if (normalize(update.value.trim())===normalize(b.value)) continue;
+        revise(row,{value:update.value.trim(),previousValue:b.value,evidenceIds:ids,evidenceCount:ids.length,lastReinforcedAt:ts});
+        result.revisedCount++;
+      }
+    }
+    if (summaryText) {
+      const summaryId=previous?.sourceId??root;
+      const body={summaryText,semanticTags,createdAt:previous?.body.createdAt??ts,updatedAt:ts,
+        sourceEventIds:[...new Set([...(previous?.body.sourceEventIds??[]),...sourceEventIds])],
+        associations:[...(previous?.body.associations??[]),...links]};
+      if (previous) revise(previous,body);
+      else changes.push({...common,category:'summary',sourceId:summaryId,sources,body});
+      result.summaryId=summaryId;
+    }
     const subjects=new Set();
-    for (const item of items) {
-      const key=digest([item.kind,normalizeSubjectKey(item.subject)]);
+    for (const {sourceRefs,...item} of items) {
+      const ids=evidence(sourceRefs),key=digest([item.kind,normalizeSubjectKey(item.subject)]);
       if (subjects.has(key) || cognitions.some(r=>r.body.kind===item.kind &&
           (normalizeSubjectKey(r.body.subject)===normalizeSubjectKey(item.subject) || normalize(r.body.value)===normalize(item.value)))) continue;
       subjects.add(key);
-      personal.put(c,{...common,category:'cognition',sourceId:digest([summaryId,key]),
-        sources:[...sources,{category:'summary',origin:worldInstanceId,sourceId:summaryId}],
-        body:{...item,visibility:'personal',confidence:1,evidenceCount:1,createdAt:ts,updatedAt:ts,lastReinforcedAt:ts}});
-      crystallizedCount++;
+      const deps=result.summaryId ? [...sources,{category:'summary',origin:previous?.origin??worldInstanceId,sourceId:result.summaryId}] : sources;
+      changes.push({...common,category:'cognition',sourceId:digest([root,key]),sources:deps,
+        body:{...item,visibility:'personal',confidence:1,evidenceIds:ids,evidenceCount:ids.length,createdAt:ts,updatedAt:ts,lastReinforcedAt:ts}});
+      result.crystallizedCount++;
     }
-    for (const r of fresh) personal.reinforce(c,r,{consolidatedAt:ts},'sleep');
-    const replay=new Set(replayEventIds.slice(0,3).map(ref=>scope.eventRefMap[ref]));
-    const selected=anchors.filter(r=>replay.has(r.memoryId));
-    for (const r of selected) personal.reinforce(c,r,{...reinforced(r.body,clock(),'recall'),
+    // Stage only after validating the entire proposal. The personal journal
+    // trials every write and fence before appending the first barrier.
+    require(changes.length+coverage.size+replay.length+1<=128,'CONFLICT');
+    for (const change of changes) personal.put(c,change);
+    for (const r of fresh) if (coverage.has(r.memoryId)) personal.reinforce(c,r,{consolidatedAt:ts},'sleep');
+    for (const r of replay) personal.reinforce(c,r,{...reinforced(r.body,clock(),'recall'),
       recallCount:(r.body.recallCount ?? 0)+1,lastRecalledAt:ts,elapsedSeconds:0},'sleep-replay');
-    if (crystallizedCount) onCognitionChanged?.({personaId});
+    if (changes.some(x=>x.category==='cognition')) onCognitionChanged?.({personaId});
+    personal.sleepReceipt?.({...c,sleepLease},proposal,result);
     finishSleepJob({personaId,permissionVersion:p.permissionVersion,sleepActivityId,status:'completed',scopesTotal:1,scopesCompleted:1});
-    return {status:'committed',summaryId,session:'',sourceCount:sourceEventIds.length,crystallizedCount,
-      mergedCount:0,prunedCount:0,replayedCount:selected.length,associatedCount:links.length};
+    return result;
   }
 
   function sleepConsolidationPlan(personaId, sleepActivityId) {
@@ -5921,15 +6036,15 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     });
   }
 
-  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, portableInputs=false, inputProof, summaryText, semanticTags, sourceEventIds, coveredEventIds, crystallizedCognitions = [], merges = [], prunes = [], replayEventIds = [], associations = [], cogRefMap = null, eventRefMap = null, at }) {
+  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, portableInputs=false, inputProof, summaryText, summaryRef, semanticTags=[], sourceEventIds=[], coveredEventIds, updates=[], sleepLease, crystallizedCognitions = [], merges = [], prunes = [], replayEventIds = [], associations = [], cogRefMap = null, eventRefMap = null, at }) {
     if (!id(personaId) || !time(permissionVersion) || !permissionVersion || !id(sleepActivityId) || typeof targetSession !== 'string') {
       throw Error('INVALID_ARGUMENT');
     }
     const p = person(personaId);
     if (!p?.enabled || p.permissionVersion !== permissionVersion) throw Error('FORBIDDEN');
-    if (!text(summaryText, 1024) || containsToolProtocol(summaryText)) throw Error('INVALID_ARGUMENT');
+    if ((!personal || summaryText!==undefined) && (!text(summaryText, personal?512:1024) || containsToolProtocol(summaryText))) throw Error('INVALID_ARGUMENT');
     if (!Array.isArray(semanticTags) || semanticTags.length > 16) throw Error('INVALID_ARGUMENT');
-    if (!Array.isArray(sourceEventIds) || !sourceEventIds.length || sourceEventIds.length > 24) throw Error('INVALID_ARGUMENT');
+    if (!Array.isArray(sourceEventIds) || (!personal && !sourceEventIds.length) || sourceEventIds.length > 24 || !Array.isArray(updates)) throw Error('INVALID_ARGUMENT');
     if (!Array.isArray(crystallizedCognitions) || crystallizedCognitions.length > 3) throw Error('INVALID_ARGUMENT');
     if (!Array.isArray(merges) || !Array.isArray(prunes) || !Array.isArray(replayEventIds) || !Array.isArray(associations)) {
       throw Error('INVALID_ARGUMENT');
@@ -5955,6 +6070,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     };
     const cleanCognitions = [];
     const allowedSleepKeys = new Set(['kind', 'subject', 'value', 'salience', 'targetHint', 'visibility']);
+    if (personal) allowedSleepKeys.add('sourceRefs');
     for (const entry of crystallizedCognitions) {
       if (!object(entry) || Object.keys(entry).some(k => !allowedSleepKeys.has(k))) throw Error('INVALID_ARGUMENT');
       if (!SLEEP_COGNITION_KINDS.includes(entry.kind)) throw Error('INVALID_ARGUMENT');
@@ -5970,6 +6086,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         throw Error('INVALID_ARGUMENT');
       }
       cleanCognitions.push({
+        ...(personal && entry.sourceRefs!==undefined && {sourceRefs:entry.sourceRefs}),
         kind: entry.kind,
         subject: entry.subject.trim(),
         value: entry.value.trim(),
@@ -5977,7 +6094,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         targetHint: entry.targetHint !== undefined ? entry.targetHint.trim() : null,
       });
     }
-    const cleanSummary = summaryText.trim();
+    const cleanSummary = summaryText?.trim();
     const cleanTags = [];
     const tagSeen = new Set();
     for (const tag of semanticTags) {
@@ -6005,10 +6122,17 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     if (!time(ts)) throw Error('INVALID_ARGUMENT');
 
     if (personal) return write(()=>{
+      if (new Set(sourceEventIds).size!==sourceEventIds.length || cleanCoveredIds.length!==(coveredEventIds?.length??0)) throw Error('INVALID_ARGUMENT');
+      const proposal=digest([inputProof,targetSession,cleanSummary,summaryRef,cleanTags,cleanEventIds,cleanCoveredIds,
+        cleanCognitions,updates,merges,prunes,replayEventIds,associations]);
+      const receipt=personal.sleepReceipt?.({personaId,permissionVersion,sleepActivityId},proposal);
+      if (receipt) return receipt;
+      if (hasTable('mat_activities') && !sleepLease) throw Error('FORBIDDEN');
       const current=sleepConsolidationPlan(personaId,sleepActivityId);
       if (targetSession || !current?.scopes.length || current.scopes[0].inputProof!==inputProof) throw Error('STALE_VERSION');
       return commitPersonalSleep({personaId,p,sleepActivityId,inputProof,summaryText:cleanSummary,semanticTags:cleanTags,
-        sourceEventIds:cleanEventIds,covered:cleanCoveredIds,items:cleanCognitions,ts,replayEventIds,associations});
+        sourceEventIds:cleanEventIds,covered:coveredEventIds===undefined?cleanEventIds:cleanCoveredIds,
+        items:cleanCognitions,ts,replayEventIds,associations,summaryRef,updates,merges,prunes,sleepLease,proposal});
     });
     const pubKey = publicMemoryKey(permissionVersion);
     const forcedVisibility = targetSession === pubKey ? 'public' : 'personal';
@@ -6404,7 +6528,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         reason=excluded.reason,
         scopesTotal=excluded.scopesTotal,
         scopesCompleted=excluded.scopesCompleted,
-        updatedAt=excluded.updatedAt`)
+        updatedAt=excluded.updatedAt
+        WHERE cognition_sleep_jobs.status='running'`)
         .run(worldInstanceId, personaId, sleepActivityId, pv, status, cleanReason, scopesTotal, scopesCompleted, ts, ts);
       return { personaId, sleepActivityId, status, reason: cleanReason, scopesTotal, scopesCompleted };
     });

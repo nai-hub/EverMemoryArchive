@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS memory_delivery_scope(eventId TEXT,recipientRef TEXT,
 const idOf=(soulId,origin,category,sourceId)=>digest([soulId,origin,category,sourceId]);
 const labels={self_alias:'自我称呼',owner_alias:'主人称呼',preference:'偏好',habit:'习惯',growth_trait:'成长特征',
   relation_fact:'关系事实',relationship_note:'关系印象',wish:'愿望',boundary:'边界',trait:'性格',fact:'认知'};
+// Only stable assertions qualify. Use the same shape for reads and for
+// dependencies; administrative controls never acquire personal standing.
+const assertionSQL=`CASE WHEN e.category='cognition' AND r.status='active' AND json_valid(r.body) THEN
+  json_type(r.body,'$.subject')='text' AND json_type(r.body,'$.value')='text'
+  AND json_type(r.body,'$.habitControl') IS NULL
+  AND json_extract(r.body,'$.kind') IN (SELECT value FROM json_each(?)) END`;
+const assertionKinds=JSON.stringify(Object.keys(labels));
 function sections(category,b) {
   switch (category) {
     case 'cognition': return ['relation_fact','relationship_note'].includes(b.kind)?['profile','relations']:['profile'];
@@ -79,7 +86,7 @@ function presentation(r,b) {
   let {title,text,source,status}=b;
   if (r.category==='cognition') {
     title=labels[b.kind]??'个人认知';text=b.subject && b.subject!=='self'?`${b.subject}：${b.value}`:b.value;
-    source='本人认知';
+    source=b.sleepState==='merged'?'本人认知 · 已归并':b.sleepState==='archived'?'本人认知 · 已归档':'本人认知';
     if (b.revised || b.supersedesId) source+=` · 修正 · 原形成时间${time(b.formedTick)?'（UTC） '+new Date(b.formedTick*1000).toISOString():'不详'}`;
   } else if (r.category==='summary') {
     title='入睡记忆整理摘要';text=b.summaryText;source='睡眠整理';
@@ -111,6 +118,8 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
   });
   const install=()=>one('SELECT * FROM memory_install WHERE singleton=1');
   check(install()?.schemaVersion===2 && (migrating || install().status==='ACTIVE'),'MEMORY_MIGRATION_REQUIRED');
+  db.function('ema_cognition_term',{deterministic:true,directOnly:true},value=>
+    typeof value==='string' ? value.normalize('NFKC').toLowerCase() : null);
   function verifyLog() {
     const h=log.head(),m=install();
     check(m.protectionSeq===h.seq && m.protectionDigest===h.digest,'PROTECTION_REVIEW_REQUIRED');
@@ -135,9 +144,16 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       version=version+1,mutation=mutation+excluded.mutation`,s,tab,+mutation);
   }
   function revoke(s,id,status='revoked') {
-    const children=all(`WITH RECURSIVE closure(id) AS (VALUES(?) UNION SELECT d.memoryId FROM closure c
-      JOIN memory_sources d ON d.soulId=? AND d.dependsOn=c.id JOIN memory_entries e USING(soulId,memoryId,revision))
-      SELECT id FROM closure`,id,s);
+    // A sleep edit can read two *previous* versions and update both in one
+    // batch. Follow pinned inputs plus their successors, never backwards
+    // from a current result to an unrelated user of the older revision.
+    const children=all(`WITH RECURSIVE closure(id,rev) AS (
+      SELECT memoryId,revision FROM memory_revisions WHERE soulId=? AND memoryId=?
+      UNION SELECT d.memoryId,d.revision FROM closure c JOIN memory_sources d
+        ON d.soulId=? AND d.dependsOn IN (c.id,c.id||'@'||c.rev)
+      UNION SELECT r.memoryId,r.revision FROM closure c JOIN memory_revisions r
+        ON r.soulId=? AND r.memoryId=c.id AND r.revision=c.rev+1)
+      SELECT DISTINCT id FROM closure`,s,id,s,s);
     for (const {id:child} of children) {
       const current=entry(s,child);if (current?.status!=='active') continue;
       invalidate(s,child);
@@ -198,12 +214,29 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         JSON.stringify(body).normalize('NFKC').toLowerCase(),s,id);
       return {memoryId:id,revision};
     }
-    const sources=(x.sources??[]).map(v=>typeof v==='string'?idOf(s,origin,'history',v):idOf(s,v.origin??origin,v.category,v.sourceId));
-    if (old) for (const r of all('SELECT dependsOn FROM memory_sources WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision)) sources.push(r.dependsOn);
+    const sleep=!migrating && x.author==='sleep';
+    const sources=(x.sources??[]).map(v=>{
+      if (typeof v==='string') return idOf(s,origin,'history',v);
+      const key=idOf(s,v.origin??origin,v.category,v.sourceId);
+      // Only mutable sleep inputs need an exact version; I08 history keys
+      // remain unchanged. The parent link already pins the target itself.
+      if (!sleep || !v.inputRevision) return key;
+      check(one('SELECT 1 FROM memory_revisions WHERE soulId=? AND memoryId=? AND revision=?',
+        s,key,v.inputRevision),'STALE_VERSION');
+      return key+'@'+v.inputRevision;
+    });
+    // Sleep parent links already inherit prior protections (see revoke).
+    // Do not copy an ever-growing list of historical inputs into every batch.
+    if (old && !sleep) for (const r of all('SELECT dependsOn FROM memory_sources WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision)) sources.push(r.dependsOn);
     let self=!!x.self,owner=!!x.owner,publicUse=!!x.public,independent=!!x.independent;
     for (const dependency of sources) {
-      const g=one(`SELECT g.*,e.category FROM memory_entries e ${joined} WHERE e.soulId=? AND e.memoryId=? AND e.status='active'`,s,dependency);
-      if (!g || !g.self || g.session && g.session!==x.session) self=false;
+      const [source,pin]=dependency.split('@');
+      const g=one(`SELECT g.*,e.category,${assertionSQL} AS assertion FROM memory_entries e ${joined}
+        WHERE e.soulId=? AND e.memoryId=? AND e.status='active'`,assertionKinds,s,source);
+      if (pin || sleep) check(g && (!pin || Number(pin)<=g.revision),'STALE_VERSION');
+      // A stable personal assertion may inform another private decision.
+      // This exception never confers an owner/public/transfer grant.
+      if (!g || ((!g.assertion || migrating) && (!g.self || g.session && g.session!==x.session))) self=false;
       if (!g?.public) publicUse=false;
       if (!g?.independent) independent=false;
       // Owner grants for old, independently viewable records cannot be minted
@@ -213,15 +246,26 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       const safeEvidence=x.ownerProof && g?.category==='history' && g.independent && !g.session;
       if (!g?.owner && !legacyView && !safeEvidence) owner=false;
     }
+    let grantVersion=pv,scopeWorld=x.scopeWorld??origin,session=x.session??'';
     if (old) {
       if (active && category==='cognition' && !admin) {
         const before=JSON.parse(one('SELECT body FROM memory_revisions WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision).body);
         body.formedTick=Object.hasOwn(before,'formedTick')?before.formedTick:old.tick;
         body.revised=true;
       }
-      revoke(s,id,active?'superseded':status);
+      if (sleep) {
+        // A refinement is not revocation. Keep the previous grants and
+        // source graph, but never leave a superseded body in an index.
+        check(active && ['summary','cognition'].includes(category),'CONFLICT');
+        invalidate(s,id);
+        run("UPDATE memory_revisions SET status='superseded',body=NULL WHERE soulId=? AND memoryId=? AND revision=?",s,id,old.revision);
+      } else revoke(s,id,active?'superseded':status);
       const prior=one('SELECT * FROM memory_grants WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision);
       self&&=!!prior.self;publicUse&&=!!prior.public;independent&&=!!prior.independent;
+      if (sleep) {
+        // Refine in place, do not rebind a migrated record to this town.
+        grantVersion=prior.permissionVersion;scopeWorld=prior.scopeWorld;session=prior.session;
+      }
       if (!prior.owner) owner=false;
     }
     check(!active || self || owner,'FORBIDDEN');
@@ -231,7 +275,8 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       s,id,origin,category,sourceId,revision,status,seq,gen??0,elapsed,causal,tick,ageAnchor);
     run('INSERT INTO memory_revisions VALUES(?,?,?,?,?,?,?,?)',s,id,revision,old?.revision??null,status,x.author??'self',active?JSON.stringify(body):null,commandId);
     const proof=x.proof??digest([commandId,s,origin,sourceId,pv,sources]);
-    run('INSERT INTO memory_grants VALUES(?,?,?,?,?,?,?,?,?,?,?)',s,id,revision,pv,+self,+owner,+publicUse,+independent,x.session??'',x.scopeWorld??origin,proof);
+    run('INSERT INTO memory_grants VALUES(?,?,?,?,?,?,?,?,?,?,?)',s,id,revision,grantVersion,
+      +self,+owner,+publicUse,+independent,session,scopeWorld,proof);
     for (const source of new Set(sources)) run('INSERT INTO memory_sources VALUES(?,?,?,?)',s,id,revision,source);
     if (active && migrating && category==='history' && x.recalledAfter!=null) {
       run('INSERT INTO memory_reinforcement VALUES(?,?,?,?,?)',s,id,commandId,JSON.stringify(x.reinforcement??{}),ageAnchor+x.recalledAfter);
@@ -299,9 +344,9 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       if (ids.length<2) return true;
       const {soulId:s}=identity(c),keys=JSON.stringify(ids);
       return !one(`WITH RECURSIVE links(id) AS (
-        SELECT dependsOn FROM memory_sources JOIN memory_entries USING(soulId,memoryId,revision)
+        SELECT substr(dependsOn,1,64) FROM memory_sources JOIN memory_entries USING(soulId,memoryId,revision)
           WHERE soulId=? AND memoryId IN (SELECT value FROM json_each(?))
-        UNION SELECT d.dependsOn FROM links l JOIN memory_sources d ON d.soulId=? AND d.memoryId=l.id
+        UNION SELECT substr(d.dependsOn,1,64) FROM links l JOIN memory_sources d ON d.soulId=? AND d.memoryId=l.id
           JOIN memory_entries e USING(soulId,memoryId,revision))
         SELECT 1 FROM links WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1`,s,keys,s,keys);
     }
@@ -367,6 +412,18 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       } else enqueue(p,x,commandId);
       return {memoryId:id,revision:expected+1};
     }
+    // Register the compact, content-free result as the last command in the
+    // same atomic registry batch. A lost town acknowledgement reuses it.
+    function sleepReceipt(c,proposal,result) {
+      const p=identity(c),key=digest(['sleep-consolidate',world,c.personaId,c.sleepActivityId]);
+      const known=one('SELECT commitRef FROM memory_receipts WHERE commandId=? AND soulId=?',key,p.soulId);
+      if (known) {
+        const saved=JSON.parse(known.commitRef);
+        check(saved.proposal===proposal,'CONFLICT');return saved.result;
+      }
+      if (result) enqueue(p,{type:'sleep-result',sleepActivityId:c.sleepActivityId,sleepLease:c.sleepLease,proposal,result},key);
+      return null;
+    }
     function reinforce(c,row,patch,mode) {
       const p=identity(c),id=row.memoryId??row.soulRow;
       if ((!c.turnId && !c.sleepActivityId) || !id) return;
@@ -402,8 +459,10 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       if (known) {check(known.revision>=0 && !known.commitRef.startsWith('rejected:') && known.fingerprint===fingerprint,'CONFLICT');return known.commitRef;}
       const {p,seg,expiresAt}=authorize(x,fingerprint);
       check(commitAt<expiresAt,'FORBIDDEN');
-      const ref=x.delivery?.commitRef??randomUUID();let revision=0;
-      if (x.type==='inbox') {
+      let ref=x.delivery?.commitRef??randomUUID(),revision=0;
+      if (x.type==='sleep-result') {
+        ref=JSON.stringify({proposal:x.proposal,result:x.result});
+      } else if (x.type==='inbox') {
         const d=x.delivery;
         check(d.filtered || p.enabled && p.permissionVersion===x.permissionVersion,'FORBIDDEN');
         run('INSERT INTO memory_inbox VALUES(?,?,?,?,?,?,?,?,?)',world,d.eventId,d.consumerId,d.recipientRef,d.purpose,d.deliveryVersion,d.fingerprint,ref,+d.filtered);
@@ -467,7 +526,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         for (const {x} of jobs) if (x.type==='write' && (!x.status || x.status==='active')) {
           const e=entry(x.soulId,x.memoryId);
           check(e?.status==='active' && !one(`SELECT 1 FROM memory_sources d LEFT JOIN memory_entries p
-            ON p.soulId=d.soulId AND p.memoryId=d.dependsOn
+            ON p.soulId=d.soulId AND p.memoryId=substr(d.dependsOn,1,64)
             WHERE d.soulId=? AND d.memoryId=? AND d.revision=? AND p.status IS NOT 'active' LIMIT 1`,
             x.soulId,x.memoryId,e.revision),'STALE_VERSION');
         }
@@ -530,7 +589,17 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
             beforeCommit(local,()=>{
               check(digest(pending(group))===digest(jobs),'CONFLICT');
               let deadline=Infinity;
-              for (const {x,fingerprint} of jobs) deadline=Math.min(deadline,authorize(x,fingerprint).expiresAt);
+              for (const {x,fingerprint} of jobs) {
+                deadline=Math.min(deadline,authorize(x,fingerprint).expiresAt);
+                if (x.type==='sleep-result' && x.sleepLease) {
+                  const {turnId,leaseId,attemptId}=x.sleepLease;
+                  const lease=q.one(`SELECT t.expiresAt FROM turns t JOIN gate_attempt a ON a.id=?
+                    WHERE t.personaId=? AND t.turnId=? AND t.leaseId=? AND t.state='running'
+                    AND a.task=? AND a.request_key=? AND a.state='settled' AND a.eligible=1`,
+                    attemptId,x.personaId,turnId,leaseId,digest([turnId]),digest(['sleep-consolidate:'+x.sleepActivityId+':0']));
+                  check(lease,'FORBIDDEN');deadline=Math.min(deadline,lease.expiresAt);
+                }
+              }
               commitAt=store.now();
               check(commitAt<deadline,'FORBIDDEN');
               return true;
@@ -574,6 +643,37 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         check(match && one('SELECT 1 FROM memory_receipts WHERE commandId=? AND revision>=0',match.commandId),'NEEDS_ATTENTION');done(row.changeId);
       }
       verifyLog();
+    }
+    // I03/I06: an effective assertion belongs to its subject, not to the
+    // original audience. Never widen list() for notes, habits or originals.
+    function ownCognitions(c,{kind,limit=128,query='',ids,purpose}={}) {
+      const {soulId:s}=identity(c);
+      const term=query.normalize('NFKC').toLowerCase().trim().slice(0,128);
+      // Archives leave daily competition, not the owner's directed recall.
+      const archived=ids || (purpose==='recall' && term);
+      const args=[s,assertionKinds];
+      let filter='';
+      if (kind) {filter+=" AND json_extract(r.body,'$.kind')=?";args.push(kind);}
+      if (ids) {filter+=' AND e.memoryId IN (SELECT value FROM json_each(?))';args.push(JSON.stringify(ids));}
+      // Migrated self=0 assertions can be absent from the old FTS projection.
+      // Match those too, without modifying the index, grants or old payloads.
+      if (term) {
+        const indexed=Array.from(term).length>=3;
+        if (indexed) args.push('"'+term.replaceAll('"','""')+'"',s);
+        const fallback=`(instr(ema_cognition_term(json_extract(r.body,'$.subject')),?)>0
+          OR instr(ema_cognition_term(json_extract(r.body,'$.value')),?)>0)`;
+        filter+=indexed ? ` AND CASE WHEN e.rowid IN (SELECT rowid FROM memory_terms WHERE terms MATCH ? AND soulId=?) THEN 1
+          WHEN NOT EXISTS (SELECT 1 FROM memory_terms WHERE rowid=e.rowid) THEN ${fallback} ELSE 0 END` : ` AND ${fallback}`;
+        args.push(term,term);
+      }
+      const rows=all(`SELECT e.memoryId,e.origin,e.sourceId,e.revision,r.body,g.permissionVersion,
+        g.independent,g.session,g.owner,g.public FROM memory_entries e ${joined}
+        WHERE e.soulId=? AND e.category='cognition' AND e.status='active'
+        AND CASE WHEN ${assertionSQL} THEN (json_extract(r.body,'$.sleepState') IS NULL
+          ${archived ? "OR json_extract(r.body,'$.sleepState')='archived'" : ''}) ${filter} END
+        ORDER BY ${order} LIMIT ?`,...args,Math.min(512,Math.max(1,limit)));
+      return rows.map(r=>({...r,body:JSON.parse(r.body),category:'cognition',pastWorld:r.origin!==world,
+        independent:!!r.independent,owner:!!r.owner,public:!!r.public}));
     }
     function list(c,category,{purpose='memory',limit=128,query=''}={}) {
       const p=identity(c),s=p.soulId;
@@ -686,7 +786,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         WHERE e.soulId=? AND e.memoryId=? AND e.revision=? AND g.owner=1 AND e.status='active'`,p.soulId,target.memoryId,target.revision);
       check(r,'STALE_VERSION');return {...r,body:JSON.parse(r.body),expectedRevision:r.revision};
     }
-    return {bind,transaction,resume,sync,policyChanged,preflight,validPage,compatible,fence,retireChannel,freeze,delivery,acknowledged,put,reinforce,list,version,page,editTarget,rename,
+    return {bind,transaction,resume,sync,policyChanged,preflight,validPage,compatible,fence,retireChannel,freeze,delivery,acknowledged,put,reinforce,sleepReceipt,list,ownCognitions,version,page,editTarget,rename,
       ready:()=>{try {verifyLog();return !one("SELECT 1 FROM memory_changes WHERE status='BLOCKED' LIMIT 1");}catch{return false;}},
       tick:()=>tick(),proof:s=>({watermark:head(s).watermark,epoch:head(s).epoch})};
   }

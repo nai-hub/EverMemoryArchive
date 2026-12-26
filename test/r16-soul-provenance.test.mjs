@@ -60,7 +60,7 @@ async function fixture(t) {
   return {a,b,req,read,pulse,message,transfer,steps,requests,outputs,grant};
 }
 
-test('R16-06 · actual autonomous readChat → preference and diary stay local across transfer',async t=>{
+test('R16-06 · R17-01 · readChat 原文与笔记留在原地，独立形成的偏好供本人跨地使用',async t=>{
   const {a,b,read,grant,pulse,message:send,transfer,steps,requests,outputs}=await fixture(t);
   const message='私信样本紫藤花',preference='合成偏好紫色花束',diary='合成日记花架';
   const room=await send(message);
@@ -116,8 +116,12 @@ test('R16-06 · actual autonomous readChat → preference and diary stay local a
   for (const query of [message,preference,diary,derived]) steps.push(tool('recall',{query}));
   await pulse(1801);
   assert.equal(steps.length,0);
-  for (const result of outputs.slice(-4)) assert.equal(result.status,'unknown');
-  for (const value of [message,preference,diary,derived]) assert.ok(!JSON.stringify(data(requests[start])).includes(value));
+  assert.deepEqual(outputs.slice(-4).map(r=>r.status),['unknown','recalled','unknown','unknown']);
+  const [item]=outputs.at(-3).memories;
+  assert.equal(item.value,preference);assert.equal(item.shareable,false);assert.equal(item.pastWorld,true);
+  assert.ok(data(requests[start]).memoryCues.personaCognitions.preferencesAndTraits.some(r=>r.value===preference));
+  for (const value of [message,diary,derived]) assert.ok(!JSON.stringify(requests.slice(start).map(data)).includes(value));
+  assert.deepEqual(grant('cognition',preference),restricted);
 });
 
 test('R16-06 · missing proof, focused inbox, nested notes, memory and unknown tool results fail closed',t=>{
@@ -184,9 +188,10 @@ test('R16-06 · a quick round trip cannot revive an unprocessed social wake; new
 
 test('R16-06 · ambiguous public mention is rejected instead of selecting the first resident',async t=>{
   const {a,req,read,pulse,message,steps,outputs}=await fixture(t);
-  for (const id of ['bob','eve']) await req('create',a,{...create(id),name:'同名',version:(await req('state',a)).version});
+  const alias=`同名${randomUUID().slice(0,5)}`;
+  for (const id of ['bob','eve']) await req('create',a,{...create(id),name:alias,version:(await req('state',a)).version});
   await message('问候');
-  for (const target of [{mention:'同名'},{mentions:['同名']},{mention:'bob'}]) {
+  for (const target of [{mention:alias},{mentions:[alias]},{mention:'bob'}]) {
     steps.push(tool('sendChat',{room:'public',text:'合成问候',...target}));
   }
   await pulse();
@@ -215,7 +220,9 @@ test('R16-06 · a later read retracts an earlier provisional grant and blocks de
   await transfer(b,'alice');
   const start=requests.length;
   steps.push(tool('recall',{query:preference}));await pulse(1801);
-  assert.equal(outputs.at(-1).status,'unknown');
+  assert.equal(outputs.at(-1).status,'recalled');
+  assert.equal(outputs.at(-1).memories[0].value,preference);
+  assert.equal(outputs.at(-1).memories[0].shareable,false);
   assert.ok(!JSON.stringify(data(requests[start])).includes(intention));
   read(b,db=>{
     const packet=JSON.stringify(db.prepare('SELECT body FROM cognition_soul UNION ALL SELECT body FROM goal_soul').all());
@@ -244,4 +251,31 @@ test('R16-06 · sleep cannot reclassify a private input by citing a clean person
     crystallizedCognitions:[{kind:'trait',subject:'自己',value:'本地结晶',salience:8}]});
   const row=db.prepare("SELECT cognitionId FROM persona_cognitions WHERE value='本地结晶'").get();
   assert.ok(row);assert.equal(allowed('summary',summaryId),false);assert.equal(allowed('cognition',row.cognitionId),false);
+});
+
+
+test('R17-02 · 私聊形成自称后异地公开点名，首轮与 readRoom 续轮仅保留本人认知',async t=>{
+  const {a,b,read,grant,pulse,message,req,transfer,steps,requests,outputs}=await fixture(t);
+  const alias=`小雨${randomUUID().slice(0,5)}`,secret='不公开的原始来信';
+  await message(secret);
+  steps.push(tool('readChat'),tool('remember',{operation:'store',kind:'self_alias',subject:'self',value:alias}));
+  await pulse();
+  assert.equal(outputs.at(-1).status,'remembered');
+  const before=grant('cognition',alias);
+  assert.equal(before.public,0);assert.ok(before.session);
+  await transfer(b,'alice');
+  const {version,people}=await req('state',b),actor=people.find(p=>p.name==='alice');
+  const start=requests.length;
+  await req('message',b,{room:'public',version,text:'你希望大家怎样称呼你？',mention:actor.id});
+  steps.push(tool('readRoom',{limit:5}),tool('sendChat',{room:'public',text:`可以叫我${alias}`}));
+  await pulse(31);
+  assert.equal(outputs.at(-2)?.status,'history');
+  assert.equal(outputs.at(-1)?.status,'sent');
+  assert.ok(requests.length>=start+2);
+  for(const req of requests.slice(start,start+2)) {
+    assert.ok(data(req).memoryCues.personaCognitions.aliases.some(r=>r.kind==='self_alias' && r.value===alias));
+    assert.ok(!JSON.stringify(req).includes(secret));
+  }
+  assert.deepEqual(grant('cognition',alias),before);
+  read(b,db=>assert.deepEqual(db.prepare("SELECT text FROM town_messages WHERE room='public' AND sender IS NOT NULL").all().map(r=>r.text),[`可以叫我${alias}`]));
 });

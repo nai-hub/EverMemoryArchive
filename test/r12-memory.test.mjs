@@ -130,7 +130,7 @@ function r12Fixture(t, { catalogVersion = bionicCatalogVersion, tools = [...bion
   return { dir, file, db, store, now, core, requests, actions, outputs, runTurn, getChangedCount: () => changedCount };
 }
 
-test('setup() 方案 A 原子前向迁移：旧 CHECK 约束、各旧枚举、atori 修复与幂等复跑零丢失', t => {
+test('setup() 方案 A 原子前向迁移：旧 CHECK 约束、各旧枚举、旧称呼保真与幂等复跑零丢失', t => {
   const dir = mkdtempSync(join(tmpdir(), 'ema-r12-migrate-'));
   const file = join(dir, 'legacy.sqlite');
   let ts = 10000;
@@ -177,15 +177,16 @@ test('setup() 方案 A 原子前向迁移：旧 CHECK 约束、各旧枚举、at
   assert.match(schema1, /'wish'/);
   assert.match(schema1, /'forgotten'/);
 
-  // 验证所有旧行零丢失且字段保留，atori 污点行幂等修复
+  // 验证所有旧行零丢失且字段保留，保留旧称呼及原时间
   const rows = db.prepare('SELECT * FROM persona_cognitions ORDER BY createdAt ASC').all();
   assert.equal(rows.length, 5);
   assert.equal(rows[0].cognitionId, 'id-atori');
-  assert.equal(rows[0].value, '主人给我取了昵称“莉莉”，我很喜欢这个名字');
+  assert.equal(rows[0].value, '莉莉好不好');
   assert.equal(rows[0].sourceEventId, 'ev-0');
   assert.equal(rows[0].sourceSessionId, 'priv-0');
   assert.equal(rows[0].salience, 0.95);
-  assert.ok(rows[0].lastReinforcedAt > 100);
+  assert.equal(rows[0].updatedAt, 100);
+  assert.equal(rows[0].lastReinforcedAt, 100);
 
   assert.equal(rows[1].kind, 'relation_fact');
   assert.equal(rows[1].salience, 0.8);
@@ -496,7 +497,7 @@ test('R12-10 E2E: openTown 下 ema-tools/4 -> ema-tools/5 升级、旧正则退�
   );
   assert.equal(await f.pulse(false), 'completed');
   assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星'`));
-  // 注入 0.5.14 存量 atori 记录（莉莉好不好）验证升级后自动幂等修复且零丢失
+  // 注入 0.5.14 存量 atori 记录（莉莉好不好）验证升级后保留原值且零丢失
   f.db.prepare(`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,confidence,visibility,sourceEventId,sourceSessionId,status,createdAt,updatedAt)
     VALUES('atori-0514','atori','self_alias','self','莉莉好不好',1.0,'personal',NULL,?,'active',100,100)`).run(atoriSession);
 
@@ -547,11 +548,11 @@ test('R12-10 E2E: openTown 下 ema-tools/4 -> ema-tools/5 升级、旧正则退�
   assert.ok(afterVer > beforeVer);
   assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='owner_alias' AND value='舟舟' AND status='active'`));
   assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='preference' AND value='主人喜欢喝热抹茶' AND status='active'`));
-  // 存量 "小星" 与 0.5.14 "atori-0514" 修复行均完好保留
+  // 存量 "小星" 与 0.5.14 "atori-0514" 旧行均完好保留
   assert.ok(f.one(`SELECT 1 FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星' AND status='active'`));
   const atoriLegacy = f.one(`SELECT value, status FROM persona_cognitions WHERE cognitionId='atori-0514'`);
   assert.equal(atoriLegacy.status, 'active');
-  assert.equal(atoriLegacy.value, '主人给我取了昵称“莉莉”，我很喜欢这个名字');
+  assert.equal(atoriLegacy.value, '莉莉好不好');
 
   // 检查公开聊天室 @atori 消息同样可正常使用 remember 并带 personaCognitions
   await f.say('public', '小星，明天一起去灯塔吧', 'atori');

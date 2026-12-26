@@ -273,7 +273,7 @@ test('R16-14 ACTIVE sleep runs once through I04 and binds the summary and crysta
   await pulse(1801);
   assert.equal(outputs[1]?.status,'accepted');
   const before=requests.length;
-  steps.push(sdk.assistantText(JSON.stringify({summary:'看过身边的景色后入睡',tags:['安静'],
+  steps.push(sdk.assistantText(JSON.stringify({summary:'看过身边的景色后入睡',tags:['安静'],sourceRefs:['E01'],
     cognitions:[{kind:'trait',subject:'自己',value:'入睡前喜欢安静'}]})));
   await pulse(50);await pulse(5);
   assert.equal(requests.length,before+1);
@@ -379,4 +379,74 @@ test('ACTIVE one send with multiple read inputs registers once, requires matchin
     'UPDATE stimuli SET permissionVersion=2','UPDATE town_messages SET at=4 WHERE seq=3']) {
     db.exec(`BEGIN;${sql}`);finish();db.exec('ROLLBACK');assert.equal(writes.length,1,sql);
   }
+});
+
+test('R17-19 · actual sleep merges synonymous beliefs and demotes a stale fact in the personal domain',async t=>{
+  const {a,read,pulse,steps,outputs,requests}=await universe(t);
+  const rows=()=>read(null,db=>db.prepare(`SELECT e.memoryId,e.revision,e.status,r.body FROM memory_entries e
+    JOIN memory_revisions r USING(soulId,memoryId,revision) WHERE e.category='cognition'`).all());
+  const values=['我爱喝桂花茶','我喜欢喝桂花茶','昨天刚泡好一壶茶'];
+  steps.push(tool('remember',{items:values.map((value,i)=>({operation:'store',kind:i===2?'fact':'preference',
+    subject:['self','self','昨日茶壶'][i],value}))}),tool('observe'),tool('sleep',{duration:120}));
+  await pulse(1801);
+  assert.equal(outputs.at(-1)?.status,'accepted');
+  const before=rows(),start=requests.length;
+  assert.equal(before.length,3);
+  const ids=values.map(v=>before.find(r=>JSON.parse(r.body).value===v).memoryId);
+  const input=()=>JSON.parse(requests[start].messages[0].payload.text);
+  steps.push(()=>{
+    const [keepRef,drop,cogRef]=values.map(v=>input().existingCognitions.find(r=>r.value===v).cogRef);
+    return sdk.assistantText(JSON.stringify({summary:'入睡前看看四周',tags:['睡前'],sourceRefs:['E01'],
+      merges:[{keepRef,dropRefs:[drop],equivalent:true,mergedValue:'我喜欢喝桂花茶',reason:'同一饮茶偏好'}],
+      prunes:[{cogRef,action:'demote',reason:'昨日一次性状态'}]}));
+  });
+  await pulse(50);await pulse(5);
+  assert.equal(requests.length,start+1);
+  assert.deepEqual(requests[start].tools,[]);
+  assert.equal(read(a,db=>db.prepare('SELECT status FROM cognition_sleep_jobs').get().status),'completed');
+  const after=rows();
+  assert.ok(input().events.every(e=>e.eventRef && !Object.hasOwn(e,'eventId')));
+  assert.ok(ids.every(id=>!JSON.stringify(input()).includes(id)));
+  assert.deepEqual(ids.map(id=>after.find(r=>r.memoryId===id)?.revision),[2,2,2]);
+  const [kept,demoted]=[ids[0],ids[2]].map(id=>JSON.parse(after.find(r=>r.memoryId===id).body));
+  assert.equal(kept.value,values[1]);
+  assert.ok(demoted.salience<JSON.parse(before.find(r=>r.memoryId===ids[2]).body).salience);
+  steps.push(tool('recall',{query:'桂花茶',scope:'cognitions'}));
+  await pulse(1801);
+  assert.equal(outputs.at(-1).status,'recalled');
+  assert.deepEqual(outputs.at(-1).memories.map(m=>m.value),[values[1]]);
+});
+
+for (const [label,bad] of [
+  ['unknown nested key',{cognitions:[{kind:'fact',subject:'天气',value:'晴',memoryId:'outside'}]}],
+  ['cross-scope event',{updates:[{cogRef:'C01',action:'reinforce',sourceRefs:['H01']}]}],
+  ['unseen anchor',{replayEventIds:['E01']}],
+]) test(`R17-19 · reject the entire sleep proposal: ${label}`,async t=>{
+  const {a,read,pulse,steps,requests}=await universe(t);
+  steps.push(tool('remember',{operation:'store',kind:'fact',subject:'茶具',value:'青瓷杯'}),tool('sleep',{duration:120}));
+  await pulse(1801);
+  const start=requests.length;
+  steps.push(sdk.assistantText(JSON.stringify({summary:'不可部分提交',tags:[],sourceRefs:['E01'],coveredRefs:['E01'],...bad})));
+  await pulse(50);await pulse(5);
+  assert.equal(requests.length,start+1);
+  assert.equal(read(a,db=>db.prepare('SELECT reason FROM cognition_sleep_jobs').get().reason),'INVALID_OUTPUT');
+  assert.equal(read(null,db=>db.prepare("SELECT count(*) n FROM memory_entries WHERE category='summary'").get().n),0);
+});
+
+test('R17-19 · keep-only sleep has one gated result, no summary or assertion and no repeat',async t=>{
+  const {a,read,pulse,steps,requests}=await universe(t);
+  steps.push(tool('observe'),tool('sleep',{duration:120}));await pulse(1801);
+  const start=requests.length;
+  steps.push(sdk.assistantText(JSON.stringify({coveredRefs:['E01']})));
+  await pulse(50);await pulse(1);await pulse(1);
+  assert.equal(requests.length,start+1);
+  assert.equal(read(a,db=>db.prepare('SELECT status FROM cognition_sleep_jobs').get().status),'completed');
+  read(null,db=>{
+    assert.equal(db.prepare("SELECT count(*) n FROM memory_entries WHERE category IN ('summary','cognition')").get().n,0);
+    const receipts=db.prepare('SELECT commitRef FROM memory_receipts WHERE json_valid(commitRef)').all()
+      .map(r=>JSON.parse(r.commitRef).result).filter(Boolean);
+    assert.equal(receipts.length,1);assert.equal(receipts[0].coveredCount,1);
+    assert.equal(receipts[0].summaryId,null);assert.equal(receipts[0].crystallizedCount,0);
+    assert.equal(db.prepare("SELECT count(*) n FROM memory_reinforcement WHERE json_extract(body,'$.consolidatedAt') IS NOT NULL").get().n,1);
+  });
 });
