@@ -130,12 +130,17 @@ for (const mode of ['confirmed','passage archive','filtered','no proof','lost ac
   }
   const done=await req('world/transfer/resume',target,resume);
   if (mode==='lost ack') {
-    assert.deepEqual(sample(),before);assert.equal(done.stage,'DEPARTED');
+    // Both effects must already be durable. An interrupted source ack must
+    // not roll back or re-ingest an independently committed personal inbox.
+    const effects=()=>read(null,`SELECT eventId,commitRef FROM memory_inbox WHERE eventId IN ('drink','inspect') ORDER BY eventId`);
+    const committed=effects();assert.equal(committed.length,2);
+    assert.deepEqual(sample().map(r=>r.state),['pending','pending']);assert.equal(done.stage,'DEPARTED');
     assert.equal(done.issue,'PENDING_DELIVERY');assert.deepEqual(done.review,review);
     await f.edit(null,'UPDATE soul_transfers SET autoAttempts=3');
     await f.edit(a,'DROP TRIGGER fail');
     const [,dest]=await f.list();
     const retry=await req('world/transfer/resume',dest,{transferId,version:done.version,deliveryProof:review.proof});
+    assert.deepEqual(effects(),committed);assert.ok(sample().every(r=>r.state==='confirmed'));
     assert.equal(retry.stage,'DONE');assert.equal(read(null,'SELECT autoAttempts FROM soul_transfers')[0].autoAttempts,3);
     assert.equal(read(b,"SELECT count(*) n FROM facts WHERE kind='resident.arrived'")[0].n,1);return;
   }

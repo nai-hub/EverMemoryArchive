@@ -259,7 +259,7 @@ export function openCore(options) {
     const live = isPenguinPolicy(policy);
     const cleanup=cleanupLedger(db);
     const authority = options.authority && (c => options.authority(c)===true);
-    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
+    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,policyChanged:options.soulAccess?.personal?.policyChanged,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
     db.exec(`CREATE TABLE IF NOT EXISTS world_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),tick INTEGER NOT NULL);
       INSERT OR IGNORE INTO world_clock VALUES(1,0);
       CREATE TABLE IF NOT EXISTS world_agent_turns(
@@ -347,6 +347,10 @@ export function openCore(options) {
       state TEXT NOT NULL,receiptId TEXT, PRIMARY KEY(turnId,callId))`);
     const inputs=options.soulAccess?soulProvenance(db):null;
     const remainingCalls=turnId=>limits.toolCalls-db.prepare('SELECT count(*) n FROM native_calls WHERE turnId=?').get(turnId).n;
+    // A cached personal receipt can cease to be visible during this lease.
+    // Store only the authority token, never a second copy of the result.
+    const receiptAuthority=shared.personal && new Map();
+    const memoryFence=id=>shared.personal.fence?.(id) ?? shared.personal.version(id).authority;
     const getCall = (c,k) => db.prepare('SELECT * FROM native_calls WHERE turnId=? AND callId=?').get(c.turnId,k);
     const getWorldAgentCall = (c,k) => db.prepare('SELECT * FROM world_agent_calls WHERE turnId=? AND callId=?').get(c.turnId,k);
     // Keep the pending key and synchronous I07 dispatch in one transaction.
@@ -358,7 +362,9 @@ export function openCore(options) {
     function dispatch(c,call) {
       db.exec('SAVEPOINT native_dispatch');
       try {
-        const response=world.dispatch(c,call);
+        const response=world.dispatch(shared.personal && c.subjectKind!=='world_agent' ? {...c,callId:call.callId} : c,call);
+        if (shared.personal && c.subjectKind!=='world_agent' &&
+            (!actors.authorize(c) || !gate.valid(c) || getCall(c,call.callId)?.state!=='pending')) throw Error('FORBIDDEN');
         if (c.sessionId) options.conversation?.freezeAction?.(c,call,response);
         if(!withinToolDeadline(c)) throw Error('TOOL_TIMEOUT');
         db.exec('RELEASE native_dispatch');
@@ -404,13 +410,25 @@ export function openCore(options) {
         }
         if (!result?.receiptId) return denied('NEEDS_ATTENTION');
         // A second worker may already have reconciled this exact receipt.
-        if (row.state==='returned' && row.receiptId===result.receiptId) return result.visible;
+        if (row.state==='returned' && row.receiptId===result.receiptId) {
+          if (shared.personal && ['remember','recall'].includes(callName) &&
+              receiptAuthority.get(result.receiptId)!==memoryFence(c.personaId)) return denied('FORBIDDEN');
+          return result.visible;
+        }
         if (row.state!=='pending' || row.attemptId!==c.attemptId) return denied('NEEDS_ATTENTION');
         if (!db.prepare(`UPDATE ${table} SET state='returned',receiptId=?
           WHERE turnId=? AND callId=? AND state='pending'`).run(result.receiptId,c.turnId,callId).changes) {
           throw Error('INCOMPLETE_NATIVE_CALL');
         }
-        if (!agent) inputs?.returned(c,callName,result.visible);
+        if (!agent && inputs) {
+          if (callName==='notebook') memory.notebookInputs(c,result.visible);
+          inputs.returned({...c,callId},callName,result.visible);
+          memory.restrictTurn({...c,callId});
+          if (shared.personal && ['remember','recall'].includes(callName)) {
+            if (receiptAuthority.size>=512) receiptAuthority.delete(receiptAuthority.keys().next().value);
+            receiptAuthority.set(result.receiptId,memoryFence(c.personaId));
+          }
+        }
         if (!agent && ['observed','inspected'].includes(result.visible.status)) {
           // A first-person perception is not a world mutation.
           events.publish({...c,eventId:result.receiptId,receiptId:result.receiptId,
@@ -422,13 +440,13 @@ export function openCore(options) {
         return result.visible;
       });
     }
-    function handle(c,call,toolSet) {
+    function handle(c,call,toolSet,current) {
       if (c?.subjectKind === 'world_agent') return denied('FORBIDDEN');
       const {callId,name,args} = call;
       if (!id(callId)) return denied('INVALID_ARGUMENT');
       const fingerprint = digest([name,args]);
       const pre = tx(() => {
-        if (!withinToolDeadline(c) || !actors.authorize(c) || !gate.valid(c)) return 'FORBIDDEN';
+        if ((current && !current()) || !withinToolDeadline(c) || !actors.authorize(c) || !gate.valid(c)) return 'FORBIDDEN';
         const old = getCall(c,callId);
         if (old && old.state==='returned' && !actors.toolSetAllows(c,toolSet,name)) return 'FORBIDDEN';
         if (old) return old.digest === fingerprint ? old.state : 'CONFLICT';
@@ -460,7 +478,7 @@ export function openCore(options) {
         const port=options.conversation;
         const guard=()=>{
           const row=getCall(c,callId);
-          return row?.state==='pending' && row.digest===fingerprint && row.attemptId===c.attemptId &&
+          return (!current || current()) && row?.state==='pending' && row.digest===fingerprint && row.attemptId===c.attemptId &&
             actors.authorize(c) && gate.valid(c) && actors.toolSetAllows(c,toolSet,name) &&
             withinToolDeadline(c);
         };
@@ -476,7 +494,7 @@ export function openCore(options) {
         if (!actors.authorize(c) || !gate.valid(c)) return denied('FORBIDDEN');
         return options.conversation.lookup(c,callId) ?? denied('NOT_AVAILABLE');
       });
-      return complete(c,callId,priorReceipt(c,callId,getCall(c,callId)),fingerprint);
+      return complete(c,callId,priorReceipt(c,callId,getCall(c,callId)),fingerprint,name);
     }
     function handleWorldAgent(c,call,toolSet) {
       if (c?.subjectKind !== 'world_agent') return denied('FORBIDDEN');
@@ -546,7 +564,7 @@ export function openCore(options) {
       return pending.length;
     }
     function isPublicRoomCtx(c, channel) {
-      if (channel?.scope === 'public' || channel?.scope === 'group') return true;
+      if (channel?.isPublicRoom===true || channel?.scope === 'public' || channel?.scope === 'group') return true;
       if (c?.isPublicRoom === true || c?.room === 'public' || c?.scope === 'public' || c?.scope === 'group') return true;
       const bv = c?.bindingVersion ?? c?.permissionVersion;
       return !!(c?.sessionId && bv && c.sessionId === sessionKey({
@@ -577,8 +595,8 @@ export function openCore(options) {
         const pub = isPublicRoomCtx(ctx, channel);
         // The owner's private conversation can draw on the actor's own physical
         // experiences. Never merge other letters, intentions or inner accounts.
-        const rawMemories = isBionicMemory ? [] : memory.context(ctx);
-        if (!isBionicMemory && options.personalInChat && ctx.sessionId && !ctx.parentTaskRef && (!pub || isChatV4)) {
+        const rawMemories = isBionicMemory ? [] : memory.context(pub ? {...ctx,isPublicRoom:true} : ctx);
+        if (!shared.personal && !isBionicMemory && options.personalInChat && ctx.sessionId && !ctx.parentTaskRef && (!pub || isChatV4)) {
           const {sessionId,bindingVersion,...personal}=ctx;
           rawMemories.push(...memory.context(personal).filter(m=>['activity','action','direct'].includes(m.category)));
         }
@@ -645,7 +663,7 @@ export function openCore(options) {
         const failed=host?.expectedTurn && db.prepare("SELECT 1 FROM cleanup_failures WHERE job='turn' AND source=?").get(host.expectedTurn);
         return {outcome:failed?'NEEDS_ATTENTION':'idle'};
       }
-      let c=claimed, result, offered=[];
+      let c=claimed, result, offered=[], current;
       try {
         const policyAtClaim=currentPolicy(actors.person(personaId));
         if (policyAtClaim?.catalogVersion===perceptionCatalogVersion) {
@@ -665,9 +683,14 @@ export function openCore(options) {
         }
         if (!validHost(host)) result = {outcome:'CAPABILITY_UNAVAILABLE'};
         else {
+          let channel;
+          if (shared.personal) {
+            channel=host.resolve?.(c);
+            if (isPublicRoomCtx(c,channel)) c=Object.freeze({...c,isPublicRoom:true});
+          }
           const view=context(c);
           offered=view.life.opportunities??[];
-          const channel=host.resolve?.(c);
+          if (!shared.personal) channel=host.resolve?.(c);
           let restrictedMemory=true;
           if (live && !channel) throw Error('MISSING_INPUT');
           if (channel) {
@@ -733,10 +756,26 @@ export function openCore(options) {
             if (!actors.authorize(c)) throw Error('FORBIDDEN');
             inputs.begin(c,view,channel,restrictedMemory);
           });
-          result=await session(host,c,view,gate,handle,now,live,channel,gateCtx,remainingCalls,limits,policy,actors.authorize);
+          let memoryAuthority=shared.personal && memoryFence(c.personaId);
+          current=shared.personal && (()=>memoryAuthority===memoryFence(c.personaId));
+          // Only a synchronous command may advance our token. A provider or
+          // browse callback must still match the token captured before await.
+          const dispatchTurn=!shared.personal ? handle : (execution,call,tools)=>{
+            if (!current()) throw Error('FORBIDDEN');
+            const visible=handle(execution,call,tools,current);
+            if (!visible?.then) memoryAuthority=memoryFence(c.personaId);
+            return visible;
+          };
+          const adopt=shared.personal && (attempt=>write(()=>{
+            if (!actors.authorize(attempt) || !gate.valid(attempt) || !current()) throw Error('FORBIDDEN');
+            memory.adopt(attempt,live && !c.chatV4 && !channel?.isChatV4 ? {memories:view.memories} : view);
+          }));
+          result=await session(host,c,view,gate,dispatchTurn,now,live,channel,gateCtx,remainingCalls,limits,policy,actors.authorize,adopt,current);
+          if (current && !current()) result={outcome:'NEEDS_ATTENTION'};
         }
       } catch (e) { result = {outcome:e.message==='CAPABILITY_UNAVAILABLE'?'CAPABILITY_UNAVAILABLE':'NEEDS_ATTENTION'}; }
       if (!actors.finish(c,result.outcome,()=>{
+        if (current && result.outcome==='completed' && !current()) result={outcome:'NEEDS_ATTENTION'};
         options.onFinish?.(c, { ...result, exhaustedCalls: remainingCalls(c.turnId) <= 0 });
         const declined=offered.length && db.prepare(`SELECT 1 FROM native_calls n JOIN world_calls w ON w.receipt_id=n.receiptId
           WHERE n.turnId=? AND n.state='returned' AND json_extract(w.response,'$.visible.operation')='declineOpportunity'
@@ -1192,6 +1231,8 @@ export function openCore(options) {
       if (!candidate) return null;
 
       const { personaId, sleepActivityId, permissionVersion } = candidate;
+      const sleepFence=shared.personal && memoryFence(personaId);
+      const sleepCurrent=()=>!shared.personal || sleepFence===memoryFence(personaId);
       const plan = memory.sleepConsolidationPlan(personaId, sleepActivityId);
       if (!plan || !plan.scopes.length) {
         memory.finishSleepJob({
@@ -1213,7 +1254,7 @@ export function openCore(options) {
         };
       }
 
-      const naturalRoot = digest(['sleep-consolidate', sleepActivityId]);
+      const naturalRoot = digest(shared.personal ? ['sleep-consolidate',worldInstanceId,personaId,sleepActivityId] : ['sleep-consolidate',sleepActivityId]);
       const sourceId = `sleep-consolidate:${sleepActivityId}`;
       let wakeId, turnId, c;
       try {
@@ -1292,7 +1333,7 @@ export function openCore(options) {
             gateCtx(c),
             { kind: 'text', key: `sleep-consolidate:${sleepActivityId}:${i}`, round: i + 1, wire },
             async request => {
-              if (request.signal.aborted || now() >= request.submitBefore) {
+              if (!sleepCurrent() || request.signal.aborted || now() >= request.submitBefore) {
                 throw Object.assign(Error('STALE'), { unsent: true });
               }
               const out = await generate(request);
@@ -1325,7 +1366,7 @@ export function openCore(options) {
             continue;
           }
 
-          if (!gate.valid({...c,attemptId:res.attemptId})) {
+          if (!sleepCurrent() || !actors.authorize(c) || !gate.valid({...c,attemptId:res.attemptId})) {
             finalStatus='degraded';
             finalReason='stale';
             break;
@@ -1336,6 +1377,7 @@ export function openCore(options) {
             sleepActivityId,
             session: scope.session,
             portableInputs: scope.portableInputs,
+            inputProof: scope.inputProof,
             summaryText: parsed.summary,
             semanticTags: parsed.tags,
             sourceEventIds: parsed.sourceEventIds,
@@ -1434,7 +1476,7 @@ export function openCore(options) {
           return state;
         },
         arrive:(ctx,data)=>body.arrive(ctx,data),
-        activate(ctx) {memory.activateSoul(ctx);goals.activateSoul(ctx);},
+        activate(ctx) {if (shared.personal) return; memory.activateSoul(ctx);goals.activateSoul(ctx);},
         permits(id,pv,r) {
           const owner=['intention','commitment'].includes(r.category)?goals:memory;
           return owner.permitsSoul(id,pv,r);
@@ -1443,8 +1485,8 @@ export function openCore(options) {
         cutoff:events.cutoff,
         review:events.review,
         preflight:events.preflight,
-        snapshot:ctx=>({memory:memory.soulSnapshot(ctx),goals:goals.soulSnapshot(ctx)}),
-        stage(ctx,data) {memory.stageSoul(ctx,data.memory);goals.stageSoul(ctx,data.goals);},
+        snapshot:ctx=>shared.personal ? {} : ({memory:memory.soulSnapshot(ctx),goals:goals.soulSnapshot(ctx)}),
+        stage(ctx,data) {if (shared.personal) return; memory.stageSoul(ctx,data.memory);goals.stageSoul(ctx,data.goals);},
       },
       rotate: actors.rotate,
       previewToolMigration: actors.previewToolMigration,
@@ -1480,7 +1522,7 @@ export function openCore(options) {
 
 const denied = reasonCode => ({status:'rejected',reasonCode});
 
-export async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,channel,gateCtx=x=>x,remainingCalls,limits=callLimitsOf(),policy=penguinPolicy,authorize=null) {
+export async function session({sdk,synthetic,generate},c,view,gate,handle,now,live,channel,gateCtx=x=>x,remainingCalls,limits=callLimitsOf(),policy=penguinPolicy,authorize=null,adopt=null,current=null) {
   const {tools,toolSet,worldOverview,socialClosingSoon:viewClosingSoon,...input} = view;
   const isWorldAgent = c.subjectKind === 'world_agent';
   let attempt,round = 0,stop,reply = '',lastClearedReplyDraft = '',enteredFinalOnly = false,waiting = new Map(),sentChat = false;
@@ -1707,6 +1749,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
           const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(denied('NEEDS_ATTENTION')),timeoutMs);});
           visible=await Promise.race([handle(execution,{name:p.name,callId:p.tool_call_id,args},toolSet),timeout]);
         } finally {clearTimeout(timer);}
+        if (current && !current()) throw Error('FORBIDDEN');
         if (policy) visible=trimToolResult(p.name,visible,c.subjectKind);
         if (p.name==='move' && visible?.scene) rememberPage(visible.scene);
         else if (['observe','inspect','put','take','open','close'].includes(p.name)) rememberPage(visible);
@@ -1724,7 +1767,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
   };
   const llm = {
     async *streamGenerate({newMessages,signal}) {
-      if (waiting.size || stop || signal?.aborted) {
+      if ((current && !current()) || waiting.size || stop || signal?.aborted) {
         stop ??= 'NEEDS_ATTENTION';
         return {status:'fatal',errorCode:'denied'};
       }
@@ -1780,7 +1823,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
         : JSON.stringify({input,tools,...(channel && {channel}),messages:newMessages.map(m => m.payload)});
       ++round;
       const res = await gate.run(gateCtx(c),{kind:'text',key:`decision:${round}`,round,wire},async request => {
-        if (request.signal.aborted || now() >= request.submitBefore) throw Object.assign(Error('STALE'),{unsent:true});
+        if ((current && !current()) || request.signal.aborted || now() >= request.submitBefore) throw Object.assign(Error('STALE'),{unsent:true});
         if (live) {
           // Catalog refresh must not reroute a tool continuation or change its rate.
           if (channel.model && channel.model!==request.model) throw Object.assign(Error('STALE_MODEL'),{unsent:true});
@@ -1796,6 +1839,8 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
         return {status:'fatal',errorCode:'denied'};
       }
       attempt = Object.freeze({...c,attemptId:res.attemptId});
+      if (current && (!current() || !authorize(c) || !gate.valid(gateCtx(attempt)))) throw Error('FORBIDDEN');
+      if (round===1 && adopt) adopt(attempt);
       if (live) reply='';
       const records = live ? res.value : [res.value];
       const calls = new Set(), callNames = [], fragments = [];

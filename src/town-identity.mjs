@@ -249,7 +249,7 @@ export function townPresence(db,residence,{legacy=false}={}) {
       if (row.state==='AWAY' || row.transferId || residence.transferring?.(row)) {
         requireThat(residence.historical?.(row),'NEEDS_ATTENTION');continue;
       }
-      requireThat(['STAGED','PRESENT'].includes(row.state) && residence.claim(row),'NEEDS_ATTENTION');
+      requireThat(['STAGED','PRESENT'].includes(row.state) && residence.claim(row,residence.soulAccess?.personal && db.prepare(`SELECT t.name,t.address,p.permissionVersion FROM town_people t JOIN people p ON p.personaId=t.id WHERE t.id=?`).get(row.personaId)),'NEEDS_ATTENTION');
       if (row.state==='STAGED') db.prepare("UPDATE town_presence SET state='PRESENT' WHERE personaId=?").run(row.personaId);
     }
   }

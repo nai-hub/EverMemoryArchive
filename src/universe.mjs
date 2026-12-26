@@ -3,6 +3,8 @@ import {randomUUID} from 'node:crypto';
 import {readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {personalMemory} from './soul-memory.mjs';
+import {checkMemoryStartup} from './town-archive.mjs';
 import {openStore} from './store.mjs';
 import {acquireWriter,archiveLayout,databaseExists,exists,privateDir,privateFile} from './town-maintenance.mjs';
 import {digest} from './runtime.mjs';
@@ -59,7 +61,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
   const unlock=rootLocked?()=>{}:acquireWriter(folder);
   const file=join(folder,'universe.sqlite'),rootFile=join(folder,'town.sqlite'),worlds=join(folder,'worlds');
   const handles=new Map(),issues=new Set(),scopes=new Map(),inflight=new Set();
-  let store,budget,draft,transfers,timer,ready=false,ledgerIssue,closing=false,stop,cursor=0,management=Promise.resolve();
+  let store,memory,budget,draft,transfers,timer,ready=false,ledgerIssue,closing=false,stop,cursor=0,management=Promise.resolve();
   const get=(sql,...args)=>store.db.prepare(sql).get(...args);
   const all=(sql,...args)=>store.db.prepare(sql).all(...args);
   const write=(sql,...args)=>store.db.prepare(sql).run(...args);
@@ -112,7 +114,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
         write(`UPDATE soul_residency SET worldInstanceId=?,state='RESIDENT' WHERE soulId=? AND worldInstanceId=?
           AND state='IN_TRANSIT' AND transferId=? AND generation=?`,r.toWorld,r.soulId,r.fromWorld,r.transferId,r.generation).changes===1,'STALE_VERSION');
     },
-    finish(r) {
+    finish(r,tick) {
+      memory.arrival(r,tick);
       requireThat(write(`UPDATE soul_residency SET transferId=NULL WHERE soulId=? AND worldInstanceId=? AND generation=?
         AND state='RESIDENT' AND transferId=?`,r.soulId,r.toWorld,r.generation,r.transferId).changes===1,'STALE_VERSION');
     },
@@ -123,7 +126,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     const current=({personaId,soulId,generation,transferId=null})=>!!get(`SELECT 1 FROM soul_residency r JOIN soul_world_bindings b USING(soulId,worldInstanceId)
       WHERE r.soulId=? AND r.worldInstanceId=? AND b.personaId=? AND r.generation=? AND r.state='RESIDENT' AND r.transferId IS ?
         AND NOT EXISTS(SELECT 1 FROM soul_transfers t WHERE t.soulId=r.soulId AND t.stage='PREPARED')`,soulId,id,personaId,generation,transferId);
-    function claim(row) {
+    function claim(row,profile) {
       return store.tx(()=>{
         const {personaId,soulId,generation}=row;
         if (!get('SELECT 1 FROM soul_registry WHERE soulId=?',soulId)) {
@@ -131,6 +134,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
           write('INSERT INTO soul_registry VALUES(?,?,?)',soulId,id,now());
           write('INSERT INTO soul_world_bindings VALUES(?,?,?)',soulId,id,personaId);
           write("INSERT INTO soul_residency VALUES(?,?,1,'RESIDENT',NULL)",soulId,id);
+          memory.birth(soulId,id,personaId,personal.tick(),profile);
         }
         return current(row);
       });
@@ -151,28 +155,10 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       return r.fromWorld===id && r.generation===generation+1 && ['PREPARED','IN_TRANSIT'].includes(r.stage) ||
         r.toWorld===id && r.generation===generation && ['ASSIGNED','ARRIVED'].includes(r.stage);
     }
-    const soulAuthority=({worldInstanceId,soulId,permissionVersion,...record})=>{
-      const local=registry.local(worldInstanceId,soulId),source=handles.get(worldInstanceId);
-      return !!local && !!source && (record.purpose!=='growth' || (!source.busy && running(source.row.mode))) &&
-        source.api.passage.permits(local,permissionVersion,record);
-    };
-    // Observe the actual departed identities as well as world mode. The
-    // owner page learns only that its scope changed, never a private count.
-    let priorScope='[]',revision=0;
-    function growthRevision() {
-      const origins=all(`SELECT DISTINCT t.fromWorld,t.sourceId,w.runGeneration FROM soul_transfers t
-        JOIN soul_residency r USING(soulId) JOIN world_registry w ON w.worldInstanceId=t.fromWorld
-        WHERE r.worldInstanceId=? AND t.stage='DONE' AND t.fromWorld!=r.worldInstanceId ORDER BY 1,2`,id);
-      const snapshot=JSON.stringify(origins.map(o=>{
-        const h=handles.get(o.fromWorld);
-        const allowed=h && !h.busy && running(h.row.mode);
-        return [o,allowed?h.api.passage.growthAuthority(o.sourceId):null];
-      }));
-      if (priorScope!==snapshot) {priorScope=snapshot;revision++;}
-      return revision;
-    }
-    return {current,claim,subject,historical,growthRevision,transferring:row=>transfers.transferring(row.soulId),
-      reserved:persona=>transfers.reserved(id,persona),reservations:()=>transfers.reservations(id),soulAccess:{soulFor:subject,localFor:soul=>registry.local(id,soul),soulAuthority}};
+    const personal=memory.world(id,current,subject);
+    return {current,claim,subject,historical,transferring:row=>transfers.transferring(row.soulId),
+      reserved:persona=>transfers.reserved(id,persona),reservations:()=>transfers.reservations(id),
+      soulAccess:{soulFor:subject,localFor:soul=>registry.local(id,soul),personal}};
   }
   async function start(row,unarchive) {
     const id=row.worldInstanceId,old=id===legacy,fresh=row.lifecycle==='CREATING';
@@ -334,61 +320,6 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     try {await start(lookup(id));} catch(e) {issues.add(id);throw e;}
     return result;
   }
-  // The installation owner selects a past residence through the current
-  // resident. Never accept an origin world, local ID or generation as proof.
-  function growthOrigins(h,id) {
-    const arrival=get(`SELECT t.* FROM soul_residency r JOIN soul_transfers t USING(soulId,generation)
-      JOIN soul_world_bindings b USING(soulId,worldInstanceId)
-      WHERE r.worldInstanceId=? AND b.personaId=? AND r.state='RESIDENT' AND r.transferId IS NULL
-        AND t.toWorld=r.worldInstanceId AND t.targetId=b.personaId AND t.stage='DONE'
-        AND NOT EXISTS (SELECT 1 FROM soul_transfers x WHERE x.soulId=r.soulId AND x.stage!='DONE')`,h.id,id);
-    if (!arrival || !h.api.passage.growthAccess(arrival,false)) return [];
-    const origins=[];
-    const trips=all(`SELECT t.*,w.name,w.runGeneration FROM soul_transfers t JOIN world_registry w ON w.worldInstanceId=t.fromWorld
-      JOIN soul_world_bindings b ON b.worldInstanceId=t.fromWorld AND b.soulId=t.soulId AND b.personaId=t.sourceId
-      WHERE t.soulId=? AND t.stage='DONE' AND t.generation<=? AND t.fromWorld!=? ORDER BY t.generation DESC`,
-      arrival.soulId,arrival.generation,h.id);
-    const seen=new Set();
-    for (const r of trips) {
-      if (seen.has(r.fromWorld)) continue;
-      seen.add(r.fromWorld);
-      const source=handles.get(r.fromWorld);
-      let available=false;
-      if (source && !source.busy && running(source.row.mode)) {
-        try {available=source.api.passage.growthAccess(r,true);} catch { /* deny only this archive */ }
-      }
-      const ref=digest(['owner-growth',scope(h.id),h.row.runGeneration,id,arrival.soulId,arrival.transferId,
-        r.fromWorld,r.runGeneration,r.transferId,r.generation,available]);
-      origins.push({view:{ref,name:r.name,available},source,r,arrival});
-    }
-    return origins;
-  }
-  // Continuations contain neither body text nor candidate counts. Bound the
-  // in-memory cache and recheck the entire scope before using any position.
-  const positions=new Map();
-  function pastGrowth(h,b) {
-    requireThat(exact(b,['id','tab','before','version','ref','mode']) && typeof b.id==='string' && typeof b.ref==='string' &&
-      ['carried','archive'].includes(b.mode) && ['profile','relations','growth','memory'].includes(b.tab) &&
-      (b.before===0 || uuid(b.before)) && Number.isSafeInteger(b.version));
-    const current=h.api.passage;
-    requireThat(b.version===current.growthVersion(),'STALE_VERSION');
-    const entry=growthOrigins(h,b.id).find(x=>x.view.ref===b.ref);
-    requireThat(entry,'STALE_VERSION');
-    const {view,source,r,arrival}=entry,archive=b.mode==='archive';
-    requireThat(!archive || view.available,'PAUSED');
-    const port=archive?source.api.passage:current;
-    const key=digest([b.ref,b.mode,b.tab,b.version]);
-    const position=b.before && positions.get(b.before);
-    requireThat(!b.before || position?.key===key,'STALE_VERSION');
-    const body=port.pastGrowth({id:archive?r.sourceId:b.id,tab:b.tab,before:position?.offset??0,origin:r.fromWorld,independentOnly:!view.available,
-      departure:r.sourceTick,archive,excluded:archive && ['profile','relations'].includes(b.tab)?current.exclusions(arrival,r.fromWorld):[]});
-    if (body.more) {
-      const cursor=randomUUID();
-      if (positions.size>=256) positions.delete(positions.keys().next().value);
-      positions.set(cursor,{key,offset:body.next});body.next=cursor;
-    }
-    return {status:200,headers:{'cache-control':'no-store, private'},body};
-  }
   async function dispatch(req) {
     const {method,path,headers={},body:b,query={}}=req;
     try {
@@ -435,7 +366,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       requireThat(h && !h.busy,'STALE_VERSION');
       if (headers['x-ema-world'] || method!=='GET') checkScope(h.row,{scope:headers['x-ema-scope'],runGeneration:Number(headers['x-ema-generation'])});
       requireThat(running(h.row.mode) || (method==='GET' && op==='state'),'PAUSED');
-      if (method==='POST' && op==='world/growth') return pastGrowth(h,b);
+      if (method==='POST' && op==='world/growth') return reply({error:'CLIENT_UPDATE_REQUIRED'},409);
       if (method==='GET' && op==='world/transfer/preview') return reply(transfers.preview(h));
       if (method==='GET' && op==='world/transfer/status' && uuid(query.transferId)) return reply(transfers.status(query.transferId,id));
       if (method==='POST' && ['world/transfer','world/transfer/resume'].includes(op)) {
@@ -445,11 +376,9 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       const request=h.api.handle(req);h.requests.add(request);
       try {
         const response=await request;
-        if (response.status===200 && method==='POST' && op==='growth' && b.before===0) {
+        if (response.status===200 && method==='POST' && op==='growth') {
           requireThat(!closing && !h.busy && handles.get(id)===h && authorized()===true &&
-            b.version===h.api.passage.growthVersion(),'STALE_VERSION');
-          const origins=growthOrigins(h,b.id);
-          if (origins.length) response.body.origins=origins.map(x=>x.view);
+            h.api.passage.growthValid(b.id,response.body),'STALE_VERSION');
         }
         if (response.status===200 && response.body?.recoveryScope) response.body.appBudget=appBudget({history:false});
         if (response.status===200 && ['message','channel'].includes(op) && automatic)
@@ -493,6 +422,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       privateDir(worlds);
       requireThat(exists(file) || !readdirSync(worlds).length,'NEEDS_ATTENTION');
     }
+    checkMemoryStartup({folder,projectId});
     const original=layout==='legacy' && inspectWorld(rootFile,legacy,projectId);
     store=openStore({file,worldInstanceId:'ema-universe-v1',projectId,clock});
     store.tx(()=>{
@@ -503,6 +433,7 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
         insert(legacy,seaside,original || inspectWorld(rootFile,legacy,projectId));
       }
     });
+    memory=personalMemory({store,folder,create:layout!=='universe'});
     transfers=soulTransfers({store,handles,scope,registry});
     budget=applicationBudget(store);
     // Reconcile owner receipts before checking both sides of the ledger. A
@@ -520,7 +451,26 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     if (get(`SELECT 1 FROM universe_attempts a LEFT JOIN world_registry w USING(worldInstanceId)
       WHERE a.worldInstanceId IS NOT NULL AND w.worldInstanceId IS NULL LIMIT 1`)) ledgerIssue='INCOMPLETE_LEDGER';
     if (exists(worlds)) for (const name of readdirSync(worlds)) requireThat(uuid(name) && lookup(name),'NEEDS_ATTENTION');
-    for (const row of rows()) {
+    const startup=rows();
+    if (memory.pendingIntent) {
+      // The independent intent may be one fsync ahead of the registry. Only
+      // the endpoint with that exact pending journal may move it forward.
+      const endpoints=[];
+      for (const row of startup) {
+        if (row.mode==='archived' || row.lifecycle!=='READY') continue;
+        const id=row.worldInstanceId,dir=id===legacy?folder:join(worlds,id);
+        privateDir(dir);
+        inspectWorld(join(dir,'town.sqlite'),id,projectId,row.databaseId,{verify:db=>{
+          if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_commands'").get()) return;
+          for (const {commandId} of db.prepare("SELECT commandId FROM memory_commands WHERE state='pending'").iterate()) {
+            if (digest(['barrier',commandId])===memory.pendingIntent) endpoints.push(row);
+          }
+        }});
+      }
+      requireThat(endpoints.length===1,'PROTECTION_REVIEW_REQUIRED');
+      startup.splice(startup.indexOf(endpoints[0]),1);startup.unshift(endpoints[0]);
+    }
+    for (const row of startup) {
       try {
         if (row.mode!=='archived') await start(row);
         else {
@@ -531,12 +481,80 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
           finally {release();}
         }
       } catch(e) {
-        if (row.worldInstanceId===legacy && layout==='legacy') throw e;
+        if ((row.worldInstanceId===legacy && layout==='legacy') || (memory.pendingIntent && row===startup[0])) throw e;
         if (row.lifecycle==='READY') ledgerIssue='INCOMPLETE_LEDGER';
         issues.add(row.worldInstanceId);
       }
     }
 
+    memory.verifyStartup();
+    {
+      const originDbs=new Map();
+      const openOrigin=origin=>{
+        if (originDbs.has(origin)) return originDbs.get(origin);
+        const file=origin==='seaside-town-1'?join(folder,'town.sqlite'):join(folder,'worlds',origin,'town.sqlite');
+        if (!databaseExists(file)) { originDbs.set(origin,null); return null; }
+        const db=new DatabaseSync(file,{readOnly:true});
+        db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;');
+        originDbs.set(origin,db);
+        return db;
+      };
+      const msToSec=v=>Number.isSafeInteger(v) && v>=0?Math.floor(v/1000):null;
+      const resolveOrigin=(origin,kind,arg)=>{
+        const db=openOrigin(origin);
+        if (!db) return null;
+        if (kind==='cognitionTick') {
+          const r=db.prepare('SELECT updatedAt,createdAt FROM persona_cognitions WHERE cognitionId=?').get(arg);
+          return r?msToSec(r.updatedAt??r.createdAt):null;
+        }
+        if (kind==='summaryTick') {
+          const r=db.prepare('SELECT createdAt FROM cognition_summaries WHERE summaryId=?').get(arg);
+          return r?msToSec(r.createdAt):null;
+        }
+        if (kind==='noteTick') {
+          return db.prepare('SELECT at FROM town_notes WHERE noteId=?').get(arg)?.at??null;
+        }
+        if (kind==='exchangeTick') {
+          return db.prepare('SELECT at FROM town_messages WHERE seq=?').get(Number(arg))?.at??null;
+        }
+        if (kind==='momentTick') {
+          return db.prepare('SELECT at FROM town_moments WHERE seq=?').get(Number(arg))?.at??null;
+        }
+        if (kind==='goalTick') {
+          const {sourceId,body}=arg??{};
+          if (body?.category==='intention') {
+            return db.prepare(`SELECT f.occurredAt FROM intentions i JOIN facts f ON f.streamId=i.intentId AND f.streamSeq=i.revision AND f.receiptId=i.receiptId WHERE i.intentId=?`).get(sourceId)?.occurredAt??null;
+          }
+          if (body?.commitmentId!=null && body?.revision!=null) {
+            return db.prepare(`SELECT coalesce(e.occurredAt,f.occurredAt) AS at FROM commitments k JOIN facts f ON f.eventId=k.source LEFT JOIN commitment_effects e ON e.commitmentId=k.commitmentId AND EXISTS(SELECT 1 FROM commitment_actions x WHERE x.receipt=e.receipt AND x.commitmentId=k.commitmentId AND x.revision=k.revision) WHERE k.commitmentId=? AND k.revision=?`).get(body.commitmentId,body.revision)?.at??null;
+          }
+          return null;
+        }
+        if (kind==='formedTick') {
+          const {sourceId,supersedesId,createdAt}=arg??{};
+          let minMs=Number.isSafeInteger(createdAt) && createdAt>=0?createdAt:Infinity;
+          let foundPrev=false;
+          const seen=new Set([sourceId]);
+          let cur=supersedesId;
+          const stmt=db.prepare('SELECT createdAt,supersedesId FROM persona_cognitions WHERE cognitionId=?');
+          while (cur!=null && !seen.has(cur)) {
+            seen.add(cur);
+            const prev=stmt.get(cur);
+            if (!prev) break;
+            foundPrev=true;
+            if (Number.isSafeInteger(prev.createdAt) && prev.createdAt>=0 && prev.createdAt<minMs) minMs=prev.createdAt;
+            cur=prev.supersedesId;
+          }
+          return foundPrev && Number.isFinite(minMs)?Math.floor(minMs/1000):null;
+        }
+        return null;
+      };
+      try {
+        memory.remediateMigrationTimestamps({resolveOrigin,apply:true});
+      } finally {
+        for (const db of originDbs.values()) db?.close();
+      }
+    }
     if (handover) {
       // No externally accessible handles or timers yet. A failed open must
       // never leave only a prefix of the worlds at the new generation.

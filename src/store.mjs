@@ -4,6 +4,16 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { backup as sqliteBackup, DatabaseSync } from 'node:sqlite';
 import { types } from 'node:util';
 
+// A single synchronous fence belongs to this invocation of tx, not to a
+// wrapper around its callback. No other callback runs between it and COMMIT.
+const fences = new WeakMap();
+export function beforeCommit(db, guard) {
+  if (fences.get(db) !== null || typeof guard !== 'function' || types.isAsyncFunction(guard) || types.isGeneratorFunction(guard)) {
+    throw new Error('Invalid transaction fence');
+  }
+  fences.set(db, guard);
+}
+
 const APPLICATION_ID = 0x454d4134; // EMA4
 const LAYOUT = 1;
 const BUSY_MS = 2000;
@@ -176,11 +186,15 @@ export function openStore({ file, projectId, worldInstanceId, clock = Date.now }
       db.exec('BEGIN IMMEDIATE');
       try {
         identity(db, metadata);
+        fences.set(db, null);
         const result = fn(db);
         if (typeof result?.then === 'function') {
           if (types.isPromise(result)) result.catch(() => {});
           throw new TypeError('Transaction callback must be synchronous');
         }
+        const guard = fences.get(db);
+        fences.delete(db);
+        if (guard && guard() !== true) throw new Error('Transaction fence failed');
         db.exec('COMMIT');
         return result;
       } catch (error) {
@@ -188,6 +202,8 @@ export function openStore({ file, projectId, worldInstanceId, clock = Date.now }
         // Roll back business effects, not elapsed host time already observed by the caller.
         if (highWater > before) advance.get(highWater, metadata.databaseId, highWater);
         throw error;
+      } finally {
+        fences.delete(db);
       }
     }
 

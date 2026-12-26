@@ -68,12 +68,17 @@ export function archiveLayout(folder) {
 
 // Online legacy exchanges keep their existing read-only snapshot path. A
 // registered installation needs the host lock through the entire cutover.
-export async function withMaintenance(folder,change,{online=false,passage=false}={}) {
+export async function withMaintenance(folder,change,{online=false,passage=false,memoryHold=null}={}) {
   if (typeof passage!=='boolean') throw Error('INVALID_MODE');
   const unlock=acquireRelease(folder);
   let release;
   try {
-    if (exists(join(folder,'hot-update.json'))) throw Error('HANDOVER_PENDING');
+    if (exists(join(folder,'hot-update.json')) || memoryHold) {
+      const {pendingUpdate}=await import('./hot-update.mjs');
+      const live=pendingUpdate(folder);
+      if (!memoryHold || live?.id!==memoryHold || live?.phase!=='hold' || live?.memoryVersion!==2 || online || passage)
+        throw Error('HANDOVER_PENDING');
+    }
     const scope={folder,projectId:'default_project',...(passage && {passage:true})};
     if (exists(join(folder,'universe.sqlite'))) {
       const {protectUniverse}=await import('./town-archive.mjs');

@@ -4,11 +4,7 @@ import {digest,id} from './runtime.mjs';
 import {soulMemoryPolicy} from './cognition.mjs';
 import {isResident} from './residents.mjs';
 
-// I06 personal cognition. Each revision retains its original source and target.
-// Only the world can supply an effect. Its receipt, the association and the
-// projection commit together, including terminal pages after a restart.
-export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunities,soulFor,localFor,soulAuthority}) {
-  const soul=soulMemoryPolicy({db,worldInstanceId,person,soulFor,localFor,soulAuthority},'goals');
+function initializeGoals(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS commitments(
     commitmentId TEXT, revision INTEGER, owner TEXT NOT NULL, scope TEXT NOT NULL,
     source TEXT NOT NULL, peer TEXT NOT NULL, goal TEXT NOT NULL, description TEXT NOT NULL,
@@ -37,6 +33,16 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
   if (!db.prepare('PRAGMA table_info(goal_soul)').all().some(r=>r.name==='authority')) {
     db.exec('ALTER TABLE goal_soul ADD COLUMN authority TEXT');
   }
+}
+
+// I06 personal cognition. Each revision retains its original source and target.
+// Only the world can supply an effect. Its receipt, the association and the
+// projection commit together, including terminal pages after a restart.
+export function personalGoals(options) { return buildGoals(options); }
+export function legacyGoalProof(options) { return buildGoals(options,true); }
+function buildGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunities,soulFor,localFor,soulAuthority,personal},readOnly=false) {
+  const soul=soulMemoryPolicy({db,worldInstanceId,person,soulFor,localFor,soulAuthority},'goals');
+  if (!readOnly) initializeGoals(db);
   const rows=(q,...a)=>db.prepare(q).all(...a);
   const get=(q,...a)=>db.prepare(q).get(...a);
   function write(q,...a) {
@@ -128,6 +134,24 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
       return soul.matches(r,sourceBody(category,row,personaId,pv,purpose,clock(),upper));
     } catch { return false; }
   }
+  // Migration uses the same joins, scope, expiry and source checks as export.
+  if (readOnly) return (personaId,pv,category,key,tick,seq,returned)=>{
+    const intention=category==='intention';
+    const sourceId=intention?key.intentId:digest([key.commitmentId,key.revision]);
+    const candidates=intention?rows(`${intentionQuery} AND i.intentId=?`,personaId,pv,seq,sourceId):
+      rows(`${commitmentQuery} AND k.commitmentId=? AND k.revision=?`,personaId,seq,key.commitmentId,key.revision);
+    if (candidates.length!==1) return null;
+    const [r]=candidates,body=sourceBody(category,r,personaId,pv,'transfer',tick,seq);
+    if (!body || !permitsSoul(personaId,pv,{category,sourceId,purpose:'transfer',...soul.evidence(category,body)})) return null;
+    const chain=intention?rows(`SELECT streamSeq revision,receiptId receipt,turnId FROM facts WHERE streamId=?
+      AND kind='intent.changed' AND streamSeq<=? AND seq<=? ORDER BY streamSeq`,sourceId,r.revision,seq):
+      rows(`SELECT revision,receipt FROM commitments WHERE commitmentId=? AND owner=? AND revision<=? ORDER BY revision`,
+        r.commitmentId,personaId,r.revision);
+    if (chain.length!==r.revision || chain.some((v,i)=>v.revision!==i+1 || !returned(v.receipt,v.turnId,v.revision))) return null;
+    const factTick=rows('PRAGMA table_info(facts)').some(c=>c.name==='occurredAt')?get('SELECT occurredAt FROM facts WHERE eventId=?',intention?r.eventId:r.source)?.occurredAt:null;
+    const goalTick=intention?factTick:(r.occurredAt??factTick);
+    return {body:{category,...body},sources:intention?[r.eventId]:[r.source,...(r.evidenceId?[r.eventId]:[])],...(Number.isSafeInteger(goalTick) && goalTick>=0?{tick:goalTick}:{})};
+  };
   function soulSnapshot(ctx) {
     soul.header(ctx,false);
     const {personaId,soulId,seq}=ctx;
@@ -181,6 +205,9 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
       AND activatedTick IS NULL`,ctx.tick,ctx.soulId,ctx.transferId,ctx.generation);
   }
   function goalHistory(c) {
+    if (personal) return personal.list(c,'goal',{purpose:'context',limit:32}).filter(r=>r.pastWorld).slice(0,16)
+      .map(({body})=>({category:body.category,text:body.text,pastWorld:true,revision:body.revision,statusAtDeparture:body.status,
+        ...(body.action && {action:body.action})}));
     if (!soulFor || c.worldInstanceId!==worldInstanceId || !isResident(db,c.personaId) || c.sessionId || c.route || c.bindingVersion ||
         c.isPublicRoom || ['public','group'].includes(c.scope) || c.room==='public' ||
         (c.subjectId && c.subjectId!==c.personaId)) return [];
@@ -241,7 +268,7 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
     const history=goalHistory(c);
     const earlier=memory.soulRelations?.(c).filter(r=>r.clarifiedByVersion==null) ?? [];
     return {habits,sources,...(history.length && {goalHistory:history}),
-      relations:[...relations(c),...earlier].slice(0,8).map(r=>({dimension:r.dimension,polarity:r.polarity,
+      relations:[...(personal?[]:relations(c)),...earlier].slice(0,8).map(r=>({dimension:r.dimension,polarity:r.polarity,
       text:r.interpretation,uncertain:!!r.uncertain,...(r.pastWorld && {pastWorld:true}),...(r.uncertain && r.priorRef && {priorRef:r.priorRef})})),
       commitments:list(c).map(r=>({action:JSON.parse(r.goal).action,text:r.description,deadline:r.deadline,revision:r.revision,
         status:r.evidenceId?'fulfilled':r.withdrawn?'withdrawn':pending(r)?'open':'expired',
@@ -311,6 +338,14 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
     const withdrawn=a.operation==='withdrawCommitment';
     write('INSERT INTO commitments VALUES(?,?,?,?,?,?,?,?,?,?,?)',commitmentId,revision,c.personaId,scope(c),
       old?.source??t.source,old?.peer??t.peer,old?.goal??JSON.stringify(t.goal),a.text??old.description,a.deadline??old.deadline,+withdrawn,receipt);
+    if (personal) {
+      const peer=old?.peer??t.peer,peerSoul=soul.bound(peer);
+      const independent=!!peerSoul && solo(c.turnId);
+      personal.put(c,{category:'goal',sourceId:commitmentId,independent,session:c.sessionId??'',
+        sources:independent?[old?.source??t.source]:[],proof:digest([receipt,c.turnId]),
+        body:{category:'commitment',revision,text:a.text??old.description,deadline:a.deadline??old.deadline,
+          status:withdrawn?'withdrawn':'open',action:(old?JSON.parse(old.goal):t.goal).action,...(peerSoul && {peerSoul})}});
+    }
     if (!withdrawn) ok.visible.commitmentRef=reference(c,{commitmentId,revision});
     ok.visible.revision=revision;
     return ok;
@@ -336,6 +371,12 @@ export function personalGoals({db,worldInstanceId,clock,person,scopeOf,memory,op
   function fulfill(r,receipt,evidenceId,eventId,at) {
     if (!evidenceId || !eventId || at>=r.deadline) throw Error('INVALID_FULFILLMENT');
     write('INSERT INTO commitment_effects VALUES(?,?,?,?,?)',r.commitmentId,receipt,evidenceId,eventId,at);
+    if (personal) {
+      const c={personaId:r.owner,permissionVersion:person(r.owner).permissionVersion};
+      const old=personal.list(c,'goal').find(g=>g.sourceId===r.commitmentId && !g.pastWorld);
+      if (old) personal.put(c,{category:'goal',memoryId:old.memoryId,expectedRevision:old.revision,
+        body:{...old.body,status:'fulfilled',evidenceId,eventId,occurredAt:at},independent:old.independent,proof:digest([receipt,evidenceId,eventId]),tick:at});
+    }
   }
   function record(c,r,response,effect) {
     if (!r || !['accepted','committed'].includes(response.outcome)) return;

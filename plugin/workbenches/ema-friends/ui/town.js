@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.13';
+const APP_VERSION = '0.6.16';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -256,15 +256,16 @@ function showAccessError(message) {
   $('retry').disabled = false;
   $('access-dialog').showModal();
 }
-async function request(signal, path, body) {
+async function request(signal, path, body, cancel = signal) {
   const response = await fetch(`../api/town/${path}`, {
     method:body ? 'POST' : 'GET', headers:{...(body ? {'content-type':'application/json'} : {}), ...worldHeaders.get(signal)},
     body:body && JSON.stringify(body), cache:'no-store', redirect:'error', credentials:'same-origin',
-    signal:AbortSignal.any([signal, AbortSignal.timeout(path === 'message' || path === 'world/ai-draft' ? 90000 : 20000)]),
+    signal:AbortSignal.any([signal, cancel, AbortSignal.timeout(path === 'message' || path === 'world/ai-draft' ? 90000 : 20000)]),
   });
   signal.throwIfAborted();
+  cancel.throwIfAborted();
   const status = response.status;
-  if (status === 401 || (status === 403 && path !== 'growth-edit' && path !== 'world/ai-draft')) {
+  if (status === 401 || (status === 403 && path !== 'growth' && path !== 'growth-edit' && path !== 'world/ai-draft')) {
     if (worldHeaders.has(signal)) removeRecovery(signal);
     showAccessError(status === 401
       ? '请回到 Penguin 登录，完成后再重试。'
@@ -1769,6 +1770,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
         if (ledger) ledger.version = -1;
       }
       apply(data);
+      return true;
     } catch (e) {
       if (signal.aborted || revision !== epoch) return;
       offline = true; clearGrowth();
@@ -4603,7 +4605,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   }
   for (const category of categories) category.onclick = () => {
     const next = category.getAttribute('aria-controls').slice(0,-6);
-    if (next === 'growth' && !growth?.mode) {
+    if (next === 'growth') {
       const clickNow = Date.now();
       growthEasterClicks = (clickNow - growthEasterLastClick <= 1500) ? growthEasterClicks + 1 : 1;
       growthEasterLastClick = clickNow;
@@ -4813,7 +4815,6 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       }
       return;
     }
-    if (growth?.mode) { text('growth-edit-banner',''); show('growth-edit-banner',false); return; }
     text('growth-edit-banner', `测试编辑模式已开启 · 剩余 ${formatGrowthCountdown(remaining)}，到期后自动关闭并恢复只读`);
     show('growth-edit-banner', true);
   }
@@ -4840,10 +4841,8 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     text('growth-edit-banner', '');
     show('growth-edit-banner', false);
     if (modal && ['growth-item-edit', 'growth-easter-egg'].includes(modal.id)) closeSheet();
-    if (!growth?.mode) {
-      clearGrowth();
-      if (activePanel('growth')) renderGrowth();
-    }
+    clearGrowth();
+    if (activePanel('growth')) renderGrowth();
     controls();
     if (wasActive) toast('5 分钟记忆编辑模式已结束，已恢复只读原样');
   }
@@ -4870,7 +4869,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     }
   }
   for (const [id,title] of Object.entries({profile:'档案',memory:'共同记忆',plans:'待办与约定',diary:'日记',memos:'备忘',growth:'成长',relations:'关系'})) {
-    const tab = button(title, () => { growthTab = id; renderGrowth(localGrowthTab() ? '' : growth?.mode); });
+    const tab = button(title, () => { growthTab = id; renderGrowth(); });
     tab.dataset.tab = id;
     $('growth-tabs').append(tab);
   }
@@ -4878,6 +4877,10 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     self_alias:'自我称呼', owner_alias:'主人称呼', preference:'偏好', trait:'性格', growth_trait:'成长',
     habit:'习惯', boundary:'底线', wish:'念头', relationship_note:'人际印象', relation_fact:'关系认知',
     fact:'见闻事实',
+  };
+  const growthKinds = {
+    ...cognitionKindLabels, identity:'角色档案', exchange:'共同交流', moment:'动态', passage:'穿越经历',
+    summary:'阶段摘要', relation:'关系', goal:'目标', plans:'待办与约定', diary:'日记', memos:'备忘',
   };
   const growthProgressOptions = [
     ['todo', '待办'],
@@ -4899,7 +4902,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     return node('label', '', labelText, control);
   }
   function openGrowthEditModal(target) {
-    if (growth?.mode || !isGrowthEditActive() || !target || !current()) return;
+    if (!isGrowthEditActive() || !target || !current()) return;
     openSheet('growth-item-edit', '修改记忆内容', { owner: selected, editTarget: target });
     text('growth-edit-kind-hint', growthEditKindHints[target.kind] || '修改记忆内容。');
     const fields = [];
@@ -5033,7 +5036,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   });
   click('cancel-growth-edit', closeSheet);
   submit('growth-item-edit', () => {
-    if (growth?.mode || !modal || modal.id !== 'growth-item-edit') return;
+    if (!modal || modal.id !== 'growth-item-edit') return;
     if (!isGrowthEditActive()) { expireGrowthEdit(); return; }
     const target = modal.editTarget;
     if (!target || !modal.owner) return;
@@ -5097,7 +5100,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       show('growth-cognitions', false);
       return;
     }
-    const editableMode = !growth?.mode && isGrowthEditActive();
+    const editableMode = isGrowthEditActive();
     const buildCard = (item, fallbackKind) => {
       const kindText = cognitionKindLabels[item?.kind] || fallbackKind;
       const visText = item?.visibility === 'public' ? '公开' : '个人';
@@ -5142,132 +5145,150 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     $('growth-cognitions').replaceChildren(...sections);
     show('growth-cognitions', true);
   }
-  const localGrowthTab = () => ['plans','diary','memos'].includes(growthTab);
-  function drawGrowthScope(page) {
-    const {origins,index,mode} = page;
-    const origin = origins[index];
-    if (!origin) return;
-    const labels = origins.map((o,i) => origins.some((other,j) => i !== j && other.name === o.name)
-      ? `${o.name}（来源 ${i+1}）` : o.name);
-    const picker = node('select');
-    picker.id = 'growth-origin';
-    picker.setAttribute('aria-label','来源世界');
-    picker.append(...labels.map((label,i) => new Option(`来源世界 · ${label}`,String(i))));
-    picker.selectedIndex = index;
-    picker.onchange = () => {
-      if (growth !== page) return;
-      const i = picker.selectedIndex;
-      renderGrowth(mode === 'archive' && !origins[i].available ? 'carried' : mode,i);
-    };
-    const modes = node('div','growth-modes');
-    const names = {'':'当前世界',carried:'随身记录',archive:'原世界档案'};
-    for (const [key,title] of Object.entries(names)) {
-      const control = button(title,() => {
-        if (growth !== page) return;
-        if (key && localGrowthTab()) growthTab = 'profile';
-        renderGrowth(key,index);
-      },'outline');
-      control.dataset.mode = key;
-      control.setAttribute('aria-pressed',key === mode);
-      control.disabled = key === 'archive' && !origin.available;
-      modes.append(control);
-    }
-    const scope = node('strong','',mode ? `${names[mode]} · ${labels[index]} · 只读` : '当前世界');
-    const hint = !origin.available ? '原世界可能已暂停或封存，档案暂不可用。仍可查看获准独立保留的随身记录。'
-      : mode === 'archive' ? '仅回查当地档案。共同记录包含当地共同交流和公开动态，查阅不会把内容带到当前世界。'
-      : '缺少跨界授权的稳定认知、共同记录和睡眠摘要，可在原世界档案中查看，无需送朋友回去。';
-    $('growth-scope').replaceChildren(modes,...(origins.length > 1 ? [picker] : []),scope,
-      node('small','',(!mode && origins.length === 1 ? `来源世界 · ${labels[index]}。` : '') + hint),
-      ...(mode ? [node('small','','待办与约定、日记和备忘始终在当前世界查看。')] : []));
-    show('growth-scope',true);
+  function growthPosition() {
+    const list = $('growth-items'), scroll = list.closest('main');
+    const bounds = scroll.getBoundingClientRect();
+    const row = [...list.children].find(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.bottom > bounds.top && rect.top < bounds.bottom;
+    });
+    if (!row?.dataset.ref) return;
+    return {ref:row.dataset.ref, neighbor:(row.nextElementSibling || row.previousElementSibling)?.dataset.ref,
+      top:row.getBoundingClientRect().top};
+  }
+  function restoreGrowth(pos) {
+    if (!pos) return;
+    const row = [...$('growth-items').children].find(el => el.dataset.ref === pos.ref);
+    if (row) row.closest('main').scrollTop += row.getBoundingClientRect().top - pos.top;
   }
   function clearGrowth() {
-    if (!growth) return;
+    if (modal?.id === 'growth-item-edit') closeSheet();
+    growth?.controller.abort();
     growth = undefined;
-    $('growth-scope').replaceChildren(); show('growth-scope',false);
-    renderGroupedCognitions(null);
-    $('growth-items').replaceChildren(); text('growth-status',''); show('more-growth',false);
+    renderGroupedCognitions();
+    $('growth-items').replaceChildren();
+    text('growth-status',offline ? '连接中断，暂时无法确认查看权限。请刷新重试。' : '');
+    for (const id of ['more-growth','prev-growth','new-growth']) show(id,false);
   }
-  function renderGrowth(mode = growth?.mode || '',index = growth?.index ?? 0,refresh = false) {
+  function growthControls(page) {
+    show('more-growth',!!page.next);
+    show('prev-growth',!!page.prev);
+    show('new-growth',!!page.snapshot && page.snapshot !== page.version);
+    for (const id of ['more-growth','prev-growth','new-growth']) $(id).disabled = page.busy;
+  }
+  function renderGrowth(refresh = false) {
     if (!activePanel('growth') || offline || signal.aborted) { clearGrowth(); return; }
-    const version = state.growthVersion ?? state.version;
-    const same = growth?.id === selected && growth.version === version;
-    if (!same) { mode = ''; index = 0; }
-    if (!refresh && same && growth.tab === growthTab && growth.mode === mode && growth.index === index) return;
-    const origins = same ? growth.origins : [];
-    if (mode) { growthEasterClicks = 0; growthEasterLastClick = 0; }
-    clearGrowth();
-    growth = {id:selected,tab:growthTab,version,next:0,mode,index,origins};
-    for (const b of $('growth-tabs').children) {
-      b.setAttribute('aria-pressed',b.dataset.tab === growthTab);
-      if (b.dataset.tab === 'memory') b.textContent = mode === 'carried' ? '穿越里程碑' : mode ? '共同记录' : '共同记忆';
+    const info = current()?.growth;
+    const legacy = !Object.hasOwn(current(),'growth') && !worldHeaders.get(signal)?.['x-ema-world'];
+    const version = legacy ? state.growthVersion ?? state.version : info?.views?.[growthTab];
+    const authority = legacy ? version : info?.authority;
+    if (!legacy && (!authority || !version)) {
+      clearGrowth(); text('growth-status','暂时无法确认查看权限，请刷新重试。'); return;
     }
+    if (growth?.id === selected && growth.authority === authority && growth.tab === growthTab && growth.legacy === legacy) {
+      if (!refresh) {
+        if (growth.version === version) return;
+        const pos = growthPosition();
+        growth.version = version;
+        growthControls(growth); restoreGrowth(pos); return;
+      }
+    }
+    clearGrowth();
+    growth = {id:selected,tab:growthTab,version,authority,legacy,next:0,controller:new AbortController()};
+    for (const b of $('growth-tabs').children) b.setAttribute('aria-pressed',b.dataset.tab === growthTab);
     if (isGrowthEditActive()) syncGrowthEditBanner();
-    drawGrowthScope(growth);
     loadGrowth();
   }
-  async function loadGrowth() {
+  async function loadGrowth(direction = 'first', pos, notice = '') {
     const page = growth;
-    if (!page || page.failed || page.busy) return;
-    const {id,tab,version,next:before} = page;
-    page.busy = true;
-    show('more-growth',false); text('growth-status','正在读取记录…');
+    if (!page || page.busy || signal.aborted) return;
+    const {id,tab,version,legacy} = page;
+    const cursor = page[direction] || null;
+    page.busy = true; growthControls(page); text('growth-status','正在读取记录…');
     try {
-      const args = {id,tab,before,version};
-      const data = page.mode ? await api('world/growth',{...args,ref:page.origins[page.index].ref,mode:page.mode})
-        : await api('growth',args);
+      const args = legacy ? {id,tab,before:page.next,version} : {schemaVersion:2,id,tab,cursor,...(pos && {anchorRef:pos.ref})};
+      const data = await request(signal,'growth',args,page.controller.signal);
       if (signal.aborted || growth !== page) return;
-      const validNext = page.mode ? typeof data.next === 'string' && data.next.length === 36
-        : Number.isSafeInteger(data.next) && data.next > 0;
-      if (!Array.isArray(data.items) || (data.more && (!validNext || data.next === before))) throw Error('growth');
-      if (!page.mode && !before) {
-        const ref = page.origins[page.index]?.ref;
-        page.origins = data.origins ?? [];
-        page.index = Math.max(0,page.origins.findIndex(o => o.ref === ref));
-        $('growth-scope').replaceChildren(); show('growth-scope',false);
-        drawGrowthScope(page);
-      }
-      if (tab === 'profile' && (!before || page.mode) && data.groupedCognitions) {
-        page.groups ??= Object.create(null);
-        for (const [kind,rows] of Object.entries(data.groupedCognitions)) {
-          if (Array.isArray(rows)) (page.groups[kind] ??= []).push(...rows);
+      if (!Array.isArray(data.items)) throw Error('growth');
+      if (legacy) {
+        if (data.more && (!Number.isSafeInteger(data.next) || data.next <= 0 || data.next === page.next)) throw Error('growth');
+        if (!page.next && tab === 'profile' && data.groupedCognitions) {
+          page.hasGrouped = true; renderGroupedCognitions(data.groupedCognitions);
         }
-        page.hasGrouped = true;
-        renderGroupedCognitions(page.groups);
+      } else {
+        const token = value => typeof value === 'string' && value.length > 0;
+        if (!token(data.viewVersion) || data.items.some(item => !token(item.anchorRef)) || data.items.length > 20 ||
+            data.state !== (data.items.length ? 'ready' : 'empty') ||
+            [data.prevCursor,data.nextCursor].some(c => c !== null && (!token(c) || c === cursor))) throw Error('growth');
+        if (cursor && data.viewVersion !== page.snapshot) throw Object.assign(Error(),{code:'STALE_VERSION'});
+        if (!cursor && page.version === version) page.version = data.viewVersion;
+        page.snapshot = data.viewVersion;
       }
-      const p = current();
-      const items = tab === 'profile' && page.hasGrouped
-        ? data.items.filter(item => item.source !== '跨场景稳定认知 · 只读')
-        : data.items;
-      const editableMode = !page.mode && isGrowthEditActive();
-      const entries = items.map(item => {
+      const list = $('growth-items');
+      const keep = pos || (cursor && growthPosition());
+      const seen = new Set(cursor ? [...list.children].map(el => el.dataset.ref) : []);
+      const entries = [];
+      for (const item of data.items) {
+        if (legacy && page.hasGrouped && item.source === '跨场景稳定认知 · 只读') continue;
+        if (!legacy && seen.has(item.anchorRef)) continue;
+        seen.add(item.anchorRef);
+        const time = item.precision === 'segment' ? '具体时间不详' : Number.isFinite(item.at) ? stamp(item.at) : '时间不详';
+        const kind = Object.hasOwn(growthKinds,item.category) ? growthKinds[item.category] : '';
+        const status = growthProgressOptions.find(([key]) => key === item.status)?.[1] || item.status;
         const entry = node('article','record',node('strong','',item.title),node('p','',item.text),
-          node('small','',[ `来源 · ${item.source || '未注明'}`,item.at && stamp(item.at),item.status].filter(Boolean).join(' · ')));
-        const actions = [];
-        if (!page.mode && item.room && (p.session === item.room || p.sessions.some(s => s.id === item.room))) {
+          node('small','',[kind !== item.title && kind,`来源 · ${item.source || '未注明'}`,time,status].filter(Boolean).join(' · ')));
+        if (!legacy) entry.dataset.ref = item.anchorRef;
+        const actions = [], p = current();
+        if (legacy && item.room && (p.session === item.room || p.sessions.some(s => s.id === item.room))) {
           actions.push(button('查看原会话', () => openHistory(item.room),'outline'));
         }
-        if (editableMode && item.editable !== false && item.editTarget) {
+        if (isGrowthEditActive() && (legacy ? item.editable !== false : item.editable) && item.editTarget) {
           actions.push(button('修改', () => openGrowthEditModal(item.editTarget), 'outline growth-edit-btn'));
         }
-        if (actions.length) entry.append(node('div', 'inline record-actions', ...actions));
-        return entry;
-      });
-      $('growth-items').append(...entries);
-      page.next = data.next;
-      text('growth-status',$('growth-items').childElementCount || page.hasGrouped ? '' : '这一栏还没有可见记录。');
-      show('more-growth',data.more);
-    } catch (e) {
-      if (!signal.aborted && growth === page) {
-        clearGrowth();
-        growth = {id,tab,version,mode:'',index:0,origins:[],failed:true};
-        $('growth-tabs').querySelector('[data-tab=memory]').textContent = '共同记忆';
-        text('growth-status',`读取失败。${failure(e)} 请刷新重试。`);
+        if (actions.length) entry.append(node('div','inline record-actions',...actions));
+        entries.push(entry);
       }
-    } finally { page.busy = false; }
+      if (!cursor) list.replaceChildren();
+      if (direction === 'prev') list.prepend(...entries);
+      else list.append(...entries);
+      if (direction !== 'prev') page.next = legacy ? data.more && data.next : data.nextCursor;
+      if (direction !== 'next') page.prev = data.prevCursor;
+      page.busy = false; growthControls(page);
+      text('growth-status',list.childElementCount || page.hasGrouped ? notice : '这一栏还没有可见记录。');
+      restoreGrowth(keep);
+    } catch (e) {
+      if (signal.aborted || growth !== page) return;
+      page.busy = false;
+      if (!legacy && cursor && e.code === 'STALE_VERSION') {
+        const anchor = growthPosition();
+        $('growth-items').replaceChildren(); page.next = page.prev = page.snapshot = null;
+        // A stale cursor can also mean a new residence or revoked permission.
+        // Recheck the selected resident before sending any previously seen reference.
+        page.busy = true; growthControls(page);
+        const confirmed = await refresh();
+        if (growth !== page || signal.aborted) return;
+        page.busy = false;
+        return loadGrowth('first',confirmed && anchor,confirmed && anchor ? '' : '记录已更新，已回到最新。');
+      }
+      if (pos && e.code === 'ANCHOR_GONE') {
+        return pos.neighbor ? loadGrowth('first',{ref:pos.neighbor,top:pos.top}) : loadGrowth('first',undefined,'原记录已失效，已回到最新。');
+      }
+      if (!legacy && (!e.status || [401,403,409].includes(e.status))) {
+        clearGrowth();
+        // Keep a failed scope inert until explicit retry or a new authority.
+        page.next = page.prev = page.snapshot = null;
+        growth = page;
+        text('growth-status',e.code === 'CLIENT_UPDATE_REQUIRED' ? '请更新工坊并重新打开。' : '记录暂不可读，请刷新重试。');
+      } else {
+        growthControls(page); text('growth-status',`读取失败。${failure(e)} 请刷新重试。`);
+      }
+    }
   }
-  click('refresh-growth', () => renderGrowth(undefined,undefined,true));
-  click('more-growth',loadGrowth);
+  click('refresh-growth', () => offline || !growth ? refresh() : renderGrowth(true));
+  click('new-growth', () => renderGrowth(true));
+  click('prev-growth', () => loadGrowth('prev'));
+  click('more-growth', () => loadGrowth('next'));
+
 
   // Channel secrets live only in the active editor, never in a saved draft or confirmation.
   let channelScope, login;

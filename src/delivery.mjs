@@ -251,7 +251,7 @@ export function reviewMaintenance(db,world,id,seq,transferId) {
 }
 
 // World and personal storage share a consistency domain, not an authority.
-export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
+export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,personal}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS facts(seq INTEGER PRIMARY KEY AUTOINCREMENT,eventId TEXT UNIQUE NOT NULL,
       receiptId TEXT NOT NULL,kind TEXT NOT NULL,occurredAt INTEGER NOT NULL,turnId TEXT NOT NULL,
@@ -277,6 +277,8 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       PRIMARY KEY(eventId,consumerId,recipientRef,purpose),
       FOREIGN KEY(eventId,consumerId,recipientRef,purpose) REFERENCES outbox) STRICT;
     CREATE TABLE IF NOT EXISTS delivery_filter(commitRef TEXT PRIMARY KEY REFERENCES inbox(commitRef),reason TEXT NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS delivery_review_ack(transferId TEXT PRIMARY KEY,personaId TEXT NOT NULL,cutoff INTEGER NOT NULL,
+      review TEXT NOT NULL,receipts TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS delivery_continuity(streamId TEXT PRIMARY KEY,throughSeq INTEGER NOT NULL,
       eventId TEXT UNIQUE NOT NULL REFERENCES facts(eventId),skipped INTEGER NOT NULL CHECK(skipped>0 AND skipped<throughSeq),
       proof TEXT NOT NULL) STRICT`);
@@ -317,6 +319,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       const p = person(v.recipientRef);
       if (!p?.enabled || !['memory','view'].includes(v.purpose)) throw Error('INVALID_AUDIENCE');
       const visible = frozenView(v.visible);
+      personal?.freeze(e.eventId,v.recipientRef,v.purpose);
       if(db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
         VALUES(?,'personal',?,?,?,?)`).run(e.eventId,v.recipientRef,v.purpose,p.permissionVersion,visible).changes!==1) throw Error('MISSING_DELIVERY');
     }
@@ -440,13 +443,14 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       if (filtered) db.prepare('INSERT INTO delivery_filter VALUES(?,?)').run(commitRef,!p?.enabled?'DISABLED':'STALE_PERMISSION');
       if (!filtered && d.purpose === 'memory') db.prepare('INSERT INTO experiences VALUES(?,?,?,?,?)')
         .run(commitRef,d.recipientRef,p.permissionVersion,row.kind,row.payload);
+      const delivery=personal?.delivery({...row,commitRef},filtered);
       if (!filtered && d.purpose==='memory' && ingest) {
         ingest({...(binding.sessionId && binding),personaId:d.recipientRef,permissionVersion:p.permissionVersion,eventId:d.eventId,
-          commitRef,source:row.kind,occurredAt:row.occurredAt,description:JSON.parse(row.payload)});
+          commitRef,source:row.kind,occurredAt:row.occurredAt,description:JSON.parse(row.payload),...(delivery && {delivery})});
       }
       return {...ack,commitRef};
   }
-  const confirm=d=>tx(()=>confirmInTransaction(d));
+  const confirm=d=>tx(()=>!personal || d.consumerId!=='personal' || personal.acknowledged(d)?confirmInTransaction(d):false);
   function confirmInTransaction(d) {
       if (!validLease(lease(d),d)) return false;
       const ok=!!db.prepare(`UPDATE outbox SET state='confirmed' WHERE ${where} AND state<>'NEEDS_ATTENTION' AND deliveryVersion=?
@@ -515,6 +519,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
     db.prepare("INSERT INTO fact_scope VALUES(?,'',0)").run(eventId);
     for (const {recipientRef,visible} of views) {
       const p=person(recipientRef);
+      if (p?.enabled) personal?.freeze(eventId,recipientRef,'memory');
       if (p?.enabled) db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
         VALUES(?,'personal',?,'memory',?,?)`).run(eventId,recipientRef,p.permissionVersion,JSON.stringify(visible));
     }
@@ -536,7 +541,10 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       return true;
     } catch {return false;}
   }
+  const pendingReview=(id,seq,transferId)=>personal && db.prepare('SELECT * FROM delivery_review_ack WHERE transferId=? AND personaId=? AND cutoff=?').get(transferId,id,seq);
   function review(id,seq,transferId) {
+    const known=pendingReview(id,seq,transferId);
+    if (known) return JSON.parse(known.review);
     return sourcePlan(db,worldInstanceId,id,seq,transferId,scopeOf)?.review;
   }
   function cutoff(id,seq,transferId,proof) {
@@ -544,11 +552,17 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
       LEFT JOIN inbox i USING(eventId,consumerId,recipientRef,purpose)
       WHERE o.consumerId='personal' AND o.recipientRef=? AND f.seq<=?
         AND (o.state!='confirmed' OR i.commitRef IS NULL OR i.cursor!=f.seq) LIMIT 1`);
+    const saved=pendingReview(id,seq,transferId);
+    if (saved && proof===undefined) return false;
     if (proof!==undefined) {
       // Recheck inside the sole writer transaction. Bump the delivery fence,
       // keep the old attempt count, and roll back the full page on any failure.
-      let validated=false;
+      let validated=false;const pending=[];
       try {tx(()=>{
+        if (saved) {
+          if (JSON.parse(saved.review).proof!==proof) throw Error('STALE_VERSION');
+          pending.push(...JSON.parse(saved.receipts));validated=true;return;
+        }
         const plan=sourcePlan(db,worldInstanceId,id,seq,transferId,scopeOf);
         if (!plan || plan.review.proof!==proof || !ingest || !scopeOf) throw Error('NEEDS_ATTENTION');
         validated=true;
@@ -558,7 +572,9 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
             .run(...key(d),d.state,d.deliveryVersion,d.attempts);
           if (changed.changes!==1) throw Error('STALE_VERSION');
           const ack=consumeInTransaction({...d,deliveryVersion:d.deliveryVersion+1},true);
-          if (!ack || !confirmInTransaction(ack)) throw Error('NEEDS_ATTENTION');
+          if (!ack) throw Error('NEEDS_ATTENTION');
+          if (personal) pending.push(ack);
+          else if (!confirmInTransaction(ack)) throw Error('NEEDS_ATTENTION');
           if (d.kind!=='perception.local') {
             const n=db.prepare('SELECT count(*) n FROM facts WHERE streamId=? AND streamSeq<=?').get(d.streamId,d.streamSeq).n;
             if (n>=d.streamSeq) throw Error('NEEDS_ATTENTION');
@@ -567,8 +583,15 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf}) {
               WHERE throughSeq<excluded.throughSeq`).run(d.streamId,d.streamSeq,d.eventId,d.streamSeq-n,proof);
           }
         }
-      });} catch (error) {
-        // Only an unchanged, fully rolled-back page can be offered again.
+        if (pending.length) db.prepare('INSERT INTO delivery_review_ack VALUES(?,?,?,?,?)')
+          .run(transferId,id,seq,JSON.stringify(plan.review),JSON.stringify(pending));
+      });
+      if (pending.length) tx(()=>{
+        for (const ack of pending) if (!personal.acknowledged(ack) || !confirmInTransaction(ack)) throw Error('NEEDS_ATTENTION');
+        db.prepare('DELETE FROM delivery_review_ack WHERE transferId=?').run(transferId);
+      });
+      } catch (error) {
+        // A stored page retries only its exact receipts, never its effects.
         if (validated && !db.isTransaction && review(id,seq,transferId)?.proof===proof) throw Error('PENDING_DELIVERY');
         throw error;
       }

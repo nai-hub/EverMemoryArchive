@@ -166,20 +166,21 @@ test('R16-06 · native order, personal reflection, return, retrieve deposit and 
   actions.push(...['owner','self'].map(audience=>()=>tool('notebook',{operation:'create',kind:'diary',audience,
     title:'颜色',text:audience==='owner'?'分享的纸鹤':'不公开的纸鹤'})));
   await f.pulse(1801);
-  assert.ok(one(b,"SELECT 1 FROM persona_cognitions WHERE value='喜欢海蓝色纸鹤'"),JSON.stringify(events.at(-1)));
+  assert.ok(one(null,"SELECT 1 FROM memory_revisions WHERE status='active' AND json_extract(body,'$.value')='喜欢海蓝色纸鹤'"),JSON.stringify(events.at(-1)));
   assert.ok(otherCalls>0);
   const midway=await req('app/budget');
   assert.equal((await req('world/transfer',a,await f.command(a,'alice'))).stage,'DONE');
   assert.deepEqual(await req('app/budget'),midway);assert.deepEqual(body(a),body(b));
-  assert.ok(one(a,"SELECT 1 FROM cognition_soul WHERE category='cognition' AND body LIKE '%海蓝色纸鹤%'"));
-  assert.ok(one(a,"SELECT 1 FROM cognition_soul WHERE category='history' AND json_extract(body,'$.source')='resident.arrived'"));
-  const diary=await req('growth',a,{id:'alice',tab:'diary',before:0,version:(await state(a)).growthVersion});
-  const query={id:'alice',tab:'profile',before:0,version:(await state(a)).growthVersion,ref:diary.origins[0].ref,mode:'carried'};
-  const past=await req('world/growth',a,query);
-  assert.equal(past.groupedCognitions.preferences[0].value,'喜欢海蓝色纸鹤');
+  assert.equal(one(a,"SELECT count(*) n FROM cognition_soul").n,0);
+  assert.equal(one(null,"SELECT count(*) n FROM memory_revisions WHERE status='active' AND json_extract(body,'$.value')='喜欢海蓝色纸鹤'").n,1);
+  assert.ok(one(null,"SELECT 1 FROM memory_revisions WHERE json_extract(body,'$.source')='resident.arrived'"));
+  const diary=await req('growth',a,{id:'alice',tab:'diary',cursor:null,schemaVersion:2});
+  const past=await req('growth',a,{id:'alice',tab:'profile',cursor:null,schemaVersion:2});
+  assert.match(JSON.stringify(past.items),/喜欢海蓝色纸鹤/);
   assert.doesNotMatch(JSON.stringify(past),/不公开的纸鹤|离线样本私信|editTarget|sourceEventId|cognitionId/);
   assert.match(JSON.stringify(diary),/分享的纸鹤/);assert.doesNotMatch(JSON.stringify(diary),/不公开的纸鹤/);
-  assert.equal(one(a,'SELECT count(*) n FROM town_soul_notes').n,2);
+  assert.equal(one(a,'SELECT count(*) n FROM town_soul_notes').n,0);
+  assert.equal(one(null,"SELECT count(*) n FROM memory_entries WHERE category='note'").n,2);
   assert.equal(order().startReceiptId,job.startReceiptId);
   const [,retrieved,,collected]=await act(observe,i=>tool('take',{itemRef:result(i).items.find(x=>x.name==='备用芯片').itemRef}),
     observe,i=>tool('use',use(result(i),'collect')));

@@ -17,6 +17,8 @@ const browser = await chromium.launch({
 });
 try {
   for (const width of [1366,390]) {
+    if (process.env.EMA_M5_ONLY!=='1' && process.env.EMA_M2_ONLY!=='1') await personalTimeline(width);
+    if (process.env.EMA_M6_ONLY==='1') { await growthEditEasterEgg(width); continue; }
     await creatorFlow(width);
     if (process.env.EMA_M5_ONLY==='1') continue;
     await worldLibraryFlow(width);
@@ -632,7 +634,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.6\.13(?!\.\d)/);
+    assert.match(sync, /版本 0\.6\.16(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {
@@ -2272,6 +2274,9 @@ async function exercise(page,{origin},width) {
       plantStage = stageCode;
       await refresh();
       for (const selector of [terraceEntity, page.locator('#detail')]) {
+        // A five-second poll may have rendered the previous stage while the
+        // refresh request was still in flight. Wait for this exact projection.
+        await selector.filter({hasText:`已浇水 · ${stageText} · 水量 2 份`}).waitFor({state:'visible'});
         assert.match(await selector.textContent(), new RegExp(`薄荷盆栽.*已浇水 · ${stageText} · 水量 2 份`));
       }
     }
@@ -2334,6 +2339,19 @@ async function exercise(page,{origin},width) {
     console.log(`14-M3-A dark public place visibility verified at ${width}px`);
   }
   // Exercise the sensitive flows against in-memory projections only. No platform request leaves the page.
+  const personalState = async route => {
+    const real = await route.fetch(), data = await real.json();
+    for (const p of data.people) p.growth = {authority:`owner-${p.id}`,views:Object.fromEntries(
+      ['profile','memory','plans','diary','memos','growth','relations'].map(tab=>[tab,`view-${tab}`]))};
+    await route.fulfill({response:real,json:data});
+  };
+  const projectionPage = (route,items,nextCursor=null) => {
+    const {schemaVersion,tab,cursor} = route.request().postDataJSON();
+    assert.equal(schemaVersion,2);
+    return route.fulfill({json:{items:items.map(({title,text,source,at,status},i)=>({title,text,source,at,status,
+      category:tab,precision:at==null?'unknown':'exact',anchorRef:`${tab}-${cursor}-${i}`})),
+      prevCursor:cursor?'prev':null,nextCursor,viewVersion:`view-${tab}`,state:items.length?'ready':'empty'}});
+  };
   async function verifyPanels() {
     assert.equal(await page.locator('#categories button').count(),7);
     assert.equal(await page.locator('#role-list .avatar').count(),2);
@@ -2343,34 +2361,36 @@ async function exercise(page,{origin},width) {
     const fixture = await stateResponse.json();
     const owner = fixture.people[0];
     const beforeRead = writes().length;
+    await page.route(stateRoute,personalState); await refresh();
     let release;
     const delayed = new Promise(resolve => { release = resolve; });
     await page.route(base+'growth',async route => {
-      const {id,tab,before} = route.request().postDataJSON();
+      const {id,tab,cursor} = route.request().postDataJSON();
       if (tab === 'diary' && id === owner.id) await delayed;
-      const items = tab === 'plans' ? [] : [{at,title:id+' · '+tab,text:before ? '上一页' : '<b>合成记录</b>',source:'合成来源',status:'已记录',room:owner.session}];
-      await route.fulfill({json:{items,more:!before && tab === 'memory',next:before ? 0 : 12}});
+      const items = tab === 'plans' ? [] : [{at,title:id+' · '+tab,text:cursor ? '上一页' : '<b>合成记录</b>',source:'合成来源',status:'已记录'}];
+      await projectionPage(route,items,!cursor && tab === 'memory' ? 'older' : null);
     });
     await tab('chat'); await openThreadOnMobile(); if (width === 390) { await click('#thread-more'); await click('#info-growth'); } else await click('#open-growth');
     await page.waitForSelector('#growth-items .record');
-    assert.deepEqual(bodies('growth').at(-1),{id:'lin_01',tab:'profile',before:0,version:fixture.growthVersion});
+    assert.deepEqual(bodies('growth').at(-1),{id:'lin_01',tab:'profile',schemaVersion:2,cursor:null});
     await click('[data-tab=memory]'); await click('#more-growth');
     await page.waitForSelector('#growth-items .record:has-text("上一页")');
-    assert.equal(bodies('growth').at(-1).before,12);
+    assert.equal(bodies('growth').at(-1).cursor,'older');
     assert.equal(await page.locator('#growth-items b').count(),0);
     assert.match(await page.textContent('#growth-items'),/合成来源/);
     await screenshot('growth');
-    await click('#growth-items button'); await page.waitForSelector('#archive:visible'); await click('#close');
+    assert.equal(await page.locator('#growth-items button').count(),0);
     await click('[data-tab=plans]'); await page.waitForSelector('#growth-status:has-text("没有可见记录")');
     await Promise.all([page.waitForRequest(base+'growth'),click('[data-tab=diary]')]);
     await click('#role-list button:nth-child(2)'); await page.waitForSelector('#growth-items :text-is("yu_02 · diary")');
-    const late = response('growth'); release(); await (await late).finished();
+    release(); await refresh();
     assert.doesNotMatch(await page.textContent('#growth-items'),/lin_01/);
     await click('#refresh-growth'); await page.waitForSelector('#growth-items :text-is("yu_02 · diary")');
     assert.doesNotMatch(await page.textContent('#growth-items'),/lin_01/);
     await category('channels');
     assert.equal(await page.locator('#growth-items .record').count(),0);
     await page.unroute(base+'growth');
+    await page.unroute(stateRoute,personalState); await refresh();
     await selectPerson('lin_01');
 
     const syntheticCode = 'fixture-1234';
@@ -2519,7 +2539,7 @@ async function exercise(page,{origin},width) {
   // M3 growth panel read-only verification: persona_cognitions & cognition_summaries.
   {
     const beforeGrowthReads = writes().length;
-    let includeGrouped = true;
+    await page.route(stateRoute,personalState); await refresh();
     await page.route(base+'growth', async route => {
       const {tab} = route.request().postDataJSON();
       const map = {
@@ -2530,53 +2550,27 @@ async function exercise(page,{origin},width) {
         relations: [{at, title:'本人关系认知', text:'主人：小舟', source:'跨场景关系认知 · 只读', status:null, room:null}],
         growth: [{at, title:'入睡记忆整理摘要', text:'今天约定了海边散步。\n标签：散步、海边', source:'入睡阶段摘要 · 只读', status:null, room:null}],
       };
-      const groupedCognitions = tab === 'profile' && includeGrouped ? {
-        aliases: [{kind:'self_alias', subject:'self', value:'莉莉<b>XSS</b>', salience:0.95, visibility:'personal', updatedAt:at*1000}],
-        preferences: [{kind:'preference', subject:'茶饮', value:'喜欢热乌龙', salience:0.85, visibility:'public', updatedAt:at*1000}],
-        traits: [{kind:'trait', subject:'性格', value:'温柔细腻', salience:0.8, visibility:'public', updatedAt:at*1000}],
-        boundaries: [{kind:'boundary', subject:'作息', value:'深夜不喝咖啡', salience:0.75, visibility:'personal', updatedAt:at*1000}],
-        wishes: [{kind:'wish', subject:'灯塔', value:'傍晚去看夕阳', salience:0.9, visibility:'personal', updatedAt:at*1000}],
-        relationships: [{kind:'relationship_note', subject:'yu_02', value:'聊得很投机', salience:0.82, visibility:'public', updatedAt:at*1000}],
-        facts: [{kind:'fact', subject:'潮池', value:'退潮时能捡到扇贝壳', salience:0.7, visibility:'public', updatedAt:at*1000}],
-      } : undefined;
-      await route.fulfill({json:{items:map[tab] || [], more:false, next:0, ...(groupedCognitions && {groupedCognitions})}});
+      await projectionPage(route,map[tab] || []);
     });
     await category('growth');
     await click('[data-tab=profile]');
-    await page.waitForSelector('#growth-items .record:has-text("小镇角色档案")');
-    await page.waitForSelector('#growth-cognitions details.cog-group');
-    assert.equal(await page.locator('#growth-cognitions details.cog-group').count(), 6);
-    const cogText = await page.textContent('#growth-cognitions');
-    for (const heading of ['称呼约定','喜好习惯','性格成长','人际印象','见闻事实','公开生活摘要']) assert.ok(cogText.includes(heading), heading);
-    assert.ok(cogText.includes('莉莉<b>XSS</b>'));
-    assert.match(cogText, /喜欢热乌龙.*温柔细腻.*深夜不喝咖啡.*傍晚去看夕阳.*聊得很投机.*退潮时能捡到扇贝壳/s);
-    assert.match(cogText, /底线.*念头/s);
-    assert.equal(await page.locator('#growth-cognitions b').count(), 0);
-    const dedupedItemsText = await page.textContent('#growth-items');
-    assert.match(dedupedItemsText, /小镇角色档案.*海边小镇的守灯人.*小镇角色设定/s);
-    assert.doesNotMatch(dedupedItemsText, /本人稳定认知 · 自我称呼|跨场景稳定认知 · 只读/);
-    assert.equal(await page.locator('#growth-items b').count(), 0);
-    // Fallback compatibility when groupedCognitions is omitted.
-    includeGrouped = false;
-    await click('#refresh-growth');
     await page.waitForSelector('#growth-items .record:has-text("本人稳定认知")');
-    assert.equal(await page.isVisible('#growth-cognitions'), false);
-    assert.equal(await page.locator('#growth-cognitions details.cog-group').count(), 0);
-    const fallbackItemsText = await page.textContent('#growth-items');
-    assert.match(fallbackItemsText, /小镇角色档案/);
-    assert.match(fallbackItemsText, /莉莉<b>XSS<\/b>.*跨场景稳定认知 · 只读/);
-    assert.equal(await page.locator('#growth-items b').count(), 0);
+    assert.equal(await page.isVisible('#growth-cognitions'),false);
+    const itemsText = await page.textContent('#growth-items');
+    assert.match(itemsText,/小镇角色档案.*海边小镇的守灯人.*小镇角色设定.*莉莉<b>XSS<\/b>.*跨场景稳定认知 · 只读/s);
+    assert.equal(await page.locator('#growth-items b').count(),0);
     await click('[data-tab=growth]');
     await page.waitForSelector('#growth-items .record:has-text("入睡记忆整理摘要")');
     assert.match(await page.textContent('#growth-items'), /今天约定了海边散步。.*标签：散步、海边.*入睡阶段摘要 · 只读/s);
     await click('[data-tab=relations]');
     await page.waitForSelector('#growth-items .record:has-text("本人关系认知")');
     assert.match(await page.textContent('#growth-items'), /主人：小舟.*跨场景关系认知 · 只读/);
-    assert.equal(await page.locator('#growth-panel button:not(#refresh-growth,#more-growth,#growth-tabs button)').count(), 0);
+    assert.equal(await page.locator('#growth-panel button:not(#refresh-growth,#more-growth,#prev-growth,#new-growth,#growth-tabs button)').count(), 0);
     assert.doesNotMatch(await page.textContent('#growth-panel'), /编辑|新增|添加|删除|修改记忆/);
     await screenshot('m3-growth-readonly');
     await category('profile');
     await page.unroute(base+'growth');
+    await page.unroute(stateRoute,personalState); await refresh();
     assert.equal(writes().length, beforeGrowthReads);
   }
   // Exercise packaged routes against a private temporary archive after removing the mock responses.
@@ -3378,58 +3372,16 @@ async function worldLibraryFlow(width) {
         return {data,body:response.request().postDataJSON()};
       };
       const local = await read('growth','#categories [aria-controls="growth-panel"]');
-      const [origin] = local.data.origins;
-      assert.equal(origin.name,home.name);
-      assert.equal(origin.available,true);
-      await page.waitForSelector('#growth-scope [data-mode=""][aria-pressed=true]');
-      const inspect = async (mode,tab,selector) => {
-        const {body,data} = await read('world/growth',selector);
-        assert.deepEqual(body,{...local.body,tab,ref:origin.ref,mode});
-        await page.waitForSelector(`#growth-scope [data-mode="${mode}"][aria-pressed=true]`);
-        const scope = await page.innerText('#growth-scope strong');
-        assert.ok(scope.includes(home.name) && scope.includes('只读') && !scope.includes(origin.ref));
-        assert.equal(await page.locator('#growth-cognitions button,#growth-items button').count(),0);
-        if (tab === 'profile') {
-          assert.equal(await page.locator('#growth-cognitions .cog-item').count(),Object.values(data.groupedCognitions).flat().length);
-          assert.equal(await page.locator('#growth-items .record').count(),0);
-        }
-      };
-      await inspect('archive','profile','#growth-scope [data-mode=archive]');
-      await inspect('archive','memory','#growth-tabs [data-tab=memory]');
-      await inspect('carried','memory','#growth-scope [data-mode=carried]');
-      assert.match(await page.innerText('#growth-items'),/离开原世界.*穿越已完成/s);
-      await inspect('carried','profile','#growth-tabs [data-tab=profile]');
-      await layout('growth sources');
-      assert.ok(await page.locator('#growth-scope').evaluate(el => el.scrollWidth <= el.clientWidth+1));
-      await delayNext('world/growth');
-      await page.click('#growth-scope [data-mode=archive]');
-      await held();
-      assert.equal(await page.locator('#growth-cognitions details,#growth-items .record').count(),0);
-      const backHere = await read('growth','#growth-scope [data-mode=""]');
-      await release();
-      assert.deepEqual(backHere.body,local.body);
-      assert.equal(await page.innerText('#growth-scope strong'),'当前世界');
-      assert.deepEqual(await page.locator('#growth-items .record strong').allTextContents(),
-        local.data.items.filter(item => item.source !== '跨场景稳定认知 · 只读').map(item => item.title));
-      // A second owner view pauses the source while an archive response is
-      // in flight. The next state refresh must drop both the page and reply.
-      const sourceMode=async mode=>{
-        const {worldInstanceId,revision,scope,runGeneration}=home;
-        const response=await page.request.post(base+'world/mode',{headers:{origin:app.origin},data:{worldInstanceId,revision,scope,runGeneration,mode,requestId:crypto.randomUUID()}});
-        assert.equal(response.status(),200);
-        Object.assign(home,(await worlds()).find(w=>w.worldInstanceId===worldInstanceId));
-        await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
-      };
-      const priorMode=home.mode;
-      await inspect('archive','profile','#growth-scope [data-mode=archive]');
-      await delayNext('world/growth');
-      await page.click('#growth-tabs [data-tab=memory]');await held();
-      await sourceMode('paused');
-      await page.waitForSelector('#growth-scope [data-mode=archive]:disabled');
-      await release();
-      assert.equal(await page.innerText('#growth-scope strong'),'当前世界');
-      await sourceMode(priorMode);
-      await page.waitForSelector('#growth-scope [data-mode=archive]:enabled');
+      assert.equal(local.body.schemaVersion,2);
+      assert.equal('origins' in local.data,false);
+      assert.equal(await page.locator('#growth-scope').count(),0);
+      for (const tab of ['memory','growth','relations','plans','diary','memos','profile']) {
+        const {body,data}=await read('growth',`#growth-tabs [data-tab=${tab}]`);
+        assert.deepEqual(body,{id:local.body.id,schemaVersion:2,tab,cursor:null});
+        assert.deepEqual(await page.locator('#growth-items .record strong').allTextContents(),data.items.map(item=>item.title));
+        if (tab==='growth') assert.match(await page.innerText('#growth-items'),/离开原世界|来到新世界/);
+      }
+      await layout('personal timeline');
     }
     await click('世界管理');
     await enterWorld(home.worldInstanceId);
@@ -3700,4 +3652,223 @@ async function creatorFlow(width) {
       console.error(errors,(await page.locator('body').innerText()).slice(-1000));throw error;
     } finally {await page.close();await app.close();}
   }
+}
+
+// R16-18. Only the HTTP transport is bridged. All projections come from the scoped universe handler.
+async function personalTimeline(width) {
+  const {universeFixture} = await import('../test/r16-universe-fixture.mjs');
+  const {personalMemory} = await import('../src/soul-memory.mjs');
+  const {openStore} = await import('../src/store.mjs');
+  const {openUniverse} = await import('../src/universe.mjs');
+  const {acquireWriter} = await import('../src/town-maintenance.mjs');
+  let cleanup,api,app,page;
+  const {sdk,tool} = await import('../test/ab-fixture.mjs');
+  let delivered = false, withdraw, hold;
+  const f = await universeFixture({after:fn => { cleanup=fn; }},{async generate({wire,permit}) {
+    assert.ok(permit(Buffer.byteLength(wire)));
+    const value = withdraw ? tool('notebook',{operation:'withdraw',noteRef:withdraw}) : delivered ? sdk.assistantText('已收到。') : tool('notebook',{
+      operation:'create',kind:'diary',audience:'owner',title:'补投日记',text:'海风吹进窗户。'});
+    delivered = true; withdraw = undefined;
+    return {inputUnits:1000,outputUnits:50,value:[value]};
+  }});
+  try {
+    for (let i=0;i<2;i++) await f.req('world/create',null,{presetId:'preset.seaside',version:'1.0.0'});
+    const [a,b] = await f.list();
+    await f.add(a,'alice');
+    for (const destination of [b,a]) await f.req('world/transfer',destination,await f.command(destination,'alice'));
+    await f.close();
+    const {folder,projectId,clock} = f.config;
+    const release = acquireWriter(folder);
+    const store = openStore({file:join(folder,'universe.sqlite'),worldInstanceId:'ema-universe-v1',projectId,clock});
+    const expected = [];
+    try {
+      const memory = personalMemory({folder,store});
+      const segments = store.db.prepare('SELECT * FROM life_segments ORDER BY generation').all();
+      assert.equal(segments.length,3);
+      store.tx(() => {
+        for (let i=0;i<44;i++) {
+          const {soulId,generation,worldInstanceId:origin,startTick} = segments[Math.floor(i/15)];
+          const owner = i%15 !== 7, title = owner ? `日记 ${i}` : '隐藏干扰';
+          const {memoryId} = memory.commit({soulId,generation,origin,category:'note',sourceId:`diary-${i}`,owner,self:true,
+            permissionVersion:1,tick:i%15 ? startTick+Math.floor(i/2) : null,
+            body:{kind:'diary',title,text:'海边的风 <b>合成记录</b>'}},crypto.randomUUID());
+          if (owner) expected.push({i,title,memoryId});
+        }
+      });
+    } finally {store.close();release();}
+    const order = i => Math.floor(i/15)*100 + (i%15 ? Math.floor(i/2) : -1);
+    expected.sort((a,b)=>order(b.i)-order(a.i) || (b.memoryId>a.memoryId ? 1 : -1));
+    const titles = expected.map(x=>x.title);
+    api = await openUniverse(f.config);
+    app = await preview({town:true});
+    page = await browser.newPage({viewport:{width,height:850},locale:'zh-CN',serviceWorkers:'block'});
+    page.setDefaultTimeout(6000);
+    const base = app.origin+'/api/town/', errors = [], reads = [];
+    page.on('pageerror',e=>errors.push(e.message));
+    let stale=false,gone=false,missingAuthority=false,scopeHeaders;
+    await page.route(base+'**',async route=>{
+      const request = route.request(), path = new URL(request.url()).pathname.slice(4);
+      const body = request.postDataJSON();
+      if (path==='/town/state') scopeHeaders=request.headers();
+      if (stale && body?.cursor) { body.cursor='expired'; stale=false; }
+      if (gone && body?.anchorRef) { body.anchorRef='gone'; gone=false; }
+      const result = await api.handle({method:request.method(),path,headers:request.headers(),body});
+      if (missingAuthority && path==='/town/state') delete result.body.people[0].growth;
+      if (path==='/town/growth') {
+        reads.push({schema:body.schemaVersion,status:result.status,error:result.body.error});
+        if (hold) await hold(result);
+      }
+      await route.fulfill({status:result.status,json:result.body});
+    });
+    await page.goto(app.origin);
+    await page.locator(`.world-entry[data-world="${a.worldInstanceId}"]`).getByRole('button',{name:'进入世界'}).click();
+    await page.click('nav [data-view=settings]');
+    const rows = page.locator('#growth-items strong');
+    const read = async selector => {
+      const [response] = await Promise.all([page.waitForResponse(base+'growth'),page.click(selector)]);
+      assert.equal(response.status(),200);
+      await page.waitForFunction(()=>!document.querySelector('#growth-status').textContent.includes('正在读取'));
+      assert.equal(response.request().postDataJSON().schemaVersion,2);
+      return response.json();
+    };
+    for (const tab of ['profile','memory','growth','relations','plans','memos','diary']) {
+      const result = await read(tab==='profile'?'#categories [aria-controls="growth-panel"]':`#growth-tabs [data-tab=${tab}]`);
+      assert.deepEqual(await rows.allTextContents(),result.items.map(x=>x.title));
+      assert.equal(await page.locator('#growth-panel').evaluate(el=>el.scrollWidth>el.clientWidth+1),false);
+    }
+    assert.equal(await rows.count(),20);
+    assert.equal((await read('#more-growth')).items.length,20);
+    assert.deepEqual(await rows.allTextContents(),titles.slice(0,40));
+    const anchor = rows.nth(24);
+    await anchor.evaluate(el=>{el.closest('article').scrollIntoView();el.closest('main').scrollTop+=3;});
+    const top = (await anchor.boundingBox()).y;
+    const poll = async () => {
+      await Promise.all([page.waitForResponse(base+'state'),page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')))]);
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+    };
+    // Let the real five-second timer fire, then exercise resume independently.
+    const beforePoll = reads.length;
+    await page.waitForResponse(base+'state',{timeout:9000});
+    await poll();
+    assert.equal(reads.length,beforePoll);
+    assert.equal((await anchor.boundingBox()).y,top);
+    assert.equal((await read('#more-growth')).items.length,1);
+    assert.deepEqual(await rows.allTextContents(),titles);
+    assert.equal(await page.locator('#growth-items b').count(),0);
+    assert.doesNotMatch(await page.innerText('#growth-items'),/隐藏干扰/);
+    await page.screenshot({path:join(out,`personal-${width}.png`)});
+    // Leave the viewport in the middle. Corrupt only the cursor sent to the real handler.
+    await read('#refresh-growth');
+    await read('#more-growth');
+    await anchor.evaluate(el=>{el.closest('article').scrollIntoView();el.closest('main').scrollTop+=3;});
+    const middle = await anchor.textContent();
+    const move = async () => {
+      stale = true;
+      const located = page.waitForResponse(r=>r.url()===base+'growth' && r.request().postDataJSON().anchorRef && r.status()===200);
+      await page.locator('#more-growth').evaluate(el=>el.click());
+      await located;
+      await page.waitForSelector('#prev-growth:visible');
+    };
+    await move();
+    assert.equal(await rows.first().textContent(),middle);
+    assert.ok(Math.abs((await rows.first().boundingBox()).y-top)<2);
+    while (await page.isVisible('#prev-growth')) await read('#prev-growth');
+    while (await page.isVisible('#more-growth')) await read('#more-growth');
+    assert.deepEqual(await rows.allTextContents(),titles);
+    await read('#refresh-growth');
+    await rows.nth(9).evaluate(el=>{el.closest('article').scrollIntoView();el.closest('main').scrollTop+=3;});
+    gone = true;
+    await move();
+    assert.equal(await rows.first().textContent(),titles[10]);
+    while (await page.isVisible('#more-growth')) await read('#more-growth');
+    while (await page.isVisible('#prev-growth')) await read('#prev-growth');
+    assert.deepEqual(await rows.allTextContents(),titles);
+    await read('#refresh-growth');
+    f.advance(301);
+    await page.locator('#more-growth').evaluate(el=>el.click());
+    await page.waitForSelector('#growth-status:has-text("已回到最新")');
+    assert.deepEqual(await rows.allTextContents(),titles.slice(0,20));
+    await read('#more-growth');
+    await anchor.evaluate(el=>{el.closest('article').scrollIntoView();el.closest('main').scrollTop+=3;});
+    const headers = {...scopeHeaders,'content-type':'application/json'};
+    const call = async (op,body) => {
+      const result = await api.handle({path:'/town/'+op,headers,method:body?'POST':'GET',body});
+      assert.equal(result.status,200,op+' '+result.body.error);
+      return result.body;
+    };
+    const state = await call('state');
+    await call('message',{requestId:crypto.randomUUID(),version:state.version,room:state.people[0].session,text:'离线普通消息',mention:null});
+    await poll();
+    assert.equal((await anchor.boundingBox()).y,top);
+    assert.equal(await page.isVisible('#new-growth'),false);
+    f.advance(1);
+    await api.pulse();
+    await poll();
+    await page.waitForSelector('#new-growth:visible');
+    assert.equal((await anchor.boundingBox()).y,top);
+    assert.deepEqual(await rows.allTextContents(),titles.slice(0,40));
+    await read('#more-growth');
+    assert.deepEqual(await rows.allTextContents(),titles);
+    const fresh = await read('#new-growth');
+    assert.ok(fresh.items.some(x=>x.title==='补投日记'));
+    while (await page.isVisible('#more-growth')) await read('#more-growth');
+    const newSnapshot = await rows.allTextContents();
+    assert.equal(newSnapshot.length,42);
+    assert.deepEqual(newSnapshot.filter(title=>title!=='补投日记'),titles);
+    await read('#refresh-growth');
+    await rows.nth(12).evaluate(el=>{el.closest('article').scrollIntoView();el.closest('main').scrollTop+=3;});
+    await move();
+    assert.ok(await page.isVisible('#more-growth'));
+    await read('#prev-growth');
+    await read('#more-growth');
+    assert.deepEqual(await rows.allTextContents(),newSnapshot);
+    assert.equal(await page.locator('.growth-edit-btn').count(),0);
+    // Keep a valid response in flight across a real withdrawal and authority change.
+    const held = Promise.withResolvers(), resume = Promise.withResolvers();
+    hold = async result => { hold = null; held.resolve(result); await resume.promise; };
+    await page.click('#refresh-growth');
+    try {
+      assert.ok((await held.promise).body.items.some(x=>x.title==='补投日记'));
+      const [record] = f.read(null,`SELECT json_extract(body,'$.noteRef') ref FROM memory_revisions
+        WHERE json_extract(body,'$.title')='补投日记' AND status='active'`);
+      withdraw = record.ref;
+      const latest = await call('state');
+      await call('message',{requestId:crypto.randomUUID(),version:latest.version,room:latest.people[0].session,text:'撤回演练',mention:null});
+      f.advance(10);
+      await api.pulse();
+      const revised = await call('state');
+      assert.notEqual(revised.people[0].growth.authority,latest.people[0].growth.authority);
+      await poll();
+      await rows.first().waitFor();
+    } finally {resume.resolve();}
+    await poll();
+    assert.deepEqual(await rows.allTextContents(),titles.slice(0,20));
+    const egg = page.locator('#categories [aria-controls="growth-panel"]');
+    await egg.evaluate(el=>{for(let i=0;i<6;i++) el.click();});
+    await page.click('#growth-egg-confirm');
+    await page.locator('.growth-edit-btn').first().click();
+    await page.fill('#growth-edit-title','修改后的日记');
+    const [edit] = await Promise.all([page.waitForResponse(base+'growth-edit'),page.click('#confirm-growth-edit')]);
+    assert.equal(edit.status(),200);
+    await page.waitForSelector('#growth-items strong:has-text("修改后的日记")');
+    await page.locator('.growth-edit-btn').first().click();
+    await page.waitForSelector('#sheet[open] #growth-item-edit:visible');
+    const count = reads.length;
+    missingAuthority = true;
+    await poll();
+    await page.waitForSelector('#growth-status:has-text("无法确认查看权限")');
+    assert.equal(await rows.count(),0);
+    assert.equal(await page.locator('.growth-edit-btn').count(),0);
+    assert.equal(await page.locator('#sheet[open],#growth-edit-fields textarea').count(),0);
+    assert.equal(reads.length,count);
+    missingAuthority = false;
+    await poll();
+    await page.waitForSelector('#growth-items strong:has-text("修改后的日记")');
+    assert.ok(reads.every(r=>r.schema===2));
+    assert.deepEqual(errors,[]);
+    assert.ok(reads.some(r=>r.error==='STALE_VERSION'));
+    assert.equal(reads.filter(r=>r.error==='ANCHOR_GONE').length,3);
+    assert.equal(reads.filter(r=>r.status!==200 && r.status!==409).length,0);
+    console.log(`R16-18 · seven tabs, 41 visible, 3 hidden, bidirectional anchors, withdrawal and v2 edit at ${width}px`);
+  } finally {await page?.close();await app?.close();await api?.close();await cleanup();}
 }

@@ -3,6 +3,7 @@ import {createCipheriv,createDecipheriv,createHash,randomBytes,randomUUID} from 
 import {linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmdirSync,rmSync,unlinkSync,writeFileSync} from 'node:fs';
 import {basename,join,dirname,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {hasProtection,migrationGenesis,openProtection} from './memory-protection.mjs';
 import {reviewMaintenance} from './delivery.mjs';
 import {checkLedger} from './gate.mjs';
 import {digest} from './runtime.mjs';
@@ -292,7 +293,7 @@ function transferHistory(db,rows,passage) {
 
 // Each completed I11 has one local receipt, one finalized crossing and one
 // scoped I08 fact on each side. Never read or export the private handoff body.
-function checkPassages(db,id,transfers,actual) {
+function checkPassages(db,id,transfers,actual,arrival) {
   for (const table of ['town_passages','world_crossings']) {
     const count=hasTable(db,table)?db.prepare(`SELECT count(*) n FROM ${table}`).get().n:0;
     checkTransfer(count===transfers.length);
@@ -304,7 +305,7 @@ function checkPassages(db,id,transfers,actual) {
         p.privateState IS NULL AS cleared,
         CASE WHEN p.privateState IS NOT NULL THEN
           json_type(p.privateState,'$.identity') IS NOT NULL AND json_type(p.privateState,'$.body') IS NOT NULL
-          AND json_type(p.privateState,'$.notes') IS NOT NULL END AS snapshot,p.summary,x.direction,x.soulId,x.binding,x.receiptId,x.placeId,x.actorRevision
+          AND (json_type(p.privateState,'$.notes') IS NOT NULL OR (json_type(p.privateState,'$.memoryHead.watermark')='integer' AND json_type(p.privateState,'$.memoryHead.epoch')='integer')) END AS snapshot,p.summary,x.direction,x.soulId,x.binding,x.receiptId,x.placeId,x.actorRevision
       FROM town_passages p JOIN world_crossings x ON x.transferId=p.transferId AND x.personaId=p.personaId AND x.at=p.tick AND x.final=1
       JOIN world_actors a ON a.id=x.personaId AND x.actorRevision<=a.revision
       JOIN world_clock w ON p.tick BETWEEN 0 AND w.tick
@@ -325,6 +326,7 @@ function checkPassages(db,id,transfers,actual) {
         (depart ? p.direction==='depart' && p.stage==='DEPARTED' && p.personaId===r.sourceId &&
           p.receipt===r.preparation && p.tick===r.sourceTick && p.cutoff===r.seq :
           p.direction==='arrive' && p.stage==='ARRIVED' && p.personaId===r.targetId && p.receipt===r.targetReceipt && p.placeId===r.placeId));
+      if (!depart && arrival) check(arrival.get(r.soulId,r.generation)?.startTick===p.tick,'INVALID_MEMORY_INSTALL');
       if (pending) {
         const review=reviewMaintenance(db,id,r.sourceId,r.seq,r.transferId);
         checkTransfer(Number.isSafeInteger(review?.count) && review.count>0);
@@ -378,7 +380,10 @@ function checkProjection(db,registry,row,history) {
       UNION ALL SELECT 1 FROM world_actors WHERE id=?`).get(pending.targetId,pending.targetId));
     expected.splice(reservation,1);
   }
-  const {last,watermark}=checkPassages(db,id,worlds.get(id),actual);
+  const complete=hasTable(registry,'memory_install') && registry.prepare(
+    "SELECT 1 FROM memory_install WHERE status IN ('VERIFIED','ACTIVE')").get();
+  const arrival=complete && registry.prepare('SELECT startTick FROM life_segments WHERE soulId=? AND generation=?');
+  const {last,watermark}=checkPassages(db,id,worlds.get(id),actual,arrival);
   check(actual.length===expected.length && actual.length===db.prepare('SELECT count(*) n FROM town_presence').get().n &&
     actual.every((a,i)=>{
       const b=expected[i],departure=last.get(b.soulId)?.departure;
@@ -404,7 +409,205 @@ function checkWorldLayout(folder,rows) {
   }
 }
 
-function currentRegistry(folder,projectId,verifiedWatermark,passage=false) {
+// Run only on installation admission and archive snapshots, never on world ticks.
+// Residence advances at revoke/assign, but the open life segment changes only
+// in the transaction that commits DONE. A pending passage still owns its source.
+function checkMemoryGraph(db) {
+  const reject=sql=>check(!db.prepare(sql).get(),'INVALID_MEMORY_INSTALL');
+  reject('PRAGMA foreign_key_check');
+  reject(`SELECT 1 FROM soul_registry s LEFT JOIN memory_heads h USING(soulId)
+    LEFT JOIN soul_residency r USING(soulId)
+    LEFT JOIN soul_transfers t ON t.transferId=r.transferId AND t.soulId=r.soulId
+    LEFT JOIN life_segments l ON l.soulId=s.soulId AND l.generation=r.generation-(r.transferId IS NOT NULL)
+    WHERE h.soulId IS NULL OR r.soulId IS NULL OR h.epoch<1 OR h.tombstone<0 OR h.elapsed<0
+      OR l.soulId IS NULL OR l.endTick IS NOT NULL OR h.elapsed<>l.elapsed
+      OR (r.transferId IS NULL AND (r.state<>'RESIDENT' OR l.worldInstanceId<>r.worldInstanceId))
+      OR (r.transferId IS NOT NULL AND (t.transferId IS NULL OR t.generation<>r.generation
+        OR t.fromWorld<>l.worldInstanceId OR t.sourceId<>l.personaId OR NOT (
+          (t.stage IN ('IN_TRANSIT','DEPARTED','STAGED') AND r.state='IN_TRANSIT' AND r.worldInstanceId=t.fromWorld)
+          OR (t.stage IN ('ASSIGNED','ARRIVED') AND r.state='RESIDENT' AND r.worldInstanceId=t.toWorld))))`);
+  reject(`SELECT 1 FROM life_segments l JOIN soul_registry s USING(soulId) JOIN soul_residency r USING(soulId)
+    LEFT JOIN soul_world_bindings b ON b.soulId=l.soulId AND b.worldInstanceId=l.worldInstanceId
+    LEFT JOIN life_segments p ON p.soulId=l.soulId AND p.generation=l.generation-1
+    WHERE b.personaId IS NOT l.personaId OR l.generation<1 OR l.generation>r.generation-(r.transferId IS NOT NULL)
+      OR l.startTick<0 OR l.endTick<coalesce(l.startTick,0) OR l.cutoff<0 OR (l.endTick IS NULL)<>(l.cutoff IS NULL)
+      OR (l.generation=1 AND (l.worldInstanceId<>s.birthWorldId OR l.elapsed<>0))
+      OR (l.generation>1 AND (p.endTick IS NULL OR l.elapsed<>p.elapsed+p.endTick-coalesce(p.startTick,p.endTick)))`);
+  reject(`SELECT 1 FROM soul_transfers t
+    LEFT JOIN life_segments a ON a.soulId=t.soulId AND a.generation=t.generation-1
+    LEFT JOIN life_segments b ON b.soulId=t.soulId AND b.generation=t.generation
+    WHERE t.stage='DONE' AND (a.worldInstanceId IS NOT t.fromWorld OR a.personaId IS NOT t.sourceId
+      OR a.endTick IS NOT t.sourceTick OR a.cutoff IS NOT t.seq OR b.worldInstanceId IS NOT t.toWorld OR b.personaId IS NOT t.targetId)`);
+  reject(`SELECT 1 FROM memory_heads h LEFT JOIN soul_registry s USING(soulId)
+    WHERE s.soulId IS NULL OR h.watermark<>(SELECT count(*) FROM memory_revisions r WHERE r.soulId=h.soulId)`);
+  reject(`SELECT 1 FROM memory_revisions r LEFT JOIN memory_entries e USING(soulId,memoryId)
+    LEFT JOIN memory_revisions p ON p.soulId=r.soulId AND p.memoryId=r.memoryId AND p.revision=r.parent
+    LEFT JOIN memory_grants g ON g.soulId=r.soulId AND g.memoryId=r.memoryId AND g.revision=r.revision
+    WHERE e.memoryId IS NULL OR r.revision<1 OR r.revision>e.revision
+      OR (r.revision=1 AND r.parent IS NOT NULL) OR (r.revision>1 AND p.revision IS NOT r.revision-1)
+      OR (r.revision<e.revision AND r.status='active') OR (r.status<>'active' AND r.body IS NOT NULL)
+      OR g.memoryId IS NULL OR g.self NOT IN (0,1) OR g.owner NOT IN (0,1) OR g.public NOT IN (0,1)
+      OR g.independent NOT IN (0,1) OR g.permissionVersion<1 OR length(g.proof)<>64 OR g.proof GLOB '*[^a-f0-9]*'
+      OR (r.status='active' AND ((g.self=0 AND g.owner=0) OR CASE WHEN json_valid(r.body) THEN json_type(r.body)<>'object' ELSE 1 END))`);
+  reject(`SELECT 1 FROM memory_entries e LEFT JOIN memory_heads h USING(soulId)
+    LEFT JOIN memory_revisions r USING(soulId,memoryId,revision)
+    LEFT JOIN life_segments l USING(soulId,generation)
+    WHERE h.soulId IS NULL OR e.watermark NOT BETWEEN 1 AND h.watermark OR r.status IS NOT e.status
+      OR e.generation<0 OR (e.generation>0 AND l.soulId IS NULL) OR (e.generation=0 AND e.tick IS NOT NULL)`);
+  // The self search index uses the entry rowid, not the revision rowid.
+  reject(`SELECT 1 FROM memory_entries e JOIN memory_grants g USING(soulId,memoryId,revision)
+    LEFT JOIN memory_terms f ON f.rowid=e.rowid
+    WHERE (e.status='active' AND g.self=1)<>(f.rowid IS NOT NULL)
+      OR (f.rowid IS NOT NULL AND (f.soulId IS NOT e.soulId OR f.memoryId IS NOT e.memoryId))`);
+  reject(`SELECT 1 FROM memory_terms f LEFT JOIN memory_entries e ON e.rowid=f.rowid WHERE e.rowid IS NULL`);
+  // Compare the complete owner projection in both directions. Historical grants
+  // survive revocation, but only the current active revision can have a timeline.
+  reject(`SELECT 1 FROM memory_timeline t LEFT JOIN memory_entries e USING(soulId,memoryId)
+    LEFT JOIN memory_revisions r ON r.soulId=e.soulId AND r.memoryId=e.memoryId AND r.revision=e.revision
+    LEFT JOIN memory_grants g ON g.soulId=e.soulId AND g.memoryId=e.memoryId AND g.revision=e.revision
+    LEFT JOIN memory_views v ON v.soulId=t.soulId AND v.tab=t.tab
+    WHERE e.status IS NOT 'active' OR g.owner IS NOT 1 OR v.version IS NULL OR v.version<1 OR v.mutation NOT BETWEEN 0 AND v.version
+      OR t.generation<>e.generation OR t.elapsed<>e.elapsed OR t.causal<>e.causal OR t.watermark<>e.watermark
+      OR t.category IS NOT coalesce(json_extract(r.body,'$.kind'),e.category)`);
+  // Keep this inverse check aligned with sections() in soul-memory.mjs.
+  const visible=db.prepare(`SELECT e.category,json_extract(r.body,'$.kind') kind,group_concat(t.tab ORDER BY t.tab) tabs
+    FROM memory_entries e JOIN memory_revisions r USING(soulId,memoryId,revision)
+    JOIN memory_grants g USING(soulId,memoryId,revision) LEFT JOIN memory_timeline t USING(soulId,memoryId)
+    WHERE e.status='active' AND g.owner=1 GROUP BY e.soulId,e.memoryId`);
+  const sections=new Map([['identity','profile'],['summary','growth'],['passage','growth'],['exchange','memory,relations'],
+    ['moment','growth,memory'],['relation','relations'],['goal','plans']]);
+  for (const {category,kind,tabs} of visible.iterate()) {
+    const expected=category==='cognition'?(['relation_fact','relationship_note'].includes(kind)?'profile,relations':'profile'):
+      category==='note' && ['profile','memory','growth','relations','plans','diary','memos'].includes(kind)?kind:sections.get(category)??null;
+    check(tabs===expected,'INVALID_MEMORY_INSTALL');
+  }
+}
+
+function memoryState(db) {
+  const tables=db.prepare(`SELECT name,sql FROM sqlite_schema WHERE type='table' AND
+    (name GLOB 'memory_*' OR name='life_segments') ORDER BY name`).all();
+  if (!tables.length) return null;
+  check(hasTable(db,'memory_install'),'INVALID_MEMORY_INSTALL');
+  const rows=db.prepare('SELECT * FROM memory_install').all(),state=rows[0];
+  check(rows.length===1 && state.singleton===1 && state.schemaVersion===2 &&
+    ['PREVIEW','STAGING','VERIFIED','ACTIVE'].includes(state.status) && state.batchId && state.inputWatermark &&
+    Number.isSafeInteger(state.protectionSeq) && state.protectionSeq>=0 && /^[a-f0-9]{64}$/.test(state.protectionDigest),
+    'INVALID_MEMORY_INSTALL');
+  const names=new Set(tables.map(t=>t.name));
+  check(['memory_heads','life_segments','memory_entries','memory_revisions','memory_grants','memory_sources',
+    'memory_views','memory_timeline','memory_terms','memory_inbox','memory_receipts','memory_changes',
+    'memory_reinforcement','memory_migration','memory_manifest'].every(name=>names.has(name)),'INVALID_MEMORY_INSTALL');
+  if (state.status==='ACTIVE' || state.status==='VERIFIED') checkMemoryGraph(db);
+  return {state,tables};
+}
+function checkRepairOption(repairChange,passage) {
+  if (repairChange!==undefined) check(!passage && typeof repairChange==='string' &&
+    /^[a-f0-9]{64}$/.test(repairChange),'INVALID_REPAIR_CHANGE');
+}
+
+// A repair snapshot is evidence, not a restore point. At the SQL watermark
+// the only open intent must be the final event, for this exact barrier.
+function checkRepairBarrier(db,records,seq,repairChange) {
+  const blocked=db.prepare("SELECT changeId,key,kind,soulId FROM memory_changes WHERE status='BLOCKED' LIMIT 2").all();
+  const change=blocked[0],intent=records[seq-1];
+  check(blocked.length===1 && change.changeId===repairChange && change.kind==='replace' &&
+    intent?.status==='INTENT' && intent.changeId===repairChange && intent.kind===change.kind &&
+    intent.key===change.key,'MEMORY_PROTECTION_PENDING');
+  if (records.length===seq) return;
+  // Only the coordinator can commit the SQL edge after a flushed DONE.
+  const done=records[seq];
+  check(records.length===seq+1 && done.status==='DONE' && done.changeId===repairChange &&
+    done.kind===intent.kind && done.key===intent.key,'STALE_BATCH');
+  const receipts=db.prepare(`SELECT commandId,soulId FROM memory_receipts
+    WHERE revision=-1 AND commitRef=? LIMIT 2`).all('rejected:'+repairChange);
+  check(receipts.length===1 && receipts[0].soulId===change.soulId &&
+    digest(['barrier',receipts[0].commandId])===repairChange,'STALE_BATCH');
+}
+
+function checkProtection(db,folder,{startup=false,restore=false,repairChange}={}) {
+  const memory=memoryState(db);
+  const repair=repairChange!==undefined;
+  if (repair) check(!startup && !restore && memory?.state.status==='ACTIVE','INVALID_REPAIR_CHANGE');
+  if (!memory) {
+    check(!startup,'MEMORY_MIGRATION_REQUIRED');
+    if (hasProtection(folder)) {
+      check(!restore,'STALE_BATCH');
+      const databaseId=db.prepare('SELECT database_id FROM ema_store WHERE singleton=1').get().database_id;
+      const genesisNonce=migrationGenesis(folder,databaseId);
+      check(genesisNonce && openProtection({folder,databaseId,genesisNonce}).head().seq===0,'STALE_BATCH');
+    }
+    return;
+  }
+  const {state}=memory;
+  if (startup || restore) check(state.status==='ACTIVE','MEMORY_MIGRATION_REQUIRED');
+  const {database_id:databaseId}=db.prepare('SELECT database_id FROM ema_store WHERE singleton=1').get();
+  const protection=openProtection({folder,databaseId}),head=protection.head();
+  check(protection.matches(state.protectionSeq,state.protectionDigest) &&
+    (head.seq===state.protectionSeq || (startup || repair) && head.seq===state.protectionSeq+1),'STALE_BATCH');
+  if (startup && head.seq!==state.protectionSeq) {
+    // The journal is flushed before each barrier transaction. Only the
+    // coordinator can finish the one uncommitted edge, never an archive.
+    const next=protection.records()[state.protectionSeq];
+    const change=db.prepare('SELECT key,kind,status FROM memory_changes WHERE changeId=?').get(next.changeId);
+    const resumable=next.status==='INTENT' ? !change :
+      next.status==='DONE' && change?.status==='BLOCKED' && change.kind===next.kind && change.key===next.key;
+    check(resumable,'STALE_BATCH');
+  }
+  if (!startup) {
+    const records=protection.records(),pending=new Set();
+    if (repair) check(records.length===head.seq,'STALE_BATCH');
+    for (const {changeId,status,seq} of records) {
+      if (repair && seq>state.protectionSeq) break;
+      if (status==='INTENT') pending.add(changeId);else pending.delete(changeId);
+    }
+    if (repair && (pending.size || head.seq!==state.protectionSeq)) {
+      check(pending.size===1 && pending.has(repairChange),'MEMORY_PROTECTION_PENDING');
+      checkRepairBarrier(db,records,state.protectionSeq,repairChange);
+      return memory;
+    }
+    check(!pending.size && !db.prepare("SELECT 1 FROM memory_changes WHERE status='BLOCKED' LIMIT 1").get(),
+      'MEMORY_PROTECTION_PENDING');
+  }
+  return memory;
+}
+
+// A legacy chat stays in its original session. Stable records, including
+// withdrawn revisions and projections, need an explicit migration decision
+// before the first registry write. Older schemas lack some of these tables.
+function checkLegacyMemory(db,projectId) {
+  check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND project_id=? AND world_instance_id=?
+    AND recovery_generation=1`).get(projectId,legacy),'SCOPE_MISMATCH');
+  const empty=sql=>check(!db.prepare(sql).get(),'MEMORY_MIGRATION_REQUIRED');
+  for (const name of ['persona_cognitions','cognition_summaries','relationship_evidence','town_notes','town_moments',
+    'commitments','intentions','cognition_soul','town_soul_notes','goal_soul','life_habit_controls']) {
+    if (hasTable(db,name)) empty(`SELECT 1 FROM ${name} LIMIT 1`);
+  }
+  if (hasTable(db,'cognition_history')) empty(`SELECT 1 FROM cognition_history
+    WHERE coalesce(session,'')='' OR source NOT IN ('message.received','speech.self') LIMIT 1`);
+  // I08 receipts may outlive their history rows. Require a scoped chat receipt
+  // for that exception without reading any message text or experience payload.
+  if (hasTable(db,'experiences')) empty(`SELECT 1 FROM experiences x LEFT JOIN inbox i USING(commitRef)
+    LEFT JOIN fact_scope s USING(eventId) WHERE coalesce(s.sessionId,'')=''
+      OR x.source NOT IN ('message.received','speech.self') LIMIT 1`);
+}
+
+// Called with the root lease before opening a writable store, or read-only
+// by the installer. Pending intents are resolved by the domain coordinator.
+export function checkMemoryStartup({folder,projectId}) {
+  const layout=archiveLayout(folder);
+  if (layout!=='universe') {
+    check(!hasProtection(folder),'MISSING_REGISTRY');
+    if (layout==='legacy') reader(join(folder,'town.sqlite'),db=>checkLegacyMemory(db,projectId));
+    return;
+  }
+  reader(join(folder,'universe.sqlite'),db=>{
+    check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND project_id=? AND world_instance_id=?
+      AND recovery_generation=1`).get(projectId,registryId),'SCOPE_MISMATCH');
+    checkProtection(db,folder,{startup:true});
+  });
+}
+
+function currentRegistry(folder,projectId,verifiedWatermark,passage=false,restore=verifiedWatermark!==undefined,repairChange) {
   return reader(join(folder,'universe.sqlite'),db=>{
     check(db.prepare(`SELECT 1 FROM ema_store WHERE singleton=1 AND project_id=? AND world_instance_id=? AND
       recovery_generation=1`).get(projectId,registryId),'SCOPE_MISMATCH');
@@ -413,7 +616,8 @@ function currentRegistry(folder,projectId,verifiedWatermark,passage=false) {
     // membership, residency, transfer history and ledger. Surviving worlds
     // must also match the local receipts not recorded in the registry.
     const restoring=verifiedWatermark!==undefined;
-    if (restoring) check(recoveryWatermark(db)===verifiedWatermark.registry,'STALE_BATCH');
+    const memory=checkProtection(db,folder,{restore,repairChange});
+    if (restoring) check(recoveryWatermark(db,memory)===verifiedWatermark.registry,'STALE_BATCH');
     checkWorldLayout(folder,rows);
     let missing=false;
     for (const row of rows) {
@@ -430,19 +634,20 @@ function currentRegistry(folder,projectId,verifiedWatermark,passage=false) {
   });
 }
 
-export function inspectInstallation({folder,projectId,passage=false}) {
+export function inspectInstallation({folder,projectId,passage=false,repairChange}) {
+  checkRepairOption(repairChange,passage);
   check(typeof passage==='boolean');
   const layout=archiveLayout(folder);
-  check(!passage || layout==='universe','MISSING_REGISTRY');
+  check((!passage && repairChange===undefined) || layout==='universe','MISSING_REGISTRY');
   if (layout!=='universe') return {layout,hasRoot:layout==='legacy'};
-  const {rows}=currentRegistry(folder,projectId,undefined,passage);
+  const {rows}=currentRegistry(folder,projectId,undefined,passage,false,repairChange);
   return {layout,hasRoot:rows.some(r=>r.worldInstanceId===legacy)};
 }
 
 function residence(db,id) {
   return db.prepare(`SELECT soulId,generation FROM soul_residency WHERE worldInstanceId=? ORDER BY soulId`).all(id);
 }
-function recoveryWatermark(db) {
+function recoveryWatermark(db,memory) {
   const hash=createHash('sha256');
   for (const sql of ['SELECT database_id FROM ema_store','SELECT * FROM app_budget',
     'SELECT * FROM universe_attempts ORDER BY attemptId','SELECT worldInstanceId,databaseId FROM world_registry ORDER BY worldInstanceId',
@@ -450,6 +655,17 @@ function recoveryWatermark(db) {
     'SELECT * FROM soul_world_bindings ORDER BY soulId,worldInstanceId',transferCommands,
     ...(hasTable(db,'soul_transfers')?['SELECT * FROM soul_transfers ORDER BY transferId']:[])]) {
     for (const row of db.prepare(sql).iterate()) hash.update(JSON.stringify(row)+'\n');
+  }
+  // Include every personal table, including command receipts, tombstones and
+  // migration checkpoints. Do not depend on rowid or index scan order.
+  for (const {name,sql} of memory?.tables??[]) {
+    check(/^[a-zA-Z0-9_]+$/.test(name),'INVALID_MEMORY_TABLE');
+    hash.update(JSON.stringify([name,sql])+'\n');
+    const query=`SELECT * FROM "${name}"`;
+    const order=db.prepare(query).columns().map((_,i)=>i+1).join(',');
+    const stmt=db.prepare(`${query} ORDER BY ${order}`);
+    stmt.setReadBigInts(true);stmt.setReturnArrays(true);
+    for (const row of stmt.iterate()) hash.update(JSON.stringify(row,(_,v)=>typeof v==='bigint'?{int:String(v)}:v)+'\n');
   }
   return hash.digest('hex');
 }
@@ -463,10 +679,10 @@ function previewRegistry(db,folder,projectId) {
   return {identity:{databaseId,rows},history};
 }
 
-async function capture(folder,projectId,temp,locks,passage) {
+async function capture(folder,projectId,temp,locks,passage,repairChange) {
   const online=locks===null,registryFile=join(folder,'universe.sqlite');
   const discover=()=>reader(registryFile,db=>previewRegistry(db,folder,projectId).identity);
-  const initial=online?discover():currentRegistry(folder,projectId,undefined,passage);
+  const initial=online?discover():currentRegistry(folder,projectId,undefined,passage,false,repairChange);
   const {rows}=initial,guards=[];
   const sources=[{folder,worldInstanceId:registryId,file:join(folder,'universe.sqlite')},...rows.map(row=>{
     const root=worldFolder(folder,row.worldInstanceId);
@@ -529,26 +745,34 @@ async function capture(folder,projectId,temp,locks,passage) {
   }
 }
 
-export async function previewUniverseBackup({folder,projectId}) {
-  return archiveUniverse(folder,projectId,false,true);
+export async function previewUniverseBackup({folder,projectId,repairChange}) {
+  return archiveUniverse(folder,projectId,false,true,undefined,repairChange);
 }
 
-export async function protectUniverse({folder,projectId,passage=false},onVerified) {
+// A caller-supplied boolean is not evidence that every member is locked.
+const maintenanceBatches=new WeakMap();
+export function maintenanceProof(batch,folder,projectId) {
+  const proof=maintenanceBatches.get(batch);
+  return !!proof && folder===proof.folder && projectId===proof.projectId && proof.digest===digest(batch);
+}
+export async function protectUniverse({folder,projectId,passage=false,repairChange},onVerified) {
   check(typeof passage==='boolean');
-  return archiveUniverse(folder,projectId,passage,false,onVerified);
+  return archiveUniverse(folder,projectId,passage,false,onVerified,repairChange);
 }
 
-async function archiveUniverse(folder,projectId,passage,online,onVerified) {
+async function archiveUniverse(folder,projectId,passage,online,onVerified,repairChange) {
+  checkRepairOption(repairChange,passage);
   privateDir(folder);
   const unlock=online?null:acquireWriter(folder),locks=[];
   let temp;
   try {
     check(archiveLayout(folder)==='universe','MISSING_REGISTRY');
     temp=mkdtempSync(join(folder,'.batch-'));
-    const {sources:[registry,...worlds],validate}=await capture(folder,projectId,temp,online?null:locks,passage);
+    const {sources:[registry,...worlds],validate}=await capture(folder,projectId,temp,online?null:locks,passage,repairChange);
     const dir=join(folder,'universe-backups');privateDir(dir,true);privateDir(join(dir,'backups'),true);
     const batchId=randomUUID(),name=batchId+(passage?'.passage.ema':'.universe.ema'),members=[],staged=[];
     reader(registry.copy,db=>{
+      checkProtection(db,folder,{repairChange});
       for (const [i,world] of worlds.entries()) {
         const {worldInstanceId,databaseId}=world,path=join(temp,`member-${i}`);
         privateDir(join(world.folder,'backups'),true);
@@ -564,13 +788,16 @@ async function archiveUniverse(folder,projectId,passage,online,onVerified) {
       projectId,worldInstanceId:registryId,created:Date.now(),batchId,...(passage && maintenance),sha256:sha(payload),databaseId:registry.databaseId,registrySha256:sha(body)};
     const path=join(temp,'batch');
     write(path,seal(header,payload,key(dir,true)));
-    const {result}=readBatch({folder,projectId,name},mkdtempSync(join(temp,'.verify-')),{path,staged});
+    const {result}=readBatch({folder,projectId,name},mkdtempSync(join(temp,'.verify-')),{path,staged,repairChange});
     validate?.();
     // No manifest is visible until every encrypted member has been verified.
     for (const entry of [...staged,{path,dest:join(dir,'backups',name)}]) {
       linkSync(entry.path,entry.dest);unlinkSync(entry.path);
     }
-    return onVerified?await onVerified(result):result;
+    if (!onVerified) return result;
+    check(!online && !!unlock,'LOCKS_REQUIRED');
+    maintenanceBatches.set(result,{folder,projectId,digest:digest(result)});
+    try {return await onVerified(result);} finally {maintenanceBatches.delete(result);}
   } finally {
     try {if (temp) rmSync(temp,{recursive:true,force:true});}
     finally {
@@ -579,7 +806,7 @@ async function archiveUniverse(folder,projectId,passage,online,onVerified) {
   }
 }
 
-function readBatch({folder,projectId,name},temp,prepared) {
+function readBatch({folder,projectId,name,restore=false},temp,prepared) {
   check(typeof name==='string');
   const passage=name.endsWith('.passage.ema'),suffix=passage?'.passage.ema':'.universe.ema';
   check(name.endsWith(suffix) && uuid(name.slice(0,-suffix.length)));
@@ -597,7 +824,8 @@ function readBatch({folder,projectId,name},temp,prepared) {
   try {
     const {rows,history}=inventoryRegistry(registry.db,passage);
     check(registry.databaseId===header.databaseId && Array.isArray(members) && members.length===rows.length);
-    watermark={registry:recoveryWatermark(registry.db),worlds:new Map()};
+    const memory=restore || prepared?checkProtection(registry.db,folder,{restore,repairChange:prepared?.repairChange}):memoryState(registry.db);
+    watermark={registry:recoveryWatermark(registry.db,memory),worlds:new Map()};
     for (const [i,row] of rows.entries()) {
       const member=members[i],id=row.worldInstanceId;
       check(member.worldInstanceId===id && member.databaseId===row.databaseId &&
@@ -616,10 +844,17 @@ function readBatch({folder,projectId,name},temp,prepared) {
   return {result,watermark};
 }
 
-export function verifyUniverse({folder,projectId,name}) {
+export function verifyUniverse({folder,projectId,name,current=false}) {
   privateDir(folder);
   const temp=mkdtempSync(join(folder,'.verify-'));
-  try {return readBatch({folder,projectId,name},temp).result;}
+  try {
+    const {result,watermark}=readBatch({folder,projectId,name},temp);
+    if (current) {
+      check(!name.endsWith('.passage.ema'),'RESTORE_BLOCKED');
+      check(!currentRegistry(folder,projectId,watermark,false,false).missing,'MISSING_DATABASE');
+    }
+    return result;
+  }
   finally {rmSync(temp,{recursive:true,force:true});}
 }
 
@@ -630,8 +865,8 @@ export function recoverUniverse({folder,projectId,name,target,apply=false}) {
   const temp=mkdtempSync(join(dirname(target),'.restore-'));
   let unlock;
   try {
-    const {result,watermark}=readBatch({folder,projectId,name},temp);
     if (apply) unlock=acquireWriter(folder);
+    const {result,watermark}=readBatch({folder,projectId,name,restore:true},temp);
     // A lost registry can only be reconstructed as a generation-2 copy for
     // inspection. Its ledger and residence must never authorize dispatch.
     if (databaseExists(join(folder,'universe.sqlite'))) {

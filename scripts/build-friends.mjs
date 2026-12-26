@@ -12,7 +12,7 @@ const workbench='workbenches/ema-friends';
 const engine=[
   'item-catalog','craft-recipes','environment-rules','town-upgrade','object-rules','conversation-tools','tool-catalog','body-dimensions','cognition','cleanup','core','delivery','gate','life-tools','life-opportunities','personal-goals','plan-routes','material','penguin','penguin-worker','planning',
   'runtime','turn-control','social-directory','world-management','plan-schedule','social','stages','store','town','town-models','town-budget','town-admin','town-connections','town-growth','hot-update','town-maintenance','town-archive','town-bilibili','town-channels','town-identity',
-  'town-qq','town-room','town-training','town-world','world','world-agent','world-regions','world-pack','world-pack-context','world-design','world-pack-archive','world-pack-ai','universe','residents','soul-transfer','soul-provenance',
+  'town-qq','town-room','town-training','town-world','world','world-agent','world-regions','world-pack','world-pack-context','world-design','world-pack-archive','world-pack-ai','universe','residents','soul-transfer','soul-provenance','memory-protection','soul-memory','soul-migration',
 ];
 const assets=[
   'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json',
@@ -106,17 +106,17 @@ try {
     hashes[name]=sha256(data);
   }
   include('package.json',read(repo,'plugin/package.json'));
-  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v0613/')}`,read(repo,`plugin/${workbench}/${name}`));
+  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v0616/')}`,read(repo,`plugin/${workbench}/${name}`));
   include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
   for (const name of engine) {
     const data=read(repo,`src/${name}.mjs`);
-    include(`${workbench}/lib-v0613/engine/${name}.mjs`,name==='world-pack'
+    include(`${workbench}/lib-v0616/engine/${name}.mjs`,name==='world-pack'
       ? Buffer.from(data.toString().replaceAll('../plugin/workbenches/ema-friends/lib/','../')) : data);
   }
   for (const [name,digest] of Object.entries(companion)) {
     const data=read(repo,`vendor/companion/${name}`);
     assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);
-    include(`${workbench}/lib-v0613/vendor/companion/${name}`,data);
+    include(`${workbench}/lib-v0616/vendor/companion/${name}`,data);
   }
 
   // Only the compiler sees node_modules. Only its interface manifest ships.
@@ -128,8 +128,17 @@ try {
   include('ifaces.json',read(compiler,'ifaces.json'));
   const wk=join(bundle,workbench);
   run(['--check',join(wk,'ui/town.js')]);
-  run(['--input-type=module','-e',"await import('./lib-v0613/engine/town-bilibili.mjs')"],wk);
+  run(['--input-type=module','-e',"await import('./lib-v0616/engine/town-bilibili.mjs')"],wk);
   write(tmp,'check-friends.mjs',read(repo,'scripts/check-friends.mjs'));
+  // Permission-mode Node forbids fsync even for a sandbox-owned file.
+  // Bootstrap only the empty registry with the real durable protection log;
+  // plugin loading and all HTTP checks stay in the restricted process.
+  const init=`import {mkdirSync} from 'node:fs';import {folder,projectId} from './lib-v0616/local.mjs';
+    import {openUniverse} from './lib-v0616/engine/universe.mjs';
+    if(!folder.startsWith(process.env.HOME+'/') || !process.env.HOME.includes('/ema-friends-build-'))throw Error('UNSAFE_FIXTURE');
+    mkdirSync(folder,{recursive:true,mode:0o700});
+    const api=await openUniverse({folder,projectId,automatic:false});await api.close();`;
+  execFileSync(process.execPath,['--input-type=module','-e',init],{cwd:wk,env,timeout:10000,stdio:'inherit'});
   run(['--allow-worker',join(tmp,'check-friends.mjs'),lib,bundle]);
 
   const dest=join(repo,'dist');

@@ -45,7 +45,7 @@ export function previewPolicy({projectId,worldInstanceId},current,expected,{enab
 }
 
 // Trusted ingress only. A source is not an authorization to act.
-export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,callLimits=penguinCallLimits}) {
+export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,policyChanged,callLimits=penguinCallLimits}) {
   const limits=resolveCallLimits(callLimits);
   db.exec(`
     CREATE TABLE IF NOT EXISTS people(
@@ -127,6 +127,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
         WHERE personaId=? AND permissionVersion=?`,+enabled,JSON.stringify(policy.tools),policy.catalogVersion,policy.catalogDigest,personaId,expected);
       if (!changed.changes) return false;
       control.invalidate(personaId);
+      policyChanged?.(personaId);
       return true;
     });
   }

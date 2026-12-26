@@ -1,3 +1,7 @@
+import {mkdtempDisposableSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {personalMemory} from '../src/soul-memory.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openStore } from '../src/store.mjs';
@@ -13,7 +17,7 @@ const proof=(ctx,status='CONFIRMED')=>({deliveryKey:ctx.deliveryKey,status,recei
 const actor={schemaVersion:1,worldInstanceId,subjectKind:'persona',subjectId:'alice',personaId:'alice',
   permissionVersion:1,runtimeGeneration:1,turnId:'choice',traceId:'trace'};
 const error=message=>({message});
-function fixture(t) {
+function fixture(t,options={}) {
   let time=100000, seq=0;
   const store=openStore({file:':memory:',projectId,worldInstanceId,clock:()=>time});
   const {db,now}=store;
@@ -49,7 +53,7 @@ function fixture(t) {
       },
     };
   }
-  const ports={db,tx,now,worldInstanceId,adapters,allowQQGroups:true,
+  const ports={db,tx,now,worldInstanceId,adapters,allowQQGroups:true,...options,
     incoming(input) {
       calls.incoming.push(input);
       const wakeId=actors.signal(input);
@@ -604,4 +608,192 @@ test('059 · protocol text is not a reply, including an unclaimed legacy deliver
   f.db.exec("UPDATE town_channel_outbox SET status='CONFIRMED'");
   const next=f.start({sourceMessageId:'m2'});
   assert.equal(f.service.resolve(next).prior[0].reply,null);
+});
+
+// The synthetic personal port enqueues inside the channel transaction. A
+// rollback must leave neither a command nor a partially retired local link.
+function fenced(t) {
+  let enabled=true;
+  const f=fixture(t,{active:()=>enabled,personal:{retireChannel(command) {
+    assert.ok(f.db.isTransaction);
+    f.db.prepare('INSERT INTO retirements VALUES(?)').run(JSON.stringify(command));
+  }}});
+  f.db.exec('CREATE TABLE retirements(command TEXT)');
+  const retired=()=>f.db.prepare('SELECT command FROM retirements ORDER BY rowid').all().map(r=>JSON.parse(r.command));
+  const scope=(sharingOnly=false,channel='qq')=>({...f.get(`SELECT personaId,channel,bindingVersion,shareVersion
+    FROM town_channel_links WHERE personaId='alice' AND channel=?`,channel),sharingOnly});
+  return {...f,retired,scope,pause:()=>{enabled=false;}};
+}
+
+test('R16-17 share rotation and cleanup retire only the previous grant once, atomically',async t=>{
+  const f=fenced(t),s=f.service;
+  await f.connect();f.config('allow');
+  assert.deepEqual(f.retired(),[]);
+  const first=f.scope(true);
+  f.config('allow');
+  const second=f.scope(true),deny=f.command('deny');
+  assert.throws(()=>f.tx(()=>{s.configure(deny);throw Error('rollback');}),/rollback/);
+  assert.equal(f.view().sharing,true);
+  assert.deepEqual(f.retired(),[first]);
+  s.configure(deny);s.configure(deny);f.config('deny');
+  assert.deepEqual(f.retired(),[first,second]);
+  const binding=f.scope();
+  f.config('disconnect');f.config('disconnect');
+  f.adapters.qq.control=()=>({status:'EXPIRED'});
+  await s.tick();
+  f.tx(()=>s.depart('alice'));
+  assert.deepEqual(f.retired(),[first,second,binding]);
+});
+
+test('R16-17 departure revokes each live binding once and retains accepted session provenance',async t=>{
+  const f=fenced(t),s=f.service;
+  await f.connect();await f.connect('bilibili');
+  const {sessionId}=f.start(),qq=f.scope(),video=f.scope(false,'bilibili');
+  f.tx(()=>{s.depart('alice');s.depart('alice');});
+  assert.deepEqual(f.retired().sort((a,b)=>a.channel.localeCompare(b.channel)),[video,qq]);
+  assert.equal(f.get(`SELECT sessionId FROM town_channel_inbox WHERE world=? AND personaId=? AND channel=?
+    AND bindingVersion=? AND state='ACCEPTED' AND turnId IS NOT NULL`,worldInstanceId,qq.personaId,qq.channel,qq.bindingVersion).sessionId,sessionId);
+  assert.equal(s.invalidate(qq),false);
+});
+
+test('R16-17 loss of session before dispatch fences the binding, audience loss fences only sharing',async t=>{
+  const f=fenced(t),s=f.service;
+  await f.connect();f.config('allow');
+  const share=f.scope(true);
+  s.share(actor,shareRequest);f.state.routes=false;
+  await s.tick();f.state.routes=true;
+  assert.deepEqual(f.retired(),[share]);
+  assert.equal(f.view().sharing,false);
+  const binding=f.scope();
+  f.finish(f.start());f.state.verified=false;
+  await s.tick();f.state.verified=true;
+  assert.deepEqual(f.retired(),[share,binding]);
+  assert.equal(f.view().status,'EXPIRED');
+  assert.equal(f.calls.send.length,0);
+});
+
+for (const reason of ['pause','expired']) test(`R16-17 ${reason} between claim and deferred transport blocks submission`,async t=>{
+  const f=fenced(t),ready=Promise.withResolvers();
+  await f.connect();const binding=f.scope();
+  f.finish(f.start());
+  let ctx;
+  f.adapters.qq.deferredSubmit=true;
+  f.adapters.qq.send=c=>{ctx=c;return ready.promise;};
+  const work=f.service.tick();
+  if (reason==='pause') f.pause();else f.state.verified=false;
+  assert.throws(()=>ctx.submit(()=>assert.fail('transport reached')),error('FORBIDDEN'));
+  ready.resolve(proof(ctx));await work;
+  assert.deepEqual(f.retired(),reason==='pause'?[]:[binding]);
+  assert.notEqual(f.view().deliveries[0].status,'CONFIRMED');
+  f.advance(60000);assert.equal(await f.service.tick(),false);
+});
+
+test('R16-17 expired asynchronous browse retires its own binding without persisting evidence',async t=>{
+  const f=fenced(t),ready=Promise.withResolvers();
+  await f.connect('bilibili');const binding=f.scope(false,'bilibili');
+  const browse=f.adapters.bilibili.browse;
+  f.adapters.bilibili.browse=c=>ready.promise.then(()=>browse(c));
+  const read=f.service.browse(actor,browseRequest);
+  f.state.verified=false;ready.resolve();
+  await assert.rejects(read,error('FORBIDDEN'));
+  assert.deepEqual(f.retired(),[binding]);
+  assert.equal(f.get('SELECT evidence FROM town_channel_reads').evidence,null);
+});
+
+test('R16-17 blocked lookup cannot confirm or rearm the original send',async t=>{
+  const f=fenced(t),ready=Promise.withResolvers();
+  await f.connect();f.finish(f.start());
+  f.adapters.qq.send=c=>{f.calls.send.push(c);};
+  f.adapters.qq.query=c=>ready.promise.then(()=>proof(c));
+  await f.service.tick();f.advance(2000);
+  const work=f.service.tick();f.pause();ready.resolve();await work;
+  assert.equal(f.view().deliveries[0].status,'DELIVERY_UNKNOWN');
+  f.advance(60000);assert.equal(await f.service.tick(),false);
+  assert.equal(f.calls.send.length,1);
+});
+
+test('R16-17 ACTIVE channel barrier revokes the bound session only, independently of sharing',async t=>{
+  const f=fixture(t),tmp=mkdtempDisposableSync(join(tmpdir(),'channel-barrier-'));
+  const store=openStore({file:':memory:',projectId,worldInstanceId:'registry',clock:()=>100000});
+  t.after(()=>{store.close();tmp.remove();});
+  store.db.exec("CREATE TABLE soul_registry(soulId TEXT PRIMARY KEY);INSERT INTO soul_registry VALUES('soul')");
+  const memory=personalMemory({store,folder:tmp.path,create:true});
+  store.tx(()=>memory.birth('soul',worldInstanceId,'alice',1));
+  f.db.exec(`CREATE TABLE town_presence(personaId TEXT,soulId TEXT,generation INTEGER,state TEXT);
+    INSERT INTO town_presence VALUES('alice','soul',1,'PRESENT')`);
+  const personal=memory.world(worldInstanceId,p=>p.state==='PRESENT',id=>id==='alice'?'soul':null);
+  personal.bind(f.db,()=>10);
+  const tx=fn=>personal.transaction({tx:f.tx},fn);
+  const s=f.build({personal,tx});
+  await f.connect();const {sessionId}=f.start();
+  tx(()=>{
+    for (const session of [sessionId,'other']) personal.put({personaId:'alice'},
+      {category:'note',sourceId:session,session,body:{kind:'memos',text:'fixture'}});
+  });
+  const statuses=()=>store.db.prepare('SELECT status FROM memory_entries ORDER BY rowid').all().map(r=>r.status);
+  s.configure(f.command('allow'));s.configure(f.command('deny'));
+  assert.deepEqual(statuses(),['active','active']);
+  s.configure(f.command('disconnect'));await s.tick();
+  assert.deepEqual(statuses(),['revoked','active']);
+  assert.deepEqual(store.db.prepare('SELECT status FROM memory_changes').all().map(r=>r.status),['APPLIED','APPLIED']);
+  assert.equal(f.get("SELECT count(*) n FROM memory_commands WHERE state<>'committed'").n,0);
+});
+
+test('R16-17 deferred adapter cannot confirm without transport or start it after returning',async t=>{
+  const f=fenced(t);await f.connect();f.finish(f.start());
+  let submit;
+  f.adapters.qq.deferredSubmit=true;
+  f.adapters.qq.send=c=>{submit=c.submit;return proof(c);};
+  await f.service.tick();
+  assert.equal(f.view().deliveries[0].status,'REJECTED');
+  assert.throws(()=>submit(()=>assert.fail('late transport')),error('FORBIDDEN'));
+  assert.deepEqual(f.retired(),[]);
+});
+
+test('R16-17 invalidation and stale cleanup cannot retire a replacement account',async t=>{
+  const f=fenced(t);await f.connect();const old=f.scope();
+  assert.equal(f.service.invalidate(old),true);
+  assert.equal(f.service.invalidate(old),false);
+  f.config('disconnect');await f.service.tick();await f.connect();
+  assert.equal(f.service.invalidate(old),false);
+  assert.deepEqual(f.retired(),[old]);
+  assert.equal(f.view().connected,true);
+});
+
+for (const mode of ['notSubmitted','wrongKey','noEvidence','http401']) {
+  test(`R16-17 revoked send settles only its own explicit rejection (${mode})`,async t=>{
+    const f=fenced(t),ready=Promise.withResolvers();
+    await f.connect();
+    const {deliveryKey}=f.finish(f.start());
+    let context;
+    f.adapters.qq.deferredSubmit=true;
+    f.adapters.qq.send=c=>{context=c;return ready.promise;};
+    const work=f.service.tick();
+    if (mode==='http401') context.submit(()=>f.calls.send.push(deliveryKey));
+    f.config('disconnect');
+    if (mode!=='http401') assert.throws(()=>context.submit(()=>f.calls.send.push(deliveryKey)),error('FORBIDDEN'));
+    ready.resolve({deliveryKey:mode==='wrongKey'?'other':deliveryKey,status:'REJECTED',
+      ...(mode==='http401'?{httpStatus:401}:mode==='noEvidence'?{}:{notSubmitted:true})});
+    await work;
+    const row=f.get('SELECT status,due,receiptRef FROM town_channel_outbox WHERE deliveryKey=?',deliveryKey);
+    const status=['notSubmitted','http401'].includes(mode)?'REJECTED':'DELIVERY_UNKNOWN';
+    assert.deepEqual({...row},{status,due:null,receiptRef:null});
+    await f.service.tick();f.advance(60000);
+    assert.equal(await f.service.tick(),false);
+    assert.deepEqual(f.calls.send,mode==='http401'?[deliveryKey]:[]);
+    assert.equal(f.calls.query.length,0);
+  });
+}
+
+test('R16-17 late rejection cannot replace a newer confirmed lookup',async t=>{
+  const f=fenced(t),ready=Promise.withResolvers();
+  await f.connect();const {deliveryKey}=f.finish(f.start());
+  f.adapters.qq.send=c=>{f.calls.send.push(c);return ready.promise;};
+  const work=f.service.tick();
+  f.advance(31000);await f.service.tick();
+  ready.resolve({deliveryKey,status:'REJECTED',httpStatus:401});await work;
+  const row=f.get('SELECT status,receiptRef,due FROM town_channel_outbox WHERE deliveryKey=?',deliveryKey);
+  assert.deepEqual({...row},{status:'CONFIRMED',receiptRef:'evidence',due:null});
+  assert.equal(f.calls.send.length,1);
+  assert.equal(f.calls.query.length,1);
 });

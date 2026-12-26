@@ -1,80 +1,74 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {join} from 'node:path';
 import {sdk,tool} from './ab-fixture.mjs';
 import {chatCatalogVersion} from '../src/tool-catalog.mjs';
 import {universeFixture} from './r16-universe-fixture.mjs';
+import {acquireWriter} from '../src/town-maintenance.mjs';
+import {openStore} from '../src/store.mjs';
+import {personalMemory} from '../src/soul-memory.mjs';
 
-const oldRows=(id,label,count=1)=>`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<${count})
-  INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,createdAt,updatedAt,sourceSessionId)
-  SELECT '${label}'||x,'${id}',CASE WHEN x=2 THEN 'relationship_note' ELSE 'preference' END,'self','${label}'||x,1,1,
-    CASE WHEN x%2=0 THEN 'original-secret-room' END FROM n;`;
-const pageValues=p=>Object.values(p.groupedCognitions).flat().map(x=>x.value);
-const select=async(f,w,id)=>{
-  const version=(await f.state(w)).growthVersion;
-  const b={id,version,tab:'profile',before:0};
-  const local=await f.req('growth',w,b);
-  return {local,read:(opts={},status)=>f.req('world/growth',w,{...b,ref:local.origins?.[0]?.ref,mode:'archive',...opts},status)};
-};
+const page=(f,w,id,tab,options={},status=200)=>f.req('growth',w,{schemaVersion:2,id,tab,cursor:null,...options},status);
 const change=(f,{worldInstanceId,scope,revision,runGeneration},mode)=>f.req('world/mode',null,{worldInstanceId,scope,revision,runGeneration,mode});
 
-// Simulate the old certificates in an isolated installation. The old personal
-// rows have no cross-world grant. Opening an archive must never mint one.
-test('R16 · 已完成旧单在原域查档，跨页、同名、重启、来源停用与当前记录隔离',async t=>{
+test('R16-18 · three stays share one newest-first authorized timeline, snapshots survive unrelated messages',async t=>{
   const f=await universeFixture(t);
   for (let i=0;i<2;i++) await f.req('world/create',null,{presetId:'preset.seaside',version:'1.0.0'});
   let [a,b]=await f.list();
-  await f.add(a,'alice');await f.add(a,'bob');await f.add(b,'alice');
-  await f.edit(a,oldRows('alice','海边',78)+oldRows('bob','旁人')+`
-    INSERT INTO cognition_summaries(summaryId,worldInstanceId,personaId,permissionVersion,session,sleepActivityId,summaryText,semanticTags,sourceEventIds,createdAt)
-    VALUES ('hidden-id','${a.worldInstanceId}','alice',1,'','sleep','港湾的记忆','["潮水"]','["legacy"]',1000),
-           ('other-id','${a.worldInstanceId}','alice',1,'original-secret-room','sleep','私聊摘要','[]','[]',1000);`);
-  [a,b]=await f.list();
-  assert.equal((await f.req('world/transfer',b,await f.command(b,'alice'))).stage,'DONE');
-  const [row]=f.read(null,'SELECT targetId FROM soul_transfers');const id=row.targetId;
-  assert.notEqual(id,'alice');
-  const first=await select(f,b,id);
-  assert.equal(first.local.origins.length,1);assert.equal(first.local.origins[0].available,true);
-  assert.deepEqual(pageValues(await first.read({mode:'carried'})),[]);
-  const milestone=await first.read({mode:'carried',tab:'memory'});
-  assert.equal(milestone.items.length,1);assert.equal(milestone.items[0].title,'离开原世界');
-  await f.edit(b,oldRows(id,'新家'));
-  [a,b]=await f.list();
-  const baseline=()=>[a,b].map(w=>['persona_cognitions','cognition_summaries','cognition_history','cognition_soul','town_messages','soul_turn_inputs','town_passages','gate_attempt'].map(table=>f.read(w,`SELECT * FROM ${table} ORDER BY rowid`)));
-  const previous=baseline(),{local,read}=await select(f,b,id);
-  await read({ref:first.local.origins[0].ref},409);
-  assert.deepEqual(pageValues(local),['新家1']);
-  const all=[];
-  for(let before=0;;) {
-    const page=await read({before});
-    assert.doesNotMatch(JSON.stringify(page),/original-secret-room|editTarget|cognitionId|sourceEventId|sourceSessionId|旁人|新家/);
-    all.push(...pageValues(page));
-    if(!page.more) break;
-    assert.equal(typeof page.next,'string');assert.notEqual(page.next,before);
-    await read({before:page.next,tab:'relations'},409);
-    before=page.next;
-  }
-  assert.equal(all.length,78);assert.equal(new Set(all).size,78);
-  assert.equal((await read({tab:'relations'})).items.length,1);
-  assert.deepEqual((await read({tab:'memory'})).items,[]);
-  const sleep=await read({tab:'growth'});
-  assert.match(JSON.stringify(sleep),/港湾的记忆/);assert.doesNotMatch(JSON.stringify(sleep),/hidden-id|私聊摘要|editTarget/);
-  assert.deepEqual((await read({mode:'carried',tab:'growth'})).items,[]);
-  await read({id:'alice'},409);await read({ref:'fabricated'},409);await read({version:0},409);
-  await read({tab:'diary'},400);await read({editSession:'forged'},400);
-  await f.req('growth',a,{id:'alice',version:(await f.state(a)).growthVersion,tab:'profile',before:0},404);
-  assert.deepEqual(baseline(),previous);assert.equal(f.calls(),0);
-  await change(f,a,'paused');await read({},409);
-  const paused=await select(f,b,id);assert.equal(paused.local.origins[0].available,false);
-  await paused.read({},409);
-  await change(f,(await f.list())[0],'normal');
-  assert.equal(pageValues(await (await select(f,b,id)).read()).length,20);
-  await f.edit(a,"UPDATE people SET permissionVersion=permissionVersion+1 WHERE personaId='alice'");
-  [a,b]=await f.list();
-  const revoked=await select(f,b,id);assert.equal(revoked.local.origins[0].available,false);await revoked.read({},409);
-  assert.deepEqual(pageValues(revoked.local),['新家1']);
+  await f.add(a,'alice');await f.add(a,'bob');
+  for (const target of [b,a]) assert.equal((await f.req('world/transfer',target,await f.command(target,'alice'))).stage,'DONE');
+  const {folder,projectId,clock}=f.config;
+  await f.close();const unlock=acquireWriter(folder),expected=[];
+  const store=openStore({file:join(folder,'universe.sqlite'),worldInstanceId:'ema-universe-v1',projectId,clock});
+  try {
+    const memory=personalMemory({store,folder});
+    const segments=store.db.prepare("SELECT * FROM life_segments WHERE personaId='alice' ORDER BY generation").all();
+    assert.equal(segments.length,3);
+    store.tx(()=>{
+      for (let i=0;i<44;i++) {
+        const {soulId,generation,worldInstanceId:origin,startTick}=segments[Math.floor(i/15)];
+        const known=i%15!==0,owner=i%15!==7,title=owner?`海边${i}`:'隐藏干扰';
+        const {memoryId}=memory.commit({soulId,generation,origin,category:'note',sourceId:`diary-${i}`,owner,self:true,
+          permissionVersion:1,tick:known?startTick:null,body:{kind:'diary',title,text:'合成日记'}},randomUUID());
+        if (owner) expected.push({generation,known,title,memoryId});
+      }
+    });
+  } finally {store.close();unlock();}
+  expected.sort((a,b)=>b.generation-a.generation || Number(b.known)-Number(a.known) || (b.memoryId>a.memoryId?1:-1));
+  await f.boot();[a,b]=await f.list();
+  const read=(opts,status)=>page(f,a,'alice','diary',opts,status);
+  const first=await read(),second=await read({cursor:first.nextCursor});
+  const state=await f.state(a);
+  await f.req('message',a,{version:state.version,room:'public',text:'问候',mention:null});
+  const third=await read({cursor:second.nextCursor});
+  assert.deepEqual([first,second,third].map(r=>r.items.length),[20,20,1]);
+  assert.equal(first.prevCursor,null);assert.equal(third.nextCursor,null);
+  const items=[...first.items,...second.items,...third.items];
+  assert.deepEqual(items.map(x=>x.title),expected.map(x=>x.title));
+  assert.equal(items.filter(x=>x.precision==='segment' && x.at===null).length,3);
+  assert.doesNotMatch(JSON.stringify(items),/soulId|worldInstanceId|memoryId|origins|editTarget|隐藏干扰/);
+  const mid=await read({anchorRef:items[18].anchorRef});
+  const newer=await read({cursor:mid.prevCursor}),older=await read({cursor:mid.nextCursor});
+  assert.deepEqual([...newer.items,...mid.items,...older.items],items);
+  await page(f,a,'bob','diary',{cursor:first.nextCursor},409);
+  assert.equal((await page(f,a,'bob','diary')).state,'empty');
+  await read({filter:'diary',cursor:first.nextCursor},409);await read({origin:'fabricated'},400);
+  await f.req('world/growth',a,{id:'alice',mode:'archive'},409);
+  await f.req('growth',a,{id:'alice',version:1,tab:'profile',before:0},409);
+  await page(f,b,'alice','diary',{},403);
+  await change(f,b,'paused');
+  assert.deepEqual((await read()).items,first.items);
+  assert.match(f.read(null,`EXPLAIN QUERY PLAN SELECT * FROM memory_timeline WHERE soulId=? AND tab=? AND watermark<=?
+    ORDER BY generation DESC,elapsed DESC,causal DESC,memoryId DESC LIMIT 20`,'alice','diary',99).map(r=>r.detail).join(' '),/memory_page/);
+  await f.edit(b,"UPDATE people SET permissionVersion=permissionVersion+1 WHERE personaId='alice'");
+  [a,b]=await f.list();await read({cursor:first.nextCursor},409);
+  const after=await read();assert.doesNotMatch(JSON.stringify(after),/隐藏干扰/);
+  assert.equal(f.read(null,"SELECT count(*) n FROM memory_timeline WHERE tab='diary'")[0].n,27);
+  assert.equal(f.calls(),0);
 });
 
-test('R16 · 在原档查到同轮已读发送事实，重访后多跳不复活遗忘记录',async t=>{
+test('R16 · 同轮已读发送事实和本人认知跨多次穿越可查，原文仅留会话',async t=>{
   const actions=[];
   const f=await universeFixture(t,{catalogVersion:chatCatalogVersion,idleRhythm:'legacy30m',async generate({wire,permit}){
     assert.ok(permit(Buffer.byteLength(wire)));
@@ -83,7 +77,7 @@ test('R16 · 在原档查到同轮已读发送事实，重访后多跳不复活�
   for(let i=0;i<3;i++) await f.req('world/create',null,{presetId:'preset.seaside',version:'1.0.0'});
   let [a,b,c]=await f.list();await f.add(a,'alice');
   const move=async w=>assert.equal((await f.req('world/transfer',w,await f.command(w,'alice'))).stage,'DONE');
-  const owner=async w=>select(f,w,(await f.state(w)).people[0].id);
+  const owner=async (w,tab='profile')=>page(f,w,(await f.state(w)).people[0].id,tab);
   const initial=await f.state(a),room=initial.people[0].session;
   await f.req('message',a,{version:initial.version,room,text:'第一封私信',mention:null});
   actions.push(tool('readChat',{}),tool('sendChat',{room,text:'第一封回信'}));await f.pulse(1);
@@ -91,21 +85,14 @@ test('R16 · 在原档查到同轮已读发送事实，重访后多跳不复活�
   actions.push(tool('remember',{operation:'store',kind:'preference',subject:'self',value:'旧日偏好'}));
   await f.pulse(1801);
   await move(b);
-  const visit=await owner(b),memory=await visit.read({tab:'memory'});
-  assert.equal(memory.items.length,1);assert.equal(memory.items[0].at,sent.at);
+  const memory=await owner(b,'memory');
+  assert.equal(memory.items.length,1);assert.equal(memory.items[0].category,'exchange');
+  assert.match(memory.items[0].source,/已读与发送回执/);
   assert.doesNotMatch(JSON.stringify(memory),/私信|回信|room|seq|receipt|editTarget/);
-  assert.match(JSON.stringify(await visit.read({mode:'carried'})),/旧日偏好/);
-  await move(c);
-  const latest=await owner(c);assert.equal(latest.local.origins.length,2);
-  assert.equal(latest.local.origins[0].name,latest.local.origins[1].name);
-  assert.doesNotMatch(JSON.stringify(await latest.read()),/旧日偏好/);
-  assert.match(JSON.stringify(await latest.read({ref:latest.local.origins[1].ref})),/旧日偏好/);
-  // Inject the exact non-content marker left by replaceCognition on a remote
-  // forget. No grant, receipt or body is created by this fault fixture.
-  await f.edit(c,"UPDATE cognition_soul SET status='forgotten',body=NULL WHERE category='cognition' AND json_extract(body,'$.value')='旧日偏好'");
-  [a,b,c]=await f.list();const forgotten=await owner(c);
-  for (const mode of ['archive','carried']) assert.doesNotMatch(JSON.stringify(await forgotten.read({mode,ref:forgotten.local.origins[1].ref})),/旧日偏好/);
-  await move(a);assert.doesNotMatch(JSON.stringify((await owner(a)).local),/旧日偏好/);
-  await move(b);const again=await owner(b);
-  assert.equal(again.local.origins.length,2);assert.doesNotMatch(JSON.stringify(await again.read()),/旧日偏好/);
+  for (const target of [b,c,a,b]) {
+    if (target!==b || (await f.state(b)).people.length===0) await move(target);
+    assert.equal((await owner(target)).items.filter(r=>r.text.includes('旧日偏好')).length,1);
+    assert.equal((await owner(target,'memory')).items.filter(r=>r.category==='exchange').length,1);
+  }
+  assert.equal(f.read(null,"SELECT count(*) n FROM memory_entries WHERE category='exchange'")[0].n,1);
 });

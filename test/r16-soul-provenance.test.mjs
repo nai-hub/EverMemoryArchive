@@ -34,7 +34,7 @@ async function fixture(t) {
     assert.equal(res.status,200,`${op}: ${res.body.error}`);return res.body;
   }
   function read(w,fn) {
-    const db=new DatabaseSync(join(tmp.path,'worlds',w.worldInstanceId,'town.sqlite'),{readOnly:true});
+    const db=new DatabaseSync(w ? join(tmp.path,'worlds',w.worldInstanceId,'town.sqlite') : join(tmp.path,'universe.sqlite'),{readOnly:true});
     try {return fn(db);} finally {db.close();}
   }
   for (let i=0;i<2;i++) {
@@ -53,11 +53,15 @@ async function fixture(t) {
     const {ref,generation,source}=candidates.find(p=>p.name===name);
     assert.equal((await req('world/transfer',w,{ref,generation,source,target})).stage,'DONE');
   };
-  return {a,b,req,read,pulse,message,transfer,steps,requests,outputs};
+  const grant=(category,value)=>read(null,db=>db.prepare(`SELECT e.origin,e.revision,g.independent,g.self,g.owner,g.public,g.session
+    FROM memory_entries e JOIN memory_revisions r USING(soulId,memoryId,revision)
+    JOIN memory_grants g USING(soulId,memoryId,revision) WHERE e.status='active' AND e.category=?
+    AND coalesce(json_extract(r.body,'$.value'),json_extract(r.body,'$.text'))=?`).get(category,value));
+  return {a,b,req,read,pulse,message,transfer,steps,requests,outputs,grant};
 }
 
 test('R16-06 · actual autonomous readChat → preference and diary stay local across transfer',async t=>{
-  const {a,b,read,pulse,message:send,transfer,steps,requests,outputs}=await fixture(t);
+  const {a,b,read,grant,pulse,message:send,transfer,steps,requests,outputs}=await fixture(t);
   const message='私信样本紫藤花',preference='合成偏好紫色花束',diary='合成日记花架';
   const room=await send(message);
   await pulse(); // close the original notification without opening chat
@@ -78,9 +82,16 @@ test('R16-06 · actual autonomous readChat → preference and diary stay local a
       WHERE t.turnId=?`).get(turnId);
     assert.equal(source.contentRef,'initiative');assert.equal(source.sessionId,null);
     assert.equal(source.restrictedBy,'readChat');assert.equal(portableTurn(db,turnId),false);
-    assert.ok(db.prepare('SELECT 1 FROM persona_cognitions WHERE sourceEventId=? AND value=?').get(source.wakeId,preference));
-    assert.ok(db.prepare('SELECT 1 FROM town_notes n JOIN town_tools r USING(receipt) WHERE r.turnId=? AND n.text=?').get(turnId,diary));
+    assert.equal(db.prepare('SELECT count(*) n FROM persona_cognitions').get().n,0);
+    assert.ok(db.prepare(`SELECT 1 FROM town_tools r JOIN native_calls n USING(turnId,callId)
+      WHERE r.turnId=? AND n.state='returned' AND n.receiptId=r.receipt AND json_extract(r.result,'$.status')='saved'`).get(turnId));
   });
+  const note=grant('note',diary);
+  assert.equal(note.owner,1);assert.equal(note.independent,0);assert.equal(note.public,0);
+  const restricted=grant('cognition',preference);
+  assert.equal(restricted.origin,a.worldInstanceId);
+  assert.equal(restricted.self,1);assert.equal(restricted.owner,1);
+  assert.equal(restricted.public,0);assert.equal(restricted.independent,0);
   // Another independent wake has no focus or read tool, but the actual
   // selected preference must not let it launder the first turn's data.
   const later=requests.length,derived='再加工的花园札记';
@@ -93,12 +104,20 @@ test('R16-06 · actual autonomous readChat → preference and diary stay local a
   read(a,db=>{
     assert.equal(db.prepare('SELECT restrictedBy FROM soul_turn_inputs WHERE turnId=?').get(requests[later].sessionId).restrictedBy,'memory');
   });
+  assert.equal(grant('note',derived).independent,0);
+  assert.equal(grant('note',derived).owner,0);
   await transfer(b,'alice');
   read(b,db=>{
     const carried=db.prepare('SELECT body FROM cognition_soul UNION ALL SELECT body FROM goal_soul UNION ALL SELECT body FROM town_soul_notes').all();
-    assert.ok(carried.length>0); // the passage itself still has portable physical history
+    assert.equal(carried.length,0);
     for (const value of [message,preference,diary,derived]) assert.equal(JSON.stringify(carried).includes(value),false);
   });
+  const start=requests.length;
+  for (const query of [message,preference,diary,derived]) steps.push(tool('recall',{query}));
+  await pulse(1801);
+  assert.equal(steps.length,0);
+  for (const result of outputs.slice(-4)) assert.equal(result.status,'unknown');
+  for (const value of [message,preference,diary,derived]) assert.ok(!JSON.stringify(data(requests[start])).includes(value));
 });
 
 test('R16-06 · missing proof, focused inbox, nested notes, memory and unknown tool results fail closed',t=>{
@@ -176,7 +195,7 @@ test('R16-06 · ambiguous public mention is rejected instead of selecting the fi
 });
 
 test('R16-06 · a later read retracts an earlier provisional grant and blocks derived personal intentions',async t=>{
-  const {a,b,read,pulse,message,transfer,steps,outputs,requests}=await fixture(t);
+  const {a,b,read,grant,pulse,message,transfer,steps,outputs,requests}=await fixture(t);
   await message('仅供本地的问候');await pulse();
   const index=requests.length,preference='预先记录的茶盏',intention='稍后擦拭茶盏';
   steps.push(tool('remember',{operation:'store',kind:'preference',subject:'self',value:preference}),
@@ -185,12 +204,19 @@ test('R16-06 · a later read retracts an earlier provisional grant and blocks de
   assert.deepEqual(outputs.map(o=>o.status),['remembered','history','committed']);
   read(a,db=>{
     const {sessionId:turnId}=requests[index];
-    assert.ok(db.prepare(`SELECT 1 FROM persona_cognitions p JOIN cognition_soul_grants g USING(cognitionId)
-      WHERE g.turnId=? AND p.value=?`).get(turnId,preference));
+    assert.ok(db.prepare(`SELECT 1 FROM native_calls WHERE turnId=? AND state='returned'`).get(turnId));
     assert.ok(db.prepare('SELECT 1 FROM intentions WHERE sourceEventId=? AND text=?').get(turnId,intention));
     assert.equal(portableTurn(db,turnId),false);
   });
+  const restricted=grant('cognition',preference);
+  assert.equal(restricted.independent,0);assert.equal(restricted.owner,1);assert.ok(restricted.revision>1);
+  const goal=grant('goal',intention);
+  assert.equal(goal.self,1);assert.equal(goal.owner,0);assert.equal(goal.independent,0);
   await transfer(b,'alice');
+  const start=requests.length;
+  steps.push(tool('recall',{query:preference}));await pulse(1801);
+  assert.equal(outputs.at(-1).status,'unknown');
+  assert.ok(!JSON.stringify(data(requests[start])).includes(intention));
   read(b,db=>{
     const packet=JSON.stringify(db.prepare('SELECT body FROM cognition_soul UNION ALL SELECT body FROM goal_soul').all());
     assert.equal(packet.includes(preference),false);assert.equal(packet.includes(intention),false);

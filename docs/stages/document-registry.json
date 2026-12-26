@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-24",
+  "updatedAt": "2026-12-26",
   "canonicalPlan": "docs/design/设计哲学与架构原则.md",
   "entries": [
     {
       "path": "docs/design/设计哲学与架构原则.md",
       "status": "canonical",
       "owner": "ema_leader",
-      "purpose": "正式版唯一产品设计与架构基准，1.4 明确灵魂身份与个人记忆连续性、世界事实边界和工坊倒序"
+      "purpose": "正式版唯一产品设计与架构基准，1.7 明确最小干预、独立灵魂、本人有效认知默认可用、记忆整合、长期回想及信息与执行边界"
     },
     {
       "path": "docs/design/文档体系的成套性原则.md",
@@ -55,7 +55,7 @@
       "path": "docs/design/architecture/06-记忆与成长系统.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "L1 · 按灵魂归属的连续历史、语义分类、检索、修订、强化、遗忘与睡眠整理"
+      "purpose": "L1 · 按灵魂归属的连续历史、语义分类、检索、修订、强化、遗忘、睡眠整合、全历史检索与回想折叠"
     },
     {
       "path": "docs/design/architecture/07-意愿与自主生活系统.md",
@@ -217,13 +217,13 @@
       "path": "docs/engineering/实库安全与数据保护.md",
       "status": "active",
       "owner": "ema_ops",
-      "purpose": "各世界数据库、单写者、隔离测试与前向迁移"
+      "purpose": "世界与个人数据库、独立保护日志、单写者、隔离测试与前向迁移"
     },
     {
       "path": "docs/engineering/受管发布与热更新.md",
       "status": "active",
       "owner": "ema_ops",
-      "purpose": "发布门禁、两份整批备份、热更新续办与实库核验"
+      "purpose": "发布门禁、整批备份、热更新续办、M6 独立停写迁移与实库核验"
     },
     {
       "path": "docs/engineering/事故防复发规范.md",
@@ -289,7 +289,7 @@
       "path": "docs/stages/rebuild/08-数据保护与切换.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第八阶段数据保护、界面改版、0.5.3–0.5.6 热更新与回退限制"
+      "purpose": "数据保护、受管切换、回退限制与历版上线记录，含 0.6.14 在线记忆迁移切换与实库复核"
     },
     {
       "path": "docs/stages/rebuild/08-A-架构差距清单与完善计划.md",
@@ -445,7 +445,7 @@
       "path": "docs/stages/rebuild/问题修补记录.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "跨阶段「问题修补」台账：记录线上诊断根因、即时热修补版本（0.6.5 起居/社交/预算/90种标准食材/光照睡眠）与验证上线证据"
+      "purpose": "跨阶段「问题修补」台账：线上诊断、修补计划与实现指南、验收和发布证据，含已纳入第十七阶段的 HF-18～22 原始问题与修补依据"
     },
     {
       "path": "docs/stages/rebuild/15-人类行为仿真演进开发计划.md",
@@ -475,25 +475,37 @@
       "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十六阶段多元世界开发计划，16-M1 世界包内核、16-M2 自主创建与管理、16-M3 唯一灵魂与穿越、16-M4 官方异世界、16-M5 进阶创世与分享、16-M6 统一角色记忆与成长时间线，R16-01~19"
+      "purpose": "第十六阶段多元世界开发计划，16-M1 世界包内核、16-M2 自主创建与管理、16-M3 唯一灵魂与穿越、16-M4 官方异世界、16-M5 进阶创世与分享、16-M6 统一角色记忆与成长时间线（0.6.14 已上线），R16-01~19"
     },
     {
       "path": "docs/stages/rebuild/16-异世界沙盒引擎与自由创世开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十六阶段多元世界开发指南，WorldPack v1、应用预算、居住权与往返、官方预设、创世与分享、受管热更新，16-M6 个人域归属与投递、旧档迁移、时间倒序分页及恢复验证"
+      "purpose": "第十六阶段多元世界开发指南，WorldPack v1、应用预算、居住权与往返、官方预设、创世与分享、受管热更新，16-M6 个人域归属与投递、旧档停写迁移、I11 v2 时间倒序分页、保护日志与恢复验证"
     },
     {
-      "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发计划.md",
+      "path": "docs/stages/rebuild/17-角色真人感与自主生活开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段开发计划（四层扩展与视觉资源方案已确认，未编码）。保留 Bilibili 只读修复，规划 L1/L2、VisualPack v1、CCv2/CCv3、L3 玩法契约、L4 宿主注册校验、创作者工具及 R17-01～12 与视觉子项"
+      "purpose": "第十七阶段角色真人感与自主生活，承接 HF-18～22，六个里程碑、R17-01～21（含长期回想规模对照）与交付边界"
     },
     {
-      "path": "docs/stages/rebuild/17-Bilibili接口修复与开源Mod生态开发指南.md",
+      "path": "docs/stages/rebuild/17-角色真人感与自主生活开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段开发指南。Bilibili 只读修复、按世界启停、L1 内容与 VisualPack v1 绑定和回退、I11 只读场景、L2 规则与具身回执、角色卡导入、L3 静态契约、L4 宿主授权、CLI 与隔离验收路径"
+      "purpose": "第十七阶段实施与验证：个人记忆去权限化与认知连续性、睡眠整合、全历史检索与回想去重、关系与体验、日常节律、长期目标、穿越选择、私聊回顾与安全交接"
+    },
+    {
+      "path": "docs/stages/rebuild/18-Bilibili接口修复与开源Mod生态开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十八阶段开发计划（四层扩展与视觉资源方案已确认，未编码）。保留 Bilibili 只读修复，规划 L1/L2、VisualPack v1、CCv2/CCv3、L3 玩法契约、L4 宿主注册校验、创作者工具及 R18-01～12 与视觉子项"
+    },
+    {
+      "path": "docs/stages/rebuild/18-Bilibili接口修复与开源Mod生态开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十八阶段开发指南。Bilibili 只读修复、按世界启停、L1 内容与 VisualPack v1 绑定和回退、I11 只读场景、L2 规则与具身回执、角色卡导入、L3 静态契约、L4 宿主授权、CLI 与隔离验收路径"
     },
     {
       "path": "docs/README.md",

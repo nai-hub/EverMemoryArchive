@@ -1,4 +1,4 @@
-import {portableTurn} from './soul-provenance.mjs';
+import {portableTurn,turnSources} from './soul-provenance.mjs';
 import { createHmac, randomUUID } from 'node:crypto';
 import { digest, id, previewPolicy, sessionKey, containsToolProtocol } from './runtime.mjs';
 import { currentPolicy, lifeCatalogVersion, sceneCatalogVersion, toolCatalogVersion, sceneTownTools } from './tool-catalog.mjs';
@@ -1398,7 +1398,7 @@ const soulFields = {
 const soulSources = new Set([...stages.keys(), 'resident.departed','resident.arrived','perception.local','presence.moved','item.transferred',
   'item.consumed','object.changed','social.spoken','invitation.changed','intent.changed','plan.changed',
   'environment.applied','environment.expired']);
-function personalDescription(d,source) {
+export function personalDescription(d,source) {
   const result = {};
   for (const key of ['status','action','place','from','to','kind','name','item','portions','portion','stage','progress',
     'total','reasonCode','topic','context','choice','goal','operation','state','decision','revision','held','partial',
@@ -1420,9 +1420,26 @@ function personalDescription(d,source) {
   return result;
 }
 
+// The planning adapter is constructed separately with this same connection.
+// Bind only the command callback, never a global current person or world.
+const intentionWriters=new WeakMap();
+
 export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,notesLookup,onCognitionChanged,
-  soulFor,localFor,soulAuthority}) {
+  soulFor,localFor,soulAuthority,personal}) {
   const soul = soulMemoryPolicy({db,worldInstanceId,person,soulFor,localFor,soulAuthority}, 'cognition');
+  if (personal) intentionWriters.set(db,(c,intentId)=>{
+    const row=db.prepare(`SELECT * FROM intentions WHERE personaId=? AND permissionVersion=? AND intentId=?`)
+      .get(c.personaId,c.permissionVersion,intentId);
+    if (row?.scope!=='personal') return;
+    const {text,revision,expiresAt,active}=row;
+    const tick=clock();
+    const status=!active?'withdrawn':active===2?'suspended':expiresAt!=null && expiresAt<=tick?'expired':'open';
+    const sources=turnSources(db,c.turnId).filter(r=>r.category!=='goal' || r.sourceId!==intentId || r.origin!==worldInstanceId).map(sourceOf);
+    const independent=!c.sessionId && !isPublicContext(c) && portableSource(c.turnId,c.personaId,c.permissionVersion,c.triggerRef);
+    const receipt=personal.put(personalContext(c),{category:'goal',sourceId:intentId,tick,independent,owner:false,
+      session:c.sessionId ?? '',sources,body:{category:'intention',text,revision,expiresAt,status}});
+    if (independent) provisional(c,receipt,'goal');
+  });
   if (!text(worldInstanceId) || ![tx,person,now].every(fn => typeof fn === 'function')) throw Error('INVALID_SCOPE');
   const setup = () => {
     db.exec(`CREATE TABLE IF NOT EXISTS cognition_history(
@@ -1894,6 +1911,22 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     return portableSource(turnId,personaId,pv);
   }
   function grantRelation(c,peer,version,eventId,evidenceId) {
+    if (personal) {
+      const peerSoul=soul.bound(peer);
+      if (!peerSoul || peerSoul===soul.bound(c.personaId)) return;
+      const row=db.prepare(`SELECT * FROM relationship_evidence WHERE worldInstanceId=? AND ownerPersonaId=?
+        AND permissionVersion=? AND targetSubjectId=? AND version=?`).get(...binding(c,peer),version);
+      const independent=!c.sessionId && !isPublicContext(c) && relationSource(c.personaId,c.permissionVersion,peer,eventId,evidenceId,c.turnId);
+      const ctx=personalContext(c);
+      if (row.clarifiesVersion!=null) {
+        const prior=personal.list(ctx,'relation').find(r=>r.origin===worldInstanceId && r.body.peerSoul===peerSoul && r.body.version===row.clarifiesVersion);
+        if (!prior) throw Error('STALE_VERSION');
+        personal.put(ctx,{...revisionOf(prior),body:{...prior.body,clarifiedByVersion:version},tick:clock()});
+      }
+      personal.put(ctx,{category:'relation',sourceId:digest([peerSoul,version]),body:relationBody(row,peerSoul),
+        tick:clock(),sources:[eventId],independent,session:c.sessionId ?? ''});
+      return;
+    }
     if (!soulFor || session(c)!=='' || isPublicContext(c) ||
         !relationSource(c.personaId,c.permissionVersion,peer,eventId,evidenceId,c.turnId)) return;
     db.prepare('INSERT INTO cognition_soul_grants(cognitionId,permissionVersion,fingerprint,turnId) VALUES(?,?,?,?)')
@@ -2232,8 +2265,21 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       commitRef,fingerprint,source,occurredAt,observation?.observedAt ?? null,learnedAt,projection.category === 'direct' ? d.version : null,
       JSON.stringify(projection),topic ?? null,choice ?? null,setting,opposed?.version ?? null,
       claimKey,claimValue);
-    indexHistoryEntry({ personaId: e.personaId, permissionVersion: e.permissionVersion, session: key, version, eventId, source, occurredAt, projection });
-    reconcileContradictedFacts(e, d, eventId, occurredAt);
+    if (personal) {
+      const tick=clock?.() ?? occurredAt;
+      const importance=computeImportance(source,projection);
+      const ageSeconds=Math.max(0,tick-occurredAt);
+      const independent=!key && soulSources.has(source);
+      const body={source,version,occurredAt,observedAt:observation?.observedAt ?? null,learnedAt,
+        category:projection.category,description:personalDescription(projection.description,source),
+        importance,recallCount:0,lastRecalledAt:null,stabilityDays:computeStabilityDays(importance),
+        consolidatedAt:null,reachability:'vivid',ageSeconds,elapsedSeconds:ageSeconds,versionGap:0};
+      personal.put(personalContext(e),{category:'history',sourceId:eventId,body,tick,independent,
+        session:e.sessionId ?? d.sessionId ?? '',delivery:e.delivery});
+    } else {
+      indexHistoryEntry({ personaId: e.personaId, permissionVersion: e.permissionVersion, session: key, version, eventId, source, occurredAt, projection });
+      reconcileContradictedFacts(e,d,eventId,occurredAt);
+    }
     recordCoPresenceRelation(e, d, key, eventId, occurredAt);
   }
 
@@ -2329,6 +2375,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       worldInstanceId,
       personaId: e.personaId,
       permissionVersion: e.permissionVersion,
+      ...(e.delivery && {delivery:e.delivery}),
       ...(e.runtimeGeneration !== undefined && { runtimeGeneration: e.runtimeGeneration }),
       ...(sessionKeyValue ? { sessionId: e.sessionId, bindingVersion: e.bindingVersion } : {}),
       purpose: 'memory',
@@ -2497,6 +2544,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function editSummary(input) {
+    if (personal) throw Error('FORBIDDEN');
     return write(() => {
       if (!object(input)) throw Error('INVALID_ARGUMENT');
       const { summaryId, personaId, summaryText, semanticTags } = input;
@@ -2854,7 +2902,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   const write = fn => db.isTransaction ? fn() : tx(fn);
 
   function isPublicContext(c, opts = {}) {
-    if (opts?.isPublic === true || opts?.publicOnly === true) return true;
+    if (c?.public===true || opts?.isPublic === true || opts?.publicOnly === true) return true;
     if (c?.isPublicRoom === true || c?.room === 'public' || c?.scope === 'public' || c?.scope === 'group') return true;
     if (c?.sessionId === 'public') return true;
     const bv = c?.bindingVersion ?? c?.permissionVersion;
@@ -3499,7 +3547,14 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     }
   }
   const history = (...args) => withReadTx(() => read(...args));
-  const context = c => history(c, '', 'context', { purpose: 'context' });
+  function context(c) {
+    if (!personal) return history(c,'','context',{purpose:'context'});
+    if (!readable(c,'context')) return [];
+    const hits=personalHits(c,'context',{surfaceOnly:true}).slice(0,policy.context);
+    const result=hits.map(h=>h.fragment);
+    selections.set(result,hits);
+    return result;
+  }
 
   function getRefKey() {
     if (!hasTable('world_seed')) return null;
@@ -3556,6 +3611,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     }));
   }
   function availableCognitions(c,opts) {
+    if (personal) {
+      const ctx=personalContext(c);
+      const rows=personal.list(ctx,'cognition',{purpose:opts?.purpose ?? 'memory',limit:opts?.limit ?? 128,query:opts?.query ?? ''});
+      return rows.filter(r=>!r.body.habitControl).map(r=>({...r.body,status:'active',record:r,pastWorld:r.pastWorld,sourceSessionId:r.session || null,
+        cognitionId:digest([r.memoryId,r.revision])})).sort((a,b)=>b.salience-a.salience || b.updatedAt-a.updatedAt);
+    }
     const local = selectActiveCognitions(c.personaId,opts);
     const foreign = carriedCognitions(c);
     if (!foreign.length) return local;
@@ -3610,6 +3671,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function recordCognition({ personaId, kind, subject, value, visibility = 'personal', sourceEventId = null, sourceSessionId = null, confidence = 1.0, at }) {
+    if (personal) throw Error('FORBIDDEN');
     if (!id(personaId) || !COGNITION_KINDS.includes(kind) || !COGNITION_VISIBILITIES.includes(visibility)) {
       throw Error('INVALID_ARGUMENT');
     }
@@ -3663,6 +3725,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function editCognition(input) {
+    if (personal) throw Error('FORBIDDEN');
     return write(() => {
       if (!object(input)) throw Error('INVALID_ARGUMENT');
       const { cognitionId, personaId, subject, value } = input;
@@ -3698,7 +3761,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     }
   }
 
-  function applyRememberEntry(c, entry, ts) {
+  function applyRememberEntry(c, entry, ts, prepare) {
     if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
     const reject = reasonCode => ({ status: 'rejected', reasonCode });
     if (!object(entry) || !['store', 'revise', 'forget'].includes(entry.operation)) {
@@ -3739,6 +3802,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const cleanHint = entry.targetHint !== undefined ? entry.targetHint.trim() : null;
       const sourceEventId = text(c.triggerRef, 256) ? c.triggerRef : null;
       const sourceSessionId = pub ? 'public' : (text(c.sessionId, 256) ? c.sessionId : null);
+      if (prepare) return prepare(entry,{subject:cleanSubject,value:cleanValue,visibility,salience:reqSalience,targetHint:cleanHint});
       const normSubj = normalizeSubjectKey(cleanSubject);
       const normVal = normalize(cleanValue);
       const reinforceMatch = row => {
@@ -3916,7 +3980,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const sourceEventId = text(c.triggerRef, 256) ? c.triggerRef : null;
       const sourceSessionId = pub ? 'public' : (text(c.sessionId, 256) ? c.sessionId : null);
 
-      const activeRows = availableCognitions(c, { limit: 256 });
+      const activeRows = availableCognitions(c, { limit: personal ? 512 : 256 });
       const old = activeRows.find(r => cognitionRefFor(c, r.cognitionId) === entry.cognitionRef);
       if (!old) return reject('NOT_AVAILABLE');
       if ((old.kind === 'self_alias' || old.kind === 'owner_alias') && (cleanValue.length > 64 || /[\r\n]/.test(cleanValue))) {
@@ -3927,6 +3991,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       const newSalience = entry.salience !== undefined
         ? Number((entry.salience / 10).toFixed(4))
         : (old.salience ?? (['self_alias', 'owner_alias'].includes(old.kind) ? 0.95 : 0.8));
+      if (prepare) return prepare(entry,{subject:newSubject,value:cleanValue,visibility:newVisibility,salience:newSalience},old);
       const newId = randomUUID();
       if (old.soulRow && newVisibility!=='personal') return reject('FORBIDDEN');
       if (!replaceCognition(c,old,'superseded',ts)) return reject('NOT_AVAILABLE');
@@ -3953,9 +4018,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       return reject('INVALID_ARGUMENT');
     }
     if (!canSignCognitionRef(c)) return reject('NOT_AVAILABLE');
-    const activeRows = availableCognitions(c, { limit: 256 });
+    const activeRows = availableCognitions(c, { limit: personal ? 512 : 256 });
     const old = activeRows.find(r => cognitionRefFor(c, r.cognitionId) === entry.cognitionRef);
     if (!old) return reject('NOT_AVAILABLE');
+    if (prepare) return prepare(entry,null,old);
     if (!replaceCognition(c,old,'forgotten',ts)) return reject('NOT_AVAILABLE');
     return {
       status: 'forgotten',
@@ -3963,6 +4029,127 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       subject: old.subject,
       value: old.value,
     };
+  }
+
+  // A native profile grant covers sanitized sessionless experiences. It
+  // cannot turn a self-only input into an owner-visible derived assertion.
+  const ownerInput=r=>!!r && (!!r.owner || (r.category==='history' && r.independent && !r.session));
+  function rememberInputs(c,refs) {
+    const pools=new Map();
+    return refs.map(ref=>{
+      if (!pools.has(ref.category)) pools.set(ref.category,new Map(personal.list(c,ref.category,{limit:512})
+        .map(r=>[r.memoryId,r])));
+      return pools.get(ref.category).get(ref.memoryId);
+    });
+  }
+  function notebookInputs(c,visible) {
+    if (!personal || visible?.status!=='notes' || !visible.entries?.length) return;
+    const rows=personal.list(personalContext(c),'note',{purpose:'notebook',limit:512});
+    const byRef=new Map(rows.map(r=>[r.body.noteRef,r]));
+    const selected=visible.entries.map(e=>byRef.get(e.noteRef));
+    if (selected.some(r=>!r)) throw Error('STALE_VERSION');
+    turnSources(db,c.turnId,selected);
+  }
+
+  function provisional(c,{memoryId,revision},category) {
+    db.prepare(`INSERT OR REPLACE INTO soul_turn_grants VALUES(?,?,?,?)`).run(c.turnId,memoryId,revision,category);
+  }
+  function restrictTurn(c) {
+    if (!personal || portableTurn(db,c.turnId)) return;
+    // A later restriction narrows portability only. Descendants registered
+    // later must be narrowed before an ancestor invalidates their revisions.
+    const grants=db.prepare('SELECT * FROM soul_turn_grants WHERE turnId=? ORDER BY rowid DESC').all(c.turnId);
+    for (const grant of grants) {
+      const ctx=personalContext(c);
+      const row=personal.list(ctx,grant.category,{limit:512}).find(r=>r.memoryId===grant.memoryId);
+      if (row?.revision===grant.revision && row.independent) {
+        personal.put(ctx,{...revisionOf(row),independent:false,body:row.body,tick:clock(),administrative:true,ownerProof:!!row.owner});
+      }
+    }
+    if (grants.length) db.prepare('DELETE FROM soul_turn_grants WHERE turnId=?').run(c.turnId);
+  }
+
+  function pendingNative(c,name,args) {
+    if (!db.isTransaction || !id(c.turnId) || !id(c.callId) || !id(c.attemptId) || !c.leaseId || !hasTable('native_calls')) return false;
+    return !!db.prepare(`SELECT 1 FROM native_calls n JOIN turns t USING(turnId)
+      WHERE n.turnId=? AND n.callId=? AND n.digest=? AND n.attemptId=? AND n.state='pending'
+      AND t.personaId=? AND t.leaseId=? AND t.state='running' AND t.expiresAt>?`)
+      .get(c.turnId,c.callId,digest([name,args]),c.attemptId,c.personaId,c.leaseId,now());
+  }
+
+  function rememberPersonal(c,args,ts) {
+    const reject=reasonCode=>({status:'rejected',reasonCode});
+    if (!pendingNative(c,'remember',args) || !canSignCognitionRef(c)) return reject('FORBIDDEN');
+    const ctx=personalContext(c), rows=availableCognitions(c,{limit:512});
+    const portable=!ctx.public && !c.sessionId && portableSource(c.turnId,c.personaId,c.permissionVersion,c.triggerRef);
+    const targets=new Set(),subjects=new Set(),commands=[];
+    const prepare=(entry,fields,old)=>{
+      const kind=old?.kind ?? entry.kind;
+      let status=entry.operation==='forget' ? 'forgotten' : old ? 'revised' : 'remembered';
+      if (fields) {
+        const subject=normalizeSubjectKey(fields.subject);
+        const key=digest([kind,subject,fields.visibility,GENERIC_COGNITION_SUBJECTS.has(subject) ? fields.value : null]);
+        if (subjects.has(key)) return reject('CONFLICT');
+        subjects.add(key);
+        if (!old) {
+          const same=rows.filter(r=>r.kind===kind && normalizeSubjectKey(r.subject)===subject && r.visibility===fields.visibility);
+          old=same.find(r=>normalize(r.value)===normalize(fields.value));
+          if (old) status='deduplicated';
+          else if (same.length && !GENERIC_COGNITION_SUBJECTS.has(subject)) {old=same[0];status='revised';}
+        }
+        if (fields.visibility==='public' && (!ctx.public || old && !old.record.public)) return reject('FORBIDDEN');
+      }
+      const prior=old?.record;
+      if (prior && targets.has(prior.memoryId)) return reject('CONFLICT');
+      if (prior) targets.add(prior.memoryId);
+      const dedup=status==='deduplicated';
+      const body=dedup ? {...prior.body,evidenceCount:(old.evidenceCount ?? 1)+1,lastReinforcedAt:ts,
+        salience:Math.min(1,Math.max(old.salience ?? 0.8,fields.salience)+0.05)} :
+        fields && {...(prior?.body ?? {}),kind,...fields,confidence:old?.confidence ?? 1,
+        evidenceCount:1,createdAt:old?.createdAt ?? ts,updatedAt:ts,lastReinforcedAt:ts,
+        staleHint:false,contradictedAt:null,sourceEventId:null};
+      const independent=portable && (!prior || !!prior.independent);
+      const record=dedup ? {...revisionOf(prior),body,tick:clock(),administrative:true,reinforcementOnly:true} :
+        {...(prior ? revisionOf(prior) : {category:'cognition',sourceId:randomUUID()}),
+        body,status:body?'active':'forgotten',tick:clock(),session:c.sessionId ?? '',independent,
+        public:ctx.public && fields?.visibility==='public',
+        owner:!prior || !!prior.owner};
+      commands.push({record,status,old});
+      return {status};
+    };
+    // Validate every item, including unknown owner fields and repeated targets,
+    // before registering the first command in the outer writer's transaction.
+    for (const entry of args.items ?? [args]) {
+      const checked=applyRememberEntry(c,entry,ts,prepare);
+      if (checked.status==='rejected') return checked;
+    }
+    if (personal.compatible?.(ctx,[...targets])===false) return reject('CONFLICT');
+    const refs=turnSources(db,c.turnId);
+    const inputs=rememberInputs(ctx,refs);
+    // Never drop an unavailable input or treat it as merely self-only.
+    // Pure forgetting can still narrow rights without deriving new content.
+    if (commands.some(x=>x.record.body)) {
+      if (inputs.some(r=>!r)) return reject('STALE_VERSION');
+      if (commands.some(x=>!x.record.body && refs.some(r=>r.memoryId===x.record.memoryId))) return reject('CONFLICT');
+    }
+    const owner=inputs.every(ownerInput);
+    const sources=refs.filter(r=>!targets.has(r.memoryId)).map(sourceOf);
+    const results=commands.map(({record,status,old})=>{
+      const dedup=status==='deduplicated';
+      const allowOwner=record.owner && (dedup || owner);
+      const {memoryId,revision}=personal.put(ctx,{...record,owner:allowOwner,
+        ownerProof:allowOwner && digest([c.turnId,c.callId,status,'owner-profile']),sources:dedup ? [] : sources});
+      if (!record.body) return {status,kind:old.kind};
+      if (dedup) {
+        db.prepare('UPDATE soul_turn_grants SET revision=? WHERE turnId=? AND memoryId=?').run(revision,c.turnId,memoryId);
+        turnSources(db,c.turnId,[old.record]);
+      } else if (record.independent) provisional(c,{memoryId,revision},'cognition');
+      const {kind,subject,value,visibility,salience,evidenceCount,targetHint}=record.body;
+      return {status,kind,subject,value,visibility,salience,evidenceCount,
+        ...(targetHint && {targetHint}),cognitionRef:cognitionRefFor(c,digest([memoryId,revision]))};
+    });
+    onCognitionChanged?.(c);
+    return args.items ? {status:'batch',count:results.length,results} : results[0];
   }
 
   function remember(c, args) {
@@ -4001,6 +4188,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       }
     };
 
+    if (personal) return runAtomic(()=>rememberPersonal(c,args,ts));
     const apply = entry => {
       const before = soulFor && db.prepare('SELECT coalesce(max(rowid),0) n FROM persona_cognitions').get().n;
       const result = applyRememberEntry(c,entry,ts);
@@ -4140,7 +4328,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       : (Array.isArray(mentions) && mentions.length === 0 && mention === undefined)
         ? false
         : (mention === undefined || mention === personaId);
-    const shouldExtract = selfSpoken !== true && extract !== false && (
+    const shouldExtract = !personal && selfSpoken !== true && extract !== false && (
       room !== 'public' ||
       extract === true ||
       (mentionMatches && (sender === undefined || sender == null))
@@ -4475,8 +4663,9 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function lookupNotes(c, query, tokens, pub) {
-    if (typeof notesLookup !== 'function') return [];
-    const raw = (notesLookup.length > 0 && notesLookup.length <= 2)
+    if (!personal && typeof notesLookup !== 'function') return [];
+    const raw = personal ? personal.list({...c,public:pub},'note',{purpose:tokens?'context':'recall',query,limit:64})
+      .map(record=>({...record.body,record})) : (notesLookup.length > 0 && notesLookup.length <= 2)
       ? (notesLookup(c, { limit: 64, query, publicOnly: pub }) ?? [])
       : (notesLookup(c.personaId, c.permissionVersion, c.runtimeGeneration, query, { publicOnly: pub }) ?? []);
     if (!Array.isArray(raw)) return [];
@@ -4494,6 +4683,89 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       out.push(note);
     }
     return out;
+  }
+
+  // Keep proof alongside the actual projection, outside all model/UI payloads.
+  const selections=new WeakMap();
+  const personalContext=c=>({...c,public:isPublicContext(c)});
+  const revisionOf=r=>({category:r.category,sourceId:r.sourceId,origin:r.origin,memoryId:r.memoryId,
+    expectedRevision:r.revision,session:r.session ?? '',independent:!!r.independent,owner:!!r.owner,public:!!r.public});
+  const sourceOf=({origin,category,sourceId})=>({origin,category,sourceId});
+  function personalHits(c,purpose,{query='',tokens,surfaceOnly=false,scope='all'}={}) {
+    const ctx=personalContext(c), hits=[];
+    const refSec=clock?.() ?? 0;
+    const options={purpose,query,limit:policy.recallWindow};
+    for (const category of ['history','summary']) {
+      for (const r of personal.list(ctx,category,options)) {
+        if (scope==='personal' && r.session || scope==='public' && !r.public ||
+            scope==='session' && (!ctx.sessionId || r.session!==ctx.sessionId)) continue;
+        const row={...r.body,session:r.session};
+        const common={record:r,eventId:r.memoryId,kind:category,importance:row.importance ?? 0.5};
+        const flags={shareable:!!r.public,...(r.pastWorld && {pastWorld:true})};
+        if (category==='history') {
+          const reachability=effectiveReachability(row,refSec);
+          if (surfaceOnly && reachability!=='vivid') continue;
+          const score=tokens ? scoreStimuliMatch(row.description,tokens) : 0;
+          if (tokens ? !score : !matchesRecallQuery(row.description,query)) continue;
+          row.assertion=assertion(row,null);
+          hits.push({...common,reachability,stimuliMatchScore:score,fragment:{...fragment(row,query),...flags}});
+        } else {
+          row.semanticTags=JSON.stringify(row.semanticTags);
+          row.sourceEventIds=JSON.stringify(row.sourceEventIds);
+          const score=tokens ? scoreSummaryStimuli(row,tokens) : 0;
+          if (tokens ? !score : query && !matchesSummaryQuery(row,query)) continue;
+          hits.push({...common,stimuliMatchScore:score,fragment:{...buildSummaryFragment(row,null),...flags}});
+        }
+      }
+    }
+    // Chat bodies remain local and are never looked up through another session.
+    const key=session(c);
+    if (key && !ctx.public && ['all','session'].includes(scope)) {
+      const seen=new Set(hits.filter(h=>!h.record.pastWorld).map(h=>h.record.sourceId));
+      for (const h of readScope(c,key,query,purpose,false,{withMeta:true,surfaceOnly,limit:policy.recallWindow})) {
+        if (seen.has(h.eventId) || !['message.received','speech.self'].includes(h.fragment.source)) continue;
+        const score=tokens ? scoreStimuliMatch(h.fragment.description,tokens) : 0;
+        if (!tokens || score) hits.push({...h,stimuliMatchScore:score});
+      }
+    }
+    const clarity=h=>REACHABILITY_RANK[h.reachability] ?? 0;
+    return hits.sort((a,b)=>b.stimuliMatchScore-a.stimuliMatchScore || clarity(a)-clarity(b) ||
+      (query || tokens ? (b.importance ?? 0.5)-(a.importance ?? 0.5) : 0) ||
+      (a.fragment.ageSeconds ?? 0)-(b.fragment.ageSeconds ?? 0));
+  }
+  // Expand only one hop and intersect both ends with this purpose's current
+  // authorized pool. A revoked summary cannot keep an association alive.
+  function personalAssociations(hits,pool,limit) {
+    const primary=new Set(hits.filter(h=>h.kind==='history').map(h=>h.record?.memoryId));
+    const links=new Map();
+    for (const hit of pool) {
+      if (hit.kind!=='summary') continue;
+      for (const {from,to,weight} of hit.record.body.associations ?? []) {
+        const peer=primary.has(from) ? to : primary.has(to) ? from : null;
+        if (peer && !primary.has(peer) && (!links.has(peer) || links.get(peer).weight<weight)) {
+          links.set(peer,{weight,source:hit.record});
+        }
+      }
+    }
+    return pool.filter(h=>h.kind==='history' && links.has(h.record?.memoryId))
+      .map(h=>({...h,association:links.get(h.record.memoryId)}))
+      .sort((a,b)=>b.association.weight-a.association.weight).slice(0,limit);
+  }
+
+  function strengthen(c,hits,mode) {
+    const seen=new Set();
+    for (const {record:r} of hits) {
+      if (r?.category!=='history' || seen.has(r.memoryId)) continue;
+      seen.add(r.memoryId);
+      personal.reinforce(personalContext(c),r,{...reinforced(r.body,clock(),mode),
+        recallCount:(r.body.recallCount ?? 0)+1,lastRecalledAt:now(),elapsedSeconds:0},mode);
+    }
+  }
+  function adopt(c,view) {
+    if (!personal) return;
+    const hits=[...(selections.get(view.memoryCues) ?? []),...(selections.get(view.memories) ?? [])];
+    turnSources(db,c.turnId,hits.flatMap(h=>[h.record,h.association?.source]));
+    strengthen(c,hits,'emerge');
   }
 
   function soulHits(c,query,tokens,surfaceOnly=false) {
@@ -4549,6 +4821,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         : { personaCognitions: emptyPersonaCognitions(), workingMemory: [], relevantMemories: [] };
     }
     const pub = isPublicContext(c, opts);
+    if (personal && pub) c={...c,isPublicRoom:true};
     const expandedStimuliText = expandTextWithSynsets(stimuliText);
     const tokens = expandTokensWithSynsets(stimuliText, tokenizeStimuli(stimuliText));
     const effectiveFocalRaw = opts.focalText !== undefined ? opts.focalText : stimuliText;
@@ -4560,7 +4833,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const cogTokens = focusGated ? focalTokens : tokens;
     return withReadTx(() => {
       const allCognitions = availableCognitions(pub ? {...c,isPublicRoom:true} : c, {
-        orderBy: 'salience DESC, evidenceCount DESC, updatedAt DESC, rowid DESC',
+        purpose:'context',orderBy: 'salience DESC, evidenceCount DESC, updatedAt DESC, rowid DESC',
         limit: 128,
       });
       // Inspect the actual selections before prompt compaction discards their
@@ -4650,7 +4923,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         permissionVersion: c.permissionVersion,
         runtimeGeneration: c.runtimeGeneration,
       }));
-      const priorWm = getPriorContinuity(c.personaId, c.permissionVersion, c.runtimeGeneration);
+      const priorWm = !personal && getPriorContinuity(c.personaId, c.permissionVersion, c.runtimeGeneration);
       if (priorWm && priorWm.previousPermission === c.permissionVersion - 1) {
         for (const s of wmScopes) {
           let priorKey = null;
@@ -4668,8 +4941,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       }
       const wmSeen = new Set();
-      let wmCandidates = [];
-      for (const { key, lifeOnly, permissionVersion: wmPv, runtimeGeneration: wmRg } of wmScopeTargets) {
+      const candidates=personal ? personalHits(c,'context') : [];
+      let wmCandidates = candidates.filter(h=>h.kind==='history' && h.reachability==='vivid' &&
+        (h.fragment.ageSeconds ?? refSec-h.fragment.occurredAt)<=172800);
+      for (const { key, lifeOnly, permissionVersion: wmPv, runtimeGeneration: wmRg } of personal ? [] : wmScopeTargets) {
         const rows = readScope({ ...c, permissionVersion: wmPv, runtimeGeneration: wmRg }, key, '', 'emerge', lifeOnly, {
           window: 16,
           limit: 16,
@@ -4684,7 +4959,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           wmCandidates.push(h);
         }
       }
-      if (promptCompact) {
+      if (personal) wmCandidates.sort((a,b)=>(a.fragment.ageSeconds ?? refSec-a.fragment.occurredAt)-(b.fragment.ageSeconds ?? refSec-b.fragment.occurredAt));
+      else if (promptCompact) {
         wmCandidates = foldWorkingMemoryCandidates(wmCandidates);
       } else {
         wmCandidates.sort((a, b) => ((b.fragment.occurredAt ?? 0) - (a.fragment.occurredAt ?? 0)) || ((b.fragment.version ?? 0) - (a.fragment.version ?? 0)));
@@ -4708,14 +4984,14 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           if (pubKey !== currentKey) emergeScopes.push({ key: pubKey, lifeOnly: false });
         }
       }
-      const authorizedScopes = authorizedScopesFor(c, 'context', { explicitScopes: emergeScopes });
+      const authorizedScopes = personal ? [] : authorizedScopesFor(c, 'context', { explicitScopes: emergeScopes });
 
       const maxRelevant = promptCompact ? 8 : 12;
       const maxVividPlusSummary = promptCompact ? 6 : 12;
       const maxVivid = promptCompact ? 6 : 8;
       const maxSummary = 4;
       const seenEvents = new Set();
-      if (promptCompact) {
+      if (personal || promptCompact) {
         for (const h of wmShown) {
           if (h.eventId) seenEvents.add(h.eventId);
         }
@@ -4787,10 +5063,22 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       };
 
-      if (!pub && focalTokens.length) {
+      if (!personal && !pub && focalTokens.length) {
         for (const hit of soulHits(c,'',focalTokens)) pushEmergeHit(hit);
       }
-      if (focusGated) {
+      if (personal) {
+        const clues=focalTokens.length ? focalTokens : opts.isInitiative ? tokenizeStimuli(opts.placeName ?? '') : [];
+        const hits=clues.length ? personalHits(c,'context',{tokens:clues}) : candidates.filter(h=>h.kind==='summary');
+        for (const h of hits) pushEmergeHit(h,{activeTokens:clues});
+        for (const h of personalAssociations(relevantHits,candidates,4)) pushEmergeHit(h,{isAssociation:true,activeTokens:clues});
+        if (clues.length && !pub) {
+          for (const note of lookupNotes(c,'',clues,pub).slice(0,2)) {
+            const {kind,title,text,progress}=note;
+            relevantHits.push({kind:'note',record:note.record,fragment:{source:'town_notes',category:'note',kind,audience:note.audience,
+              shareable:false,occurredAt:note.at,description:{kind,title,text,...(progress && {progress})},assertion:{state:'selfReported'}}});
+          }
+        }
+      } else if (focusGated) {
         if (focalTokens.length > 0) {
           runTokenSearch(strippedFocal, focalTokens, { maxAdd: maxRelevant });
         }
@@ -4926,8 +5214,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
 
       const finalRelevant = relevantHits.slice(0, maxRelevant);
       const reinforceIds = finalRelevant.filter(h => h.kind === 'history' && h.eventId).map(h => h.eventId);
-      reinforceSoul(c,finalRelevant,'emerge');
-      reinforceEvents(c.personaId, reinforceIds, 'emerge');
+      if (!personal) reinforceSoul(c,finalRelevant,'emerge');
+      if (!personal) reinforceEvents(c.personaId, reinforceIds, 'emerge');
 
       const moodResidue = [];
       if (!pub && (opts.isInitiative === true || currentKey !== null)) {
@@ -5049,7 +5337,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           promptCompact ? compactMemoryForPrompt(h.fragment, refSec, { clipLong: true }) : h.fragment
         ),
         ...(includeLegacy && {
-          recentLife: readScope(c, '', '', 'emerge', true, {
+          recentLife: personal ? wmShown.map(h=>h.fragment) : readScope(c, '', '', 'emerge', true, {
             window: policy.emerge,
             limit: policy.emerge,
           }),
@@ -5101,12 +5389,13 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           pendingSocialThreads,
         };
       }
+      if (personal) selections.set(result,[...wmShown,...finalRelevant,...residueHits,...shownCognitions]);
       if (opts.onPortableInputs) {
         const proven = (category,sourceId)=>permitsSoul(c.personaId,c.permissionVersion,{category,sourceId,purpose:'context'});
-        const allowedHit = h=>h.soulRow || (h.kind==='history' && h.fragment.scope==='personal' &&
+        const allowedHit = h=>personal ? !!h.record?.independent && (!h.association || h.association.source.independent) : h.soulRow || (h.kind==='history' && h.fragment.scope==='personal' &&
           derivable(h.fragment.source,h.fragment.description) && proven('history',h.eventId));
         opts.onPortableInputs(!includeLegacy && !pub && currentKey==='' &&
-          [...shownCognitions].every(r=>r.soulRow || proven('cognition',r.cognitionId)) &&
+          [...shownCognitions].every(r=>personal ? !!r.record.independent : r.soulRow || proven('cognition',r.cognitionId)) &&
           [...wmShown,...finalRelevant,...residueHits].every(allowedHit));
       }
       return result;
@@ -5125,6 +5414,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     if (!valid || !readable(c, 'recall')) {
       return { status: 'unknown', mode: 'lexical', memories: [] };
     }
+    if (personal && c.callId && !pendingNative(c,'recall',args)) return {status:'unknown',mode:'lexical',memories:[]};
     const q = normalize(args.query.trim());
     const reqScope = args.scope ?? 'all';
     const depth = args.depth ?? 'deep';
@@ -5133,14 +5423,14 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const terms = q.split(/\s+/).filter(Boolean);
 
     return withReadTx(() => {
-      const collected = [];
+      const collected = [], adopted=[], associatedSources=[];
       let associatedMemories = [];
       const reinforceIds = [];
 
       const synsetTerms = expandSynsetTerms(q);
       const synsetTokens = synsetTerms.length ? tokenizeStimuli(synsetTerms.join(' ')) : [];
       if ((reqScope === 'all' || reqScope === 'cognitions') && hasTable('persona_cognitions')) {
-        const rows = availableCognitions(c, { limit: 128 });
+        const rows = availableCognitions(c, { limit: 128,purpose:'recall',query:q });
         const qTokens = tokenizeStimuli(q);
         const cogMatches = [];
         for (let idx = 0; idx < rows.length; idx++) {
@@ -5177,6 +5467,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           (a.idx - b.idx)
         );
         for (const { row } of cogMatches.slice(0, policy.recall)) {
+          if (personal) adopted.push(row.record);
           const ref = canSignCognitionRef(c) ? cognitionRefFor(c, row.cognitionId) : null;
           collected.push({
             source: 'persona_cognitions',
@@ -5192,7 +5483,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             ...(row.supersedesId ? { supersedesId: row.supersedesId } : {}),
             ...(row.targetHint ? { targetHint: row.targetHint } : {}),
             ...(ref ? { cognitionRef: ref } : {}),
-            shareable: row.visibility === 'public',
+            shareable: personal ? !!row.record.public : row.visibility === 'public',
             occurredAt: row.createdAt,
             learnedAt: row.updatedAt,
             description: { kind: row.kind, subject: row.subject, value: row.value },
@@ -5201,7 +5492,19 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       }
 
-      if (['all', 'personal', 'public', 'session'].includes(reqScope)) {
+      if (personal && ['all','personal','public','session'].includes(reqScope)) {
+        const hits=personalHits(c,'recall',{query:q,surfaceOnly,scope:reqScope}).slice(0,policy.recall);
+        const visible=h=>h.kind==='history' && h.reachability!=='vivid' ? {...h.fragment,clarity:'fuzzy_recalled'} : h.fragment;
+        collected.push(...hits.map(visible));
+        const associated=hits.some(h=>h.record?.category==='history') ? personalAssociations(hits,
+          personalHits(c,'recall',{surfaceOnly,scope:reqScope}),policy.recall) : [];
+        associatedMemories=associated.map(visible);
+        if (c.callId) {
+          adopted.push(...[...hits,...associated].map(h=>h.record));
+          associatedSources.push(...associated.map(h=>h.association.source));
+          strengthen(c,[...hits,...associated],'recall');
+        }
+      } else if (['all', 'personal', 'public', 'session'].includes(reqScope)) {
         const pubKey = publicMemoryKey(c.permissionVersion);
         const curKey = session(c);
         const scopeFilter = k => {
@@ -5290,9 +5593,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       }
 
-      if ((reqScope === 'all' || reqScope === 'notes') && typeof notesLookup === 'function') {
+      if ((reqScope === 'all' || reqScope === 'notes') && (personal || typeof notesLookup === 'function')) {
         const noteRows = lookupNotes(c, args.query.trim(), null, pub);
         for (const note of noteRows.slice(0, policy.recall)) {
+          if (personal) adopted.push(note.record);
           collected.push({
             source: 'town_notes',
             category: 'note',
@@ -5300,7 +5604,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             audience: note.audience,
             title: note.title,
             text: note.text,
-            shareable: note.audience === 'owner',
+            shareable: personal ? !!note.record.public : note.audience === 'owner',
             occurredAt: note.at,
             description: { kind: note.kind, title: note.title, text: note.text, ...(note.progress && { progress: note.progress }) },
             assertion: { state: 'selfReported' },
@@ -5308,16 +5612,22 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         }
       }
 
-      reinforceEvents(c.personaId, reinforceIds, 'recall');
+      if (personal && c.callId) turnSources(db,c.turnId,[...adopted,...associatedSources]);
+      if (!personal) reinforceEvents(c.personaId, reinforceIds, 'recall');
       if (!collected.length) {
         return { status: 'unknown', mode: 'lexical', memories: [] };
       }
-      return {
+      const result={
         status: 'recalled',
         mode: 'lexical',
         memories: collected,
         ...(associatedMemories.length > 0 && { associatedMemories }),
       };
+      if (personal && c.callId && !pub && !c.sessionId && adopted.length===collected.length+associatedMemories.length &&
+          [...adopted,...associatedSources].every(r=>r?.independent && !r.session)) {
+        db.prepare('INSERT OR IGNORE INTO soul_recall_proofs VALUES(?,?,?)').run(c.turnId,c.callId,digest(result));
+      }
+      return result;
     });
   }
 
@@ -5333,19 +5643,95 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           AND NOT EXISTS(
             SELECT 1 FROM cognition_sleep_jobs j
             WHERE j.worldInstanceId=? AND j.personaId=a.personaId AND j.sleepActivityId=a.activityId
-              AND j.status IN ('completed','degraded','NEEDS_ATTENTION')
+              AND (j.status IN ('completed','degraded','NEEDS_ATTENTION') OR (? AND j.status='running'))
           )
-          AND EXISTS(
+          AND (? OR EXISTS(
             SELECT 1 FROM cognition_history h
             LEFT JOIN cognition_memory_meta m
               ON m.worldInstanceId=h.worldInstanceId AND m.personaId=h.personaId AND m.eventId=h.eventId
             WHERE h.worldInstanceId=? AND h.personaId=a.personaId AND h.permissionVersion=p.permissionVersion
               AND m.consolidatedAt IS NULL
-          )
-        ORDER BY a.since ASC, a.rowid ASC`).all(worldInstanceId, worldInstanceId);
+          ))
+        ORDER BY a.since ASC, a.rowid ASC`).all(worldInstanceId, +!!personal, +!!personal, worldInstanceId);
       const allow = typeof allowPersona === 'function' ? allowPersona : () => true;
       return rows.filter(r => allow(r.personaId, r));
     });
+  }
+
+  // One bounded, sessionless prompt. The proof covers every input shown,
+  // including prior summaries and anchors omitted from a model's citations.
+  function sleepInputs(personaId,p,sleepActivityId) {
+    const {permissionVersion,runtimeGeneration}=p;
+    const c={personaId,permissionVersion,runtimeGeneration,sleepActivityId,public:false};
+    const select=category=>personal.list(c,category,{purpose:'sleep',limit:512}).filter(r=>!r.session);
+    const history=select('history').filter(r=>!containsToolProtocol(descriptionHaystack(r.body.description)));
+    const fresh=history.filter(r=>r.body.consolidatedAt==null).slice(0,24).reverse();
+    const anchors=history.filter(r=>r.body.consolidatedAt!=null).slice(0,12);
+    const summaries=select('summary').slice(0,3);
+    const cognitions=select('cognition').filter(r=>!r.body.habitControl).slice(0,96);
+    const inputs=[...fresh,...anchors,...summaries,...cognitions];
+    const eventRefMap={},cogRefMap={};
+    const ref=(prefix,i)=>prefix+String(i+1).padStart(2,'0');
+    const events=fresh.map(({memoryId,body},i)=>{
+      const eventRef=ref('E',i),{version,source,category,occurredAt,importance,description}=body;
+      eventRefMap[eventRef]=memoryId;
+      return {eventRef,eventId:memoryId,version,source,category,occurredAt,importance,description};
+    });
+    const recentAnchors=anchors.map(({memoryId,body},i)=>{
+      const eventRef=ref('H',i);
+      eventRefMap[eventRef]=memoryId;
+      return {eventRef,occurredAt:body.occurredAt,summarySnippet:anchorSnippet(body.description)};
+    });
+    const existingCognitions=cognitions.map(({memoryId,body},i)=>{
+      const cogRef=ref('C',i),{kind,subject,value,visibility,salience,evidenceCount,updatedAt}=body;
+      cogRefMap[cogRef]=memoryId;
+      return {cogRef,kind,subject,value,visibility,salience,evidenceCount,updatedAt};
+    });
+    const recentSummaries=summaries.map(({body})=>({summaryText:body.summaryText,tags:body.semanticTags}));
+    const inputProof=digest([worldInstanceId,c,inputs.map(r=>[r.memoryId,r.revision,r.independent,r.owner,r.session])]);
+    const scope={...c,session:'',scopeKind:'personal',inputProof,portableInputs:inputs.every(r=>r.independent),
+      events,recentAnchors,recentSummaries,existingCognitions,eventRefMap,cogRefMap};
+    return {scope,inputs,c,fresh,cognitions,anchors};
+  }
+
+  function commitPersonalSleep({personaId,p,sleepActivityId,inputProof,summaryText,semanticTags,sourceEventIds,
+    covered,items,ts,replayEventIds,associations}) {
+    const {scope,inputs,c,fresh,cognitions,anchors}=sleepInputs(personaId,p,sleepActivityId);
+    const eventIds=new Set(fresh.map(r=>r.memoryId));
+    if (scope.inputProof!==inputProof || !fresh.length || [...sourceEventIds,...covered].some(id=>!eventIds.has(id))) throw Error('STALE_VERSION');
+    const summaryId=digest(['sleep-summary',worldInstanceId,personaId,sleepActivityId]);
+    const sources=inputs.map(sourceOf);
+    const owner=inputs.every(ownerInput);
+    const common={owner,ownerProof:owner && digest([summaryId,inputProof,'owner-growth']),tick:clock(),independent:scope.portableInputs};
+    const links=[];
+    for (const entry of associations.slice(0,4)) {
+      const from=scope.eventRefMap[entry?.fromRef],to=scope.eventRefMap[entry?.toRef];
+      if (!id(from) || !id(to) || from===to || !(entry.weight>0 && entry.weight<=1)) continue;
+      links.push({from,to,weight:entry.weight});
+    }
+    personal.put(c,{...common,category:'summary',sourceId:summaryId,sources,
+      body:{summaryText,semanticTags,createdAt:ts,sourceEventIds,associations:links}});
+    let crystallizedCount=0;
+    const subjects=new Set();
+    for (const item of items) {
+      const key=digest([item.kind,normalizeSubjectKey(item.subject)]);
+      if (subjects.has(key) || cognitions.some(r=>r.body.kind===item.kind &&
+          (normalizeSubjectKey(r.body.subject)===normalizeSubjectKey(item.subject) || normalize(r.body.value)===normalize(item.value)))) continue;
+      subjects.add(key);
+      personal.put(c,{...common,category:'cognition',sourceId:digest([summaryId,key]),
+        sources:[...sources,{category:'summary',origin:worldInstanceId,sourceId:summaryId}],
+        body:{...item,visibility:'personal',confidence:1,evidenceCount:1,createdAt:ts,updatedAt:ts,lastReinforcedAt:ts}});
+      crystallizedCount++;
+    }
+    for (const r of fresh) personal.reinforce(c,r,{consolidatedAt:ts},'sleep');
+    const replay=new Set(replayEventIds.slice(0,3).map(ref=>scope.eventRefMap[ref]));
+    const selected=anchors.filter(r=>replay.has(r.memoryId));
+    for (const r of selected) personal.reinforce(c,r,{...reinforced(r.body,clock(),'recall'),
+      recallCount:(r.body.recallCount ?? 0)+1,lastRecalledAt:ts,elapsedSeconds:0},'sleep-replay');
+    if (crystallizedCount) onCognitionChanged?.({personaId});
+    finishSleepJob({personaId,permissionVersion:p.permissionVersion,sleepActivityId,status:'completed',scopesTotal:1,scopesCompleted:1});
+    return {status:'committed',summaryId,session:'',sourceCount:sourceEventIds.length,crystallizedCount,
+      mergedCount:0,prunedCount:0,replayedCount:selected.length,associatedCount:links.length};
   }
 
   function sleepConsolidationPlan(personaId, sleepActivityId) {
@@ -5363,6 +5749,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           WHERE activityId=? AND personaId=? AND action='sleep' AND status='active' AND stage='asleep'
             AND permissionVersion=? AND runtimeGeneration=?`).get(sleepActivityId, personaId, p.permissionVersion, p.runtimeGeneration);
         if (!act) return null;
+      }
+      if (personal) {
+        const {scope}=sleepInputs(personaId,p,sleepActivityId);
+        return {personaId,permissionVersion:p.permissionVersion,sleepActivityId,scopes:scope.events.length ? [scope] : []};
       }
       const activeSessions = db.prepare(`SELECT h.session, MAX(h.version) AS maxVer
         FROM cognition_history h
@@ -5531,7 +5921,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     });
   }
 
-  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, portableInputs=false, summaryText, semanticTags, sourceEventIds, coveredEventIds, crystallizedCognitions = [], merges = [], prunes = [], replayEventIds = [], associations = [], cogRefMap = null, eventRefMap = null, at }) {
+  function commitSleepConsolidation({ personaId, permissionVersion, sleepActivityId, session: targetSession, portableInputs=false, inputProof, summaryText, semanticTags, sourceEventIds, coveredEventIds, crystallizedCognitions = [], merges = [], prunes = [], replayEventIds = [], associations = [], cogRefMap = null, eventRefMap = null, at }) {
     if (!id(personaId) || !time(permissionVersion) || !permissionVersion || !id(sleepActivityId) || typeof targetSession !== 'string') {
       throw Error('INVALID_ARGUMENT');
     }
@@ -5614,6 +6004,12 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const ts = at !== undefined ? at : now();
     if (!time(ts)) throw Error('INVALID_ARGUMENT');
 
+    if (personal) return write(()=>{
+      const current=sleepConsolidationPlan(personaId,sleepActivityId);
+      if (targetSession || !current?.scopes.length || current.scopes[0].inputProof!==inputProof) throw Error('STALE_VERSION');
+      return commitPersonalSleep({personaId,p,sleepActivityId,inputProof,summaryText:cleanSummary,semanticTags:cleanTags,
+        sourceEventIds:cleanEventIds,covered:cleanCoveredIds,items:cleanCognitions,ts,replayEventIds,associations});
+    });
     const pubKey = publicMemoryKey(permissionVersion);
     const forcedVisibility = targetSession === pubKey ? 'public' : 'personal';
     const cogSourceSession = targetSession === pubKey ? 'public' : (targetSession || null);
@@ -6019,8 +6415,47 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     return {source:row.source,occurredAt:row.occurredAt,context,status,conditions};
   }
 
+  function personalHabits(c,includeStopped) {
+    const ctx=personalContext(c),groups=new Map(),asOf=clock();
+    const history=personal.list(ctx,'history',{purpose:'context',limit:512});
+    const controls=personal.list(ctx,'cognition',{purpose:'context',limit:512}).filter(r=>r.body.habitControl);
+    for (const r of history) {
+      const {topic,choice,context}=r.body.description;
+      if (!text(topic) || !text(context) || !['support','counter','limited'].includes(choice)) continue;
+      const key=digest([habitPolicy.version,r.session ?? '',normalize(topic)]);
+      if (!groups.has(key)) groups.set(key,{topic,session:r.session ?? '',support:new Map(),counter:new Map(),limited:new Map()});
+      const bucket=groups.get(key)[choice],setting=normalize(context);
+      if (!bucket.has(setting) && bucket.size<habitPolicy.contexts) bucket.set(setting,r);
+    }
+    const result=[];
+    for (const [habitRef,group] of groups) {
+      if (group.support.size<2) continue;
+      const control=controls.find(r=>r.body.habitControl===habitRef)?.body;
+      if (control && !includeStopped) continue;
+      const rows=[...group.support.values(),...group.counter.values(),...group.limited.values()];
+      const disputed=[...group.counter.keys()].some(key=>group.support.has(key));
+      const age=Math.min(...[...group.support.values()].map(r=>r.body.ageSeconds));
+      const freshness=age>=habitPolicy.stopAfterSec?'inactive':age>=habitPolicy.decayAfterSec?'decaying':'current';
+      const state=control?'stopped':freshness!=='current'?freshness:disputed?'disputed':'candidate';
+      const examples=map=>[...map.values()].slice(0,habitPolicy.examples).map(({body,pastWorld})=>({
+        source:body.source,occurredAt:body.occurredAt,context:body.description.context,status:body.description.status,
+        ...(pastWorld && {pastWorld:true})}));
+      const boundary=examples(group.limited);
+      const revision=Number.parseInt(digest(rows.map(r=>[r.memoryId,r.revision])).slice(0,12),16);
+      result.push({habitRef,topic:group.topic,policyVersion:habitPolicy.version,revision:control?.revision ?? revision,
+        state,scope:group.session?'session':'personal',applicability:{contexts:[...group.support.keys()],boundaries:boundary.map(e=>e.context)},
+        decay:{asOf,lastSupportAt:asOf-age,lastEvidenceAt:asOf-Math.min(...rows.map(r=>r.body.ageSeconds)),state:freshness},
+        stopConditions:['explicit-withdrawal','context-mismatch','constraint-present','safety-limit','evidence-decayed'],
+        evidence:{support:examples(group.support),counter:examples(group.counter),boundary},automatic:false,
+        ...(control && {stoppedAt:control.stoppedAt}),_session:group.session,_evidenceVersion:revision,_rows:rows});
+      if (result.length>=habitPolicy.topics) break;
+    }
+    return result;
+  }
+
   function habitCandidates(c, includeStopped = true) {
     if (!readable(c,'context')) return [];
+    if (personal) return personalHabits(c,includeStopped);
     const result = [];
     for (const key of readKeys(c)) {
       const params = binding(c,key);
@@ -6072,7 +6507,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function habits(c) {
-    return habitCandidates(c).map(({_session,_evidenceVersion,...habit})=>habit);
+    return habitCandidates(c).map(({_session,_evidenceVersion,_rows,...habit})=>habit);
   }
 
   // Called by the world-owned rememberIntent transaction. The withdrawal is
@@ -6082,6 +6517,14 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     if (!id(habitRef) || !id(receiptId) || !readable(c,'context')) return false;
     const candidate=habitCandidates(c).find(h=>h.habitRef===habitRef);
     if (!candidate) return false;
+    if (personal) {
+      if (candidate.state==='stopped') return false;
+      const stoppedAt=clock();
+      personal.put(personalContext(c),{category:'cognition',sourceId:receiptId,tick:stoppedAt,
+        session:candidate._session,independent:!candidate._session && candidate._rows.every(r=>r.independent),
+        sources:candidate._rows.map(sourceOf),body:{kind:'habit',habitControl:habitRef,revision:candidate.revision+1,stoppedAt}});
+      return true;
+    }
     const params=binding(c,candidate._session);
     const priorReceipt=db.prepare(`SELECT habitKey FROM life_habit_controls WHERE worldInstanceId=? AND receiptId=?`)
       .get(worldInstanceId,receiptId);
@@ -6228,6 +6671,26 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   function soulRelations(c,targetSubjectId) {
+    if (personal) {
+      if (!authorized(c) || c.worldInstanceId!==worldInstanceId) return [];
+      const matches=[];
+      const anchors=new Map(personal.list(personalContext(c),'history',{purpose:'context',limit:512})
+        .map(r=>[digest([r.origin,r.sourceId]),r.body.ageSeconds]));
+      for (const r of personal.list(personalContext(c),'relation',{purpose:'context'})) {
+        const {peerSoul,...body}=r.body;
+        const peer=localFor?.(peerSoul);
+        if (!id(peer) || peer===c.personaId || (targetSubjectId && peer!==targetSubjectId) || soul.bound(peer)!==peerSoul) continue;
+        if (r.pastWorld && (!hasTable('social_event_peers') || !db.prepare(`SELECT 1 FROM social_event_peers p
+          JOIN cognition_history h USING(personaId,eventId) WHERE h.worldInstanceId=? AND h.personaId=?
+          AND h.permissionVersion=? AND h.session='' AND p.peerId=? LIMIT 1`).get(...binding(c,peer)))) continue;
+        const ageSeconds=anchors.get(digest([r.origin,body.eventId])) ?? body.ageSeconds;
+        const scopeKey=digest([worldInstanceId,c.personaId,c.permissionVersion,c.runtimeGeneration,c.sessionId??'',c.bindingVersion??0]);
+        const priorRef=!r.pastWorld && body.uncertain && canSignCognitionRef(c) && createHmac('sha256',getRefKey())
+          .update(JSON.stringify([scopeKey,c.turnId,c.leaseId,'prior',peer,body.version])).digest('base64url');
+        matches.push({...body,targetSubjectId:peer,pastWorld:r.pastWorld,ageSeconds,...(priorRef && {priorRef})});
+      }
+      return matches;
+    }
     if (!personalReader(c)) return [];
     const matches = [];
     for (const r of foreignRows(c,'relation','memory')) {
@@ -6262,7 +6725,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       return emptyRelationView(pVersion, time(decayPolicy?.referenceTime) ? decayPolicy.referenceTime : 0);
     }
 
-    const rows = db.prepare(`SELECT * FROM relationship_evidence
+    const rows = personal ? [] : db.prepare(`SELECT * FROM relationship_evidence
       WHERE worldInstanceId=? AND ownerPersonaId=? AND permissionVersion=? AND targetSubjectId=?
       ORDER BY version DESC`).all(worldInstanceId, c.personaId, c.permissionVersion, targetSubjectId);
     rows.push(...soulRelations(c,targetSubjectId));
@@ -6283,8 +6746,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     let uncertainCount = 0;
 
     const evidence = rows.map(row => {
-      if (!row.pastWorld) ageAtHome(c.personaId,row,referenceTime,null);
-      const age = row.ageSeconds ?? Math.max(0, referenceTime - row.occurredAt);
+      if (!personal && !row.pastWorld) ageAtHome(c.personaId,row,referenceTime,null);
+      const age = row.ageSeconds ?? (row.pastWorld ? Infinity : Math.max(0, referenceTime - row.occurredAt));
       const weight = Number((minWeight + (1 - minWeight) * Math.pow(0.5, age / halfLifeSec)).toFixed(6));
       const isSuperseded = row.clarifiedByVersion != null;
       if (isSuperseded || row.clarifiesVersion != null) hasClarified = true;
@@ -6418,7 +6881,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   const microDream = () => ({status:'disabled'});
-  return Object.freeze({growthProjection,soulSnapshot,stageSoul,activateSoul,permitsSoul,soulRelations,ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,editCognition,editSummary,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,reindexSummary,syncEditedChatEvent,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob,canShortContinue,markIntentionContinuation});
+  return Object.freeze({adopt,notebookInputs,restrictTurn,growthProjection,soulSnapshot,stageSoul,activateSoul,permitsSoul,soulRelations,ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,editCognition,editSummary,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,reindexSummary,syncEditedChatEvent,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob,canShortContinue,markIntentionContinuation});
 }
 
 // I05/I06: only a v2 create in solitude may cross this specific host grant.
@@ -6580,6 +7043,7 @@ export function personalIntentions(db) {
         db.prepare("INSERT INTO intentions VALUES(?,?,?,?,1,1,?)").run(intentId,c.personaId,c.permissionVersion,text,receiptId);
       }
       db.prepare("INSERT INTO intent_scope VALUES(?,?)").run(intentId,c.sessionId??"");
+      intentionWriters.get(db)?.(c,intentId);
       return;
     }
     const prior=db.prepare("SELECT * FROM intentions WHERE intentId=?").get(intentId);
@@ -6608,6 +7072,7 @@ export function personalIntentions(db) {
           WHERE intentId=? AND revision=? AND active=? AND personaId=? AND permissionVersion=? AND ${scopeCheck}`)
           .run(text??null,next,revision,receiptId,intentId,revision-1,current,c.personaId,c.permissionVersion,...scopeArgs).changes;
     if (!changed) throw Error("STALE_VERSION");
+    intentionWriters.get(db)?.(c,intentId);
   }
   return Object.freeze({save,migrate});
 }

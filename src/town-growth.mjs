@@ -1,4 +1,4 @@
-import {portableTurn} from './soul-provenance.mjs';
+import {portableTurn,turnSources} from './soul-provenance.mjs';
 import {isResident} from './residents.mjs';
 import {randomUUID} from 'node:crypto';
 import {digest,sessionKey,containsToolProtocol,id as validId} from './runtime.mjs';
@@ -35,6 +35,44 @@ const unavailable=()=>({status:'rejected',reasonCode:'NOT_AVAILABLE'});
 const pageSize=20;
 const reviewSize=4;
 export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onNoteSaved,cognition:defaultCognition,roomOps:defaultRoomOps,identityOps:defaultIdentityOps,editExchange:defaultEditExchange,editMoment:defaultEditMoment,renameIdentity:defaultRenameIdentity}) {
+  const personal=soulAccess?.personal;
+  // Notes are authored by the notebook. The registry issues the current
+  // revision; a reference from a superseded or another person's note fails.
+  function records(c,options={}) {
+    const {kind,query='',publicOnly=false}=options;
+    return personal.list({...c,public:publicOnly},'note',{purpose:'notebook',limit:512,query})
+      .filter(r=>!kind || r.body.kind===kind);
+  }
+  function noteView(r) {
+    const {noteRef,kind,audience,title,text,progress,dueAt,at}=r.body;
+    return {noteRef,kind,audience,title,text,progress,dueAt:r.pastWorld?null:dueAt,at};
+  }
+  function personalNotes(c,opts={}) {
+    return records(c,opts).slice(0,opts.limit??16).map(noteView).filter(r=>!containsToolProtocol(r.title) && !containsToolProtocol(r.text));
+  }
+  function notebookCommand(c,callId,a,receipt,ms) {
+    if (a.operation==='review') {
+      const rows=personalNotes(c,{kind:a.kind,limit:512});
+      const start=a.page*reviewSize;
+      return {status:'notes',entries:rows.slice(start,start+reviewSize),more:rows.length>start+reviewSize};
+    }
+    const old=a.operation==='create'?null:records(c).find(r=>r.body.noteRef===a.noteRef);
+    const withdraw=a.operation==='withdraw';
+    if (a.operation!=='create' && (!old || (withdraw?old.body.audience!=='owner':old.body.kind!==a.kind))) return unavailable();
+    if (old && !old.owner && a.audience==='owner') return unavailable();
+    const noteRef=randomUUID(),at=Math.floor(ms/1000);
+    const body=withdraw?{...old.body,noteRef,audience:'self'}:{noteRef,at,kind:a.kind,audience:a.audience,
+      title:a.title,text:a.text,progress:a.progress??null,dueAt:a.dueAt??null};
+    const independent=withdraw?old.independent:portableTurn(db,c.turnId);
+    const sources=turnSources(db,c.turnId).filter(r=>r.memoryId!==old?.memoryId);
+    personal.put({...c,callId},{category:'note',sourceId:old?.sourceId??randomUUID(),memoryId:old?.memoryId,
+      expectedRevision:old?.revision??0,body,independent,owner:body.audience==='owner',ownerProof:receipt,
+      session:withdraw?old.session:c.sessionId??'',proof:digest([receipt,c.turnId,callId,body]),administrative:withdraw,
+      sources:withdraw?[]:sources});
+    if (old?.owner || body.audience==='owner') changed();
+    if (!withdraw) onNoteSaved?.(c,body);
+    return {status:withdraw?'withdrawn':'saved',noteRef,at,kind:body.kind,audience:body.audience};
+  }
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   db.exec(`CREATE TABLE IF NOT EXISTS town_notes(
     noteId TEXT PRIMARY KEY, noteRef TEXT UNIQUE NOT NULL, persona TEXT NOT NULL REFERENCES town_people,
@@ -218,6 +256,7 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
               OR (?=0 AND i.seenAt IS NOT NULL))`,
           c.turnId,callId,digest([name,a]),c.attemptId,c.personaId,c.leaseId,ms,c.permissionVersion,c.runtimeGeneration,+idle,+idle);
     if (!gateOk || !isResident(db,c.personaId)) return unavailable();
+    if (personal) return notebookCommand(c,callId,a,receipt,ms);
     const scope=[c.personaId,c.permissionVersion,c.runtimeGeneration];
     const own='persona=? AND permissionVersion=? AND runtimeGeneration=?';
     if (a.operation==='review') {
@@ -306,15 +345,16 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
       AND m.seq>x.seq AND (m.replyTo IS NULL OR m.replyTo=x.seq) AND json_extract(u.result,'$.status')='sent'
       AND json_extract(u.result,'$.seq')=m.seq AND json_extract(u.result,'$.room')=m.room AND json_extract(u.result,'$.at')=m.at`;
   const interactions=hasTable('town_readings')?[exchanges,nativeExchanges]:[exchanges];
-  const moments=`SELECT m.at,2 rank,m.seq ord,'发布朋友圈动态' title,d.body text,
-      '本人发布 · 朋友圈 #' || m.seq source,NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags,
-      'moment' rawKind,CAST(m.seq AS TEXT) rawId,NULL noteKind,NULL cogKind,NULL cogSubject,NULL cogValue,NULL userText,NULL replyText
-    FROM town_moments m JOIN town_drafts d ON m.content=d.content AND d.author=m.sender
+  const confirmedMoment=`FROM town_moments m JOIN town_drafts d ON m.content=d.content AND d.author=m.sender
     JOIN town_tools r ON r.receipt=m.receipt AND r.turnId=d.turnId
     JOIN native_calls k ON k.receiptId=m.receipt AND k.turnId=d.turnId AND k.callId=r.callId AND k.state='returned'
     JOIN turns t ON t.turnId=d.turnId AND t.personaId=m.sender JOIN stimuli s USING(wakeId)
     WHERE m.sender=$id AND s.permissionVersion=$pv AND s.runtimeGeneration=$rg
       AND json_extract(r.result,'$.status')='confirmed' AND json_extract(r.result,'$.purpose')='moments'`;
+  const moments=`SELECT m.at,2 rank,m.seq ord,'发布朋友圈动态' title,d.body text,
+      '本人发布 · 朋友圈 #' || m.seq source,NULL progress,NULL dueAt,NULL room,NULL seq,NULL tags,
+      'moment' rawKind,CAST(m.seq AS TEXT) rawId,NULL noteKind,NULL cogKind,NULL cogSubject,NULL cogValue,NULL userText,NULL replyText
+    ${confirmedMoment}`;
   const sessions=`SELECT at,1 rank,rowid ord,'建立私聊会话' title,'可回看此会话中的通信记录。' text,
       '小镇会话档案' source,NULL progress,NULL dueAt,id room,NULL seq,NULL tags,
       NULL rawKind,NULL rawId,NULL noteKind,NULL cogKind,NULL cogSubject,NULL cogValue,NULL userText,NULL replyText
@@ -587,6 +627,36 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
     };
   }
 
+  // Never migrate the quoted chat text or a session handle into the timeline.
+  function exchange(c,result) {
+    if (!personal || !['completed','silent'].includes(result.outcome)) return;
+    // Runtime.finish calls us before closing the lease. A silent final answer
+    // can still follow a successful share or sendChat.
+    const params={$id:c.personaId,$pv:c.permissionVersion,$rg:c.runtimeGeneration,$turn:c.turnId,$lease:c.leaseId};
+    const current=`t.turnId=$turn AND t.state='running' AND t.leaseId=$lease AND s.personaId=$id`;
+    const post=one(`SELECT m.seq,d.body,m.receipt,r.callId ${confirmedMoment} AND ${current}`,params);
+    if (post && !containsToolProtocol(post.body)) personal.put(c,{
+      category:'moment',sourceId:String(post.seq),self:false,owner:true,
+      proof:digest([c.turnId,post.callId,post.receipt,post.seq,post.body]),
+      body:{title:'发布朋友圈动态',text:post.body,source:'本人发布 · 朋友圈'}});
+
+    const rows=all(`SELECT DISTINCT m.seq,m.room FROM town_inputs i
+      JOIN turns t ON t.turnId=i.turnId AND t.personaId=i.persona
+      JOIN stimuli s ON s.wakeId=t.wakeId AND s.permissionVersion=i.permissionVersion AND s.runtimeGeneration=i.runtimeGeneration
+      JOIN town_messages x ON x.seq=i.seq AND x.sender IS NULL
+      JOIN town_messages m ON m.sender=i.persona AND m.room=x.room AND m.seq>x.seq
+      JOIN town_readings rd ON rd.turnId=i.turnId AND rd.seq=x.seq AND rd.at/1000<=m.at
+      LEFT JOIN town_tools u ON u.receipt=m.receipt AND u.turnId=i.turnId
+      LEFT JOIN native_calls k ON k.turnId=u.turnId AND k.callId=u.callId AND k.state='returned' AND k.receiptId=u.receipt
+      WHERE ${current} AND i.persona=$id AND i.seenAt IS NOT NULL AND i.status='completed'
+      AND i.permissionVersion=$pv AND i.runtimeGeneration=$rg
+      AND (m.room='public' OR EXISTS (SELECT 1 FROM town_sessions h WHERE h.id=m.room AND h.persona=$id))
+      AND (m.receipt=i.turnId AND m.replyTo=x.seq OR k.receiptId IS NOT NULL AND (m.replyTo IS NULL OR m.replyTo=x.seq)
+        AND json_extract(u.result,'$.status')='sent' AND json_extract(u.result,'$.seq')=m.seq
+        AND json_extract(u.result,'$.room')=m.room AND json_extract(u.result,'$.at')=m.at) ORDER BY m.seq`,params);
+    for (const r of rows) personal.put(c,{category:'exchange',sourceId:String(r.seq),self:false,owner:true,
+      body:{title:r.room==='public'?'公开聊天室交流':'私聊交流',text:'读过主人的来信，并在同一会话中发了消息。',source:'已读与发送回执'}});
+  }
   function edit({personaId,targetKind,editRef,nonce,cognition,roomOps,identityOps,editExchange,editMoment,renameIdentity,...fields}) {
     requireThat(db.isTransaction && active(),'FORBIDDEN');
     requireThat(typeof nonce==='string' && nonce.length>0,'FORBIDDEN');
@@ -599,6 +669,38 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
       FROM town_people t JOIN people p ON p.personaId=t.id AND p.enabled=1 WHERE t.id=?`,personaId);
     requireThat(person && isResident(db,personaId),'NOT_AVAILABLE');
     const {pv,rg}=person;
+    if (personal) {
+      // Timeline receipts confer no authority over the original communication.
+      requireThat(targetKind!=='exchange' && targetKind!=='moment','NOT_AVAILABLE');
+      const prior=personal.editTarget({personaId,nonce,targetKind,editRef});
+      requireThat(prior.owner && prior.category===(targetKind==='persona_identity'?'identity':targetKind),'NOT_AVAILABLE');
+      const body={...prior.body};
+      const clean=(v,n)=>{requireThat(text(v,n) && !containsToolProtocol(v));return v.trim();};
+      if (targetKind==='cognition') {
+        const alias=['self_alias','owner_alias'].includes(body.kind);
+        if (fields.subject!==undefined && fields.subject!==body.subject) {
+          requireThat(!alias && typeof fields.subject==='string' && fields.subject.length<=64 && fields.subject.isWellFormed() &&
+            !fields.subject.includes('\0') && !containsToolProtocol(fields.subject) && !['self','owner'].includes(fields.subject.trim().toLowerCase()));
+          body.subject=fields.subject.trim();
+        }
+        body.value=clean(fields.value,alias?128:512);
+      } else if (targetKind==='summary') {
+        body.summaryText=clean(fields.text,1024);
+        if (fields.tags!==undefined) {requireThat(Array.isArray(fields.tags) && fields.tags.length<=12);body.semanticTags=fields.tags.map(v=>clean(v,32));}
+      } else if (targetKind==='note') {
+        body.title=clean(fields.title,64);body.text=clean(fields.text,1024);body.noteRef=randomUUID();
+        if (fields.progress!==undefined) {requireThat(body.kind==='plans' && Object.hasOwn(progress,fields.progress));body.progress=fields.progress;}
+      } else if (targetKind==='persona_identity') {
+        requireThat(typeof doRenameIdentity==='function','CAPABILITY_UNAVAILABLE');
+        doRenameIdentity({id:personaId,name:fields.name,address:fields.address});
+        body.name=fields.name;body.address=fields.address;
+      } else throw Error('NOT_AVAILABLE');
+      const {category,sourceId,memoryId,expectedRevision,session,independent,owner,self,scopeWorld}=prior;
+      personal.put({personaId,permissionVersion:pv,runtimeGeneration:rg,requestId:fields.requestId},
+        {category,sourceId,memoryId,expectedRevision,session,independent,owner,self,scopeWorld,public:!!prior.public,
+          ownerProof:editRef,body,administrative:true,author:'owner'});
+      changed?.();return {edited:true,targetKind};
+    }
 
     if (targetKind==='cognition') {
       requireThat(hasTable('persona_cognitions'),'NOT_AVAILABLE');
@@ -744,5 +846,5 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
     return hits;
   }
 
-  return {execute,growth,pastGrowth,searchNotes,edit,permitsSoul,soulSnapshot,stageSoul,carried};
+  return {execute,growth,pastGrowth,exchange,notes:personalNotes,searchNotes,edit,permitsSoul,soulSnapshot,stageSoul,carried};
 }

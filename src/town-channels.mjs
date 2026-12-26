@@ -37,7 +37,7 @@ function local(fn) {
 
 // P03/P07/P09. I11 has already checked owner, request and global version.
 // No default connector. Only the trusted assembly can install these ports.
-export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identity,grant,active=()=>true,allowQQGroups=false}) {
+export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identity,grant,personal,active=()=>true,allowQQGroups=false}) {
   if (!id(worldInstanceId)) invalid();
   const one = (sql,...args) => db.prepare(sql).get(...args);
   const rows = (sql,...args) => db.prepare(sql).all(...args);
@@ -113,14 +113,33 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
   function matches(l,e) {
     return l && Object.entries(scope(l)).every(([k,v])=>v===e[k]);
   }
-  function current(e,operation) {
-    // Recheck persisted routes before reads, runtime claims and delivery.
-    if (e.channel==='qq' && !routeOk(e)) return false;
+  // Reads never mutate a binding. In a delivery transaction a failed session
+  // or audience proof also retires that grant. Pauses, stale jobs and individual
+  // operation denials cannot retire a different or still valid grant.
+  function current(e,operation,retireInvalid=false) {
+    if (!active() || (e.channel==='qq' && !routeOk(e))) return false;
     const l = link(e.personaId,e.channel), a = adapter(e.channel), p = actor(e.personaId);
-    return !!(a && l?.status==='CONNECTED' && a.worldId===l.worldId && matches(l,e) && p &&
-      e.permissionVersion===p.permissionVersion && e.runtimeGeneration===p.runtimeGeneration &&
-      approved(a,'session',scope(l)) && approved(a,operation,e));
+    if (!a || l?.status!=='CONNECTED' || a.worldId!==l.worldId || !matches(l,e) || !p ||
+        e.permissionVersion!==p.permissionVersion || e.runtimeGeneration!==p.runtimeGeneration) return false;
+    if (!approved(a,'session',scope(l))) {
+      if (retireInvalid && active()) expire(l);
+      return false;
+    }
+    if (retireInvalid && e.operation==='share') {
+      if (!l.audience || l.shareVersion!==e.shareVersion) return false;
+      const target={...scope(l),...JSON.parse(l.audience),shareVersion:l.shareVersion};
+      if (digest(target)!==e.policyRef) return false;
+      if (!approved(a,'allow',target)) {
+        if (active()) {
+          revoke(l,true);
+          run('UPDATE town_channel_links SET audience=NULL WHERE world=? AND personaId=? AND channel=?',world,l.personaId,l.channel);
+        }
+        return false;
+      }
+    }
+    return approved(a,operation,e);
   }
+  const recheck=(e,operation)=>current(e,operation,true);
   // Freeze the selected audience at compose time. Only the host stores this
   // opaque policy reference next to the ephemeral native target reference.
   function shareTarget(personaId) {
@@ -154,9 +173,16 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     return channels.map(ch=>projection(personaId,ch));
   }
   function revoke(l,sharingOnly=false) {
-    run(`UPDATE town_channel_outbox SET status='REJECTED',at=?,due=NULL WHERE world=? AND personaId=?
-      AND channel=? AND bindingVersion=? AND claimed=0 AND status='ACCEPTED' AND (?=0 OR operation='share')`,
-    now(),world,l.personaId,l.channel,l.bindingVersion,+sharingOnly);
+    // Freeze the old versions before clearing the audience or advancing the
+    // binding. Cleanup retries and first-time grants retire nothing.
+    if (l.retiredVersion!==null || (sharingOnly && !l.audience)) return;
+    const {personaId,channel,bindingVersion,shareVersion}=l;
+    personal?.retireChannel({personaId,channel,bindingVersion,shareVersion,sharingOnly});
+    run(`UPDATE town_channel_outbox SET status=CASE WHEN claimed=1 THEN 'DELIVERY_UNKNOWN' ELSE 'REJECTED' END,
+      at=?,due=NULL WHERE world=? AND personaId=? AND channel=? AND bindingVersion=?
+      AND (status IN ('ACCEPTED','SENDING') OR (status='DELIVERY_UNKNOWN' AND due IS NOT NULL))
+      AND (?=0 OR (operation='share' AND json_extract(envelope,'$.shareVersion')=?))`,
+    now(),world,personaId,channel,bindingVersion,+sharingOnly,shareVersion);
   }
   // Each globally unique I11 revision reserves two consecutive versions.
   // Revocation consumes the second immediately, before asynchronous cleanup.
@@ -173,6 +199,8 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
   function depart(personaId) {
     if (!db.isTransaction) fail('TRANSACTION_REQUIRED');
     if (!id(personaId)) invalid();
+    for (const l of rows(`SELECT * FROM town_channel_links WHERE world=? AND personaId=?
+      AND retiredVersion IS NULL AND status<>'DISCONNECTED'`,world,personaId)) revoke(l);
     run(`UPDATE town_channel_links SET ${retire},status='DISCONNECTING',action='disconnect',
       audience=NULL,cursor=NULL,controlActor=NULL,untilMs=NULL
       WHERE world=? AND personaId=? AND status NOT IN ('DISCONNECTED','DISCONNECTING','CANCELLING')`,world,personaId);
@@ -214,7 +242,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
       if (action==='connect') {
         if (l && !['DISCONNECTED','EXPIRED'].includes(l.status)) fail('CONFLICT');
         const p = actor(personaId);
-        requireAccess(p);
+        requireAccess(p && active());
         if ((a.availableFor && local(()=>a.availableFor(personaId))!==true) ||
             (a.configuredFor && local(()=>a.configuredFor(personaId))!==true)) unavailable();
         run(`INSERT INTO town_channel_links(world,personaId,channel,worldId,bindingVersion,shareVersion,status,requestId,action,controlActor)
@@ -245,7 +273,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
         if (action==='cancel' && (l.accountRef || !['CONNECTING','PENDING','CHECKING','NEEDS_ATTENTION'].includes(l.status))) fail('CONFLICT');
         const p = cleanup ? null : actor(personaId);
         if (cleanup) revoke(l);
-        else requireAccess(p);
+        else requireAccess(p && active());
         run(`UPDATE town_channel_links SET ${cleanup ? retire+',' : ''}status=?,requestId=?,action=?,untilMs=NULL,controlActor=?,
           audience=CASE WHEN ? THEN NULL ELSE audience END WHERE world=? AND personaId=? AND channel=?`,
         usable ? controlStates[action] : 'NEEDS_ATTENTION',requestId,usable ? action : null,p && JSON.stringify(p),+cleanup,world,personaId,channel);
@@ -257,7 +285,7 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
   // One outstanding control operation per link. A late login/check cannot
   // overwrite cancellation, a newer binding, or a platform invalidation.
   const validControl = l => ['cancel','disconnect'].includes(l.action) ||
-    l.controlActor===JSON.stringify(actor(l.personaId));
+    (active() && l.controlActor===JSON.stringify(actor(l.personaId)));
   function finishControl(job,result) {
     return tx(()=>{
       const l = link(job.personaId,job.channel), a = adapter(job.channel);
@@ -479,12 +507,13 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     });
     let work;
     tx(()=>{
-      requireAccess(current(e,'browse') && granted(e,'call'));
+      if (!recheck(e,'browse') || !granted(e,'call')) return;
       work = bounded(signal=>adapter(e.channel).browse({...e,signal}));
     });
+    requireAccess(work);
     const result = await work;
-    return tx(()=>{
-      requireAccess(current(e,'browse') && granted(e,'return'));
+    const reply=tx(()=>{
+      if (!recheck(e,'browse') || !granted(e,'return')) return;
       if (result?.targetRef!==e.targetRef || ![result.sourceRef,result.authorRef,result.boundary].every(id) ||
           !timestamp(result.fetchedAt) || result.fetchedAt>now() || typeof result.cached!=='boolean' || !textOk(result.text)) unavailable();
       const {sourceRef,authorRef,fetchedAt,cached,boundary,text} = result;
@@ -492,6 +521,8 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
       run('UPDATE town_channel_reads SET evidence=? WHERE readKey=?',JSON.stringify(evidence),e.messageId);
       return {...evidence,text};
     });
+    requireAccess(reply);
+    return reply;
   }
 
   // Reserve before any I/O. A crash from SENDING onwards may only lead to
@@ -529,11 +560,15 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
     // Reserve in the durable claim, before OAuth or platform I/O. A crash,
     // cancellation or ambiguous platform outcome never refunds a slot.
     const a = adapter(e.channel);
+    if (!row.claimed && (t>=row.created+policy.lifetime || !canSubmit(e))) {
+      settle(e,'REJECTED');
+      return {done:true};
+    }
     let quota;
     if (!row.claimed && e.operation==='share' && a?.dailyLimit) {
       const day = Math.floor(t/86400000);
       const limit = local(()=>a.dailyLimit({...e}));
-      if (!positive(limit) || t>=row.created+policy.lifetime || !canSubmit(e)) {
+      if (!positive(limit)) {
         settle(e,'REJECTED');
         return {done:true};
       }
@@ -554,23 +589,23 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
       status,now(),due,receiptRef,e.deliveryKey);
   }
   function canSubmit(e) {
-    if (e.policyVersion!==policy.version || !['reply','share'].includes(e.operation) || e.sender!=='town-channels' || !current(e,e.operation)) return false;
+    if (e.policyVersion!==policy.version || !['reply','share'].includes(e.operation) || e.sender!=='town-channels' || !recheck(e,e.operation)) return false;
     if (e.operation==='reply') {
       const row = letter(e.turnId);
       return row && row.contentRef===e.causedBy && row.sessionId===e.sessionId;
     }
-    return e.operation==='share' && e.policyRef && shareTarget(e.personaId)===e.policyRef && granted(e,'send');
+    return granted(e,'send');
   }
   const pending = job => one(`SELECT 1 FROM town_channel_outbox WHERE deliveryKey=? AND claimed=1
     AND checks=? AND due IS NOT NULL`,job.e.deliveryKey,job.checks);
   async function deliver(job) {
     const {e,checks,body} = job;
-    let work;
+    let work,submitted=false,closed=false;
     tx(()=>{
       if (!pending(job)) return;
       const a = adapter(e.channel);
       if (checks) {
-        if (!a?.query || !current(e,'query')) return settle(e,'DELIVERY_UNKNOWN');
+        if (!a?.query || !recheck(e,'query') || (e.operation==='share' && !granted(e,'send'))) return settle(e,'DELIVERY_UNKNOWN');
         work = bounded(signal=>a.query({...scope(e),deliveryKey:e.deliveryKey,signal}));
       } else {
         if (job.created+policy.lifetime<=now() || !canSubmit(e)) return settle(e,'REJECTED');
@@ -580,42 +615,61 @@ export function townChannels({db,tx,now,worldInstanceId,adapters,incoming,identi
         work = bounded(signal=>{
           let used = false;
           function submit(start) {
-            if (used || signal.aborted || typeof start!=='function') fail('FORBIDDEN');
+            if (used || closed || signal.aborted || typeof start!=='function') fail('FORBIDDEN');
             used = true;
             let response;
-            tx(()=>{
+            const allowed=tx(()=>{
               const t = now();
               requireAccess(!signal.aborted && pending(job) && t<job.created+policy.lifetime &&
                 one('SELECT due FROM town_channel_outbox WHERE deliveryKey=?',e.deliveryKey).due>t &&
-                adapter(e.channel)===a && canSubmit(e));
+                adapter(e.channel)===a);
+              if (!canSubmit(e)) return false;
               if (job.quota) {
                 const limit = local(()=>a.dailyLimit({...e}));
                 requireAccess(positive(limit) && job.quota.day===Math.floor(t/86400000) && job.quota.used<=limit);
               }
+              submitted=true;
               response = start();
+              return true;
             });
+            requireAccess(allowed);
             return response;
           }
+          submitted=a.deferredSubmit!==true;
           return a.send({...e,...(body!==null && {text:body}),signal,...(a.deferredSubmit===true && {submit})});
         });
       }
     });
     if (!work) return;
     const result = await work;
+    closed=true;
     tx(()=>{
-      const matched = result?.deliveryKey===e.deliveryKey && id(result.receiptRef);
+      const permitted=recheck(e,checks?'query':e.operation) && (e.operation!=='share' || granted(e,'send'));
+      // Revocation can clear due while OAuth is pending. The original adapter
+      // can still prove no POST occurred or the platform rejected it with 401.
+      // Do not overwrite a later lookup or a terminal receipt.
+      if (!checks && result?.deliveryKey===e.deliveryKey && result.status==='REJECTED' &&
+          (result.notSubmitted===true || (submitted && result.httpStatus===401))) {
+        run(`UPDATE town_channel_outbox SET status='REJECTED',at=?,due=NULL
+          WHERE deliveryKey=? AND claimed=1 AND checks=0 AND
+          (status='SENDING' OR (status='DELIVERY_UNKNOWN' AND due IS NULL))`,now(),e.deliveryKey);
+        return;
+      }
+      // The original transport can still prove a terminal platform outcome.
+      // A stale lookup or an adapter that never started transport cannot.
+      const matched = (submitted || (checks && permitted)) && result?.deliveryKey===e.deliveryKey && id(result.receiptRef);
       if (!pending(job)) {
         // The original in-flight call may still provide definitive evidence.
         // Never arm another attempt or overwrite a newer check or terminal result.
-        if (matched && ['CONFIRMED','REJECTED'].includes(result.status)) {
+        if (submitted && matched && ['CONFIRMED','REJECTED'].includes(result.status)) {
           run(`UPDATE town_channel_outbox SET status=?,at=?,receiptRef=? WHERE deliveryKey=? AND claimed=1
             AND checks=? AND status='DELIVERY_UNKNOWN' AND due IS NULL`,result.status,now(),result.receiptRef,e.deliveryKey,checks);
         }
         return;
       }
-      if (!checks && result?.deliveryKey===e.deliveryKey && result.status==='REJECTED' &&
-          (result.notSubmitted===true || result.httpStatus===401)) return settle(e,'REJECTED');
       if (matched && ['CONFIRMED','REJECTED'].includes(result.status)) return settle(e,result.status,result.receiptRef);
+      if (!checks && !submitted) return settle(e,'REJECTED');
+      if (!permitted) return settle(e,'DELIVERY_UNKNOWN');
       const accepted = matched && result.status==='ACCEPTED';
       const status = checks>=policy.checks ? 'NEEDS_ATTENTION' : accepted ? 'ACCEPTED' : 'DELIVERY_UNKNOWN';
       const due = checks<policy.checks && typeof adapter(e.channel)?.query==='function' ? now()+1000*(checks+1) : null;

@@ -29,11 +29,28 @@ const physical=new Set(['observe','inspect','move','take','put','use','open','cl
 // A deduplication or forget receipt can disclose the old local value.
 const asserted = r=>r?.status==='remembered' || (r?.status==='revised' && !r.targetHint);
 
+// Keep only structured references to inputs actually admitted to this turn.
+export function turnSources(db,turnId,rows=[]) {
+  if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+  const add=db.prepare(`INSERT OR IGNORE INTO soul_turn_sources VALUES(?,?,?,?,?)`);
+  for (const row of rows) if (row) add.run(turnId,row.memoryId,row.origin,row.category,row.sourceId);
+  return db.prepare('SELECT memoryId,origin,category,sourceId FROM soul_turn_sources WHERE turnId=?').all(turnId);
+}
+
 export function soulProvenance(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS soul_turn_inputs(
     turnId TEXT PRIMARY KEY REFERENCES turns,personaId TEXT NOT NULL,wakeId TEXT NOT NULL,
     permissionVersion INTEGER NOT NULL,portable INTEGER NOT NULL CHECK(portable IN (0,1)),
-    restrictedBy TEXT) STRICT`);
+    restrictedBy TEXT) STRICT;
+    CREATE TABLE IF NOT EXISTS soul_recall_proofs(
+      turnId TEXT NOT NULL REFERENCES turns,callId TEXT NOT NULL,fingerprint TEXT NOT NULL,
+      PRIMARY KEY(turnId,callId)) STRICT;
+    CREATE TABLE IF NOT EXISTS soul_turn_grants(
+      turnId TEXT NOT NULL REFERENCES turns,memoryId TEXT NOT NULL,revision INTEGER NOT NULL,
+      category TEXT NOT NULL,PRIMARY KEY(turnId,memoryId)) STRICT;
+    CREATE TABLE IF NOT EXISTS soul_turn_sources(
+      turnId TEXT NOT NULL REFERENCES turns,memoryId TEXT NOT NULL,origin TEXT NOT NULL,
+      category TEXT NOT NULL,sourceId TEXT NOT NULL,PRIMARY KEY(turnId,memoryId)) STRICT`);
   const beginRow=db.prepare(`INSERT INTO soul_turn_inputs VALUES(?,?,?,?,?,?)
     ON CONFLICT(turnId) DO UPDATE SET portable=0,restrictedBy='repeat'`);
   const restrict=db.prepare(`UPDATE soul_turn_inputs SET portable=0,restrictedBy=? WHERE turnId=? AND portable=1`);
@@ -57,6 +74,8 @@ export function soulProvenance(db) {
     // A rejected call carries no content. Successful reads, including
     // notebook review and unclassified future tools, narrow permanently.
     if (value?.status==='rejected' && Object.keys(value).every(key=>key==='status' || key==='reasonCode')) return;
+    if (name==='recall' && c.callId && db.prepare(`SELECT 1 FROM soul_recall_proofs
+      WHERE turnId=? AND callId=? AND fingerprint=?`).get(c.turnId,c.callId,digest(value))) return;
     if (name==='notebook' && value?.status==='saved') return;
     if (name==='remember' && (asserted(value) || (value?.status==='batch' && value.results?.every(asserted)))) return;
     if (physical.has(name) && value && !includesNotes(value)) return;

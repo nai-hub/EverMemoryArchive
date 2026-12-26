@@ -15,7 +15,7 @@ function sql(db) {
     write:(s,...p)=>check(db.prepare(s).run(...p).changes===1,'CONFLICT')};
 }
 
-export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,core,room,channels,geography,growth,growthVersion,active}) {
+export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,core,room,channels,geography,growth,personal,active}) {
   const {one,all,write}=sql(db),kernel=core.passage;
   db.exec(`CREATE TABLE IF NOT EXISTS town_passages(
     transferId TEXT PRIMARY KEY,proof TEXT NOT NULL,personaId TEXT NOT NULL,stage TEXT NOT NULL,
@@ -65,11 +65,11 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
       check(prior?.receipt===r.preparation && prior.tick===r.sourceTick,'NEEDS_ATTENTION');
       if (prior.stage==='DEPARTED') return prior.cutoff;
       const c=ctx(r,true),id=c.personaId;
-      const identityData=identity.soulSnapshot(id),notes=growth.soulSnapshot(c);
+      const identityData=identity.soulSnapshot(id);
       channels.depart(id);room.depart(id);
       const body=kernel.depart(c);
       geography.depart(c);presence.depart(c);
-      write('UPDATE town_passages SET privateState=? WHERE transferId=?',JSON.stringify({identity:identityData,body,notes}),r.transferId);
+      write('UPDATE town_passages SET privateState=? WHERE transferId=?',JSON.stringify({identity:identityData,body,memoryHead:personal.proof(r.soulId)}),r.transferId);
       return publish(r,JSON.parse(prior.privateState).witnesses,'DEPARTED');
     });
   }
@@ -87,7 +87,7 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
     return tx(()=>{
       if (row.summary) return JSON.parse(row.privateState);
       const c=ctx(r,true);
-      const data={...header(r),...JSON.parse(row.privateState),...kernel.snapshot(c)};
+      const data={...header(r),...JSON.parse(row.privateState),memoryHead:personal.proof(r.soulId)};
       const sealed={...data,digest:digest(data)};
       write('UPDATE town_passages SET privateState=?,summary=? WHERE transferId=?',JSON.stringify(sealed),sealed.digest,r.transferId);
       return sealed;
@@ -102,7 +102,7 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
       const c={...ctx(r,false),name:data.identity.name};
       identity.stageSoul(c,data.identity);presence.receive(c);
       geography.arrive(c);kernel.arrive(c,data.body);
-      kernel.stage(c,data);growth.stageSoul(c,data.notes);
+      check(digest(personal.proof(r.soulId))===digest(data.memoryHead),'STALE_VERSION');
       begin(r,c.personaId,'resident.arrived',null,hash);
       return get(r).receipt;
     });
@@ -113,7 +113,7 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
       check(prior?.receipt===r.targetReceipt && prior.summary===r.summary,'NEEDS_ATTENTION');
       if (prior.stage==='ARRIVED') return;
       const c=ctx(r,false);
-      geography.relocate(c);kernel.activate(c);presence.arrive(c);
+      geography.relocate(c);kernel.activate(c);presence.arrive(c);personal.sync(c.personaId);
       room.returnMember(c.personaId);
       write('UPDATE town_passages SET tick=? WHERE transferId=?',c.tick,r.transferId);
       publish(r,geography.witnesses(c),'ARRIVED');
@@ -162,31 +162,10 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
       AND occurredAt=? AND rootEventId=?`,prior.cutoff,prior.eventId,prior.receipt,prior.kind,prior.tick,prior.rootEventId),'NEEDS_ATTENTION');
     return arrived;
   }
-  // An AWAY projection is never a resident. This narrow owner read only
-  // accepts the matching completed passage and its original permission.
-  const growthAuthority=id=>active()?one(`SELECT p.permissionVersion,p.runtimeGeneration,p.enabled,a.state,a.generation
-    FROM people p JOIN town_presence a USING(personaId) WHERE p.personaId=?`,id):null;
-  function growthAccess(r,source) {
-    if (r.stage!=='DONE' || !active()) return false;
-    verify(r,source);
-    const id=source?r.sourceId:r.targetId;
-    return !!one(`SELECT 1 FROM town_passages t JOIN people p USING(personaId)
-      JOIN outbox o ON o.eventId=t.eventId AND o.recipientRef=p.personaId AND o.permissionVersion=p.permissionVersion
-      WHERE t.transferId=? AND p.personaId=? AND p.enabled=1 AND o.consumerId='personal' AND o.purpose='memory'
-        AND json_extract(o.payload,'$.self')=1`,r.transferId,id) && (source || !!one(`SELECT 1 FROM cognition_soul_stages
-      WHERE soulId=? AND personaId=? AND generation=? AND transferId=? AND activatedTick IS NOT NULL`,
-      r.soulId,id,r.generation,r.transferId));
-  }
-  function exclusions(r,origin) {
-    return all(`SELECT sourceId FROM cognition_soul WHERE soulId=? AND personaId=? AND origin=?
-      AND category='cognition' AND status!='active'`,r.soulId,r.targetId,origin).map(x=>x.sourceId);
-  }
-  const pastGrowth=options=>tx(()=>growth.pastGrowth(options));
   const authorized=c=>presence.present(c.personaId) && !!one(`SELECT 1 FROM people WHERE personaId=? AND enabled=1
     AND permissionVersion=? AND runtimeGeneration=?`,c.personaId,c.permissionVersion,c.runtimeGeneration);
-  const permits=(id,v,r)=>!!one('SELECT 1 FROM people WHERE personaId=? AND enabled=1 AND permissionVersion=?',id,v) &&
-    (r.category==='note'?growth.permitsSoul(id,v,r):kernel.permits(id,v,r));
-  return {authorized,returning,verify,growthAuthority,growthAccess,growthVersion,exclusions,pastGrowth,candidates,occupied,version,preflight:kernel.preflight,landings:geography.landings,prepare,depart,review,snapshot,stage,arrive,frozenPreferences,confirmPreferences,clear,permits,
+  return {authorized,returning,verify,candidates,occupied,version,preflight:id=>personal.preflight(id) && kernel.preflight(id),
+    growthValid:personal.validPage,arrivalTick:r=>get(r).tick,landings:geography.landings,prepare,depart,review,snapshot,stage,arrive,frozenPreferences,confirmPreferences,clear,
     arrived:r=>get(r)?.stage==='ARRIVED'};
 }
 
@@ -330,7 +309,7 @@ export function soulTransfers({store,handles,scope,registry}) {
       }
       if (r.stage==='ARRIVED') {
         b.confirmPreferences(r,a.frozenPreferences(r));a.clear(r);
-        tx(()=>{registry.finish(r);step('DONE');});
+        tx(()=>{registry.finish(r,b.arrivalTick(r));step('DONE');});
       }
     } catch(error) {
       const issue=['LANDING_REQUIRED','PENDING_DELIVERY'].includes(error.message)?error.message:'NEEDS_ATTENTION';

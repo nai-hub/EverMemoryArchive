@@ -14,7 +14,9 @@
 
 ## 2. 阶段开发文档（`docs/stages/`）
 
-- [项目状态与发布记录](stages/STATUS.md) · [总开发计划（01–15 阶段总览）](stages/rebuild/开发计划.md) · [文档维护规范](stages/GOVERNANCE.md)
+- [项目状态与发布记录](stages/STATUS.md) · [总开发计划（01–18 阶段总览）](stages/rebuild/开发计划.md) · [文档维护规范](stages/GOVERNANCE.md)
+- 第十七阶段 · 角色真人感与自主生活：[计划](stages/rebuild/17-角色真人感与自主生活开发计划.md) · [指南](stages/rebuild/17-角色真人感与自主生活开发指南.md)
+- 第十八阶段 · Bilibili 接口修复与开源 Mod 生态：[计划](stages/rebuild/18-Bilibili接口修复与开源Mod生态开发计划.md) · [指南](stages/rebuild/18-Bilibili接口修复与开源Mod生态开发指南.md)
 - [团队协作契约（EMA_CODEX_TEAM）](stages/coordination/EMA_CODEX_TEAM.md) · [文档登记表](stages/document-registry.json)
 - `stages/rebuild/`：各阶段开发计划、开发指南、审计记录、数据保护与切换台账（`08`）、额外优化记录与问题修补记录
 

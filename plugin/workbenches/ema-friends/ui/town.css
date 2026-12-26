@@ -352,12 +352,8 @@ footer span:last-child { text-align:right; max-width:48%; text-overflow:ellipsis
 #ledger-pages button { padding-inline:12px; }
 #ledger-pages small { text-align:center; }
 #ledger-status { color:var(--gold); }
-#growth-scope { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; padding:12px; background:var(--raised); border-radius:10px; overflow-wrap:anywhere; }
-#growth-scope strong { color:var(--gold); }
-#growth-scope select { min-width:0; width:100%; }
-.growth-modes { display:flex; gap:5px; flex-wrap:wrap; }
-.growth-modes button { flex:1 1 auto; padding:7px 5px; font-size:13px; }
-.growth-modes button[aria-pressed=true] { color:var(--gold); background:#383856; border-color:#e9ba77; }
+#growth-items { overflow-anchor:none; overflow-wrap:anywhere; }
+#new-growth { color:var(--gold); border-color:currentColor; }
 #growth-tabs { display:flex; gap:6px; flex-wrap:wrap; }
 #growth-cognitions { gap:10px; }
 .cog-group { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:0 14px; }

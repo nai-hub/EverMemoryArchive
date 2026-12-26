@@ -8,7 +8,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {openUniverse} from '../src/universe.mjs';
 import {openTown} from '../src/town.mjs';
 import {openStore} from '../src/store.mjs';
-import {protectTown,recoverTown,previewUniverseBackup,protectUniverse,verifyUniverse,recoverUniverse,inspectInstallation} from '../src/town-archive.mjs';
+import {checkMemoryStartup,protectTown,recoverTown,previewUniverseBackup,protectUniverse,verifyUniverse,recoverUniverse,inspectInstallation} from '../src/town-archive.mjs';
 import {acquireWriter,withMaintenance} from '../src/town-maintenance.mjs';
 import {card,create,sdk,world} from './ab-fixture.mjs';
 
@@ -166,6 +166,31 @@ async function oldTown(f) {
   } finally {await api.close();release();}
 }
 
+test('R16-19 · session-only legacy chat stays local, stable personal records block registration without writes',async t=>{
+  const f=fixture(t);await oldTown(f);
+  assert.ok(query(f.root,"SELECT 1 FROM cognition_history WHERE session<>''").length);
+  checkMemoryStartup(f.scope);
+  const blocked=async()=>{
+    const before=readFileSync(f.root);
+    assert.throws(()=>checkMemoryStartup(f.scope),/MEMORY_MIGRATION_REQUIRED/);
+    await assert.rejects(f.open(),/MEMORY_MIGRATION_REQUIRED/);
+    assert.deepEqual(readFileSync(f.root),before);
+    for (const file of [f.registry,join(f.folder,'memory-protection'),join(f.folder,'memory-witness')]) assert(!existsSync(file));
+  };
+  edit(f.root,`INSERT INTO persona_cognitions(cognitionId,personaId,kind,subject,value,createdAt,updatedAt)
+    VALUES(?,'old','preference','self','fixture',1,1)`,randomUUID());
+  await blocked();
+  edit(f.root,"DELETE FROM persona_cognitions WHERE personaId='old'");
+  checkMemoryStartup(f.scope);
+  const [{eventId,session}]=query(f.root,'SELECT eventId,session FROM cognition_history LIMIT 1');
+  edit(f.root,"UPDATE cognition_history SET session='' WHERE eventId=?",eventId);
+  await blocked();
+  edit(f.root,'UPDATE cognition_history SET session=? WHERE eventId=?',session,eventId);
+  checkMemoryStartup(f.scope);
+  edit(f.root,"UPDATE fact_scope SET sessionId='',bindingVersion=0 WHERE eventId IN (SELECT eventId FROM inbox JOIN experiences USING(commitRef))");
+  await blocked();
+});
+
 test('R16-05 · legacy root retained, settled and prior-day unresolved costs cannot disappear or roll back',async t=>{
   const f=fixture(t);await oldTown(f);
   const old={...f.scope,worldInstanceId:legacy};
@@ -284,6 +309,10 @@ test('R16-05 · a historical member cannot reactivate a departed soul and a supe
   await f.close();const batch=await protectUniverse(f.scope);
   const soul=id=>query(f.file(id),'SELECT soulId FROM town_presence')[0].soulId;
   const first=soul(a),second=soul(b);
+  // Model the single old identity in the synthetic registry, including the
+  // corresponding v2 graph. Keep foreign keys enabled even in the fixture.
+  for (const table of ['memory_timeline','memory_views','memory_grants','memory_revisions','memory_entries','life_segments','memory_heads'])
+    edit(f.registry,`DELETE FROM ${table} WHERE soulId=?`,second);
   // Model a later completed move with the same local name. The archive must
   // reject a second PRESENT projection even when persona counts still match.
   edit(f.registry,'DELETE FROM soul_residency WHERE soulId=?',second);
@@ -291,8 +320,11 @@ test('R16-05 · a historical member cannot reactivate a departed soul and a supe
   edit(f.registry,'DELETE FROM soul_registry WHERE soulId=?',second);
   edit(f.registry,"INSERT INTO soul_world_bindings VALUES(?,?,'friend')",first,b);
   edit(f.registry,'UPDATE soul_residency SET generation=2,worldInstanceId=?',b);
+  edit(f.registry,'UPDATE life_segments SET endTick=startTick,cutoff=0 WHERE soulId=?',first);
+  edit(f.registry,`INSERT INTO life_segments(soulId,generation,worldInstanceId,personaId,startTick,elapsed)
+    VALUES(?,2,?,'friend',0,0)`,first,b);
   edit(f.file(b),'UPDATE town_presence SET generation=2,soulId=?',first);
-  await assert.rejects(protectUniverse(f.scope),/INCOMPLETE_RESIDENCE/);
+  await assert.rejects(protectUniverse(f.scope),/INCOMPLETE_RESIDENCE|INVALID_ARCHIVE/);
   edit(f.file(a),"UPDATE town_presence SET state='AWAY'");
   const member=batch.members.find(m=>m.worldInstanceId===a);
   const isolated=join(f.folder,'historical');
@@ -421,6 +453,10 @@ test('R16-06 · incomplete or altered I11 history cannot authorize a batch even 
   const f=fixture(t),api=await f.open(),a=(await addWorld(api)).worldInstanceId,b=(await addWorld(api)).worldInstanceId;
   await f.close();const first=await passage(f,a,b,1);await passage(f,b,a,2);
   const batch=await protectUniverse(f.scope),spec={...f.scope,name:batch.name,target:join(f.folder,'refused')};
+  // The final segment has no successor from which to infer its arrival tick.
+  edit(f.registry,'UPDATE life_segments SET startTick=startTick+1 WHERE generation=3');
+  await assert.rejects(protectUniverse(f.scope),/INVALID_MEMORY_INSTALL/);
+  edit(f.registry,'UPDATE life_segments SET startTick=startTick-1 WHERE generation=3');
   const here=f.file(a),away=f.file(b);
   async function changed(file,table,field,value,key=first,column='transferId',staleOnly=false) {
     const where=`${table} WHERE ${column}=?`;
@@ -457,4 +493,92 @@ test('R16-06 · incomplete or altered I11 history cannot authorize a batch even 
   await changed(away,'world_crossings','receiptId',randomUUID(),first,'transferId',true);
   assert.deepEqual(readdirSync(join(f.folder,'universe-backups','backups')),[batch.name]);
   assert.equal(recoverUniverse(spec).status,'ready');
+});
+
+test('R16-19 · registry memory, journal and encrypted batch must agree before isolated recovery',async t=>{
+  const f=fixture(t),api=await f.open(),w=await addWorld(api);await f.close();
+  const {openProtection}=await import('../src/memory-protection.mjs');
+  const [{database_id:databaseId}]=query(f.registry,'SELECT database_id FROM ema_store');
+  const log=openProtection({folder:f.folder,databaseId});
+  checkMemoryStartup(f.scope);
+  edit(f.registry,'CREATE TABLE memory_probe(id INTEGER PRIMARY KEY,body TEXT)');
+  const batch=await protectUniverse(f.scope),target=join(f.folder,'memory-review');
+  const spec={...f.scope,name:batch.name,target};
+  assert.deepEqual(verifyUniverse({...spec,current:true}),batch);
+  edit(f.registry,"INSERT INTO memory_probe VALUES(1,'fixture')");
+  assert.throws(()=>recoverUniverse(spec),/STALE_BATCH/);
+  assert.throws(()=>verifyUniverse({...spec,current:true}),/STALE_BATCH/);
+  const newer=await protectUniverse(f.scope),updated={...spec,name:newer.name};
+  const change={key:'a'.repeat(64),kind:'revoke',changeId:'f'.repeat(64)};
+  const advance=()=>edit(f.registry,'UPDATE memory_install SET protectionSeq=?,protectionDigest=?',log.head().seq,log.head().digest);
+  const ahead=async()=>{
+    checkMemoryStartup(f.scope);
+    await assert.rejects(protectUniverse(f.scope),/STALE_BATCH/);
+    assert.throws(()=>recoverUniverse(updated),/STALE_BATCH/);
+    assert.throws(()=>recoverUniverse({...updated,apply:true}),/STALE_BATCH/);
+    assert(!existsSync(target));
+  };
+  log.append({...change,status:'INTENT'});
+  await ahead();
+  edit(f.registry,`INSERT INTO memory_changes SELECT ?,soulId,?,?,epoch,'BLOCKED',? FROM memory_heads`,
+    change.changeId,change.key,change.kind,w.worldInstanceId);
+  assert.throws(()=>checkMemoryStartup(f.scope),/STALE_BATCH/);
+  advance();await assert.rejects(protectUniverse(f.scope),/PROTECTION_PENDING/);
+  log.append({...change,status:'DONE'});
+  await ahead();
+  edit(f.registry,"UPDATE memory_changes SET status='APPLIED'");
+  assert.throws(()=>checkMemoryStartup(f.scope),/STALE_BATCH/);
+  advance();assert.throws(()=>recoverUniverse({...updated,apply:true}),/STALE_BATCH/);
+  assert(!existsSync(target));
+  const latest=await protectUniverse(f.scope),current={...spec,name:latest.name};
+  assert.equal(recoverUniverse(current).dispatch,'blocked');
+  renameSync(join(f.folder,'memory-witness'),join(f.folder,'lost-witness'));
+  assert.throws(()=>checkMemoryStartup(f.scope),/PROTECTION/);
+  await assert.rejects(protectUniverse(f.scope),/PROTECTION/);
+  assert.throws(()=>recoverUniverse({...current,apply:true}),/PROTECTION/);
+  assert(!existsSync(target));
+});
+
+test('R16-19 · admission and recovery require intact heads, segments, revisions, grants and owner pages',async t=>{
+  const f=fixture(t),api=await f.open();await addWorld(api);await f.close();
+  const batch=await protectUniverse(f.scope),target=join(f.folder,'refused');
+  const invalid=/INVALID_MEMORY_INSTALL/;
+  for (const [damage,repair] of [
+    ['ALTER TABLE memory_heads RENAME TO hidden_heads','ALTER TABLE hidden_heads RENAME TO memory_heads'],
+    ["UPDATE life_segments SET personaId='unknown'","UPDATE life_segments SET personaId='friend'"],
+    ['UPDATE life_segments SET generation=2','UPDATE life_segments SET generation=1'],
+    ['UPDATE memory_heads SET watermark=watermark+1','UPDATE memory_heads SET watermark=watermark-1'],
+    ['UPDATE memory_entries SET revision=2','UPDATE memory_entries SET revision=1'],
+    ['UPDATE memory_revisions SET parent=1','UPDATE memory_revisions SET parent=NULL'],
+    ['UPDATE memory_grants SET self=1','UPDATE memory_grants SET self=0'],
+    ['UPDATE memory_grants SET owner=0','UPDATE memory_grants SET owner=1'],
+    ['UPDATE memory_timeline SET elapsed=elapsed+1','UPDATE memory_timeline SET elapsed=elapsed-1'],
+    ["UPDATE memory_timeline SET tab='plans'","UPDATE memory_timeline SET tab='profile'"]
+  ]) {
+    edit(f.registry,damage);
+    assert.throws(()=>checkMemoryStartup(f.scope),invalid,damage);
+    await assert.rejects(protectUniverse(f.scope),invalid,damage);
+    edit(f.registry,repair);checkMemoryStartup(f.scope);
+  }
+  edit(f.registry,'DELETE FROM memory_timeline');
+  await assert.rejects(f.open(),invalid);
+  assert.throws(()=>recoverUniverse({...f.scope,name:batch.name,target,apply:true}),invalid);
+  assert(!existsSync(target));
+  edit(f.registry,'DELETE FROM memory_grants');
+  assert.throws(()=>checkMemoryStartup(f.scope),invalid);
+});
+
+test('R16-19 · incomplete staging can be backed up for resume but cannot become a verified installation',async t=>{
+  const f=fixture(t),api=await f.open();await addWorld(api);await f.close();
+  const status=value=>edit(f.registry,'UPDATE memory_install SET status=?',value);
+  status('STAGING');edit(f.registry,'DELETE FROM life_segments');
+  const batch=await protectUniverse(f.scope);
+  assert.deepEqual(verifyUniverse({...f.scope,name:batch.name,current:true}),batch);
+  assert.throws(()=>checkMemoryStartup(f.scope),/MEMORY_MIGRATION_REQUIRED/);
+  assert.throws(()=>recoverUniverse({...f.scope,name:batch.name,target:join(f.folder,'staging')}),/MEMORY_MIGRATION_REQUIRED/);
+  for (const state of ['VERIFIED','ACTIVE']) {
+    status(state);
+    await assert.rejects(protectUniverse(f.scope),/INVALID_MEMORY_INSTALL/);
+    assert.throws(()=>checkMemoryStartup(f.scope),/INVALID_MEMORY_INSTALL/);
+  }
 });

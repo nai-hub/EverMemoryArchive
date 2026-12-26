@@ -7,12 +7,12 @@ import {acquireWriter,privateFile,exists} from './engine/town-maintenance.mjs';
 import {perceptionCatalogVersion} from './engine/tool-catalog.mjs';
 import {modelReservation} from './engine/gate.mjs';
 import {waitForUpdate,confirmUpdate,checkHandover} from './engine/hot-update.mjs';
+import {checkMemoryStartup} from './engine/town-archive.mjs';
 import {openUniverse} from './engine/universe.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
 import {hostConnections} from './engine/town-connections.mjs';
 import {folder,projectId,agentId,root,sdkPath} from './local.mjs';
-import pkg from '../package.json' with {type:'json'};
 import card from './atori.json' with {type:'json'};
 import world from './seaside.json' with {type:'json'};
 
@@ -21,6 +21,7 @@ export async function service(host,{qqAccess,signal}={}) {
   if (host.dataPaths().dataDir!==sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')) throw Error('UNBOUND_INSTALL');
   // Penguin starts the replacement module just before disposing the old one.
   // Only wait for its writer lock. No model, database or platform work here.
+  const pkg=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'));
   const update=await waitForUpdate(folder,pkg.version,signal);
   let release;
   for (let i=0;!release;i++) {
@@ -32,6 +33,7 @@ export async function service(host,{qqAccess,signal}={}) {
   }
   try {
     const handover=checkHandover(folder,update);
+    checkMemoryStartup({folder,projectId});
     const api=await start(sdk,qqAccess,signal,handover);
     let retire;
     if (update) {
