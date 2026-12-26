@@ -331,6 +331,35 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
     verifyLog();
     check(!one("SELECT 1 FROM memory_changes WHERE status='BLOCKED' LIMIT 1"),'PROTECTION_REVIEW_REQUIRED');
   }
+  // A passage row is written only by the final handover transaction (or
+  // verified migration). Interpret it at read time, never patch an old event.
+  // The destination clock is compared to its own segment only.
+  function passage(s,origin,generation,arriving,transferId) {
+    if (!one("SELECT 1 FROM sqlite_schema WHERE name='soul_transfers'")) return;
+    const n=generation+Number(!arriving);
+    const trip=one(`SELECT t.*,p.tick,r.body FROM soul_transfers t
+      JOIN soul_world_bindings a ON a.soulId=t.soulId AND a.worldInstanceId=t.fromWorld AND a.personaId=t.sourceId
+      JOIN soul_world_bindings b ON b.soulId=t.soulId AND b.worldInstanceId=t.toWorld AND b.personaId=t.targetId
+      JOIN memory_entries p ON p.soulId=t.soulId AND p.category='passage' AND p.sourceId=t.transferId
+      JOIN memory_revisions r ON r.soulId=p.soulId AND r.memoryId=p.memoryId AND r.revision=p.revision
+      WHERE t.soulId=? AND t.generation=? AND t.stage='DONE' AND p.origin=? AND p.generation=?
+        AND p.status='active' AND r.author IN ('residence','migration')`,s,n,origin,generation);
+    if (!trip || transferId && trip.transferId!==transferId || !trip.targetReceipt || !trip.preparation || !trip.summary) return;
+    const before=segment(s,n-1),after=segment(s,n);
+    if (before?.worldInstanceId!==trip.fromWorld || before.personaId!==trip.sourceId || before.endTick!==trip.sourceTick ||
+        before.cutoff!==trip.seq || after?.worldInstanceId!==trip.toWorld || after.personaId!==trip.targetId ||
+        trip.tick!==(arriving?after.startTick:before.endTick) || origin!==(arriving?trip.toWorld:trip.fromWorld)) return;
+    const {text:worldName,eventId,receiptProof}=JSON.parse(trip.body);
+    if (!worldName || containsToolProtocol(worldName) || (eventId || receiptProof) &&
+        receiptProof!==digest([trip.transferId,eventId,arriving?trip.targetReceipt:trip.preparation,trip.summary])) return;
+    const result={worldName,eventId,tick:trip.tick,personaId:arriving?trip.targetId:trip.sourceId};
+    if (arriving) {
+      const prior=one(`SELECT count(*) stays,sum(worldInstanceId=? AND personaId=? AND endTick IS NOT NULL) visits
+        FROM life_segments WHERE soulId=? AND generation BETWEEN 1 AND ?`,origin,trip.targetId,s,n-1);
+      if (prior.stays===n-1 && Number(prior.visits>0)===trip.isReturn) result.visit=trip.isReturn?'再次回到':'首次来到';
+    }
+    return result;
+  }
   function world(world,current,subject) {
     let local,q,tick,group,dirty=false;
     const secret=randomUUID(),tokens=new Map(),anchors=new Map(),edits=new Map();
@@ -712,6 +741,18 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       const {soulId:s}=identity(c);
       return refs.flatMap(ref=>[ref,idOf(s,origin,'history',ref)]);
     }
+    // Visit labels are derived, not retroactively indexed in old originals.
+    // Use indexed event kinds as additional candidates only for relevant
+    // clues. Recheck the actual personal view before scoring any match.
+    function passageTerms(s,options) {
+      const terms=[options.query,...(options.tokens??[])].filter(Boolean).slice(0,24).map(normalized);
+      if (!terms.length || !searchReady() || !one("SELECT 1 FROM sqlite_schema WHERE name='soul_transfers'")) return [];
+      const names=all(`SELECT DISTINCT w.name FROM life_segments l JOIN world_registry w USING(worldInstanceId)
+        WHERE l.soulId=?`,s).map(r=>normalized(r.name));
+      const match=label=>terms.some(t=>label.includes(t) || names.some(name=>name.includes(t)));
+      return [match('抵达 到达 初访 首次来到 再次回到 返回 归来 重返') && 'resident.arrived',
+        match('离开 出发') && 'resident.departed'].filter(Boolean);
+    }
     function list(c,category,options={}) {
       const {purpose='memory',limit=128,scope,oldest,offset=0,consolidated,ids,day}=options;
       const p=identity(c),s=p.soulId;
@@ -719,7 +760,18 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       const currentTick=tick(),age=total(segment(s,p.generation),currentTick);
       const publicUse=c.public || c.isPublicRoom || c.room==='public' || ['public','group'].includes(c.scope);
       const args=[s,category,world,p.permissionVersion,world,c.sessionId??'',+!!(publicUse || scope==='public')];
+      const trips=category==='history' ? passageTerms(s,options) : [];
       let filter=searchFilter(s,options,args);
+      if (trips.length) {
+        filter=` AND ((1 ${filter}) OR e.rowid IN (SELECT rowid FROM memory_terms WHERE terms MATCH ? AND soulId=?))`;
+        args.push(trips.map(t=>`"${t}"`).join(' OR '),s);
+      }
+      // Public conversation does not erase a resident's own sessionless
+      // crossing. It grants neither public search scope nor a new audience.
+      const personalVisit=category==='history' && publicUse && scope!=='public' && ['context','recall','memory'].includes(purpose);
+      const ownTrip=personalVisit ? ` OR (g.independent=1 AND g.session='' AND
+        json_extract(r.body,'$.source') IN ('resident.arrived','resident.departed') AND
+        json_extract(r.body,'$.description.self')=1)` : '';
       if (scope==='personal' || purpose==='sleep') filter+=" AND g.session=''";
       if (scope==='session') filter+=" AND g.session<>''";
       if (ids) {filter+=' AND e.memoryId IN (SELECT value FROM json_each(?))';args.push(JSON.stringify(ids));}
@@ -737,11 +789,20 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
           (SELECT anchor FROM memory_reinforcement a WHERE a.soulId=e.soulId AND a.memoryId=e.memoryId ORDER BY rowid DESC LIMIT 1) anchor
         FROM memory_entries e ${joined} WHERE e.soulId=? AND e.category=? AND e.status='active' AND g.self=1
         AND (g.independent=1 OR (g.scopeWorld=? AND g.permissionVersion=?)) AND (g.session='' OR (g.scopeWorld=? AND g.session=?))
-        AND (?=0 OR g.public=1) ${filter}
+        AND (?=0 OR g.public=1 ${ownTrip}) ${filter}
         ORDER BY ${oldest?order.replaceAll('DESC','ASC'):order} LIMIT ? OFFSET ?`,...args,Math.min(512,Math.max(1,limit)),offset);
-      return rows.map(r=>{
+      return rows.flatMap(r=>{
         const body=JSON.parse(r.body);
         if (category==='history') {
+          if (body.description?.self===true && ['resident.arrived','resident.departed'].includes(body.source)) {
+            const v=passage(s,r.origin,r.generation,body.source==='resident.arrived');
+            if (v && v.tick===body.occurredAt && (v.eventId ? v.eventId===r.sourceId : one(`SELECT 1 FROM memory_inbox
+                WHERE origin=? AND eventId=? AND recipientRef=? AND consumerId='personal' AND purpose='memory' AND filtered=0`,
+                r.origin,r.sourceId,v.personaId))) {
+              body.description.worldName=v.worldName;
+              if (v.visit) body.description.visit=v.visit;
+            } else if (personalVisit && !r.public) return [];
+          }
           Object.assign(body,JSON.parse(r.patch));body.ageSeconds=Math.max(0,age-r.ageAnchor);
           body.elapsedSeconds=Math.max(0,age-(r.anchor??r.ageAnchor));
         }
@@ -800,6 +861,9 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         const r=one(`SELECT e.*,r.body FROM memory_entries e ${joined} WHERE e.soulId=? AND e.memoryId=? AND g.owner=1 AND e.status='active'`,s,memoryId);
         check(r,'STALE_VERSION');
         const body=JSON.parse(r.body),anchorRef=keep(anchors,digest([scope,memoryId]),{scope,memoryId});
+        if (r.category==='passage' && r.causal===-1) {
+          body.title=passage(s,r.origin,r.generation,true,r.sourceId)?.visit??'抵达';
+        }
         const item={anchorRef,category:row.category,precision:r.tick!==null?'exact':r.generation?'segment':'unknown',at:r.tick,...presentation(r,body)};
         if (nonce && item.title!=='历史记录') {
           const fields=r.category==='cognition'?{kind:'cognition',cognitionKind:body.kind,subject:body.subject,value:body.value,editableSubject:!['self_alias','owner_alias'].includes(body.kind)}:
@@ -844,13 +908,16 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
     if (profile) commit({soulId:s,generation:1,origin:world,category:'identity',sourceId:'identity',body:profile,tick,
       permissionVersion:profile.permissionVersion,self:false,owner:true,author:'identity'},digest(['birth',s]));
   }
-  function arrival(r,tick) {
+  function arrival(r,departure,arrival) {
+    const {tick}=arrival;
     const {soulId:s,fromWorld:from,toWorld:to,generation:n}=r;
     end(s,n-1,r.sourceTick,r.seq);begin(s,n,to,r.targetId,tick,store.now());
-    for (const [origin,generation,at,title] of [[from,n-1,r.sourceTick,'离开原世界'],[to,n,tick,'来到新世界']]) {
+    for (const [origin,generation,at,title] of [[from,n-1,r.sourceTick,'离开原世界'],[to,n,tick,'抵达']]) {
       const name=one('SELECT name FROM world_registry WHERE worldInstanceId=?',origin).name;
+      const {eventId}=origin===from?departure:arrival;
+      const receiptProof=digest([r.transferId,eventId,origin===from?r.preparation:r.targetReceipt,r.summary]);
       commit({soulId:s,origin,generation,category:'passage',sourceId:r.transferId,tick:at,causal:origin===from?Number.MAX_SAFE_INTEGER:-1,permissionVersion:1,owner:true,
-        body:{title,text:name,source:'穿越记录'},author:'residence'},digest([r.transferId,origin]));
+        body:{title,text:name,source:'穿越记录',eventId,receiptProof},author:'residence'},digest([r.transferId,origin]));
     }
   }
   // Migration uses the same revision writer. Staged records cannot be opened

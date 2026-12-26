@@ -16,6 +16,41 @@ const text=(v,max=128)=>typeof v==='string'&&!!v.trim()&&v.length<=max&&v.isWell
 const canonicalScope=({sessionId,bindingVersion})=>({sessionId:sessionId||'',bindingVersion:bindingVersion||0});
 const sameScope=(a,b)=>a.sessionId===b.sessionId&&a.bindingVersion===b.bindingVersion;
 
+// A local clock hint, not a trait. Two recent, separate long sleeps with
+// similar actual wake times can shift the quiet window. A nap or an
+// interrupted sleep is not evidence; a contrary long sleep resets the hint.
+export function personalWakeHour(db,personaId,tick) {
+  const rows=db.prepare(`SELECT a.since FROM mat_activities a JOIN people p USING(personaId,permissionVersion,runtimeGeneration)
+    JOIN mat_grants g USING(activityId,generation) JOIN native_calls n ON n.turnId=g.turnId AND n.receiptId=g.sourceReceipt
+    WHERE a.personaId=? AND a.action='sleep' AND a.status='completed' AND a.stage='awake'
+      AND a.progress=a.total AND a.progress>=4*3600 AND a.since BETWEEN ? AND ? AND n.state='returned'
+    ORDER BY a.rowid DESC LIMIT 2`).all(personaId,tick-7*86400,tick);
+  if (rows.length<2 || rows[0].since-rows[1].since<18*3600) return;
+  const [latest,previous]=rows.map(r=>new Date(r.since*1000).getHours());
+  const distance=Math.abs(latest-previous);
+  if (Math.min(distance,24-distance)<=1) return latest;
+}
+
+// Only retime the existing idle slot. No new signal, plan, or derived
+// task. A scheduled reminder is exclusively owned by its original root.
+export function wakePoint(db,personaId,tick) {
+  return db.prepare(`SELECT i.reconsiderAt FROM intentions i JOIN people p USING(personaId,permissionVersion)
+    JOIN intent_scope USING(intentId) JOIN world_calls w ON w.receipt_id=i.receiptId
+    JOIN native_calls n ON n.turnId=json_extract(w.origin,'$.turnId') AND n.receiptId=i.receiptId
+    JOIN turns t ON t.turnId=n.turnId AND t.personaId=i.personaId
+    JOIN stimuli s ON s.wakeId=t.wakeId AND s.runtimeGeneration=p.runtimeGeneration AND s.permissionVersion=p.permissionVersion
+    WHERE i.personaId=? AND i.active=1 AND i.scope='personal' AND n.state='returned'
+      AND (i.expiresAt IS NULL OR i.expiresAt>?) AND i.reconsiderAt>=(
+        SELECT f.occurredAt FROM mat_activities a JOIN mat_grants g USING(activityId,generation)
+          JOIN facts f ON f.streamId=a.activityId AND f.streamSeq=1 AND f.receiptId=g.sourceReceipt AND f.turnId=g.turnId AND f.kind='activity.started'
+        WHERE a.personaId=i.personaId
+          AND a.permissionVersion=p.permissionVersion AND a.runtimeGeneration=p.runtimeGeneration
+          AND a.action='sleep' AND a.status='completed' AND a.stage='awake' ORDER BY a.rowid DESC LIMIT 1)
+      AND NOT EXISTS(SELECT 1 FROM calendars c JOIN appointments a USING(planId) WHERE c.personaId=i.personaId
+        AND json_extract(a.goal,'$.intentId')=i.intentId AND json_extract(a.goal,'$.revision')=i.revision)
+    ORDER BY i.reconsiderAt LIMIT 1`).get(personaId,tick)?.reconsiderAt;
+}
+
 // G13 / I02. This module only projects already confirmed I08 facts into
 // bounded opportunities. Only an explicit scheduler pass may request an I02
 // child. The runtime owns stimuli and turns, and I04 owns every attempt.

@@ -165,7 +165,7 @@ export function passagePort({db,tx,tick,version,bumpVersion,identity,presence,co
   const authorized=c=>presence.present(c.personaId) && !!one(`SELECT 1 FROM people WHERE personaId=? AND enabled=1
     AND permissionVersion=? AND runtimeGeneration=?`,c.personaId,c.permissionVersion,c.runtimeGeneration);
   return {authorized,returning,verify,candidates,occupied,version,preflight:id=>personal.preflight(id) && kernel.preflight(id),
-    growthValid:personal.validPage,arrivalTick:r=>get(r).tick,landings:geography.landings,prepare,depart,review,snapshot,stage,arrive,frozenPreferences,confirmPreferences,clear,
+    growthValid:personal.validPage,crossing:r=>{const {eventId,tick}=get(r);return {eventId,tick};},landings:geography.landings,prepare,depart,review,snapshot,stage,arrive,frozenPreferences,confirmPreferences,clear,
     arrived:r=>get(r)?.stage==='ARRIVED'};
 }
 
@@ -309,7 +309,7 @@ export function soulTransfers({store,handles,scope,registry}) {
       }
       if (r.stage==='ARRIVED') {
         b.confirmPreferences(r,a.frozenPreferences(r));a.clear(r);
-        tx(()=>{registry.finish(r,b.arrivalTick(r));step('DONE');});
+        tx(()=>{registry.finish(r,a.crossing(r),b.crossing(r));step('DONE');});
       }
     } catch(error) {
       const issue=['LANDING_REQUIRED','PENDING_DELIVERY'].includes(error.message)?error.message:'NEEDS_ATTENTION';

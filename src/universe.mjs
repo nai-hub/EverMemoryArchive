@@ -114,8 +114,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
         write(`UPDATE soul_residency SET worldInstanceId=?,state='RESIDENT' WHERE soulId=? AND worldInstanceId=?
           AND state='IN_TRANSIT' AND transferId=? AND generation=?`,r.toWorld,r.soulId,r.fromWorld,r.transferId,r.generation).changes===1,'STALE_VERSION');
     },
-    finish(r,tick) {
-      memory.arrival(r,tick);
+    finish(r,departure,arrival) {
+      memory.arrival(r,departure,arrival);
       requireThat(write(`UPDATE soul_residency SET transferId=NULL WHERE soulId=? AND worldInstanceId=? AND generation=?
         AND state='RESIDENT' AND transferId=?`,r.soulId,r.toWorld,r.generation,r.transferId).changes===1,'STALE_VERSION');
     },

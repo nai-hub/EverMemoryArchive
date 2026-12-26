@@ -167,6 +167,30 @@ function descriptionHaystack(d) {
   return normalize(parts.join(' '));
 }
 
+// Only the personal read projection can add a world and a verified visit.
+// The frozen I08 view (including a witness's view) has neither.
+function memoryDescription(source,d) {
+  if (source!=='resident.arrived' && source!=='resident.departed') return d;
+  const {name,place,self}=d;
+  const view={name,place,self};
+  if (self===true && text(d.worldName)) {
+    view.worldName=d.worldName;
+    if (source==='resident.arrived' && ['首次来到','再次回到'].includes(d.visit)) view.visit=d.visit;
+  }
+  return view;
+}
+
+// Match direction and visit aliases as ordinary lexical cues, never as
+// evidence, extra importance or words to insert into the prompt.
+function historyHaystack({source,description}) {
+  const d=memoryDescription(source,description);
+  const hay=descriptionHaystack(d);
+  if (source==='resident.departed') return hay+' 离开 出发';
+  if (source!=='resident.arrived') return hay;
+  const visit=d.visit==='再次回到' ? ' 返回 归来 重返' : d.visit==='首次来到' ? ' 初访' : '';
+  return hay+' 抵达 到达'+visit;
+}
+
 function anchorSnippet(d) {
   if (!d || typeof d !== 'object') return '';
   if (typeof d.text === 'string' && d.text.trim()) {
@@ -859,7 +883,7 @@ function actorMatches(actor,query) {
 // Restrict a returned view without implying the omitted part was empty.
 function fragment(row,query) {
   const {source,category,occurredAt,observedAt,learnedAt,version} = row;
-  const description = {...row.description};
+  const description = {...memoryDescription(source,row.description)};
   for (const k of ['items','inventory','destinations','actors']) {
     if (description[k]?.length > 4) {
       const values = description[k];
@@ -889,8 +913,12 @@ export function coarseWhenLabel(occurredAtSec, refSec) {
 function baseSummarizeMemoryWhat(frag) {
   const d = frag?.description ?? {};
   switch (frag?.source) {
-    case 'resident.departed': return `${d.self?'我':d.name}从${d.place}离开了这个世界`;
-    case 'resident.arrived': return `${d.self?'我':d.name}来到这个世界的${d.place}`;
+    case 'resident.departed':
+    case 'resident.arrived': {
+      const {self,name,place,worldName,visit}=memoryDescription(frag.source,d);
+      const action=frag.source==='resident.departed' ? '离开了' : visit ?? '抵达';
+      return `${self?'我':name}${action}${worldName ? `${worldName}（${place}）` : place}`;
+    }
     case 'message.received':
     case 'speech.heard':
       return `${d.speaker ?? '对方'}说：${d.text ?? ''}`;
@@ -4703,7 +4731,10 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const oldest=/第一次|最早/.test(query);
     const raw=query.replace(date??'','').replace(/第一次|最早/g,' ').trim();
     const direct=raw.split(/\s+/).filter(Boolean).slice(0,8);
-    const parts=[...words.segment(raw)].filter(s=>s.isWordLike && s.segment.length>=2).map(s=>s.segment);
+    // Keep a short world name intact in e.g. 重返云港: the general word
+    // segmenter may split it into two discarded single characters.
+    const joined=direct.length===1 ? raw.split(/(首次来到|再次回到|初访|抵达|到达|归来|重返|返回|离开|出发)/u).filter(Boolean) : [];
+    const parts=joined.length>1 ? joined : [...words.segment(raw)].filter(s=>s.isWordLike && s.segment.length>=2).map(s=>s.segment);
     const synonyms=expandSynsetTerms(raw);
     const expanded=[...new Set([...parts,...(tokens??[]),...synonyms])].slice(0,24);
     return {day,oldest,direct,synonyms,parts:parts.slice(0,8),expanded,overview:/概览|近况|概况|总结/.test(raw)};
@@ -4764,7 +4795,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         const common={record:r,eventId:r.memoryId,kind:category,importance:row.importance ?? 0.5};
         const flags={shareable:!!r.public,...(r.pastWorld && {pastWorld:true})};
         const history=category==='history';
-        const hay=history ? descriptionHaystack(row.description) : normalize([row.summaryText,...(row.semanticTags??[])].join(' '));
+        const hay=history ? historyHaystack(row) : normalize([row.summaryText,...(row.semanticTags??[])].join(' '));
         const exact=direct.length && (direct.every(t=>hay.includes(t)) || segmented && parts.every(t=>hay.includes(t)));
         const matched=expanded.filter(t=>hay.includes(t));
         const synonym=direct.length===1 && synonyms.some(t=>hay.includes(t));
@@ -5330,6 +5361,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           if (!seenResidue.has(clipped)) {
             seenResidue.add(clipped);
             moodResidue.push(clipped);
+            return true;
           }
         };
         const isAllowedCogInScope = row => {
@@ -5351,25 +5383,20 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           .sort((a, b) => ((b.lastReinforcedAt ?? b.updatedAt ?? b.createdAt ?? 0) - (a.lastReinforcedAt ?? a.updatedAt ?? a.createdAt ?? 0)) || ((b.salience ?? 0) - (a.salience ?? 0)));
         for (const r of recentCogResidue) {
           if (moodResidue.length >= 2) break;
-          shownCognitions.add(r);
-          if (r.kind === 'boundary') pushResidue(`在意边界：${r.value}`);
-          else if (r.kind === 'wish') pushResidue(`心头惦记：${r.value}`);
-          else pushResidue(`对${r.subject}的余韵：${r.value}`);
+          const line = r.kind === 'boundary' ? `在意边界：${r.value}`
+            : r.kind === 'wish' ? `心头惦记：${r.value}` : `对${r.subject}的余韵：${r.value}`;
+          if (pushResidue(line)) shownCognitions.add(r);
         }
         if (moodResidue.length < 2) {
-          const histCutoffSec = refSec > 0 ? refSec - 6 * 3600 : 0;
           for (const h of wmCandidates) {
             if (moodResidue.length >= 2) break;
-            const occ = h.fragment?.occurredAt ?? 0;
-            if (refSec > 0 && occ < histCutoffSec) continue;
+            const age = h.fragment.ageSeconds ?? (refSec - h.fragment.occurredAt);
+            if (age > 6 * 3600) continue;
             const fd = h.fragment?.description ?? {};
             const isSetback = fd.status === 'rejected' ||
               (h.fragment?.source === 'activity.paused' && ['TOO_DARK', 'NOISE', 'NOT_AVAILABLE'].includes(fd.reasonCode)) ||
               (h.fragment?.source === 'activity.ended' && fd.status === 'cancelled' && Boolean(fd.reasonCode));
-            if (isSetback) {
-              residueHits.push(h);
-              pushResidue(`近期受阻：${summarizeMemoryWhat(h.fragment)}`);
-            }
+            if (isSetback && pushResidue(`近期受阻：${summarizeMemoryWhat(h.fragment)}`)) residueHits.push(h);
           }
         }
       }

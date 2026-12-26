@@ -17,6 +17,8 @@ import {budgetFields} from './town-budget.mjs';
 import {channelAdmin} from './town-admin.mjs';
 import {isChat} from './town-models.mjs';
 import {townWorld} from './town-world.mjs';
+import {personalWakeHour,wakePoint} from './life-opportunities.mjs';
+import {BODY_HIGH} from './body-dimensions.mjs';
 import {activeRouteOf} from './planning.mjs';
 import {townChannels} from './town-channels.mjs';
 import {townRoom} from './town-room.mjs';
@@ -34,6 +36,7 @@ const commands={train:['id','corpus'],create:['id','name','address','avatar','pr
   budget:budgetFields,connection:['id','channel','remove'],settings:['id','thinking','limit','budget','leisure','sharing'],channel:['personaId','channel','action'],build:[],connect:['fromPlaceId','toPlaceId'],'place-sight':[],book:['entityId','mode','pages'],restock:[],bulletin:[],'remove-entity':['entityId'],'growth-edit':[]};
 const allowQQGroups=false;
 const seconds=t=>Math.floor(t/1000);
+const idleWindowMs=90_000;
 const reply=(status,body)=>({status,headers:{'cache-control':'no-store, private'},body});
 const statuses={ANCHOR_GONE:409,CLIENT_UPDATE_REQUIRED:409,CHANNEL_PASSWORD:422,FORBIDDEN:403,NOT_FOUND:404,INVALID_ARGUMENT:400,STALE_VERSION:409,CONFLICT:409,CONTAINER_FULL:409,
   NOT_AVAILABLE:404,CAPABILITY_UNAVAILABLE:503,LIMIT:429,NEEDS_ATTENTION:503};
@@ -90,6 +93,11 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
   }
   function nextAutonomousIntervalMs(personaId,refMs,kind='initiative',hints=null) {
     const clockMs=worldClock?worldClock()*1000:Math.max(refMs,tick()*1000);
+    if (rhythm==='smart' && kind!=='create') {
+      const wakeHour=personalWakeHour(db,personaId,seconds(clockMs));
+      const tired=!!one('SELECT 1 FROM mat_bodies WHERE personaId=? AND at=? AND fatigue>=?',personaId,tick(),BODY_HIGH);
+      hints={...hints,wakeHour,tired};
+    }
     return computeAutonomousIntervalMs({rhythm,clockMs,personaId,refMs,kind,hints});
   }
   let closing=false,working,stopping,timer,fault=false,identity,room,channels,geography,core,admin;
@@ -118,12 +126,12 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     } else {room.finish(c,result);growth?.exchange(c,result);}
     if (rhythm==='smart' && ['completed','silent'].includes(result?.outcome)) {
       const qualified=channels.owns(c.turnId) || Boolean(c.sessionId) ||
-        c.contentRef?.startsWith('social:') || c.contentRef==='initiative' || c.contentRef==='plan-due';
+        c.contentRef?.startsWith('social:') || c.contentRef?.startsWith('life-change:') || c.contentRef==='initiative' || c.contentRef==='plan-due';
       if (qualified) {
         const tEnd=now();
         const exhaustedCalls=result?.exhaustedCalls===true || (result?.exhaustedCalls!==false && one('SELECT count(*) n FROM native_calls WHERE turnId=?',c.turnId).n>=activeLimits.toolCalls);
         let shortContinued=false;
-        if (result?.outcome==='completed' && exhaustedCalls &&
+        if (result?.outcome==='completed' && exhaustedCalls && !c.contentRef?.startsWith('life-change:') &&
             !one("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active' AND action='sleep'",c.personaId)) {
           if (core.cognition?.canShortContinue?.(c.personaId,tEnd)===true) {
             if (core.cognition?.markIntentionContinuation?.(c.personaId,tEnd)?.continued===true) {
@@ -658,6 +666,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     if (!active() || !available() || one(`SELECT 1 FROM turns WHERE state='running' AND expiresAt>? AND ${residentSQL(db,'personaId')}`,t)) return;
     const queued=one(`SELECT t.turnId,t.personaId FROM turns t JOIN stimuli s USING(wakeId) WHERE ${currentQueuedTurn} AND ${residentSQL(db,'t.personaId')} AND t.state='queued' AND t.expiresAt>?
       AND NOT EXISTS(SELECT 1 FROM turns other WHERE other.personaId=t.personaId AND other.state='running')
+      AND NOT EXISTS(SELECT 1 FROM mat_activities m WHERE m.personaId=t.personaId AND m.status='active' AND m.action='sleep')
       AND NOT EXISTS(SELECT 1 FROM cleanup_failures f WHERE f.job IN ${turnJobs} AND f.source=t.turnId
         AND (f.state='NEEDS_ATTENTION' OR f.retryAt>?))
       AND (s.contentRef NOT LIKE 'life-change:%' OR ?)
@@ -672,20 +681,34 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       if (change) return one('SELECT personaId,turnId FROM turns WHERE turnId=?',change);
     }
     if (rhythm==='smart') {
-      for (const s of all(`SELECT t.id FROM town_people t JOIN people p ON t.id=p.personaId
-        WHERE p.enabled=1 AND ${residentSQL(db,'t.id')} AND t.nextAt<=?
-        AND EXISTS(SELECT 1 FROM mat_activities m WHERE m.personaId=t.id AND m.status='active' AND m.action='sleep')`,t)) {
-        identity.pushNextAt(s.id,t+nextAutonomousIntervalMs(s.id,t,'sleep_hold'));
+      // Sleep holds a stale clock slot at the physical boundary, not for
+      // another random idle period. Neither this projection nor a restart
+      // creates an I02 root. The previous post-turn cooldown remains a floor.
+      for (const s of all(`SELECT t.id,m.due FROM town_people t JOIN people p ON t.id=p.personaId
+        JOIN mat_activities m ON m.personaId=t.id AND m.status='active' AND m.action='sleep'
+        WHERE p.enabled=1 AND ${residentSQL(db,'t.id')} AND t.nextAt<=?`,t)) {
+        identity.pushNextAt(s.id,t+Math.max(1,s.due-tick())*1000);
+      }
+      for (const r of all(`SELECT id,nextAt,wakeIdleAt FROM town_people t WHERE wakeIdleAt IS NOT NULL
+        AND nextAt<=? AND ${residentSQL(db,'t.id')}`,t)) {
+        const point=wakePoint(db,r.id,tick());
+        // The first point can expire while a second one is still ahead.
+        // Retain the original idle fallback, without renewing the old window.
+        if (point>tick()) {
+          const later=t+(point-tick())*1000;
+          identity.deferIdle(r.id,r.nextAt,Math.min(later,r.wakeIdleAt),later<r.wakeIdleAt?r.wakeIdleAt:null);
+        } else if (t>=r.nextAt+idleWindowMs || point===undefined) identity.deferIdle(r.id,r.nextAt,r.wakeIdleAt);
       }
     }
-    const who=one(`SELECT id,nextAt FROM town_people t JOIN people p ON t.id=p.personaId
+    const who=one(`SELECT id,nextAt,wakeIdleAt FROM town_people t JOIN people p ON t.id=p.personaId
       WHERE p.enabled=1 AND ${residentSQL(db,'t.id')} AND nextAt<=? AND NOT EXISTS(SELECT 1 FROM turns WHERE personaId=t.id AND state='running')
       AND (? OR (leisure>0 AND attempts>0 AND NOT EXISTS(SELECT 1 FROM town_budget b
         WHERE b.persona=t.id AND (b.enabled=0 OR b.monthCalls=0 OR b.monthLeisure=0))))
-      AND NOT EXISTS(SELECT 1 FROM mat_activities WHERE personaId=t.id AND status='active' AND action='sleep')
-      ORDER BY nextAt,id LIMIT 1`,t,+observeOnly);
+      AND NOT EXISTS(SELECT 1 FROM mat_activities WHERE personaId=t.id AND status='active' AND (action='sleep' OR ?))
+      ORDER BY nextAt,id LIMIT 1`,t,+observeOnly,+(rhythm==='smart'));
     if (!who) return;
-    const wake=core.signal({personaId:who.id,sourceId:`life:${who.nextAt}`,contentRef:'initiative',deadline:t+90000});
+    const deadline=(rhythm==='smart' && who.wakeIdleAt!==null?who.nextAt:t)+idleWindowMs;
+    const wake=core.signal({personaId:who.id,sourceId:`life:${who.nextAt}`,contentRef:'initiative',deadline});
     identity.deferIdle(who.id,who.nextAt,t+nextAutonomousIntervalMs(who.id,t,'initiative',autoHints(who.id,'initiative')));
     return {personaId:who.id,turnId:core.incoming(wake)};
   }
@@ -749,24 +772,35 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     if (core.worldAgent.backlogged()) core.advance(t);
     core.drain();
   }
-  async function work(autonomy) {
-    if (!active() || viewer!=='owner') return;
-    core.recover();
-    core.reconcile();
-    if (adapters) await channels.tick();
-    if (!active()) return;
+  function advanceLife() {
     const sleepingBefore=rhythm==='smart'?all(`SELECT activityId,personaId FROM mat_activities WHERE action='sleep' AND status='active' AND ${residentSQL(db,'personaId')}`):[];
     const adv=core.advance(worldClock ? worldClock() : Math.max(tick(),seconds(now())));
     if (rhythm==='smart' && sleepingBefore.length) {
       tx(()=>{
         const tWake=now();
         for (const s of sleepingBefore) {
-          if (one("SELECT 1 FROM mat_activities WHERE activityId=? AND status='completed' AND stage='awake'",s.activityId)) {
-            identity.pushNextAt(s.personaId,tWake+nextAutonomousIntervalMs(s.personaId,tWake,'wake'));
+          const awake=one("SELECT since FROM mat_activities WHERE activityId=? AND status='completed' AND stage='awake'",s.activityId);
+          if (awake) {
+            const {nextAt}=identity.person(s.personaId);
+            const idle=Math.max(nextAt,tWake+nextAutonomousIntervalMs(s.personaId,tWake,'wake'));
+            // Do not replay a missed wake window after downtime. World and
+            // host clocks share durations, not necessarily an epoch.
+            const point=(tick()-awake.since)*1000<idleWindowMs?wakePoint(db,s.personaId,tick()):undefined;
+            const candidate=point===undefined?idle:Math.max(nextAt,tWake+Math.max(0,point-tick())*1000);
+            identity.deferIdle(s.personaId,nextAt,Math.min(candidate,idle),candidate<idle?idle:null);
           }
         }
       });
     }
+    return adv;
+  }
+  async function work(autonomy) {
+    if (!active() || viewer!=='owner') return;
+    core.recover();
+    core.reconcile();
+    if (adapters) await channels.tick();
+    if (!active()) return;
+    const adv=advanceLife();
     if (adv.pending || (presence && !one(`SELECT 1 FROM town_presence WHERE ${residentSQL(db,'personaId')}`))) return;
     core.drain();
     if (autonomy && core.worldAgent.isEnabled() && isEnvironmentEnabled(db) && !core.worldAgent.backlogged()) {
@@ -805,20 +839,24 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
   return {handle,close,pulse,...(universe && {
     healthy:()=>active() && !fault,passage,initialDesign:()=>worldPackOf(db),databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
     residents:()=>one(`SELECT count(*) n FROM town_presence WHERE ${residentSQL(db,'personaId')}`).n,
-    physical:()=>core.advance(worldClock()),
+    physical:advanceLife,
   }),...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && (!universe || universe.running()) && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};
 }
 
 export function computeAutonomousIntervalMs({rhythm='smart',clockMs,personaId,refMs,kind='initiative',hints=null}) {
   if (rhythm!=='smart') return 1800000;
   const hour=new Date(clockMs??refMs).getHours();
-  const isNight=hour>=23 || hour<7;
+  const defaultNight=hour>=23 || hour<7;
+  const isNight=(hour-(hints?.wakeHour??7)+24)%24>=16;
   const hex=digest([personaId,Math.floor(refMs/60000),kind]);
   const u32=Number.parseInt(hex.slice(0,8),16)>>>0;
-  let ms=isNight?4500000+(u32%900001):2100000+(u32%600001);
-  const floorMs=isNight?45*60_000:15*60_000;
+  // Keep the original overnight floor even for a shifted active period;
+  // stagger from that floor instead of clamping everyone to the same time.
+  let ms=isNight?4500000+(u32%900001):(defaultNight?2700000:2100000)+(u32%600001);
+  const floorMs=isNight || defaultNight?45*60_000:15*60_000;
   const h=hints??{};
-  if (['initiative','post_turn'].includes(kind)) {
+  if (h.tired) ms+=isNight?600_000:300_000;
+  else if (['initiative','post_turn'].includes(kind)) {
     if (h.exhaustedCalls || h.hasPersonalIntent || h.hasHighResidue) {
       const factor=h.exhaustedCalls?0.55:0.72;
       ms=Math.max(floorMs,Math.round(ms*factor));

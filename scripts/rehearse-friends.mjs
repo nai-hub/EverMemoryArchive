@@ -902,6 +902,12 @@ async function upgradeLegacy069({repo,bundle,folder,projectId,sdk,acquireWriter,
       .map(table=>[table,db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]));} finally {db.close();}
   };
   const original=snapshot();assert.equal(calls,2);
+  // R17-09: an upgraded town has no pre-existing early-wake candidate.
+  // Compare every old field and require the sole additive column to be null.
+  for (const person of original.town_people) {
+    assert.equal(Object.hasOwn(person,'wakeIdleAt'),false);
+    person.wakeIdleAt=null;
+  }
   const [settled,unknown]=original.gate_attempt;
   assert.equal(settled.state,'settled');assert.equal(unknown.state,'unknown');
   let identity;

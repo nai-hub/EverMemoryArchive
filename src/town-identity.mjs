@@ -71,6 +71,11 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       BEGIN SELECT RAISE(ABORT,'LOCKED_BASELINE'); END;
     CREATE TRIGGER IF NOT EXISTS town_keep_baseline BEFORE DELETE ON town_baselines
       BEGIN SELECT RAISE(ABORT,'LOCKED_BASELINE'); END;`);
+  // A wake can bring forward one idle slot. Keep its ordinary time for
+  // revalidation after a restart, expiry or withdrawal before admission.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('town_people') WHERE name='wakeIdleAt'").get()) {
+    db.exec('ALTER TABLE town_people ADD COLUMN wakeIdleAt INTEGER');
+  }
   const budgets=townBudget(db,requireThat,(b,all)=>{
     write('UPDATE town_people SET attempts=?,budget=?,leisure=?,version=version+1 WHERE id=?',
       b.limit,Math.round(b.budget*1e6),Math.round(b.leisure*1e6),b.id);
@@ -88,12 +93,12 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
     cleanup('training',t,'SELECT token source,expires priority FROM town_training WHERE expires<=?',[t],
       key=>write('DELETE FROM town_training WHERE token=?',key));
   }
-  function deferIdle(id,previous,next) {
-    requireThat(write('UPDATE town_people SET nextAt=? WHERE id=? AND nextAt=?',next,id,previous).changes===1,'STALE_VERSION');
+  function deferIdle(id,previous,next,wakeIdleAt=null) {
+    requireThat(write('UPDATE town_people SET nextAt=?,wakeIdleAt=? WHERE id=? AND nextAt=?',next,wakeIdleAt,id,previous).changes===1,'STALE_VERSION');
   }
   function pushNextAt(id,floorNextAt) {
     if (!Number.isSafeInteger(floorNextAt)) return;
-    write('UPDATE town_people SET nextAt=max(nextAt,?) WHERE id=?',floorNextAt,id);
+    write('UPDATE town_people SET nextAt=max(nextAt,?),wakeIdleAt=NULL WHERE id=?',floorNextAt,id);
   }
   function train({id,corpus}) {
     requireThat(validId(id));
@@ -210,7 +215,7 @@ export function townIdentity({db,now,core,observeOnly=false,callLimits=penguinCa
       budgets.initial(id);session(id);onJoin(id,t);
     } else {
       requireThat((one('SELECT revisionId FROM town_baselines WHERE personaId=?',id)?.revisionId??null)===(b?.revisionId??null),'NEEDS_ATTENTION');
-      write(`UPDATE town_people SET name=?,address=?,avatar=?,thinking=?,sharing=?,nextAt=?,version=version+1 WHERE id=?`,
+      write(`UPDATE town_people SET name=?,address=?,avatar=?,thinking=?,sharing=?,nextAt=?,wakeIdleAt=NULL,version=version+1 WHERE id=?`,
         name,address,avatar,thinking,+sharing,next,id);
     }
     models.inherit(id,data.models);
@@ -272,7 +277,9 @@ export function townPresence(db,residence,{legacy=false}={}) {
     else {
       const prior=db.prepare('SELECT at FROM town_pause').get();
       if (!prior) return;
-      db.prepare('UPDATE town_people SET nextAt=?+max(0,nextAt-?)').run(residence.resumedAt(),prior.at);
+      const resumed=residence.resumedAt();
+      db.prepare(`UPDATE town_people SET nextAt=?+max(0,nextAt-?),
+        wakeIdleAt=?+max(0,wakeIdleAt-?)`).run(resumed,prior.at,resumed,prior.at);
       db.exec('DELETE FROM town_pause');
     }
   }
