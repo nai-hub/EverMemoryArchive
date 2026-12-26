@@ -1146,7 +1146,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
       const env = evaluatePlaceEnvironment(db, p.place, at);
       if (env.lit) {
         extra.sleepNotice = env.anyLampLit
-          ? '屋里还亮着灯，亮光会影响睡眠恢复（可先关灯再睡）。'
+          ? '屋里还亮着灯，亮光会影响睡眠恢复。'
           : env.lightLevel === 'bright'
             ? '现在光线较亮，睡眠恢复会受影响。'
             : '窗外还有些微光，睡眠恢复会略受影响。';
@@ -1561,7 +1561,7 @@ export function material({ db, tx, now, worldInstanceId, person, publish, clock,
         const label = ACTIVITY_LABELS[a.action] ?? a.action;
         return {
           rejected: (name === 'sleep' && a.action === 'read') ? 'ACTIVITY_CONFLICT' : 'NOT_AVAILABLE',
-          reasonHint: `当前正在进行「${label}」，请先暂停或结束该活动。`,
+          reasonHint: `当前正在进行「${label}」，与本次请求冲突。`,
         };
       }
       if (name === 'read' && args?.itemId && p.lit) {

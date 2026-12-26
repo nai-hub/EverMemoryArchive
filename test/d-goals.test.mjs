@@ -143,6 +143,55 @@ test('G17 · independently interpreted social evidence and a fresh one-sided cla
   assert.equal(rows[0].evidenceId,rows[1].evidenceId);
 });
 
+for (const leave of [false,true]) test(`R17-04 · only the participant may interpret their own joint ${leave?'exit':'completion'}, never as a promise`,async t=>{
+  const f=await fixture(t);
+  const joint=plan=>plan.sources.filter(x=>x.source==='activity.ended');
+  await f.ask(({scene})=>tool('invite',{targetRef:scene.actors[0].actorRef,goalRef:scene.place.destinationRef,
+    timeWindow:{startAt:1000,endAt:1100,timeZone:'UTC'}}));
+  await f.ask(({scene})=>tool('respond',{invitationRef:scene.invitations[0].invitationRef,decision:'accept'}),'bb');
+  await f.ask(({scene})=>tool('startJoint',{invitationRef:scene.invitations[0].invitationRef}),'aa','accepted');
+  await f.step(20);
+  if (leave) await f.ask(({scene})=>tool('leaveJoint',{activityRef:scene.jointActivities[0].activityRef}));
+  const before=await f.ask(()=>tool('observe'),'bb','observed');
+  assert.deepEqual(joint(before.input.plan),[]);
+  await f.step(80);
+  const participant=who=>f.one('SELECT * FROM joint_participants WHERE personaId=?',who);
+  const a=participant('aa'),b=participant('bb');
+  assert.equal(a.activityId,b.activityId);assert.notEqual(a.endEventId,b.endEventId);
+  assert.equal(a.endReason,leave?'left':'completed');assert.equal(b.endReason,'completed');
+  assert.equal(f.one('SELECT count(*) n FROM relationship_evidence').n,0);
+  const own=plan=>{
+    const events=joint(plan);
+    assert.equal(events.length,1);
+    assert.equal(events[0].interpretationOnly,true);
+    const {description:d,sourceRef}=events[0];
+    assert.equal(d.action,'joint');assert.equal(d.joinedAt,1000);
+    assert.equal(d.status,leave?'stopped':'completed');assert.equal(d.leftAt??d.endedAt,leave?1020:1100);
+    return sourceRef;
+  };
+  await f.ask(({plan})=>tool('rememberIntent',{operation:'commit',sourceRef:own(plan),action:'say',text:'稍后再聊',deadline:1500}),'aa','rejected');
+  assert.equal(f.one('SELECT count(*) n FROM commitments').n,0);
+  const comment='这次一起做事让我不太愉快';
+  const interpret=sourceRef=>tool('rememberIntent',{operation:'interpret',sourceRef,text:comment,
+    polarity:'negative',dimension:'warmth',uncertain:false});
+  const {input}=await f.ask(({plan})=>interpret(own(plan)));
+  await f.restart();
+  const other=await f.ask(()=>interpret(own(input.plan)),'bb','rejected');
+  assert.deepEqual(other.input.plan.relations,[]);
+  assert.equal(JSON.stringify(other.input).includes(comment),false);
+  assert.equal(joint(other.input.plan)[0].description.endedAt,1100);
+  const again=await f.ask(({plan})=>interpret(own(plan)));
+  assert.deepEqual(again.input.plan.relations.map(r=>r.text),[comment]);
+  const rows=f.db.prepare(`SELECT ownerPersonaId,targetSubjectId,eventId,evidenceId,polarity,interpretation FROM relationship_evidence`).all();
+  assert.deepEqual(rows.map(r=>({...r})),[{ownerPersonaId:'aa',targetSubjectId:'bb',eventId:a.endEventId,
+    evidenceId:a.endEvidenceId,polarity:'negative',interpretation:comment}]);
+  assert.equal(f.one('SELECT count(*) n FROM personal_interpretations').n,1);
+  assert.ok(f.one(`SELECT 1 FROM personal_interpretations p JOIN native_calls n ON n.receiptId=p.receipt
+    JOIN world_calls w ON w.receipt_id=p.receipt WHERE p.owner='aa' AND p.peer='bb' AND n.state='returned'
+    AND json_extract(w.origin,'$.name')='rememberIntent' AND json_extract(w.origin,'$.personaId')=p.owner
+    AND json_extract(w.origin,'$.turnId')=n.turnId AND json_extract(w.origin,'$.callId')=n.callId`));
+});
+
 test('G07 · v1 remains frozen and extensions require a separately approved digest and current lease',t=>{
   const store=openStore({file:':memory:',projectId:'p',worldInstanceId:'w',clock:()=>1000});t.after(()=>store.close());
   const rt=runtime({...store,projectId:'p',worldInstanceId:'w',validReminder:()=>true});

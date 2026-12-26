@@ -1095,7 +1095,8 @@ test('R12-06: faded 强多线索共振偶发浮现带 clarity:fuzzy（弱单线�
   assert.equal(Object.hasOwn(snap.memoryCues, 'recentLife'), false);
 
   // systemPrompt 含 clarity:"fuzzy" 认知边界提示且不改 "本轮最多调用 ... 按需逐一调用" 引导语
-  assert.ok(lastReq.systemPrompt.includes('带有 clarity:"fuzzy" 标记的旧事代表模糊印象，切勿编造原话细节；需要查证往事细节时请主动调用 recall。'));
+  assert.match(lastReq.systemPrompt, /clarity:"fuzzy".*印象模糊.*不能据此断言原话.*recall 可查询细节/);
+  assert.doesNotMatch(lastReq.systemPrompt, /请主动调用 recall/);
   assert.match(lastReq.systemPrompt, /本轮最多调用 12 次工具，按需逐一调用。/);
 });
 
@@ -1303,7 +1304,7 @@ test('R12-08: consolidateSleep v2 双产物结晶、私聊强制 personal、stab
 import { CONCEPT_SYNSETS, compactCognitionForPrompt } from '../src/cognition.mjs';
 import { perceptionCatalogVersion, perceptionTownTools } from '../src/tool-catalog.mjs';
 
-test('15-M3: contradicted facts staleHint, co-presence relationship_evidence, moodResidue isolation, familiarPlaceHint, and CONCEPT_SYNSETS', async t => {
+test('15-M3: contradicted facts staleHint, co-presence without automatic judgments, moodResidue isolation, familiarPlaceHint, and CONCEPT_SYNSETS', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ema-r15m3-cog-'));
   const file = join(dir, 'cog.sqlite');
   let ms = Date.UTC(2026, 11, 22, 10, 0, 0);
@@ -1398,7 +1399,7 @@ test('15-M3: contradicted facts staleHint, co-presence relationship_evidence, mo
   assert.match(staleFactItem.hint, /remember\(revise\/forget\)/);
   assert.equal(compactCognitionForPrompt({ kind: 'fact', subject: 'x', value: 'y', staleHint: false }).staleHint, undefined);
 
-  // 3) Co-presence lightweight relationship_evidence on social.spoken, joint activity.ended, and peer facility activity
+  // 3) Separate contact history from personal judgments on social.spoken, joint activity.ended, and peer facility activity
   peers.set('ev-heard-1/atori', 'peer');
   peers.set('ev-joint-1/atori', 'peer');
   peers.set('ev-fac-1/atori', 'peer');
@@ -1428,9 +1429,19 @@ test('15-M3: contradicted facts staleHint, co-presence relationship_evidence, mo
   });
 
   const relView = mem.relationView(initCtx, 'peer', { referenceTime: 10_800 });
-  assert.equal(relView.evidence.length, 3);
-  assert.ok(relView.evidence.every(ev => ev.dimension === 'familiarity' && ev.uncertain === false && ev.polarity !== 'negative'));
-  assert.equal(relView.evidence.some(ev => ev.eventId === 'ev-muffled-1'), false);
+  assert.equal(relView.status, 'unknown');
+  assert.deepEqual(relView.evidence, []);
+  assert.equal(relView.dimensions.familiarity.polarity, null);
+  assert.equal(relView.dimensions.familiarity.count, 0);
+  const contacts = db.prepare(`SELECT eventId, projection FROM cognition_history WHERE personaId='atori'
+    AND eventId IN ('ev-heard-1','ev-muffled-1','ev-joint-1','ev-fac-1') ORDER BY occurredAt`).all();
+  assert.deepEqual(contacts.map(r => r.eventId), ['ev-heard-1', 'ev-muffled-1', 'ev-joint-1', 'ev-fac-1']);
+  const [heard, muffled, joint, facility] = contacts.map(r => JSON.parse(r.projection).description);
+  assert.equal(heard.directed, true);
+  assert.equal(heard.muffled, false);
+  assert.equal(muffled.uncertain, true);
+  assert.equal(joint.status, 'completed');
+  assert.equal(facility.action, 'use');
 
   // 4) moodResidue: past 6h high-salience boundary/wish/relationship_note & strict visibility/session isolation
   mem.remember(privCtx1, {
@@ -1464,7 +1475,8 @@ test('15-M3: contradicted facts staleHint, co-presence relationship_evidence, mo
     }));
   }
   const famInit = mem.emerge(initCtx, '', { bionicMemory: true, promptCompact: true, isInitiative: true, placeName: '海景露台', presentActors: [] });
-  assert.equal(famInit.familiarPlaceHint, '你今天已经连续多次在此处做同一件事了，周围的风景已经很熟悉');
+  assert.match(famInit.familiarPlaceHint, /过去24小时.*此处.*多次连续记录/);
+  assert.doesNotMatch(famInit.familiarPlaceHint, /熟悉|喜欢|同一件事/);
   // Non-initiative does not emit familiarPlaceHint
   const famChat = mem.emerge(privCtx1, '', { bionicMemory: true, promptCompact: true, isInitiative: false, placeName: '海景露台' });
   assert.equal(famChat.familiarPlaceHint, undefined);

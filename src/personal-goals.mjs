@@ -232,22 +232,45 @@ function buildGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunitie
   }
   const pending=r=>!r.withdrawn && !r.evidenceId && r.deadline>clock();
   const resolveRef=(c,key)=>list(c).find(r=>pending(r) && reference(c,r)===key);
+  // A timed closeout has no world_calls entry. For both completion and exit
+  // the kernel records a separate terminal receipt for each actual participant.
+  function jointEvidence(c,r,d) {
+    if (d.action!=='joint' || !['completed','stopped'].includes(d.status)) return null;
+    const end=get(`SELECT j.activityId,j.endEvidenceId,j.state,j.endReason,j.leftAt,a.endAt
+      FROM joint_participants j JOIN joint_activities a USING(activityId)
+      JOIN joint_participants peer ON peer.activityId=j.activityId AND peer.personaId=?
+        AND peer.personaId<>j.personaId AND peer.joinReceiptId=j.joinReceiptId
+        AND peer.invitationRevision=a.invitationRevision
+      WHERE j.personaId=? AND j.permissionVersion=? AND j.invitationRevision=a.invitationRevision
+        AND j.endEventId=? AND j.endReceiptId=? AND j.joinedAt=?`,
+      r.peerId,c.personaId,c.permissionVersion,r.eventId,r.receiptId,d.joinedAt);
+    if (!end || r.streamId!==digest([worldInstanceId,'joint',end.activityId,c.personaId])) return null;
+    const valid=d.status==='completed'
+      ? end.state==='completed' && end.endReason==='completed' && end.endAt===d.endedAt && d.endedAt===r.occurredAt
+      : end.state==='left' && end.endReason==='left' && end.leftAt===d.leftAt && d.leftAt===r.occurredAt;
+    return valid && id(end.endEvidenceId) ? end.endEvidenceId : null;
+  }
   function interactions(c) {
     // Only confirmed personal views of addressed, world-shared interactions.
     // A listener never receives the speaker's private command or context.
-    return rows(`SELECT h.eventId,h.source,h.occurredAt,h.projection,p.peerId,w.response,f.seq
+    return rows(`SELECT h.eventId,h.source,h.occurredAt,h.projection,p.peerId,w.response,f.seq,f.receiptId,f.streamId
       FROM cognition_history h JOIN social_event_peers p USING(eventId,personaId)
-      JOIN facts f USING(eventId) JOIN world_calls w ON w.receipt_id=f.receiptId
+      JOIN facts f USING(eventId) LEFT JOIN world_calls w ON h.source<>'activity.ended' AND w.receipt_id=f.receiptId
       JOIN inbox i ON i.commitRef=h.commitRef AND i.eventId=h.eventId AND i.recipientRef=h.personaId
       JOIN outbox o ON o.eventId=i.eventId AND o.consumerId=i.consumerId AND o.recipientRef=i.recipientRef AND o.purpose=i.purpose
       WHERE h.worldInstanceId=? AND h.personaId=? AND h.permissionVersion=? AND h.session=''
-        AND h.source IN ('social.spoken','invitation.changed') AND h.source=f.kind AND f.schemaVersion=1
+        AND h.source IN ('social.spoken','invitation.changed','activity.ended') AND h.source=f.kind AND f.schemaVersion=1
+        AND h.occurredAt=f.occurredAt AND (w.receipt_id IS NOT NULL OR h.source='activity.ended')
         AND o.consumerId='personal' AND o.purpose='memory' AND o.state='confirmed' AND o.permissionVersion=h.permissionVersion
         AND i.filtered=0 AND i.cursor=f.seq ORDER BY h.version DESC LIMIT 8`,worldInstanceId,c.personaId,c.permissionVersion)
       .flatMap(r=>{
+        const description=JSON.parse(r.projection).description;
+        if (r.source==='activity.ended') {
+          const evidenceId=jointEvidence(c,r,description);
+          return evidenceId ? [{...r,evidenceId,description,sourceRef:ref(c,'joint',r.peerId,r.eventId,evidenceId)}] : [];
+        }
         const w=JSON.parse(r.response),i=w.eventIds?.indexOf(r.eventId),evidenceId=w.evidenceIds?.[i];
         if (w.outcome!=='committed' || !evidenceId) return [];
-        const description=JSON.parse(r.projection).description;
         return [{...r,evidenceId,description,sourceRef:ref(c,'interaction',r.eventId,evidenceId)}];
       });
   }
@@ -263,7 +286,8 @@ function buildGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunitie
     if (!c.lifeV2) return {};
     const habits=memory.habits(c).map(h=>({...h,habitRef:habitRef(c,h)}));
     if (!privateScope(c)) return {habits};
-    const sources=interactions(c).map(({sourceRef,source,description,occurredAt})=>({sourceRef,source,description,occurredAt}));
+    const sources=interactions(c).map(({sourceRef,source,description,occurredAt})=>({sourceRef,source,description,occurredAt,
+      ...(source==='activity.ended' && {interpretationOnly:true})}));
     if (c.privateLifeRecall) sources.push({source:'currentLetter',sourceRef:ref(c,'letter',c.triggerRef)});
     const history=goalHistory(c);
     const earlier=memory.soulRelations?.(c).filter(r=>r.clarifiedByVersion==null) ?? [];
@@ -294,6 +318,7 @@ function buildGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunitie
       if (a.priorRef && !prior) return null;
       return {personal:true,interaction,prior};
     }
+    if (interaction?.source==='activity.ended') return null; // Participation cannot authorize a commitment.
     const letter=c.privateLifeRecall && a.sourceRef===ref(c,'letter',c.triggerRef) && get(`SELECT 1 FROM facts
       WHERE eventId=? AND turnId=? AND kind='message.received' AND rootEventId=?`,c.triggerRef,c.turnId,c.rootEventId);
     if (!letter && !interaction || list(c).filter(pending).length>=16) return null;

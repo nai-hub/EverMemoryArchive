@@ -220,10 +220,10 @@ test('R15-03b · 5-hop route from personal plan_route_observations only (no worl
 });
 
 // =============================================================================
-// R15-04: calls === 1 软提示、rememberIntent(scope="personal") 后耗尽 toolCalls 触发至多 1 次 90s 短续接
+// R15-04: calls === 1 额度提示、rememberIntent(scope="personal") 后耗尽 toolCalls 触发至多 1 次 90s 短续接
 // [跨模块联跑用例：依赖 ema_runtime 在 src/core.mjs & src/cognition.mjs 暴露 exhaustedCalls/canShortContinue/markIntentionContinuation/calls===1 turnNotice]
 // =============================================================================
-test('R15-04 · calls===1 soft notice, personal intent exhaustion triggers max 1x 90s continuation (anti-storm) & target put', async t => {
+test('R15-04 · calls===1 quota notice, personal intent exhaustion triggers max 1x 90s continuation (anti-storm) & target put', async t => {
   const t0 = localMs(2026, 6, 1, 10, 0);
   const dir = mkdtempSync(join(tmpdir(), 'ema-r15-04-'));
   const file = join(dir, 'town.sqlite');
@@ -265,8 +265,8 @@ test('R15-04 · calls===1 soft notice, personal intent exhaustion triggers max 1
   const parseSnap = input => JSON.parse(input.systemPrompt.split('\n').at(-1));
   const lastTool = input => JSON.parse(input.messages.findLast(m => m.payload?.type === 'tool_call_output').payload.output);
 
-  // Turn 1 (DM, toolCalls=3): take book (call 1), move to terrace (call 2 -> now calls===1 soft notice!), rememberIntent(personal) (call 3 -> exhaustedCalls!)
-  let sawSoftNotice = false;
+  // Turn 1 (DM, toolCalls=3): take book (call 1), move to terrace (call 2 -> now calls===1 quota notice!), rememberIntent(personal) (call 3 -> exhaustedCalls!)
+  let lastCallNotice;
   await send('message', { room: aaSession, text: '把这本短书带去书房书架放好', mention: null });
   reply.push(
     input => {
@@ -278,8 +278,7 @@ test('R15-04 · calls===1 soft notice, personal intent exhaustion triggers max 1
       return sdk.toolCall({ name: 'move', toolCallId: randomUUID(), arguments: JSON.stringify({ destinationRef: dest.destinationRef }) });
     },
     input => {
-      const notice = parseSnap(input).turnNotice ?? '';
-      if (notice.includes('rememberIntent') || notice.includes('最后')) sawSoftNotice = true;
+      lastCallNotice = parseSnap(input).turnNotice;
       return sdk.toolCall({
         name: 'rememberIntent',
         toolCallId: randomUUID(),
@@ -289,7 +288,9 @@ test('R15-04 · calls===1 soft notice, personal intent exhaustion triggers max 1
     () => sdk.assistantText('我先记下等会儿再放。'),
   );
   assert.equal(await api.pulse(true), 'completed');
-  assert.equal(sawSoftNotice, true, 'calls === 1 must inject soft rememberIntent turnNotice');
+  assert.equal(lastCallNotice, '本轮还可调用 1 次工具。');
+  assert.ok(requests[2].tools.some(t => t.name === 'rememberIntent'));
+  assert.doesNotMatch(parseSnap(requests[3]).turnNotice, /请立即|请在最终回复/);
 
   // Verify 90s short continuation was scheduled (nextAt ~ t0 + 90_000) and continuationCount === 1
   const nextAt1 = db.prepare("SELECT nextAt FROM town_people WHERE id='aa'").get().nextAt;
@@ -426,9 +427,9 @@ test('R15-05 · successful put demotes contradicting stale fact with contradicte
 });
 
 // =============================================================================
-// R15-06: 同室可见同伴 activityLabel、共处 social_event_peers -> relationship_evidence、socialClosingSoon
+// R15-06: 同室可见同伴 activityLabel、共处 social_event_peers 与本人评价分离、socialClosingSoon
 // =============================================================================
-test('R15-06a · perceptionV8 visibleActors attaches neutral activityLabel (while v1..v7 omits), say/joint writes social_event_peers -> relationship_evidence', t => {
+test('R15-06a · perceptionV8 visibleActors attaches neutral activityLabel (while v1..v7 omits), speech contacts are not personal evaluations', t => {
   const dir = mkdtempSync(join(tmpdir(), 'ema-r15-06-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = openStore({ file: join(dir, 'social.sqlite'), projectId: 'r15-06', worldInstanceId: 'w-r15', clock: () => 100 });
@@ -512,6 +513,13 @@ test('R15-06a · perceptionV8 visibleActors attaches neutral activityLabel (whil
   assert.equal(focusRes.outcome, 'accepted');
   assert.equal(social.visibleActors(pa, sceneOf('study'))[0].activityLabel, '正在看风景');
 
+  events.drain(); // re-draining must not duplicate either observer's receipt
+  const contacts = store.db.prepare(`SELECT h.personaId,p.peerId,json_extract(h.projection,'$.description.status') status
+    FROM cognition_history h JOIN social_event_peers p USING(eventId,personaId)
+    WHERE h.eventId=? ORDER BY h.personaId`).all(speechEvId);
+  assert.deepEqual(contacts.map(r=>[r.personaId,r.peerId,r.status]), [['pa','pb','committed'],['pb','pa','heard']]);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM relationship_evidence').get().n, 0);
+
   // pb legally interprets the social event into relationship_evidence (cognition owns relationship_evidence, G04!)
   const relRes = store.tx(() => memory.recordRelation({ ...pb, purpose: 'memory' }, {
     targetSubjectId: 'pa',
@@ -524,8 +532,9 @@ test('R15-06a · perceptionV8 visibleActors attaches neutral activityLabel (whil
     occurredAt: 1050,
     interpretation: '对方温柔地叫醒了我',
   }));
-  assert.ok(relRes.version >= 1);
-  assert.ok(store.db.prepare("SELECT count(*) n FROM relationship_evidence WHERE ownerPersonaId='pb' AND targetSubjectId='pa'").get().n >= 1);
+  assert.equal(relRes.version, 1);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM relationship_evidence WHERE ownerPersonaId='pb' AND targetSubjectId='pa'").get().n, 1);
+  assert.equal(memory.relationView(pa,'pb').status,'unknown');
 });
 
 // [跨模块联跑用例：依赖 ema_runtime 在 src/core.mjs dispatchSocialWakes 注入 socialClosingSoon]
@@ -557,6 +566,8 @@ test('R15-06b · dispatchSocialWakes injects socialClosingSoon at maxRootTurns -
     if (round === 3) {
       const snap = data(seenInput);
       assert.equal(snap.socialClosingSoon, true);
+      assert.match(snap.turnNotice, /唤醒次数/);
+      assert.doesNotMatch(snap.turnNotice, /礼貌收尾|避免突然失声/);
     }
   }
 });

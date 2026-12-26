@@ -781,8 +781,11 @@ test('Prefix Caching: static rules precede profile, turnNotice sits at end of so
   assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('visibility:"personal"'));
   assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('targetRef'));
   assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('controlActivity(operation="pause"或"cancel")'));
-  assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('光照会影响睡眠恢复：睡前若室内开着灯（如床头灯），可先用 use 关灯后再调用 sleep，暗处睡眠恢复更充分；亮光下睡觉恢复明显打折。'));
-  assert.ok(reqsA[0].systemPrompt.slice(0, idxA).includes('灯塔广场的「小镇公告栏」上张贴着海边小镇运转世界发布的告示，你在广场有光处观察时可以阅读，但不能修改；请把它视为小镇环境本身告诉大家的事情，而非聊天室里有人对你的发言。'));
+  const staticRules = reqsA[0].systemPrompt.slice(0, idxA);
+  assert.match(staticRules, /光照会影响睡眠恢复.*亮光下恢复较少.*use 能力以现场为准/);
+  assert.match(staticRules, /进行中的活动可能与新活动冲突.*取决于活动状态和回执/);
+  assert.doesNotMatch(staticRules, /先用 use 关灯|先调用 controlActivity/);
+  assert.match(staticRules, /灯塔广场的「小镇公告栏」.*只读.*有光时可阅读.*不是聊天室发言/);
 
   // Multi-round byte-for-byte prefix consistency before ,"turnNotice":
   const marker = ',"turnNotice":';
@@ -802,7 +805,9 @@ test('Prefix Caching: static rules precede profile, turnNotice sits at end of so
     }
   }
   assert.equal(snap0.turnNotice, '本轮还可调用 2 次工具。');
-  assert.match(snap1.turnNotice, /本轮无可用工具.*若原计划尚未走完（例如只走到半路），请直接用自然语言如实告知当前所处位置和进度即可。.*不要模拟调用/);
+  assert.match(snap1.turnNotice, /本轮无可用工具.*保持沉默.*不要模拟调用.*受理不等于完成/);
+  assert.doesNotMatch(snap1.turnNotice, /请直接用自然语言|如实告知当前位置/);
+  assert.deepEqual(reqsA[1].tools, []);
   assert.equal(reqsA[0].messages.every(m => !m.payload?.text?.includes?.('【本轮收尾提示】')), true);
   assert.equal(reqsA[1].messages.at(-1).payload.role, 'user');
   assert.equal(reqsA[1].messages.at(-1).payload.text, `【本轮收尾提示】${snap1.turnNotice}`);
@@ -2122,8 +2127,10 @@ test('15-M1: buildStimuliContext & session wire sceneChanges, rememberPage Layer
   // Verify round 3 (commOnly finalOnly)
   assert.deepEqual(reqsA[3].tools.map(t => t.name).sort(), ['declineReply', 'sendChat']);
   const notice3 = JSON.parse(reqsA[3].systemPrompt.split('\n').at(-1)).turnNotice;
-  assert.match(notice3, /本轮行动工具额度已用尽，请立即用 sendChat 回复对方或用自然语言作最终表达/);
-  assert.match(notice3, /提示：你此前在调用工具前有一段未发出的回复草稿，请在最终回复中给出完整表达。/);
+  assert.match(notice3, /本轮行动工具额度已用尽.*保持沉默.*不要模拟世界行动工具/);
+  for (const { name } of reqsA[3].tools) assert.ok(notice3.includes(name));
+  assert.match(notice3, /回复草稿尚未发送/);
+  assert.doesNotMatch(notice3, /请立即|请在最终回复/);
   const outs3 = reqsA[3].messages.filter(m => m.payload?.type === 'tool_call_output');
   const outC2 = JSON.parse(outs3.find(m => m.payload.tool_call_id === 'c2').payload.output);
   const outC3 = JSON.parse(outs3.find(m => m.payload.tool_call_id === 'c3').payload.output);
@@ -2185,7 +2192,7 @@ test('15-M1: buildStimuliContext & session wire sceneChanges, rememberPage Layer
 
 import { personalIntentions } from '../src/cognition.mjs';
 
-test('15-M3: intentions short-continuation, exhaustedCalls, calls===1 soft warning, buildStimuliContext priority/moodResidue, socialClosingSoon, and snapshotJson memoryCues', async t => {
+test('15-M3: intentions short-continuation, exhaustedCalls, calls===1 quota notice, buildStimuliContext priority/moodResidue, socialClosingSoon, and snapshotJson memoryCues', async t => {
   const sdkMod = await import(join(
     process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'),
     'node_modules/@prismshadow/penguin-core/dist/index.js',
@@ -2271,7 +2278,7 @@ test('15-M3: intentions short-continuation, exhaustedCalls, calls===1 soft warni
   assert.equal(core.cognition.canShortContinue('pa', ms), false);
   assert.deepEqual(core.cognition.markIntentionContinuation('pa', ms), { continued: false });
 
-  // Turn with 2 toolCalls: round 0 -> calls=2, round 1 -> calls=1 && attempts>1 -> soft warning; creates personal intention; returns exhaustedCalls=true
+  // Turn with 2 toolCalls: round 0 -> calls=2, round 1 -> calls=1 && attempts>1 -> quota notice; creates personal intention; returns exhaustedCalls=true
   const wake1 = core.signal({ personaId: 'pa', sourceId: 'src-m3-1', contentRef: 'initiative', deadline: ms + 60_000 });
   const ack1 = core.consume(wake1);
   core.confirm(ack1);
@@ -2318,17 +2325,16 @@ test('15-M3: intentions short-continuation, exhaustedCalls, calls===1 soft warni
   assert.equal(reqs1.length, 3);
 
   // Check static prefix rules & EO-01 multi-round consistency before ,"turnNotice":
-  assert.ok(reqs1[0].systemPrompt.includes('当你在聊天中答应去别的地点取物、放物或办某件事而本轮尚未拿到成功回执时，务必调用 rememberIntent(scope="personal") 记为待办（并在完成后及时核销），以免切换情境后遗忘。'));
+  assert.match(reqs1[0].systemPrompt, /口头答应.*rememberIntent.*意愿.*changePlan.*日程.*实际完成是不同状态/);
+  assert.doesNotMatch(reqs1[0].systemPrompt, /务必调用 rememberIntent|优先调用 rememberIntent/);
   const marker = ',"turnNotice":';
   assert.equal(
     reqs1[0].systemPrompt.slice(0, reqs1[0].systemPrompt.indexOf(marker)),
     reqs1[1].systemPrompt.slice(0, reqs1[1].systemPrompt.indexOf(marker)),
   );
   const snap1 = JSON.parse(reqs1[1].systemPrompt.split('\n').at(-1));
-  assert.equal(
-    snap1.turnNotice,
-    '本轮仅剩最后 1 次工具调用。若仍有未完成的约定或正在赶路的目标，请优先调用 rememberIntent(scope="personal") 记下当前进度与下一步计划，再作表达。',
-  );
+  assert.equal(snap1.turnNotice, '本轮还可调用 1 次工具。');
+  assert.ok(reqs1[1].tools.some(t => t.name === 'rememberIntent'));
 
   // Now personal intention exists -> canShortContinue=true, markIntentionContinuation increments once and enforces cooldown + max 1
   const tMark = ms + 1000;
@@ -2436,7 +2442,8 @@ test('15-M3: intentions short-continuation, exhaustedCalls, calls===1 soft warni
   });
   const snapSoc3 = JSON.parse(reqsSoc3[0].systemPrompt.split('\n').at(-1));
   assert.equal(snapSoc3.socialClosingSoon, true);
-  assert.match(snapSoc3.turnNotice, /本次同伴交流即将暂告一段落，请自然礼貌收尾，避免突然失声。/);
+  assert.match(snapSoc3.turnNotice, /同伴交流.*唤醒次数即将达到上限/);
+  assert.doesNotMatch(snapSoc3.turnNotice, /礼貌收尾|避免突然失声/);
   // EO-01 static prefix unchanged between pa's turn 1 and pa's closing social turn 3
   const idxPa1 = reqs1[0].systemPrompt.indexOf('PROFILE_M3_A');
   const idxPa3 = reqsSoc3[0].systemPrompt.indexOf('PROFILE_M3_A');

@@ -120,6 +120,13 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
   check(install()?.schemaVersion===2 && (migrating || install().status==='ACTIVE'),'MEMORY_MIGRATION_REQUIRED');
   db.function('ema_cognition_term',{deterministic:true,directOnly:true},value=>
     typeof value==='string' ? value.normalize('NFKC').toLowerCase() : null);
+  const normalized=v=>typeof v==='string'?v.normalize('NFKC').toLowerCase().trim().replace(/\s+/g,' '):null;
+  db.function('ema_assertion_key',{deterministic:true,directOnly:true},normalized);
+  db.function('ema_auto_contact',{deterministic:true,directOnly:true},(origin,owner,pv,peer,event,evidence)=>
+    Number(!!owner && !!peer && !!event && evidence===digest(['auto-co-presence',origin,owner,pv,peer,event])));
+  // Read the existing trigram postings by prefix for one/two-character cues.
+  // JSON string values always have a closing delimiter, even for a final word.
+  db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS temp.memory_postings USING fts5vocab(main,memory_terms,instance)');
   function verifyLog() {
     const h=log.head(),m=install();
     check(m.protectionSeq===h.seq && m.protectionDigest===h.digest,'PROTECTION_REVIEW_REQUIRED');
@@ -646,50 +653,92 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
     }
     // I03/I06: an effective assertion belongs to its subject, not to the
     // original audience. Never widen list() for notes, habits or originals.
-    function ownCognitions(c,{kind,limit=128,query='',ids,purpose}={}) {
+    const searchReady=()=>!!one("SELECT 1 FROM sqlite_schema WHERE name='memory_terms'");
+    function searchFilter(s,{query='',tokens=[],allTerms=false},args,assertions=false) {
+      const terms=[...new Set([query,...tokens].filter(Boolean).map(t=>normalized(t).slice(0,128)).filter(Boolean))].slice(0,24);
+      if (!terms.length) return '';
+      const indexed=searchReady();
+      if (!indexed && !assertions) return ' AND 0';
+      const filters=[];
+      if (indexed) {
+        const long=terms.filter(t=>Array.from(t).length>=3);
+        if (long.length) {
+          filters.push('SELECT rowid FROM memory_terms WHERE terms MATCH ? AND soulId=?');
+          args.push(long.map(t=>'"'+t.replaceAll('"','""')+'"').join(allTerms?' AND ':' OR '),s);
+        }
+        for (const t of terms) if (Array.from(t).length<3) {
+          filters.push('SELECT doc FROM temp.memory_postings WHERE term>=? AND term<?');
+          args.push(t,t+'\u{10ffff}');
+        }
+      }
+      const match=indexed?`e.rowid IN (${filters.join(allTerms?' INTERSECT ':' UNION ALL ')})`:'0';
+      if (!assertions) return ` AND ${match}`;
+      // Legacy assertions absent from the self-only index are still the
+      // person's. Do not apply this fallback to original messages or notes.
+      args.push(JSON.stringify(terms));
+      const missing=indexed?'NOT EXISTS (SELECT 1 FROM memory_terms WHERE rowid=e.rowid)':'1';
+      const hit=`(instr(ema_cognition_term(json_extract(r.body,'$.subject')),t.value)>0 OR
+        instr(ema_cognition_term(json_extract(r.body,'$.value')),t.value)>0)`;
+      const fallback=allTerms ? `NOT EXISTS (SELECT 1 FROM json_each(?) t WHERE NOT ${hit})` :
+        `EXISTS (SELECT 1 FROM json_each(?) t WHERE ${hit})`;
+      return ` AND (${match} OR (${missing} AND ${fallback}))`;
+    }
+    function ownCognitions(c,options={}) {
+      const {kind,limit=128,query='',tokens,ids,purpose,exact,oldest,offset=0}=options;
       const {soulId:s}=identity(c);
-      const term=query.normalize('NFKC').toLowerCase().trim().slice(0,128);
-      // Archives leave daily competition, not the owner's directed recall.
-      const archived=ids || (purpose==='recall' && term);
+      const archived=ids || exact || (purpose==='recall' && (query || tokens?.length));
       const args=[s,assertionKinds];
       let filter='';
       if (kind) {filter+=" AND json_extract(r.body,'$.kind')=?";args.push(kind);}
       if (ids) {filter+=' AND e.memoryId IN (SELECT value FROM json_each(?))';args.push(JSON.stringify(ids));}
-      // Migrated self=0 assertions can be absent from the old FTS projection.
-      // Match those too, without modifying the index, grants or old payloads.
-      if (term) {
-        const indexed=Array.from(term).length>=3;
-        if (indexed) args.push('"'+term.replaceAll('"','""')+'"',s);
-        const fallback=`(instr(ema_cognition_term(json_extract(r.body,'$.subject')),?)>0
-          OR instr(ema_cognition_term(json_extract(r.body,'$.value')),?)>0)`;
-        filter+=indexed ? ` AND CASE WHEN e.rowid IN (SELECT rowid FROM memory_terms WHERE terms MATCH ? AND soulId=?) THEN 1
-          WHEN NOT EXISTS (SELECT 1 FROM memory_terms WHERE rowid=e.rowid) THEN ${fallback} ELSE 0 END` : ` AND ${fallback}`;
-        args.push(term,term);
+      if (exact) {
+        filter+=` AND ema_assertion_key(json_extract(r.body,'$.subject'))=?
+          AND ema_assertion_key(json_extract(r.body,'$.value'))=? AND json_extract(r.body,'$.targetHint') IS ?`;
+        args.push(normalized(exact.subject),normalized(exact.value),exact.targetHint??null);
       }
+      filter+=searchFilter(s,options,args,true);
       const rows=all(`SELECT e.memoryId,e.origin,e.sourceId,e.revision,r.body,g.permissionVersion,
         g.independent,g.session,g.owner,g.public FROM memory_entries e ${joined}
         WHERE e.soulId=? AND e.category='cognition' AND e.status='active'
         AND CASE WHEN ${assertionSQL} THEN (json_extract(r.body,'$.sleepState') IS NULL
           ${archived ? "OR json_extract(r.body,'$.sleepState')='archived'" : ''}) ${filter} END
-        ORDER BY ${order} LIMIT ?`,...args,Math.min(512,Math.max(1,limit)));
+        ORDER BY ${oldest?order.replaceAll('DESC','ASC'):order} LIMIT ? OFFSET ?`,...args,Math.min(512,Math.max(1,limit)),offset);
       return rows.map(r=>({...r,body:JSON.parse(r.body),category:'cognition',pastWorld:r.origin!==world,
         independent:!!r.independent,owner:!!r.owner,public:!!r.public}));
     }
-    function list(c,category,{purpose='memory',limit=128,query=''}={}) {
+    // Migration-era summaries cited local event IDs. Never look those up
+    // under the current world's name or across arbitrary source worlds.
+    function citationIds(c,origin,refs) {
+      const {soulId:s}=identity(c);
+      return refs.flatMap(ref=>[ref,idOf(s,origin,'history',ref)]);
+    }
+    function list(c,category,options={}) {
+      const {purpose='memory',limit=128,scope,oldest,offset=0,consolidated,ids,day}=options;
       const p=identity(c),s=p.soulId;
       if (!['memory','context','recall','sleep','notebook'].includes(purpose)) return [];
       const currentTick=tick(),age=total(segment(s,p.generation),currentTick);
       const publicUse=c.public || c.isPublicRoom || c.room==='public' || ['public','group'].includes(c.scope);
-      const term=typeof query==='string'?query.normalize('NFKC').toLowerCase().trim().slice(0,120):'';
-      const search=Array.from(term).length>=3;
+      const args=[s,category,world,p.permissionVersion,world,c.sessionId??'',+!!(publicUse || scope==='public')];
+      let filter=searchFilter(s,options,args);
+      if (scope==='personal' || purpose==='sleep') filter+=" AND g.session=''";
+      if (scope==='session') filter+=" AND g.session<>''";
+      if (ids) {filter+=' AND e.memoryId IN (SELECT value FROM json_each(?))';args.push(JSON.stringify(ids));}
+      if (day!==undefined) {filter+=' AND e.tick>=? AND e.tick<?';args.push(day,day+86400);}
+      if (typeof consolidated==='boolean') filter+=` AND coalesce(json_extract(patch,'$.consolidatedAt'),
+        json_extract(r.body,'$.consolidatedAt')) IS ${consolidated?'NOT':''} NULL`;
+      if (category==='relation' && one("SELECT 1 FROM sqlite_schema WHERE name='soul_world_bindings'")) {
+        filter+=` AND NOT ema_auto_contact(e.origin,
+          (SELECT personaId FROM soul_world_bindings WHERE soulId=e.soulId AND worldInstanceId=e.origin),g.permissionVersion,
+          (SELECT personaId FROM soul_world_bindings WHERE soulId=json_extract(r.body,'$.peerSoul') AND worldInstanceId=e.origin),
+          json_extract(r.body,'$.eventId'),json_extract(r.body,'$.evidenceId'))`;
+      }
       const rows=all(`SELECT e.*,r.body,g.permissionVersion,g.independent,g.session,g.owner,g.public,
           (SELECT body FROM memory_reinforcement a WHERE a.soulId=e.soulId AND a.memoryId=e.memoryId ORDER BY rowid DESC LIMIT 1) patch,
           (SELECT anchor FROM memory_reinforcement a WHERE a.soulId=e.soulId AND a.memoryId=e.memoryId ORDER BY rowid DESC LIMIT 1) anchor
         FROM memory_entries e ${joined} WHERE e.soulId=? AND e.category=? AND e.status='active' AND g.self=1
         AND (g.independent=1 OR (g.scopeWorld=? AND g.permissionVersion=?)) AND (g.session='' OR (g.scopeWorld=? AND g.session=?))
-        AND (?=0 OR g.public=1) ${search?'AND e.rowid IN (SELECT rowid FROM memory_terms WHERE terms MATCH ? AND soulId=?)':''}
-        ORDER BY ${order} LIMIT ?`,s,category,world,p.permissionVersion,world,c.sessionId??'',+!!publicUse,
-        ...(search?['"'+term.replaceAll('"','""')+'"',s]:[]),Math.min(512,Math.max(1,limit)));
+        AND (?=0 OR g.public=1) ${filter}
+        ORDER BY ${oldest?order.replaceAll('DESC','ASC'):order} LIMIT ? OFFSET ?`,...args,Math.min(512,Math.max(1,limit)),offset);
       return rows.map(r=>{
         const body=JSON.parse(r.body);
         if (category==='history') {
@@ -786,7 +835,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         WHERE e.soulId=? AND e.memoryId=? AND e.revision=? AND g.owner=1 AND e.status='active'`,p.soulId,target.memoryId,target.revision);
       check(r,'STALE_VERSION');return {...r,body:JSON.parse(r.body),expectedRevision:r.revision};
     }
-    return {bind,transaction,resume,sync,policyChanged,preflight,validPage,compatible,fence,retireChannel,freeze,delivery,acknowledged,put,reinforce,sleepReceipt,list,ownCognitions,version,page,editTarget,rename,
+    return {bind,transaction,resume,sync,policyChanged,preflight,validPage,compatible,fence,retireChannel,freeze,delivery,acknowledged,put,reinforce,sleepReceipt,list,ownCognitions,searchReady,citationIds,version,page,editTarget,rename,
       ready:()=>{try {verifyLog();return !one("SELECT 1 FROM memory_changes WHERE status='BLOCKED' LIMIT 1");}catch{return false;}},
       tick:()=>tick(),proof:s=>({watermark:head(s).watermark,epoch:head(s).epoch})};
   }

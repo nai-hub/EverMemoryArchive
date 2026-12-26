@@ -884,7 +884,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const c=s.viewer;
     if (body?.sleeping(c) && name!=='controlActivity') {
       if (c.perceptionV8 && ['read','rest','sleep','focus'].includes(name)) {
-        return body.diagnose?.(c, { name, args: {} }) ?? { rejected: 'NOT_AVAILABLE', reasonHint: '当前正在进行「睡眠」，请先暂停或结束该活动。' };
+        return body.diagnose?.(c, { name, args: {} }) ?? { rejected: 'NOT_AVAILABLE', reasonHint: '当前正在进行「睡眠」，与本次请求冲突。' };
       }
       return null;
     }

@@ -520,7 +520,8 @@ test('R14-12: 两级浅线索浮现（>60字截断 + hasMore:true + fuzzy）与�
   assert.equal(privRes.outcome, 'completed');
 
   const privPrompt = privReqs[0].systemPrompt;
-  assert.ok(privPrompt.includes('带有 hasMore:true 的记忆或笔记仅展示浅线索，需要完整细节时请调用 recall 查询。'));
+  assert.match(privPrompt, /hasMore:true.*只展示浅线索.*recall 可查询细节/);
+  assert.doesNotMatch(privPrompt, /请调用 recall/);
   const privSnap = JSON.parse(privPrompt.split('\n').at(-1));
   const rel = privSnap.memoryCues.relevantMemories;
 

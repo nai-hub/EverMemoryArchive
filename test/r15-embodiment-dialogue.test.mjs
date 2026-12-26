@@ -183,12 +183,12 @@ test('R15-01 · serial put with refreshed destinationRef, STALE_REF hint, P03 ze
   const blockedRest = f.act(c2, 'rest', { duration: 60 }).visible;
   assert.equal(blockedRest.status, 'rejected');
   assert.equal(blockedRest.reasonCode, 'NOT_AVAILABLE');
-  assert.equal(blockedRest.reasonHint, '当前正在进行「阅读」，请先暂停或结束该活动。');
+  assert.equal(blockedRest.reasonHint, '当前正在进行「阅读」，与本次请求冲突。');
 
   const blockedSleep = f.act(c2, 'sleep', { duration: 60 }).visible;
   assert.equal(blockedSleep.status, 'rejected');
   assert.equal(blockedSleep.reasonCode, 'ACTIVITY_CONFLICT');
-  assert.equal(blockedSleep.reasonHint, '当前正在进行「阅读」，请先暂停或结束该活动。');
+  assert.equal(blockedSleep.reasonHint, '当前正在进行「阅读」，与本次请求冲突。');
 
   // Finish reading all 5 pages of 《潮池手记》
   for (let page = 1; page <= 5; page++) {
@@ -338,7 +338,7 @@ test('R15-02 · YIELDABLE_ACTIVITIES (focus/rest) yield smoothly to read/sleep, 
   const rejDuringSleep = f.act(c5, 'rest', { duration: 60 }).visible;
   assert.equal(rejDuringSleep.status, 'rejected');
   assert.equal(rejDuringSleep.reasonCode, 'NOT_AVAILABLE');
-  assert.equal(rejDuringSleep.reasonHint, '当前正在进行「睡眠」，请先暂停或结束该活动。');
+  assert.equal(rejDuringSleep.reasonHint, '当前正在进行「睡眠」，与本次请求冲突。');
   assert.equal(f.body.snapshot(c5).activity.action, 'sleep');
   assert.equal(f.body.snapshot(c5).activity.status, 'active');
 

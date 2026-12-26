@@ -537,9 +537,13 @@ test('V-B21: asymmetric relations, muffled misunderstanding & clarification, dec
   const viewA = s.relationView(actor, other.personaId, { referenceTime: 200 });
   const viewB = s.relationView(other, actor.personaId, { referenceTime: 200 });
   assert.equal(viewA.dimensions.warmth.polarity, 'positive');
-  assert.equal(viewA.dimensions.caution.polarity, 'neutral');
   assert.equal(viewB.dimensions.caution.polarity, 'negative');
-  assert.equal(viewB.dimensions.warmth.polarity, 'neutral');
+  // No personal evidence is different from an explicit neutral judgment.
+  for (const untouched of [viewA.dimensions.caution, viewB.dimensions.warmth]) {
+    assert.equal(untouched.count, 0);
+    assert.equal(untouched.polarity, null);
+    assert.equal(untouched.neutralWeight, 0);
+  }
   assert.doesNotMatch(JSON.stringify(viewA), /拘谨/);
   assert.doesNotMatch(JSON.stringify(viewB), /愉快/);
 

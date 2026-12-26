@@ -235,8 +235,9 @@ test('R12-09 E2E: openTown(ema-tools/5) 空闲自主回合 -> personalDrivers + 
       // 验证 buildStimuliText 将时段（傍晚）+ 活跃 wish 注入，唤醒了昨天傍晚关于海景露台的记忆
       assert.ok(snap.memoryCues.relevantMemories.some(m => (m.what ?? JSON.stringify(m.description ?? '')).includes('海景露台')));
 
-      // 验证自主生活指引与工具引导语并存
-      assert.ok(req.systemPrompt.includes('当你自主生活或安排日程（changePlan / rememberIntent）时，请优先结合自己的性格与喜好（personaCognitions）、活跃念头（activeWishes）、未履约约定与物理路线做真实选择'));
+      // R17-06 保留状态和工具上界，不预选日程或愿望的优先级。
+      assert.doesNotMatch(req.systemPrompt,/请优先结合/);
+      assert.match(req.systemPrompt,/rememberIntent 登记的意愿、changePlan 排入的日程和实际完成是不同状态。受理不等于完成/);
       assert.match(req.systemPrompt, /本轮最多调用 12 次工具，按需逐一调用。/);
 
       // 先尝试一个非法/非相邻目标的 changePlan -> 必须被 planning.mjs 拒绝，不可被记忆文本绕过

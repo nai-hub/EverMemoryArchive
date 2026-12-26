@@ -530,7 +530,9 @@ test('15-M1: townIdentity, townRoom, and openCore wire ema-tools/8 validV8, base
   assert.ok(insTool.parameters.properties.pageRef);
   assert.match(putTool.description, /destinationRef/);
   assert.ok(v8Req0.systemPrompt.includes('连续往同一容器/地点 put 物品时，勿同轮并发多次 put，应逐一使用回执中刷新后的 destinationRef。'));
-  assert.ok(v8Req0.systemPrompt.includes('若想对话的同伴此刻就站在你当前所在房间（scene.actors 中可见），请直接用 say 当面对话，不要再去公开聊天室发重复消息。'));
+  assert.match(v8Req0.systemPrompt, /say 是现场发言.*targetRef 指向当前可见同伴.*现场听众与聊天室成员不同.*不代表对方听清或回应/);
+  assert.match(v8Req0.systemPrompt, /sendChat 可向获准会话发送消息/);
+  assert.doesNotMatch(v8Req0.systemPrompt, /请直接用 say|不要再去公开聊天室/);
 
   const staticPrefix0 = v8Req0.systemPrompt.slice(0, v8Req0.systemPrompt.lastIndexOf('\n'));
   const staticPrefix1 = v8Req1.systemPrompt.slice(0, v8Req1.systemPrompt.lastIndexOf('\n'));
