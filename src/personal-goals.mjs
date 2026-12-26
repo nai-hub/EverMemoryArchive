@@ -1,4 +1,4 @@
-import {portableTurn} from './soul-provenance.mjs';
+import {planInput,portableTurn} from './soul-provenance.mjs';
 import {createHmac,randomUUID} from 'node:crypto';
 import {digest,id} from './runtime.mjs';
 import {soulMemoryPolicy} from './cognition.mjs';
@@ -206,8 +206,11 @@ function buildGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunitie
   }
   function goalHistory(c) {
     if (personal) return personal.list(c,'goal',{purpose:'context',limit:32}).filter(r=>r.pastWorld).slice(0,16)
-      .map(({body})=>({category:body.category,text:body.text,pastWorld:true,revision:body.revision,statusAtDeparture:body.status,
-        ...(body.action && {action:body.action})}));
+      .map(r=>{
+        const {body}=r;
+        return planInput({category:body.category,text:body.text,pastWorld:true,revision:body.revision,
+          ...(body.detached?{status:body.status}:{statusAtDeparture:body.status}),...(body.action && {action:body.action})},r);
+      });
     if (!soulFor || c.worldInstanceId!==worldInstanceId || !isResident(db,c.personaId) || c.sessionId || c.route || c.bindingVersion ||
         c.isPublicRoom || ['public','group'].includes(c.scope) || c.room==='public' ||
         (c.subjectId && c.subjectId!==c.personaId)) return [];
@@ -293,7 +296,7 @@ function buildGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunitie
     const earlier=memory.soulRelations?.(c).filter(r=>r.clarifiedByVersion==null) ?? [];
     return {habits,sources,...(history.length && {goalHistory:history}),
       relations:[...(personal?[]:relations(c)),...earlier].slice(0,8).map(r=>({dimension:r.dimension,polarity:r.polarity,
-      text:r.interpretation,uncertain:!!r.uncertain,...(r.pastWorld && {pastWorld:true}),...(r.uncertain && r.priorRef && {priorRef:r.priorRef})})),
+      text:r.interpretation,uncertain:!!r.uncertain,...(r.cognitionRef && {cognitionRef:r.cognitionRef}),...(r.pastWorld && {pastWorld:true}),...(r.uncertain && r.priorRef && {priorRef:r.priorRef})})),
       commitments:list(c).map(r=>({action:JSON.parse(r.goal).action,text:r.description,deadline:r.deadline,revision:r.revision,
         status:r.evidenceId?'fulfilled':r.withdrawn?'withdrawn':pending(r)?'open':'expired',
         ...(pending(r) && {commitmentRef:reference(c,r)})}))};
@@ -315,7 +318,8 @@ function buildGoals({db,worldInstanceId,clock,person,scopeOf,memory,opportunitie
       if (!interaction) return null;
       const prior=a.priorRef && relations(c).find(r=>r.priorRef===a.priorRef && r.uncertain &&
         r.targetSubjectId===interaction.peerId && r.seq<interaction.seq && r.dimension===a.dimension);
-      if (a.priorRef && !prior) return null;
+      if (a.priorRef && (!prior || personal && !memory.soulRelations(c).some(r=>r.priorRef===a.priorRef &&
+          r.uncertain && !r.clarifiedByVersion))) return null;
       return {personal:true,interaction,prior};
     }
     if (interaction?.source==='activity.ended') return null; // Participation cannot authorize a commitment.

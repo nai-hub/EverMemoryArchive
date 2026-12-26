@@ -350,6 +350,7 @@ export function openCore(options) {
     // A cached personal receipt can cease to be visible during this lease.
     // Store only the authority token, never a second copy of the result.
     const receiptAuthority=shared.personal && new Map();
+    const protectedCalls=new Set(['remember','recall','viewPlan','rememberIntent']);
     const memoryFence=id=>shared.personal.fence?.(id) ?? shared.personal.version(id).authority;
     const getCall = (c,k) => db.prepare('SELECT * FROM native_calls WHERE turnId=? AND callId=?').get(c.turnId,k);
     const getWorldAgentCall = (c,k) => db.prepare('SELECT * FROM world_agent_calls WHERE turnId=? AND callId=?').get(c.turnId,k);
@@ -411,7 +412,7 @@ export function openCore(options) {
         if (!result?.receiptId) return denied('NEEDS_ATTENTION');
         // A second worker may already have reconciled this exact receipt.
         if (row.state==='returned' && row.receiptId===result.receiptId) {
-          if (shared.personal && ['remember','recall'].includes(callName) &&
+          if (shared.personal && protectedCalls.has(callName) &&
               receiptAuthority.get(result.receiptId)!==memoryFence(c.personaId)) return denied('FORBIDDEN');
           return result.visible;
         }
@@ -421,10 +422,11 @@ export function openCore(options) {
           throw Error('INCOMPLETE_NATIVE_CALL');
         }
         if (!agent && inputs) {
+          if (callName==='viewPlan') memory.adoptPlan(c,result.visible);
           if (callName==='notebook') memory.notebookInputs(c,result.visible);
           inputs.returned({...c,callId},callName,result.visible);
           memory.restrictTurn({...c,callId});
-          if (shared.personal && ['remember','recall'].includes(callName)) {
+          if (shared.personal && protectedCalls.has(callName)) {
             if (receiptAuthority.size>=512) receiptAuthority.delete(receiptAuthority.keys().next().value);
             receiptAuthority.set(result.receiptId,memoryFence(c.personaId));
           }

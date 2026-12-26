@@ -1,3 +1,4 @@
+import {planInput} from './soul-provenance.mjs';
 import {planSchedule} from './plan-schedule.mjs';
 import {planRoutes} from './plan-routes.mjs';
 import {jointBusy,jointWindows} from './social.mjs';
@@ -7,7 +8,7 @@ import {createHmac,randomUUID as uid} from 'node:crypto';
 
 // Plan entries are authority, not a projection of intent text. Only a current
 // adjacent destination grants deterministic movement. Other goals are reminders.
-export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf,rootAvailable}) {
+export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf,rootAvailable,personal}) {
   const intentions=personalIntentions(db);
   intentions.migrate();
   db.exec(`CREATE TABLE IF NOT EXISTS plan_authority(receiptId TEXT PRIMARY KEY,binding TEXT NOT NULL);
@@ -50,10 +51,12 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       .filter(i=>{
         if (i.expiresAt!=null && i.expiresAt<=nowTick) return false;
         const origin=JSON.parse(i.origin);
+        if (personal && origin.runtimeGeneration!==c.runtimeGeneration) return false;
         if (i.scope==='personal') {
           // Explicit opt-in extends the original scope to solitary life only.
           // A subsequent edit during solitude must not publish it in a new room.
           if (!scopeOf?.(origin.turnId) || origin.personaId!==c.personaId || origin.permissionVersion!==c.permissionVersion) return false;
+          if (personal && !(i.source=personal.localIntent(i))) return false;
           if (!c.sessionId) return true;
           const source=i.sourceEventId && scopeOf(i.sourceEventId);
           return i.scopeSessionId===c.sessionId && source?.sessionId===c.sessionId && source.bindingVersion===(c.bindingVersion??null);
@@ -65,13 +68,29 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
   const retained=c=>scopedIntentions(c,[1,2]);
   const planRef=c=>ref(c,'plan',c.personaId,calendar(c)?.revision??0);
   const intentRef=(c,i)=>ref(c,'intent',i.intentId,i.revision);
+  // This new, lease-bound handle permits only a state choice. It is not a
+  // goalRef: no location, reminder, old clock or execution grant travels.
+  const choiceRef=(c,r)=>ref(c,'personal-choice',r.memoryId,r.revision);
+  function continuing(c) {
+    if (!personal || !c.lifeV3 || c.sessionId || c.bindingVersion || c.route || c.isPublicRoom ||
+        c.room==='public' || ['public','group'].includes(c.scope) || c.subjectId && c.subjectId!==c.personaId) return [];
+    return personal.list(c,'goal',{purpose:'context',continuing:true,limit:16});
+  }
   const itemRef=(c,i)=>ref(c,'appointment',i.itemId,i.revision);
   const routes=planRoutes({db,scopeOf,routeRef:(c,key)=>ref(c,'route',key,1)});
   function entries(c) {
     return rows(`SELECT a.* FROM appointments a JOIN calendars p USING(planId) JOIN turns t ON t.turnId=a.turnId JOIN wake_scope w USING(wakeId)
       WHERE p.personaId=? AND a.permissionVersion=? AND w.sessionId IS ? AND w.bindingVersion IS ?
       AND a.runtimeGeneration=? AND a.state='scheduled' AND endAt>? ORDER BY startAt LIMIT 32`,c.personaId,c.permissionVersion,
-      c.sessionId??null,c.bindingVersion??null,c.runtimeGeneration,clock()).filter(a=>sameSession(c,a.turnId) && authorized({...a,personaId:c.personaId}));
+      c.sessionId??null,c.bindingVersion??null,c.runtimeGeneration,clock()).filter(a=>sameSession(c,a.turnId) && authorized({...a,personaId:c.personaId}))
+      .filter(a=>{
+        const goal=JSON.parse(a.goal);
+        if (!personal || goal.kind!=='reminder') return true;
+        const i=get('SELECT * FROM intentions WHERE intentId=? AND revision=? AND active=1',goal.intentId,goal.revision);
+        if (!i || i.personaId!==c.personaId) return false;
+        if (i.scope==='personal') return !!(a.source=personal.localIntent(i));
+        return true;
+      });
   }
   function anonymousBusy(c,w) {
     if (c.lifeV2!==true) return [];
@@ -105,14 +124,17 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
         if (i.expiresAt!=null) row.expiresAt=i.expiresAt;
         if (i.targetKind) row.target={kind:i.targetKind,id:i.targetId,label:i.targetLabel};
       }
-      return row;
+      return planInput(row,i.source);
     });
+    for (const r of continuing(c)) intents.push(planInput({intentRef:choiceRef(c,r),text:r.body.text,
+      state:r.body.status==='open'?'active':'suspended',scope:'personal',revision:r.body.revision,
+      stateOnly:true,operations:[r.body.status==='open'?'suspend':'resume','withdraw']},r));
     const result={status:'plan',observedAt:nowTick,planRef:planRef(c),intentions:intents,
       items:entries(c).filter(i=>!w || (i.startAt<w.endAt && i.endAt>w.startAt)).map(i=>{
         const goal=JSON.parse(i.goal),completed=c.lifeV2===true && goal.kind==='route'?routes.completed(i.itemId):0;
-        return {itemRef:itemRef(c,i),goal:goal.label,timeWindow:{startAt:i.startAt,endAt:i.endAt,timeZone:'UTC'},state:i.state,
+        return planInput({itemRef:itemRef(c,i),goal:goal.label,timeWindow:{startAt:i.startAt,endAt:i.endAt,timeZone:'UTC'},state:i.state,
           ...(goal.commitmentId && permits && !permits({...i,...c},i.startAt) && {commitmentInvalid:true}),
-          ...(goal.kind==='route' && c.lifeV2===true && {progress:{completedLegs:completed,totalLegs:Array.isArray(goal.legs)?goal.legs.length:2}})};
+          ...(goal.kind==='route' && c.lifeV2===true && {progress:{completedLegs:completed,totalLegs:Array.isArray(goal.legs)?goal.legs.length:2}})},i.source);
       })};
     if (c.lifeV2===true) Object.assign(result,{routes:routes.view(c,s),busy:anonymousBusy(c,w)});
     return result;
@@ -173,7 +195,11 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
         return {...(resolvedTarget && {target:resolvedTarget})};
       }
       const intention=retained(c).find(i=>intentRef(c,i)===a.intentRef);
-      if (!intention) return null;
+      if (!intention) {
+        const prior=continuing(c).find(r=>choiceRef(c,r)===a.intentRef);
+        if (!prior || !['withdraw',prior.body.status==='open'?'suspend':'resume'].includes(a.operation)) return null;
+        return {prior};
+      }
       if (a.operation==='suspend' && intention.active!==1 || a.operation==='resume' && intention.active!==2) return null;
       if (a.operation==='revise') {
         if (a.scope==='session' && intention.scopeSessionId!==(c.sessionId??'')) return null;
@@ -234,7 +260,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
   }
   function intentReady(intentId,revision,at=clock()) {
     const row=get('SELECT * FROM intentions WHERE intentId=? AND active=1 AND revision=?',intentId,revision);
-    if (!row) return false;
+    if (!row || personal && row.scope==='personal' && !personal.localIntent(row)) return false;
     if (row.expiresAt!=null && row.expiresAt<=at) return false;
     if (row.reconsiderAt!=null && row.reconsiderAt>at) return false;
     return true;
@@ -243,6 +269,14 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     const a=call.args;
     if (call.name==='viewPlan') return {visible:view(c,a.timeWindow,target.scene)};
     if (call.name==='rememberIntent') {
+      if (target.prior) {
+        const {prior}=target,operation=a.operation;
+        const result=intentions.choose(c,prior,operation,receiptId);
+        // The personal revision is global; I08 streams are world-local.
+        return emit(c,receiptId,'intent.changed',{status:'committed',operation,...(operation!=='withdraw' && {
+          scope:'personal',state:operation==='suspend'?'suspended':'active',stateOnly:true,intentRef:choiceRef(c,result)})},
+          digest(['personal-choice',result.memoryId,result.revision]),1);
+      }
       const intentId=target.intentId??uid();
       const revision=(target.revision??0)+1;
       const keep=a.operation!=='withdraw';
@@ -367,7 +401,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       const receipt=uid();
       let eventId=null;
       if (p?.enabled && p.permissionVersion===a.permissionVersion && p.runtimeGeneration===a.runtimeGeneration)
-        [eventId]=emit(a,receipt,'plan.changed',{status,goal:goal.label},itemId,revision+1).eventIds;
+        [eventId]=emit(a,receipt,'plan.changed',{status,goal:goal.kind==='reminder' && status!=='due'?'提醒':goal.label},itemId,revision+1).eventIds;
       run('INSERT INTO plan_receipts VALUES(?,?,?,?,?,?)',receipt,itemId,revision,a.receiptId,status,eventId);
       if (now()>=a.untilMs) throw Error('EXPIRED_LEASE');
       return status;
@@ -388,7 +422,8 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     if (!r) return null;
     const goal=JSON.parse(r.goal);
     if (!intentReady(goal.intentId,goal.revision)) return null;
-    const intent=active({...source,personaId,permissionVersion:person(personaId)?.permissionVersion})
+    const actor=person(personaId);
+    const intent=active({...source,personaId,permissionVersion:actor?.permissionVersion,runtimeGeneration:actor?.runtimeGeneration})
       .find(i=>i.intentId===goal.intentId && i.revision===goal.revision);
     return intent && {intentReceipt:intent.receiptId,dueReceipt:r.dueReceipt};
   }

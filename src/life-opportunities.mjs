@@ -33,8 +33,8 @@ export function personalWakeHour(db,personaId,tick) {
 
 // Only retime the existing idle slot. No new signal, plan, or derived
 // task. A scheduled reminder is exclusively owned by its original root.
-export function wakePoint(db,personaId,tick) {
-  return db.prepare(`SELECT i.reconsiderAt FROM intentions i JOIN people p USING(personaId,permissionVersion)
+export function wakePoint(db,personaId,tick,personal) {
+  return db.prepare(`SELECT i.* FROM intentions i JOIN people p USING(personaId,permissionVersion)
     JOIN intent_scope USING(intentId) JOIN world_calls w ON w.receipt_id=i.receiptId
     JOIN native_calls n ON n.turnId=json_extract(w.origin,'$.turnId') AND n.receiptId=i.receiptId
     JOIN turns t ON t.turnId=n.turnId AND t.personaId=i.personaId
@@ -48,7 +48,7 @@ export function wakePoint(db,personaId,tick) {
           AND a.action='sleep' AND a.status='completed' AND a.stage='awake' ORDER BY a.rowid DESC LIMIT 1)
       AND NOT EXISTS(SELECT 1 FROM calendars c JOIN appointments a USING(planId) WHERE c.personaId=i.personaId
         AND json_extract(a.goal,'$.intentId')=i.intentId AND json_extract(a.goal,'$.revision')=i.revision)
-    ORDER BY i.reconsiderAt LIMIT 1`).get(personaId,tick)?.reconsiderAt;
+    ORDER BY i.reconsiderAt LIMIT 32`).all(personaId,tick).find(i=>!personal || personal.localIntent(i))?.reconsiderAt;
 }
 
 // G13 / I02. This module only projects already confirmed I08 facts into

@@ -222,6 +222,26 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       return {memoryId:id,revision};
     }
     const sleep=!migrating && x.author==='sleep';
+    // A state-only choice supersedes the projection, not the other choices
+    // that were informed by it. An actual revocation still traverses parents.
+    const narrow=x.narrowOnly===true;
+    if (narrow) {
+      const previous=old && one(`SELECT r.body,g.* FROM memory_entries e ${joined}
+        WHERE e.soulId=? AND e.memoryId=? AND e.status='active'`,s,id);
+      check(previous?.independent && active && admin && !x.independent && !x.sources?.length &&
+        ['goal','cognition'].includes(category) && previous.session===x.session && previous.scopeWorld===x.scopeWorld &&
+        previous.permissionVersion===pv && digest(JSON.parse(previous.body))===digest(body),'CONFLICT');
+    }
+    const choice=x.goalChoice===true;
+    if (choice) {
+      check(old && active && category==='goal' && !x.sources?.length && x.independent && !x.session,'CONFLICT');
+      const before=JSON.parse(one('SELECT body FROM memory_revisions WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision).body);
+      const {operation,receiptId}=body.choice;
+      const status=operation==='withdraw'?'withdrawn':operation==='suspend'?'suspended':'open';
+      check(before?.category==='intention' && ['open','suspended'].includes(before.status) && receiptId &&
+        ['withdraw',before.status==='open'?'suspend':'resume'].includes(operation) &&
+        digest(body)===digest({...before,status,revision:before.revision+1,choice:body.choice,...(body.detached && {detached:true})}),'CONFLICT');
+    }
     const sources=(x.sources??[]).map(v=>{
       if (typeof v==='string') return idOf(s,origin,'history',v);
       const key=idOf(s,v.origin??origin,v.category,v.sourceId);
@@ -260,10 +280,10 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         body.formedTick=Object.hasOwn(before,'formedTick')?before.formedTick:old.tick;
         body.revised=true;
       }
-      if (sleep) {
+      if (sleep || choice || narrow) {
         // A refinement is not revocation. Keep the previous grants and
         // source graph, but never leave a superseded body in an index.
-        check(active && ['summary','cognition'].includes(category),'CONFLICT');
+        check(choice || narrow || active && ['summary','cognition'].includes(category),'CONFLICT');
         invalidate(s,id);
         run("UPDATE memory_revisions SET status='superseded',body=NULL WHERE soulId=? AND memoryId=? AND revision=?",s,id,old.revision);
       } else revoke(s,id,active?'superseded':status);
@@ -375,6 +395,20 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         (!c.permissionVersion || c.permissionVersion===p.permissionVersion) &&
         (!c.runtimeGeneration || c.runtimeGeneration===p.runtimeGeneration),'FORBIDDEN');
       return p;
+    }
+    // A local opt-in also covers solitude. Return provenance, never the
+    // original session or its content. The town row alone is not authority.
+    function localIntent(i) {
+      const p=identity(i),s=p.soulId;
+      const row=one(`SELECT e.memoryId,e.origin,e.category,e.sourceId,e.revision,g.independent,g.session
+        FROM memory_entries e ${joined} WHERE e.soulId=? AND e.memoryId=? AND e.generation=? AND e.status='active'
+        AND g.self=1 AND g.scopeWorld=? AND g.permissionVersion=? AND json_extract(r.body,'$.category')='intention'
+        AND json_extract(r.body,'$.revision')=? AND json_extract(r.body,'$.status')=?
+        AND json_extract(r.body,'$.detached') IS NOT 1`,s,idOf(s,world,'goal',i.intentId),p.generation,
+        world,p.permissionVersion,i.revision,i.active===2?'suspended':'open');
+      if (!row) return;
+      const {session,...source}=row;
+      return {...source,independent:!!row.independent && !session};
     }
     function compatible(c,ids) {
       if (ids.length<2) return true;
@@ -775,6 +809,17 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       if (scope==='personal' || purpose==='sleep') filter+=" AND g.session=''";
       if (scope==='session') filter+=" AND g.session<>''";
       if (ids) {filter+=' AND e.memoryId IN (SELECT value FROM json_each(?))';args.push(JSON.stringify(ids));}
+      if (category==='goal' && options.localGoal) {
+        filter+=' AND e.memoryId=?';args.push(idOf(s,world,category,options.localGoal));
+      }
+      // A previous stay (even here) is not a local plan. Restrict before
+      // paging so commitments and closed intentions cannot crowd out edits.
+      if (category==='goal' && options.continuing) {
+        filter+=` AND g.independent=1 AND g.session='' AND json_extract(r.body,'$.category')='intention'
+          AND json_extract(r.body,'$.status') IN ('open','suspended') AND json_extract(r.body,'$.expiresAt') IS NULL
+          AND (e.origin<>? OR e.generation<>? OR json_extract(r.body,'$.detached')=1)`;
+        args.push(world,p.generation);
+      }
       if (day!==undefined) {filter+=' AND e.tick>=? AND e.tick<?';args.push(day,day+86400);}
       if (typeof consolidated==='boolean') filter+=` AND coalesce(json_extract(patch,'$.consolidatedAt'),
         json_extract(r.body,'$.consolidatedAt')) IS ${consolidated?'NOT':''} NULL`;
@@ -899,7 +944,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         WHERE e.soulId=? AND e.memoryId=? AND e.revision=? AND g.owner=1 AND e.status='active'`,p.soulId,target.memoryId,target.revision);
       check(r,'STALE_VERSION');return {...r,body:JSON.parse(r.body),expectedRevision:r.revision};
     }
-    return {bind,transaction,resume,sync,policyChanged,preflight,validPage,compatible,fence,retireChannel,freeze,delivery,acknowledged,put,reinforce,sleepReceipt,list,ownCognitions,searchReady,citationIds,version,page,editTarget,rename,
+    return {bind,transaction,resume,sync,localIntent,policyChanged,preflight,validPage,compatible,fence,retireChannel,freeze,delivery,acknowledged,put,reinforce,sleepReceipt,list,ownCognitions,searchReady,citationIds,version,page,editTarget,rename,
       ready:()=>{try {verifyLog();return !one("SELECT 1 FROM memory_changes WHERE status='BLOCKED' LIMIT 1");}catch{return false;}},
       tick:()=>tick(),proof:s=>({watermark:head(s).watermark,epoch:head(s).epoch})};
   }

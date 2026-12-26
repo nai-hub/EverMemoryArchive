@@ -89,6 +89,19 @@ const physical=new Set(['observe','inspect','move','take','put','use','open','cl
 // A deduplication or forget receipt can disclose the old local value.
 const asserted = r=>r?.status==='remembered' || (r?.status==='revised' && !r.targetHint);
 
+// The projection and its pages retain object identity up to the input
+// boundary. No internal id or authority is serialized into the prompt.
+const planInputs=new WeakMap();
+export function planInput(item,source) {
+  if (source) planInputs.set(item,source);
+  return item;
+}
+export function planSources(plan) {
+  return ['intentions','items','goalHistory','commitments','relations'].flatMap(key=>
+    (plan?.[key]??[]).map(item=>planInputs.get(item)).filter(Boolean));
+}
+const unproven=items=>items?.some(item=>!planInputs.get(item)?.independent);
+
 // Keep only structured references to inputs actually admitted to this turn.
 export function turnSources(db,turnId,rows=[]) {
   if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
@@ -121,7 +134,7 @@ export function soulProvenance(db) {
       : channel.inFocusWindow || !Array.isArray(view.chatInbox) ||
         view.chatInbox.some(row=>row.inFocusWindow || row.recentMessages?.length) ? 'focus'
       : !view.scene || includesNotes(view.scene) || includesNotes(view.sceneChanges) || includesNotes(view.life) ? 'scene'
-      : !view.plan || view.plan.intentions?.length || view.plan.commitments?.length || view.plan.goalHistory?.length ||
+      : !view.plan || unproven(view.plan.intentions) || view.plan.commitments?.length || unproven(view.plan.goalHistory) ||
         view.plan.relations?.length || view.plan.items?.length || view.plan.sources?.some(r=>
           r.source==='currentLetter' || r.description?.text) ? 'plan'
       : restrictedMemory || !view.memoryCues || view.memories?.length ? 'memory' : null;

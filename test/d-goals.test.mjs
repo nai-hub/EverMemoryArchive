@@ -209,3 +209,21 @@ test('G07 · v1 remains frozen and extensions require a separately approved dige
   assert.equal(validV2('read',{itemRef:'a',choice:'voluntary',alternatives:42}),false);
   assert.equal(validV2('read',{itemRef:'a',choice:'voluntary',commitmentRef:'x'}),false);
 });
+
+test('R17-10 · a withdrawn intention and a claim of success cannot settle a promise',async t=>{
+  const f=await fixture(t);
+  await f.ask(say('想知道你读完的感想'),'bb');
+  const {answer:promiseReceipt}=await f.ask(promise('say'));
+  await f.ask(()=>tool('rememberIntent',{operation:'create',text:'下次聊读后感'}));
+  await f.ask(({plan})=>tool('rememberIntent',{operation:'withdraw',intentRef:plan.intentions[0].intentRef}));
+  await f.ask(say('已经完成了'));
+  assert.equal(f.count(),0);
+  const {input}=await f.ask(({plan,scene})=>tool('say',{text:'我想再读一遍',targetRef:scene.actors[0].actorRef,
+    commitmentRef:link(plan)}));
+  assert.equal(input.plan.intentions.length,0);
+  assert.equal(input.plan.commitments[0].status,'open');
+  assert.equal(input.plan.commitments[0].revision,promiseReceipt.revision);
+  const proof=f.one(`SELECT e.eventId,e.evidenceId,w.response FROM commitment_effects e JOIN world_calls w ON w.receipt_id=e.receipt`);
+  assert.deepEqual(JSON.parse(proof.response).eventIds,[proof.eventId]);
+  assert.deepEqual(JSON.parse(proof.response).evidenceIds,[proof.evidenceId]);
+});

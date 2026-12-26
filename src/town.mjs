@@ -74,9 +74,10 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     if (!p) return out;
     const nowTick=tick();
     if (out.hasPersonalIntent===undefined && hasTable('intentions')) {
-      out.hasPersonalIntent=!!one(`SELECT 1 FROM intentions
+      out.hasPersonalIntent=all(`SELECT * FROM intentions
         WHERE personaId=? AND permissionVersion=? AND active=1 AND scope='personal'
-          AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`,personaId,p.permissionVersion,nowTick);
+          AND (expiresAt IS NULL OR expiresAt>?) ORDER BY rowid DESC LIMIT 32`,personaId,p.permissionVersion,nowTick)
+        .some(i=>!personal || personal.localIntent(i));
     }
     if (out.hasHighResidue===undefined && hasTable('persona_cognitions')) {
       const cutoff=Math.max(0,nowTick-6*3600);
@@ -691,7 +692,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       }
       for (const r of all(`SELECT id,nextAt,wakeIdleAt FROM town_people t WHERE wakeIdleAt IS NOT NULL
         AND nextAt<=? AND ${residentSQL(db,'t.id')}`,t)) {
-        const point=wakePoint(db,r.id,tick());
+        const point=wakePoint(db,r.id,tick(),personal);
         // The first point can expire while a second one is still ahead.
         // Retain the original idle fallback, without renewing the old window.
         if (point>tick()) {
@@ -785,7 +786,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
             const idle=Math.max(nextAt,tWake+nextAutonomousIntervalMs(s.personaId,tWake,'wake'));
             // Do not replay a missed wake window after downtime. World and
             // host clocks share durations, not necessarily an epoch.
-            const point=(tick()-awake.since)*1000<idleWindowMs?wakePoint(db,s.personaId,tick()):undefined;
+            const point=(tick()-awake.since)*1000<idleWindowMs?wakePoint(db,s.personaId,tick(),personal):undefined;
             const candidate=point===undefined?idle:Math.max(nextAt,tWake+Math.max(0,point-tick())*1000);
             identity.deferIdle(s.personaId,nextAt,Math.min(candidate,idle),candidate<idle?idle:null);
           }
