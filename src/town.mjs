@@ -207,7 +207,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
         return {sharing:tp?.sharing===1,lastMomentAt:lastMoment?.lastAt??null,hasRecentHighlight};
       };
       core=openCore({soulAccess:universe?.soulAccess,appGate:universe?.gate,store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,onCognitionChanged:()=>bumpVersion(),selectModel:c=>models.select(c),
-        conversation,personalInChat:true,notesLookup,momentContext,chatInbox:c=>room.inboxSnapshot(c),
+        rootIntact:root=>room.rootIntact(root),conversation,personalInChat:true,notesLookup,momentContext,chatInbox:c=>room.inboxSnapshot(c),
         onActivityCommitted:(c,name,visible)=>{
           if (['move','sleep','startJoint'].includes(name) && visible?.status!=='rejected') room.clearFocus(c.personaId);
         },

@@ -259,7 +259,7 @@ export function openCore(options) {
     const live = isPenguinPolicy(policy);
     const cleanup=cleanupLedger(db);
     const authority = options.authority && (c => options.authority(c)===true);
-    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,choicePort:()=>choices,policyChanged:options.soulAccess?.personal?.policyChanged,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
+    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,rootIntact:options.rootIntact,choicePort:()=>choices,policyChanged:options.soulAccess?.personal?.policyChanged,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
     db.exec(`CREATE TABLE IF NOT EXISTS world_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),tick INTEGER NOT NULL);
       INSERT OR IGNORE INTO world_clock VALUES(1,0);
       CREATE TABLE IF NOT EXISTS world_agent_turns(
@@ -1902,7 +1902,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
       });
       if (!res.ok) {
         stop = ['unknown','storage','meter-violation'].includes(res.reason) ? 'NEEDS_ATTENTION'
-          : res.reason === 'incomplete' ? 'failed'
+          : ['incomplete','stale'].includes(res.reason) ? 'failed'
           : ['disabled','invalid'].includes(res.reason) ? 'CAPABILITY_UNAVAILABLE' : 'BUDGET_DENIED';
         return {status:'fatal',errorCode:'denied'};
       }

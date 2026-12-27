@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-26",
+  "updatedAt": "2026-12-27",
   "canonicalPlan": "docs/design/设计哲学与架构原则.md",
   "entries": [
     {
       "path": "docs/design/设计哲学与架构原则.md",
       "status": "canonical",
       "owner": "ema_leader",
-      "purpose": "正式版唯一产品设计与架构基准，1.7 明确最小干预、独立灵魂、本人有效认知默认可用、记忆整合、长期回想及信息与执行边界"
+      "purpose": "正式版唯一产品设计与架构基准，1.8 以角色自主为最高原则，明确具身能力、人格、连续记忆、居住环境、表达与执行边界"
     },
     {
       "path": "docs/design/文档体系的成套性原则.md",
@@ -487,13 +487,13 @@
       "path": "docs/stages/rebuild/17-角色真人感与自主生活开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段角色真人感与自主生活，承接 HF-18～22，六个里程碑、R17-01～21（含长期回想规模对照）与交付边界"
+      "purpose": "第十七阶段角色真人感与自主生活，承接 HF-18～22，七个里程碑、R17-01～22（含长期回想规模对照和 M7 自主表达与意愿修复）与交付边界"
     },
     {
       "path": "docs/stages/rebuild/17-角色真人感与自主生活开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段实施与验证：个人记忆去权限化与认知连续性、睡眠整合、全历史检索与回想去重、关系与体验、归来视角与醒后节律、长期目标、穿越选择、私聊回顾与安全交接"
+      "purpose": "第十七阶段实施与验证：个人记忆去权限化与认知连续性、睡眠整合、全历史检索与回想去重、关系与体验、归来视角与醒后节律、长期目标、穿越选择、私聊回顾与安全交接；M7 四批：同轮表达、意愿、来源依赖及系统代选复查"
     },
     {
       "path": "docs/stages/rebuild/18-Bilibili接口修复与开源Mod生态开发计划.md",

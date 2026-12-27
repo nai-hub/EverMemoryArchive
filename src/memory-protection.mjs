@@ -24,7 +24,7 @@ export function migrationGenesis(folder,databaseId,watermark) {
   if (!hold) return;
   const online=hold.onlineMemory,input=online?online.input:hold.input;
   const stopped=online?online.stopped:hold.first;
-  check(hold.phase==='hold' && hold.from==='0.6.13' && ['0.6.14','0.6.15','0.6.16'].includes(hold.to) && hex(input) &&
+  check(hold.phase==='hold' && hold.from==='0.6.13' && ['0.6.14','0.6.15','0.6.16','0.6.17'].includes(hold.to) && hex(input) &&
     (watermark===undefined || input===watermark) && (online?hex(online.approval) && !hold.memoryVersion:hold.memoryVersion===2) &&
     stopped?.status==='verified' && hex(stopped.sha256) && stopped.worlds===hold.first.worlds &&
     typeof stopped.name==='string' && stopped.name.endsWith('.universe.ema'));

@@ -43,7 +43,7 @@ function fixture(t) {
     audience:()=>({externalConversationRef:'dm',scope:'private',audienceRef:'pair'})};
   const build=()=>townChannels({...shared,adapters:{qq},incoming:s=>incoming(actors.signal(s)),grant:()=>true});
   const channels=build();
-  const room=townRoom({...shared,clock,core:{incoming,signal:actors.signal},turns:turnControl(db),identity,channels,
+  const room=townRoom({...shared,clock,core:{signal:actors.signal,consume:actors.consume,confirm:actors.confirm},turns:turnControl(db),identity,channels,
     available:()=>true,growth:()=>null});
   const message=(roomId,mention)=>tx(()=>room.message({room:roomId,mention,text:'fixture',requestId:randomUUID()}));
   const tool=(c,name,args)=>tx(()=>room.port.execute(c,{name,args,callId:randomUUID()}).visible);

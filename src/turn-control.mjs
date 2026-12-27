@@ -13,10 +13,12 @@ export function turnControl(db,cleanup=cleanupLedger(db)) {
     personaId TEXT PRIMARY KEY, lastTurn INTEGER NOT NULL) STRICT;
     CREATE INDEX IF NOT EXISTS turn_expiry ON turns(state,expiresAt)`);
   function writing() { if(!db.isTransaction) throw Error('TRANSACTION_REQUIRED'); }
+  // Only independent inbox sources may replace a provisional wake root.
+  // Descendants already have their parent's root and deadline at consumption.
   function bindSource(turnId,root,deadline) {
     writing();
     if (!Number.isSafeInteger(deadline) || !root || !run(`UPDATE turns SET rootEventId=?,rootDeadline=min(rootDeadline,?),
-        expiresAt=min(expiresAt,?) WHERE turnId=? AND state='queued' AND parentTaskRef IS NULL
+        expiresAt=min(expiresAt,?) WHERE turnId=? AND state='queued' AND depth=0 AND parentTaskRef IS NULL
         AND rootEventId=wakeId AND (SELECT count(*) FROM turns WHERE rootEventId=?)<5`,
       root,deadline,deadline,turnId,root).changes) throw Error('INVALID_ROOT');
   }

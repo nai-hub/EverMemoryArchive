@@ -566,25 +566,54 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
       WHERE t.id=town_inputs.persona AND p.enabled=1 AND t.version=town_inputs.generation
       AND p.permissionVersion=town_inputs.permissionVersion AND p.runtimeGeneration=town_inputs.runtimeGeneration)`,[t]);
   }
+  // Only a committed native send can cause another actor's public reminder.
+  // A missing or mismatched receipt must never fall back to a fresh user root.
+  function mentionParent(r) {
+    if (r.room!=='public' || !parseMentions(r).includes(r.persona)) return;
+    const row=one(`SELECT t.turnId,t.rootEventId,d.result,g.task,g.root FROM town_tools d
+      JOIN turns t USING(turnId) JOIN native_calls n USING(turnId,callId)
+      JOIN gate_attempt g ON g.id=n.attemptId
+      WHERE d.receipt=? AND n.receiptId=d.receipt AND n.state='returned' AND t.personaId=?
+        AND g.state='settled' AND g.eligible=1`,r.receipt,r.sender);
+    if (!row || row.task!==digest([row.turnId]) || row.root!==digest([row.rootEventId])) return;
+    let sent;
+    try {sent=JSON.parse(row.result);} catch {return;}
+    if (sent?.status==='sent' && sent.room===r.room && sent.seq===r.seq &&
+        (Array.isArray(sent.mentions)?sent.mentions.includes(r.persona):sent.mention===r.persona)) return row.turnId;
+  }
+  // Pre-M6 role mentions could consume sibling slots without parent links.
+  // Once that happened, neither the remaining fan-out nor the deadline can
+  // be proved. Fence this root only, without repairing history or reading mail.
+  function rootIntact(root) {
+    return !one(`SELECT 1 FROM turns t JOIN town_inputs i USING(turnId) JOIN town_messages m USING(seq)
+      WHERE t.rootEventId=? AND t.parentTaskRef IS NULL AND m.room='public' AND m.sender IS NOT NULL LIMIT 1`,root);
+  }
   function signalOffer(r,t) {
-    const dbId=one('SELECT database_id FROM ema_store').database_id;
-    let root=r.sender?one('SELECT t.rootEventId FROM town_tools d JOIN turns t USING(turnId) WHERE d.receipt=?',r.receipt)?.rootEventId:null;
-    root??=digest(['town-message',dbId,r.seq]);
-    const maxRoot=Math.min(callLimits.rootTasks,5);
-    if (one('SELECT count(*) n FROM turns WHERE rootEventId=?',root).n>=maxRoot) {
-      run("UPDATE town_inputs SET status='ROOT_LIMIT' WHERE seq=? AND persona=? AND status='pending'",r.seq,r.persona);
-      return;
+    const finish=status=>{
+      run("UPDATE town_inputs SET status=? WHERE seq=? AND persona=? AND status='pending'",status,r.seq,r.persona);
+    };
+    let parentTaskRef=null,root;
+    if (r.sender!==null) {
+      parentTaskRef=mentionParent(r);
+      if (!parentTaskRef) return finish('FORBIDDEN');
+    } else {
+      root=digest(['town-message',one('SELECT database_id FROM ema_store').database_id,r.seq]);
+      if (!rootIntact(root) || one('SELECT count(*) n FROM turns WHERE rootEventId=?',root).n>=Math.min(callLimits.rootTasks,5)) return finish('ROOT_LIMIT');
     }
+    // Ordinary offers and cooldown recovery share the same atomic I02 check.
+    // A limited offer is terminal, but does not acknowledge reading the post.
+    const wake=core.signal({personaId:r.persona,sourceId:digest([r.seq,r.persona]),contentRef:`letter:${r.seq}`,
+      route:route(r.room,r.permissionVersion),deadline:r.deadline,parentTaskRef});
+    if (!wake) return finish('FORBIDDEN');
+    const ack=core.consume(wake);
+    if (!core.confirm(ack)) throw Error('UNCONFIRMED_WAKE');
+    if (ack.outcome!=='queued') return finish(ack.outcome);
+    const {turnId}=ack;
+    if (!parentTaskRef) turns.bindSource(turnId,root,r.deadline+510000);
     if (r.room==='public') {
       for (const [key,wait] of [[r.persona,15000],['*',5000]]) run('INSERT OR REPLACE INTO town_rate VALUES(?,?)',key,t+wait);
       if (r.sender) run('INSERT OR REPLACE INTO town_rate VALUES(?,?)',`pair:${r.sender}:${r.persona}`,t+60000);
     }
-    const deadline=r.deadline>t?r.deadline:t+90000;
-    const wake=core.signal({personaId:r.persona,sourceId:digest([r.seq,r.persona]),contentRef:`letter:${r.seq}`,
-      route:route(r.room,r.permissionVersion),deadline});
-    // Do not turn a candidate notification into a memory of having read it.
-    const turnId=core.incoming(wake);
-    turns.bindSource(turnId,root,deadline+510000);
     run("UPDATE town_inputs SET turnId=?,status='queued' WHERE seq=? AND persona=?",turnId,r.seq,r.persona);
     return turnId;
   }
@@ -607,7 +636,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     return signalOffer(r,t);
   }
   function wakePendingMentions(t) {
-    const row=one(`SELECT cs.personaId persona,cs.room,m.seq,m.sender,m.receipt,p.version generation,
+    const row=one(`SELECT cs.personaId persona,cs.room,m.seq,m.sender,m.receipt,m.mention,m.mentions,p.version generation,
         u.permissionVersion,u.runtimeGeneration
       FROM chat_thread_state cs
       JOIN town_messages m ON m.seq=cs.lastMentionSeq AND m.room=cs.room
@@ -627,14 +656,8 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
       ORDER BY cs.room='public',m.seq,cs.personaId LIMIT 1`,t,t,t);
     if (!row || !available(row.persona)) return;
     const deadline=t+90000;
-    const existing=one('SELECT 1 FROM town_inputs WHERE seq=? AND persona=?',row.seq,row.persona);
-    if (existing) {
-      run("UPDATE town_inputs SET generation=?,permissionVersion=?,runtimeGeneration=?,deadline=?,turnId=NULL,seenAt=NULL,status='pending' WHERE seq=? AND persona=?",
-        row.generation,row.permissionVersion,row.runtimeGeneration,deadline,row.seq,row.persona);
-    } else {
-      run('INSERT INTO town_inputs VALUES(?,?,?,?,?,?,NULL,NULL,?)',
-        row.seq,row.persona,row.generation,row.permissionVersion,row.runtimeGeneration,deadline,'pending');
-    }
+    run('INSERT INTO town_inputs VALUES(?,?,?,?,?,?,NULL,NULL,?)',
+      row.seq,row.persona,row.generation,row.permissionVersion,row.runtimeGeneration,deadline,'pending');
     return signalOffer({...row,deadline},t);
   }
   function seen(c) {
@@ -892,19 +915,14 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
       const seq=commitOutgoing(args.room,c.personaId,args.text,mentionList,receiptId,args.replyToSeq,t);
       touchFocus(c.personaId,args.room,c.turnId,t);
       if (shared && mentionList.length) {
-        const parentTurn=one('SELECT rootEventId,depth FROM turns WHERE turnId=?',c.turnId);
-        const dbId=one('SELECT database_id FROM ema_store').database_id;
-        const root=parentTurn?.rootEventId??digest(['town-message',dbId,seq]);
-        const depthOk=!parentTurn || parentTurn.depth<callLimits.rootDepth;
         for (const mid of mentionList) {
           const other=actors.find(x=>x.id===mid);
           if (!other) continue;
-          const underRoot=one('SELECT count(*) n FROM turns WHERE rootEventId=?',root).n<Math.min(callLimits.rootTasks,5);
           const cooldownOk=(one('SELECT nextAt FROM town_rate WHERE persona=?',other.id)?.nextAt??0)<=t &&
             (one("SELECT nextAt FROM town_rate WHERE persona='*'")?.nextAt??0)<=t &&
             (one('SELECT nextAt FROM town_rate WHERE persona=?',`pair:${c.personaId}:${other.id}`)?.nextAt??0)<=t;
           const sleeping=isSleeping(other.id);
-          if (underRoot && depthOk && (cooldownOk || sleeping)) {
+          if (cooldownOk || sleeping) {
             const deadline=sleeping?sleepDeadline(other.id,t):t+90000;
             run('INSERT INTO town_inputs VALUES(?,?,?,?,?,?,NULL,NULL,?)',
               seq,other.id,other.version,other.permissionVersion,other.runtimeGeneration,deadline,available(other.id)?'pending':'CAPABILITY_UNAVAILABLE');
@@ -998,7 +1016,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     requireThat(run('UPDATE town_drafts SET body=? WHERE content=?',cleanBody,content).changes===1,'NOT_AVAILABLE');
     return {content,body:cleanBody};
   }
-  return {expireInputs,message,history,feed,personalExport,source,sourceOk,offer,wakePendingMentions,resolve,finish,seen,grant,
+  return {expireInputs,message,history,feed,personalExport,source,sourceOk,rootIntact,offer,wakePendingMentions,resolve,finish,seen,grant,
     initMember,depart,returnMember,inboxSnapshot,clearFocus,inFocusWindow,isChatV4,threadStates,editExchange,editMoment,growth:(...a)=>resolveArchive().growth(...a),
     port:{freezeAction,privateLetter,definitions,execute,valid,lookup,browse,
       supports:name=>toolHandler(name,'persona')==='conversation' && (Object.hasOwn(tools,name) || Object.hasOwn(chatTools,name))}};

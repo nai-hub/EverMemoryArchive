@@ -45,7 +45,7 @@ export function previewPolicy({projectId,worldInstanceId},current,expected,{enab
 }
 
 // Trusted ingress only. A source is not an authorization to act.
-export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,policyChanged,choicePort,callLimits=penguinCallLimits}) {
+export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,rootIntact=()=>true,policyChanged,choicePort,callLimits=penguinCallLimits}) {
   const limits=resolveCallLimits(callLimits);
   db.exec(`
     CREATE TABLE IF NOT EXISTS people(
@@ -172,7 +172,8 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
         (parentTaskRef !== null && !id(parentTaskRef)) || typeof worldCausal !== 'boolean' ||
         (worldCausal && (route || reminder))) throw Error('INVALID_SIGNAL');
     if (route && (!['channelPluginId','accountRef','externalConversationRef','ownerId','audienceRef','scope','senderRef'].every(k => id(route[k])) ||
-      !Number.isSafeInteger(route.bindingVersion) || route.bindingVersion < 1 || parentTaskRef)) throw Error('INVALID_ROUTE');
+      !Number.isSafeInteger(route.bindingVersion) || route.bindingVersion < 1 ||
+      (parentTaskRef && route.scope!=='public'))) throw Error('INVALID_ROUTE');
     const sourceKey = digest(route ? ['inbox',route.channelPluginId,route.accountRef,route.externalConversationRef,sourceId]
       : ['wake',personaId,sourceId]);
     if (reminder && (!id(reminder.itemId) || !parentTaskRef || route)) throw Error('INVALID_REMINDER');
@@ -187,7 +188,10 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       }
       const parent = parentTaskRef && scopeOf(parentTaskRef);
       if (parentTaskRef && !parent) return null;
-      if (!worldCausal && parent && (parent.sessionId || parent.reminderId)) {
+      // A routed public delivery has its own recipient binding. Its parent is
+      // only causal evidence, never a session, reminder or acting grant.
+      if (route && parent && route.bindingVersion!==p.permissionVersion) return null;
+      if (!worldCausal && !route && parent && (parent.sessionId || parent.reminderId)) {
         // A causal edge may cross actors, a private session grant may not.
         const source=get(`SELECT t.personaId,s.permissionVersion,s.runtimeGeneration FROM turns t
           JOIN stimuli s USING(wakeId) WHERE t.turnId=?`,parentTaskRef);
@@ -198,7 +202,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
           !validReminder?.(reminder.itemId,personaId,parentTaskRef))) return null;
       const sessionId = worldCausal ? null : (route ? sessionKey(route) : parent?.sessionId);
       const bindingVersion = worldCausal ? null : (route?.bindingVersion ?? parent?.bindingVersion ?? null);
-      const reminderId = worldCausal ? null : (reminder?.itemId ?? parent?.reminderId ?? null);
+      const reminderId = worldCausal || route ? null : (reminder?.itemId ?? parent?.reminderId ?? null);
       const wakeId = uid();
       run('INSERT INTO stimuli VALUES(?,?,?,?,?,?,?,?,?,0)',sourceKey,hash,wakeId,personaId,p.permissionVersion,
         p.runtimeGeneration,parentTaskRef,deadline,contentRef);
@@ -235,7 +239,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       let outcome = 'queued';
       if (!p.enabled || p.permissionVersion !== s.permissionVersion || p.runtimeGeneration !== s.runtimeGeneration) outcome = 'FORBIDDEN';
       else if (!permitted(s) || Math.min(rootDeadline,s.deadline) <= time) outcome = 'EXPIRED';
-      else if (s.parentTaskRef && !canDeriveTurn(db,parent,limits)) outcome = 'ROOT_LIMIT';
+      else if (s.parentTaskRef && (!canDeriveTurn(db,parent,limits) || !rootIntact(parent.rootEventId))) outcome = 'ROOT_LIMIT';
       const turnId = outcome === 'queued' ? uid() : null;
       if (turnId) run(`INSERT INTO turns(turnId,wakeId,rootEventId,parentTaskRef,depth,rootDeadline,traceId,state,personaId,expiresAt,leaseId,revision)
         VALUES(?,?,?,?,?,?,?,'queued',?,?,NULL,1)`,turnId,wakeId,parent?.rootEventId ?? wakeId,s.parentTaskRef,
@@ -267,6 +271,10 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
           AND (f.state='NEEDS_ATTENTION' OR f.retryAt>?))
         ORDER BY t.rowid LIMIT 32`).all(personaId,time,expectedTurn,expectedTurn,time);
       const t=queue.find(next=>{
+        if (!rootIntact(next.rootEventId)) {
+          control.reject([next.turnId],time);
+          return false;
+        }
         if (next.rootDeadline>time && control.current(next.turnId) && permitted(next)) return next.confirmed || !scopeFor(next.wakeId).reminderId;
         control.transition(next.turnId,time,()=>run("UPDATE turns SET state='EXPIRED',revision=revision+1 WHERE turnId=?",next.turnId));
         return false;
