@@ -3,7 +3,7 @@ import {turnJobs} from './cleanup.mjs';
 import {penguinCallLimits,resolveCallLimits} from './gate.mjs';
 import {turnControl,currentQueuedTurn} from './turn-control.mjs';
 import { createHash, randomUUID as uid } from 'node:crypto';
-import {configuredToolPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
+import {configuredToolPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
 
 export const id = s => typeof s === 'string' && /^[\w.:-]{1,128}$/u.test(s);
 
@@ -45,7 +45,7 @@ export function previewPolicy({projectId,worldInstanceId},current,expected,{enab
 }
 
 // Trusted ingress only. A source is not an authorization to act.
-export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,policyChanged,callLimits=penguinCallLimits}) {
+export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,policyChanged,choicePort,callLimits=penguinCallLimits}) {
   const limits=resolveCallLimits(callLimits);
   db.exec(`
     CREATE TABLE IF NOT EXISTS people(
@@ -294,10 +294,16 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
       AND runtimeGeneration=? AND expiresAt=? AND expiresAt>? AND expiresAt<=rootDeadline`,c.personaId,c.turnId,c.leaseId,c.rootEventId,
     c.permissionVersion,c.runtimeGeneration,c.expiresAt,now());
   }
+  // The extension comes from this runtime's installation, not a context
+  // flag or a caller-provided argument to bindToolSet/toolSetAllows.
+  function authorizedSet(c,snapshot) {
+    return authorize(c) && validToolSet(person(c.personaId),snapshot,c,
+      snapshot.catalogVersion===choiceCatalogVersion && typeof choicePort==='function' ? choicePort() : null);
+  }
   function bindToolSet(c,snapshot) {
-    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
+    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
     return write(()=>{
-      if (!authorize(c) || !validToolSet(person(c.personaId),snapshot)) return false;
+      if (!authorizedSet(c,snapshot)) return false;
       const summary=JSON.stringify(snapshot.summary);
       const row=get('SELECT * FROM turn_tool_sets WHERE turnId=?',c.turnId);
       if (row) return row.catalogVersion===snapshot.catalogVersion && row.setDigest===snapshot.setDigest && row.summary===summary;
@@ -305,7 +311,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
     });
   }
   function toolSetAllows(c,snapshot,name) {
-    if (!snapshot?.names?.includes(name) || !authorize(c) || !validToolSet(person(c.personaId),snapshot)) return false;
+    if (!snapshot?.names?.includes(name) || !authorizedSet(c,snapshot)) return false;
     const row=get('SELECT * FROM turn_tool_sets WHERE turnId=?',c.turnId);
     return row?.catalogVersion===snapshot.catalogVersion && row.setDigest===snapshot.setDigest && row.summary===JSON.stringify(snapshot.summary);
   }

@@ -129,5 +129,6 @@ async function start(sdk,qqAccess,signal,handover) {
       throw error;
     }
   }
-  return openUniverse({folder,projectId,createTown,draftRoute,authorized:()=>!signal?.aborted,rootLocked:true,handover,legacyEnforced:'configured'});
+  return openUniverse({folder,projectId,createTown,draftRoute,
+    options:{choiceCatalog:process.env.EMA_FRIENDS_CHOICE_CATALOG},authorized:()=>!signal?.aborted,rootLocked:true,handover,legacyEnforced:'configured'});
 }

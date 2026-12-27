@@ -395,7 +395,13 @@ function checkProjection(db,registry,row,history) {
         a.transferId===departure.transferId && a.generation===departure.generation-1 : a.transferId===null);
     }),'INCOMPLETE_RESIDENCE');
   checkLedger(db,registry,id);
-  return watermark;
+  // A pre-withdrawal backup is not a current grant, even when neither
+  // residence nor the model ledger changed (operator revocation).
+  if (!hasTable(db,'town_choices')) return watermark;
+  const hash=createHash('sha256').update(watermark);
+  for (const decision of db.prepare('SELECT * FROM town_choices ORDER BY soulId,generation,version').iterate())
+    hash.update(JSON.stringify(decision)+'\n');
+  return hash.digest('hex');
 }
 function checkWorldLayout(folder,rows) {
   const hasRoot=rows.some(r=>r.worldInstanceId===legacy);
@@ -653,6 +659,9 @@ function recoveryWatermark(db,memory) {
     'SELECT * FROM universe_attempts ORDER BY attemptId','SELECT worldInstanceId,databaseId FROM world_registry ORDER BY worldInstanceId',
     'SELECT * FROM soul_registry ORDER BY soulId','SELECT * FROM soul_residency ORDER BY soulId',
     'SELECT * FROM soul_world_bindings ORDER BY soulId,worldInstanceId',transferCommands,
+    ...(hasTable(db,'choice_installation')?['SELECT grantId FROM choice_installation WHERE grantId IS NOT NULL']:[]),
+    ...(hasTable(db,'choice_requests')?['SELECT * FROM choice_requests ORDER BY requestId']:[]),
+    ...(hasTable(db,'transfer_confirmations')?['SELECT * FROM transfer_confirmations ORDER BY transferId']:[]),
     ...(hasTable(db,'soul_transfers')?['SELECT * FROM soul_transfers ORDER BY transferId']:[])]) {
     for (const row of db.prepare(sql).iterate()) hash.update(JSON.stringify(row)+'\n');
   }

@@ -17,7 +17,12 @@ const browser = await chromium.launch({
 });
 try {
   for (const width of [1366,390]) {
-    if (process.env.EMA_M5_ONLY!=='1' && process.env.EMA_M2_ONLY!=='1') await personalTimeline(width);
+    const r17 = process.env.EMA_R17_ONLY==='1';
+    if (r17 || process.env.EMA_M5_ONLY!=='1' && process.env.EMA_M2_ONLY!=='1') {
+      if (r17 || process.env.EMA_M6_ONLY!=='1') await journeyReview(width);
+      await personalTimeline(width);
+    }
+    if (r17) continue;
     if (process.env.EMA_M6_ONLY==='1') { await growthEditEasterEgg(width); continue; }
     await creatorFlow(width);
     if (process.env.EMA_M5_ONLY==='1') continue;
@@ -3325,6 +3330,11 @@ async function worldLibraryFlow(width) {
       const preview = await page.innerText('#transfer');
       for (const value of ['小月',from.name,to.name,'原世界会继续运行','未完成活动','留在原地的物品']) assert.ok(preview.includes(value));
       for (const value of [source.scope,target.scope,ref,'soulId','privateState','喜欢在码头看书']) assert.ok(!preview.includes(value));
+      assert.equal(await page.locator('#confirm-transfer').count(),0);
+      assert.equal(candidates[index].choice,null);
+      assert.match(preview,/暂不支持征询意愿/);
+      await click('管理迁居');
+      assert.match(await page.innerText('#transfer'),/直接改变居住地.*不代表本人意愿/);
       const placeId = landings[1].id;
       await page.selectOption('#transfer-place',placeId);
       await layout('transfer preview');
@@ -3332,16 +3342,17 @@ async function worldLibraryFlow(width) {
       assert.equal(posts('world/transfer').length,generation-1);
       await delayNext('world/transfer');
       const result = page.waitForResponse(base+'world/transfer');
-      await click('确认穿越');
+      await click('确认管理迁居');
       await held();
-      assert.ok(await button('确认穿越').isDisabled());
+      assert.ok(await button('确认管理迁居').isDisabled());
       await page.evaluate(() => document.querySelector('#confirm-transfer').click());
       assert.equal(posts('world/transfer').length,generation);
       const {body,world} = posts('world/transfer').at(-1);
       assert.equal(world,to.worldInstanceId);
-      assert.deepEqual(body,{requestId:body.requestId,source,target,ref,generation,placeId});
+      assert.deepEqual(body,{requestId:body.requestId,source,target,ref,generation,placeId,confirmation:'administrative'});
       const receipt = await (await result).json();
       assert.equal(receipt.stage,'DONE');
+      assert.equal(receipt.cause,'administrative');
       const status = await page.request.get(base+'world/transfer/status?transferId='+receipt.transferId,{headers:headers(to)});
       assert.equal(status.status(),200);
       assert.deepEqual(await status.json(),receipt);
@@ -3401,13 +3412,14 @@ async function worldLibraryFlow(width) {
     // Synthetic interruptions only: exercising user-controlled recovery must
     // not require corrupting an active temp database or calling a provider.
     const transferId = crypto.randomUUID();
-    const delayed = {transferId,stage:'DEPARTED',issue:'PENDING_DELIVERY',version:3};
+    const delayed = {transferId,cause:'administrative',stage:'DEPARTED',issue:'PENDING_DELIVERY',version:3};
     const moved = {...delayed,issue:'LANDING_REQUIRED',version:4};
     const statusURL = base+'world/transfer/status?transferId='+transferId;
     await page.route(base+'world/transfer',route => route.fulfill({json:delayed}),{times:2});
     await page.click('#add');
     await click('让已有朋友穿越');
-    await click('确认穿越');
+    await click('管理迁居');
+    await click('确认管理迁居');
     await click('按原单重试');
     await button('查询进度').waitFor();
     assert.equal(posts('world/transfer').length,4);
@@ -3654,7 +3666,7 @@ async function creatorFlow(width) {
   }
 }
 
-// R16-18. Only the HTTP transport is bridged. All projections come from the scoped universe handler.
+// R16-18 / R17-15. Scoped universe projections, with explicit negative cases below.
 async function personalTimeline(width) {
   const {universeFixture} = await import('../test/r16-universe-fixture.mjs');
   const {personalMemory} = await import('../src/soul-memory.mjs');
@@ -3686,6 +3698,12 @@ async function personalTimeline(width) {
       const segments = store.db.prepare('SELECT * FROM life_segments ORDER BY generation').all();
       assert.equal(segments.length,3);
       store.tx(() => {
+        const {soulId,generation,worldInstanceId:origin,startTick} = segments.at(-1);
+        const add = (category,body) => memory.commit({soulId,generation,origin,category,body,sourceId:'shared-'+category,
+          owner:true,self:true,permissionVersion:1,tick:startTick+30},crypto.randomUUID());
+        add('cognition',{kind:'relationship_note',subject:'小雨',value:'合成关系记录'});
+        add('moment',{title:'码头的风',text:'傍晚有风'});
+        add('summary',{summaryText:'这一周在码头散步。'});
         for (let i=0;i<44;i++) {
           const {soulId,generation,worldInstanceId:origin,startTick} = segments[Math.floor(i/15)];
           const owner = i%15 !== 7, title = owner ? `日记 ${i}` : '隐藏干扰';
@@ -3705,7 +3723,7 @@ async function personalTimeline(width) {
     page.setDefaultTimeout(6000);
     const base = app.origin+'/api/town/', errors = [], reads = [];
     page.on('pageerror',e=>errors.push(e.message));
-    let stale=false,gone=false,missingAuthority=false,scopeHeaders;
+    let stale=false,gone=false,missingAuthority=false,oldViews=false,scopeHeaders;
     await page.route(base+'**',async route=>{
       const request = route.request(), path = new URL(request.url()).pathname.slice(4);
       const body = request.postDataJSON();
@@ -3714,6 +3732,7 @@ async function personalTimeline(width) {
       if (gone && body?.anchorRef) { body.anchorRef='gone'; gone=false; }
       const result = await api.handle({method:request.method(),path,headers:request.headers(),body});
       if (missingAuthority && path==='/town/state') delete result.body.people[0].growth;
+      if (oldViews && path==='/town/state') delete result.body.people[0].growth.views.all;
       if (path==='/town/growth') {
         reads.push({schema:body.schemaVersion,status:result.status,error:result.body.error});
         if (hold) await hold(result);
@@ -3731,10 +3750,34 @@ async function personalTimeline(width) {
       assert.equal(response.request().postDataJSON().schemaVersion,2);
       return response.json();
     };
-    for (const tab of ['profile','memory','growth','relations','plans','memos','diary']) {
+    const sections = new Map();
+    for (const tab of ['profile','memory','growth','relations','plans','memos','all','diary']) {
       const result = await read(tab==='profile'?'#categories [aria-controls="growth-panel"]':`#growth-tabs [data-tab=${tab}]`);
       assert.deepEqual(await rows.allTextContents(),result.items.map(x=>x.title));
       assert.equal(await page.locator('#growth-panel').evaluate(el=>el.scrollWidth>el.clientWidth+1),false);
+      if (tab==='all') {
+        const shared = sections.get('profile').find(x=>x.text.includes('合成关系记录'));
+        assert.ok(shared.recordRef && sections.get('relations').some(x=>x.recordRef===shared.recordRef));
+        const all = [...result.items];
+        assert.match(await page.innerText('#growth-total'),new RegExp(`共 ${result.total} 条`));
+        assert.match(await page.innerText('#growth-items'),/阶段摘要 · 整理自过往经历/);
+        assert.match(await page.innerText('#growth-items'),/原始经历/);
+        await page.screenshot({path:join(out,`r17-all-${width}.png`)});
+        while (await page.isVisible('#more-growth')) all.push(...(await read('#more-growth')).items);
+        assert.equal(result.total,new Set([...sections.values()].flat().map(x=>x.recordRef)).size + titles.length);
+        assert.equal(all.length,result.total);
+        assert.equal(new Set(all.map(x=>x.recordRef)).size,result.total);
+        assert.equal(all.filter(x=>x.recordRef===shared.recordRef).length,1);
+        assert.deepEqual(await rows.allTextContents(),all.map(x=>x.title));
+        assert.doesNotMatch(await page.innerText('#growth-items'),/隐藏干扰/);
+        // Synthetic overlapping last page with a new anchor for the same record.
+        await read('#refresh-growth');
+        await page.route(base+'growth',route=>route.fulfill({json:{...result,nextCursor:null,
+          items:[{...result.items[0],anchorRef:'other-anchor'},all[20]]}}),{times:1});
+        await read('#more-growth');
+        assert.deepEqual(await rows.allTextContents(),all.slice(0,21).map(x=>x.title));
+        console.log(`R17-15 · ${result.total} distinct records, shared sections, summary and overlapping page at ${width}px`);
+      } else sections.set(tab,result.items);
     }
     assert.equal(await rows.count(),20);
     assert.equal((await read('#more-growth')).items.length,20);
@@ -3864,11 +3907,241 @@ async function personalTimeline(width) {
     missingAuthority = false;
     await poll();
     await page.waitForSelector('#growth-items strong:has-text("修改后的日记")');
+    // Earlier schema 2 servers have no combined view. Never send them tab=all.
+    await read('#growth-tabs [data-tab=all]');
+    oldViews=true; await poll();
+    await page.waitForSelector('#growth-tabs [data-tab=profile][aria-pressed=true]');
+    assert.equal(await page.isVisible('#growth-tabs [data-tab=all]'),false);
+    assert.equal(await page.innerText('#growth-total'),'');
+    await rows.first().waitFor();
     assert.ok(reads.every(r=>r.schema===2));
     assert.deepEqual(errors,[]);
     assert.ok(reads.some(r=>r.error==='STALE_VERSION'));
     assert.equal(reads.filter(r=>r.error==='ANCHOR_GONE').length,3);
     assert.equal(reads.filter(r=>r.status!==200 && r.status!==409).length,0);
     console.log(`R16-18 · seven tabs, 41 visible, 3 hidden, bidirectional anchors, withdrawal and v2 edit at ${width}px`);
+  } finally {await page?.close();await app?.close();await api?.close();await cleanup();}
+}
+
+// R17-15. Real scoped I11 over the same offline bridge as personalTimeline.
+// The old world is empty; identical local sequences must survive the merge.
+async function journeyReview(width) {
+  const {universeFixture} = await import('../test/r16-universe-fixture.mjs');
+  const {openUniverse} = await import('../src/universe.mjs');
+  const {perceptionCatalogVersion,choiceCatalogVersion} = await import('../src/tool-catalog.mjs');
+  const {sdk,tool,data} = await import('../test/ab-fixture.mjs');
+  let cleanup,api,app,page,accept=false,attempts=0;
+  const f = await universeFixture({after:fn=>{cleanup=fn;}},{bodyRule:2,idleRhythm:'legacy30m',sleepConsolidation:false,
+    catalogVersion:perceptionCatalogVersion,choiceCatalog:choiceCatalogVersion,
+    // Stand-in SDK decision only. Real proposal, tool handler, confirmation and arrival.
+    async generate({wire,permit}) {
+      attempts++; assert.ok(permit(Buffer.byteLength(wire)));
+      const proposal = data(JSON.parse(wire)).plan.choices?.proposals[0];
+      const answer = accept && proposal?.status==='invited'
+        ? tool('respond',{decision:'accept',proposalRef:proposal.proposalRef}) : sdk.assistantText('');
+      if (proposal) accept=false;
+      return {inputUnits:100,outputUnits:30,value:[answer]};
+    }},new Date().setHours(12,0,0,0));
+  const letters = (prefix,n) => `WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i<${n})
+    INSERT INTO town_messages(room,at,sender,text,receipt)
+    SELECT session,host_ms/1000,CASE WHEN i%2=0 THEN id END,'${prefix}'||i,'${prefix}'||i
+    FROM rows,town_people,ema_store WHERE id='alice' ORDER BY i;`;
+  try {
+    for (let i=0;i<2;i++) await f.req('world/create',null,{presetId:'preset.seaside',version:'1.0.0'});
+    let [old,here] = await f.list();
+    await f.add(old,'alice'); await f.edit(old,letters('旧信',249));
+    [old,here] = await f.list(); f.advance(10);
+    await f.req('world/transfer',here,await f.command(here,'alice'));
+    await f.add(here,'bob'); await f.edit(here,letters('新信',19));
+    assert.equal((await f.list())[0].residents,0);
+    await f.close(); api = await openUniverse(f.config);
+    app = await preview({town:true,multiworld:true});
+    page = await browser.newPage({viewport:{width,height:850},locale:'zh-CN',hasTouch:width<500,serviceWorkers:'block'});
+    page.setDefaultTimeout(6000);
+    const base = app.origin+'/api/town/', errors = [], requests = [];
+    page.on('pageerror',e=>errors.push(e.message));
+    let hold,version,departed=false,projection,simulated,actor;
+    await page.route(base+'**',async route=>{
+      const request = route.request(), path = new URL(request.url()).pathname.slice(4);
+      const body = request.postDataJSON(), headers = request.headers();
+      if (body) requests.push({path,body,world:headers['x-ema-world']});
+      const result = await api.handle({method:request.method(),path,headers,body});
+      if (path==='/town/world/history' && hold) await hold();
+      if (path==='/town/world/transfer/preview') {
+        projection=result.body;
+        if (simulated) projection.candidates.find(x=>x.name==='alice').choice=simulated;
+      }
+      // Simulate a new authority and a departing resident on the state poll.
+      if (path==='/town/state' && headers['x-ema-world']===here.worldInstanceId) {
+        actor=result.body.people.find(p=>p.id==='alice');
+        if (version) actor.historyVersion=version;
+        if (departed) result.body.people=result.body.people.filter(p=>p.id!=='alice');
+      }
+      await route.fulfill({status:result.status,json:result.body});
+    });
+    const enter = w=>page.locator(`.world-entry[data-world="${w.worldInstanceId}"]`).getByRole('button',{name:'进入世界'}).click();
+    const contact = name=>page.locator('#contacts .contact').filter({hasText:name}).click();
+    const review = async () => {
+      if (width<500) await page.click('#thread-more');
+      await page.locator(width<500?'#info-review':'#review').press('Enter');
+    };
+    const poll = async () => {
+      await Promise.all([page.waitForResponse(base+'state'),page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')))]);
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+    };
+    const layout = async name=>{
+      assert.deepEqual(await page.evaluate(()=>[...document.querySelectorAll('html,#letters,.letters-head,#letters-scroll,#transfer,.sheet-body')]
+        .filter(el=>el.clientWidth && el.scrollWidth>el.clientWidth+1).map(el=>el.id||el.className)),[]);
+      await page.screenshot({path:join(out,`r17-${name}-${width}.png`)});
+    };
+    await page.goto(app.origin); await enter(here); await contact('alice');
+    assert.ok(actor.historyVersion);
+    await page.fill('#draft','只发给当前会话'); await review();
+    const bubbles = page.locator('#letters-list .bubble'), scroll = page.locator('#letters-scroll');
+    await bubbles.last().waitFor();
+    assert.deepEqual(requests,[{path:'/town/world/history',world:here.worldInstanceId,body:{id:'alice',source:null,cursor:null}}]);
+    assert.equal(await page.isVisible('#composer'),false);
+    assert.equal(await page.isDisabled('#send'),true);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'letters-source');
+    assert.equal(await bubbles.count(),50);
+    assert.equal(await page.locator('.letter-origin').count(),2);
+    assert.equal(await scroll.evaluate(el=>Math.abs(el.scrollHeight-el.scrollTop-el.clientHeight)<2),true);
+    await page.evaluate(()=>document.querySelector('#composer').requestSubmit());
+    await scroll.press('Home'); await page.waitForFunction(()=>document.querySelector('#letters-scroll').scrollTop===0);
+    const anchor = bubbles.filter({hasText:/^旧信219$/}), y=(await anchor.boundingBox()).y;
+    await page.locator('#letters-older').press('Enter');
+    await page.waitForFunction(()=>document.querySelectorAll('#letters-list .bubble').length===100);
+    assert.ok(Math.abs((await anchor.boundingBox()).y-y)<2);
+    await poll(); assert.ok(Math.abs((await anchor.boundingBox()).y-y)<2);
+    assert.equal(requests.length,2);
+    for (const size of [150,200,250,268]) {
+      await page.click('#letters-older');
+      await page.waitForFunction(n=>document.querySelectorAll('#letters-list .bubble').length===n,size);
+    }
+    assert.deepEqual(await bubbles.allTextContents(),Array.from({length:268},(_,i)=>i<249?'旧信'+(i+1):'新信'+(i-248)));
+    assert.equal(await page.locator('.letter-origin').count(),2);
+    assert.equal(await page.isVisible('#letters-older'),false);
+    await page.locator('.letter-origin').last().evaluate(el=>el.scrollIntoView({block:'center'}));
+    await layout('letters');
+    const oldLabel = await page.locator('.letter-origin').first().innerText();
+    const [source] = await page.selectOption('#letters-source',{label:oldLabel});
+    await bubbles.filter({hasText:/^旧信249$/}).waitFor();
+    assert.equal(await bubbles.count(),50);
+    assert.deepEqual(requests.at(-1).body,{id:'alice',source,cursor:null});
+    assert.ok((await bubbles.allTextContents()).every(t=>t.startsWith('旧信')));
+    await scroll.press('Escape');
+    assert.equal(await page.inputValue('#draft'),'只发给当前会话');
+    assert.equal(await bubbles.count(),0);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),width<500?'thread-more':'review');
+    // Capture a reply without delivering it: only the current local room can be addressed.
+    await page.route(base+'message',route=>route.fulfill({status:409,json:{error:'STALE_VERSION'}}),{times:1});
+    const [reply] = await Promise.all([page.waitForRequest(base+'message'),page.locator('#draft').press('Enter')]);
+    assert.equal(reply.headers()['x-ema-world'],here.worldInstanceId);
+    const payload = reply.postDataJSON();
+    assert.deepEqual(payload,{requestId:payload.requestId,version:payload.version,room:actor.session,text:'只发给当前会话',mentions:[]});
+    // The draft remains editable during the forced 409 refresh. Wait for
+    // both the write and the recovery read, not just the textarea.
+    await page.waitForFunction(()=>!document.querySelector('#status-refresh').disabled);
+    await page.waitForSelector('#draft:enabled');
+    // Delay an already authorized page. An abort must not just hide its DOM.
+    async function interrupted(change) {
+      await review(); await bubbles.last().waitFor();
+      const release=Promise.withResolvers();
+      hold=async()=>{hold=null;await release.promise;};
+      const aborted=page.waitForEvent('requestfailed',r=>r.url()===base+'world/history');
+      await Promise.all([page.waitForRequest(base+'world/history'),page.click('#letters-older')]);
+      try { await change(); assert.equal(await bubbles.count(),0); }
+      finally { release.resolve(); }
+      await aborted; await poll();
+      assert.equal(await page.locator('#letters-list *,#letters-source option').count(),0);
+    }
+    await interrupted(async()=>{
+      if (width<500) { await page.click('#letters-return'); await page.click('#chat-back'); }
+      await contact('bob');
+    });
+    await review(); await page.waitForSelector('#letters-status:has-text("暂无")');
+    await layout('empty'); await page.click('#letters-return');
+    if (width<500) await page.click('#chat-back');
+    await contact('alice');
+    await interrupted(async()=>{version='revoked';await poll();});
+    await review(); await bubbles.last().waitFor();
+    await page.route(base+'world/history',r=>r.fulfill({status:409,json:{error:'STALE_VERSION'}}),{times:1});
+    await page.click('#letters-older'); await page.waitForSelector('#letters-status:has-text("请重新读取")');
+    assert.equal(await page.locator('#letters-list *,#letters-source option').count(),0);
+    await layout('stale'); await page.click('#letters-return');
+    await interrupted(async()=>{departed=true;await poll();});
+    assert.ok(requests.every(r=>r.path==='/town/world/history' && !('requestId' in r.body) && r.world===here.worldInstanceId));
+    assert.equal(attempts,0); assert.deepEqual(errors,[]);
+    console.log(`R17-15 · 268 letters, filter, scroll, keyboard, late pages + simulated revoke/departure at ${width}px`);
+
+    departed=false; version=undefined;
+    await page.reload(); await enter(old);
+    const button = name=>page.getByRole('button',{name,exact:true});
+    const click = name=>button(name).click();
+    await click('让已有朋友穿越');
+    const index = projection.candidates.findIndex(c=>c.name==='alice');
+    await page.selectOption('#transfer-friend',String(index));
+    const {source:from,ref,generation,choice} = projection.candidates[index];
+    assert.equal(choice.status,'none');
+    for (const label of ['alice · alice',here.worldInstanceId.slice(0,8)]) {
+      assert.ok((await page.innerText('#transfer-friend option:checked')).includes(label));
+      assert.ok((await page.innerText('.transfer-route')).includes(label));
+    }
+    assert.ok((await page.innerText('.transfer-route')).includes(old.worldInstanceId.slice(0,8)));
+    const sendProposal = async (title,action,status,version)=>{
+      const [r] = await Promise.all([page.waitForResponse(base+'world/proposal'),click(title)]);
+      assert.equal(r.status(),200);
+      const body = r.request().postDataJSON();
+      assert.deepEqual(body,{requestId:body.requestId,source:from,target:projection.target,ref,generation,action,version});
+      assert.equal((await r.json()).status,status);
+      await page.waitForSelector('#sheet:not([inert]) .transfer-choice');
+    };
+    await sendProposal('介绍目的地','introduce','introduced',0);
+    await sendProposal('撤回介绍','revoke','revoked',1);
+    await sendProposal('发出邀请','invite','invited',2);
+    await page.waitForSelector('.transfer-choice:has-text("尚未答复")');
+    await poll(); await layout('invited');
+    assert.equal(await button('发出邀请').count(),0);
+    assert.equal(await button('办理自愿迁居').count(),0);
+    assert.equal(attempts,0);
+    // Simulated statuses check UI policy, including expiry, refusal and private fields.
+    simulated={status:'accepted',version:4,expiresAt:Date.now()-1,proposalRef:'expired-acceptance'};
+    await click('刷新意愿'); await page.waitForSelector('.transfer-choice strong:has-text("已过期")');
+    assert.equal(await button('办理自愿迁居').count(),0);
+    for (const [status,label] of [['deferred','稍后再说'],['withdrawn','已撤回'],['expired','已过期'],['declined','已拒绝'],['proposed','主动提出']]) {
+      simulated={status,expiresAt:null,version:4,proposalRef:'not-current',reason:'不应公开的原因'};
+      await click('刷新意愿'); await page.waitForSelector(`.transfer-choice strong:has-text("${label}")`);
+      assert.doesNotMatch(await page.innerText('#transfer'),/不应公开的原因|not-current/);
+      assert.equal(await button('办理自愿迁居').count(),Number(status==='proposed'));
+      assert.equal(await page.locator('#confirm-transfer').count(),0);
+      if (status==='declined') {
+        await click('管理迁居'); await button('确认管理迁居').waitFor();
+        assert.match(await page.innerText('#transfer'),/即使朋友未同意或已拒绝/);
+        await layout('administrative'); await click('返回上一步');
+      }
+    }
+    assert.equal(requests.filter(r=>r.path==='/town/world/proposal').length,3);
+    assert.equal(requests.filter(r=>r.path==='/town/world/transfer').length,0);
+    simulated=undefined; accept=true;
+    const [{nextAt}] = f.read(here,"SELECT nextAt FROM town_people WHERE id='alice'");
+    f.advance(Math.max(1,Math.ceil((nextAt-f.config.clock())/1000)));
+    await api.pulse();
+    assert.equal(accept,false);
+    await click('刷新意愿'); await page.waitForSelector('.transfer-choice:has-text("本人已接受邀请")');
+    const candidate = projection.candidates.find(c=>c.name==='alice');
+    assert.notEqual(candidate.choice.proposalRef,'not-current');
+    await click('办理自愿迁居'); await layout('voluntary');
+    assert.equal(await button('确认管理迁居').count(),0);
+    const placeId = await page.inputValue('#transfer-place');
+    const [response] = await Promise.all([page.waitForResponse(base+'world/transfer'),button('确认自愿迁居').press('Enter')]);
+    const order=response.request().postDataJSON(),receipt=await response.json();
+    assert.deepEqual(order,{requestId:order.requestId,source:candidate.source,target:projection.target,ref:candidate.ref,generation,
+      placeId,confirmation:'voluntary',proposalRef:candidate.choice.proposalRef});
+    assert.equal(receipt.cause,'voluntary'); assert.equal(receipt.stage,'DONE');
+    await page.waitForSelector('#sheet:not([open])',{state:'attached'});
+    assert.match(await page.innerText('#toast'),/自愿迁居完成/);
+    assert.equal(f.read(old,"SELECT count(*) n FROM town_presence WHERE personaId='alice' AND state='PRESENT'")[0].n,1);
+    assert.deepEqual(errors,[]);
+    console.log(`R17-15 · real introduce/revoke/invite, simulated SDK acceptance, actual voluntary DONE at ${width}px`);
   } finally {await page?.close();await app?.close();await api?.close();await cleanup();}
 }

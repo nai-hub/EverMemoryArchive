@@ -139,10 +139,10 @@ output = 0.28
     const {pending:amount,unknown,quotes,...usage}=person.usage;
     assert.equal(amount,0);assert.equal(unknown,0);assert.deepEqual(quotes,{});
     assert.equal(usage.attempts,0);
-    const {settings,baseline,growth:priorGrant,...rest}=previous.people[0];
-    const {growth,...resident}=person;
+    const {settings,baseline,growth:priorGrant,historyVersion:priorHistory,...rest}=previous.people[0];
+    const {growth,historyVersion,...resident}=person;
     if (predecessor) assert.equal(growth,undefined);
-    else {assert.match(growth.authority,/^[a-f0-9]{64}$/);assert.equal(Object.keys(growth.views).length,7);}
+    else {assert.match(growth.authority,/^[a-f0-9]{64}$/);assert.deepEqual(Object.keys(growth.views).sort(),['all','diary','growth','memory','memos','plans','profile','relations']);assert.match(historyVersion,/^[a-f0-9]{64}$/);}
     const {chatModel,lifeModel,thinking,sharing}=settings;
     assert.deepEqual(resident,{...rest,baseline:baseline??{source:'unknown',lockVersion:null},settings:{chatModel,lifeModel,thinking,sharing}});
     for (const snapshot of [previous,current]) {
@@ -757,7 +757,8 @@ output = 0.28
     if (online) checkContinuity(after,expected);
     else {
       // A new handle invalidates old view grants, never the persistent person.
-      const identity=({growth,...person})=>person;
+      const identity=({growth,historyVersion,...person})=>person;
+      assert.notEqual(after.people[0].historyVersion,expected.people[0].historyVersion);
       assert.deepEqual(after.people.map(identity),expected.people.map(identity));
       assert.notEqual(after.people[0].growth.authority,expected.people[0].growth.authority);
     }

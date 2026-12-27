@@ -72,7 +72,7 @@
           <p><strong>暂停</strong>让时间停下，点「只读查看」可以看当时的世界。想继续，先「返回世界管理」，再选正常或节能。</p>
           <p><strong>封存</strong>保留档案并关闭世界。要再进入，先点「解封为暂停」，再选运行模式。暂停或封存期间会停止该世界的外部收发。</p>
           <h4>已有朋友怎么过来？</h4>
-          <p>先让两个世界都处于正常或节能模式。进入<strong>目标世界</strong>，在添加朋友时选「让已有朋友穿越」，选人和落点，核对原地活动及寄存物后确认。只在有合适人选时显示入口。穿越保留同一身份，原地的物品不会跟来。重复使用角色卡会新建另一位朋友。</p>
+          <p>先让两个世界都处于正常或节能模式。进入<strong>目标世界</strong>，在添加朋友时选「让已有朋友穿越」，可以先介绍这里或发出邀请。朋友主动提出或接受后，再选落点并确认自愿迁居。管理迁居要另行确认，不代表本人同意。只在有合适人选时显示入口。穿越保留同一身份，原地的物品不会跟来。重复使用角色卡会新建另一位朋友。</p>
           <p>穿越结果还没确认？先查看目标世界，在添加朋友处点<strong>穿越待恢复</strong>，再点「查询进度」。按提示选择「按原单重试」「继续交接」或重新选择落点。暂时没有落点就稍后再查，提示人工核对时请联系管理员。请勿重复发起穿越。</p>
           <p>切换运行模式失败时可点「刷新列表」。若存档标为「待恢复」，请保留原档并核对备份，其他正常世界仍可进入。</p>
         </section>
@@ -263,6 +263,20 @@
               <button id="visit-public">去公开聊天室</button>
             </div>
           </div>
+          <section id="letters" aria-labelledby="letters-title" hidden>
+            <div class="letters-head">
+              <h2 id="letters-title"></h2>
+              <button id="letters-local" type="button" class="outline">本地会话</button>
+              <label>来源<select id="letters-source"></select></label>
+              <button id="letters-reload" type="button"><svg><use href="#i-sync"/></svg>重新读取</button>
+              <small id="letters-status" role="status"></small>
+            </div>
+            <div id="letters-scroll" tabindex="0" aria-label="只读私聊记录">
+              <button id="letters-older" type="button" class="outline" hidden>加载更早记录</button>
+              <div id="letters-list"></div>
+            </div>
+            <button id="letters-return" type="button" class="outline"><svg><use href="#i-back"/></svg>返回当前会话</button>
+          </section>
           <div id="conversation">
             <div class="thread-head">
               <button id="chat-back" type="button" aria-label="返回消息列表"><svg><use href="#i-back"/></svg></button>
@@ -406,6 +420,7 @@
                 <small>这里只展示能回查的共同经历，以及朋友主动分享的记录。待办与约定由本人更新，私人笔记和内心独白不会显示。</small>
                 <div id="growth-edit-banner" class="growth-edit-banner" role="status" hidden></div>
                 <div id="growth-tabs" role="group" aria-label="成长分类"></div>
+                <small id="growth-total"></small>
                 <div id="growth-cognitions" class="stack" hidden></div>
                 <button id="new-growth" class="outline" hidden>有新记录 · 查看最新</button>
                 <button id="prev-growth" class="outline" hidden>加载更新记录</button>

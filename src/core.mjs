@@ -4,7 +4,7 @@ import {personalGoals} from './personal-goals.mjs';
 import {lifeOpportunities} from './life-opportunities.mjs';
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
 import {randomUUID} from 'node:crypto';
-import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,validV2,validV3,validV5,validV6,validV7,validV8,validArgs,argumentsOf} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,lifeV10Definition,validV2,validV3,validV5,validV6,validV7,validV8,validV10,validArgs,argumentsOf} from './life-tools.mjs';
 import {planning} from './planning.mjs';
 import {material} from './material.mjs';
 import {cognition} from './cognition.mjs';
@@ -17,7 +17,7 @@ import {delivery} from './delivery.mjs';
 import {createSocial} from './social.mjs';
 import {createWorldAgent} from './world-agent.mjs';
 import {isEnvironmentEnabled} from './environment-rules.mjs';
-import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
+import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion,allowsChoices,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
 const activityCommitTools = new Set(['move','sleep','rest','read','eat','drink','focus','startJoint','take','put','open','close','use','controlActivity','leaveJoint']);
 
 // One trusted project/world per consistency domain. No public SQL or tool dispatch API.
@@ -259,7 +259,7 @@ export function openCore(options) {
     const live = isPenguinPolicy(policy);
     const cleanup=cleanupLedger(db);
     const authority = options.authority && (c => options.authority(c)===true);
-    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,policyChanged:options.soulAccess?.personal?.policyChanged,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
+    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,choicePort:()=>choices,policyChanged:options.soulAccess?.personal?.policyChanged,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
     db.exec(`CREATE TABLE IF NOT EXISTS world_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),tick INTEGER NOT NULL);
       INSERT OR IGNORE INTO world_clock VALUES(1,0);
       CREATE TABLE IF NOT EXISTS world_agent_turns(
@@ -307,6 +307,8 @@ export function openCore(options) {
     };
     const subjectScopeOf = turnId => actors.scopeOf(turnId) ?? worldAgentScopeOf(turnId);
     const shared={...options.soulAccess,db,tx,now,person:actors.person,scopeOf:subjectScopeOf,worldInstanceId,clock};
+    const choices=typeof shared.choices==='function'
+      ? shared.choices({db,tx,person:actors.person,worldInstanceId,now}) : null;
     const memory=cognition({...shared,notesLookup:options.notesLookup,onCognitionChanged:options.onCognitionChanged,relationPeer:(eventId,owner)=>social.relationPeer(eventId,owner)});
     const events=delivery({...shared,ingest:memory.ingest});
     // Read the I04 root counter without creating a reservation. This mirrors
@@ -340,7 +342,7 @@ export function openCore(options) {
       admit:options.admit,accepted:options.accepted,selectModel:options.selectModel,
       spendingLimits:options.spendingLimits,recordQuote:options.recordQuote});
     const write=fn=>db.isTransaction?fn():tx(fn);
-    const world = createWorld({db,pageSize:16,person:actors.person,privateLetter:options.conversation?.privateLetter,tx:write,now,clock,plans,body,memory,goals,social,worldAgent,worldInstanceId,publish:events.publish,
+    const world = createWorld({db,pageSize:16,person:actors.person,privateLetter:options.conversation?.privateLetter,tx:write,now,clock,plans,body,memory,goals,choices,social,worldAgent,worldInstanceId,publish:events.publish,
       authorize:c => authorizeSubject(c) && (c.attemptId == null || gate.valid(gateCtx(c)))});
     db.exec(`CREATE TABLE IF NOT EXISTS native_calls(
       turnId TEXT REFERENCES turns,callId TEXT,digest TEXT NOT NULL,attemptId TEXT NOT NULL,
@@ -462,7 +464,7 @@ export function openCore(options) {
         const listed=toolSet.names.includes(name);
         const state = listed && !actors.toolSetAllows(c,toolSet,name) ? 'FORBIDDEN' : listed && (communication || internal) &&
           (!disclosure || disclosure.allows(call)) &&
-          (communication ? port.valid(name,args) : c.perceptionV8 ? validV8(name,args) : c.culinaryV7 ? validV7(name,args) : c.ecologyV6 ? validV6(name,args) : c.bionicMemory ? validV5(name,args) : c.lifeV3 ? validV3(name,args) : c.lifeV2 && !(name==='viewPlan' && c.originalPlan) ? validV2(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
+          (communication ? port.valid(name,args) : toolSet.catalogVersion===choiceCatalogVersion ? validV10(name,args) : c.perceptionV8 ? validV8(name,args) : c.culinaryV7 ? validV7(name,args) : c.ecologyV6 ? validV6(name,args) : c.bionicMemory ? validV5(name,args) : c.lifeV3 ? validV3(name,args) : c.lifeV2 && !(name==='viewPlan' && c.originalPlan) ? validV2(name,args) : validArgs(name,args,'persona')) ? 'pending' : 'NOT_AVAILABLE';
         if(db.prepare('INSERT INTO native_calls VALUES(?,?,?,?,?,NULL)').run(c.turnId,callId,fingerprint,c.attemptId,state).changes!==1)
           throw Error('INCOMPLETE_NATIVE_CALL');
         // Channel receipts are local to the channel. Never look them up in
@@ -604,9 +606,12 @@ export function openCore(options) {
         if(extra.some(({name})=>toolHandler(name)!=='conversation' || !port.supports(name) ||
             typeof port.valid!=='function' || typeof port.execute!=='function' || (name==='browseFeed' && typeof port.browse!=='function')))
           throw Error('CAPABILITY_UNAVAILABLE');
-        const definition=name=>isPerceptionV8?lifeV8Definition(name):isCulinaryV7?lifeV7Definition(name):isEcologyV6?lifeV6Definition(name):isBionicMemory?lifeV5Definition(name):isLifeV3?lifeV3Definition(name):isLifeV2 && !(policy.original && name==='viewPlan')?lifeV2Definition(name):toolDefinition(name);
-        const toolSet=catalogSnapshot([...configured.map(definition),...extra],'persona',policy.catalogVersion??undefined,policy.original);
+        const withChoices=allowsChoices(policy,ctx,choices) && (!channel ||
+          (channel.background===true && !channel.scope && !channel.isPublicRoom && !channel.inFocusWindow));
+        const definition=name=>withChoices?lifeV10Definition(name):isPerceptionV8?lifeV8Definition(name):isCulinaryV7?lifeV7Definition(name):isEcologyV6?lifeV6Definition(name):isBionicMemory?lifeV5Definition(name):isLifeV3?lifeV3Definition(name):isLifeV2 && !(policy.original && name==='viewPlan')?lifeV2Definition(name):toolDefinition(name);
+        const toolSet=catalogSnapshot([...configured.map(definition),...extra],'persona',withChoices?choiceCatalogVersion:policy.catalogVersion??undefined,policy.original);
         if (!actors.bindToolSet(ctx,toolSet)) throw Error('FORBIDDEN');
+        if (withChoices) plan.choices=choices.view(ctx);
         const life=body.snapshot(ctx);
         if (isLifeV2) {
           const available=opportunities.attach(ctx);
@@ -684,13 +689,15 @@ export function openCore(options) {
         if (!validHost(host)) result = {outcome:'CAPABILITY_UNAVAILABLE'};
         else {
           let channel;
-          if (shared.personal) {
+          const canChoose=allowsChoices(policyAtClaim,c,choices);
+          const resolveFirst=shared.personal || canChoose;
+          if (resolveFirst) {
             channel=host.resolve?.(c);
             if (isPublicRoomCtx(c,channel)) c=Object.freeze({...c,isPublicRoom:true});
           }
-          const view=context(c);
+          const view=context(c,canChoose ? channel : undefined);
           offered=view.life.opportunities??[];
-          if (!shared.personal) channel=host.resolve?.(c);
+          if (!resolveFirst) channel=host.resolve?.(c);
           let restrictedMemory=true;
           if (live && !channel) throw Error('MISSING_INPUT');
           if (channel) {

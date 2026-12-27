@@ -376,7 +376,7 @@ async function passage(f,from,to,generation,stage='DONE') {
     const {candidates,target}=await request(api,'world/transfer/preview',null,w);
     const selected=candidates.find(p=>p.source.worldInstanceId===from && p.generation===generation);
     assert.ok(selected);
-    const body={requestId:randomUUID(),source:selected.source,ref:selected.ref,generation,target};
+    const body={confirmation:'administrative',requestId:randomUUID(),source:selected.source,ref:selected.ref,generation,target};
     const result=await request(api,'world/transfer',body,w);
     assert.equal(result.stage,stage);
     if (stage==='DONE') assert.deepEqual(await request(api,'world/transfer',body,w),result);

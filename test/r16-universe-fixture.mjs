@@ -24,7 +24,7 @@ export async function universeFixture(t,options={},start=Date.UTC(2026,1,1)) {
     try {const db=new DatabaseSync(path(w));try {db.exec(sql);} finally {db.close();}}finally {child?.();release();}
     await boot();
   }
-  const previews=new Set(['growth','world/growth','world/template','world/import','world/export','world-pack/validate']);
+  const previews=new Set(['growth','world/growth','world/history','world/template','world/import','world/export','world-pack/validate']);
   async function req(op,w,body,status=200,query) {
     const headers={'content-type':'application/json'};
     if (w) Object.assign(headers,{'x-ema-world':w.worldInstanceId,'x-ema-scope':w.scope,'x-ema-generation':String(w.runGeneration)});
@@ -38,7 +38,7 @@ export async function universeFixture(t,options={},start=Date.UTC(2026,1,1)) {
   async function command(w,name) {
     const {candidates,target}=await preview(w);
     const c=candidates.find(p=>p.name===name);assert.ok(c);
-    const {ref,generation,source}=c;return {requestId:randomUUID(),ref,generation,source,target};
+    const {ref,generation,source}=c;return {confirmation:'administrative',requestId:randomUUID(),ref,generation,source,target};
   }
   await boot();
   const advance=seconds=>{time+=seconds*1000;};

@@ -373,6 +373,11 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
     if (!worldName || containsToolProtocol(worldName) || (eventId || receiptProof) &&
         receiptProof!==digest([trip.transferId,eventId,arriving?trip.targetReceipt:trip.preparation,trip.summary])) return;
     const result={worldName,eventId,tick:trip.tick,personaId:arriving?trip.targetId:trip.sourceId};
+    // No inference for legacy crossings. Only a verified completed transfer
+    // can add cause to the participant's own projection, never to witnesses.
+    if (one("SELECT 1 FROM sqlite_schema WHERE name='transfer_confirmations'")) {
+      result.cause=one('SELECT cause FROM transfer_confirmations WHERE transferId=?',trip.transferId)?.cause;
+    }
     if (arriving) {
       const prior=one(`SELECT count(*) stays,sum(worldInstanceId=? AND personaId=? AND endTick IS NOT NULL) visits
         FROM life_segments WHERE soulId=? AND generation BETWEEN 1 AND ?`,origin,trip.targetId,s,n-1);
@@ -846,6 +851,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
                 r.origin,r.sourceId,v.personaId))) {
               body.description.worldName=v.worldName;
               if (v.visit) body.description.visit=v.visit;
+              if (v.cause && !publicUse) body.description.cause=v.cause;
             } else if (personalVisit && !r.public) return [];
           }
           Object.assign(body,JSON.parse(r.patch));body.ageSeconds=Math.max(0,age-r.ageAnchor);
@@ -863,7 +869,14 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
     function version(id) {
       const p=identity({personaId:id}),auth=authority(p);
       const v=new Map(all('SELECT tab,version FROM memory_views WHERE soulId=?',p.soulId).map(r=>[r.tab,r.version]));
-      return {authority:auth,views:Object.fromEntries(tabs.map(tab=>[tab,digest([auth,tab,v.get(tab)??0])]))};
+      const views=Object.fromEntries(tabs.map(tab=>[tab,digest([auth,tab,v.get(tab)??0])]));
+      // /all is a read-only union, not another section in the stored projection.
+      views.all=digest([auth,'all',views]);
+      return {authority:auth,views};
+    }
+    function mutationOf(s,tab) {
+      return tab==='all' ? one('SELECT coalesce(sum(mutation),0) n FROM memory_views WHERE soulId=?',s).n
+        : one('SELECT mutation FROM memory_views WHERE soulId=? AND tab=?',s,tab)?.mutation??0;
     }
     function keep(map,key,value) {
       if (map.size>=2048) map.delete(map.keys().next().value);
@@ -873,43 +886,58 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
     function page(b,nonce) {
       check(b?.schemaVersion===2,'CLIENT_UPDATE_REQUIRED');
       check(exact(b,['id','schemaVersion','tab','cursor',...('filter' in b?['filter']:[]),...('anchorRef' in b?['anchorRef']:[])]) &&
-        tabs.includes(b.tab) && typeof b.id==='string' && (b.cursor===null || typeof b.cursor==='string' && b.cursor.length<=128) &&
-        (!('anchorRef' in b) || b.cursor===null && typeof b.anchorRef==='string' && b.anchorRef.length<=128) &&
+        (b.tab==='all' || tabs.includes(b.tab)) && typeof b.id==='string' && (b.cursor===null || typeof b.cursor==='string' && b.cursor.length<=128) &&
+        (!('anchorRef' in b) || b.cursor===null && typeof b.anchorRef==='string' && b.anchorRef.length>0 && b.anchorRef.length<=128) &&
         (!('filter' in b) || typeof b.filter==='string' && [...Object.keys(labels),...tabs,'identity','passage','exchange','summary','moment'].includes(b.filter)));
       const p=identity({personaId:b.id}),s=p.soulId,{tab,filter}=b;
       const v=version(b.id),scope=digest([v.authority,tab,filter??'',nonce??'']),now=store.now();
-      const mutation=one('SELECT mutation FROM memory_views WHERE soulId=? AND tab=?',s,tab)?.mutation??0;
+      const mutation=mutationOf(s,tab);
       let snap={scope,mutation,high:head(s).watermark,viewVersion:v.views[tab]},direction='next',boundary;
       if (b.cursor!==null) {
         const token=tokens.get(b.cursor);
         check(token?.scope===scope && token.expires>now && token.mutation===mutation,'STALE_VERSION');
         ({direction,boundary}=token);snap=token;
       }
-      const where=`soulId=? AND tab=? AND watermark<=?${filter?' AND category=?':''}`;
-      const args=[s,tab,snap.high,...(filter?[filter]:[])];
+      const sections=tab==='all'?tabs:[tab];
+      // Authorize current keys before counting or paging. A timeline entry is
+      // unique within a section; all its copies have the same personal time.
+      const where=`t.soulId=? AND t.watermark<=?${filter?' AND t.category=?':''} AND EXISTS (
+        SELECT 1 FROM memory_entries e ${joined} WHERE e.soulId=t.soulId AND e.memoryId=t.memoryId
+          AND e.watermark=t.watermark AND e.status='active' AND r.status='active' AND g.owner=1)`;
+      const args=[s,snap.high,...(filter?[filter]:[])];
+      const from=`FROM memory_timeline t WHERE ${where} AND t.tab IN (${sections.map(()=>'?').join(',')})`;
       if (b.anchorRef) {
         const anchor=anchors.get(b.anchorRef);
         check(anchor?.scope===scope && anchor.expires>now,'ANCHOR_GONE');
-        const r=one(`SELECT * FROM memory_timeline WHERE ${where} AND memoryId=?`,...args,anchor.memoryId);
+        const r=one(`SELECT t.* ${from} AND t.memoryId=?`,...args,...sections,anchor.memoryId);
         check(r,'ANCHOR_GONE');boundary=key(r);direction='anchor';
       }
+      snap.total??=one(`SELECT count(DISTINCT t.memoryId) n ${from}`,...args,...sections).n;
+      // Merge the indexed streams on the full, unique sort key. UNION removes
+      // cross-section duplicates before LIMIT; only the final page reads bodies.
       const tuple='(generation,elapsed,causal,memoryId)',compare=direction==='anchor'?'<=':direction==='next'?'<':'>';
-      const rows=all(`SELECT * FROM memory_timeline WHERE ${where} ${boundary?`AND ${tuple}${compare}(?,?,?,?)`:''}
-        ORDER BY ${direction==='prev'?order.replaceAll('DESC','ASC'):order} LIMIT 20`,...args,...(boundary??[]));
+      const query=`SELECT generation,elapsed,causal,memoryId FROM memory_timeline t WHERE ${where} AND t.tab=?
+        ${boundary?`AND ${tuple}${compare}(?,?,?,?)`:''}`;
+      const rows=all(`${sections.map(()=>query).join(' UNION ')}
+        ORDER BY ${direction==='prev'?order.replaceAll('DESC','ASC'):order} LIMIT 20`,
+        ...sections.flatMap(name=>[...args,name,...(boundary??[])]));
       if (direction==='prev') rows.reverse();
       const cursor=(dir,r)=>{
-        if (!r || !one(`SELECT 1 FROM memory_timeline WHERE ${where} AND ${tuple}${dir==='next'?'<':'>'}(?,?,?,?) LIMIT 1`,...args,...key(r))) return null;
+        if (!r || !one(`SELECT 1 ${from} AND ${tuple}${dir==='next'?'<':'>'}(?,?,?,?) LIMIT 1`,...args,...sections,...key(r))) return null;
         return keep(tokens,randomUUID(),{...snap,direction:dir,boundary:key(r)});
       };
       const items=rows.map(row=>{
         const {memoryId}=row;
-        const r=one(`SELECT e.*,r.body FROM memory_entries e ${joined} WHERE e.soulId=? AND e.memoryId=? AND g.owner=1 AND e.status='active'`,s,memoryId);
+        const r=one(`SELECT e.*,r.body FROM memory_entries e ${joined} WHERE e.soulId=? AND e.memoryId=? AND g.owner=1 AND e.status='active' AND r.status='active'`,s,memoryId);
         check(r,'STALE_VERSION');
         const body=JSON.parse(r.body),anchorRef=keep(anchors,digest([scope,memoryId]),{scope,memoryId});
         if (r.category==='passage' && r.causal===-1) {
           body.title=passage(s,r.origin,r.generation,true,r.sourceId)?.visit??'抵达';
         }
-        const item={anchorRef,category:row.category,precision:r.tick!==null?'exact':r.generation?'segment':'unknown',at:r.tick,...presentation(r,body)};
+        // Stable across tabs, stays and revisions, but never accepted as a cursor or edit capability.
+        const recordRef=digest(['owner-record-v1',databaseId,s,memoryId]);
+        const item={anchorRef,recordRef,category:body.kind??r.category,isSummary:r.category==='summary',
+          precision:r.tick!==null?'exact':r.generation?'segment':'unknown',at:r.tick,...presentation(r,body)};
         if (nonce && item.title!=='历史记录') {
           const fields=r.category==='cognition'?{kind:'cognition',cognitionKind:body.kind,subject:body.subject,value:body.value,editableSubject:!['self_alias','owner_alias'].includes(body.kind)}:
             r.category==='summary'?{kind:'summary',text:body.summaryText,tags:body.semanticTags??[]}:
@@ -922,13 +950,12 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         }
         return item;
       });
-      const response={items,prevCursor:cursor('prev',rows[0]),nextCursor:cursor('next',rows.at(-1)),viewVersion:snap.viewVersion,state:items.length?'ready':'empty'};
+      const response={items,total:snap.total,prevCursor:cursor('prev',rows[0]),nextCursor:cursor('next',rows.at(-1)),viewVersion:snap.viewVersion,state:items.length?'ready':'empty'};
       pages.set(response,{auth:v.authority,mutation,s,tab});return response;
     }
     function validPage(id,response) {
       const old=pages.get(response);
-      return old?.auth===authority(identity({personaId:id})) && old.mutation===(one(
-        'SELECT mutation FROM memory_views WHERE soulId=? AND tab=?',old.s,old.tab)?.mutation??0);
+      return old?.auth===authority(identity({personaId:id})) && old.mutation===mutationOf(old.s,old.tab);
     }
     function rename(personaId,requestId,name,address) {
       const p=identity({personaId});

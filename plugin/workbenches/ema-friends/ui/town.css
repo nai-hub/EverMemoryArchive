@@ -1,5 +1,6 @@
 /* 星渡邮局 · palette and pixel art from EMA 正式版. See town-sources.txt.
-   星渡行程单 · 同一张工坊纸页先看起讫与寄存，再确认落点。 */
+   星渡行程单 · 同一张工坊纸页先看起讫与寄存，再确认落点。
+   星渡来信 · 沿用私聊气泡，用金色邮戳线分隔来信，读旧信时收起写信区。 */
 :root {
   color-scheme:dark;
   --bg:#11162b; --surface:#1b2240; --raised:#242d50; --hover:#303960; --line:#3a4365;
@@ -162,6 +163,17 @@ footer span:last-child { text-align:right; max-width:48%; text-overflow:ellipsis
 .thread-pill.idle { background:#242d50; border-color:#45527a; color:#d4defd; }
 .thread-receipt { width:fit-content; max-width:100%; margin:5px 0 0 auto; padding:3px 9px; border-radius:5px; border:1px solid #354168; background:#19213e; color:var(--quiet); font-size:12px; line-height:1.4; text-align:right; overflow-wrap:anywhere; }
 #history { overflow-anchor:none; }
+#letters { display:flex; flex-direction:column; height:100%; }
+.letters-head { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px 10px; padding:10px 14px; background:var(--surface); overflow:auto; max-height:45%; }
+.letters-head label { display:flex; gap:8px; align-items:center; white-space:nowrap; }
+.letters-head select { flex:1; text-overflow:ellipsis; }
+#letters-status { grid-column:1/-1; }
+#letters-scroll { flex:1; overflow:auto; overflow-anchor:none; padding:12px clamp(12px,2vw,24px); }
+#letters-scroll:focus-visible { outline-offset:-3px; }
+#letters-older { display:flex; margin:0 auto; }
+#letters-return { margin:8px 14px; flex:none; }
+.letter-origin { display:flex; gap:10px; align-items:center; font-size:13px; color:var(--gold); margin:14px 0; text-align:center; }
+.letter-origin::before,.letter-origin::after { content:''; flex:1 0 16px; border-top:1px dashed var(--line); }
 #chat-back,#thread-more { display:none; }
 .message:not(.mine) .bubble strong { color:var(--gold); }
 .mine .bubble strong { color:#ffe7a3; }
@@ -427,7 +439,10 @@ dialog::backdrop { background:#080d2499; backdrop-filter:blur(4px); }
 .transfer-route strong { color:var(--gold); font-size:17px; }
 .transfer-route>div { display:flex; align-items:flex-start; gap:8px; padding-bottom:12px; border-bottom:1px solid var(--line); }
 .transfer-route svg { margin-top:2px; color:var(--gold); }
-.transfer-progress { color:var(--gold); }
+.transfer-progress,.transfer-choice strong { color:var(--gold); }
+.transfer-admin { border-top:1px solid var(--line); padding-top:12px; }
+.transfer-admin button { color:#ffcfb3; }
+.transfer-choice .row { flex-wrap:wrap; }
 #transfer .actions { gap:8px; }
 @media(max-width:460px) {
   #transfer .actions button { flex:1 0 auto; padding-inline:12px; }

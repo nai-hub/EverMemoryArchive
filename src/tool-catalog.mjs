@@ -1,8 +1,9 @@
 import {createHash} from 'node:crypto';
 
-import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition} from './life-tools.mjs';
+import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,lifeV10Definition} from './life-tools.mjs';
 import {tools as conversation,idleNotebook,chatTools} from './conversation-tools.mjs';
 
+export const choiceCatalogVersion = 'ema-tools/10';
 export const perceptionCatalogVersion = 'ema-tools/8';
 export const culinaryCatalogVersion = 'ema-tools/7';
 export const ecologyCatalogVersion = 'ema-tools/6';
@@ -203,6 +204,23 @@ const perceptionList = [
 const perceptionEntries = new Map(perceptionList.map(e => [e.name, e]));
 const perceptionDigest = hash([perceptionCatalogVersion, ...perceptionEntries.values()]);
 
+// /10 is a turn-only overlay, never a stored policy or a migration target.
+const choiceTools=['rememberIntent','respond'];
+const choiceEntries=new Map(perceptionEntries);
+for (const name of choiceTools) {
+  const def=lifeV10Definition(name);
+  if (!boundedSchema(def.parameters)) throw Error('INVALID_TOOL_CATALOG');
+  choiceEntries.set(name,freeze({...perceptionEntries.get(name),version:'10',definitions:[def]}));
+}
+const choiceDigest=hash([choiceCatalogVersion,...choiceEntries.values()]);
+
+export function allowsChoices(policy,c,choices) {
+  return policy?.catalogVersion===perceptionCatalogVersion && policy.catalogDigest===perceptionDigest &&
+    choiceTools.every(name=>policy.tools.includes(name)) && c?.subjectKind==='persona' &&
+    !c.sessionId && !c.bindingVersion && !c.isPublicRoom && !c.privateLifeRecall && !c.scope && !c.room &&
+    ['view','resolve','apply'].every(key=>typeof choices?.[key]==='function');
+}
+
 export function toolHandler(name,subjectKind='persona') {
   const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name) ?? culinaryEntries.get(name) ?? perceptionEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry.handler:undefined;
@@ -220,6 +238,7 @@ export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersi
   if (subjectKind==='persona' && version===ecologyCatalogVersion) return ecologyDigest;
   if (subjectKind==='persona' && version===culinaryCatalogVersion) return culinaryDigest;
   if (subjectKind==='persona' && version===perceptionCatalogVersion) return perceptionDigest;
+  if (subjectKind==='persona' && version===choiceCatalogVersion) return choiceDigest;
 }
 
 function boundedSchema(schema,depth=0) {
@@ -243,7 +262,8 @@ export function catalogSnapshot(definitions,subjectKind='persona',catalogVersion
   if (original && (subjectKind!=='persona' || catalogVersion!==lifeCatalogVersion)) throw Error('INVALID_TOOL_CATALOG');
   const catalogDigest=original?originalLifeDigest:toolCatalogDigest(subjectKind,catalogVersion);
   if (!catalogDigest) throw Error('INVALID_TOOL_CATALOG');
-  const policy=name=>catalogVersion===perceptionCatalogVersion ? perceptionEntries.get(name)
+  const policy=name=>catalogVersion===choiceCatalogVersion ? choiceEntries.get(name)
+    : catalogVersion===perceptionCatalogVersion ? perceptionEntries.get(name)
     : catalogVersion===culinaryCatalogVersion ? culinaryEntries.get(name)
     : catalogVersion===ecologyCatalogVersion ? ecologyEntries.get(name)
     : catalogVersion===bionicCatalogVersion ? bionicEntries.get(name)
@@ -284,10 +304,13 @@ export function currentPolicy(person) {
     return policy.catalogDigest===person.toolCatalogDigest ? policy : null;
   } catch {return null;}
 }
-export function validToolSet(person,snapshot) {
+export function validToolSet(person,snapshot,c,choices) {
   if(!issued.has(snapshot) || snapshot.subjectKind!=='persona') return false;
   const policy=currentPolicy(person);
-  return !!policy && (!policy.catalogDigest || snapshot.catalogDigest===policy.catalogDigest) && snapshot.catalogVersion===(policy.catalogVersion??toolCatalogVersion) && snapshot.names.every(n=>toolHandler(n)==='conversation' || policy.tools.includes(n));
+  if (!policy || !snapshot.names.every(n=>toolHandler(n)==='conversation' || policy.tools.includes(n))) return false;
+  if (snapshot.catalogVersion===choiceCatalogVersion) return snapshot.catalogDigest===choiceDigest &&
+    choiceTools.every(name=>snapshot.names.includes(name)) && allowsChoices(policy,c,choices);
+  return (!policy.catalogDigest || snapshot.catalogDigest===policy.catalogDigest) && snapshot.catalogVersion===(policy.catalogVersion??toolCatalogVersion);
 }
 
 export function configuredToolPolicy(tools,{catalogVersion=null,newIdentity=false}={}) {

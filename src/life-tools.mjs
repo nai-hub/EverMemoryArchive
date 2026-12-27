@@ -336,3 +336,29 @@ export function validV8(name, args, subject = "persona") {
   if (name === "inspect") return conforms(args, v8Extended.get("inspect"));
   return validV7(name, args);
 }
+
+// ema-tools/10: a choice records intent only. Keep the /8 invitation and
+// commitment shapes separate, even where field names or decisions overlap.
+const proposal = object({operation:action('propose'),destinationRef:ref});
+const response = object({proposalRef:ref,decision:action('accept','decline','defer','withdraw')});
+export function lifeV10Definition(name,subject='persona') {
+  const def=lifeV8Definition(name,subject);
+  if (kindOf(subject)!=='persona') return def;
+  if (name==='rememberIntent') {
+    def.parameters.properties.operation.enum.push('propose');
+    def.description+=' Alternatively, propose: only operation and destinationRef from plan.choices.destinations. Records your proposal, not a move.';
+  } else if (name==='respond') {
+    const {properties}=def.parameters;
+    properties.proposalRef=structuredClone(ref);
+    properties.decision.enum.push('defer','withdraw');
+    def.parameters.required=['decision'];
+    def.description+=' For invitations use invitationRef and accept/decline/reschedule. Alternatively, use only proposalRef and a listed decision (accept/decline/defer/withdraw) from plan.choices.proposals. Records your choice, not a move.';
+  }
+  return def;
+}
+export function isChoiceCall(name,args) {
+  return (name==='rememberIntent' && conforms(args,proposal)) || (name==='respond' && conforms(args,response));
+}
+export function validV10(name,args,subject='persona') {
+  return validV8(name,args,subject) || (kindOf(subject)==='persona' && isChoiceCall(name,args));
+}

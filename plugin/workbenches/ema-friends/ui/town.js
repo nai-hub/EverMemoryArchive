@@ -265,7 +265,7 @@ async function request(signal, path, body, cancel = signal) {
   signal.throwIfAborted();
   cancel.throwIfAborted();
   const status = response.status;
-  if (status === 401 || (status === 403 && path !== 'growth' && path !== 'growth-edit' && path !== 'world/ai-draft')) {
+  if (status === 401 || (status === 403 && path !== 'world/history' && path !== 'growth' && path !== 'growth-edit' && path !== 'world/ai-draft')) {
     if (worldHeaders.has(signal)) removeRecovery(signal);
     showAccessError(status === 401
       ? '请回到 Penguin 登录，完成后再重试。'
@@ -1561,6 +1561,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     problem('核对编号已过期，结果仍未知。请先查看小镇现状，避免重复操作。');
     return true;
   }
+  let letters;
   let selected = state.people[0]?.id, publicChat = false, mobileThreadOpen = false, view = 'chat', spot, list = false;
   const mobileChatQuery = matchMedia('(max-width:760px) and (min-height:501px), (max-width:459px)');
   let writing = false, offline = false, getting = false, epoch = 0, toastTimer;
@@ -1600,7 +1601,8 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   }
   function choose(id, isPublic = false, openThread = false) {
     growthEasterClicks = 0; growthEasterLastClick = 0;
-    if (view === 'chat' && viewing) positions.set(viewing, readingPosition($('scroll')));
+    if (letters) clearLetters();
+    else if (view === 'chat' && viewing) positions.set(viewing, readingPosition($('scroll')));
     returnFocus = undefined;
     selected = id;
     publicChat = isPublic;
@@ -1610,7 +1612,8 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   }
   function navigate(next) {
     if (next !== 'settings') { growthEasterClicks = 0; growthEasterLastClick = 0; }
-    if (view === 'chat' && next !== view && viewing) positions.set(viewing, readingPosition($('scroll')));
+    if (letters && next !== view) clearLetters();
+    else if (view === 'chat' && next !== view && viewing) positions.set(viewing, readingPosition($('scroll')));
     if (next !== 'chat') hideMentionPicker();
     if (next !== 'world' && next !== 'chat') returnFocus = undefined;
     view = next;
@@ -1711,8 +1714,8 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     $('save-settings').disabled = locked || !limits || stale(limits);
     $('status-refresh').disabled = writing || getting;
     const unavailable = !publicChat && Boolean(modelWarning(s));
-    $('draft').disabled = unavailable;
-    $('send').disabled = locked || !room() || unavailable || !$('draft').value.trim() || stale(chat);
+    $('draft').disabled = !!letters || unavailable;
+    $('send').disabled = !!letters || locked || !room() || unavailable || !$('draft').value.trim() || stale(chat);
     text('length', `${$('draft').value.length} / 500`);
     const checkingStock = pendingWorld?.kind === 'restock';
     $('town-build').disabled = $('build').disabled = !state.world.places.length || checkingStock;
@@ -1773,7 +1776,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       return true;
     } catch (e) {
       if (signal.aborted || revision !== epoch) return;
-      offline = true; clearGrowth();
+      offline = true; clearGrowth(); clearLetters();
       text('sync', `连接中断 · 版本 ${APP_VERSION} · 上次读取 ${stamp(state.world.tick)}`);
       if (view === 'settings' && panel === 'status') renderSettings();
       problem(`${failure(e)} 当前显示上次读取的内容，已暂停提交。`);
@@ -1883,6 +1886,10 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       pages.set(key,{...cache,messages,loading:false});
     }
     state = data;
+    if (letters && (current()?.session !== letters.room || current()?.historyVersion !== letters.version)) {
+      clearLetters();
+      toast('查看权限或会话已变化，已关闭回顾。');
+    }
     if (data.appBudget) showBudgetReason(data.appBudget);
     done?.(data);
     syncGrowthEditFromState(data);
@@ -1973,6 +1980,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); }, {signal});
   signal.addEventListener('abort', () => {
     clearInterval(timer);
+    clearLetters();
     clearTimeout(toastTimer);
     clearTimeout(growthEditTimer);
     clearInterval(growthEditCountdownTimer);
@@ -2080,10 +2088,9 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     if (matchMedia('(max-width:760px)').matches) $('detail').scrollIntoView({block: 'start'});
   });
   click('info-growth', () => { closeSheet(); switchPanel('growth'); });
-  click('info-review', () => openHistory());
   function renderChat() {
     const p = current(), key = room();
-    if (key && viewing === key && !positions.has(key) && changed('chat-layout',[actor(),publicChat,p?.name])) {
+    if (!letters && key && viewing === key && !positions.has(key) && changed('chat-layout',[actor(),publicChat,p?.name])) {
       positions.set(key,readingPosition($('scroll')));
     }
     if (otherWorlds.length && $('welcome').hidden !== Boolean(key)) {
@@ -2091,7 +2098,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       else loadTransfers(welcomeMenu);
     }
     show('welcome', !key);
-    show('conversation', key);
+    show('conversation', key && !letters);
     text('count', `${state.people.length} 位朋友`);
     const threads = Array.isArray(state.chatThreads) ? state.chatThreads : [];
     const threadKey = threads.map(t => [t?.personaId, t?.name, t?.room, t?.roomKind, t?.lastReadSeq, t?.unreadCount, Boolean(t?.hasPendingMention), t?.lastMentionSeq, Boolean(t?.inFocusWindow)]);
@@ -2123,6 +2130,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       }));
     }
     renderSummary();
+    if (letters) return;
     if (!key) {
       text('room-title',''); text('audience','');
       $('thread-status').replaceChildren();
@@ -2394,7 +2402,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     if (!$('mention-picker').hidden && !$('composer').contains(event.target)) hideMentionPicker();
   }, {signal});
   submit('composer', () => {
-    if ($('send').disabled) return;
+    if (letters || $('send').disabled) return;
     const key = room(), draft = roomDrafts.get(key);
     const mentions = publicChat ? resolveMentions(draft.text, draft) : [];
     hideMentionPicker();
@@ -2447,7 +2455,96 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     sessionOptions();
     loadHistory(archiveRoom, true, true);
   }
-  for (const id of ['review','role-history']) click(id, () => openHistory());
+  click('role-history', () => openHistory());
+  // The merged Web transcript has no room key, receipts or send route. Keep
+  // it out of the local session caches, where sequence numbers are local.
+  function clearLetters() {
+    if (!letters) return;
+    letters.controller.abort();
+    letters = undefined;
+    $('letters-list').replaceChildren();
+    $('letters-source').replaceChildren();
+    text('letters-title',''); text('letters-status','');
+    show('letters-older',false); show('letters',false); show('conversation',!!room());
+  }
+  function returnToChat() {
+    clearLetters(); render();
+    $(mobileChatQuery.matches ? 'thread-more' : 'review').focus();
+  }
+  function openLetters(source = null) {
+    if (!current() || publicChat) return;
+    if (!current().historyVersion) return problem('暂时无法确认回顾权限，请刷新重试。');
+    if (!letters) positions.set(room(),readingPosition($('scroll')));
+    letters?.controller.abort();
+    letters = {id:selected,room:room(),version:current().historyVersion,source,cursor:null,controller:new AbortController()};
+    $('letters-list').replaceChildren();
+    if (!source) $('letters-source').value = '';
+    if (!$('letters-source').length) options('letters-source',[['','全部来源']],'');
+    text('letters-title',`${current().name} · 只读回顾`);
+    show('letters-older',false); show('conversation',false); show('letters',true);
+    controls();
+    readLetters();
+    $('letters-source').focus();
+  }
+  async function readLetters() {
+    const page = letters;
+    if (!page || page.busy) return;
+    const {id,source,cursor,controller} = page;
+    page.busy = true;
+    $('letters-older').disabled = true;
+    text('letters-status','正在读取私聊记录…');
+    try {
+      if (offline) throw Error('offline');
+      const data = await request(signal,'world/history',{id,source,cursor},controller.signal);
+      if (letters !== page || signal.aborted) return;
+      const {messages,sources,chronology,unavailable} = data;
+      const labels = new Map(sources.map(({ref,name},i) => [ref,
+        sources.some((s,j) => j !== i && s.name === name) ? `${name} · ${i+1}` : name]));
+      if (source && !labels.has(source) || !Array.isArray(messages) || messages.some(m => !labels.has(m.source) ||
+          source && m.source !== source || !['owner','friend'].includes(m.sender)) ||
+          data.cursor !== null && (!data.cursor || data.cursor === cursor || !messages.length)) throw Error('history');
+      options('letters-source',[['','全部来源'],...labels],source || '');
+      const scroll = $('letters-scroll'), list = $('letters-list');
+      const offset = scroll.scrollHeight - scroll.scrollTop;
+      const group = document.createDocumentFragment();
+      let previous;
+      for (const m of messages) {
+        if (!previous || previous.segment !== m.segment) {
+          group.append(node('p','letter-origin',labels.get(m.source)));
+        }
+        group.append(bubble({sender:m.sender === 'owner' ? null : id,text:m.text,at:m.at,seq:m.seq}));
+        previous = m;
+      }
+      if (cursor && previous && previous.segment === page.firstSegment) list.firstChild.remove();
+      if (messages.length) page.firstSegment = messages[0].segment;
+      list.prepend(group);
+      page.cursor = data.cursor;
+      page.busy = false;
+      $('letters-older').disabled = false;
+      show('letters-older',!!page.cursor);
+      text('letters-status',[unavailable && '部分来源暂不可查。',chronology === 'residence' && '按居住段排列，跨地时间可能不准确。',
+        !list.childElementCount && '暂无可查看的私聊记录。'].filter(Boolean).join(' '));
+      scroll.scrollTop = scroll.scrollHeight - (cursor ? offset : 0);
+      if (cursor) scroll.focus({preventScroll:true});
+    } catch {
+      if (letters !== page || signal.aborted) return;
+      controller.abort();
+      $('letters-list').replaceChildren(); $('letters-source').replaceChildren();
+      show('letters-older',false);
+      text('letters-status','暂时无法确认查看权限或记录已更新，请重新读取。');
+    }
+  }
+  for (const id of ['review','info-review']) click(id, () => {
+    if (!worldHeaders.get(signal)?.['x-ema-world']) return openHistory();
+    if (modal) closeSheet();
+    openLetters();
+  });
+  on('letters-source','change',() => openLetters($('letters-source').value || null));
+  click('letters-older',readLetters);
+  click('letters-reload',() => openLetters());
+  click('letters-return',returnToChat);
+  click('letters-local',() => { returnToChat(); openHistory(); });
+  on('letters','keydown',e => { if (e.key === 'Escape' && !e.isComposing) returnToChat(); });
   on('sessions', 'change', () => { archiveRoom = $('sessions').value; loadHistory(archiveRoom, true, true); });
   click('older-archive', () => loadHistory(archiveRoom, true));
   click('new-session', () => write('session', {id:selected}, modal, () => { closeSheet(); toast('已开始新会话，旧记录可在回顾中查看。'); }));
@@ -2554,42 +2651,122 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       transferPanel.closest('.sheet-body').scrollTop = 0;
       controls();
     };
-    function landing(places, resume, submit) {
+    function landing(places, title, submit, cancel = back) {
+      const resume = !!pending;
       const select = node('select');
       select.id = 'transfer-place';
       if (resume) select.add(new Option('请选择新的落点',''));
       for (const place of places) select.add(new Option(place.name,place.id));
       select.onchange = controls;
-      const confirm = button(resume ? '确认改选落点' : '确认穿越',() => {
+      const confirm = button(title,() => {
         if (!confirm.disabled && select.value) submit(select.value);
       },'primary');
       confirm.id = 'confirm-transfer';
-      return [node('label','',resume ? '改选落点' : '落点',select),node('div','inline actions',back,confirm)];
+      return [node('label','',resume ? '改选落点' : '落点',select),node('div','inline actions',cancel,confirm)];
     }
-    function preview() {
+    const choiceLabel = {
+      none:'尚无提议', introduced:'已介绍目的地', proposed:'本人主动提出', invited:'已邀请 · 尚未答复',
+      accepted:'本人已接受邀请', deferred:'本人决定稍后再说', withdrawn:'本人已撤回', declined:'本人已拒绝',
+      expired:'提议已过期', revoked:'提议已撤销',
+    };
+    function choiceStatus(choice) {
+      if (!choice || !Object.hasOwn(choiceLabel,choice.status) || !Number.isSafeInteger(choice.version)) return;
+      if (['proposed','accepted','introduced','invited','deferred'].includes(choice.status) &&
+          choice.expiresAt !== null && !(choice.expiresAt > Date.now())) return 'expired';
+      return choice.status;
+    }
+    // Proposals never enter transfer recovery. No timers, automatic invites
+    // or conversion of an unanswered invitation to a management operation.
+    async function updateChoice(c, action) {
+      if (writing || offline || signal.aborted || modal !== sheet) return;
+      writing = true; epoch++; sheet.changed = true;
+      statusLine.textContent = action ? '正在提交…' : '正在查看最新意愿…';
+      controls();
+      try {
+        const {source,ref,generation,choice} = c;
+        if (action) {
+          const result = await api('world/proposal',{requestId:crypto.randomUUID(),source,target:view.target,ref,generation,action,version:choice.version});
+          if (signal.aborted) return;
+          if (!choiceStatus(result) || result.version <= choice.version) throw Error('proposal');
+          c.choice = result;
+        } else {
+          const next = await transferPreview();
+          if (signal.aborted) return;
+          if (!next.landings.length || !next.candidates.some(x=>x.ref===ref)) throw Error('stale-view');
+          view = next;
+        }
+        preview(ref);
+      } catch (error) {
+        if (signal.aborted) return;
+        renderPanel(node('p','warning',error.conflict || error.message==='stale-view'
+          ? '朋友或世界已变化，请返回重新查看。' : '暂时无法确认提议状态，请返回核对，不要重复提交。'),back);
+      } finally {
+        if (!signal.aborted) {
+          writing = false; statusLine.textContent = ''; controls(); focusTransfer();
+        }
+      }
+    }
+    function preview(selectedRef) {
       const choose = node('select');
       choose.id = 'transfer-friend';
       const details = node('div','stack');
       details.setAttribute('aria-live','polite');
-      for (const [i,c] of view.candidates.entries()) choose.add(new Option(`${c.name} · ${c.sourceName}`,String(i)));
+      // Match the identifiers in the library and contact list. Names alone
+      // cannot identify a friend when two worlds use the same preset.
+      const friend = c => c.localId ? `${c.name} · ${c.localId}` : c.name;
+      const origin = c => `${c.sourceName} · ${c.source.worldInstanceId.slice(0,8)}`;
+      for (const [i,c] of view.candidates.entries()) choose.add(new Option(`${friend(c)} · ${origin(c)}`,String(i)));
+      if (selectedRef) choose.selectedIndex = view.candidates.findIndex(c=>c.ref===selectedRef);
       choose.onchange = () => {
         const c = view.candidates[choose.selectedIndex];
         // Unfinished includes paused work. Never claim the friend is doing it right now.
         const names = {read:'阅读',rest:'休息',sleep:'睡眠',focus:'持续观察',joint:'共同活动'};
         const activityNames = c.activities.map(a => Object.hasOwn(names,a) ? names[a] : '其他活动');
-        const route = node('div','paper transfer-route',node('strong','',c.name),
-          node('div','',icon('map'),node('span','',`从「${c.sourceName}」前往「${view.targetName}」`)),
+        const route = node('div','paper transfer-route',node('strong','',friend(c)),
+          node('div','',icon('map'),node('span','',`从「${origin(c)}」前往「${view.targetName} · ${view.target.worldInstanceId.slice(0,8)}」`)),
           node('p','',`未完成活动：${activityNames.join('、') || '无'}`),
           node('p','',`留在原地的物品：${c.items.join('、') || '无'}`));
-        details.replaceChildren(route,node('p','','朋友会离开原世界，带着记忆和身体状态来到这里。原世界会继续运行。'),
-          ...landing(view.landings,false,placeId => {
-            const {source,ref,generation} = c;
-            run({path:'world/transfer',body:{source,target:view.target,ref,generation,requestId:crypto.randomUUID(),placeId}});
-          }));
+        const {source,ref,generation,choice} = c;
+        const status = choiceStatus(choice);
+        const impact = node('p','','朋友会离开原世界，带着记忆和身体状态来到这里。原世界会继续运行。');
+        function confirmMove(confirmation) {
+          const voluntary = confirmation === 'voluntary';
+          const cancel = button('返回上一步',() => { choose.onchange(); choose.focus(); },'outline');
+          const warning = voluntary ? node('p','paper',`${choiceLabel[status]}。仅限这次迁居，提交时会再次核实本人意愿。`)
+            : node('p','warning','管理迁居将直接改变居住地，即使朋友未同意或已拒绝。操作将记为管理决定，不代表本人意愿。');
+          details.replaceChildren(route,impact,warning,...landing(view.landings,voluntary ? '确认自愿迁居' : '确认管理迁居',placeId => {
+            if (voluntary && choiceStatus(choice) !== status) return choose.onchange();
+            run({path:'world/transfer',body:{source,target:view.target,ref,generation,requestId:crypto.randomUUID(),placeId,
+              confirmation,...(voluntary && {proposalRef:choice.proposalRef})}});
+          },cancel));
+          controls(); $('transfer-place').focus();
+        }
+        const actions = node('div','inline actions');
+        const info = node('section','stack-sm transfer-choice',node('div','row',
+          node('strong','',status ? choiceLabel[status] : '暂不支持征询意愿'),button('刷新意愿',() => updateChoice(c))));
+        if (status) {
+          if (['none','revoked','declined','withdrawn','expired'].includes(status)) {
+            actions.append(button('介绍目的地',()=>updateChoice(c,'introduce'),'outline'),
+              button('发出邀请',()=>updateChoice(c,'invite'),'outline'));
+            info.append(node('small','','介绍后，朋友可以主动提出迁居。邀请只发送一次，未答复不算同意。新提议会替换原提议。'));
+          } else {
+            if (Number.isFinite(choice.expiresAt)) info.append(node('small','',`有效期至 ${stamp(choice.expiresAt/1000)}`));
+            if (status === 'introduced') actions.append(button('发出邀请',()=>updateChoice(c,'invite'),'outline'));
+            if (['proposed','accepted'].includes(status) && typeof choice.proposalRef === 'string' && choice.proposalRef)
+              actions.append(button('办理自愿迁居',()=>confirmMove('voluntary'),'primary'));
+            actions.append(button(status==='introduced' ? '撤回介绍' : '撤销提议',()=>updateChoice(c,'revoke'),'outline'));
+          }
+        } else info.append(node('small','','这位朋友当前无法通过工坊表达迁居意愿，不能办理自愿迁居。'));
+        info.append(actions);
+        details.replaceChildren(route,impact,info,node('div','row transfer-admin',back,
+          button('管理迁居',()=>confirmMove('administrative'),'outline')));
         controls();
       };
       choose.onchange();
       renderPanel(node('label','','选择朋友',choose),details);
+    }
+    function moveLabel({cause}) {
+      return cause === 'administrative' ? '管理迁居' : cause === 'voluntary' ? '自愿迁居' : '穿越';
     }
     function progress(status, places) {
       pending = status;
@@ -2597,11 +2774,11 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       const {issue,transferId,version,stage} = status;
       const stages = {PREPARED:'正在准备离开',IN_TRANSIT:'正在穿越',DEPARTED:'已离开原世界',STAGED:'正在准备到达',
         ASSIGNED:'正在核对落点',ARRIVED:'正在核对到达记录'};
-      const heading = node('strong','',`${view.targetName} · ${Object.hasOwn(stages,stage) ? stages[stage] : '等待核对'}`);
+      const heading = node('strong','',`${moveLabel(status)} · ${view.targetName} · ${Object.hasOwn(stages,stage) ? stages[stage] : '等待核对'}`);
       const check = button('查询进度',() => run());
       if (issue === 'LANDING_REQUIRED' && places.length) {
         renderPanel(node('div','row transfer-stage',heading,check),node('p','warning','原落点已不可用，请在这里重新选择落点。'),
-          ...landing(places,true,placeId => run({path:'world/transfer/resume',body:{transferId,version,requestId:crypto.randomUUID(),placeId}})));
+          ...landing(places,'确认改选落点',placeId => run({path:'world/transfer/resume',body:{transferId,version,requestId:crypto.randomUUID(),placeId}})));
       } else {
         const review = issue === 'PENDING_DELIVERY' && status.review;
         const message = review?.residents ? `原世界另有 ${review.residents} 位朋友的 ${review.count} 条旧记录待核对，其中 ${review.filtered} 条因权限变化将被过滤。本次只补齐他们各自的经历，之后再确认穿越朋友的记录。`
@@ -2637,6 +2814,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
           : await api('world/transfer/status?transferId='+encodeURIComponent(pending.transferId));
         if (signal.aborted) return;
         const {transferId,stage,issue} = status;
+        if (command?.body.confirmation && status.cause !== command.body.confirmation) throw Error('status');
         if (typeof transferId !== 'string' || !transferId || (pending && pending.transferId !== transferId) || !Number.isSafeInteger(status.version)) throw Error('status');
         if (issue === 'PENDING_DELIVERY' && command?.path === 'world/transfer') retryTransfers.set(transferId,command);
         else if (issue !== 'PENDING_DELIVERY') retryTransfers.delete(transferId);
@@ -2650,7 +2828,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
           sheet.changed = false;
           closeSheet();
           apply(data);
-          toast(`穿越完成，已到达「${view.targetName}」。`);
+          toast(`${moveLabel(status)}完成，已到达「${view.targetName}」。`);
         } else {
           pending = status;
           const fresh = issue === 'LANDING_REQUIRED' ? await transferPreview() : view;
@@ -4868,7 +5046,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       }
     }
   }
-  for (const [id,title] of Object.entries({profile:'档案',memory:'共同记忆',plans:'待办与约定',diary:'日记',memos:'备忘',growth:'成长',relations:'关系'})) {
+  for (const [id,title] of Object.entries({all:'全部',profile:'档案',memory:'共同记忆',plans:'待办与约定',diary:'日记',memos:'备忘',growth:'成长',relations:'关系'})) {
     const tab = button(title, () => { growthTab = id; renderGrowth(); });
     tab.dataset.tab = id;
     $('growth-tabs').append(tab);
@@ -5167,6 +5345,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     growth = undefined;
     renderGroupedCognitions();
     $('growth-items').replaceChildren();
+    text('growth-total','');
     text('growth-status',offline ? '连接中断，暂时无法确认查看权限。请刷新重试。' : '');
     for (const id of ['more-growth','prev-growth','new-growth']) show(id,false);
   }
@@ -5179,6 +5358,9 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
   function renderGrowth(refresh = false) {
     if (!activePanel('growth') || offline || signal.aborted) { clearGrowth(); return; }
     const info = current()?.growth;
+    const combined = !!info?.views?.all;
+    $('growth-tabs').querySelector('[data-tab=all]').hidden = !combined;
+    if (!combined && growthTab === 'all') growthTab = 'profile';
     const legacy = !Object.hasOwn(current(),'growth') && !worldHeaders.get(signal)?.['x-ema-world'];
     const version = legacy ? state.growthVersion ?? state.version : info?.views?.[growthTab];
     const authority = legacy ? version : info?.authority;
@@ -5226,18 +5408,24 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       }
       const list = $('growth-items');
       const keep = pos || (cursor && growthPosition());
-      const seen = new Set(cursor ? [...list.children].map(el => el.dataset.ref) : []);
+      // recordRef is stable across tabs. anchorRef only relocates a row in
+      // this particular tab (and is the fallback for older projections).
+      const seen = new Set(cursor ? [...list.children].map(el => el.dataset.record) : []);
       const entries = [];
       for (const item of data.items) {
         if (legacy && page.hasGrouped && item.source === '跨场景稳定认知 · 只读') continue;
-        if (!legacy && seen.has(item.anchorRef)) continue;
-        seen.add(item.anchorRef);
+        const record = item.recordRef || item.anchorRef;
+        if (!legacy && seen.has(record)) continue;
+        seen.add(record);
         const time = item.precision === 'segment' ? '具体时间不详' : Number.isFinite(item.at) ? stamp(item.at) : '时间不详';
         const kind = Object.hasOwn(growthKinds,item.category) ? growthKinds[item.category] : '';
         const status = growthProgressOptions.find(([key]) => key === item.status)?.[1] || item.status;
+        const summary = item.isSummary || item.category === 'summary';
         const entry = node('article','record',node('strong','',item.title),node('p','',item.text),
-          node('small','',[kind !== item.title && kind,`来源 · ${item.source || '未注明'}`,time,status].filter(Boolean).join(' · ')));
-        if (!legacy) entry.dataset.ref = item.anchorRef;
+          node('small','',[!summary && kind !== item.title && kind,`来源 · ${item.source || '未注明'}`,time,status].filter(Boolean).join(' · ')));
+        if (summary) entry.prepend(node('small','','阶段摘要 · 整理自过往经历'));
+        else if (['passage','exchange','moment'].includes(item.category)) entry.prepend(node('small','','原始经历'));
+        if (!legacy) { entry.dataset.ref = item.anchorRef; entry.dataset.record = record; }
         const actions = [], p = current();
         if (legacy && item.room && (p.session === item.room || p.sessions.some(s => s.id === item.room))) {
           actions.push(button('查看原会话', () => openHistory(item.room),'outline'));
@@ -5248,7 +5436,11 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
         if (actions.length) entry.append(node('div','inline record-actions',...actions));
         entries.push(entry);
       }
-      if (!cursor) list.replaceChildren();
+      if (!cursor) {
+        list.replaceChildren();
+        text('growth-total',tab === 'all' && Number.isSafeInteger(data.total) && data.total >= 0
+          ? `共 ${data.total} 条可见记录 · 同一记录在多个栏目只计一次` : '');
+      }
       if (direction === 'prev') list.prepend(...entries);
       else list.append(...entries);
       if (direction !== 'prev') page.next = legacy ? data.more && data.next : data.nextCursor;
@@ -5261,7 +5453,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       page.busy = false;
       if (!legacy && cursor && e.code === 'STALE_VERSION') {
         const anchor = growthPosition();
-        $('growth-items').replaceChildren(); page.next = page.prev = page.snapshot = null;
+        $('growth-items').replaceChildren(); text('growth-total',''); page.next = page.prev = page.snapshot = null;
         // A stale cursor can also mean a new residence or revoked permission.
         // Recheck the selected resident before sending any previously seen reference.
         page.busy = true; growthControls(page);

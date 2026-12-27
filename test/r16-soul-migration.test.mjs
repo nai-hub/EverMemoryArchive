@@ -48,7 +48,7 @@ test('R16-06 · idempotent round trip, distinct local names, one residence, orig
   const back=await f.preview(a);
   const traveler=back.candidates.find(p=>p.generation===2);
   assert.ok(traveler);
-  const returned=await req('world/transfer',a,{source:traveler.source,target:back.target,ref:traveler.ref,generation:2});
+  const returned=await req('world/transfer',a,{confirmation:'administrative',source:traveler.source,target:back.target,ref:traveler.ref,generation:2});
   assert.equal(returned.stage,'DONE',JSON.stringify(returned));
   assert.equal(read(a,"SELECT profile FROM people WHERE personaId='alice'")[0].profile,old.profile);
   assert.equal(read(a,"SELECT count(*) n FROM town_sessions WHERE persona='alice'")[0].n,1);
@@ -234,7 +234,7 @@ test('R16-06 · four personal settings follow the soul A→B→A→B, not a name
   const go=async(w,g)=>{
     const {target,candidates}=await f.preview(w);
     const {ref,generation,source}=candidates.find(c=>c.name==='alice' && c.generation===g);
-    const command={target,ref,generation,source,requestId:randomUUID()};
+    const command={confirmation:'administrative',target,ref,generation,source,requestId:randomUUID()};
     assert.equal((await req('world/transfer',w,command)).stage,'DONE');return command;
   };
   const old=await save(a,first);await req('settings',a,old);

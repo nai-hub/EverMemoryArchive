@@ -92,6 +92,50 @@ export function roomMemoryKey(room,version) {
   return digest([sessionKey(route(room,version)),version]);
 }
 
+// I11 owner projection. A historical town need not be running. In particular,
+// do not construct townRoom (DDL, backfills) or use the persona read tools.
+export function ownerLetters(db,{personaId,soulId,generation,transferId},project) {
+  const actor=db.prepare(`SELECT p.permissionVersion,p.runtimeGeneration FROM town_presence r
+    JOIN people p USING(personaId) JOIN town_people t ON t.id=r.personaId
+    JOIN town_sessions s ON s.id=t.session AND s.persona=t.id AND s.id!='public'
+    WHERE r.personaId=? AND r.soulId=? AND r.generation=? AND r.transferId IS ?
+      AND p.enabled=1 AND p.permissionVersion>0 AND p.runtimeGeneration>0 AND r.state=?`).get(
+    personaId,soulId,generation,transferId,transferId===null?'PRESENT':'AWAY');
+  if (!actor) return null;
+  // As in the migration, the original departure must still have the same
+  // authority. Leaving retires the runtime, not the owner's Web transcript.
+  if (transferId!==null && !db.prepare(`SELECT 1 FROM town_passages p JOIN outbox o USING(eventId)
+    WHERE p.transferId=? AND p.personaId=? AND p.stage='DEPARTED' AND o.recipientRef=p.personaId
+      AND o.consumerId='personal' AND o.purpose='memory' AND o.permissionVersion=?
+      AND json_extract(o.payload,'$.self')=1`).get(transferId,personaId,actor.permissionVersion)) return null;
+
+  // Only town_sessions binds the local Web account to the installation
+  // owner. Never look up an external account or infer a room from its name.
+  const rooms=db.prepare(`SELECT id FROM town_sessions WHERE persona=? AND id!='public' ORDER BY id`).all(personaId)
+    .filter(r=>id(r.id)).map(r=>r.id);
+  const authority=digest([actor,rooms.map(room=>sessionKey(route(room,actor.permissionVersion)))]);
+  return project(authority,function read(before,limit,observe) {
+    const rows=db.prepare(`SELECT m.seq,m.at,m.sender,m.text FROM town_messages m
+      WHERE m.room IN (SELECT value FROM json_each(?)) AND m.seq BETWEEN 1 AND ?
+        AND (m.sender IS NULL OR m.sender=?)
+        AND NOT EXISTS(SELECT 1 FROM town_inputs i WHERE i.seq=m.seq AND i.persona<>?)
+      ORDER BY m.seq DESC`).iterate(JSON.stringify(rooms),before??Number.MAX_SAFE_INTEGER,personaId,personaId);
+    const ceiling=seconds(db.prepare('SELECT host_ms FROM ema_store WHERE singleton=1').get().host_ms);
+    const messages=[];
+    let previous=ceiling;
+    for (const {seq,at,sender,text} of rows) {
+      if (sender!==null && containsToolProtocol(text)) continue;
+      // Only the first page checks host ordering over the snapshot. Following
+      // pages seek by source sequence, even if later inserts are backdated.
+      if (before===undefined) observe(at,at>0 && at<=previous);
+      previous=at;
+      if (messages.length<limit) messages.push({seq,at,sender:sender===null?'owner':'friend',text});
+      if (before!==undefined && messages.length===limit) break;
+    }
+    return messages;
+  });
+}
+
 export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,identity,channels,active,available,changed,cleanup,growth,onChatCommitted,focusWindowMs=FOCUS_WINDOW_MS,callLimits=penguinCallLimits}) {
   const one=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
   // Hide legacy role output before pagination and before building model context.

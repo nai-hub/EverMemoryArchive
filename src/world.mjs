@@ -5,8 +5,8 @@ import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-ru
 import {createCatalogRegistry, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
 import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
 import {createRegionRegistry, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
-import {toolHandler,toolPolicy,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
-import {toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,validArgs,validV2,validV3,validV5,validV6,validV7,validV8} from './life-tools.mjs';
+import {toolHandler,toolPolicy,currentPolicy,allowsChoices,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
+import {toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,validArgs,validV2,validV3,validV5,validV6,validV7,validV8,validV10,isChoiceCall} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
@@ -173,10 +173,10 @@ function exact(obj, keys) {
   });
 }
 
-function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false, v7 = false, v8 = false) {
+function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false, v7 = false, v8 = false, v10 = false) {
   if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
   const { callId, name, args } = call;
-  const ok = v8 ? validV8(name, args) : v7 ? validV7(name, args) : v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
+  const ok = v10 ? validV10(name,args) : v8 ? validV8(name, args) : v7 ? validV7(name, args) : v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
   return ok ? structuredClone({callId,name,args}) : null;
 }
 
@@ -193,7 +193,7 @@ const businessKey = (c, callId) => c.subjectKind === 'world_agent'
   ? digest([c.worldInstanceId, 'world_agent', c.turnId, callId])
   : digest([c.worldInstanceId, c.personaId, c.turnId, callId]);
 
-export function createWorld({ db, tx, now, authorize, publish, clock=now, person, privateLetter, plans, body, memory, goals, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
+export function createWorld({ db, tx, now, authorize, publish, clock=now, person, privateLetter, plans, body, memory, goals, choices, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
   const {resolveDefId, salienceTierOf, getDef, visualCategoryOf} = createCatalogRegistry(customPack(db));
   if (![tx, now, authorize, publish].every(fn => typeof fn === 'function')) throw new TypeError('world dependencies');
   function write(fn) {
@@ -1177,6 +1177,10 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       domain = worldAgent.apply(c, call, target, receiptId, key, payload);
       visible = domain.visible;
     }
+    else if (target.proposalTarget) {
+      // Only the choice receipt belongs here, never an I07 effect or social event.
+      visible=choices.apply(c,call,target.proposalTarget,receiptId).visible;
+    }
     else if (name === 'observe') visible = target;
     else if (target.object) {
       effect=objects.apply(c,name,target,s,receiptId,at);
@@ -1299,15 +1303,18 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const v5=subjectKind==='persona' && c.bionicMemory;
     const v3=subjectKind==='persona' && c.lifeV3;
     const v2=subjectKind==='persona' && c.lifeV2;
-    const call = parseCall(raw, subjectKind, v2, v3, v5, v6, v7, v8);
+    const v10=v8 && !!choices && allowsChoices(currentPolicy(person?.(c.personaId)),c,choices);
+    const call = parseCall(raw, subjectKind, v2, v3, v5, v6, v7, v8, v10);
     if (!call || (c.originalPlan && call.name==='viewPlan' && call.args.pageRef)) {
       const knownDef = v8 ? lifeV8Definition(raw?.name) : v7 ? lifeV7Definition(raw?.name) : v6 ? lifeV6Definition(raw?.name) : v5 ? lifeV5Definition(raw?.name) : toolDefinition(raw?.name, subjectKind);
       return rejected(text(raw?.name) && !knownDef
         ? 'CAPABILITY_UNAVAILABLE' : 'INVALID_ARGUMENT');
     }
+    const choice=v10 && isChoiceCall(call.name,call.args);
     const payload = canonicalDigest([call.name, call.args]);
     function check() {
-      if (!allowed(c)) return { result: rejected('FORBIDDEN') };
+      if (!allowed(c) || (choice && !allowsChoices(currentPolicy(person(c.personaId)),c,choices)))
+        return { result: rejected('FORBIDDEN') };
       const key = businessKey(c, call.callId);
       const result = replay(c, key, payload);
       if (result) return { result };
@@ -1316,6 +1323,10 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
         return { key, s: null, target: worldAgent.resolve(c, call) };
       }
       const s = scene(c);
+      if (choice) {
+        const resolved=s && !body?.sleeping(c) && choices.resolve(c,call);
+        return {key,s,target:resolved ? {proposalTarget:resolved} : null};
+      }
       const target=s && resolve(s,call);
       const linked=call.args.commitmentRef && call.name!=='rememberIntent';
       return {key,s,target:linked && !target?.rejected?goals?.associate(c,call,target):target};
@@ -1324,7 +1335,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (first.result) return first.result;
     if (first.target && !first.target.rejected) beforeCommit?.();
     return write(() => {
-      if (!parseCall(call, subjectKind, v2, v3, v5, v6, v7, v8)) return rejected('INVALID_ARGUMENT');
+      if (!parseCall(call, subjectKind, v2, v3, v5, v6, v7, v8, v10)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();

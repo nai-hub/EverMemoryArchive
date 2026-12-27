@@ -175,6 +175,7 @@ function memoryDescription(source,d) {
   const view={name,place,self};
   if (self===true && text(d.worldName)) {
     view.worldName=d.worldName;
+    if (['administrative','voluntary'].includes(d.cause)) view.cause=d.cause;
     if (source==='resident.arrived' && ['首次来到','再次回到'].includes(d.visit)) view.visit=d.visit;
   }
   return view;
@@ -915,9 +916,10 @@ function baseSummarizeMemoryWhat(frag) {
   switch (frag?.source) {
     case 'resident.departed':
     case 'resident.arrived': {
-      const {self,name,place,worldName,visit}=memoryDescription(frag.source,d);
+      const {self,name,place,worldName,visit,cause}=memoryDescription(frag.source,d);
       const action=frag.source==='resident.departed' ? '离开了' : visit ?? '抵达';
-      return `${self?'我':name}${action}${worldName ? `${worldName}（${place}）` : place}`;
+      const reason=cause==='administrative'?'管理迁居：':cause==='voluntary'?'自愿迁居：':'';
+      return `${reason}${self?'我':name}${action}${worldName ? `${worldName}（${place}）` : place}`;
     }
     case 'message.received':
     case 'speech.heard':

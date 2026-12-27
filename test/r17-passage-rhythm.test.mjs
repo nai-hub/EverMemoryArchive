@@ -60,6 +60,8 @@ test('R17-07 · completed A→B→A→B, one receipt per direction, owner page a
   assert.doesNotMatch(JSON.stringify(answer),/transferId|soulId|receipt|eventId|重逢|兴奋/);
   const direct=await ask(target,'alice','重返轨道站');
   assert.deepEqual(direct.answer.memories.map(r=>r.description.visit),['再次回到']);
+  assert.equal(direct.answer.memories[0].description.cause,'administrative');
+  assert.doesNotMatch(JSON.stringify(answer),/administrative|voluntary/);
   assert.equal(read(b,"SELECT count(*) n FROM facts WHERE kind='resident.arrived'")[0].n,2);
   assert.equal(read(null,"SELECT count(*) n FROM memory_inbox WHERE consumerId='personal' AND purpose='memory' AND filtered=0")[0].n>=6,true);
   assert.equal(read(null,"SELECT count(*) n FROM memory_entries WHERE category='passage'")[0].n,6);

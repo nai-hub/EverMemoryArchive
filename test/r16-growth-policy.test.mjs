@@ -105,7 +105,7 @@ async function universe(t) {
   const transfer=async(w,name)=>{
     const {candidates,target}=await req('world/transfer/preview',w);
     const {ref,generation,source}=candidates.find(p=>p.name===name);
-    assert.equal((await req('world/transfer',w,{ref,generation,source,target})).stage,'DONE');
+    assert.equal((await req('world/transfer',w,{confirmation:'administrative',ref,generation,source,target})).stage,'DONE');
   };
   return {a,b,req,read,pulse,transfer,steps,requests,outputs};
 }

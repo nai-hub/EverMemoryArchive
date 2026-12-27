@@ -181,11 +181,15 @@ export function soulTransfers({store,handles,scope,registry}) {
     targetId TEXT NOT NULL,isReturn INTEGER NOT NULL,placeId TEXT NOT NULL,stage TEXT NOT NULL,
     version INTEGER NOT NULL,issue TEXT,sourceTick INTEGER,preparation TEXT,seq INTEGER,summary TEXT,targetReceipt TEXT,
     CHECK(fromWorld<>toWorld)) STRICT;
+    CREATE TABLE IF NOT EXISTS transfer_confirmations(
+      transferId TEXT PRIMARY KEY REFERENCES soul_transfers,cause TEXT NOT NULL CHECK(cause IN ('voluntary','administrative')),
+      proposalId TEXT UNIQUE,choiceVersion INTEGER,choiceReceipt TEXT UNIQUE,confirmedAt INTEGER NOT NULL,
+      CHECK((cause='voluntary')=(choiceReceipt IS NOT NULL))) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS one_passage ON soul_transfers(soulId) WHERE stage!='DONE';`);
     if (!one("SELECT 1 FROM pragma_table_info('soul_transfers') WHERE name='autoAttempts'"))
       db.exec('ALTER TABLE soul_transfers ADD COLUMN autoAttempts INTEGER NOT NULL DEFAULT 0 CHECK(autoAttempts>=0)');
   });
-  const get=id=>one('SELECT * FROM soul_transfers WHERE transferId=?',id);
+  const get=id=>one('SELECT t.*,c.cause FROM soul_transfers t LEFT JOIN transfer_confirmations c USING(transferId) WHERE transferId=?',id);
   const active=id=>!!one(`SELECT 1 FROM soul_transfers WHERE ${open} AND (fromWorld=? OR toWorld=?)`,id,id);
   const reservations=id=>one(`SELECT count(*) n FROM soul_transfers WHERE ${open} AND toWorld=?`,id).n;
   const reserved=(world,id)=>!!one(`SELECT 1 FROM soul_transfers WHERE ${open} AND toWorld=? AND targetId=?`,world,id);
@@ -198,7 +202,7 @@ export function soulTransfers({store,handles,scope,registry}) {
   }
   function status(id,target) {
     const r=get(id);check(r && r.toWorld===target,'NOT_FOUND');
-    const result={transferId:id,stage:r.stage,version:r.version,issue:r.issue};
+    const result={transferId:id,stage:r.stage,version:r.version,issue:r.issue,...(r.cause && {cause:r.cause})};
     const src=handles.get(r.fromWorld);
     if (r.stage==='DEPARTED' && r.issue==='PENDING_DELIVERY' && running(src)) {
       try {
@@ -218,14 +222,13 @@ export function soulTransfers({store,handles,scope,registry}) {
       for (const p of port(src).candidates()) if (!transferring(p.soulId)) {
         const {name,generation,activities,items}=p;
         const ref=digest([source,target,p]);
-        candidates.push({source,sourceName:src.row.name,name,generation,ref,activities,items});
+        candidates.push({source,sourceName:src.row.name,localId:p.personaId,name,generation,ref,activities,items,choice:src.choices?.preview(p,h.row)??null});
       }
     }
     const pending=all(`SELECT transferId FROM soul_transfers WHERE toWorld=? AND ${open}`,h.id).map(r=>status(r.transferId,h.id));
     return {target,targetName:h.row.name,candidates,pending,landings:port(h).landings()};
   }
-  function start(h,b,key) {
-    check(exact(b,['requestId','source','target','ref','generation',...('placeId' in b?['placeId']:[])]));
+  function select(h,b) {
     check(b.source && b.target && typeof b.ref==='string' && Number.isSafeInteger(b.generation) &&
       (!Object.hasOwn(b,'placeId') || typeof b.placeId==='string'));
     const view=preview(h),selected=view.candidates.find(p=>p.ref===b.ref);
@@ -234,17 +237,42 @@ export function soulTransfers({store,handles,scope,registry}) {
     const from=b.source.worldInstanceId,src=handles.get(from),to=h.id;
     const p=port(src).candidates().find(p=>digest([b.source,b.target,p])===b.ref);
     check(p && !transferring(p.soulId),'STALE_VERSION');
+    return {p,src,from,to,view};
+  }
+  function propose(h,b,key,reserve) {
+    check(exact(b,['requestId','source','target','ref','generation','version','action']) &&
+      Number.isSafeInteger(b.version) && ['introduce','invite','revoke'].includes(b.action));
+    // A source commit may survive a lost coordinator acknowledgement.
+    const prior=handles.get(b.source?.worldInstanceId)?.choices?.prior(b.requestId,key);
+    if (prior) return prior;
+    const {p,src}=select(h,b);
+    check(src.choices,'CAPABILITY_UNAVAILABLE');
+    return src.choices.propose(p,h.row,b,key,reserve);
+  }
+  function start(h,b,key) {
+    const voluntary=b.confirmation==='voluntary';
+    check((voluntary || b.confirmation==='administrative') && exact(b,['requestId','source','target','ref','generation',
+      'confirmation',...(voluntary?['proposalRef']:[]),...('placeId' in b?['placeId']:[])]));
+    const {p,src,from,to,view}=select(h,b);
     const placeId=b.placeId??view.landings[0]?.id;
     check(view.landings.some(p=>p.id===placeId),'INVALID_ARGUMENT');
     const old=registry.local(to,p.soulId);
     const id=old??(port(h).occupied(p.personaId) || reserved(to,p.personaId)?'s'+randomUUID().replaceAll('-','').slice(0,24):p.personaId);
     check(old?port(h).returning(id,p.soulId):!port(h).occupied(id),'CONFLICT');
     check(port(src).preflight(p.personaId),'DELIVERY_REVIEW_REQUIRED');
+    // No await between choice validation and PREPARED. The registry writer
+    // serializes confirmation; current() rejects new choices after this cut.
+    const choice=voluntary?src.choices?.confirm(p,h.row,b.proposalRef):null;
+    check(!voluntary || choice,'STALE_VERSION');
     const transferId=randomUUID();
     registry.reserve(to,p.soulId,id);
     write(`INSERT INTO soul_transfers(transferId,requestId,commandDigest,soulId,fromWorld,toWorld,generation,sourceId,targetId,
       isReturn,placeId,stage,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,'PREPARED',1)`,
       transferId,b.requestId,key,p.soulId,from,to,p.generation+1,p.personaId,id,+!!old,placeId);
+    const at=store.now();
+    check(!choice || at<choice.expiresAt,'STALE_VERSION');
+    write('INSERT INTO transfer_confirmations VALUES(?,?,?,?,?,?)',transferId,b.confirmation,
+      choice?.proposalId??null,choice?.version??null,choice?.receiptId??null,at);
     return transferId;
   }
   function resume(h,b) {
@@ -328,5 +356,5 @@ export function soulTransfers({store,handles,scope,registry}) {
       advance(transferId);
     }
   }
-  return {start,resume,preview,status,advance,active,reservations,reserved,transferring,recover};
+  return {start,propose,resume,preview,status,advance,active,reservations,reserved,transferring,recover};
 }

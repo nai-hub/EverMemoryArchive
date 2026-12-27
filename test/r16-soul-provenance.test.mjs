@@ -51,7 +51,7 @@ async function fixture(t) {
   const transfer=async(w,name)=>{
     const {candidates,target}=await req('world/transfer/preview',w);
     const {ref,generation,source}=candidates.find(p=>p.name===name);
-    assert.equal((await req('world/transfer',w,{ref,generation,source,target})).stage,'DONE');
+    assert.equal((await req('world/transfer',w,{confirmation:'administrative',ref,generation,source,target})).stage,'DONE');
   };
   const grant=(category,value)=>read(null,db=>db.prepare(`SELECT e.origin,e.revision,g.independent,g.self,g.owner,g.public,g.session
     FROM memory_entries e JOIN memory_revisions r USING(soulId,memoryId,revision)
