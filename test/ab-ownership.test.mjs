@@ -7,10 +7,16 @@ import {setup,settings,tool,sdk,data,result} from './ab-fixture.mjs';
 // An explicit file/table allowlist, including trigger bodies. Multiple kernel
 // files implement one consistency domain. An isolated restore never runs live.
 const writers={
+  'player-exchange':'world_entities coast_exchange',
+  'player-coast':'world_entities entity_containers entity_origins',
+  'coast-path':'coast_position coast_ground coast_course world_actors',
+  'player-social':'social_speeches social_hearing player_hearing_pending',
+  player:'player_binding player_receipts player_travel player_heard world_actors world_entities',
+  'player-world':'world_actors world_entities',
   cleanup:'cleanup_failures',
   'town-upgrade':'town_feature_upgrades',
   cognition:'soul_recall_proofs soul_turn_grants cognition_soul cognition_soul_grants cognition_soul_stages cognition_successors cognition_continuity life_habit_controls cognition_history cognition_memory_meta cognition_sleep_jobs cognition_summaries cognition_fts cognition_fts_config cognition_fts_content cognition_fts_data cognition_fts_docsize cognition_fts_idx intent_scope intent_continuations intentions memory_associations persona_cognitions relationship_evidence',
-  core:'native_calls social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
+  core:'native_calls resident_inputs social_cooldown social_wakes world_agent_calls world_agent_turns world_clock',
   delivery:'delivery_review_ack delivery_claim delivery_continuity delivery_filter experiences fact_scope facts inbox outbox',
   'soul-memory':'memory_install memory_migration memory_manifest memory_heads life_segments memory_entries memory_revisions memory_sources memory_grants memory_inbox memory_receipts memory_changes memory_reinforcement memory_views memory_timeline memory_terms memory_commands memory_fences memory_sequence memory_delivery_scope',
   'soul-transfer':'soul_transfers town_passages transfer_confirmations',
