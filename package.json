@@ -22,6 +22,7 @@
     "preview:friends": "node scripts/preview-friends.mjs",
     "preview:harbor": "node scripts/preview-friends.mjs --harbor",
     "test:town:browser": "node scripts/browser-town.mjs",
+    "test:harbor:browser": "node scripts/browser-harbor.mjs",
     "test:friends:browser": "node scripts/browser-friends.mjs",
     "friends:archive": "node scripts/archive-friends.mjs",
     "friends:install": "node scripts/install-friends.mjs"

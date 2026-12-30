@@ -24,7 +24,7 @@ const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',mode
 const plugin=await import(join(sourcePreview?repo:lib,'vendor/companion/qqbot.mjs'));
 const {companionBilibili}=await import(join(engine,'town-bilibili.mjs'));
 const {hostConnections}=await import(join(engine,'town-connections.mjs'));
-export async function preview({town=false,choose,sceneTools=false,multiworld=false,draft,harborOptions}={}) {
+export async function preview({town=false,choose,sceneTools=false,multiworld=false,draft,harborOptions,harborFixture}={}) {
   const {sceneCatalogVersion} = sceneTools ? await import(join(engine,'tool-catalog.mjs')) : {};
   const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
   // The packaged host persists and validates fixture settings in the temp
@@ -58,8 +58,10 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
   const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml','icon.webp':'image/webp'};
   // No credentials or live SDK route in the preview. Integration tests may
   // pass a synthetic provider explicitly, never through a browser parameter.
+  if(harborFixture&&(!harborFixture.generate||!harborFixture.listModels))throw Error('Missing synthetic transport');
   const harbor=town && (harborOptions?createHarborHost(harborOptions):createHarborAccess({
-    root:process.env.PENGUIN_HOME??join(homedir(),'.penguin/data'),projectId:'default_project'
+    root:process.env.PENGUIN_HOME??join(homedir(),'.penguin/data'),projectId:'default_project',
+    ...(harborFixture&&{sdk,sdkPath:harborFixture.sdkPath,generate:harborFixture.generate,listModels:harborFixture.listModels})
   }));
   const generated=new Map();
   if(town){

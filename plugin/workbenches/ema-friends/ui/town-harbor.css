@@ -23,6 +23,7 @@ dialog.sea {
 .sea :is(.sea-hud,.sea-labels) button{pointer-events:auto}
 .sea .sea-blind{display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;letter-spacing:.14em;color:#fff7dc;background:#163e4d}
 .sea .sea-blind p{color:inherit}
+.sea .sea-fee-notice{width:min(90vw,460px);margin-bottom:12px;line-height:1.85;font-size:16px;letter-spacing:.03em}
 .sea .sea-blind button{color:var(--ink)}
 .sea[data-art=off] .sea-viewport{background:linear-gradient(137deg,#195967,#303b50)}
 .sea .sea-icon{display:inline-block;position:relative;flex:0 0 auto;width:24px;height:24px;vertical-align:middle}

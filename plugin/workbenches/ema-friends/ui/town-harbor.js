@@ -79,6 +79,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
   let expiry=0,expires,poll,notice,hearing,frame,prevFocus,reading=false,stopQueued=false;
   let labelsDrawn=[],held=new Map(),sprinting=false,look,drag,area,pendingInput,journey;
   let lastHit=-Infinity,draft='',spoken,target,receiptPending,confirmAction;
+  let chargePossible=false,heartbeat,pulseTimer,exiting=false;
   const on=(el,type,fn,opts={})=>el.addEventListener(type,fn,{...opts,signal:local});
   function action(text,fn,cls='',label){
     const el=button(text,()=>{if(local.aborted)return;
@@ -177,12 +178,70 @@ export async function openHarbor({world,signal,chat,returnTo}){
     sheet.hidden=true;paper.replaceChildren();activePage=null;draft='';spoken=selected=target=undefined;
     labels.hidden=true;bottom.replaceChildren();info('');
   }
-  function close(sendTo){
-    if(local.aborted)return;
+  function stopHeartbeat(){
+    clearTimeout(pulseTimer);heartbeat=null;
+  }
+  function beginHeartbeat(key){
+    if(!key||expired()||!available())return;
+    stopHeartbeat();heartbeat=key;
+    async function beat(){
+      if(key!==heartbeat||expired()||!available())return;
+      try{
+        const res=await request('ai/pulse',{heartbeat:key},3400);
+        if(res.ok!==true)throw Error('STALE_VIEW');
+        if(key===heartbeat)pulseTimer=setTimeout(beat,2400);
+      }catch{
+        if(key===heartbeat&&!local.aborted)feeWarning();
+      }
+    }
+    pulseTimer=setTimeout(beat,2400);
+  }
+  // Only a confirmed start can arm the foreground lease. Re-reading an active
+  // snapshot after losing contact must not renew it or resume any billing.
+  function feeWarning(leaving=false){
+    ++gen;clear();stopHeartbeat();chargePossible=true;busy=exiting=false;
+    mode='play';loading('');
+    const line='没有收到停用确认，AI 仍可能计费。海港已停止续期，服务端在最后一次续期 8 秒后停止新请求。已发出的请求仍可能产生费用。';
+    const verify=action('停用并核验',async()=>{
+      if(busy||!session)return;
+      const epoch=gen;busy=true;verify.disabled=true;
+      try{
+        const r=await request('ai/stop',{});
+        if(epoch!==gen||local.aborted)return;
+        if(r.life?.active!==false)throw Error('UNKNOWN');
+        chargePossible=false;busy=false;
+        if(leaving)return void close();
+        if(receiptPending){uncertain();return;}
+        accept(r,now());info('已确认 AI 生活停止。');
+      }catch(e){
+        if(epoch!==gen||local.aborted)return;
+        if(e.status===410){session=null;chargePossible=false;entry('海港已关闭。');}
+        else{busy=false;verify.disabled=false;info('暂时无法核验，请检查连接。');}
+      }
+    },'sea-primary');
+    blind.replaceChildren(node('p','sea-fee-notice',line),verify,action('关闭海港',()=>close()));
+    verify.focus();
+  }
+  async function close(sendTo,forced=false){
+    if(local.aborted||exiting&&!forced)return;
+    stopHeartbeat();
+    if(!forced&&session&&chargePossible){
+      const epoch=++gen;
+      clear();exiting=true;loading('正在关闭海港并停止 AI 生活…');
+      try{
+        const answer=await request('close',{});
+        if(answer.closed!==true)throw Error('UNKNOWN');
+      }catch(e){
+        if(local.aborted||epoch!==gen)return;
+        if(e.status!==410){feeWarning(true);return;}
+      }
+      if(local.aborted||epoch!==gen)return;
+      chargePossible=false;session=null;
+    }
     gen++;clear();clearTimeout(notice);ctrl.abort();cleanupHooks();sound.close();
     if(session)void dismiss(session);
-    session=null;
-    if(document.fullscreenElement===root)void document.exitFullscreen().catch(()=>{});
+    session=receiptPending=journey=null;
+    if(ownsFullscreen&&document.fullscreenElement===document.documentElement)void document.exitFullscreen().catch(()=>{});
     root.close();root.remove();mounted=null;
     if(!signal.aborted){returnTo?.();if(sendTo)chat?.(sendTo);}
   }
@@ -190,13 +249,13 @@ export async function openHarbor({world,signal,chat,returnTo}){
     try{await fetch('../api/harbor/close',{method:'POST',cache:'no-store',keepalive:true,
       headers:{'content-type':'application/json','x-ema-harbor':'v1','x-ema-session':id},body:'{}'});}catch{}
   }
-  async function request(op,body){
+  async function request(op,body,timeout=5000){
     const reading=op==='watch';
     const headers=reading?{...world.headers}:{'x-ema-harbor':'v1'};
     if(!reading&&op!=='start'&&session)headers['x-ema-session']=session;
     if(body!==undefined)headers['content-type']='application/json';
     const response=await fetch(reading?'../api/town/world/scene':'../api/harbor/'+op,{
-      signal:AbortSignal.any([local,AbortSignal.timeout(5000)]),cache:'no-store',headers,
+      signal:AbortSignal.any([local,AbortSignal.timeout(timeout)]),cache:'no-store',headers,keepalive:op==='ai/stop'||op==='close',
       method:body===undefined?'GET':'POST',body:body===undefined?undefined:JSON.stringify(body)});
     if(!response.ok){
       const code=await response.json().catch(()=>({}));
@@ -230,11 +289,16 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function fail(error){
     const denied=[403,410].includes(error.status);
-    if(denied||error.message==='NEEDS_ATTENTION'){
+    if(mode==='play'&&chargePossible&&session&&error.status!==410)return feeWarning();
+    if(mode==='play'){stopHeartbeat();chargePossible=false;}
+    // A read-only scene grant and a temporarily parked resident session are
+    // independent. A failed observation must never discard their backpack.
+    if(mode==='play'&&(denied||error.message==='NEEDS_ATTENTION')){
       if(session)void dismiss(session);
       session=receiptPending=journey=null;
     }
-    if(!local.aborted)entry(failures[error.message]??(mode==='watch'?'公开场景暂时不可用，请稍后重新进入。':'没有取得海港回执，请稍后再试。'));
+    if(!local.aborted)entry(mode==='watch'?'公开场景暂时不可用，请稍后重新进入。':
+      failures[error.message]??'没有取得海港回执，请稍后再试。');
   }
   function loading(message){
     blind.textContent=message;blind.hidden=false;front.hidden=true;
@@ -249,6 +313,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
     expiry=now()+ms;
     expires=setTimeout(()=>{
       if(!local.aborted&&mode!=='front'){
+        if(chargePossible)return feeWarning();
         ++gen;clear();loading('正在重新确认现场…');busy=false;void sync();
       }
     },ms);
@@ -298,8 +363,14 @@ export async function openHarbor({world,signal,chat,returnTo}){
   function accept(result,t0){
     if(!result?.view)throw Error('UNAVAILABLE');
     const v=result.view;
+    if(result.life?.active!==true){
+      if(chargePossible&&result.life?.reason==='budget')info('已达到模型费用或次数上限。');
+      stopHeartbeat();chargePossible=false;
+    }else if(!heartbeat){
+      return feeWarning();
+    }
     if(!v.present){
-      life=result.life;
+      life=result.life;journey=null;
       entry('你已离场。再次入住会回到上次的位置。');return;
     }
     if(!v.walk||!Object.hasOwn(names,v.area)||!Number.isFinite(v.validForMs)||v.validForMs<=now()-t0){
@@ -346,6 +417,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
     finally{if(epoch===gen){busy=false;resume();}}
   }
   function uncertain(){
+    if(chargePossible)return feeWarning();
     ++gen;clear();busy=false;
     loading('上次操作的结果还未确认。');
     const retry=action('查询原单',()=>void sync(),'sea-primary');
@@ -356,21 +428,22 @@ export async function openHarbor({world,signal,chat,returnTo}){
     const epoch=gen,t0=now(),requestId=crypto.randomUUID();
     busy=true;clearTimeout(poll);
     const cmd={requestId,ref,...extra};
+    // Hiding the page can interrupt any await, including the first send.
+    // On return only query this id, never replay an uncertain operation.
+    receiptPending=requestId;
     const departed=ref===player?.leave;
     try{
       let result;
       try{result=await request('act',cmd);}
       catch(e){
-        if([400,403,409,410].includes(e.status))throw e;
         if(epoch!==gen)return false;
-        receiptPending=requestId;
+        if([400,403,409,410].includes(e.status)){receiptPending=null;throw e;}
         result=await request('receipt',{requestId});
-        if(!result?.receipt){uncertain();return false;}
-        receiptPending=null;
       }
       if(epoch!==gen||expired())return false;
       const answer=result.receipt;
-      if(!answer){receiptPending=requestId;uncertain();return false;}
+      if(!answer){uncertain();return false;}
+      receiptPending=null;
       if(answer.status==='moving')journey=requestId;
       if(answer.status==='blocked'){
         if(!extra.walk||!extra.walk.direction)info(extra.walk?'这里走不过去。试试石板路或台阶。':answer.message);
@@ -387,6 +460,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
       return answer.status!=='blocked';
     }catch(e){
       if(epoch!==gen)return false;
+      if([403,410].includes(e.status)){fail(e);return false;}
       if(receiptPending){uncertain();return false;}
       if(e.status===409&&!joining){
         info(failures[e.message]??'现场有变化，请再选一次。');
@@ -420,7 +494,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
     pier?.follow();
     void act(player.walk.ref,{walk:{...point,run}}).then(ok=>{if(ok)sound.play('step');});
   }
-  let redirect;
+  let redirect,ownsFullscreen=false;
   function stop(next){
     held.clear();target=null;redirect=next;
     if(player?.walk?.stop&&!busy)void act(player.walk.stop);
@@ -444,8 +518,8 @@ export async function openHarbor({world,signal,chat,returnTo}){
   function approach(x,y,next,radius=72){
     if(!available()||busy||!player.walk.ref)return;
     if(Math.hypot(player.walk.x-x,player.walk.y-y)<=radius)return next();
-    target={x,y,next};
     if(activePage&&activePage!=='text')hideSheet();
+    target={x,y,next};
     walk({x,y},true);
   }
   function meet(a){
@@ -602,15 +676,17 @@ export async function openHarbor({world,signal,chat,returnTo}){
   async function ai(on){
     if(!available()||busy||!life.available||on&&!life.ticket)return;
     busy=true;const epoch=gen,t0=now();clearTimeout(poll);
+    if(on)chargePossible=true;
+    else stopHeartbeat();
     try{
       const result=await request(on?'ai/start':'ai/stop',on?{ticket:life.ticket,confirmed:true}:{});
       if(epoch!==gen||expired())return;
-      accept(result,t0);hideSheet();info(life.active?'朋友们可以自己决定接下来做什么。':'本次 AI 生活已结束。');
+      if(on&&result.life?.active)beginHeartbeat(result.life.heartbeat);
+      accept(result,t0);
+      if(epoch!==gen)return;
+      hideSheet();info(life.active?'朋友们可以自己决定接下来做什么。':'本次 AI 生活已结束。');
     }catch(e){
-      if(epoch===gen){
-        if([403,410].includes(e.status))fail(e);
-        else{info('没有确认启停结果。正在重新读取状态。');schedule(40);}
-      }
+      if(epoch===gen)fail(e);
     }finally{if(epoch===gen)busy=false;}
   }
   function fillSheet(newPage=false){
@@ -699,16 +775,16 @@ export async function openHarbor({world,signal,chat,returnTo}){
     }
     function bag(){
       if(!v.bag.length)line('背包里空空的。露台和潮池边有贝壳可以捡。');
-      v.bag.forEach((f,i)=>{
+      v.bag.forEach(f=>{
         const r=row(item(tile(f.name)),node('b','',f.name));
-        if(f.storeRef)r.append(pick('存入箱中',()=>void act(player?.bag[i]?.storeRef)));
-        r.append(pick('放下',()=>void act(player?.bag[i]?.ref)));
+        if(f.storeRef)r.append(pick('存入箱中',()=>void act(f.storeRef)));
+        r.append(pick('放下',()=>void act(f.ref)));
       });
       if(v.atHome){
         const near=Math.hypot(v.walk.x-676,v.walk.y-538)<=80;
         if(!near){link('走到松木箱旁',()=>{hideSheet();approach(676,538,()=>page('bag'));});return;}
         line('松木箱　'+v.box.length+' / 2','sea-divider');
-        v.box.forEach((f,i)=>row(item(tile(f.name)),node('b','',f.name),pick('取回',()=>void act(player?.box[i]?.ref))));
+        v.box.forEach(f=>row(item(tile(f.name)),node('b','',f.name),pick('取回',()=>void act(f.ref))));
       }
       for(const f of v.floor)link('拾取'+f.name,()=>void act(f.ref),'',tile(f.name));
     }
@@ -741,9 +817,11 @@ export async function openHarbor({world,signal,chat,returnTo}){
       body.append(detail);
     }
     if(p==='discard'){
+      const chatRef=!live&&mode==='watch'?selected:null;
       line('回工坊会清空这次临时试玩的背包、位置和手册。');
-      link('继续游玩',()=>void join(),'sea-primary');
-      link('结束试玩并回工坊',()=>close());
+      if(chatRef)link('继续观察',()=>page('friend',chatRef),'sea-primary');
+      else link('继续游玩',()=>void join(),'sea-primary');
+      link(chatRef?'结束试玩并打开私聊':'结束试玩并回工坊',()=>close(chatRef));
     }
     if(p==='map'){
       line('你在 '+(live?names[v.area]:place.label),'sea-intro');
@@ -809,7 +887,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
       row(face(portrait(snapshot,a.id)),node('h2','',a.label));
       line(describe(a)+(using?'　·　'+using.label:''));
       if(at)link('去这里看看',()=>goSee(a.place),'sea-primary');
-      if(chat)link('回工坊私聊',()=>close(a.id));
+      if(chat)link('回工坊私聊',()=>session&&slot==='memory'?page('discard',a.id):close(a.id));
     }
     if(p==='talk'){
       const a=v.listeners.find(a=>a.look===selected);
@@ -879,7 +957,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
         line('这个独立存档中，朋友各自的见闻、记忆以及听见的交谈会发给所选模型。');
         hint('朋友可以自己观察、走动、交谈、休息，接受或拒绝风铃，当面赠回、安装自己的风铃，也可以什么都不做。提议本身不交货。');
         line('本次最多 3 分钟、12 次、0.10 美元。同档每个 UTC 日最多 36 次、0.30 美元。');
-        hint('可随时停止。离场后停止新的请求，已经发出的请求仍可能计费。');
+        hint('可随时停止。切到后台会请求停用，断线超过 8 秒不再发出新请求。已发出的请求仍可能计费。');
         if(life.reason==='budget')hint('上一轮已达到限额。');
         if(life.ticket)link('同意本次费用并开启',()=>void ai(true),'sea-primary');
       }
@@ -935,9 +1013,12 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function scale(amount){if(pier)zoom=pier.zoom(zoom+amount);}
   function fullscreen(){
-    const req=document.fullscreenElement?document.exitFullscreen():root.requestFullscreen?.();
+    // HTML disallows requestFullscreen() on a dialog itself. The workbench
+    // remains inert under its modal while the document owns fullscreen.
+    const entering=!document.fullscreenElement;
+    const req=entering?document.documentElement.requestFullscreen?.():document.exitFullscreen();
     if(!req)return info('当前窗口不支持全屏。');
-    req.catch(()=>info('当前窗口不能全屏。'));
+    req.then(()=>{ownsFullscreen=entering;}).catch(()=>info('当前窗口不能全屏。'));
   }
   function keyDown(e){
     if(e.isComposing||e.altKey||e.ctrlKey||e.metaKey)return;
@@ -1014,13 +1095,20 @@ export async function openHarbor({world,signal,chat,returnTo}){
     on(sheet,'click',e=>{if(e.target===sheet&&activePage!=='text')back();});
     on(document,'keydown',keyDown,{capture:true});
     on(document,'keyup',e=>{const k=keyOf(e);if(k==='Shift')sprinting=false;held.delete(k);});
+    on(document,'fullscreenchange',()=>{if(!document.fullscreenElement)ownsFullscreen=false;});
     on(window,'blur',()=>{held.clear();sprinting=false;});
-    on(window,'pagehide',()=>close());
-    on(signal,'abort',()=>close(),{once:true});
+    on(window,'pagehide',()=>void close(null,true));
+    on(signal,'abort',()=>void close(null,true),{once:true});
     on(document,'visibilitychange',()=>{
       held.clear();sprinting=false;drag=null;
       if(document.hidden){
-        sound.suspend();++gen;clear();busy=false;loading('回到海港…');
+        sound.suspend();stopHeartbeat();++gen;clear();busy=exiting=false;loading('回到海港…');
+        if(chargePossible&&session){
+          const epoch=gen;
+          void request('ai/stop',{}).then(r=>{
+            if(gen===epoch&&r.life?.active===false)chargePossible=false;
+          }).catch(()=>{});
+        }
       }else{
         sound.resume();
         if(mode==='front')entry();

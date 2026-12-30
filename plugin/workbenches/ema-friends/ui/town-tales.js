@@ -12,7 +12,7 @@ export const landmarks={
 };
 export const site={
   garden:[811,273,730,305,'海风花圃'],home:[595,480,676,538,'小屋布置'],square:[574,405,609,491,'公共风铃架'],
-  market:[338,645,351,698,'手作台'],beach:[953,472,884,493,'赶海']
+  market:[311,610,351,698,'手作台'],beach:[953,472,884,493,'赶海']
 };
 export const tile=name=>name==='海风花'?39:name==='白贝壳'?1:name==='贝壳风铃'?2:0;
 export const doing={read:'阅读',sleep:'睡觉',rest:'休息',preparing:'准备中',focus:'专注',joint_activity:'一起活动'};
