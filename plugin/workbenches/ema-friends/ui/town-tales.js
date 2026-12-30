@@ -22,12 +22,23 @@ export const sky={dawn:'清晨',day:'白天',dusk:'黄昏',night:'夜间',clear:
 // dropped shell remains visible beneath the player's feet. Keep the hit boxes
 // on those exact centers, even when only some of the objects are in reach.
 export function beachcombing(view) {
-  const nearby=[...view.floor],stacks=new Map();
+  const nearby=[...view.floor],placed=[];
+  function freeSlot(x,y){
+    // Two drops can be one world pixel apart. Move only the display point,
+    // trying a row above the anchors when near the edge of the stage.
+    for(const dy of [0,32,-32,64,-64,96,-96]){
+      const cy=y-4+dy;
+      if(cy<16||cy>749)continue;
+      for(const cx of [x+34,x+68,x+102]){
+        if(!placed.some(p=>Math.abs(p.cx-cx)<30&&Math.abs(p.cy-cy)<28))return {cx,cy};
+      }
+    }
+    return {cx:x-34,cy:y-4};
+  }
   return (view.visibleFloor??view.floor).slice(0,8).map(({name,x,y})=>{
     const i=nearby.findIndex(o=>o.x===x&&o.y===y&&o.name===name);
-    const key=x+','+y,n=stacks.get(key)??0;stacks.set(key,n+1);
-    return {name,x,y,cx:x+(n%3-1)*34+68,cy:y-4+Math.floor(n/3)*26,
-      ref:i<0?undefined:nearby.splice(i,1)[0].ref};
+    const slot=freeSlot(x,y);placed.push(slot);
+    return {name,x,y,...slot,ref:i<0?undefined:nearby.splice(i,1)[0].ref};
   });
 }
 

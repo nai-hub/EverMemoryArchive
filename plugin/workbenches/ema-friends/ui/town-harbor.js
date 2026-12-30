@@ -1,6 +1,6 @@
 // Harbor workbench shell. All world operations stay here. The art module never
 // sees sessions, model configuration, conversations, commands or receipts.
-import {thumbstick,labelPoint} from './town-breeze.js';
+import {thumbstick,labelPoint,pickupTargets} from './town-breeze.js';
 import {title,names,locations,landmarks,site,tile,doing,sky,playing,seen,validate,beachcombing,portrait} from './town-tales.js';
 
 const node=(tag,cls,text)=>{
@@ -143,10 +143,14 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
       const x=v.x+a.x*scale,y=v.y+a.y*scale,size=height*scale;
       poses.push({left:x-size*.17,right:x+size*.17,top:y-size*.87,bottom:y-size*.28});
     }
-    for(const {x,y,kind} of labelsDrawn)if(kind==='find'){
-      const px=v.x+x*scale,py=v.y+y*scale;
+    const finds=[];
+    for(const {x,y,kind,el} of labelsDrawn)if(kind==='find'){
+      const px=Math.round(v.x+x*scale),py=Math.round(v.y+y*scale);
+      if(px<1||px>w-1||py<1||py>h-1)continue;
+      finds.push({x:px,y:py,el});
       reserved.push({left:px-21,right:px+21,top:py-20,bottom:py+20});
     }
+    pickupTargets(finds);
     for(const {x,y,el,kind} of labelsDrawn){
       const cx=v.x+x*scale,cy=v.y+y*scale,pin=kind==='exit';
       el.hidden=textMode()||(!pin&&(cx<1||cx>w-1||cy<1||cy>h-1));

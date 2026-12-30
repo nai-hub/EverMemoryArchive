@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {validate,seen,portrait} from '../plugin/workbenches/ema-friends/ui/town-tales.js';
+import {validate,seen,portrait,beachcombing} from '../plugin/workbenches/ema-friends/ui/town-tales.js';
 
 const world={worldInstanceId:'isolated',runGeneration:4};
 const place={id:'kitchen',label:'小厨房',light:true};
@@ -33,4 +33,17 @@ test('harbor view · only an authorized seaside object in its own room is drawn'
   assert.equal(draw.plate,'kitchen');assert.equal(items.length,2);assert.equal(draw.objects.length,1);
   assert.equal(seen({...scene,preset:undefined},place).draw,undefined);
   assert.equal(seen({...scene,objects:[]},place).draw.objects.length,0);
+});
+
+test('harbor view · separate neighboring shells without exchanging anchors or pickup rights',()=>{
+  const visibleFloor=Array.from({length:8},(_,i)=>({name:i===1?'白贝壳':'粉贝壳',x:i===2?467:466,y:728}));
+  const floor=[{...visibleFloor[1],ref:'white'},{...visibleFloor[0],ref:'pink'},{...visibleFloor[4],ref:'second'}];
+  const items=beachcombing({visibleFloor,floor});
+  assert.deepEqual(items.map(({name,x,y})=>({name,x,y})),visibleFloor);
+  assert.deepEqual(items.map(a=>a.ref).slice(0,4),['pink','white',undefined,'second']);
+  assert.equal(items.filter(a=>a.ref).length,3);
+  for(const a of items){
+    assert.ok(a.cy>=16&&a.cy<=749);
+    for(const b of items)if(a!==b)assert.ok(Math.abs(a.cx-b.cx)>=30||Math.abs(a.cy-b.cy)>=28);
+  }
 });

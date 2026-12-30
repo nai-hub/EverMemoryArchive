@@ -110,6 +110,8 @@ dialog.sea {
 .sea .sea-pin .sea-chat{zoom:.72}
 .sea button.sea-pin.exit{opacity:.9}
 .sea button.sea-pin.find{background:none;border-color:transparent;box-shadow:none;width:42px;height:40px}
+.sea .sea-labels button.sea-pin.find{pointer-events:none;translate:none}
+.sea button.sea-pin.find:before{content:'';position:absolute;inset:-1px;pointer-events:auto;clip-path:var(--pickup,none)}
 .sea button.sea-pin.find span{position:absolute;bottom:45px;opacity:0;pointer-events:none}
 .sea button.sea-pin.find:after{border:none}
 .sea button.sea-pin.find:is(:hover,:focus){background:#ffe4a540;border:1px solid #fff3bc}

@@ -64,6 +64,28 @@ export function responseArt(prop,{kind,icon},t,player,size){
   signals(prop,x,py,t,47);
 }
 
+// Divide overlapping 42 × 40 touch targets at the midpoint between sprites.
+// Cut the transparent pointer surface only. The button still owns its own
+// reference, keyboard focus, accessible name and hover label.
+export function pickupTargets(finds){
+  for(const a of finds){
+    let top=0,right=0,bottom=0,left=0;
+    for(const b of finds){
+      const dx=b.x-a.x,dy=b.y-a.y;
+      if(a===b||Math.abs(dx)>=42||Math.abs(dy)>=40)continue;
+      if(Math.abs(dx)>=Math.abs(dy)){
+        if(dx>0)right=Math.max(right,21-dx/2);
+        else left=Math.max(left,21+dx/2);
+      }else if(dy>0)bottom=Math.max(bottom,20-dy/2);
+      else top=Math.max(top,20+dy/2);
+    }
+    const clip=top||right||bottom||left?'inset('+[top,right,bottom,left].join('px ')+'px)':'';
+    if((a.el._clip??'')!==clip){
+      a.el.style.setProperty('--pickup',clip);a.el._clip=clip;
+    }
+  }
+}
+
 // Pick the nearest available label position. The original coordinates stay
 // on the sprite for picking and navigation. Controls take priority over art.
 export function labelPoint(cx,cy,side,{width,height},reserved,poses){

@@ -205,7 +205,7 @@ async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,sta
   await at('海景露台');await inBag(['白贝壳']);
 }
 
-async function coastTouch({page,ui,boot,trial,snap,sheet,at,inBag,btn}){
+async function coastTouch({page,ui,boot,trial,snap,sheet,at,inBag,btn,close}){
   await boot();await trial();
   const clear=async()=>{
     const hits=await ui.locator('.sea-pin:not([hidden])').evaluateAll(els=>els.flatMap(el=>{
@@ -223,8 +223,23 @@ async function coastTouch({page,ui,boot,trial,snap,sheet,at,inBag,btn}){
   await walk('潮池海岸','touch-pool');
   await page.setViewportSize({width:680,height:380});await page.waitForTimeout(350);
   await clear();await snap('touch-pool-before');
+  // Drop the white shell directly beside the pink one. Hit both drawn
+  // centers, without a toolbar shortcut or Playwright's click relocation.
+  await btn('背包 B').tap();await btn('放下').tap();await inBag([]);await close();
+  const finds=ui.locator('.sea-pin.find:not([hidden])');
+  const touchFind=async label=>{
+    const box=await finds.and(btn(label)).boundingBox();
+    assert.ok(box);
+    await page.touchscreen.tap(box.x+box.width/2,box.y+box.height/2);
+  };
+  assert.equal(await finds.count(),2);await clear();await snap('touch-pair');
+  await page.setViewportSize(mobile);await page.waitForTimeout(350);await clear();
+  await page.setViewportSize({width:680,height:380});await page.waitForTimeout(350);await clear();
+  await touchFind('拾取粉贝壳');await inBag(['粉贝壳']);
+  assert.equal(await finds.count(),1);await clear();
+  await touchFind('拾取白贝壳');await inBag(['白贝壳','粉贝壳']);
+  assert.equal(await finds.count(),0);
   await page.setViewportSize(mobile);await page.waitForTimeout(350);
-  await btn('拾取粉贝壳').first().tap();await inBag(['白贝壳','粉贝壳']);
   await clear();await walk('灯塔广场','touch-square');await walk('风铃工坊','touch-workshop');
   await btn('手作台').first().tap();await sheet('life');await btn(/^制作贝壳风铃/).tap();
   await inBag(['贝壳风铃']);await btn('收起').tap();await sheet(null);
