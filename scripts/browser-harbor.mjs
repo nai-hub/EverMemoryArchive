@@ -600,10 +600,77 @@ async function reordered({page,boot,trial,route,press,click,ui,at,inBag,close,sh
   await inBag(['白贝壳','粉贝壳'].filter(label=>label!==selected));
   await close();await at('潮池海岸');await click('拾取'+selected);await inBag(['粉贝壳','白贝壳']);
 }
+// Optional measurements for the built local game. Mark actual WebGL draws,
+// not unrelated CSS animations or empty requestAnimationFrame callbacks.
+async function timings({page,boot,trial,state,writes}){
+  const cdp=await page.context().newCDPSession(page);
+  await cdp.send('Performance.enable');
+  await page.addInitScript(()=>{
+    const log=window.harborTiming={times:[],cover:0,joined:0,terrace:0};
+    document.addEventListener('click',e=>{
+      if(e.target.closest('.sea-start .sea-primary'))log.joined=performance.now();
+    },true);
+    for(const {prototype} of [WebGLRenderingContext,WebGL2RenderingContext]){
+      const draw=prototype.drawElements;
+      prototype.drawElements=function(...args){
+        const value=draw.apply(this,args);
+        if(this.canvas.classList?.contains('sea-canvas')){
+          if(!log.cover)log.cover=performance.now();
+          if(log.joined&&!log.terrace&&document.querySelector('.sea[data-mode=play]')){
+            log.terrace=performance.now()-log.joined;
+          }
+          const stamp=document.timeline.currentTime;
+          if(stamp!==log.times.at(-1))log.times.push(stamp);
+        }
+        return value;
+      };
+    }
+  });
+  await boot();await trial();
+  await page.keyboard.press('+');await page.keyboard.press('+');
+  await page.waitForTimeout(500);
+  const {width,height}=page.viewportSize();
+  const [x,y]=await page.evaluate(()=>{
+    for(const [u,v] of [[.64,.49],[.39,.43],[.28,.6],[.45,.7]]){
+      const x=Math.round(innerWidth*u),y=Math.round(innerHeight*v);
+      if(document.elementFromPoint(x,y)?.matches('canvas.sea-canvas'))return [x,y];
+    }
+    throw Error('No exposed ground to pan');
+  });
+  await page.mouse.move(x,y);await page.mouse.down();
+  await page.evaluate(()=>{window.harborTiming.times.length=0;});
+  let peak=0;
+  for(let i=0;i<150;i++){
+    await page.mouse.move(x+Math.sin(i*.091)*width*.18,y+Math.sin(i*.09)*height*.09);
+    if(i%10===0){
+      const {metrics}=await cdp.send('Performance.getMetrics');
+      peak=Math.max(peak,metrics.find(m=>m.name==='JSHeapUsedSize').value);
+    }
+  }
+  await page.mouse.up();
+  const {times,cover,terrace}=await page.evaluate(()=>window.harborTiming);
+  const {graphics}=await state();
+  const intervals=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b);
+  assert.ok(cover>0&&terrace>0&&intervals.length>0);
+  assert.equal(writes.filter(p=>p.endsWith('/act')).length,1);
+  assert.ok(!writes.some(p=>p.includes('/ai/')));
+  const ms=n=>Math.round(n*100)/100;
+  console.log(JSON.stringify({width,height,coverMs:ms(cover),terraceMs:ms(terrace),
+    frames:times.length,p95Ms:ms(intervals[Math.ceil(intervals.length*.95)-1]),peak,
+    images:graphics.images,sprites:graphics.sprites}));
+}
+
 const scenarios={summer,phone,coastTouch,reopen,delayedArt,paired,keys,observation,fallback,reordered,hearing,model:modelRun,autonomy:modelRun,
   ...(!sourcePreview&&{standalone})};
 try{
   for(const name of process.argv.length>2?process.argv.slice(2):Object.keys(scenarios)){
+    if(name==='timings'&&!sourcePreview){
+      console.log('Isolated local renderer',browser.version());
+      for(const size of [{width:1366,height:765},mobile]){
+        for(let i=0;i<3;i++)await run('standalone',timings,{},size);
+      }
+      continue;
+    }
     assert.ok(Object.hasOwn(scenarios,name),'Unknown scenario for this build');
     previewAccess.root=process.env.PENGUIN_HOME=join(temp.path,'project-'+name);
     if(name==='model'||name==='autonomy')await modelRun(name==='autonomy');
