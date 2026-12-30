@@ -576,7 +576,8 @@ export async function openHarbor({world,signal,chat,returnTo}){
     if(mode==='watch'){
       look.draw?.actors.forEach((a,i)=>{
         const p=look.visible[i];
-        marker(a.x,a.y-117,p.label,()=>page('friend',p.id),'friend',p.label);
+        const tall=['day','room','kitchen','attic'].includes(look.draw.plate);
+        marker(a.x,a.y-(tall?159:117),p.label,()=>page('friend',p.id),'friend',p.label);
       });
     }else if(available()&&!player.transit){
       for(const a of player.listeners){

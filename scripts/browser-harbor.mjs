@@ -316,6 +316,14 @@ async function keys({page,ui,boot,trial,press,at,wait,check,state,snap,click,inB
 async function observation({app,page,ui,btn,api,click,snap,sheet,trial,wait,press,close,inBag,writes,state}){
   await api('world/create',null,{presetId:'preset.seaside',version:'1.0.0'});
   const [world]=(await api('worlds')).worlds;
+  const scene=await api('world/scene',world);
+  assert.equal(scene.phase,'day');
+  const fixtures=id=>scene.objects.filter(o=>o.place===id).map(o=>o.id);
+  for(const id of ['casement','cupboard','kitchen-stove','cup-white','jug']){
+    assert.ok(fixtures('kitchen').includes(id),id);
+  }
+  assert.ok(!fixtures('kitchen').includes('cup-blue')); // Still inside the cupboard.
+  assert.equal(fixtures('bedroom').filter(id=>id.startsWith('attic-bed-')).length,3);
   let current=await api('state',world);
   for(const [id,name] of [['sea_a','南星'],['sea_b','秋帆']]){
     current=await api('create',world,{version:current.version,id,name,address:'朋友',profile:'喜欢在海边散步。',training:'',avatar:''});
@@ -333,7 +341,12 @@ async function observation({app,page,ui,btn,api,click,snap,sheet,trial,wait,pres
   const n=writes.length;
   await click('看望朋友');await wait('朋友手册 J');await snap('observe');
   assert.equal((await state()).mode,'watch');
-  await press('m');await click(/厨房/);await sheet('text');await click('海景露台');await sheet(null);
+  for(const [label,plate] of [[/厨房/,'kitchen'],[/阁楼卧室/,'attic'],['海景露台','quay'],['潮池海岸','tide'],['灯塔广场','hill']]){
+    await press('m');await click(label);await sheet(null);
+    await page.waitForFunction(value=>JSON.parse(window.render_game_to_text()).graphics.plate===value,plate);
+    await snap('watch-'+plate);
+  }
+  await press('m');await click(/书房/);await sheet(null);
   await press('j');await click('秋帆');await sheet('friend');await click('回工坊私聊');
   await page.locator('.thread-head h2').filter({hasText:'秋帆'}).waitFor();
   assert.equal(writes.length,n);
@@ -377,7 +390,11 @@ const scenarios={summer,phone,paired,keys,observation,fallback,reordered,model:m
 try{
   for(const name of process.argv.length>2?process.argv.slice(2):Object.keys(scenarios)){
     if(name==='model')await modelRun();
-    else await run(name,scenarios[name],{},name==='phone'?mobile:desktop);
+    else {
+      // Daylight in the isolated seaside preset, independent of the test host's time zone.
+      const options=name==='observation'?{worldClock:()=>new Date(2026,5,1,11,30).getTime()}:{};
+      await run(name,scenarios[name],options,name==='phone'?mobile:desktop);
+    }
   }
 }finally{
   await browser.close();temp.remove();

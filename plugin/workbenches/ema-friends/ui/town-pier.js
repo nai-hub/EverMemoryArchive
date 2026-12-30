@@ -5,10 +5,11 @@ import {Container, Sprite, Texture, ImageSource, WebGLRenderer, Rectangle} from 
 
 const W=1360,H=765,TAU=2*Math.PI;
 const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
-const fixed=new Set(['lane','quay','day','room','hill','tide','props','cast']);
+const fixed=new Set(['lane','quay','day','room','kitchen','attic','hill','tide','props','cast']);
 const pixel=192;
 const boat=[1062,441];
 const glints={
+  attic:[],kitchen:[[1140,298,1282,330]],
   lane:[[1052,427,1223,477],[1180,481,1302,513]],
   quay:[[1034,100,1300,290],[1187,297,1358,457],[1020,568,1348,678],[931,506,1045,582]],
   hill:[[1102,30,1345,199],[1180,255,1356,396],[1020,650,1342,755]],
@@ -24,7 +25,7 @@ const stations={
 };
 stations.day=stations.room;
 const silhouettes={traveler:0,sage:0,star:1,tide:2,guest:3};
-const sizes={lane:153,quay:143,room:187,day:187,tide:122,hill:108};
+const sizes={lane:153,quay:143,room:187,day:187,kitchen:168,attic:168,tide:122,hill:108};
 function frac(i) {const n=Math.sin(47.231*i+17.7)*21231.426;return n-Math.floor(n);}
 const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
 
@@ -207,13 +208,15 @@ export async function makePier(canvas,{signal,fail,painted}) {
     add(name,0,0,0,W,H,1,0,0,0);
     effects(t,name);
     const queue=[];
-    for(const [tile,xp,yp,size] of scene.resident?stations[name]:(scene.objects??[])){
+    for(const [tile,xp,yp,size,base,lit] of scene.resident?stations[name]:(scene.objects??[])){
       const id=tile===34?({empty:34,seeded:35,sprout:36,bud:37,bloom:38})[scene.garden]??null:tile;
       if(id==null)continue;
       queue.push([yp,()=>{
-        if(id!==4)shade(xp,yp-3,size*.72,.55);
-        const rel=({3:.87,4:.97,5:.92,6:.94,7:.92,8:.99,10:.8})[id]??.92;
-        prop(id,xp,yp,size,size,1,0,.5,rel);
+        if(id!==4&&id!==44)shade(xp,yp-3,size*(id===25?.66:.72),.55);
+        const rel=base??({3:.87,4:.97,5:.92,6:.94,7:.92,8:.99,10:.8})[id]??.92;
+        const tint=lit===false&&[9,24].includes(id)?0x76695d:0xffffff;
+        prop(id,xp,yp,size,size,1,0,.5,rel,tint);
+        if(lit===true&&[9,24].includes(id))light(xp,yp-size*.58,210,.35);
         if(id===6)for(let j=0;j<(scene.rack??0);j++)prop(2,xp-18+j*36,yp-93,47,47,1,.04*Math.sin(t*2+j),.5,0);
         if(id===4&&scene.hanging)prop(2,xp+1,yp-5,81,81,1,.058*Math.sin(t*2),.5,0);
       }]);
@@ -274,7 +277,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
       const r=3+s*6;
       prop(50,x,y,r,r,.6*Math.sin(k*Math.PI));
     }
-    if(scene.weather==='rain'&&!['room','day'].includes(name)){
+    if(scene.weather==='rain'&&!['room','day','kitchen','attic'].includes(name)){
       for(let i=0;i<105;i++){
         const f=(frac(i)+t*(.67+frac(i+422)*.5))%1;
         prop(56,frac(i+31)*1430-f*97,H*f,13,24,.48);

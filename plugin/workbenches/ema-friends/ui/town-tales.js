@@ -2,7 +2,7 @@
 // Art choices never create an exit, inventory entry, witness or relationship.
 export const title='EMA~异世界朋友收集';
 export const names={home:'红瓦小屋',terrace:'海景露台',square:'灯塔广场',beach:'潮池海岸',market:'风铃工坊',garden:'篱笆菜园'};
-export const locations={home:'room',study:'room',terrace:'quay',square:'hill',garden:'hill',market:'hill',beach:'tide'};
+export const locations={home:'room',study:'room',bedroom:'attic',kitchen:'kitchen',terrace:'quay',square:'hill',garden:'hill',market:'hill',beach:'tide'};
 export const landmarks={
   terrace:{home:[436,304,458,346],square:[768,123,763,131],beach:[730,580,705,548]},
   home:{terrace:[838,464,784,510]},
@@ -68,22 +68,36 @@ export function validate(data,world,prior){
 }
 
 const slots={
+  kitchen:[[585,569],[797,588],[381,553],[957,640],[475,674],[227,626]],
+  attic:[[584,580],[801,562],[415,621],[994,630],[696,675],[231,561]],
   quay:[[545,302],[718,421],[841,320],[480,469],[939,366],[342,528],[734,166],[608,489]],
   room:[[636,543],[295,583],[766,506],[463,621],[181,542],[830,600]],
   hill:[[518,478],[686,455],[362,446],[750,310],[817,477],[454,623],[891,522],[295,407]],
   tide:[[875,515],[760,446],[948,562],[785,268],[411,291],[466,582],[628,190],[298,415]]
 };
+// Room-local anchors for things that actually appear in the public scene.
+// A moved object has no right to use the old room's art or position.
 const propTable={
-  'terrace-bench':[17,1011,374,113],'square-board':[12,581,421,114],'town-bulletin':[12,784,420,94],
-  'square-lamp':[9,829,439,85], 'study-desk':[29,458,487,36],shell:[0,940,535,37],water:[31,1010,466,53],
-  plant:[22,485,426,61],bread:[30,520,498,46],rice:[46,390,495,46],apple:[32,425,502,48],
-  'bedside-lamp':[24,320,485,83],'attic-bed-1':[25,320,603,182],stove:[27,634,495,77]
+  study:{glass:[47,472,490,40],pool:[21,394,503,52],bread:[30,509,507,39]},
+  terrace:{'terrace-bench':[17,1011,374,113,.76],plant:[22,448,366,53]},
+  square:{'square-board':[12,581,421,114],'town-bulletin':[11,784,420,94],'square-lamp':[9,844,434,85],
+    wind:[20,642,503,48]},
+  beach:{shell:[0,940,535,37]},
+  bedroom:{'attic-bed-1':[25,350,498,216,.99],'attic-bed-2':[25,680,498,216,.99],
+    'attic-bed-3':[25,1010,498,216,.99],'bedside-lamp':[24,518,368,84,.99]},
+  kitchen:{casement:[44,619,306,196,.99],cupboard:[45,910,462,187,.931],'kitchen-stove':[14,296,464,178,.99],
+    'tea-kettle':[27,451,367,70,.85],jug:[19,554,360,75,.99],'cup-white':[29,609,373,44,.85],
+    'cup-blue':[28,506,381,37,.87],rice:[46,679,367,48,.95],apple:[32,756,367,63,.99],water:[31,1000,504,82,.99]}
 };
+const portraits=new WeakMap();
 export function portrait(data,id){
   // Use independent public silhouettes on the same screen. The host owns
   // the association with a name, no actor identifier goes to the renderer.
-  const index=data.actors.map(p=>p.id).sort().indexOf(id);
-  return ['sage','star','tide','guest'][index%4]??'guest';
+  if(!portraits.has(data)){
+    const looks=['sage','star','tide','guest'];
+    portraits.set(data,new Map(data.actors.map(p=>p.id).sort().map((key,i)=>[key,looks[i%looks.length]])));
+  }
+  return portraits.get(data).get(id)??'guest';
 }
 export function seen(data,place){
   const id=place?.id,plate=data.preset==='preset.seaside'&&Object.hasOwn(locations,id)?locations[id]:null;
@@ -96,7 +110,11 @@ export function seen(data,place){
     const look=portrait(data,a.id);
     return {x,y,look,activity:a.activity};
   });
-  const objects=items.filter(v=>Object.hasOwn(propTable,v.id)).map(v=>propTable[v.id]);
+  const table=propTable[id]??{};
+  const objects=items.filter(o=>Object.hasOwn(table,o.id)).map(o=>{
+    const [tile,x,y,size,base]=table[o.id];
+    return [tile,x,y,size,base,o.lit];
+  });
   const draw={plate:plate==='room'&&data.phase==='day'?'day':plate,actors,objects,dark:place.light===false,phase:data.phase,weather:data.weather,
     center:actors[0]??{x:plate==='tide'?812:618,y:396},paused:data.clock.paused};
   return {draw,visible,items};

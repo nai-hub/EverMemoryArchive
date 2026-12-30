@@ -44,6 +44,8 @@ SOFTWARE.
   town-props 含 examples/resident-lab/art 的海岸物件和本次绘制的海风花、花瓶、水纹与光效。
   town-cast 使用 examples/resident-lab 的旅人、方向图和本地 EMA 角色美术原料
   tmp/pixel_chars/ema-trio/pixi。本机原料没有随插件分发，运行时使用制成的 WebP。
+  town-kitchen、town-attic 由 scripts/harbor-rooms.py 绘制，远海取自
+  EMA-concepts/19-Summer-B-lane.jpg。可见家具与物件由运行时按公开投影叠加。
   town-chart 由 scripts/harbor-chart.py 绘制。图为独立海港导览，操作与出口以现场为准。
   上述记录仅说明候选包美术来源。公开再分发前需单独核实素材使用权。
   PixiJS 8.24.0 使用 MIT 许可，打包时同时提供 town-pixi.LICENSE.txt。

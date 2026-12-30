@@ -24,7 +24,7 @@ const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',mode
 const plugin=await import(join(sourcePreview?repo:lib,'vendor/companion/qqbot.mjs'));
 const {companionBilibili}=await import(join(engine,'town-bilibili.mjs'));
 const {hostConnections}=await import(join(engine,'town-connections.mjs'));
-export async function preview({town=false,choose,sceneTools=false,multiworld=false,draft,harborOptions,harborFixture}={}) {
+export async function preview({town=false,choose,sceneTools=false,multiworld=false,worldClock,draft,harborOptions,harborFixture}={}) {
   const {sceneCatalogVersion} = sceneTools ? await import(join(engine,'tool-catalog.mjs')) : {};
   const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
   // The packaged host persists and validates fixture settings in the temp
@@ -53,7 +53,7 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
     const worldPack=draft(JSON.parse(wire));
     return {inputUnits:500,outputUnits:800,value:[sdk.assistantText(JSON.stringify(worldPack))]};
   }}));
-  const api=multiworld ? await (await import(join(engine,'universe.mjs'))).openUniverse({folder:dir,projectId:'preview',options,draftRoute})
+  const api=multiworld ? await (await import(join(engine,'universe.mjs'))).openUniverse({folder:dir,projectId:'preview',options,draftRoute,clock:worldClock})
     : (town?openTown:openSolo)(options);
   const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml','icon.webp':'image/webp'};
   // No credentials or live SDK route in the preview. Integration tests may

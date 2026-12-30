@@ -431,11 +431,11 @@ def cast():
 def props(boat):
     a=Image.new('RGBA',(1536,1536))
     tiles=['seashell','white-shell','windchime','chest','hook','workbench','rack','bedplot',
-           'tower','beacon','tidepool','boat','board','openbook','rose','bicycle',
-           'leaf','bench','windowbox','pot','journal','book','mint','shelf',
+           'tower','beacon','tidepool','bulletin','board','openbook','stove','bicycle',
+           'leaf','bench','windowbox','jug','journal','book','mint','shelf',
            'lamp','bed','desk','kettle','bluecup','whitecup','bread','bucket',
            'apples','seaweed','dried-fish','kitchen','bedroom','study','window','cabinet',
-           'house','stall','elm','sand','sea','grass','rice','carafe']
+           'house','stall','elm','sand','window','cabinet','rice','carafe']
     for i,key in enumerate(tiles):
         b = boat if key=='bicycle' else sprite(key)
         w,h=b.size
