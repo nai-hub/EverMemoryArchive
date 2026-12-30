@@ -4,23 +4,26 @@ import {Container, Sprite, Texture, ImageSource, WebGLRenderer, Rectangle} from 
 
 const W=1360,H=765,TAU=2*Math.PI;
 const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
-const fixed=new Set(['quay','room','hill','tide','props','cast']);
+const fixed=new Set(['lane','quay','day','room','hill','tide','props','cast']);
 const pixel=192;
 const boat=[1062,441];
 const glints={
+  lane:[[1052,427,1223,477],[1180,481,1302,513]],
   quay:[[1034,100,1300,290],[1187,297,1358,457],[1020,568,1348,678],[931,506,1045,582]],
   hill:[[1102,30,1345,199],[1180,255,1356,396],[1020,650,1342,755]],
   room:[[368,284,470,321],[777,290,885,337],[1184,286,1341,333],[1212,403,1355,468]],
   tide:[[1138,25,1349,251],[1163,310,1351,633],[1065,649,1346,760]]
 };
+glints.day=glints.room;
 const stations={
   quay:[],
-  hill:[[8,862,402,213],[6,576,422,114],[5,342,686,98],[7,813,324,98]],
+  hill:[[8,862,402,213],[6,576,422,114],[5,342,686,98],[34,811,323,112]],
   tide:[[10,958,493,157]],
   room:[[3,596,527,103],[4,706,343,34]]
 };
+stations.day=stations.room;
 const silhouettes={traveler:0,sage:0,star:1,tide:2,guest:3};
-const sizes={quay:143,room:208,tide:122,hill:108};
+const sizes={lane:153,quay:143,room:187,day:187,tide:122,hill:108};
 function frac(i) {const n=Math.sin(47.231*i+17.7)*21231.426;return n-Math.floor(n);}
 const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
 
@@ -65,7 +68,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
   }
   function lost(event){event?.preventDefault();destroy();fail();}
   try{
-    await renderer.init({canvas,width:1,height:1,antialias:false,backgroundAlpha:1,
+    await renderer.init({canvas,width:1,height:1,antialias:false,backgroundAlpha:0,
       resolution:1,roundPixels:false,skipExtensionImports:true,preference:'webgl',powerPreference:'low-power'});
     if(stopped()){destroy();return;}
     signal.addEventListener('abort',destroy,{once:true});
@@ -127,10 +130,19 @@ export async function makePier(canvas,{signal,fail,painted}) {
         const f=(i/3+t*.34)%1;
         prop(51,x+89,y+63,161+f*43,47+f*31,.31*(1-f),.29);
       }
+      // Rigid hull, with the line joining its cleat to the fixed dock post.
+      const dx=50+Math.sin(t*.8)*2,dy=26+bob;
+      prop(43,1147,435,Math.hypot(dx,dy)+1,2,.88,Math.atan2(dy,dx),0,.5);
       prop(15,x+90+Math.sin(t*.8)*2,y+49+bob,189,189,1,Math.sin(t*1.8-.3)*.025);
       for(let i=0;i<3;i++){
         const f=(t*.16+i/3)%1;
         prop(53,898-f*45,641-f*29,80,24,(1-f)*.62,.53);
+      }
+    }
+    if(name==='lane'){
+      for(let j=0;j<3;j++){
+        const x=920+j*58+((t*12+87*j)%360);
+        if(x<1350)prop(54,x,140+j*17+Math.sin(t*.65+j)*6,29-j*5,24-j*4,.87);
       }
     }
     if(name==='tide'){
@@ -175,11 +187,11 @@ export async function makePier(canvas,{signal,fail,painted}) {
     const rect=canvas.parentElement.getBoundingClientRect();
     const w=rect.width,h=rect.height;
     if(!w||!h)return;
-    const scale=Math.max(w/W,h/H)*zoom;
+    const scale=Math.max(w/W,h/H)*(scene.cover?1:zoom);
     const dpr=Math.min(devicePixelRatio||1,2,2580/w,1900/h);
     const width=Math.round(w*dpr),height=Math.round(h*dpr);
     if(canvas.width!==width||canvas.height!==height)renderer.resize(width,height);
-    const target=pan??player??scene.center??{x:680,y:385};
+    const target=scene.cover&&w<h?{x:710,y:370}:pan??player??scene.center??{x:680,y:385};
     const tx=target.x,ty=target.y-(pan||scene.center?0:sizes[name]*.37);
     if(!focus||shown!==name)focus={x:tx,y:ty};
     const follow=motion.matches?1:Math.min(1,1-Math.exp(-delta*.018));
@@ -192,7 +204,9 @@ export async function makePier(canvas,{signal,fail,painted}) {
     add(name,0,0,0,W,H,1,0,0,0);
     effects(t,name);
     const queue=[];
-    for(const [id,xp,yp,size] of scene.resident?stations[name]:(scene.objects??[])){
+    for(const [tile,xp,yp,size] of scene.resident?stations[name]:(scene.objects??[])){
+      const id=tile===34?({empty:34,seeded:35,sprout:36,bud:37,bloom:38})[scene.garden]??null:tile;
+      if(id==null)continue;
       queue.push([yp,()=>{
         if(id!==4)shade(xp,yp-3,size*.72,.55);
         const rel=({3:.87,4:.97,5:.92,6:.94,7:.92,8:.99,10:.8})[id]??.92;
@@ -201,8 +215,9 @@ export async function makePier(canvas,{signal,fail,painted}) {
         if(id===4&&scene.hanging)prop(2,xp+1,yp-5,81,81,1,.058*Math.sin(t*2),.5,0);
       }]);
     }
-    for(const [i,f] of (scene.floor??[]).entries()){
-      const fx=f.x+37+i%3*22,fy=f.y+8+Math.floor(i/3)*17;
+    if(scene.vase!=null)prop(scene.vase?42:41,399,290,77,77);
+    for(const f of scene.floor??[]){
+      const fx=f.x,fy=f.y+12;
       queue.push([fy,()=>{
         shade(fx,fy,36);
         prop(f.tile,fx,fy-12,32,32);
@@ -238,6 +253,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
     if(scene.phase==='night'&&name!=='room')prop(57,680,382.5,W,H,.48);
     if(scene.weather==='rain'||scene.weather==='cloudy')prop(59,680,382.5,W,H,.24);
     if(scene.dark)prop(61,680,382.5,W,H,.55);
+    if(name==='day')light(780,449,362,.1);
     if(name==='room'){
       light(406,452,304,.32+.015*Math.sin(t*4.8));
       light(401,248,49,.67*(.5+.5*Math.sin(t*1.25))**4);
@@ -249,7 +265,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
       const r=3+s*6;
       prop(50,x,y,r,r,.6*Math.sin(k*Math.PI));
     }
-    if(scene.weather==='rain'&&name!=='room'){
+    if(scene.weather==='rain'&&!['room','day'].includes(name)){
       for(let i=0;i<105;i++){
         const f=(frac(i)+t*(.67+frac(i+422)*.5))%1;
         prop(56,frac(i+31)*1430-f*97,H*f,13,24,.48);
@@ -276,7 +292,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
   return {
     async set(next){
       if(stopped())return;
-      if(shown!==next.plate){canvas.hidden=true;pan=null;focus=null;shown=null;}
+      if(shown!==next.plate){canvas.hidden=true;pan=null;focus=null;shown=null;viewport=null;lastPlayer=null;}
       scene=next;origin=performance.now()+advance;
       await load(next.plate);
       if(stopped()||next!==scene)return;
@@ -288,7 +304,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
         }
       }
     },
-    clear(){scene=undefined;shown=null;lastPlayer=null;canvas.hidden=true;pan=null;},
+    clear(){scene=undefined;shown=null;lastPlayer=null;viewport=null;canvas.hidden=true;pan=null;focus=null;},
     point(x,y){
       if(!viewport)return;
       return {x:Math.round((x-viewport.x)/viewport.scale),y:Math.round((y-viewport.y)/viewport.scale)};

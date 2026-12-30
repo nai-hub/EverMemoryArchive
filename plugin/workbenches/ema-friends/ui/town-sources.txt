@@ -35,3 +35,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+《EMA~异世界朋友收集》海港漫游 · 0.6.20
+海港与以上历史工坊界面分别制作。素材来源按当前仓库根目录记录。
+  town-lane、town-quay、town-day、town-room、town-hill、town-tide 的原画来自
+  EMA-concepts/19-Summer-A-shore、B-lane、C-letter 及 18-M1.1-H3-town、C-coast。
+  scripts/harbor-art.py 整理遮挡、清理示例界面和人物、拆分小船并制作日景。
+  town-props 含 examples/resident-lab/art 的海岸物件和本次绘制的海风花、花瓶、水纹与光效。
+  town-cast 使用 examples/resident-lab 的旅人、方向图和本地 EMA 角色美术原料
+  tmp/pixel_chars/ema-trio/pixi。本机原料没有随插件分发，运行时使用制成的 WebP。
+  town-chart 由 scripts/harbor-chart.py 绘制。图为独立海港导览，操作与出口以现场为准。
+  上述记录仅说明候选包美术来源。公开再分发前需单独核实素材使用权。
+  PixiJS 8.24.0 使用 MIT 许可，打包时同时提供 town-pixi.LICENSE.txt。

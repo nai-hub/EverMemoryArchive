@@ -29,18 +29,20 @@ dialog.sea {
 .sea .sea-sail{width:32px;height:31px;background:linear-gradient(90deg,#fff7c5 47%,transparent 47% 55%,#fba869 55%);clip-path:polygon(47% 0,55% 0,55% 11%,66% 11%,66% 24%,77% 24%,77% 37%,87% 37%,87% 63%,55% 63%,55% 71%,100% 71%,100% 81%,89% 81%,89% 91%,78% 91%,78% 100%,21% 100%,21% 91%,9% 91%,9% 81%,0 81%,0 71%,47% 71%,47% 63%,10% 63%,10% 51%,19% 51%,19% 40%,28% 40%,28% 28%,37% 28%,37% 17%,47% 17%)}
 .sea .sea-brand{display:flex;gap:13px;align-items:center;letter-spacing:.16em;font:800 17px ui-monospace,monospace;color:#ffe1a0}
 .sea .sea-stamp{font:700 12px/1.55 sans-serif;color:#ffefb4;letter-spacing:.2em;padding:2px 6px 2px 9px;border:1px solid #e3d097aa;border-radius:4px}
-.sea .sea-front{color:#fff9e7;display:flex;align-items:center;background:linear-gradient(90deg,#0e303fea 0%,#133c46bf 21%,#12333d4a 42%,transparent 68%),linear-gradient(0deg,#102e4033,transparent 24%)}
-.sea .sea-cover{margin:0 7vw;max-width:590px;filter:drop-shadow(0 4px 6px #0b2f331c)}
-.sea h1.sea-title{margin:23px 0 14px;font:900 clamp(55px,6.6vw,112px)/1.13 "Noto Serif CJK SC","Songti SC","Noto Sans CJK SC",serif;letter-spacing:.045em;text-shadow:0 4px #2f4f4c,1px 1px 0 #2f4f4c}
+.sea .sea-front{color:#fff9e7;display:flex;align-items:center;justify-content:flex-end;overflow-y:auto;
+  background:linear-gradient(-90deg,#0e303fe6 0%,#133c46b9 24%,#12333d22 41%,transparent 52%),linear-gradient(0deg,#102e4033,transparent 24%)}
+.sea .sea-cover{margin:0 4vw;width:34vw;max-width:535px;filter:drop-shadow(0 4px 6px #0b2f331c)}
+.sea h1.sea-title{margin:23px 0 14px;font:900 clamp(54px,min(6.3vw,12vh),112px)/1.13 "Noto Serif CJK SC","Songti SC","Noto Sans CJK SC",serif;letter-spacing:.045em;text-shadow:0 4px #2f4f4c,1px 1px 0 #2f4f4c}
 .sea .sea-tagline{font-size:clamp(16px,1.35vw,22px);color:#fff4d6;letter-spacing:.15em;text-shadow:0 2px 5px #143941}
-.sea .sea-start{margin-top:clamp(22px,6.5vh,64px);display:flex;gap:15px;flex-wrap:wrap}
+.sea .sea-start{margin-top:clamp(22px,5vh,64px);display:flex;gap:14px 12px;flex-wrap:wrap}
 .sea .sea-start button,.sea .sea-quit,.sea .sea-start button:hover:enabled{
   color:var(--ink);background:#fff8dc;border:2px solid #533e2f;box-shadow:0 4px #815438,0 6px 0 #56372c,inset 0 -3px #edd6a0,inset 0 0 0 2px #fffdf2;
-  border-radius:12px;padding:12px 22px;min-width:155px;font-size:17px;letter-spacing:.08em}
+  border-radius:12px;padding:12px 16px;min-width:120px;font-size:16px;letter-spacing:.06em}
+.sea .sea-start button{flex:1 1 125px;max-width:220px;white-space:nowrap}
 .sea .sea-start button.sea-primary,.sea .sea-start button.sea-primary:hover:enabled{background:#ffd177;box-shadow:0 4px #bb6234,0 6px #593d34,inset 0 -3px #f7ad58,inset 0 0 0 2px #ffe49a}
 .sea .sea-start .sea-sail{width:23px;height:23px;background:var(--wave)}
 .sea .sea-quit{position:absolute;right:var(--margin);top:var(--margin);min-width:0;padding:7px 15px;font-size:14px}
-.sea .sea-caption{margin-top:25px;font-size:13px;color:#ffffee;text-shadow:0 1px 4px #122e3e}
+.sea .sea-caption{display:block;margin-top:25px;font-size:13px;color:#ffffee;text-shadow:0 1px 4px #122e3e}
 .sea .sea-report{margin-top:13px;padding:7px 14px;background:#153645e3;color:#ffeab8;border-radius:9px}
 .sea .sea-item,.sea .sea-face{display:inline-block;flex:none;vertical-align:middle;background:url('town-props.webp') no-repeat;
   background-size:800% 800%;background-position:calc(var(--col)*100% / 7) calc(var(--row)*100% / 7);width:35px;height:35px;filter:drop-shadow(0 2px 0 #643e2b22)}
@@ -66,7 +68,7 @@ dialog.sea {
 .sea .sea-chat:before{content:'';position:absolute;left:2px;bottom:-5px;border-color:currentColor transparent transparent currentColor;border-width:3px;border-style:solid}
 .sea .sea-chat:after{content:'';position:absolute;left:8px;top:6px;width:3px;height:3px;background:currentColor;box-shadow:-5px 0,5px 0}
 .sea .sea-star{width:16px;height:16px;background:#ffda7e;clip-path:polygon(50% 0,62% 34%,100% 49%,62% 62%,50% 100%,37% 62%,0 49%,37% 34%)}
-.sea .sea-arrow{width:10px;height:10px;transform:rotate(-45deg);border-top:3px solid currentColor;border-right:3px solid currentColor}
+.sea .sea-arrow{width:10px;height:10px;transform:rotate(var(--dir,-45deg));border-top:3px solid currentColor;border-right:3px solid currentColor}
 .sea .sea-status,.sea .sea-tools{position:absolute;top:max(var(--margin),env(safe-area-inset-top));display:flex;gap:9px}
 .sea .sea-status{left:max(var(--margin),env(safe-area-inset-left));align-items:flex-start;flex-direction:column}
 .sea .sea-clock{background:#133747f7;color:#fff8dd;min-width:151px;padding:9px 16px 11px;
@@ -130,12 +132,49 @@ dialog.sea {
 .sea .sea-replies .sea-mywords{background:#ddede0;text-align:right}
 .sea .sea-talk{display:flex;gap:8px;flex-wrap:wrap;margin:0;padding:0}
 .sea .sea-talk input{flex:1 0 130px;background:#fffdf5;padding:8px}
-.sea .sea-itinerary{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:14px;
-  background:linear-gradient(156deg,#dfebc2 0% 50%,#e7ebbd 50% 64%,#ffe0ae 64% 66%,#95d6d3 66%);border-radius:10px;border:1px solid #c4b78a}
-.sea .sea-itinerary button{font-size:14px;min-height:44px;padding:6px 4px}
-.sea .sea-itinerary .sea-current{opacity:1;background:#22605f;color:white;border-color:#16424b;box-shadow:0 2px #204747}
+.sea .sea-paper[data-page=map]{width:min(488px,100%)}
+.sea .sea-itinerary{position:relative;aspect-ratio:440/356;flex:none;
+  background:#98d5ca url('town-chart.webp') center / 100% 100% no-repeat;border-radius:10px;border:1px solid #926c43;image-rendering:pixelated}
+.sea .sea-itinerary button{position:absolute;transform:translateX(-50%);font-size:clamp(12px,3vw,14px);min-width:21%;
+  min-height:30px;padding:4px 8px;white-space:nowrap;color:#234a46;border:1px solid #785337;border-radius:6px;
+  box-shadow:0 2px #71543578;background:#fff9dc}
+.sea .sea-itinerary button:enabled{background:#ffde8c;box-shadow:0 2px #815339,0 3px 8px #2a433659}
+.sea .sea-itinerary button:disabled{background:#ecf5d7d9;opacity:.83;filter:none}
+.sea .sea-itinerary button.sea-current{opacity:1;background:#17605f;color:white;border-color:#14384b;box-shadow:0 2px #204747}
+.sea .sea-itinerary .sea-current:before{content:'';position:absolute;bottom:110%;left:calc(50% - 6px);border:6px solid transparent;border-top:9px solid #ffdf87;filter:drop-shadow(0 2px 1px #984431)}
+.sea .sea-command{display:block;margin-block:4px;font:600 14px/1.6 monospace;user-select:all;overflow-wrap:anywhere;padding:6px 8px;color:#135953;background:#d3e4d8;border-radius:6px}
+.sea .sea-more-info summary{cursor:pointer;color:var(--wave);font-size:14px}
+.sea .sea-more-info p{font-size:13px;margin:8px 0}
+.sea .sea-gifts{display:grid;gap:10px;justify-content:stretch}
+.sea .sea-gifts button{gap:6px;padding:4px 10px}
+.sea .sea-album{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
+.sea .sea-card{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:141px;
+  border-radius:9px;border:1px dashed #c6ae81;background:#f2e2ba66;color:#745a39;padding:6px 1px;text-align:center}
+.sea .sea-card:has(b){color:var(--wave);background:#fffdf2;border:3px double #d5ae6e;box-shadow:0 3px 4px #88552b15}
+.sea .sea-card .sea-sail{opacity:.67;background:#b99159}
+.sea .sea-card small{display:block;font-size:12px;line-height:1.4}
+.sea .sea-card b{flex:none;color:#8c461f}
+.sea .sea-growth{width:100%;accent-color:#3a9075}
+.sea .sea-pin.exit.edge:after{display:none}
+.sea .sea-curtain:not([hidden])~.sea-toast{bottom:auto;top:var(--margin);max-width:min(540px,90vw)}
+.sea .sea-viewport:after{content:'';position:absolute;inset:0;pointer-events:none;background:linear-gradient(165deg,#0e4349da,#103e58ea);opacity:0;transition:opacity .36s}
+.sea.sea-crossing .sea-viewport:after{opacity:.89}
+.sea.sea-crossing .sea-bottom{bottom:48%}
+.sea.sea-crossing .sea-route{font-size:18px;letter-spacing:.12em;padding:9px 18px;color:#fff2c2}
+.sea .sea-content p{overflow-wrap:anywhere}
+.sea .sea-content .sea-replies{max-height:min(29dvh,225px);overflow:auto}
+.sea .sea-content .sea-replies p{overflow-wrap:anywhere}
+.sea .sea-front .sea-title{color:#fffae8}
+.sea .sea-front .sea-cover{padding-block:38px}
+.sea .sea-said{overflow-wrap:anywhere;max-height:26dvh;overflow:auto}
+.sea .sea-news{max-width:calc(100vw - 595px)}
+.sea .sea-news .sea-said{max-width:100%}
 .sea[data-art=off] .sea-curtain{justify-content:center;background:#0c36406a}
 .sea[data-art=off] .sea-status,.sea[data-art=off] .sea-tools,.sea[data-art=off] .sea-bottom{display:none}
+@media(max-width:940px){
+  .sea .sea-news{top:136px;max-width:92vw}
+  .sea .sea-start button{min-width:105px;padding-inline:8px;flex:1 1 108px;font-size:15px}
+}
 @media(max-width:720px){
   dialog.sea{--margin:14px}
   .sea .sea-clock{padding:7px 11px 6px;min-width:119px;max-width:43vw}
@@ -150,11 +189,21 @@ dialog.sea {
   .sea .sea-status{gap:5px}
   .sea .sea-news{top:118px;width:94vw;justify-content:center}
   .sea .sea-said{max-width:90vw;font-size:13px}
-  .sea .sea-cover{margin:0 8vw 6vh}
+  .sea .sea-cover{margin:0 7vw 0;width:86vw}
+  .sea .sea-front .sea-cover{padding-block:20px max(4vh,env(safe-area-inset-bottom))}
+  .sea .sea-curtain:not([hidden])~.sea-toast{top:7px;font-size:12px;padding:6px 11px}
+  .sea .sea-itinerary{image-rendering:auto}
+  .sea .sea-itinerary button{padding:3px 6px;min-height:27px;min-width:24%}
+  .sea .sea-where{max-width:37vw}
+  .sea .sea-news{max-width:90vw}
+  .sea .sea-clock b,.sea .sea-where{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sea .sea-pin.exit:before,.sea .sea-pin.work:before,.sea .sea-pin.friend:before{content:'';position:absolute;inset:-6px -3px}
+  .sea .sea-tools{align-content:flex-start}
   .sea .sea-front{align-items:flex-end;background:linear-gradient(0deg,#0a3848ed 4%,#0d313e85 50%,#0f283009 90%)}
   .sea h1.sea-title{font-size:clamp(49px,12vw,69px)}
   .sea .sea-start{margin-top:26px}
-  .sea .sea-start button{min-width:115px;padding:10px 12px;font-size:15px}
+  .sea .sea-start button{min-width:98px;flex:1;gap:5px;padding:10px 7px;font-size:14px}
+  .sea .sea-start button .sea-icon{display:none}
   .sea .sea-tagline{font-size:15px;letter-spacing:.07em}
   .sea .sea-context kbd{display:none}
   .sea .sea-curtain{padding:12px 10px 18px;align-items:flex-end;justify-content:center;background:#0e243842}
@@ -164,6 +213,14 @@ dialog.sea {
   .sea .sea-content button{font-size:14px}
   .sea .sea-content .sea-talk input{font-size:16px}
   .sea[data-art=off] .sea-curtain{align-items:center}
+}
+@media(max-width:720px) and (min-height:511px){
+  .sea[data-mode=front] .sea-viewport{bottom:auto;height:60%;background:#143e51}
+  .sea .sea-front{background:linear-gradient(0deg,#0d3846 3%,#144453 40%,#164552bb 47%,transparent 59%)}
+  .sea h1.sea-title{font-size:clamp(37px,min(12vw,6.4vh),64px);margin:12px 0}
+  .sea .sea-brand{font-size:14px}
+  .sea .sea-start{margin-top:19px;gap:12px 8px}
+  .sea .sea-caption{margin-top:18px;font-size:12px}
 }
 @media(max-height:510px){
   dialog.sea{--margin:10px}

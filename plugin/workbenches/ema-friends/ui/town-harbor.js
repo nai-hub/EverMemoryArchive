@@ -1,6 +1,6 @@
 // Harbor workbench shell. All world operations stay here. The art module never
 // sees sessions, model configuration, conversations, commands or receipts.
-import {title,names,locations,landmarks,site,tile,doing,sky,playing,seen,validate} from './town-tales.js';
+import {title,names,locations,landmarks,site,tile,doing,sky,playing,seen,validate,beachcombing,portrait} from './town-tales.js';
 
 const node=(tag,cls,text)=>{
   const e=document.createElement(tag);
@@ -47,9 +47,10 @@ const trim=s=>s?.slice(0,96)??'';
 const now=()=>performance.now();
 const directions={ArrowUp:'N',w:'N',ArrowLeft:'W',a:'W',ArrowRight:'E',d:'E',ArrowDown:'S',s:'S'};
 const keyOf=e=>e.key.length===1?e.key.toLowerCase():e.key;
-const num=n=>String(n).padStart(2,'0');
 const failures={
-  BUSY:'这座海港暂时住满了，请先关掉其他试玩窗口。',
+  INVALID_CODE:'一次码无效或已经过期，请在本机重新签发。',
+  MODEL_UNAVAILABLE:'这次选择的模型不可用。请核对本机项目，再签发新的许可。',
+  BUSY:'海港正忙，请先关闭占用同一存档的窗口。使用本机档时请重新签发一次码。',
   NEEDS_ATTENTION:'海港暂时无法继续，已停止本次操作。',
   STALE_VIEW:'眼前的东西变了，请重新选择。',
   EXPIRED:'这次停留已结束。',FORBIDDEN:'这次进入许可已失效。',
@@ -75,12 +76,14 @@ export async function openHarbor({world,signal,chat,returnTo}){
   const sound=music();
   let mode='front',pier=null,noArt=false,userText=false,zoom=1,gen=0,busy=false;
   let session,slot,player,life,snapshot,place,activePage,selected,stamp=0,heardUntil=0;
-  let expiry=0,expires,poll,notice,hearing,frame,prevFocus,ready,backSoon,stopQueued=false;
-  let labelsDrawn=[],held=new Map(),moving=false,sprinting=false,look,drag,dirty=false,area,checkout;
-  let lastHit='',draft='',spoken,lastRead=0,target,receiptPending,justArrived;
+  let expiry=0,expires,poll,notice,hearing,frame,prevFocus,reading=false,stopQueued=false;
+  let labelsDrawn=[],held=new Map(),sprinting=false,look,drag,area,pendingInput,journey;
+  let lastHit=-Infinity,draft='',spoken,target,receiptPending,confirmAction;
   const on=(el,type,fn,opts={})=>el.addEventListener(type,fn,{...opts,signal:local});
   function action(text,fn,cls='',label){
-    const el=button(text,()=>{if(!local.aborted)fn();},cls,label);
+    const el=button(text,()=>{if(local.aborted)return;
+      if(reading&&mode==='play'){pendingInput=fn;return;}
+      fn();},cls,label);
     return el;
   }
   function tool(id,label,fn){
@@ -99,7 +102,8 @@ export async function openHarbor({world,signal,chat,returnTo}){
       mode,place:place?.label??player?.place?.name??names[player?.area],activePage:activePage??null,
       graphics:textMode()?'文字':pier?.stats(),visible:labelsDrawn.filter(v=>!v.el.hidden).map(({el,x,y})=>({label:el.ariaLabel,x,y})),
       people:mode==='play'?player?.listeners.map(a=>a.name):mode==='watch'?look?.visible.map(p=>p.label):[],
-      items:player?.bag.map(x=>x.name),message:!toast.hidden?toast.textContent:undefined};}
+      items:player?.bag.map(x=>x.name),album:player?.album?.map(x=>x.name),garden:player?.life?.garden?.stage,
+      moving:player?.transit?.name,modelActive:life?.active,message:!toast.hidden?toast.textContent:undefined};}
   const expose=()=>JSON.stringify(coords());
   const advance=ms=>pier?.advance(ms);
   const savedHooks={render_game_to_text:window.render_game_to_text,advanceTime:window.advanceTime};
@@ -112,11 +116,35 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function position(v){
     frame=v;
-    for(const {x,y,el} of labelsDrawn){
+    const occupied=[];
+    for(const {x,y,el,kind} of labelsDrawn){
       const cx=v.x+x*v.scale,cy=v.y+y*v.scale;
-      el.hidden=textMode()||cx<8||cx>v.width-8||cy<8||cy>v.height-8;
+      const clamp=(n,a,b)=>Math.max(a,Math.min(n,b));
+      const w=v.width,h=v.height;
+      const pin=kind==='exit',tiny=w<540;
+      el.hidden=textMode()||(!pin&&(cx<1||cx>w-1||cy<1||cy>h-1));
       if(!el.hidden){
-        const dx=Math.round(cx),dy=Math.round(cy);
+        const side=(el._half??=el.offsetWidth/2)+7;
+        const dx=Math.round(clamp(cx,side,w-side));
+        let dy=Math.round(cy);
+        if(kind!=='find'){
+          const top=dx<side+(tiny?137:185)?(tiny?126:167):dx>w-side-284?(w<370?134:90):26;
+          const foot=Math.abs(dx-w/2)<side+120?h-103:h-32;
+          dy=clamp(dy,top,foot);
+          const blocked=py=>occupied.some(p=>Math.abs(p.x-dx)<p.side+side&&Math.abs(p.y-py)<34);
+          for(let n=1;blocked(dy)&&n<=6;n++){
+            const best=dy+34*n,other=dy-34*n;
+            if(best<=foot&&!blocked(best))dy=best;
+            else if(other>=top&&!blocked(other))dy=other;
+          }
+          occupied.push({x:dx,y:dy,side});
+          if(pin){
+            const edge=cx<side||cx>w-side||cy<top||cy>foot;
+            el.classList.toggle('edge',edge);
+            const r=(edge?Math.atan2(cy-dy,cx-dx):Math.atan2(cy-h/2,cx-w/2))*180/Math.PI+45;
+            if(Math.abs(r-(el._r??999))>=1){el.style.setProperty('--dir',r+'deg');el._r=r;}
+          }
+        }
         if(el._x!==dx||el._y!==dy){
           el.style.transform='translate('+dx+'px,'+dy+'px) translate(-50%,-50%)';
           el._x=dx;el._y=dy;
@@ -142,8 +170,10 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function clear(){
     clearTimeout(poll);clearTimeout(expires);clearTimeout(hearing);held.clear();
-    pier?.clear();player=snapshot=look=place=undefined;heardUntil=0;expiry=0;
-    hud.inert=labels.inert=canvas.inert=false;hud.hidden=true;front.replaceChildren();labels.replaceChildren();labelsDrawn=[];news.replaceChildren();
+    pier?.clear();player=snapshot=look=place=life=frame=undefined;heardUntil=0;expiry=0;
+    root.classList.remove('sea-crossing');
+    confirmAction=pendingInput=prevFocus=redirect=undefined;reading=stopQueued=sprinting=false;drag=null;lastHit=-Infinity;
+    front.inert=hud.inert=labels.inert=canvas.inert=false;hud.hidden=true;front.replaceChildren();labels.replaceChildren();labelsDrawn=[];news.replaceChildren();
     sheet.hidden=true;paper.replaceChildren();activePage=null;draft='';spoken=selected=target=undefined;
     labels.hidden=true;bottom.replaceChildren();info('');
   }
@@ -176,32 +206,33 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function entry(reason){
     ++gen;clear();mode='front';root.dataset.mode=mode;busy=false;
-    ready=true;blind.hidden=true;root.dataset.art=textMode()?'off':'on';
+    blind.hidden=true;root.dataset.art=textMode()?'off':'on';
     const cover=node('div','sea-cover');
     const mast=node('div','sea-brand'),brand=node('span','','E M A');
     mast.append(glyph('sail'),brand,node('span','sea-stamp','夏日篇'));
     const h=node('h1','sea-title','异世界');
     h.append(node('br'),document.createTextNode('朋友收集'));
     const options=node('div','sea-start');
+    const begin=action(session?'回到海港':'入住试玩',()=>void join(),'sea-primary');
+    begin.prepend(glyph('sail'));options.append(begin);
+    if(!session)options.append(action('本机存档',()=>page('pair')));
     if(world){
-      const watch=action('看望朋友',observe,'sea-primary');
+      const watch=action('看望朋友',observe);
       watch.prepend(glyph('map'));options.append(watch);
     }
-    const begin=action(session?'回到海港':'入住试玩',join,world?'':'sea-primary');
-    begin.prepend(glyph('sail'));options.append(begin);
     cover.append(mast,h,node('p','sea-tagline','沿着海风，去见一位新朋友。'),options,
-      node('small','sea-caption',session?'保留本次背包与位置 · 重新入场':world?'观察当前世界  /  试玩使用独立存档':'独立海港 · 试玩不会改动原来的世界'));
+      node('small','sea-caption',session?'重新入场 · 保留本次背包与位置':'临时试玩 · 无模型费用 · 不改动原来的世界'));
     if(reason)cover.append(node('p','sea-report',reason));
-    const exit=action('回工坊',()=>close(),'sea-quit');
+    const exit=action('回工坊',leave,'sea-quit');
     front.append(cover,exit);front.hidden=false;
-    if(!textMode())void show({plate:'quay',cover:true,center:{x:649,y:350},actors:[]});
+    if(!textMode())void show({plate:'lane',cover:true,center:{x:730,y:375},actors:[]});
     options.firstElementChild?.focus({preventScroll:true});
   }
   function fail(error){
     const denied=[403,410].includes(error.status);
     if(denied||error.message==='NEEDS_ATTENTION'){
       if(session)void dismiss(session);
-      session=null;
+      session=receiptPending=journey=null;
     }
     if(!local.aborted)entry(failures[error.message]??(mode==='watch'?'公开场景暂时不可用，请稍后重新进入。':'没有取得海港回执，请稍后再试。'));
   }
@@ -225,7 +256,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
   async function sync(){
     if(expired()||mode==='front')return;
     if(busy)return schedule(100);
-    const epoch=gen,t0=now();busy=true;
+    const epoch=gen,t0=now();busy=reading=true;
     try{
       if(mode==='watch'){
         const data=await request('watch');
@@ -239,10 +270,15 @@ export async function openHarbor({world,signal,chat,returnTo}){
         if(!place)throw Error('SCENE_UNAVAILABLE');
         expire(8800-(now()-t0));render();schedule(snapshot.clock.paused?4500:2200);
       }else{
-        const result=receiptPending?await request('receipt',{requestId:receiptPending}):await request('state');
+        const id=receiptPending??journey;
+        const result=id?await request('receipt',{requestId:id}):await request('state');
         if(epoch!==gen||expired())return;
-        if(receiptPending&&result.receipt){
-          info(result.receipt.message);receiptPending=null;
+        if(id){
+          if(!result.receipt){receiptPending=id;return uncertain();}
+          if(receiptPending||result.receipt.status==='blocked')info(result.receipt.message);
+          receiptPending=null;
+          journey=result.receipt.status==='moving'?id:null;
+          if(result.receipt.status==='blocked')target=null;
         }
         accept(result,t0);
       }
@@ -251,7 +287,12 @@ export async function openHarbor({world,signal,chat,returnTo}){
       if(mode==='play'&&session&&!e.status&&receiptPending)return uncertain();
       fail(e);
     }finally{
-      if(epoch===gen){busy=false;resume();}
+      if(epoch===gen){
+        busy=reading=false;
+        const input=pendingInput;pendingInput=null;
+        if(input&&available())input();
+        resume();
+      }
     }
   }
   function accept(result,t0){
@@ -264,17 +305,18 @@ export async function openHarbor({world,signal,chat,returnTo}){
     if(!v.walk||!Object.hasOwn(names,v.area)||!Number.isFinite(v.validForMs)||v.validForMs<=now()-t0){
       throw Error('EXPIRED');
     }
-    player=v;life=result.life;slot=result.mode;lastRead=now();
+    const previous=player;
+    player=v;life=result.life;slot=result.mode;
+    if(v.life?.notice&&v.life.notice!==previous?.life?.notice)info(v.life.notice,5500);
+    if(!v.transit)journey=null;
     expire(Math.min(9000,v.validForMs-(now()-t0)));
     if(v.walk.motion)v.walk.motion={...v.walk.motion,remainingMs:Math.max(0,v.walk.motion.remainingMs-(now()-t0)*.5)};
     if(area!==v.area){
-      if(area)justArrived=now();
       area=v.area;target=undefined;
       if(activePage&&!['help','map','notes'].includes(activePage))hideSheet();
       pier?.follow();
     }
     if(v.transit)spoken=undefined;
-    if(v.place)backSoon=v.place.name;
     if(selected&&!v.listeners.some(a=>a.look===selected)&&activePage==='talk')hideSheet();
     render();
     schedule(v.walk.motion?Math.min(1500,v.walk.motion.remainingMs+18):v.transit?Math.max(80,Math.min(850,v.transit.remaining*1000)):1550);
@@ -284,12 +326,13 @@ export async function openHarbor({world,signal,chat,returnTo}){
     ++gen;clear();mode='watch';loading('沿着海风，去看朋友…');
     await sync();
   }
-  async function join(){
+  async function join(code){
     if(busy)return;
     const epoch=++gen;
     clear();busy=true;mode='play';area=null;loading('把行李带到码头…');
     try{
-      const start=await request(session?'state':'start',session?undefined:{});
+      if(session&&receiptPending){busy=false;return sync();}
+      const start=await request(session?'state':'start',session?undefined:code?{code}:{});
       if(epoch!==gen||local.aborted){
         if(start.session)void dismiss(start.session);
         return;
@@ -327,12 +370,16 @@ export async function openHarbor({world,signal,chat,returnTo}){
       }
       if(epoch!==gen||expired())return false;
       const answer=result.receipt;
-      if(answer?.status==='blocked'){
+      if(!answer){receiptPending=requestId;uncertain();return false;}
+      if(answer.status==='moving')journey=requestId;
+      if(answer.status==='blocked'){
         if(!extra.walk||!extra.walk.direction)info(extra.walk?'这里走不过去。试试石板路或台阶。':answer.message);
         held.clear();target=null;
-      }else if(answer?.status==='committed'&&!departed&&!joining){
+      }else if(answer.status==='committed'&&!departed&&!joining){
         if(extra.text){spoken=extra.text;draft='';}
-        info(answer.message);
+        const met=extra.text&&result.view.album?.find(p=>!player?.album?.some(a=>a.look===p.look));
+        if(met)info('初识 '+met.name+'  ·  已收进朋友手册',4000);
+        else if(!extra.text&&ref!==player?.walk.stop)info(answer.message);
         sound.play(extra.text?'say':'take');
       }
       accept(result,t0);
@@ -351,7 +398,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
     }
   }
   function travel(id){
-    if(!available())return;
+    if(!available()||busy)return;
     const exit=player.exits.find(e=>e.id===id);
     if(!exit)return;
     hideSheet();pier?.follow();held.clear();
@@ -359,42 +406,71 @@ export async function openHarbor({world,signal,chat,returnTo}){
       const [,,x,y]=landmarks[player.area][id];
       return walk({x,y},true);
     }
-    sound.play('step');
-    void act(exit.ref);
+    const here=player.area;
+    const [,,x,y]=landmarks[here][id];
+    approach(x,y,()=>{
+      const gate=player.exits.find(e=>e.id===id);
+      if(here!==player.area||!gate)return;
+      sound.play('step');
+      void act(gate.ref);
+    });
   }
   function walk(point,run=false){
-    if(!available()||busy||!player.walk.ref||activePage)return;
+    if(!available()||busy||!player.walk.ref||activePage&&activePage!=='text')return;
     pier?.follow();
     void act(player.walk.ref,{walk:{...point,run}}).then(ok=>{if(ok)sound.play('step');});
   }
-  function stop(){
-    held.clear();target=null;
-    if(player?.walk?.stop&&!busy)void act(player.walk.stop);else if(busy)stopQueued=true;
+  let redirect;
+  function stop(next){
+    held.clear();target=null;redirect=next;
+    if(player?.walk?.stop&&!busy)void act(player.walk.stop);
+    else if(busy)stopQueued=true;
+    else resume();
   }
   function resume(){
-    if(!available()||busy||activePage||expired())return;
-    if(stopQueued){stopQueued=false;if(player.walk.stop){stop();return;}}
+    if(!available()||busy||activePage&&activePage!=='text'||expired())return;
+    if(stopQueued){stopQueued=false;if(player.walk.stop){stop(redirect);return;}}
     if(player.transit)return;
+    if(redirect){const next=redirect;redirect=null;next();return;}
     if(target){
       const {x,y,next}=target;target=null;
       if(Math.hypot(x-player.walk.x,y-player.walk.y)<4){next();return;}
     }
-    if(held.size&&player.walk.ref){
+    if(held.size&&player.walk.ref&&!activePage){
       const direction=[...held.values()].at(-1);
       queueMicrotask(()=>{if(held.size)walk({direction},sprinting);});
     }
   }
-  function approach(x,y,next){
+  function approach(x,y,next,radius=72){
     if(!available()||busy||!player.walk.ref)return;
-    if(Math.hypot(player.walk.x-x,player.walk.y)<=72)return next();
-    target={x,y,next};walk({x,y},true);
+    if(Math.hypot(player.walk.x-x,player.walk.y-y)<=radius)return next();
+    target={x,y,next};
+    if(activePage&&activePage!=='text')hideSheet();
+    walk({x,y},true);
+  }
+  function meet(a){
+    if(!available()||!a)return;
+    const open=()=>{
+      const peer=player.listeners.find(p=>p.look===a.look&&p.name===a.name);
+      if(peer)page('talk',peer.look);
+      else info('对方已经离开了。');
+    };
+    if(a.near||!a.approach)return open();
+    approach(a.approach.x,a.approach.y,open,1);
+  }
+  function pickUp(f){
+    if(f.ref)return void act(f.ref);
+    approach(f.x,f.y,()=>{
+      const near=player.floor.find(p=>p.x===f.x&&p.y===f.y&&p.name===f.name);
+      info(near?'已走近，按 E 或再点一次拾取。':'这件东西已经不在这里了。');
+    },1);
   }
   function marker(x,y,label,fn,kind,content,decoration){
     const el=action('',fn,'sea-pin '+kind,label);
     el.title=label;
     if(decoration)el.append(glyph(decoration));
     el.append(node('span','',content));
-    labelsDrawn.push({el,x,y});labels.append(el);
+    labelsDrawn.push({el,x,y,kind});labels.append(el);
   }
   function hudMarkers(){
     labels.replaceChildren();labelsDrawn=[];
@@ -405,17 +481,16 @@ export async function openHarbor({world,signal,chat,returnTo}){
         marker(a.x,a.y-117,p.label,()=>page('friend',p.id),'friend',p.label);
       });
     }else if(available()&&!player.transit){
+      for(const a of player.listeners){
+        marker(a.x,a.y-(player.area==='terrace'?130:107),'与'+a.name+'说话',()=>meet(a),'friend',a.name,'chat');
+      }
+      const at=site[player.area];
+      if(at)marker(at[0],at[1]-37,at[4],()=>approach(at[2],at[3],()=>page('life')),'work',at[4],'star');
       for(const e of player.exits){
         const at=landmarks[player.area]?.[e.id];if(!at)continue;
         marker(at[0],at[1],e.name,()=>travel(e.id),'exit',e.name,'arrow');
       }
-      for(const a of player.listeners){
-        marker(a.x,a.y-(player.area==='terrace'?130:107),'与'+a.name+'说话',()=>page('talk',a.look),'friend',a.name,'chat');
-      }
-      const at=site[player.area];
-      if(at)marker(at[0],at[1]-37,at[4],()=>approach(at[2],at[3],()=>page('life')),'work',at[4],'star');
-      player.floor.slice(0,8).forEach((f,i)=>marker(f.x+37+i%3*22,f.y-8+Math.floor(i/3)*17,
-        '拾取'+f.name,()=>void act(f.ref),'find',f.name));
+      for(const f of beachcombing(player))marker(f.cx,f.cy,(f.ref?'拾取':'走近')+f.name,()=>pickUp(f),'find',f.name);
     }
     if(frame)position(frame);
   }
@@ -427,7 +502,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
     if(site[player.area]){
       const [,,x,y]=site[player.area];return approach(x,y,()=>page('life'));
     }
-    if(player.listeners.length)return page('talk',player.listeners[0].look);
+    if(player.listeners.length)return meet(player.listeners[0]);
     page('map');
   }
   function hudState(){
@@ -448,20 +523,21 @@ export async function openHarbor({world,signal,chat,returnTo}){
     tools.append(tool('more','设置和操作说明',()=>page('help')),tool('cross','离开海港',leave));
     bottom.replaceChildren();
     if(live&&player.transit){
-      bottom.append(node('span','sea-route','前往 '+player.transit.name));
+      bottom.append(node('span','sea-route',player.walk.motion&&player.transit.name===names[here]?
+        (player.walk.motion.run?'奔跑中':'步行中'):'前往 '+player.transit.name));
       if(player.walk.stop)bottom.append(action('停下',stop,'sea-stop'));
     }else{
       let label='查看朋友',pic;
       if(live){
         if(player.floor.length){label='拾取'+player.floor[0].name;pic=tile(player.floor[0].name);}
-        else if(site[here]){label=site[here][4];pic=({home:3,market:5,square:2,beach:0})[here];}
+        else if(site[here]){label=site[here][4];pic=({home:3,market:5,square:2,beach:0,garden:39})[here];}
         else if(player.listeners.length)label='和'+player.listeners[0].name+'说话';
         else label='打开地图';
       }
       const main=action(label,primary,'sea-context');
       if(pic!=null)main.prepend(item(pic));else main.prepend(glyph('chat'));
       main.append(node('kbd','','E'));bottom.append(main);
-      if(live&&player.area!=='terrace'&&player.listeners.length)bottom.append(tool('chat','当面交谈 T',()=>page('talk',player.listeners[0].look)));
+      if(live&&player.area!=='terrace'&&player.listeners.length)bottom.append(tool('chat','当面交谈 T',()=>meet(player.listeners[0])));
     }
     if(live&&player.heard?.length){
       clearTimeout(hearing);const v=player.heard.at(-1);
@@ -478,29 +554,32 @@ export async function openHarbor({world,signal,chat,returnTo}){
     if(mode==='watch')look=seen(snapshot,place);
     const textual=textMode()||(mode==='watch'&&!look.draw);
     root.dataset.art=textual?'off':'on';labels.hidden=textual;
+    root.classList.toggle('sea-crossing',!!(player?.transit&&!player.walk.motion));
+    if(activePage==='text'&&!textual)hideSheet();
     canvas.hidden=textual;hudState();hudMarkers();
     if(textual){
       pier?.clear();
       if(!activePage)page('text');else fillSheet();
     }else{
-      void show(mode==='play'?playing(player):look.draw);
+      void show(mode==='play'?playing(player,activePage==='talk'?selected:null):look.draw);
       if(activePage)fillSheet();
     }
   }
   function page(name,who){
-    if(local.aborted)return;
-    held.clear();sprinting=false;
+    if(local.aborted||mode==='play'&&!player||mode==='watch'&&!snapshot)return;
+    held.clear();sprinting=false;target=redirect=null;
     if(!activePage)prevFocus=document.activeElement;
     if(name!==activePage||who!==selected){draft='';spoken=undefined;paper.scrollTop=0;}
     activePage=name;selected=who;sheet.hidden=false;
-    labels.inert=true;hud.inert=true;canvas.inert=true;
+    front.inert=labels.inert=hud.inert=canvas.inert=true;
     fillSheet(true);
     (paper.querySelector('input')??paper.querySelector('button'))?.focus({preventScroll:true});
+    if(name==='talk'&&!textMode())void show(playing(player,selected));
     sound.play('open');
   }
   function hideSheet(){
     activePage=null;sheet.hidden=true;paper.replaceChildren();
-    labels.inert=false;hud.inert=false;canvas.inert=false;draft='';spoken=undefined;
+    front.inert=labels.inert=hud.inert=canvas.inert=false;draft='';spoken=confirmAction=undefined;
     if(prevFocus?.isConnected&&!prevFocus.hidden)prevFocus.focus({preventScroll:true});
     else if(!canvas.hidden)canvas.focus({preventScroll:true});
     if(root.dataset.art==='off'&&mode!=='front'&&(player||snapshot))page('text');
@@ -508,6 +587,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
   function leave(){
     if(mode==='play'&&player?.present)return page('leave');
     if(mode==='watch'){entry();return;}
+    if(mode==='front'&&session&&slot==='memory')return page('discard');
     close();
   }
   function back(){
@@ -545,13 +625,16 @@ export async function openHarbor({world,signal,chat,returnTo}){
     if(activeInput){
       const heard=paper.querySelector('.sea-replies');
       if(heard)heard.replaceChildren(...replies());
+      talkChoices(paper.querySelector('.sea-gifts'));
       return;
     }
     const titleMap={help:'旅行设置',life:site[v?.area]?.[4]??'生活',bag:'随身背包',
       map:live?'海港地图':'世界地图',people:'朋友手册',talk:'当面交谈',friend:'朋友近况',
-      text:'眼前的风景',leave:'离开海港',model:'AI 自主生活',notes:'贝壳风铃'};
+      text:'眼前的风景',leave:'离开海港',model:'AI 自主生活',notes:'海边手记',
+      pair:'本机存档',discard:'结束试玩',confirm:'挂在广场'};
     const head=node('header','sea-head'),body=node('div','sea-content');
-    const icon=({bag:3,map:20,life:2,people:13,friend:13,model:24,notes:2})[p];
+    const icon=({bag:3,map:20,life:({garden:39,home:40,market:5,beach:0})[v?.area]??2,
+      people:13,friend:13,model:24,notes:2,pair:40,confirm:2})[p];
     if(icon!=null)head.append(item(icon));
     head.append(node('h2','',titleMap[p]),tool('cross',p==='text'?'返回':'收起',back));
     paper.replaceChildren(head,body);
@@ -579,13 +662,34 @@ export async function openHarbor({world,signal,chat,returnTo}){
     function friendList(){
       const people=live?v.listeners:snapshot.actors;
       if(!people.length)line(live?'身边暂时没有可以搭话的朋友。':'这里还没有可见的朋友。');
-      for(const [index,a] of people.entries()){
-        const actorLook=live?a.look:['sage','star','tide','guest'][Number.parseInt(a.id.slice(0,2),16)%4];
-        const b=pick(a.name??a.label,()=>live?page('talk',a.look):page('friend',a.id),'sea-entry');
+      for(const a of people){
+        const actorLook=live?a.look:portrait(snapshot,a.id);
+        const b=pick(a.name??a.label,()=>live?meet(a):page('friend',a.id),'sea-entry');
         b.prepend(face(actorLook));
-        b.append(node('small','',live?a.activity??'可以搭话':doing[a.activity]??snapshot.places.find(p=>p.id===a.place)?.label));
+        b.append(node('small','',live?a.activity??(a.near?'当面交谈':'走近交谈'):describe(a)));
         body.append(b);
       }
+    }
+    function describe(a){
+      const at=id=>snapshot.places.find(p=>p.id===id)?.label;
+      return a.motion?[at(a.motion.from),at(a.motion.to)].join(' → '):[at(a.place),doing[a.activity]].filter(Boolean).join(' · ');
+    }
+    function talkChoices(container){
+      if(!container)return;
+      const gifts=(v.life?.actions??[]).filter(e=>e.exchange&&e.look===selected);
+      const help=life.active?'对方可以回应，也可以保持安静。':'对方能听见你说话。AI 关闭时不会自动回应。';
+      const hint=node('small','',help);
+      const choices=[hint];
+      if(life.available&&!life.active)choices.push(action('开启 AI 自主生活',()=>page('model')));
+      if(v.life?.notice)choices.push(node('p','sea-intro',v.life.notice));
+      if(gifts.some(e=>e.kind==='offer'||e.kind==='withdraw')){
+        choices.push(node('small','','提议后风铃仍在你手里。只有对方当面收下，风铃才会交给对方。'));
+      }
+      for(const gift of gifts){
+        const b=action(gift.label,()=>void act(gift.ref),'sea-gift');
+        b.prepend(item(2));choices.push(b);
+      }
+      container.replaceChildren(...choices);
     }
     function replies(){
       const result=[];
@@ -608,21 +712,55 @@ export async function openHarbor({world,signal,chat,returnTo}){
       }
       for(const f of v.floor)link('拾取'+f.name,()=>void act(f.ref),'',tile(f.name));
     }
+    if(p==='pair'){
+      line('在这台电脑上继续你的旅程。','sea-intro');
+      hint('在 EMA 项目目录运行以下命令，把得到的 24 位一次码填在这里。离线档和 AI 档分开保存。');
+      const cmd=node('code','sea-command','pnpm harbor:access');
+      body.append(cmd);
+      const form=node('form','sea-talk'),code=node('input');
+      code.type='password';code.placeholder='本机一次码';
+      code.setAttribute('aria-label','本机一次码');code.autocomplete='off';code.spellcheck=false;
+      code.maxLength=24;code.required=true;code.pattern='[A-Za-z0-9_\\-]{24}';
+      const submit=node('button','sea-primary','打开存档');
+      submit.type='submit';
+      form.addEventListener('submit',e=>{
+        e.preventDefault();
+        if(busy||session||!code.validity.valid)return;
+        const value=code.value;code.value='';
+        void join(value);
+      });
+      form.append(code,submit);body.append(form);
+      hint('一次码两分钟内有效。新码会撤销旧许可。本次绑定最多一小时，重新签发可继续同一存档。');
+      const detail=node('details','sea-more-info');
+      detail.append(node('summary','','使用 Penguin 模型'),
+        node('p','','在运行插件的本机列出项目可用模型，再用选中的模型 ID 签发一次码。离线预览不接入模型。'),
+        node('code','sea-command','pnpm harbor:access -- --list'),
+        node('code','sea-command','pnpm harbor:access -- --model 模型ID'),
+        node('p','','入场后在朋友手册确认本轮费用，才会启用。要撤销本项目的许可，可以运行'),
+        node('code','sea-command','pnpm harbor:access -- --revoke'));
+      body.append(detail);
+    }
+    if(p==='discard'){
+      line('回工坊会清空这次临时试玩的背包、位置和手册。');
+      link('继续游玩',()=>void join(),'sea-primary');
+      link('结束试玩并回工坊',()=>close());
+    }
     if(p==='map'){
       line('你在 '+(live?names[v.area]:place.label),'sea-intro');
       if(live){
         hint(v.transit?'正在前往 '+v.transit.name:'选择一条相连的小路，或回到画面点击路标。');
         if(!v.transit){
           const path=node('div','sea-itinerary');
-          for(const id of ['home','terrace','beach','square','garden','market']){
+          const chart={home:[313,72],terrace:[196,148],beach:[362,241],square:[206,269],garden:[73,76],market:[68,233]};
+          for(const [id,[x,y]] of Object.entries(chart)){
             const e=pick(names[id],()=>travel(id));
-            e.dataset.place=id;
-            if(v.area===id)e.classList.add('sea-current');
+            e.dataset.place=id;e.style.left=(100*x/440)+'%';e.style.top=(100*y/356)+'%';
+            if(v.area===id){e.classList.add('sea-current');e.setAttribute('aria-current','location');}
             e.disabled=!v.exits.some(a=>a.id===id);path.append(e);
           }
           body.append(path);
-          hint('广场往北是菜园，往南是风铃工坊。');
-          go('查看风铃手记','notes');
+          hint('从广场能走到菜园和风铃工坊。');
+          go('风铃与海风花','notes');
         }
       }else{
         travelList();
@@ -637,22 +775,40 @@ export async function openHarbor({world,signal,chat,returnTo}){
       row(item(1),node('p','','到海景露台和潮池海岸各捡一枚贝壳。退潮时也可以在潮池里找。'));
       row(item(5),node('p','','沿石板路到灯塔广场，向南走到绿屋顶的风铃工坊，用两枚贝壳做一串风铃。'));
       row(item(2),node('p','','把风铃挂在家中，或安装到广场的公共架上。成为公共陈设的风铃无法取回。'));
+      row(item(39),node('p','','到广场北边的篱笆菜园播种、浇水。过 30 个世界秒，摘一朵海风花带回家插瓶。'));
       go('打开地图','map');
     }
     if(p==='bag')bag();
     if(p==='people'){
-      hint(live?'只有此刻能听见你说话的朋友，才会出现在这里。':'点开朋友，看看此刻在哪里、在做什么。');
-      friendList();
-      if(live)link(life.active?'管理 AI 生活':'了解 AI 生活',()=>page('model'));
+      if(live){
+        const album=v.album??[];
+        if(v.transit)hint('到达后可以翻看相遇记录。');
+        else{
+          line('初识纪念　'+album.length+' / 3','sea-intro');
+          const grid=node('div','sea-album');
+          for(let n=0;n<3;n++){
+            const a=album[n],stamp=node('article','sea-card');
+            if(a)stamp.append(face(a.look),node('b','',a.name),node('small','',a.place),node('small','','第 '+a.day+' 天'));
+            else stamp.append(glyph('sail'),node('small','','待相遇'));
+            grid.append(stamp);
+          }
+          body.append(grid);
+          hint('当面向朋友打过招呼，手册就会记下初识的那一天。');
+          line('在你身边','sea-divider');friendList();
+        }
+        link(life.active?'管理 AI 生活':life.available?'开启 AI 自主生活':'了解 AI 生活',()=>page('model'));
+      }else{
+        hint('点开朋友，看看此刻在哪里、在做什么。');friendList();
+      }
     }
     if(p==='friend'){
       const a=snapshot.actors.find(x=>x.id===selected);
       if(!a)return hideSheet();
       const at=snapshot.places.find(k=>k.id===a.place);
       const using=snapshot.objects.find(k=>k.id===a.usingFacilityId&&k.place===a.place);
-      row(face(['sage','star','tide','guest'][Number.parseInt(a.id.slice(0,2),16)%4]),node('h2','',a.label));
-      line(at.label+(a.activity?'　·　'+doing[a.activity]:'')+(using?'　·　'+using.label:''));
-      link('去这里看看',()=>goSee(a.place),'sea-primary');
+      row(face(portrait(snapshot,a.id)),node('h2','',a.label));
+      line(describe(a)+(using?'　·　'+using.label:''));
+      if(at)link('去这里看看',()=>goSee(a.place),'sea-primary');
       if(chat)link('回工坊私聊',()=>close(a.id));
     }
     if(p==='talk'){
@@ -678,31 +834,54 @@ export async function openHarbor({world,signal,chat,returnTo}){
         }finally{submit.disabled=false;input.focus();}
       });
       form.append(input,submit);body.append(form);
-      hint(life.active?'对方可以回应，也可以选择安静地待一会儿。':'AI 已关闭。对方能听见，但不会自动回复。');
-      if(life.available&&!life.active)go('开启 AI 自主生活','model');
-      for(const option of v.life?.actions??[])if(option.label.includes(a.name))link(option.label,()=>void act(option.ref));
+      const choices=node('div','sea-gifts');body.append(choices);talkChoices(choices);
+    }
+    if(p==='confirm'){
+      if(!confirmAction||v.area!=='square'||!v.life?.actions.some(e=>e.kind==='install'))return hideSheet();
+      line('这串风铃会留在灯塔广场，成为大家的公共陈设。安装后无法取回。');
+      link('放回背包',()=>page('life'));
+      link('确认捐出并安装',async()=>{
+        const choice=confirmAction;
+        if(await act(choice.ref)&&activePage==='confirm')hideSheet();
+      },'sea-primary');
     }
     if(p==='life'){
       if(v.life?.summary)line(v.life.summary,'sea-intro');
-      for(const e of v.life?.actions??[])link(e.label,()=>void act(e.ref),'sea-primary');
+      if(v.life?.garden?.remainingSeconds){
+        const remaining=v.life.garden.remainingSeconds;
+        const meter=node('progress','sea-growth');
+        meter.max=30;meter.value=30-remaining;meter.setAttribute('aria-label','海风花生长进度');
+        body.append(meter);hint('预计还有 '+remaining+' 个世界秒开花，可以先去别处转转。');
+      }
+      for(const e of v.life?.actions??[]){
+        if(e.exchange)continue;
+        link(e.label,()=>{
+          if(e.kind==='install'){confirmAction=e;page('confirm');}
+          else void act(e.ref);
+        },'sea-primary',({sow:35,water:31,harvest:39,vase:42,unvase:39,hang:2,craft:2,forage:0})[e.kind]);
+      }
       for(const e of v.floor)link('拾取'+e.name,()=>void act(e.ref),'',tile(e.name));
       if(v.atHome)go('收纳与取回','bag');
-      if(!v.life?.actions.length||v.area==='market')go('风铃手记','notes');
+      if(!v.life?.actions.length||v.area==='market')go('海边手记','notes');
       if(v.listeners.length)go('看看身边的朋友','people');
     }
     if(p==='model'){
       if(!life.available){
-        line('当前是独立试玩。你可以四处走走、说话、捡贝壳、做风铃，朋友不会自动作答。');
-        hint('开启自主生活需要由单人宿主确认使用者和模型。已有世界的朋友仍沿用原来的运行设置。');
+        line(slot==='saved'?'本机离线存档':'临时试玩','sea-intro');
+        line('可以走动、说话、赶海、手作和种花，朋友不会自动作答。');
+        hint('想和会自己行动的朋友一起生活，请从标题页选择「本机存档」，使用指定 Penguin 模型的一次码进入独立 AI 档。');
       }else if(life.active){
         line('朋友们正在自主生活。剩余最多 '+Math.ceil(life.remainingMs/1000)+' 秒。');
         hint('已请求 '+life.attempts+' / '+life.limit+' 次。停止后，已经交给模型的请求仍可能计费。');
         link('停止 AI 生活',()=>void ai(false),'sea-primary');
       }else{
-        line('启用后，朋友可以自己观察、走动、交谈或休息。会将这个独立存档中角色各自看到的现场与记忆发送给所选模型。');
-        hint('本次最多 3 分钟、12 次、0.10 美元。同档每日最多 36 次、0.30 美元。可提前停止，离场后停止。');
+        line('所选模型　'+life.modelId,'sea-intro');
+        line('这个独立存档中，朋友各自的见闻、记忆以及听见的交谈会发给所选模型。');
+        hint('朋友可以自己观察、走动、交谈、休息，接受或拒绝风铃，当面赠回、安装自己的风铃，也可以什么都不做。提议本身不交货。');
+        line('本次最多 3 分钟、12 次、0.10 美元。同档每个 UTC 日最多 36 次、0.30 美元。');
+        hint('可随时停止。离场后停止新的请求，已经发出的请求仍可能计费。');
         if(life.reason==='budget')hint('上一轮已达到限额。');
-        link('同意本次费用并开启',()=>void ai(true),'sea-primary');
+        if(life.ticket)link('同意本次费用并开启',()=>void ai(true),'sea-primary');
       }
     }
     if(p==='help'){
@@ -730,13 +909,13 @@ export async function openHarbor({world,signal,chat,returnTo}){
         if(v.transit){line('正在前往 '+v.transit.name);if(v.walk.stop)link('停下',stop);}
         else{
           row(...['N','W','S','E'].map((direction,i)=>pick(['上','左','下','右'][i],()=>void act(player.walk.ref,{walk:{direction,run:false}}))));
-          for(const e of v.floor)link('拾取'+e.name,()=>void act(e.ref));
+          for(const e of beachcombing(v))link((e.ref?'拾取':'走近')+e.name,()=>pickUp(e));
           if(site[v.area]){
             const [,,x,y,label]=site[v.area];
             if(Math.hypot(v.walk.x-x,v.walk.y-y)>72)link('走近'+label,()=>void act(player.walk.ref,{walk:{x,y,run:false}}));
             else link(label,()=>page('life'));
           }
-          go('背包与收纳','bag');
+          go('背包与收纳','bag');go('朋友手册','people');go('海边手记','notes');
         }
       }else{
         if(!look.draw)hint('这个地点暂用文字展示。');
@@ -767,18 +946,22 @@ export async function openHarbor({world,signal,chat,returnTo}){
       e.preventDefault();e.stopPropagation();
       if(!e.repeat)back();return;
     }
-    if(e.target.matches('input,textarea')||activePage||mode==='front')return;
+    if(e.target.matches('input,textarea')||activePage||mode==='front'||!player&&!snapshot)return;
     if(key==='Shift'){sprinting=true;return;}
     if(available()&&Object.hasOwn(directions,key)){
       e.preventDefault();if(e.repeat)return;
+      target=redirect=undefined;
       held.set(key,directions[key]);sprinting=e.shiftKey;
       resume();return;
     }
     const commands={m:()=>page('map'),j:()=>page('people'),f:fullscreen,e:primary,
       b:()=>available()&&!player.transit&&page('bag'),t:()=>available()&&
-        (player.listeners.length?page('talk',player.listeners[0].look):info('身边没有可以搭话的朋友。')),
+        (player.listeners.length?meet(player.listeners[0]):info('身边没有可以搭话的朋友。')),
       '+':()=>scale(.15),'=':()=>scale(.15),'-':()=>scale(-.15)};
-    if(Object.hasOwn(commands,key)&&!e.repeat){e.preventDefault();commands[key]();}
+    if(Object.hasOwn(commands,key)&&!e.repeat){
+      e.preventDefault();
+      if(reading&&mode==='play')pendingInput=commands[key];else commands[key]();
+    }
   }
   function tap(e){
     const rect=canvas.getBoundingClientRect();
@@ -790,20 +973,22 @@ export async function openHarbor({world,signal,chat,returnTo}){
       return;
     }
     if(!available()||activePage)return;
-    if(player.transit){
-      if(player.walk.stop)stop();
+    if(reading){pendingInput=()=>tap(e);return;}
+    const running=e.shiftKey||now()-lastHit<420;
+    lastHit=now();
+    if(player.transit||busy){
+      if(player.walk.stop||busy)stop(()=>walk(pt,running));
       return;
     }
     const a=player.listeners.find(a=>Math.abs(pt.x-a.x)<42&&pt.y<a.y+5&&pt.y>a.y-117);
-    if(a)return page('talk',a.look);
+    if(a)return meet(a);
     const current=site[player.area];
     if(current&&Math.hypot(pt.x-current[0],pt.y-current[1])<54)return approach(current[2],current[3],()=>page('life'));
     for(const d of player.exits){
       const gate=landmarks[player.area]?.[d.id];
       if(gate&&Math.hypot(pt.x-gate[0],pt.y-gate[1])<49)return travel(d.id);
     }
-    const running=e.shiftKey||now()-lastHit<380;
-    lastHit=now();walk(pt,running);
+    walk(pt,running);
   }
   function hook(){
     on(canvas,'pointerdown',e=>{
