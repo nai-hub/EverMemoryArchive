@@ -19,7 +19,7 @@
   }
   const camera={zoom:1,follow:true,skin:'day',x:0,y:0};
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-  let generation=0,stage,start,raf,paint,transform,drag;
+  let generation=0,stage,start,raf,paint,transform,drag,visibleScope;
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   function point(walk,elapsed){
     const m=walk.motion;
@@ -40,12 +40,20 @@
   function fail(){reset();map.style.visibility='hidden';map.dataset.ready='text';}
   async function draw(view){
     reset();const id=generation, began=performance.now();
-    if(!view){stage?.render(null,new Map(),null);map.style.visibility='hidden';decoded.clear();return;}
+    if(!view){visibleScope=null;map.style.visibility='hidden';stage?.render(null,new Map(),null);decoded.clear();return;}
     const walk=view.present?view.walk:null, motion=walk?.motion;
     const indoor=view.place?.id==='home' || (view.transit && walk?.x<405 && walk?.y<348);
     const people=view.listeners.filter(p=>['sage','star','tide'].includes(p.look));
-    if(!walk || indoor || !view.present)map.style.visibility='hidden';
+    // Invalidate the old frame before a late room script or item decode can
+    // block the replacement. Pure walking within the same scope stays smooth.
+    const scope=JSON.stringify([!!walk,!!indoor,view.place?.id,people.map(p=>p.look),
+      view.floor.map(f=>f.name),view.life?.hanging,view.life?.rack]);
     try {
+      if(scope!==visibleScope){
+        map.style.visibility='hidden';
+        if(visibleScope!=null)stage?.render(null,new Map(),null);
+        visibleScope=null;
+      }
       const need=['/dist/pixi.js','/pixi-view.js','/renderer.js','/dist/study-garden.js'];
       if(indoor)need.push('/dist/study-room.js');
       if(people.length)need.push('/dist/study-192.js');
@@ -131,7 +139,7 @@
         if(missing.length)return fail();
         map.style.filter=[camera.skin==='autumn'?'sepia(.12) hue-rotate(-8deg) saturate(1.1)':'',
           view.sky?.night?'brightness(.7) hue-rotate(16deg)':''].join(' ').trim()||'none';
-        map.dataset.ready='pixi';map.style.visibility='visible';
+        visibleScope=scope;map.dataset.ready='pixi';map.style.visibility='visible';
         if(motion && elapsed<motion.remainingMs && !reduced.matches)raf=requestAnimationFrame(paint);
       };
       paint();

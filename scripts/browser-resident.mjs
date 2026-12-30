@@ -34,7 +34,16 @@ try {
       await click('#join');await wait('#place','红瓦小屋');await shot('home');
       const interior=await resources();
       for(const name of ['/dist/study-room.js','/hook.png','/chest.png'])assert(interior.includes(name));
-      await click('[data-exit=terrace]');await wait('#place','海景露台');await shot('terrace');
+      // Hold a real outdoor PNG: the previous indoor frame must already be
+      // hidden and cleared, not just covered when the next draw completes.
+      const held=Promise.withResolvers();
+      await p.route('**/white-shell.png',async route=>{await held.promise;await route.continue();},{times:1});
+      const pending=p.waitForRequest('**/white-shell.png');
+      try {
+        await click('[data-exit=terrace]');await pending;await wait('#place','海景露台');
+        assert(await p.locator('#map').evaluate(m=>getComputedStyle(m).visibility==='hidden' && m.width===1 && m.height===1));
+      } finally {held.resolve();}
+      await shot('terrace');
       await click('#talk');await click('#people button');await p.fill('#words','午后一起去海边吗？');
       await click('#send');await p.waitForFunction(()=>document.querySelector('#notice').textContent.includes('已当面说出'));
       await shot('speak');await click('#pack');await click('[aria-label="拿起 白贝壳"]');
