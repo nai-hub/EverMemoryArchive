@@ -170,6 +170,9 @@ dialog.sea {
 .sea .sea-said{overflow-wrap:anywhere;max-height:26dvh;overflow:auto}
 .sea .sea-news{max-width:calc(100vw - 595px)}
 .sea .sea-news .sea-said{max-width:100%}
+.sea:has(.sea-curtain:not([hidden])) .sea-news{display:none}
+.sea .sea-blind{overflow:auto;padding:12px}
+@media (max-height:350px){.sea .sea-blind{justify-content:flex-start}}
 .sea[data-art=off] .sea-curtain{justify-content:center;background:#0c36406a}
 .sea[data-art=off] .sea-status,.sea[data-art=off] .sea-tools,.sea[data-art=off] .sea-bottom{display:none}
 @media(max-width:940px){

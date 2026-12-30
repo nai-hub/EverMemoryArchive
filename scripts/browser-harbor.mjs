@@ -275,8 +275,45 @@ async function modelRun(){
     await click('离开海港');await click('离开并回工坊');await wait('停用并核验');
     assert.ok(await ui.isVisible());await click('停用并核验');await ui.waitFor({state:'detached'});
     assert.equal(requests.length,2);
+    const next=await issueHarborAccess({...previewAccess,...harborFixture,sdk},model.id);
+    await page.locator('[data-harbor=library]').click();
+    await click('本机存档');await ui.getByLabel('本机一次码').fill(next.code);
+    await click('打开存档');await at('海景露台');await start();
+    revokeHarborAccess(previewAccess);
+    await wait('停用并核验');await click('停用并核验');
+    await wait('返回标题，不再核验');await snap('revoked');
+    await click('返回标题，不再核验');await wait('本机存档');
+    assert.ok((await ui.innerText()).includes('未取得停用回执'));
+    assert.equal(requests.length,2);
     console.log('Synthetic native say, actual EMA hearing, two metered synthetic requests, no provider contacted');
   },{harborFixture});
+}
+
+// Model the latency of an otherwise authorized snapshot. An expired line
+// must never appear. Each still visible line disappears on its own deadline.
+async function hearing({page,ui,boot,trial,press}){
+  await boot();await trial();await press('t');
+  await ui.getByLabel('当面说的话').waitFor();
+  const block=Promise.withResolvers();let shown=false;
+  await page.route('**/api/harbor/state',async r=>{
+    const answer=await r.fetch();const payload=await answer.json();
+    if(!shown){
+      shown=true;
+      payload.view.heard=['已过期','近时','最新'].map((text,i)=>({name:'缪缪',text,validForMs:[15,850,3200][i]}));
+      await new Promise(resolve=>setTimeout(resolve,140));
+    }else await block.promise;
+    await r.fulfill({response:answer,json:payload});
+  });
+  try{
+    const lines=ui.locator('.sea-replies p');
+    await lines.filter({hasText:'近时'}).waitFor();
+    assert.equal(await lines.count(),2);
+    await lines.filter({hasText:'近时'}).waitFor({state:'detached'});
+    assert.equal(await lines.count(),1);
+    assert.ok((await lines.innerText()).includes('最新'));
+    await lines.waitFor({state:'detached'});
+    assert.equal(await ui.locator('.sea-said').count(),0);
+  }finally{block.resolve();}
 }
 
 async function keys({page,ui,boot,trial,press,at,wait,check,state,snap,click,inBag,writes}){
@@ -386,7 +423,7 @@ async function reordered({page,boot,trial,route,press,click,ui,at,inBag,close,sh
   await inBag(['白贝壳','粉贝壳'].filter(label=>label!==selected));
   await close();await at('潮池海岸');await click('拾取'+selected);await inBag(['粉贝壳','白贝壳']);
 }
-const scenarios={summer,phone,paired,keys,observation,fallback,reordered,model:modelRun};
+const scenarios={summer,phone,paired,keys,observation,fallback,reordered,hearing,model:modelRun};
 try{
   for(const name of process.argv.length>2?process.argv.slice(2):Object.keys(scenarios)){
     if(name==='model')await modelRun();

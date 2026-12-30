@@ -78,7 +78,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
   const blind=node('div','sea-blind','正在展开海图…');
   const sound=music();
   let mode='front',pier=null,noArt=false,userText=false,zoom=1,gen=0,busy=false;
-  let session,slot,player,life,snapshot,place,activePage,selected,stamp=0,heardUntil=0;
+  let session,slot,player,life,snapshot,place,activePage,selected;
   let expiry=0,expires,poll,notice,hearing,frame,prevFocus,reading=false,stopQueued=false;
   let labelsDrawn=[],held=new Map(),sprinting=false,look,drag,area,pendingInput,journey;
   let lastHit=-Infinity,draft='',spoken,target,receiptPending,confirmAction;
@@ -183,7 +183,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function clear(){
     clearTimeout(poll);clearTimeout(expires);clearTimeout(hearing);held.clear();resetStick();
-    pier?.clear();player=snapshot=look=place=life=frame=undefined;heardUntil=0;expiry=0;
+    pier?.clear();player=snapshot=look=place=life=frame=undefined;expiry=0;
     root.classList.remove('sea-crossing');
     confirmAction=pendingInput=prevFocus=redirect=undefined;reading=stopQueued=sprinting=false;drag=null;lastHit=-Infinity;
     front.inert=hud.inert=labels.inert=canvas.inert=false;hud.hidden=true;front.replaceChildren();labels.replaceChildren();labelsDrawn=[];news.replaceChildren();
@@ -202,36 +202,51 @@ export async function openHarbor({world,signal,chat,returnTo}){
         const res=await request('ai/pulse',{heartbeat:key},3400);
         if(res.ok!==true)throw Error('STALE_VIEW');
         if(key===heartbeat)pulseTimer=setTimeout(beat,2400);
-      }catch{
-        if(key===heartbeat&&!local.aborted)feeWarning();
+      }catch(e){
+        if(key===heartbeat&&!local.aborted)feeWarning(false,e.status===403);
       }
     }
     pulseTimer=setTimeout(beat,2400);
   }
   // Only a confirmed start can arm the foreground lease. Re-reading an active
   // snapshot after losing contact must not renew it or resume any billing.
-  function feeWarning(leaving=false){
+  function feeWarning(leaving=false,denied=false){
     ++gen;clear();stopHeartbeat();chargePossible=true;busy=exiting=false;
     mode='play';loading('');
     const line='没有收到停用确认，AI 仍可能计费。海港已停止续期，服务端在最后一次续期 8 秒后停止新请求。已发出的请求仍可能产生费用。';
+    const note=node('p','sea-fee-notice',line);
+    // A denial can come from the host or its enclosing service. The client
+    // cannot equate either with a stop receipt, but can discard its own grant.
+    const forget=action('返回标题，不再核验',()=>{
+      if(busy)return;
+      const id=session;
+      chargePossible=false;session=receiptPending=journey=null;
+      if(id)void dismiss(id);
+      entry('已停止续期，未取得停用回执。已发出的 AI 请求仍可能产生费用。');
+    });
+    forget.hidden=!denied;
+    if(denied)note.prepend('本次许可不可用。');
     const verify=action('停用并核验',async()=>{
       if(busy||!session)return;
       const epoch=gen;busy=true;verify.disabled=true;
       try{
-        const r=await request('ai/stop',{});
+        const t0=now(),r=await request('ai/stop',{});
         if(epoch!==gen||local.aborted)return;
         if(r.life?.active!==false)throw Error('UNKNOWN');
         chargePossible=false;busy=false;
         if(leaving)return void close();
         if(receiptPending){uncertain();return;}
-        accept(r,now());info('已确认 AI 生活停止。');
+        accept(r,t0);info('已确认 AI 生活停止。');
       }catch(e){
         if(epoch!==gen||local.aborted)return;
-        if(e.status===410){session=null;chargePossible=false;entry('海港已关闭。');}
-        else{busy=false;verify.disabled=false;info('暂时无法核验，请检查连接。');}
+        if(e.status===410){session=receiptPending=journey=null;chargePossible=false;entry('海港已关闭。');}
+        else{
+          busy=false;verify.disabled=false;forget.hidden=false;
+          note.textContent=(e.status===403?'本次许可不可用。':'暂时无法核验，请检查连接。')+line;
+        }
       }
     },'sea-primary');
-    blind.replaceChildren(node('p','sea-fee-notice',line),verify,action('关闭海港',()=>close()));
+    blind.replaceChildren(note,verify,action('关闭海港',()=>close()),forget);
     verify.focus();
   }
   async function close(sendTo,forced=false){
@@ -245,7 +260,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
         if(answer.closed!==true)throw Error('UNKNOWN');
       }catch(e){
         if(local.aborted||epoch!==gen)return;
-        if(e.status!==410){feeWarning(true);return;}
+        if(e.status!==410){feeWarning(true,e.status===403);return;}
       }
       if(local.aborted||epoch!==gen)return;
       chargePossible=false;session=null;
@@ -301,7 +316,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function fail(error){
     const denied=[403,410].includes(error.status);
-    if(mode==='play'&&chargePossible&&session&&error.status!==410)return feeWarning();
+    if(mode==='play'&&chargePossible&&session&&error.status!==410)return feeWarning(false,error.status===403);
     if(mode==='play'){stopHeartbeat();chargePossible=false;}
     // A read-only scene grant and a temporarily parked resident session are
     // independent. A failed observation must never discard their backpack.
@@ -376,7 +391,10 @@ export async function openHarbor({world,signal,chat,returnTo}){
     if(!result?.view)throw Error('UNAVAILABLE');
     const v=result.view;
     if(result.life?.active!==true){
-      if(chargePossible&&result.life?.reason==='budget')info('已达到模型费用或次数上限。');
+      if(chargePossible){
+        const message={budget:'已达到模型费用或次数上限。',failed:'模型未能完成本轮，已停止 AI 生活。',expired:'本轮授权时间已到。',revoked:'本轮授权已失效。'};
+        if(message[result.life?.reason])info(message[result.life.reason],4500);
+      }
       stopHeartbeat();chargePossible=false;
     }else if(!heartbeat){
       return feeWarning();
@@ -388,6 +406,9 @@ export async function openHarbor({world,signal,chat,returnTo}){
     if(!v.walk||!Object.hasOwn(names,v.area)||!Number.isFinite(v.validForMs)||v.validForMs<=now()-t0){
       throw Error('EXPIRED');
     }
+    // Each locally heard line has its own lifetime. Deduct the entire round
+    // trip and never let a newer line, open sheet or re-render renew an older one.
+    v.heard=(v.heard??[]).map(a=>({...a,until:t0+a.validForMs})).filter(a=>a.until>now());
     const previous=player;
     player=v;life=result.life;slot=result.mode;
     if(v.life?.notice&&v.life.notice!==previous?.life?.notice)info(v.life.notice,5500);
@@ -419,14 +440,14 @@ export async function openHarbor({world,signal,chat,returnTo}){
     clear();busy=true;mode='play';area=null;loading('把行李带到码头…');
     try{
       if(session&&receiptPending){busy=false;return sync();}
-      const start=await request(session?'state':'start',session?undefined:code?{code}:{});
+      const t0=now(),start=await request(session?'state':'start',session?undefined:code?{code}:{});
       if(epoch!==gen||local.aborted){
         if(start.session)void dismiss(start.session);
         return;
       }
       if(start.session)session=start.session;
       slot=start.mode;
-      if(start.view.present){accept(start,now());return;}
+      if(start.view.present){accept(start,t0);return;}
       busy=false;
       await act(start.view.join,{},true);
     }catch(e){if(epoch===gen)fail(e);}
@@ -638,12 +659,21 @@ export async function openHarbor({world,signal,chat,returnTo}){
       main.append(node('kbd','','E'));bottom.append(main);
       if(live&&player.area!=='terrace'&&player.listeners.length)bottom.append(tool('chat','当面交谈 T',()=>meet(player.listeners[0])));
     }
-    if(live&&player.heard?.length){
-      clearTimeout(hearing);const v=player.heard.at(-1);
-      const next=node('div','sea-said');next.append(node('b','',v.name),node('span','',v.text));
-      news.replaceChildren(next);heardUntil=now()+v.validForMs;
-      hearing=setTimeout(()=>{news.replaceChildren();if(activePage==='talk')fillSheet();},Math.max(1,v.validForMs-100));
-    }else{news.replaceChildren();heardUntil=0;}
+    showHeard();
+  }
+  function showHeard(){
+    clearTimeout(hearing);
+    const lines=(player?.heard??[]).filter(a=>a.until>now());
+    news.replaceChildren();
+    if(!lines.length)return;
+    const v=lines.at(-1),next=node('div','sea-said');
+    next.append(node('b','',v.name),node('span','',v.text));
+    news.append(next);
+    const earliest=Math.min(...lines.map(a=>a.until));
+    hearing=setTimeout(()=>{
+      showHeard();
+      if(activePage==='talk')fillSheet();
+    },Math.max(1,earliest-now()));
   }
   function render(){
     if(local.aborted)return;
@@ -795,7 +825,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
     function replies(){
       const result=[];
       if(spoken)result.push(node('p','sea-mywords','我　'+spoken));
-      if(heardUntil>now())for(const a of player?.heard??[])result.push(node('p','',a.name+'　'+a.text));
+      for(const a of player?.heard??[])if(a.until>now())result.push(node('p','',a.name+'　'+a.text));
       return result;
     }
     function bag(){
