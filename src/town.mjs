@@ -2,6 +2,7 @@ import {attentionCount} from './town-maintenance.mjs';
 import {passagePort} from './soul-transfer.mjs';
 import {isResident,residentSQL} from './residents.mjs';
 import * as packProtocol from './world-pack.mjs';
+import {createModState} from './mod-state.mjs';
 import {installWorldPack} from './world.mjs';
 import {customPack,worldPackOf} from './world-pack-context.mjs';
 import {packSources} from './world-agent.mjs';
@@ -164,13 +165,15 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       }
     }
   }
-  let boot;
+  let boot,mods;
   try {
     boot=Math.max(clock(),one('SELECT host_ms FROM ema_store').host_ms);
     // Upgrade all kernel and workshop schemas in one writer transaction.
     // Channel binding owns its own lock and runs only after a successful commit.
     store.tx(()=>{
       const pack=installWorldPack(db,worldInstanceId,requested,boot,packProtocol);
+      if (universe) mods=createModState({store,worldInstanceId,onCatalogChange:()=>bumpVersion(),
+        authority:()=>active()?universe.modAuthority?.():null});
       const custom=customPack(db);
       // Legacy world-only callers keep their exact catalog and upgrade path.
       const freshPreset=pack===SEASIDE_PACK && worldInstanceId!==SEASIDE_INSTANCE && (requested!==undefined || !world);
@@ -828,7 +831,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     });
   }
   return {handle,close,pulse,...(universe && {
-    healthy:()=>active() && !fault,passage,initialDesign:()=>worldPackOf(db),databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
+    healthy:()=>active() && !fault,mods,passage,initialDesign:()=>worldPackOf(db),databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
     residents:()=>one(`SELECT count(*) n FROM town_presence WHERE ${residentSQL(db,'personaId')}`).n,
     physical:advanceLife,
   }),...(companion && adapters?.qq && {gateway:adapters.qq.gateway,webhook:adapters.qq.webhook}),receive:(...args)=>{requireThat(active() && (!universe || universe.running()) && viewer==='owner','FORBIDDEN');return channels.receive(...args);}};

@@ -1,7 +1,7 @@
 // Versioned static entity definition catalog (defId -> traits, tags, salienceTier, defaults).
 // Adding new items/fixtures only requires extending this catalog—no SQLite CHECK rebuilds.
 
-import { customPack } from './world-pack-context.mjs';
+import { catalogPack, inactiveDefinition } from './world-pack-context.mjs';
 
 export const ITEM_CATALOG_VERSION = 1;
 
@@ -870,7 +870,7 @@ export const SPAWN_POOL = Object.freeze([
 ]);
 
 export function spawnPoolList(db) {
-  return createCatalogRegistry(customPack(db)).spawnPoolList();
+  return createCatalogRegistry(catalogPack(db)).spawnPoolList();
 }
 
 const SEASIDE_ID_MAP = Object.freeze({
@@ -1040,7 +1040,7 @@ function visualCategory(cat, defId, template) {
 const registries = new WeakMap();
 let seasideRegistry;
 
-function packDefinition(raw, groups) {
+export function packDefinition(raw, groups) {
   const fixture = raw.kind === 'fixture';
   // Native container behavior depends on the physical shape, not a pack's
   // arbitrary definition ID. In particular an empty vessel is still portable.
@@ -1083,7 +1083,7 @@ export function createCatalogRegistry(pack = null) {
       ...(d && { defId: d.defId, affordances: d.affordances }) };
   })) : FIXTURE_TEMPLATES;
   const spawnPool = custom ? pack.ecology?.spawnPool ?? FREEZE([]) : SPAWN_POOL;
-  const registry = FREEZE({
+  const overlay = FREEZE({
     hasDef: defId => defs.has(defId),
     getDef: defId => defs.get(defId) ?? null,
     resolveDefId(input) {
@@ -1112,18 +1112,47 @@ export function createCatalogRegistry(pack = null) {
     catalogList: () => [...defs.values()],
     spawnPoolList: () => spawnPool,
   });
+  // Seaside definitions are already normalized and use historical resolution
+  // and tag rules. The v1 overlay must never reinterpret them as v1 rows.
+  const registry = pack?.seasideBase ? extendSeaside(overlay) : overlay;
   if (custom) registries.set(pack, registry);
   else seasideRegistry = registry;
   return registry;
 }
 
-const registryOf = db => createCatalogRegistry(customPack(db));
+function extendSeaside(extra) {
+  const base = createCatalogRegistry();
+  const templates = new Set(extra.fixtureTemplatesList().map(t => t.id));
+  const fixtures = FREEZE([...base.fixtureTemplatesList(), ...extra.fixtureTemplatesList().filter(t => !base.isValidFixtureTemplate(t.id))]);
+  const ingredients = FREEZE([...base.ingredientCatalogList(), ...extra.ingredientCatalogList()]);
+  const lookup = (id, template) => extra.hasDef(id) || (templates.has(template) && !base.isValidFixtureTemplate(template)) ? extra : base;
+  return FREEZE({
+    ...base,
+    hasDef: id => extra.hasDef(id) || base.hasDef(id),
+    getDef: id => extra.getDef(id) ?? base.getDef(id),
+    resolveDefId: v => lookup(v?.defId ?? v, v?.template ?? v).resolveDefId(v),
+    defaultTagsFor: id => lookup(id).defaultTagsFor(id),
+    salienceTierOf: id => lookup(id).salienceTierOf(id),
+    visualCategoryOf: (id, template) => lookup(id).visualCategoryOf(id, template),
+    isValidFixtureTemplate: t => base.isValidFixtureTemplate(t) || extra.isValidFixtureTemplate(t),
+    isSystemFixtureTemplate: t => base.isSystemFixtureTemplate(t) || extra.isSystemFixtureTemplate(t),
+    isStandardIngredientDef: id => base.isStandardIngredientDef(id) || extra.isStandardIngredientDef(id),
+    fixtureTemplatesList: () => fixtures,
+    ingredientCatalogList: () => ingredients,
+    catalogList: () => [...base.catalogList(), ...extra.catalogList()],
+  });
+}
+
+export const registryOf = db => createCatalogRegistry(catalogPack(db));
 export function hasDef(defId, db) { return registryOf(db).hasDef(defId); }
 export function getDef(defId, db) { return registryOf(db).getDef(defId); }
 export function resolveDefId(input, db) { return registryOf(db).resolveDefId(input); }
 export function defaultTagsFor(defId, db) { return registryOf(db).defaultTagsFor(defId); }
-export function salienceTierOf(defId, db) { return registryOf(db).salienceTierOf(defId); }
-export function visualCategoryOf(defId, template = null, db) { return registryOf(db).visualCategoryOf(defId, template); }
+export function salienceTierOf(defId, db) { return inactiveDefinition(db, defId)?.salienceTier ?? registryOf(db).salienceTierOf(defId); }
+export function visualCategoryOf(defId, template = null, db) {
+  const old = inactiveDefinition(db, defId);
+  return old ? visualCategory(old.category, null, template) : registryOf(db).visualCategoryOf(defId, template);
+}
 export function isValidFixtureTemplate(template, db) { return registryOf(db).isValidFixtureTemplate(template); }
 export function isSystemFixtureTemplate(template, db) { return registryOf(db).isSystemFixtureTemplate(template); }
 export function fixtureTemplatesList(db) { return registryOf(db).fixtureTemplatesList(); }

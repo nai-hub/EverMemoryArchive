@@ -163,7 +163,13 @@ function candidate(sdk,bundle,hot) {
   const payload={...wb.files,...wb.assets};
   check(digest(payload)===digest(files),'SDK package mismatch');
   files[receipt]=Buffer.from(JSON.stringify({name,plugin:name,version:wb.version,pluginVersion:current,files:Object.keys(payload)}));
-  return {plugin,id:digest(files)};
+  const id=digest(files);
+  // Only the exact shipped Bgitns tree (including its SDK receipt) predates M1.
+  // This is not a new upgrade or rollback predecessor for same-version builds.
+  const shipped0619='0d2db3c581106df74b2d69dfd1cb28fe522abb9133a8a54815bcdb7fdddb68ab';
+  check(id===shipped0619 || ['mod-archive','mod-loader','visual-pack','mod-state','mod-content']
+    .every(k=>files[`lib-v0619/engine/${k}.mjs`]?.length),'Incompatible workbench package');
+  return {plugin,id};
 }
 function inspect(dir,expected,live=false) {
   const files=inventory(dir,true,live);

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { digest, id } from './runtime.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, solarCycle, evaluatePlaceEnvironment, evaluateEntityWetness, settleEntitySurface } from './environment-rules.mjs';
 import { createCraftEvaluator } from './craft-recipes.mjs';
-import { customPack, worldPackOf } from './world-pack-context.mjs';
+import { customPack, worldPackOf, catalogPack, inactiveDefinition } from './world-pack-context.mjs';
 import { objectGrants } from './tool-catalog.mjs';
 import {
   ENTITY_DEFAULTS, resolveDefId, getDef, isValidFixtureTemplate, isSystemFixtureTemplate, defaultTagsFor,
@@ -62,7 +62,22 @@ const FACILITY_AFFORDANCES = {
   shelf: ['leave_note'],
   noteboard: ['post_note'],
 };
-const defaultAffordances = t => FACILITY_AFFORDANCES[t] ?? [];
+export const nativeTemplate = t => Object.hasOwn(FACILITY_AFFORDANCES, t) || ['storage', 'panel', 'vessel', 'bulletin'].includes(t);
+const defaultAffordances = t => Object.hasOwn(FACILITY_AFFORDANCES, t) ? FACILITY_AFFORDANCES[t] : [];
+export function nativeAction(template, action) {
+  // In author v1 catalogs these names are ordinary stations. The built-in
+  // cookware handler belongs only to the pinned seaside world.
+  if (COOKWARE_TEMPLATES.has(template)) return false;
+  return defaultAffordances(template).includes(action) || (template === 'seat' && action === 'stand');
+}
+export function supportedFacilityAction({template, affordances}, action, evaluator) {
+  if (nativeAction(template, action)) {
+    if (action === 'get_up') return affordances.includes('lie_down');
+    if (action === 'stand') return affordances.includes('sit');
+    return true;
+  }
+  return action !== 'collect' && !!evaluator.inputBounds(template, action);
+}
 const defaultState = (t, s) => JSON.stringify(s ?? (t === 'lamp' ? { lit: true } : {}));
 const valid = ok => { if (!ok) throw Error('INVALID_OBJECT_RULE'); };
 const ensure = result => { if (result.changes !== 1) throw Error('OBJECT_FENCE'); };
@@ -207,9 +222,20 @@ function createUnifiedSchema(db) {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS world_notes_target ON world_notes(targetType, targetId, createdAt);
   `);
+  if (customPack(db)) ensureCraftJobs(db);
+  if (hasTable(db, 'people')) {
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS entity_revoke AFTER UPDATE OF enabled,permissionVersion,runtimeGeneration ON people
+      WHEN NEW.enabled=0 OR NEW.permissionVersion<>OLD.permissionVersion OR NEW.runtimeGeneration<>OLD.runtimeGeneration
+      BEGIN DELETE FROM entity_occupancy WHERE personaId=OLD.personaId; END;
+    `);
+  }
+}
+
+export function ensureCraftJobs(db) {
   // Private work in progress, never serialized into world_entities.state.
   // The receipt is written by world.record later in this same transaction.
-  if (customPack(db)) db.exec(`
+  db.exec(`
     CREATE TABLE IF NOT EXISTS entity_craft_jobs(
       entityId TEXT PRIMARY KEY REFERENCES entity_fixtures(entityId),
       placeId TEXT NOT NULL REFERENCES world_places,
@@ -221,13 +247,6 @@ function createUnifiedSchema(db) {
       remaining INTEGER NOT NULL CHECK(remaining BETWEEN 1 AND 1000)
     ) STRICT;
   `);
-  if (hasTable(db, 'people')) {
-    db.exec(`
-      CREATE TRIGGER IF NOT EXISTS entity_revoke AFTER UPDATE OF enabled,permissionVersion,runtimeGeneration ON people
-      WHEN NEW.enabled=0 OR NEW.permissionVersion<>OLD.permissionVersion OR NEW.runtimeGeneration<>OLD.runtimeGeneration
-      BEGIN DELETE FROM entity_occupancy WHERE personaId=OLD.personaId; END;
-    `);
-  }
 }
 
 function migrateLegacyTablesToEntities(db) {
@@ -1241,7 +1260,7 @@ function fixtureState(state, readyAt, at) {
 
 export function publicFacilities(db) {
   if (!hasTable(db, 'world_entities') || !hasTable(db, 'entity_fixtures')) return [];
-  const work = customPack(db) && db.prepare('SELECT readyAt FROM entity_craft_jobs WHERE entityId=?');
+  const work = hasTable(db, 'entity_craft_jobs') ? db.prepare('SELECT readyAt FROM entity_craft_jobs WHERE entityId=?') : null;
   const hasSocial = hasTable(db, 'social_actors') && hasTable(db, 'social_actor_state') && hasTable(db, 'people');
   const occByFac = new Map();
   if (hasSocial) {
@@ -1279,8 +1298,8 @@ export function publicFacilities(db) {
       const notes = r.template === 'noteboard' ? readEntityNotes(db, r.id, { limit: r.capacity }) : null;
       const bulletins = r.template === 'bulletin' ? readBulletinNotices(db, r.id, { limit: r.capacity }) : null;
       const plantEval = r.hydrated !== null ? evaluatePlantState(db, r.id, atTick ?? r.lastEvaluatedAt ?? r.lastWateredAt ?? 0) : null;
-      const affordances = JSON.parse(r.affordances);
-      if (!customPack(db) && plantEval?.stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
+      const affordances = inactiveDefinition(db, r.defId) ? [] : JSON.parse(r.affordances);
+      if (!inactiveDefinition(db, r.defId) && !customPack(db) && plantEval?.stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
       return {
         id: r.id,
         defId: r.defId,
@@ -1399,7 +1418,7 @@ export function objectRules(db, clock, body, limit) {
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   ensureEntityTables(db);
   const { units, supported } = objectEvidence(db);
-  const jobAt = customPack(db) && db.prepare('SELECT * FROM entity_craft_jobs WHERE entityId=?');
+  let jobAt;
   const slots = key => get('SELECT count(*) n FROM world_entities WHERE parentId=?', key).n;
   const grantsFor = personaId => {
     const raw = objectGrants(db, personaId);
@@ -1531,7 +1550,10 @@ export function objectRules(db, clock, body, limit) {
     const who = s.viewer.personaId;
     // A fresh turn may collect across restarts. Never extend the original
     // turn's authority: both the observation and commit use current grants.
-    const craftGrant = pack && grants?.has('use') && s.viewer.ecologyV6 && get(`SELECT 1 FROM people
+    const recipes = catalogPack(db);
+    if (recipes && !jobAt && hasTable(db, 'entity_craft_jobs')) jobAt = db.prepare('SELECT * FROM entity_craft_jobs WHERE entityId=?');
+    const evaluator = recipes && createCraftEvaluator(recipes);
+    const craftGrant = recipes && grants?.has('use') && s.viewer.ecologyV6 && get(`SELECT 1 FROM people
       WHERE personaId=? AND enabled=1 AND permissionVersion=? AND runtimeGeneration=?`,
     who, s.viewer.permissionVersion, s.viewer.runtimeGeneration);
     const map = loadLocalTree(s.actor.place, who);
@@ -1553,7 +1575,8 @@ export function objectRules(db, clock, body, limit) {
     for (const o of map.values()) {
       if (o.facTemplate) {
         if (o.placeId !== s.actor.place) continue;
-        const facPermitted = permitted(o, who);
+        const inactive = inactiveDefinition(db, o.defId);
+        const facPermitted = !inactive && permitted(o, who);
         const isShelf = o.facTemplate === 'shelf';
         const isNoteboard = o.facTemplate === 'noteboard';
         const isBulletin = o.facTemplate === 'bulletin';
@@ -1577,7 +1600,7 @@ export function objectRules(db, clock, body, limit) {
             ? boardNotes.length
             : isShelf ? slots(o.id) : presentOccupants(db, o.id);
         const selfSeated = anySeated === o.id;
-        const affordances = JSON.parse(o.facAffordances);
+        const affordances = inactive ? [] : JSON.parse(o.facAffordances);
         const job = jobAt?.get(o.id);
         const parsedState = fixtureState(o.state, job?.readyAt, job && clock());
         const facilityRef = s.ref('facility', o.id, o.revision);
@@ -1599,7 +1622,7 @@ export function objectRules(db, clock, body, limit) {
           waterUnits = pe ? pe.waterUnits : (o.plantWaterUnits ?? 0);
           stage = pe?.stage ?? 'seedling';
           moisture = pe?.moisture;
-          if (!pack && stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
+          if (!inactive && !pack && stage === 'harvestable' && !affordances.includes('harvest')) affordances.push('harvest');
           if (facPermitted && grants?.has('use') && (!pack || affordances.includes('water'))) {
             uses.push('use');
             affordance = 'water';
@@ -1664,7 +1687,6 @@ export function objectRules(db, clock, body, limit) {
           affordance ??= 'collect';
           affordanceRef ??= collectRef;
         } else if (canCraft && !job && occupied < o.facCapacity) {
-          const evaluator = createCraftEvaluator(pack);
           const fixture = getDef(o.defId, db)?.fixture;
           for (const aff of affordances) {
             if (fixture?.template !== o.facTemplate || !fixture.affordances.includes(aff)) continue;
@@ -1678,7 +1700,7 @@ export function objectRules(db, clock, body, limit) {
             affordanceRef ??= craftOptions[0].affordanceRef;
           }
         }
-        if (o.containerCapacity != null && grants?.has('put') && o.opened && usable(o, who) && slots(o.id) < o.containerCapacity) {
+        if (!inactive && o.containerCapacity != null && grants?.has('put') && o.opened && usable(o, who) && slots(o.id) < o.containerCapacity) {
           uses.push('put');
           destinationRef = s.ref('storage', facilityRef);
         }
@@ -1929,15 +1951,14 @@ export function objectRules(db, clock, body, limit) {
     return chain ? { ...chosen, chain } : null;
   }
 
-  function resolveCraft(s, fac, opt, inputs, list) {
-    const pack = customPack(db);
+  function resolveCraft(s, fac, opt, inputs, list, pack) {
     const who = s.viewer.personaId;
     const maxCraftInputs = s.viewer.culinaryV7 ? 5 : 3;
     if (inputs.length === 0 || inputs.length > maxCraftInputs) return { rejected: 'INVALID_ARGUMENT' };
     const resolvedInputs = [];
     for (const ref of inputs) {
       const targetItem = list.find(i => i.itemRef === ref);
-      if (!targetItem) return null;
+      if (!targetItem || inactiveDefinition(db, targetItem.defId)) return null;
       if (pack && !permitted(targetItem, who)) return null;
       if (pack && (targetItem.fixed || targetItem.containerCapacity != null || targetItem.readableTotal != null ||
           targetItem.plantRevision != null || isProtectedEntity(db, targetItem.id) ||
@@ -1993,7 +2014,7 @@ export function objectRules(db, clock, body, limit) {
     if (!job || job.personaId !== who || job.placeId !== s.actor.place || job.readyAt > clock() || !usable(fac, who)) return null;
     // The immutable, store-bound recipe is the authority, not an output supplied
     // by the actor. Check the fixture and recipe again on the commit pass.
-    const recipe = customPack(db).recipes.find(r => r.id === job.recipeId);
+    const recipe = catalogPack(db).recipes.find(r => r.id === job.recipeId);
     const fixture = getDef(fac.defId, db)?.fixture;
     if (!recipe || !recipe.applianceTemplates.includes(fac.template) || fixture?.template !== fac.template ||
         !fixture.affordances.includes(recipe.affordance) || !JSON.parse(fac.facAffordances).includes(recipe.affordance) ||
@@ -2030,6 +2051,7 @@ export function objectRules(db, clock, body, limit) {
       }
       const validNoteText = v => typeof v === 'string' && v.trim().length > 0 && v.length <= 160 && !v.includes('\0') && v.isWellFormed();
       if (fac) {
+        if (inactiveDefinition(db, fac.defId)) return null;
         const inputs = args.inputRefs ?? [];
         if (fac.collectRef && args.affordanceRef === fac.collectRef) {
           if (args.text !== undefined || inputs.length) return { rejected: 'INVALID_ARGUMENT' };
@@ -2038,7 +2060,7 @@ export function objectRules(db, clock, body, limit) {
         const craft = fac.craftOptions?.find(o => o.affordanceRef === args.affordanceRef);
         if (craft) {
           if (args.text !== undefined) return { rejected: 'INVALID_ARGUMENT' };
-          return resolveCraft(s, fac, craft, inputs, list);
+          return resolveCraft(s, fac, craft, inputs, list, catalogPack(db));
         }
         if (fac.template === 'noteboard') {
           if (!s.viewer.ecologyV6 || !fac.uses.includes('use') || fac.affordanceRef !== args.affordanceRef) {

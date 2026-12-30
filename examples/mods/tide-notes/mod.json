@@ -1,0 +1,17 @@
+{
+  "schema": "ema.mod/v1",
+  "id": "example.tide",
+  "version": "1.0.0",
+  "emaApi": "^1.0.0",
+  "layers": [
+    "L1"
+  ],
+  "requires": [],
+  "files": [
+    {
+      "path": "content.json",
+      "size": 646,
+      "sha256": "131e3bca7cfdad8cf673b6138cfbe8d157460b542c7520b45c576c92a2de4766"
+    }
+  ]
+}

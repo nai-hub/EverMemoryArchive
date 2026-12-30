@@ -1,8 +1,8 @@
 import { publicationOrder } from './material.mjs';
 import { isResident } from './residents.mjs';
-import {customPack, bindWorldPack} from './world-pack-context.mjs';
+import {customPack, bindWorldPack, modRevision} from './world-pack-context.mjs';
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
-import {createCatalogRegistry, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
+import {resolveDefId, salienceTierOf, getDef, visualCategoryOf, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
 import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
 import {createRegionRegistry, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
 import {toolHandler,toolPolicy,currentPolicy,allowsChoices,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
@@ -194,7 +194,6 @@ const businessKey = (c, callId) => c.subjectKind === 'world_agent'
   : digest([c.worldInstanceId, c.personaId, c.turnId, callId]);
 
 export function createWorld({ db, tx, now, authorize, publish, clock=now, person, privateLetter, plans, body, memory, goals, choices, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
-  const {resolveDefId, salienceTierOf, getDef, visualCategoryOf} = createCatalogRegistry(customPack(db));
   if (![tx, now, authorize, publish].every(fn => typeof fn === 'function')) throw new TypeError('world dependencies');
   function write(fn) {
     return tx(() => {
@@ -286,7 +285,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           throw new TypeError('invalid item or full floor');
         }
         counts.set(placeId, counts.get(placeId) + 1);
-        const defId = resolveDefId({ id, defId: givenDefId, kind, name });
+        const defId = resolveDefId({ id, defId: givenDefId, kind, name }, db);
         db.prepare(`INSERT INTO world_entities(id,defId,name,rule,fixed,owner,users,placeId,holderId,parentId,state,revision)
           VALUES(?,?,?,1,0,NULL,'[]',?,NULL,NULL,'{}',1)`).run(id, defId, name, placeId);
       }
@@ -330,6 +329,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (!actor) return null;
     const vision = body ? body.vision(c.personaId) : {lit:true};
     const binding = [scope(c), actor.place, actor.revision, vision.revision];
+    const revision = modRevision(db);
+    if (revision) binding.push(revision);
     const ref = (...parts) => createHmac('sha256', actor.ref_key).update(JSON.stringify([binding, ...parts])).digest('base64url');
     const exits = db.prepare(`SELECT p.id,p.name FROM world_edges e JOIN world_places p ON p.id=e.dst
       WHERE e.src=? ORDER BY e.dst LIMIT ?`).all(actor.place, LIMIT + 1);
@@ -418,7 +419,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const seen = new Set();
     for (const entry of items) {
       const defId = itemDefs.get(entry.itemRef);
-      const cat = getDef(defId)?.category ?? 'item';
+      const cat = getDef(defId, db)?.category ?? 'item';
       const label = CATEGORY_LABELS[cat] ?? '物件';
       if (!seen.has(label)) {
         seen.add(label);
@@ -492,8 +493,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const { areaRef, focus, containerRef } = args;
     const visibleItem = ({ name, itemRef, id, info }) => ({ name, itemRef, ...(info??body?.describe(s.viewer,id)) });
     const sortItems = arr => [...arr].sort((a, b) => {
-      const ta = salienceTierOf(a.defId);
-      const tb = salienceTierOf(b.defId);
+      const ta = salienceTierOf(a.defId, db);
+      const tb = salienceTierOf(b.defId, db);
       if (ta !== tb) return ta - tb;
       if (a.name !== b.name) return a.name < b.name ? -1 : 1;
       if (a.id !== b.id) return a.id < b.id ? -1 : 1;
@@ -524,7 +525,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       let filtered = allInside;
       if (focus && focus !== 'all') {
         filtered = CONTAINER_CATEGORY_VALUES.includes(focus)
-          ? allInside.filter(x => visualCategoryOf(x.defId, x.facTemplate) === focus)
+          ? allInside.filter(x => visualCategoryOf(x.defId, x.facTemplate, db) === focus)
           : [];
       }
       const entries = filtered.map(visibleItem);
@@ -611,7 +612,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           name, sightRef, focusable, sound, ...(via && { via }),
         }));
       } else if (CONTAINER_CATEGORY_VALUES.includes(focus)) {
-        const matched = sortedItems.filter(i => visualCategoryOf(i.defId, i.facTemplate) === focus);
+        const matched = sortedItems.filter(i => visualCategoryOf(i.defId, i.facTemplate, db) === focus);
         itemDefs = new Map(matched.map(i => [i.itemRef, i.defId]));
         lists.items = matched.map(visibleItem);
       }
@@ -990,8 +991,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
             return { kind: 'item', name: cont.name, held: !!heldItem(ref), ...(cont.info ?? body?.describe(c, cont.id)) };
           }
           const insideAll = s.items.filter(x => x.parentId === cont.id).sort((a, b) => {
-            const ta = salienceTierOf(a.defId);
-            const tb = salienceTierOf(b.defId);
+            const ta = salienceTierOf(a.defId, db);
+            const tb = salienceTierOf(b.defId, db);
             if (ta !== tb) return ta - tb;
             if (a.name !== b.name) return a.name < b.name ? -1 : 1;
             if (a.id !== b.id) return a.id < b.id ? -1 : 1;
@@ -999,14 +1000,14 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           });
           const catCounts = new Map();
           for (const x of insideAll) {
-            const cat = visualCategoryOf(x.defId, x.facTemplate);
+            const cat = visualCategoryOf(x.defId, x.facTemplate, db);
             catCounts.set(cat, (catCounts.get(cat) ?? 0) + 1);
           }
           const categories = [...catCounts.entries()]
             .sort((a, b) => (b[1] - a[1]) || (CONTAINER_CATEGORY_VALUES.indexOf(a[0]) - CONTAINER_CATEGORY_VALUES.indexOf(b[0])))
             .map(([category, count]) => ({ category, label: VISUAL_CATEGORY_LABELS[category] ?? category, count }));
           const filtered = args.category
-            ? insideAll.filter(x => visualCategoryOf(x.defId, x.facTemplate) === args.category)
+            ? insideAll.filter(x => visualCategoryOf(x.defId, x.facTemplate, db) === args.category)
             : insideAll;
           const chunks = [];
           for (let i = 0; i < filtered.length; i += INSPECT_CONTAINER_PAGE_SIZE) {
@@ -1020,7 +1021,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           const pageItems = chunks[pageIdx].map(x => ({
             name: x.name,
             itemRef: x.itemRef,
-            category: visualCategoryOf(x.defId, x.facTemplate),
+            category: visualCategoryOf(x.defId, x.facTemplate, db),
             ...(x.info ?? body?.describe(c, x.id)),
           }));
           if (isFacility) {

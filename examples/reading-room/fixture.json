@@ -1,0 +1,38 @@
+{
+  "packId": "sample.bay",
+  "version": "1.0.0",
+  "placeId": "bay",
+  "objects": [
+    {
+      "entityId": "oak-chair",
+      "title": "木椅"
+    },
+    {
+      "entityId": "desk",
+      "title": "书桌"
+    },
+    {
+      "entityId": "journal",
+      "title": "摊开的书"
+    },
+    {
+      "entityId": "lamp",
+      "title": "台灯"
+    }
+  ],
+  "stand": "rug",
+  "entry": "threshold",
+  "usingFacilityId": "oak-chair",
+  "lampId": "lamp",
+  "camera": {
+    "x": 709,
+    "y": 503
+  },
+  "initial": {
+    "action": "idle",
+    "direction": "S",
+    "lamp": "on",
+    "skin": "classic",
+    "missing": false
+  }
+}

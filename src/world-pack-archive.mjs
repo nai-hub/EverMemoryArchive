@@ -7,9 +7,10 @@ import { SEASIDE_PACK, WORLD_PRESETS, validateWorldPack } from './world-pack.mjs
 
 const schema = 'ema.world-pack-archive/v1';
 const manifestName = 'manifest.json', packName = 'world-pack.json', textureName = 'assets/surface.png';
-const maxArchive = 16 * 1024 * 1024, maxJson = 4 * 1024 * 1024, maxTexture = 2 * 1024 * 1024;
+export const maxArchive = 16 * 1024 * 1024, maxJson = 4 * 1024 * 1024, maxTexture = 2 * 1024 * 1024;
+const maxDepth = 14, maxNodes = 100000;
 const limits = new Map([[manifestName, maxJson], [packName, maxJson], [textureName, maxTexture]]);
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const check = ok => { if (!ok) throw Error('INVALID_WORLD_PACK'); };
 const validMode = mode => mode === 'rules' || mode === 'initial';
 const jsonBytes = value => Buffer.from(JSON.stringify(value));
@@ -68,7 +69,8 @@ function exact(obj, keys) {
 }
 
 function readArchive(buffer) {
-  const entries = directory(buffer);
+  const entries = zipDirectory(buffer, limits.size, name => limits.get(name));
+  check(entries.has(manifestName) && entries.has(packName));
   const manifest = parseJson(contents(entries.get(manifestName)));
   const textured = entries.has(textureName);
   const keys = textured ? ['schema', 'mode', 'files', 'texture'] : ['schema', 'mode', 'files'];
@@ -99,7 +101,8 @@ function surfacePng(pack, bytes) {
 
 // Static, non-interlaced 8-bit RGB/RGBA. Collect consecutive IDAT chunks in
 // one bounded buffer and allow only browser color intent and pixel density.
-function validatePng(png) {
+export function validatePng(png) {
+  check(Buffer.isBuffer(png) && png.length <= maxTexture);
   check(png.toString('hex', 0, 8) === '89504e470d0a1a0a');
   const compressed = Buffer.alloc(png.length), seen = new Set();
   let stride, size, used = 0;
@@ -121,7 +124,7 @@ function validatePng(png) {
       const { buffer, engine } = inflateSync(compressed.subarray(0, used), { maxOutputLength: size, info: true });
       check(engine.bytesWritten === used && buffer.length === size);
       for (let row = 0; row < size; row += stride) check(buffer[row] <= 4);
-      return;
+      return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
     } else {
       check(!seen.has('IDAT') && !seen.has(type));
       check((type === 'sRGB' && length === 1 && png[start] <= 3) ||
@@ -135,21 +138,22 @@ function validatePng(png) {
 
 // JSON.parse alone silently overwrites duplicate members. Bound nesting before
 // parsing and compare decoded keys so escaped aliases are duplicates too.
-function parseJson(bytes) {
+export function parseJson(bytes) {
+  check(Buffer.isBuffer(bytes) && bytes.length <= maxJson);
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   const stack = [];
   let nodes = 1;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '{' || c === '[') {
-      check(stack.length <= 14);
+      check(stack.length <= maxDepth);
       stack.push(c === '{' ? new Set() : null);
       // Count the first value of each non-empty container and each subsequent
       // value after a comma, before allocating a large array of small objects.
       while (/\s/.test(text[i + 1])) i++;
-      if (text[i + 1] !== '}' && text[i + 1] !== ']') check(++nodes <= 100000);
+      if (text[i + 1] !== '}' && text[i + 1] !== ']') check(++nodes <= maxNodes);
     } else if (c === ',') {
-      check(++nodes <= 100000);
+      check(++nodes <= maxNodes);
     } else if (c === '}' || c === ']') {
       stack.pop();
     } else if (c === '"') {
@@ -170,7 +174,7 @@ function parseJson(bytes) {
 // Single-disk ZIP32. STORE keeps the writer small and the output deterministic.
 // Both headers carry the same CRC, sizes and ASCII name. No extra fields.
 const localFile = 0x04034b50, centralFile = 0x02014b50, endRecord = 0x06054b50;
-function zip(files) {
+export function zip(files) {
   const locals = [], central = [];
   let offset = 0, length = 0;
   for (const [path, data] of files) {
@@ -201,12 +205,14 @@ function zip(files) {
   return Buffer.concat([...locals, ...central, end]);
 }
 
-function directory(buffer) {
+// Both formats require a manifest and payload. Only their callers decide
+// which exact names, attributes and individual size limits are admissible.
+export function zipDirectory(buffer, maxFiles, fileLimit) {
   check(Buffer.isBuffer(buffer) && buffer.length >= 22 && buffer.length <= maxArchive);
   const end = buffer.subarray(-22);
   check(end.readUInt32LE() === endRecord && end.readUInt32LE(4) === 0 && end.readUInt16LE(20) === 0);
   const count = end.readUInt16LE(10);
-  check((count === 2 || count === 3) && end.readUInt16LE(8) === count);
+  check(count >= 2 && count <= maxFiles && end.readUInt16LE(8) === count);
   const start = end.readUInt32LE(16), limit = buffer.length - end.length;
   check(start + end.readUInt32LE(12) === limit);
   const entries = new Map();
@@ -225,21 +231,21 @@ function directory(buffer) {
     const nameSize = header.readUInt16LE(28);
     at += 46 + nameSize;
     check(at <= limit);
-    // Exact byte names enforce the two root paths and sole assets/ child.
     const name = buffer.toString('latin1', at - nameSize, at);
-    check(limits.has(name) && !entries.has(name));
+    const maxSize = fileLimit(name, attrs >>> 16);
+    check(maxSize && !entries.has(name));
     const offset = header.readUInt32LE(42), local = buffer.subarray(offset, offset + 30);
     check(local.readUInt32LE() === localFile && local.subarray(4).equals(header.subarray(6, 32)));
     const dataAt = offset + 30 + nameSize;
     check(buffer.toString('latin1', offset + 30, dataAt) === name);
     const compressed = header.readUInt32LE(20), size = header.readUInt32LE(24);
     total += size;
-    check(size > 0 && size <= limits.get(name) && total <= maxArchive && dataAt + compressed <= start);
+    check(size > 0 && size <= maxSize && total <= maxArchive && dataAt + compressed <= start);
     entries.set(name, { offset, end: dataAt + compressed, method, size, crc: header.readUInt32LE(16),
       bytes: buffer.subarray(dataAt, dataAt + compressed) });
   }
   // Account for every byte, independent of central directory order.
-  check(at === limit && entries.has(manifestName) && entries.has(packName));
+  check(at === limit);
   let next = 0;
   for (const entry of [...entries.values()].sort((a, b) => a.offset - b.offset)) {
     check(entry.offset === next);
@@ -249,7 +255,7 @@ function directory(buffer) {
   return entries;
 }
 
-function contents({ method, bytes, size, crc }) {
+export function contents({ method, bytes, size, crc }) {
   let data = bytes;
   if (method === 8) {
     const result = inflateRawSync(bytes, { maxOutputLength: size, info: true });

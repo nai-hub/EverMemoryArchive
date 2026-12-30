@@ -12,8 +12,6 @@ const places = new Set(['place','house','facility']);
 export function townWorld({ db, worldInstanceId, bodyRule }) {
   const pack = customPack(db);
   const {regions: WORLD_REGIONS, regionInfo, sightCatalogList} = createRegionRegistry(pack);
-  const facilityTemplates = fixtureTemplatesList(db);
-  const ingredientCatalog = ingredientCatalogList(db);
   const { join, landings, depart, arrive, relocate, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, tick, member } = worldManagement({db, worldInstanceId, bodyRule});
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const all = (sql, ...args) => db.prepare(sql).all(...args);
@@ -435,6 +433,8 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     const generatedAt = get('SELECT host_ms FROM ema_store WHERE singleton=1')?.host_ms ?? at;
     const watermark = { seq, version, tick: at, generatedAt, complete: true };
     const sightCatalog = sightCatalogList();
+    const facilityTemplates = fixtureTemplatesList(db);
+    const ingredientCatalog = ingredientCatalogList(db);
     const out = {
       tick: at, places: [...map.values()], items: floor, actors, events: events(),
       plans: allPlans ? actors.flatMap(({id})=>plans(id, true, actors).map(r=>({...r,personaId:id}))) : actors.some(a => a.id === personaId) ? plans(personaId, false) : [],

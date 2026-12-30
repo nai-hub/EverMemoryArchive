@@ -17,6 +17,7 @@ const writers={
   'soul-choices':'town_choices choice_installation',
   'soul-provenance':'soul_turn_inputs soul_turn_sources',
   'world-pack-ai':'world_draft_tasks',
+  'mod-state':'world_mods world_mod_receipts',
   universe:'world_registry soul_registry soul_world_bindings soul_residency universe_commands choice_requests',
   gate:'app_budget universe_attempts gate_attempt gate_control gate_handoff gate_model',
   'personal-goals':'goal_soul goal_soul_stages commitments commitment_actions commitment_effects personal_interpretations',

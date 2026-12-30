@@ -1,4 +1,5 @@
 // Offline S-DET. The preview owns the temporary archive and synthetic Penguin responses.
+import {runR18} from './browser-r18.mjs';
 import {orbitPack} from '../test/r16-orbit-fixture.mjs';
 import {preview,sourcePreview} from './preview-friends.mjs';
 import assert from 'node:assert/strict';
@@ -16,6 +17,7 @@ const browser = await chromium.launch({
   args:['--disable-background-networking','--disable-component-update','--disable-sync','--no-first-run','--disable-default-apps'],
 });
 try {
+  if (process.env.EMA_R17_ONLY!=='1') await runR18(browser,out);
   for (const width of [1366,390]) {
     const r17 = process.env.EMA_R17_ONLY==='1';
     if (r17 || process.env.EMA_M5_ONLY!=='1' && process.env.EMA_M2_ONLY!=='1') {

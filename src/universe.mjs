@@ -22,6 +22,8 @@ import {exportWorldPack,importWorldPack} from './world-pack-archive.mjs';
 const uuid=id=>typeof id==='string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
 const running=mode=>mode==='normal'||mode==='eco';
 const reply=(body,status=200)=>({status,body});
+const modStatus={MOD_INVALID:400,MOD_FORBIDDEN:403,MOD_STALE:409,MOD_CONFLICT:409,MOD_BUSY:409,
+  MOD_ATOMIC_REQUIRED:503,MOD_REPAIR_REQUIRED:503};
 const errorStatus={INVALID_ARGUMENT:400,INVALID_WORLD_PACK:400,FORBIDDEN:403,NOT_FOUND:404,
   DELIVERY_REVIEW_REQUIRED:409,STALE_VERSION:409,CONFLICT:409,PAUSED:409,NEEDS_ATTENTION:503,UNSUPPORTED_TEMPLATE:400,
   BUDGET_DENIED:429,TIMEOUT:504,ALREADY_ACCEPTED:409,CAPABILITY_UNAVAILABLE:503};
@@ -59,7 +61,7 @@ function inspectWorld(file,id,projectId,expected,{creating=false,verify}={}) {
     return {databaseId:row.database_id,tick};
   } finally {db.close();}
 }
-export async function openUniverse({folder,projectId,clock=Date.now,automatic=true,options={},createTown=openTown,draftRoute,
+export async function openUniverse({folder,projectId,clock=Date.now,automatic=true,options={},createTown=openTown,draftRoute,modAuthority,
   rootLocked=false,handover,legacyEnforced=options.budgetMode==='enforced'?true:'configured',authorized=()=>true}) {
   const unlock=rootLocked?()=>{}:acquireWriter(folder);
   const file=join(folder,'universe.sqlite'),rootFile=join(folder,'town.sqlite'),worlds=join(folder,'worlds');
@@ -184,7 +186,18 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       const gate=budget.forWorld(id,binding.subject,c=>!ledgerIssue && live() && c.worldInstanceId===id &&
         (c.subjectKind==='world_agent' || h.api.passage.authorized(c)));
       const wake=()=>{if (automatic) setImmediate(()=>{if (live()) h.api.pulse(false);});};
-      const universe={...binding,now,gate,wake,running:live,enforced:old && legacyEnforced,
+      // A trusted synchronous host provider owns the principal and monotonically
+      // changing permission epoch. A viewer string or a client header is not one.
+      const authority=()=>{
+        if (!ready || closing || authorized()!==true || handles.get(id)!==h || issues.has(id) ||
+          h.row.mode==='archived' || exists(join(folder,'hot-update.json'))) return null;
+        const target={worldInstanceId:id,scope:scope(id),runGeneration:h.row.runGeneration};
+        const grant=modAuthority?.(Object.freeze({...target,projectId}));
+        if (!grant || typeof grant.then==='function') return null;
+        const {subject,permissionVersion,canManage,canRead}=grant;
+        return {...target,subject,permissionVersion,canManage,canRead};
+      };
+      const universe={...binding,now,gate,wake,running:live,modAuthority:authority,enforced:old && legacyEnforced,
         pausedAt:()=>running(h.row.mode)?null:h.row.anchorMs,resumedAt:()=>h.row.anchorMs};
       const worldClock=()=>Math.max(api?.tick()??0,h.row.anchorTick+(running(h.row.mode)?Math.floor(Math.max(0,now()-h.row.anchorMs)/1000):0));
       api=await createTown({...options,projectId,worldInstanceId:id,file:path,clock,worldClock,universe,automatic:false,
@@ -339,6 +352,20 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
     try {await start(lookup(id));} catch(e) {issues.add(id);throw e;}
     return result;
   }
+  async function applyMods(h,b,target) {
+    requireThat(!closing && authorized()===true,'FORBIDDEN');
+    requireThat(handles.get(h.id)===h && !h.busy,'STALE_VERSION');
+    checkScope(h.row,target);
+    requireThat(!transfers.active(h.id),'CONFLICT');
+    // Use the same per-world barrier as mode changes. No await between the
+    // final authority/epoch check inside the writer and publishing its catalog.
+    h.busy=true;
+    try {
+      await Promise.allSettled([...h.requests]);
+      await h.api.idle();
+      return h.api.mods.apply(b);
+    } finally {h.busy=false;}
+  }
   async function dispatch(req) {
     const {method,path,headers={},body:b,query={}}=req;
     try {
@@ -384,6 +411,17 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       const h=handles.get(id);
       requireThat(h && !h.busy,'STALE_VERSION');
       if (headers['x-ema-world'] || method!=='GET') checkScope(h.row,{scope:headers['x-ema-scope'],runGeneration:Number(headers['x-ema-generation'])});
+      if ((op==='world/mods'&&method==='GET') || (method==='POST'&&['world/mods/preview','world/mods/apply'].includes(op))) {
+        requireThat(h.api.mods && typeof modAuthority==='function','FORBIDDEN');
+        if (method==='GET') return reply(h.api.mods.list());
+        if (op==='world/mods/preview') return reply(h.api.mods.preview(b));
+        const target={scope:headers['x-ema-scope'],runGeneration:Number(headers['x-ema-generation'])};
+        // A read-only replay must not interrupt work or enter the writer queue.
+        const prior=h.api.mods.replay(b);
+        if (prior) return reply(prior);
+        const task=management.then(()=>applyMods(h,b,target));management=task.catch(()=>{});
+        return reply(await task);
+      }
       requireThat(running(h.row.mode) || (method==='GET' && op==='state'),'PAUSED');
       if (method==='POST' && op==='world/history') return reply(history(h,b));
       if (method==='POST' && op==='world/growth') return reply({error:'CLIENT_UPDATE_REQUIRED'},409);
@@ -409,6 +447,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
         return response;
       } finally {h.requests.delete(request);}
     } catch(e) {
+      if (Object.hasOwn(modStatus,e.code)) return reply({error:e.code,...(e.diagnostic&&{diagnostic:e.diagnostic}),
+        ...(e.code==='MOD_BUSY'&&{hint:e.message})},modStatus[e.code]);
       const code=Object.hasOwn(errorStatus,e.message)?e.message:'NEEDS_ATTENTION';
       return reply({error:code},errorStatus[code]);
     }

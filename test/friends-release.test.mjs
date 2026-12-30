@@ -11,6 +11,8 @@ import {parseOptions,release} from '../scripts/friends-release.mjs';
 
 const repo=resolve(import.meta.dirname,'..');
 const presetFiles=['seaside','cyber-loft','arcane-courtyard'].map(id=>`presets/${id}.pack.json`);
+const modEngines=['mod-archive','mod-loader','visual-pack','mod-state','mod-content'];
+const shipped0619=join(repo,'dist/ema-friends-Bgitns/package');
 const soloPackage=join(repo,'dist/ema-friends-upXshy/package');
 const townPackages={
   '0.6.13':join(repo,'dist/ema-friends-kTc7a2/package'),
@@ -76,7 +78,7 @@ function fixture(bundle,version='0.6.19') {
   const lib=legacy?'lib':'lib-v0619';
   const engines=version==='0.2.0'?['cognition','core','delivery','gate','life-tools','material','penguin',
     'penguin-worker','planning','runtime','solo','stages','store','world']:['town','store'];
-  if (!legacy) engines.push('town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai','memory-protection','soul-memory','soul-migration','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
+  if (!legacy) engines.push(...modEngines,'town-upgrade','life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai','memory-protection','soul-memory','soul-migration','town-maintenance','town-archive','town-growth','town-connections','town-admin','town-budget');
   const ui=version==='0.2.0'?['app.js','icon.svg','index.html','style.css','window.svg']:['town.html','town.js','town.css'];
   put(join(code,'index.ts'),`import './${lib}/service.mjs';`);
   for (const file of ['service.mjs','local.mjs','atori.json','seaside.json']) put(join(code,lib,file),version);
@@ -94,7 +96,7 @@ function fixture(bundle,version='0.6.19') {
 
 // Run SDK imports in a fresh process with no inherited Penguin settings or home.
 if (process.argv[2]!=='isolated') {
-  const scenarios=['install','upgrade','refuse','failure','lock','exchange','solo','interrupt'];
+  const scenarios=['modules','install','upgrade','refuse','failure','lock','exchange','solo','interrupt'];
   if (existsSync(soloPackage)) scenarios.push('solo-offline');
   for (const [version,path] of Object.entries(townPackages)) if (existsSync(path)) scenarios.push(version);
   for (const scenario of scenarios) test(`D03 managed workbench ${scenario}`,t=>{
@@ -124,7 +126,28 @@ if (process.argv[2]!=='isolated') {
   const run=options=>release({...args,...options});
   const apply={apply:true,stopped:true};
   const scenario=process.argv[3];
-  if (Object.hasOwn(townPackages,scenario)) {
+  if (scenario==='modules') {
+    const engine=join(bundle,'workbenches','ema-friends','lib-v0619','engine');
+    const plan=await run();
+    assert.equal(plan.dryRun,true);
+    for (const name of modEngines) {
+      const file=join(engine,name+'.mjs'),saved=readFileSync(file);
+      rmSync(file);
+      await assert.rejects(run(),/Incompatible workbench/);
+      put(file,'');
+      await assert.rejects(run(),/Incompatible workbench/);
+      put(file,saved);
+    }
+    assert.deepEqual(await run(),plan);
+    for (const name of modEngines) rmSync(join(engine,name+'.mjs'));
+    await assert.rejects(run(),/Incompatible workbench/); // Not the shipped tree, even with its version.
+    if (existsSync(shipped0619)) {
+      const old=await run({bundle:shipped0619,hot:true});
+      assert.equal(old.sha256,'0d2db3c581106df74b2d69dfd1cb28fe522abb9133a8a54815bcdb7fdddb68ab');
+    }
+    assert.equal(locks,0);
+    assert.equal(existsSync(target),false);
+  } else if (Object.hasOwn(townPackages,scenario)) {
     // Only copy the offline release files into this test's temporary project.
     const {acquireWriter,withMaintenance}=await import('../src/town-maintenance.mjs');
     const pkg=sdk.readLibraryPackage(townPackages[scenario]);
@@ -427,7 +450,7 @@ if (process.argv[2]!=='isolated') {
     await assert.rejects(run({rollback:true}));
     const receipt=JSON.parse(readFileSync(join(target,'.plugin.json')));
     assert.equal(receipt.pluginVersion,'0.6.19');assert.equal(receipt.version,'2026.12.27.3');
-    for (const file of ['cards.mjs','cards.json',...presetFiles]) assert.ok(receipt.files.includes('lib-v0619/'+file));
+    for (const file of ['cards.mjs','cards.json',...presetFiles,...modEngines.map(k=>`engine/${k}.mjs`)]) assert.ok(receipt.files.includes('lib-v0619/'+file));
     put(join(target,'lib-v050','service.mjs'),'stale');
     await assert.rejects(run(apply),/Mixed library directories/);
     assert.equal(locks,1);

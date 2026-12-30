@@ -1,0 +1,62 @@
+{
+  "schema": "ema.mod/v1",
+  "id": "example.reading-room",
+  "version": "1.0.0",
+  "emaApi": "^1.0.0",
+  "layers": [
+    "L1"
+  ],
+  "requires": [],
+  "files": [
+    {
+      "path": "assets/characters/classic.png",
+      "size": 10100,
+      "sha256": "4c240f9fdb19e54ebba1c553d09975b4b99274b540dd0153a38163a5b6158d64"
+    },
+    {
+      "path": "assets/characters/mint.png",
+      "size": 10099,
+      "sha256": "89eb93d32a21f2326f97a66650aa50a6373d198b04dfb0a5a96422371cb47bc2"
+    },
+    {
+      "path": "assets/maps/bay.json",
+      "size": 24898,
+      "sha256": "0f4b61fffd05e5bdf94560ab13ca66aede26122b442029743659d0bc4f8ad49f"
+    },
+    {
+      "path": "assets/objects/amber.png",
+      "size": 1360,
+      "sha256": "b9d4acb39eaf84e773d0c52dd7d36d53706e4516842e3bb7402e99234e4f20ca"
+    },
+    {
+      "path": "assets/objects/desk.png",
+      "size": 582,
+      "sha256": "5bfca0d1c86a482b33b4de02680dde7d79a9a0fd21a3a1d9b17d5093b9fb13c1"
+    },
+    {
+      "path": "assets/objects/journal.png",
+      "size": 177,
+      "sha256": "de5b6b2c8984ea691fc63e5c71471a6b93303af51e1d5ee7ae131eb423432ca9"
+    },
+    {
+      "path": "assets/objects/lamp.png",
+      "size": 489,
+      "sha256": "0f7077f8ecdabb58a453f6ae754d0d756a66843dfa511684aaa60d6257267e29"
+    },
+    {
+      "path": "assets/objects/oak-chair.png",
+      "size": 286,
+      "sha256": "b348c48f264aead9d4f54d9a5eb0130d16d72599347cc5c32f247be5b7474138"
+    },
+    {
+      "path": "assets/tilesets/harbor.png",
+      "size": 55616,
+      "sha256": "8c477c78c1f7d24d7aa94f8dc550c75f5e0d2437af2590db7b7c5a79ea19d453"
+    },
+    {
+      "path": "visuals.json",
+      "size": 5850,
+      "sha256": "829e55effed1f42e6551a33ab5d5b9ed65ada108306458c1288a1f2ae77f71b9"
+    }
+  ]
+}

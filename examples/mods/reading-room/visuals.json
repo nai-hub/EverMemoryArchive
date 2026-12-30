@@ -1,0 +1,326 @@
+{
+  "schema": "ema.visual/v1",
+  "target": {
+    "packId": "sample.bay",
+    "versionRange": "^1.0.0"
+  },
+  "bindings": [
+    {
+      "id": "shore",
+      "kind": "scene",
+      "slot": "map",
+      "placeId": "bay",
+      "default": "assets/maps/bay.json"
+    },
+    {
+      "id": "oak-chair",
+      "entityId": "oak-chair",
+      "kind": "object",
+      "slot": "sprite",
+      "default": "assets/objects/oak-chair.png"
+    },
+    {
+      "id": "desk",
+      "entityId": "desk",
+      "kind": "object",
+      "slot": "sprite",
+      "default": "assets/objects/desk.png"
+    },
+    {
+      "id": "journal",
+      "entityId": "journal",
+      "kind": "object",
+      "slot": "sprite",
+      "default": "assets/objects/journal.png"
+    },
+    {
+      "id": "lamp",
+      "entityId": "lamp",
+      "kind": "object",
+      "slot": "sprite",
+      "default": "assets/objects/lamp.png",
+      "variants": [
+        {
+          "when": {
+            "lit": true
+          },
+          "sprite": "assets/objects/amber.png"
+        }
+      ]
+    },
+    {
+      "id": "classic-idle",
+      "kind": "character",
+      "appearanceId": "classic",
+      "slot": "idle",
+      "default": {
+        "sheet": "assets/characters/classic.png",
+        "frameWidth": 64,
+        "frameHeight": 64,
+        "frames": [
+          0
+        ],
+        "directions": {
+          "S": [
+            0
+          ],
+          "E": [
+            8
+          ],
+          "N": [
+            16
+          ],
+          "W": [
+            24
+          ]
+        },
+        "frameDurationMs": 135,
+        "loop": true,
+        "pivot": {
+          "x": 32,
+          "y": 58
+        }
+      }
+    },
+    {
+      "id": "classic-walk",
+      "kind": "character",
+      "appearanceId": "classic",
+      "slot": "walk",
+      "default": {
+        "sheet": "assets/characters/classic.png",
+        "frameWidth": 64,
+        "frameHeight": 64,
+        "frames": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "directions": {
+          "S": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "E": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "N": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "W": [
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ]
+        },
+        "frameDurationMs": 135,
+        "loop": true,
+        "pivot": {
+          "x": 32,
+          "y": 58
+        }
+      }
+    },
+    {
+      "id": "classic-read",
+      "kind": "character",
+      "appearanceId": "classic",
+      "slot": "read",
+      "default": {
+        "sheet": "assets/characters/classic.png",
+        "frameWidth": 64,
+        "frameHeight": 64,
+        "frames": [
+          0
+        ],
+        "directions": {
+          "S": [
+            0
+          ],
+          "E": [
+            8
+          ],
+          "N": [
+            16
+          ],
+          "W": [
+            24
+          ]
+        },
+        "frameDurationMs": 135,
+        "loop": true,
+        "pivot": {
+          "x": 32,
+          "y": 46
+        }
+      }
+    },
+    {
+      "id": "mint-idle",
+      "kind": "character",
+      "appearanceId": "mint",
+      "slot": "idle",
+      "default": {
+        "sheet": "assets/characters/mint.png",
+        "frameWidth": 64,
+        "frameHeight": 64,
+        "frames": [
+          0
+        ],
+        "directions": {
+          "S": [
+            0
+          ],
+          "E": [
+            8
+          ],
+          "N": [
+            16
+          ],
+          "W": [
+            24
+          ]
+        },
+        "frameDurationMs": 135,
+        "loop": true,
+        "pivot": {
+          "x": 32,
+          "y": 58
+        }
+      }
+    },
+    {
+      "id": "mint-walk",
+      "kind": "character",
+      "appearanceId": "mint",
+      "slot": "walk",
+      "default": {
+        "sheet": "assets/characters/mint.png",
+        "frameWidth": 64,
+        "frameHeight": 64,
+        "frames": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "directions": {
+          "S": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "E": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "N": [
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ],
+          "W": [
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ]
+        },
+        "frameDurationMs": 135,
+        "loop": true,
+        "pivot": {
+          "x": 32,
+          "y": 58
+        }
+      }
+    },
+    {
+      "id": "mint-read",
+      "kind": "character",
+      "appearanceId": "mint",
+      "slot": "read",
+      "default": {
+        "sheet": "assets/characters/mint.png",
+        "frameWidth": 64,
+        "frameHeight": 64,
+        "frames": [
+          0
+        ],
+        "directions": {
+          "S": [
+            0
+          ],
+          "E": [
+            8
+          ],
+          "N": [
+            16
+          ],
+          "W": [
+            24
+          ]
+        },
+        "frameDurationMs": 135,
+        "loop": true,
+        "pivot": {
+          "x": 32,
+          "y": 46
+        }
+      }
+    }
+  ]
+}

@@ -5,7 +5,7 @@ import { socialDirectory } from './social-directory.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, id as validId, containsToolProtocol } from './runtime.mjs';
 import { floorCount, buildFacility, buildObject, reviseReadableEntity, detachPublicEntity } from './object-rules.mjs';
-import { createCatalogRegistry } from './item-catalog.mjs';
+import { registryOf } from './item-catalog.mjs';
 import { worldLimit, worldText, ensureSightTables, ensureDefaultPlaceRegions, ensureCatalogSight } from './world.mjs';
 import { appendMaterial, validMaterialItem, anchorArrival } from './material.mjs';
 import { isEnvironmentEnabled, isPlaceSheltered, seedPlaceEnvironment, settleEntitySurface } from './environment-rules.mjs';
@@ -17,7 +17,6 @@ import { createRegionRegistry, isCoastalRegionHint, isHillsideRegionHint } from 
 const actorLimit = 16;
 const places = new Set(['place', 'house', 'facility']);
 const items = new Set(['book', 'food', 'water', 'ingredient', 'item']);
-const facilityTemplates = new Set(['seat', 'planter', 'bed', 'lamp', 'desk', 'cookware', 'cookware_pan', 'cookware_pot', 'shelf', 'noteboard']);
 const fields = new Set(['requestId', 'version', 'kind', 'name', 'placeId', 'pages', 'portions', 'region', 'texture', 'template', 'capacity', 'sheltered', 'parentId', 'tags', 'defId', 'connectIds', 'regionId', 'sightId']);
 const required = ['requestId', 'version', 'kind', 'name', 'placeId'];
 const bookFields = new Set(['requestId', 'version', 'entityId', 'mode', 'pages']);
@@ -178,8 +177,6 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
   const pack = customPack(db);
   const regions = createRegionRegistry(pack);
   const {canPlaceUseRegion, canObserveSightInRegion} = regions;
-  const catalog = createCatalogRegistry(pack);
-  const {resolveDefId, getDef, defaultTagsFor} = catalog;
   const directory = socialDirectory(db);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   if (get('SELECT world_instance_id FROM ema_store WHERE singleton=1')?.world_instance_id !== worldInstanceId) {
@@ -423,6 +420,8 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
   }
   function build(command) {
     const at = tick();
+    const catalog = registryOf(db);
+    const {resolveDefId, defaultTagsFor} = catalog;
     const material = validate(command, regions, catalog, pack);
     ensureDefaultPlaceRegions(db);
     const { requestId, version, kind, name, placeId, region, texture } = command;
@@ -517,7 +516,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
         const placeRegionId = get('SELECT regionId FROM world_place_regions WHERE placeId=?', placeId)?.regionId ?? 'town';
         if (!canObserveSightInRegion(material.sightId, placeRegionId)) invalid();
       }
-      if (pack ? !['storage','vessel','panel'].includes(material.template) : facilityTemplates.has(material.template)) {
+      if (!['storage','vessel','panel'].includes(material.template)) {
         buildFacility(db, { id, name, placeId, template: material.template, capacity: material.capacity, source: 'I11', limit: worldLimit, at });
       } else {
         buildObject(db, { id, name, placeId: targetPlaceId, parentId: targetParentId, shape: material.template, capacity: material.capacity,
@@ -718,6 +717,7 @@ export function worldManagement({ db, worldInstanceId, bodyRule }) {
     site(placeId);
     const hasContainers = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_containers'");
     const hasFixtures = !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_fixtures'");
+    const {resolveDefId, getDef, defaultTagsFor} = registryOf(db);
     const storageContainers = hasContainers
       ? all(`SELECT e.id, e.defId, ec.opened, ec.capacity, ec.acceptTags
           FROM world_entities e

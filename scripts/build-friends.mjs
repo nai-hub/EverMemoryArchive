@@ -13,6 +13,7 @@ const engine=[
   'item-catalog','craft-recipes','environment-rules','town-upgrade','object-rules','conversation-tools','tool-catalog','body-dimensions','cognition','cleanup','core','delivery','gate','life-tools','life-opportunities','personal-goals','plan-routes','material','penguin','penguin-worker','planning',
   'runtime','turn-control','social-directory','world-management','plan-schedule','social','stages','store','town','town-models','town-budget','town-admin','town-connections','town-growth','hot-update','town-maintenance','town-archive','town-bilibili','town-channels','town-identity',
   'town-qq','town-room','town-training','town-world','world','world-agent','world-regions','world-pack','world-pack-context','world-design','world-pack-archive','world-pack-ai','universe','residents','soul-transfer','soul-history','soul-choices','soul-provenance','memory-protection','soul-memory','soul-migration',
+  'mod-archive','mod-loader','visual-pack','mod-state','mod-content',
 ];
 const assets=[
   'package.json','index.ts','lib/atori.json','lib/cards.json','lib/cards.mjs','lib/seaside.json',
