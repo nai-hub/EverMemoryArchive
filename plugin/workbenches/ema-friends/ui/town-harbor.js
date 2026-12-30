@@ -314,7 +314,7 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
       watch.prepend(glyph('map'));options.append(watch);
     }
     cover.append(mast,h,node('p','sea-tagline','沿着海风，去见一位新朋友。'),options,
-      node('small','sea-caption',session?'重新入场 · 保留本次背包与位置':'临时试玩 · 无模型费用 · 不改动原来的世界'));
+      node('small','sea-caption',session?'重新入场 · 保留本次背包与位置':'试玩不调用模型，原存档不变。'));
     if(reason)cover.append(node('p','sea-report',reason));
     front.append(cover);
     if(!standalone||session)front.append(action(standalone?'结束旅程':'回工坊',leave,'sea-quit'));
@@ -447,6 +447,7 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
     const epoch=++gen;
     clear();busy=true;mode='play';area=null;loading('把行李带到码头…');
     try{
+      if(!session&&!code&&!textMode())pier?.prepareTrial();
       if(session&&receiptPending){busy=false;return sync();}
       const t0=now(),start=await request(session?'state':'start',session?undefined:code?{code}:{});
       if(epoch!==gen||local.aborted){

@@ -1,7 +1,6 @@
 // A drawing surface only. No world reader, account, writable command, text or
 // storage. The caller supplies individual visible poses in stage coordinates.
 import {summerAir,responseArt} from './town-breeze.js';
-import {Container, Sprite, Texture, ImageSource, WebGLRenderer, Rectangle} from './town-pixi.js';
 
 const W=1360,H=765,TAU=2*Math.PI;
 const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
@@ -50,17 +49,41 @@ function pose(at,t) {
   return at;
 }
 
+async function decode(name,signal){
+  const url=new URL('./town-'+name+'.webp',import.meta.url);
+  try{
+    if(typeof createImageBitmap==='function'){
+      const file=await fetch(url,{mode:'same-origin',signal});
+      if(!file.ok)return null;
+      return await createImageBitmap(await file.blob(),{premultiplyAlpha:'premultiply'});
+    }
+    const image=new Image();
+    image.src=url.href;await image.decode();return image;
+  }catch{return null;}
+}
+
 export async function makePier(canvas,{signal,fail,painted}) {
+  // Only after the player opens the harbor. Start the three public title
+  // assets while the engine loads and the browser starts its WebGL context.
+  const ctrl=new AbortController();
+  const opening=new Map(['props','cast','lane'].map(name=>[name,decode(name,ctrl.signal)]));
+  function discard(){
+    ctrl.abort();
+    for(const task of opening.values())void task.then(image=>image?.close?.());
+    opening.clear();
+  }
+  const engine=await import('./town-pixi.js').catch(error=>{discard();throw error;});
+  if(signal.aborted){discard();return;}
+  const {Container,Sprite,Texture,ImageSource,WebGLRenderer,Rectangle}=engine;
   const renderer=new WebGLRenderer();
   const stage=new Container(),textures=new Map(),loading=new Map();
   let dead=false,frameId,prev=0,sprites=0,now=0,origin=0,elapsed=0,wind=0;
   let effect,scene,shown,viewport,frameTime=0,zoom=1,lens=1,pan=null,focus=null,advance=0,lastPlayer;
   const motion=matchMedia('(prefers-reduced-motion: reduce)');
-  const ctrl=new AbortController();
   const stopped=()=>dead||signal.aborted;
   function destroy(){
     if(dead)return;
-    dead=true;cancelAnimationFrame(frameId);ctrl.abort();
+    dead=true;cancelAnimationFrame(frameId);discard();
     signal.removeEventListener('abort',destroy);
     stage.destroy({children:true});
     for(const item of textures.values())item.drop();
@@ -81,13 +104,15 @@ export async function makePier(canvas,{signal,fail,painted}) {
     if(textures.has(name))return;
     if(loading.has(name))return loading.get(name);
     const job=(async()=>{
-      const image=new Image();
-      image.src=new URL('./town-'+name+'.webp',import.meta.url).href;
-      await image.decode();
-      if(stopped())return;
+      const task=opening.get(name)??decode(name,ctrl.signal);
+      opening.delete(name);
+      const image=await task;
       const atlas=name==='props'||name==='cast';
+      if(stopped()||(!atlas&&scene?.plate!==name)){image?.close?.();return;}
       const [width,height]=name==='props'?[1536,1536]:name==='cast'?[768,1920]:[1920,1080];
-      if(image.naturalWidth!==width||image.naturalHeight!==height)throw Error('Damaged painting');
+      if(image?.width!==width||image.height!==height){
+        image?.close?.();throw Error('Damaged painting');
+      }
       const source=new ImageSource({resource:image,width,height,scaleMode:'linear'});
       const frames=[];
       if(atlas){
@@ -95,7 +120,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
           frames.push(new Texture({source,frame:new Rectangle(x+1,y+1,pixel-2,pixel-2)}));
         }
       }else frames.push(new Texture({source}));
-      textures.set(name,{frames,drop(){for(const f of frames)f.destroy(false);source.destroy();}});
+      textures.set(name,{frames,drop(){for(const f of frames)f.destroy(false);source.destroy();image.close?.();}});
     })();
     loading.set(name,job);
     try{await job;}finally{loading.delete(name);}
@@ -195,7 +220,9 @@ export async function makePier(canvas,{signal,fail,painted}) {
     const dpr=Math.min(devicePixelRatio||1,2,2580/w,1900/h);
     const width=Math.round(w*dpr),height=Math.round(h*dpr);
     if(canvas.width!==width||canvas.height!==height)renderer.resize(width,height);
-    const target=scene.cover&&w<h?{x:710,y:370}:pan??player??scene.center??{x:680,y:385};
+    // The narrow title crops around the pair on the porch. A landscape
+    // title keeps the sea to the right available for the menu.
+    const target=scene.cover&&w<=innerHeight?{x:562,y:370}:pan??player??scene.center??{x:680,y:385};
     const tx=target.x,ty=target.y-(pan||scene.center?0:sizes[name]*.37);
     if(!focus||shown!==name)focus={x:tx,y:ty};
     const follow=motion.matches?1:Math.min(1,1-Math.exp(-delta*.018));
@@ -302,6 +329,11 @@ export async function makePier(canvas,{signal,fail,painted}) {
   if(stopped())return;
   frameId=requestAnimationFrame(tick);
   return {
+    // The empty quay is always the first backdrop of a new temporary trip.
+    // Never anticipate a location from an existing slot or observed world.
+    prepareTrial(){
+      if(!stopped()&&!textures.has('quay')&&!opening.has('quay'))opening.set('quay',decode('quay',ctrl.signal));
+    },
     async set(next){
       if(stopped())return;
       if(shown!==next.plate){canvas.hidden=true;pan=null;effect=null;focus=null;shown=null;viewport=null;lastPlayer=null;}

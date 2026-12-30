@@ -189,12 +189,13 @@ async function reopen({page,app,ui,check,trial,press,click,wait,writes}){
 
 async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,state,snap,sheet,route,inBag}){
   await boot();
-  for(const [width,height] of [[320,640],[680,380],[390,844]]){
+  for(const [width,height] of [[320,480],[640,320],[680,380],[720,720],[390,844]]){
     await page.setViewportSize({width,height});
     await page.waitForTimeout(160);
     assert.ok(await ui.locator('.sea-start').evaluate(d=>[...d.children].every(e=>{
       const r=e.getBoundingClientRect();
-      return r.left>=0&&r.top>0&&r.bottom<=innerHeight&&r.right<=innerWidth;
+      return r.left>=0&&r.top>0&&r.bottom<=innerHeight&&r.right<=innerWidth&&
+        e.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
     })));
     await snap('cover-'+width);
   }
@@ -546,6 +547,35 @@ async function observation({app,page,ui,btn,api,click,snap,sheet,trial,wait,pres
   await snap('paused');
 }
 
+async function delayedArt({app,page,wait,trial,writes,state,at,route}){
+  // Enter before the title illustration arrives. The late texture cannot
+  // displace the quay, survive in the cache or start a second trip.
+  const held=Promise.withResolvers(),arrived=Promise.withResolvers();
+  const loaded=[];
+  page.on('request',r=>{
+    const name=new URL(r.url()).pathname.split('/').at(-1);
+    if(name.endsWith('.webp'))loaded.push(name);
+  });
+  await page.route('**/town-lane.webp',async r=>{
+    const response=await r.fetch();arrived.resolve();await held.promise;await r.fulfill({response});
+  },{times:1});
+  try{
+    await page.goto(app.origin+'/ui/town.html#harbor',{waitUntil:'domcontentloaded'});
+    await wait('入住试玩');await arrived.promise;
+    assert.deepEqual(writes,[]);
+    assert.ok(!loaded.includes('town-quay.webp'));
+    await trial();
+    assert.equal((await state()).graphics.images,3);
+  }finally{held.resolve();}
+  await page.waitForTimeout(550);
+  await at('海景露台');
+  const {graphics}=await state();
+  assert.equal(graphics.plate,'quay');assert.equal(graphics.images,3);
+  assert.equal(loaded.filter(s=>s==='town-quay.webp').length,1);
+  assert.equal(writes.filter(s=>s.endsWith('/start')).length,1);
+  await route('红瓦小屋');assert.equal((await state()).graphics.images,3);
+}
+
 async function fallback({app,page,ui,click,press,wait,sheet,snap,inBag}){
   await page.route('**/town-cast.webp',r=>r.abort());
   await page.goto(app.origin+'/ui/town.html#harbor');
@@ -570,7 +600,7 @@ async function reordered({page,boot,trial,route,press,click,ui,at,inBag,close,sh
   await inBag(['白贝壳','粉贝壳'].filter(label=>label!==selected));
   await close();await at('潮池海岸');await click('拾取'+selected);await inBag(['粉贝壳','白贝壳']);
 }
-const scenarios={summer,phone,coastTouch,reopen,paired,keys,observation,fallback,reordered,hearing,model:modelRun,autonomy:modelRun,
+const scenarios={summer,phone,coastTouch,reopen,delayedArt,paired,keys,observation,fallback,reordered,hearing,model:modelRun,autonomy:modelRun,
   ...(!sourcePreview&&{standalone})};
 try{
   for(const name of process.argv.length>2?process.argv.slice(2):Object.keys(scenarios)){
