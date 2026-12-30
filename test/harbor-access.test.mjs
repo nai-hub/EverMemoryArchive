@@ -306,8 +306,11 @@ test('Harbor access · revoke while a provider awaits final gate permit denies d
   } });
   const open = await pair(h, (await issueHarborAccess(f.ai, model.id)).code);
   const joined = await joinWorld(h, open);
-  await call(h, 'ai/start', open.session, { ticket: joined.life.ticket, confirmed: true });
-  f.elapse(15000);
+  const started = await call(h, 'ai/start', open.session, { ticket: joined.life.ticket, confirmed: true });
+  for (let i = 0; i < 3; i++) {
+    f.elapse(5000);
+    await call(h, 'ai/pulse', open.session, { heartbeat: started.life.heartbeat });
+  }
   f.tick();
   await new Promise(resolve => setImmediate(resolve));
   try {

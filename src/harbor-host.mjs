@@ -5,7 +5,7 @@ import { digest } from './runtime.mjs';
 import { labWorld, settleLab } from './harbor-world.mjs';
 import { acquireHarborSlot } from './harbor-slot.mjs';
 
-const idleMs = 600000, ticketMs = 60000, memoryLimit = 4;
+const idleMs = 600000, ticketMs = 60000, foregroundMs = 8000, memoryLimit = 4;
 const uuid = s => typeof s === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(s);
 const plain = value => value && typeof value === 'object' && !Array.isArray(value) &&
   [null, Object.prototype].includes(Object.getPrototypeOf(value));
@@ -13,7 +13,7 @@ const exact = (body, ...keys) => plain(body) && Object.keys(body).length === key
   keys.every(key => Object.hasOwn(body, key));
 const response = (body, status = 200) => ({ status, body, headers: { 'cache-control': 'no-store, private' } });
 const fail = (status, error) => response({ error }, status);
-const methods = new Map([['state', 'GET'], ...['start','act','receipt','close','ai/start','ai/stop'].map(op => [op,'POST'])]);
+const methods = new Map([['state', 'GET'], ...['start','act','receipt','close','ai/start','ai/pulse','ai/stop'].map(op => [op,'POST'])]);
 
 // Penguin/preview owns origin validation and project authentication. Reject
 // mixed-purpose requests even if another adapter would accept the same header.
@@ -122,10 +122,15 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
     const disk = trusted && acquireHarborSlot(subject, !!provider);
     let lab;
     try {
+      // Only a metered decision needs foreground presence. The life adapter
+      // consults this same predicate during scheduling, the final gate permit
+      // and native dispatch, even while a pending worker outlives its window.
+      const foreground = { until: 0 };
+      const inFront = () => modelAllowed() && now() < foreground.until;
       lab = labWorld({ coast: true, harbor: true, subject, file: disk?.file, clock: now,
-        authorized, host: provider && { ...provider, authorized: modelAllowed } });
+        authorized, host: provider && { ...provider, authorized: inFront } });
       const { db } = lab.store;
-      const time = now(), s = { key, lab, disk, last: time, next: time + 1000,
+      const time = now(), s = { key, lab, disk, foreground, last: time, next: time + 1000,
         tick: db.prepare('SELECT tick FROM world_clock WHERE singleton=1').get().tick,
         travelling: db.prepare('SELECT 1 FROM player_travel') };
       const body = snapshot(s);
@@ -146,6 +151,7 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
     const status = life && modelAllowed() ? { ...life.status(), available: true, modelId: provider.model.id } :
       { available: false, active: false, reason: 'unavailable' };
     if (life && (!view.present || !status.available)) life.stop();
+    if (status.active) status.heartbeat = s.foreground.id;
     if (view.present && status.available && !status.active) {
       if (!s.ticket || time >= s.ticket.until) {
         s.ticket = { id: randomUUID(), until: time + Math.min(view.validForMs, ticketMs) };
@@ -203,11 +209,27 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
         if (!exact(body, 'confirmed', 'ticket') || body.confirmed !== true ||
             !s.ticket || s.ticket.id !== body.ticket || s.ticket.until <= now()) return fail(403, 'FORBIDDEN');
         s.ticket = null;
-        life.start({ confirmed: true, player });
+        s.foreground.id = randomUUID();
+        s.foreground.until = now() + foregroundMs;
+        try { life.start({ confirmed: true, player }); }
+        catch (error) { s.foreground.until = 0; throw error; }
+      }
+      if (op === 'ai/pulse') {
+        // Never let a late beat renew an expired grant, or a previous tab
+        // renew a new consent. No snapshot, player references or model work.
+        if (!life || !exact(body, 'heartbeat') || !uuid(body.heartbeat) ||
+            body.heartbeat !== s.foreground.id || !life.active()) return fail(403, 'FORBIDDEN');
+        const time = now();
+        if (time >= s.foreground.until) return fail(403, 'FORBIDDEN');
+        // life.active also checks the original, non-renewable consent and
+        // resident leases on every use. The beat never modifies either.
+        s.foreground.until = time + foregroundMs;
+        return response({ ok: true });
       }
       if (op === 'ai/stop') {
         if (!exact(body)) return fail(400, 'INVALID_ARGUMENT');
         s.ticket = null;
+        s.foreground.until = 0;
         life?.stop();
       }
       const state = snapshot(s);

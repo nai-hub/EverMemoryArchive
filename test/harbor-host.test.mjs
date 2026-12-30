@@ -308,6 +308,134 @@ test('Harbor host · no life without an independent disk and an explicit, single
   assert.equal(count, 0);
 });
 
+test('Harbor host · only the current explicit heartbeat holds a foreground lease, never a read or resident action', async t => {
+  const f = fixture(t);
+  let count = 0;
+  const h = f.host({ ...trusted(), life: { sdk, model, authorized: () => true, generate: async () => {
+    count++;
+    throw Error('Unexpected transport');
+  } } });
+  const a = await open(h);
+  const memory = await open(f.host());
+  assert.equal('heartbeat' in a.joined.life, false);
+  const start = async ticket => (await a.run('ai/start', { ticket, confirmed: true })).life;
+  const beat = (heartbeat, expected = 200) => a.run('ai/pulse', { heartbeat }, expected);
+  const first = await start(a.joined.life.ticket);
+  assert.ok(first.heartbeat && first.heartbeat !== a.joined.life.ticket);
+  await memory.run('ai/pulse', { heartbeat: first.heartbeat }, 403);
+  await a.run('ai/pulse', { heartbeat: first.heartbeat, confirmed: true }, 403);
+  await beat(a.joined.life.ticket, 403);
+  f.elapse(7999);
+  assert.equal((await a.state()).life.heartbeat, first.heartbeat);
+  const request = command(a.joined.view.floor[0].ref);
+  assert.equal((await a.run('act', request)).life.active, true);
+  await a.run('receipt', { requestId: request.requestId });
+  f.elapse(1);
+  await beat(first.heartbeat, 403);
+  const expired = await a.state();
+  assert.equal(expired.life.active, false);
+  assert.equal('heartbeat' in expired.life, false);
+  assert.deepEqual(expired.view.bag.map(e => e.name), ['白贝壳']);
+  f.elapse(15000);
+  f.advance();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 0);
+
+  const second = await start(expired.life.ticket);
+  assert.notEqual(first.heartbeat, second.heartbeat);
+  f.elapse(5100);
+  await beat(first.heartbeat, 403);
+  f.elapse(2900);
+  await beat(second.heartbeat, 403);
+  const third = await start((await a.state()).life.ticket);
+  assert.deepEqual(await beat(third.heartbeat), { ok: true });
+  const stopped = await a.run('ai/stop', {});
+  assert.equal(stopped.life.active, false);
+  await beat(third.heartbeat, 403);
+  const fourth = await start(stopped.life.ticket);
+  await beat(third.heartbeat, 403);
+  assert.deepEqual(await beat(fourth.heartbeat), { ok: true });
+  await a.act(stopped.view.leave);
+  await beat(fourth.heartbeat, 403);
+  assert.equal(count, 0);
+});
+
+test('Harbor host · foreground renewals never extend the original three minute consent', async t => {
+  const f = fixture(t);
+  const a = await open(f.host({ ...trusted(), life: { sdk, model, authorized: () => true,
+    generate: async () => { throw Error('No scheduler pulse'); } } }));
+  const { life } = await a.run('ai/start', { ticket: a.joined.life.ticket, confirmed: true });
+  const body = { heartbeat: life.heartbeat };
+  for (let i = 0; i < 35; i++) {
+    f.elapse(5000);
+    assert.deepEqual(await a.run('ai/pulse', body), { ok: true });
+  }
+  f.elapse(4999);
+  assert.equal((await a.state()).life.remainingMs, 1);
+  await a.run('ai/pulse', body);
+  f.elapse(1);
+  await a.run('ai/pulse', body, 403);
+  assert.equal((await a.state()).life.reason, 'expired');
+});
+
+test('Harbor host · an eight second gap blocks a pending provider handoff before the next scheduler tick', async t => {
+  const f = fixture(t), wait = Promise.withResolvers();
+  let permitted, calls = 0;
+  const h = f.host({ ...trusted(), life: { sdk, model, authorized: () => true, generate: async req => {
+    calls++;
+    await wait.promise;
+    permitted = req.permit(Buffer.byteLength(req.wire));
+    throw Error('NO_HANDOFF');
+  } } });
+  const a = await open(h);
+  await a.run('ai/start', { ticket: a.joined.life.ticket, confirmed: true });
+  await a.act(a.joined.view.listeners[0].ref, { text: '早上好' });
+  f.advance();
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(calls, 1);
+    f.elapse(7000);
+  } finally { wait.resolve(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(permitted, false);
+  assert.equal((await a.state()).life.active, false);
+  assert.equal(calls, 1);
+});
+
+test('Harbor host · a paid synthetic result arriving after foreground loss is metered without executing its native say', async t => {
+  const f = fixture(t), wait = Promise.withResolvers();
+  let handedOff = false;
+  const h = f.host({ ...trusted(), life: { sdk, model, authorized: () => true, generate: async req => {
+    handedOff = req.permit(Buffer.byteLength(req.wire));
+    const targetRef = data(JSON.parse(req.wire)).scene.residents[0].targetRef;
+    await wait.promise;
+    return { value: [tool('say', { targetRef, text: '迟到的回答' })], inputUnits: 1000, outputUnits: 100 };
+  } } });
+  const a = await open(h);
+  const { life } = await a.run('ai/start', { ticket: a.joined.life.ticket, confirmed: true });
+  await a.act(a.joined.view.listeners[0].ref, { text: '有人吗？' });
+  f.advance();
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(handedOff, true);
+    f.elapse(5000);
+    assert.deepEqual(await a.run('ai/pulse', { heartbeat: life.heartbeat }), { ok: true });
+    f.elapse(8000);
+  } finally { wait.resolve(); }
+  await new Promise(resolve => setImmediate(resolve));
+  const state = await a.state();
+  assert.equal(state.life.active, false);
+  assert.equal(state.life.attempts, 1);
+  assert.deepEqual(state.view.heard, []);
+  await h.close();
+  const file = join(f.root, readdirSync(f.root)[0], 'resident.sqlite');
+  const reader = new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
+  try {
+    assert.equal(reader.prepare("SELECT count(*) n FROM social_speeches WHERE speakerId='sage'").get().n, 0);
+    assert.equal(reader.prepare("SELECT count(*) n FROM gate_attempt WHERE state='settled' AND actual>0").get().n, 1);
+  } finally { reader.close(); }
+});
+
 test('Harbor host · a synthetic Penguin native say reaches the resident through the real world receipt', async t => {
   const f = fixture(t), requests = [];
   const question = '在画什么？', answer = '这片草叶的背面像银子。';
@@ -367,8 +495,11 @@ test('Harbor host · shutdown retains the writer until a late worker is denied a
     throw Error('NO_HANDOFF');
   } } };
   const h = f.host(owner), next = f.host(owner), a = await open(h);
-  await a.run('ai/start', { ticket: a.joined.life.ticket, confirmed: true });
-  f.elapse(15000);
+  const consent = await a.run('ai/start', { ticket: a.joined.life.ticket, confirmed: true });
+  for (let i = 0; i < 3; i++) {
+    f.elapse(5000);
+    await a.run('ai/pulse', { heartbeat: consent.life.heartbeat });
+  }
   f.advance();
   await new Promise(resolve => setImmediate(resolve));
   const closing = h.close().then(() => { closed = true; });
