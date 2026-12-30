@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>晴潮书房 · 角色校样</title>
+<link rel="stylesheet" href="pilot.css">
+<main>
+  <header><h1>晴潮书房 <span>夏日校样 02</span></h1><a href="../../tmp/pixel_chars/chestnut_girl/hd/raw/ref1.jpg" target="_blank" rel="noopener">对照原稿 ↗</a></header>
+  <p id="status" role="status">正在读取本地样本…</p>
+  <section hidden id="review" aria-label="基准和南向动作对照">
+    <div id="scene" tabindex="0" aria-label="晴潮书房，窄屏可横向查看"><canvas id="actor" width="960" height="540" aria-label="夏日午后的书房，窗外是海湾和帆船，人物在露台前"></canvas></div>
+    <div class="controls">
+      <div class="group"><button id="design" aria-pressed="false">基准形象</button><button id="walk" aria-pressed="true">南向行走</button></div>
+      <div class="group transport"><button id="prev" aria-label="上一帧">←</button><button id="play">暂停</button><button id="next" aria-label="下一帧">→</button><output id="count"></output></div>
+      <div class="group"><select aria-label="动作帧尺寸" id="size"><option value="256">256 px</option><option value="192">192 px</option><option value="128">128 px</option></select><button id="scale" aria-pressed="false">全景</button></div>
+    </div>
+    <div id="strip" role="group" aria-label="点选帧暂停"></div>
+    <p>点选帧暂停，左右键逐帧。切换基准与行走可在同一光线下比较发饰、披肩和落脚。窄屏可左右拖动查看书房。</p>
+  </section>
+</main>
+<script src="timber.js"></script><script src="bay.js"></script><script src="pilot.js"></script>
+</html>

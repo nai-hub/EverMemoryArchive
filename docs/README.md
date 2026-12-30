@@ -12,6 +12,8 @@
 - `design/verification/`：架构符合性、角色自主行为、可靠性与世界因果验收规范（L2）
 - `design/references/`：[烹饪合成系统开发使用说明](design/references/EMA烹饪合成系统开发使用说明.md) 与结构化食谱参考数据
 
+- [可视化插件公开只读契约与离线重放](modding/scene-view-v1.md)
+
 ## 2. 阶段开发文档（`docs/stages/`）
 
 - [项目状态与发布记录](stages/STATUS.md) · [总开发计划（01–20 阶段总览）](stages/rebuild/开发计划.md) · [文档维护规范](stages/GOVERNANCE.md)

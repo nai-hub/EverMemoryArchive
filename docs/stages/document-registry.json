@@ -4,6 +4,12 @@
   "canonicalPlan": "docs/design/设计哲学与架构原则.md",
   "entries": [
     {
+      "path": "docs/modding/scene-view-v1.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "18-M1.1 仅离线的公开只读场景、资源协议与合成消费者对照"
+    },
+    {
       "path": "docs/design/设计哲学与架构原则.md",
       "status": "canonical",
       "owner": "ema_leader",
@@ -505,13 +511,13 @@
       "path": "docs/stages/rebuild/18-开放接口与开源Mod生态开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十八阶段 · M1 实施记录、多包组合、计时移动与可选空间字段、引擎无关接口、官方选型、高清样板、授权场景与 L4 隔离、四层扩展及 CLI"
+      "purpose": "第十八阶段 · M1 实施记录、多包组合、计时移动与可选空间字段、引擎无关接口、官方选型与共用渲染核心、高清样板、授权场景与 L4 隔离、四层扩展及 CLI"
     },
     {
       "path": "docs/stages/rebuild/18-大地图与聊天抽屉UI设计指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十八阶段工坊与官方样板 UI：双态基准、高清角色和场景亲验、独立聊天、居民交互与权限隔离"
+      "purpose": "第十八阶段工坊与官方样板 UI：双态基准、房屋显隐与授权选景、高清角色和场景亲验、独立聊天、居民交互与权限隔离"
     },
     {
       "path": "docs/stages/rebuild/19-官方像素世界可视化插件开发计划.md",
@@ -523,7 +529,7 @@
       "path": "docs/stages/rebuild/19-官方像素世界可视化插件开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十九阶段 · 官方像素世界可视化插件：预算复验、同权授权、视觉寻路与多包只读显示、卸载与文字回退"
+      "purpose": "第十九阶段 · 官方像素世界可视化插件：官方核心复用、预算复验、同权授权、建筑显隐、视觉寻路与多包只读显示、卸载与文字回退"
     },
     {
       "path": "docs/stages/rebuild/20-玩家具身化与生活玩法开发计划.md",

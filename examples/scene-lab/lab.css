@@ -1,0 +1,17 @@
+/* 海风校样台 · 沿用 Demo A 的深靛 HUD 与暖金焦点。Figma 式就地调整，Things 式单主任务。
+   4px 网格、系统黑体、框线。只有人物运动；抽屉不挤压镜头。 */
+:root{--bg:#141930;--pane:#1e2546;--ink:#fff8e6;--muted:#d0d9ef;--gold:#ffc774;--line:#97a8ce;
+  font:15px/1.6 system-ui,'Noto Sans CJK SC',sans-serif;background:var(--bg);color:var(--ink);color-scheme:dark}
+body{margin:0} [hidden]{display:none!important}
+main,aside{position:fixed;inset:0}main{overflow:hidden;touch-action:none;display:grid;place-content:center;white-space:pre-line}
+header,nav,#handle,#status{position:fixed;left:20px;background:var(--pane);border:2px solid var(--line);border-radius:6px}
+header{top:20px;padding:8px 12px;font-weight:650}header span,small{color:var(--muted);font-size:13px}
+output{color:var(--gold);font-variant-numeric:tabular-nums}nav{bottom:20px;display:flex}
+button,select{min-height:44px;min-width:44px;padding:0 8px;color:inherit;background:var(--pane);font:inherit;border:0;cursor:pointer}
+button:hover,select:hover{color:var(--gold)}:focus-visible{outline:3px solid var(--gold);outline-offset:-3px}
+button:disabled{color:var(--line);cursor:default}
+#handle{left:auto;right:0;top:46%;width:64px;height:64px;border-color:var(--gold)}
+#status{bottom:84px;padding:8px 12px;max-width:80vw}#status:empty{display:none}
+aside{left:auto;background:var(--pane);width:min(390px,100vw);padding:16px;box-sizing:border-box;border-left:2px solid var(--gold)}
+aside p{width:fit-content;background:#303960;padding:12px;border-radius:12px}aside p+p{margin-left:auto;background:#185050}
+@media(max-width:440px){header,nav,#status{left:8px}nav{bottom:8px;font-size:13px}button,select{padding:0 4px}}

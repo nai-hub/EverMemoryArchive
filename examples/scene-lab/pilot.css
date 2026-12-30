@@ -1,0 +1,16 @@
+/* 晴潮书房：大画面与单一帧带，深靛背景托住暖色木构，金线标示当前帧。 */
+:root{font:15px/1.6 system-ui,'Noto Sans CJK SC',sans-serif;color-scheme:dark;--ink:#fff8e6;--blue:#c9d7ef;--gold:#ffc774;--line:#475579;background:#11162a;color:var(--ink)}
+body,h1{margin:0}main{width:min(1120px,96%,max(860px,calc((100vh - 240px)*1.7778)));margin:8px auto 24px}
+header,.controls,.group{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:22px}h1 span{font-size:14px;color:var(--blue);padding-left:8px;font-weight:450}
+a,output{color:var(--gold);font-size:14px;text-underline-offset:4px}a{display:grid;align-items:center;min-height:44px}
+#scene{overflow:auto;background:#202847;border-radius:6px;scrollbar-width:thin;scrollbar-color:#7885a9 #202847}
+canvas{display:block;image-rendering:pixelated}#actor{width:100%}#scene:not(.wide) #actor{min-width:100%;width:max(118%,1080px)}
+output{width:64px;display:block;text-align:center;font-variant-numeric:tabular-nums}
+.controls{gap:8px;margin:12px 0;flex-wrap:wrap}.group{gap:4px}button,select{font:inherit;color:inherit;min-width:44px;min-height:44px;background:#202847;border:1px solid var(--line);border-radius:5px;cursor:pointer;padding:0 12px}
+button:hover,button[aria-pressed=true]{border-color:var(--gold);color:var(--gold)}#play{background:var(--gold);color:#141930;font-weight:bold;width:80px}
+:focus-visible{outline:3px solid var(--gold);outline-offset:2px}#play:focus-visible{outline-color:white}
+#strip{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}#strip button{color:var(--blue);font:13px/1.5 monospace;padding:0 0 4px}#strip canvas{margin:auto;width:min(100%,76px)}
+#strip [aria-pressed=true]{background:#394057;color:var(--gold);box-shadow:inset 0 -3px var(--gold)}
+p{font-size:14px;color:var(--blue);margin:8px 0}#status{padding:24px 0;color:var(--gold)}
+@media(max-width:760px){.controls{font-size:14px}.transport{order:3;width:100%;justify-content:center}#strip{grid-template-columns:repeat(4,1fr)}#strip canvas{width:64px}h1{font-size:20px}button,select{padding:0 7px}#scene:not(.wide) #actor{width:max(100%,min(84vh,780px))}}
