@@ -1,4 +1,5 @@
 // Offline preview for integration tests. No project identity, sessions or external transport.
+import {harborAssets} from './harbor-assets.mjs';
 import {createServer} from 'node:http';
 import {join} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
@@ -9,10 +10,11 @@ export const sourcePreview=process.env.EMA_TOWN_SOURCE==='1';
 const repo=join(import.meta.dirname,'..');
 const folder=sourcePreview ? join(repo,'plugin/workbenches/ema-friends') :
   join(readFileSync(join(repo,'dist/friends-build.txt'),'utf8').trim(),'package/workbenches/ema-friends');
-const lib=join(folder,sourcePreview?'lib':'lib-v0619');
+const lib=join(folder,sourcePreview?'lib':'lib-v0620');
 const engine=sourcePreview?join(repo,'src'):join(lib,'engine');
 import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
+const {createHarborHost}=await import(join(engine,'harbor-host.mjs'));
 const {openTown}=await import(join(engine,'town.mjs'));
 const {characterCards}=await import(join(lib,'cards.mjs'));
 const {avatar}=await import(join(engine,'town-identity.mjs'));
@@ -21,7 +23,7 @@ const models=[originalModel,{...originalModel,id:'deepseek/deepseek-v4-pro',mode
 const plugin=await import(join(sourcePreview?repo:lib,'vendor/companion/qqbot.mjs'));
 const {companionBilibili}=await import(join(engine,'town-bilibili.mjs'));
 const {hostConnections}=await import(join(engine,'town-connections.mjs'));
-export async function preview({town=false,choose,sceneTools=false,multiworld=false,draft}={}) {
+export async function preview({town=false,choose,sceneTools=false,multiworld=false,draft,harborOptions}={}) {
   const {sceneCatalogVersion} = sceneTools ? await import(join(engine,'tool-catalog.mjs')) : {};
   const dir=mkdtempSync(join(tmpdir(),'friends-ui-'));
   // The packaged host persists and validates fixture settings in the temp
@@ -53,6 +55,19 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
   const api=multiworld ? await (await import(join(engine,'universe.mjs'))).openUniverse({folder:dir,projectId:'preview',options,draftRoute})
     : (town?openTown:openSolo)(options);
   const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml','icon.webp':'image/webp'};
+  const harbor=town && createHarborHost(harborOptions);
+  const generated=new Map();
+  if(town){
+    for(const path of harborAssets){
+      const name=path.slice(3);
+      mime[name]={'webp':'image/webp','js':'text/javascript','css':'text/css','txt':'text/plain'}[name.split('.').at(-1)];
+    }
+    if(sourcePreview) {
+      const pixi=await (await import('./pixi-bundle.mjs')).pixiBundle({module:true});
+      generated.set('town-pixi.js',pixi.bundle);
+      generated.set('town-pixi.LICENSE.txt',pixi.license);
+    }
+  }
   let origin;
   const server=createServer(async(req,res)=>{
     const finish=(status,data='',type='application/json')=>{
@@ -67,7 +82,7 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
       if (req.url.startsWith('/ui/') && req.method==='GET') {
         const file=req.url.slice(4);
         if (Object.hasOwn(mime,file) && ((file==='icon.svg' || file==='icon.webp') || file.startsWith('town')===town)) {
-          const bytes=readFileSync(join(ui,'ui',file));
+          const bytes=generated.get(file)??readFileSync(join(ui,'ui',file));
           return finish(200,file==='index.html'?bytes.toString().replace('真实单人生活','离线界面测试').replace('对话上下文会发送给 Penguin DeepSeek V4 Flash。','当前仅有离线测试响应，正式工坊使用 Penguin DeepSeek V4 Flash。'):bytes,mime[file]);
         }
       }
@@ -87,13 +102,14 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
       if (town && !multiworld && req.method==='GET' && req.url==='/api/town/worlds')
         return finish(200,JSON.stringify({legacy:true,worlds:[{worldInstanceId}]}));
       const {pathname,searchParams}=new URL(req.url,origin);
-      const {status,body}=await api.handle({path:pathname.slice(4),query:Object.fromEntries(searchParams),method:req.method,headers:req.headers,body:text?JSON.parse(text):null});
+      const route=harbor && pathname.startsWith('/api/harbor/')?harbor:api;
+      const {status,body}=await route.handle({path:pathname.slice(4),query:Object.fromEntries(searchParams),method:req.method,headers:req.headers,body:text?JSON.parse(text):null});
       return finish(status,JSON.stringify(body));
     } catch {return finish(400);}
   });
   await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
   origin=`http://127.0.0.1:${server.address().port}`;
-  return {origin,...(!town && access),close:async()=>{server.close();await api.close();if(host) host.close();rmSync(dir,{recursive:true,force:true});}};
+  return {origin,...(!town && access),close:async()=>{server.close();if(harbor)await harbor.close();await api.close();if(host) host.close();rmSync(dir,{recursive:true,force:true});}};
 }
 if (import.meta.main) {
   const app=await preview({town:true});

@@ -6,15 +6,15 @@ const [, ,lib,bundle]=process.argv;
 const sdk=join(lib,'node_modules/@prismshadow/penguin-core/dist');
 const {readLibraryPackage,assertPluginWorkbenchesInstallable,installPluginWorkbenches,workbenchDataDir,workbenchesDir}=await import(join(sdk,'index.js'));
 const plugin=readLibraryPackage(bundle);
-assert.equal(plugin.version,'0.6.19');
+assert.equal(plugin.version,'0.6.20');
 assert.deepEqual(plugin.workbenches.map(w=>w.name),['ema-friends']);
-assert.equal(plugin.workbenches[0].version,'2026.12.27.3');
+assert.equal(plugin.workbenches[0].version,'2026.12.30.1');
 await assertPluginWorkbenchesInstallable(process.cwd(),'demo','demo',[plugin]);
 const project='default_project',agent='ema_leader',home=process.env.PENGUIN_HOME;
 await assertPluginWorkbenchesInstallable(home,project,agent,[plugin]);
 await installPluginWorkbenches(home,project,agent,plugin);
 const wk=join(workbenchesDir(home,project,agent),'ema-friends');
-assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v0619']);
+assert.deepEqual(readdirSync(wk).filter(name=>/^lib(?:-v\d+)?$/.test(name)),['lib-v0620']);
 assert.ok(readFileSync(join(wk,'ui/town.html'),'utf8').includes('data-workbench-base'));
 assert.ok(readFileSync(join(wk,'ui/town.js'),'utf8').includes(`APP_VERSION = '${plugin.version}'`));
 const {parseManifest,bootModules}=await import(join(sdk,'kernel/index.js'));
@@ -32,7 +32,7 @@ const tree=await bootModules(root,{ifaces,resources:{},published:{
   values:{Host:{host},WebModule:{web:{}}}}});
 try {
   const main=tree.api('Workbench','main');
-  const {folder}=await import(join(wk,'lib-v0619/local.mjs'));
+  const {folder}=await import(join(wk,'lib-v0620/local.mjs'));
   const headers={'content-type':'application/json','sec-fetch-site':'same-origin'};
   const worlds=async()=> (await main.handle({method:'GET',path:'/town/worlds'})).body;
   const get=()=>main.handle({method:'GET',path:'/town/state',headers});
@@ -40,6 +40,25 @@ try {
   const initial=await worlds();
   assert.deepEqual(initial.worlds,[]);
   assert.deepEqual(initial.presets.map(p=>p.id),['preset.seaside','preset.cyber_loft','preset.arcane_courtyard']);
+  // Exercise the installed module bridge before a managed world exists.
+  // An isolated resident must not bootstrap the registry or inherit AI.
+  const local={...headers,'x-ema-harbor':'v1'};
+  const harbor=(op,body)=>main.handle({method:body?'POST':'GET',path:'/harbor/'+op,headers:local,body});
+  const opened=await harbor('start',{});
+  assert.equal(opened.status,200);
+  assert.equal(opened.body.mode,'memory');
+  assert.equal(opened.body.life.available,false);
+  assert.equal(opened.body.view.present,false);
+  local['x-ema-session']=opened.body.session;
+  const requestId=randomUUID();
+  const joined=await harbor('act',{requestId,ref:opened.body.view.join});
+  assert.equal(joined.status,200);
+  assert.equal(joined.body.view.present,true);
+  assert.equal(joined.body.receipt.status,'committed');
+  assert.deepEqual((await harbor('receipt',{requestId})).body.receipt,joined.body.receipt);
+  assert.equal((await harbor('close',{})).body.closed,true);
+  assert.equal((await harbor('state')).status,410);
+  assert.deepEqual((await worlds()).worlds,[]);
   const preset=initial.presets[1];
   const copy=await send('world/template',{presetId:preset.id,version:preset.version});
   assert.equal(copy.status,200);
@@ -54,6 +73,13 @@ try {
   Object.assign(headers,{'x-ema-world':instance.worldInstanceId,'x-ema-scope':instance.scope,'x-ema-generation':String(instance.runGeneration)});
   const first=await get();
   assert.equal(first.status,200);
+  const scene=await main.handle({method:'GET',path:'/town/world/scene',headers});
+  assert.equal(scene.status,200);
+  assert.equal(scene.body.schema,'ema.scene/v1');
+  assert.equal(scene.body.worldInstanceId,instance.worldInstanceId);
+  assert.deepEqual(scene.body.actors,[]);
+  assert.equal((await main.handle({method:'POST',path:'/harbor/start',
+    headers:{...headers,'x-ema-harbor':'v1'},body:{}})).status,403);
   assert.equal(existsSync(join(folder,'owner.pair')),false);
   assert.deepEqual(first.body.people,[]);assert.equal(first.body.available,false);
   assert.deepEqual(first.body.cards.map(c=>c.name),['亚托莉','大肥鱼','苍星怜']);
@@ -97,5 +123,5 @@ try {
   chmodSync(folder,0o755);
   try {assert.equal((await get()).status,403);} finally {chmodSync(folder,0o700);}
   assert.equal((await get()).status,200);
-  console.log('Penguin install and isolated boot verified · town · no model configured, zero attempts');
+  console.log('Penguin install and isolated boot verified · town + harbor · no model configured, zero attempts');
 } finally {tree.dispose();}

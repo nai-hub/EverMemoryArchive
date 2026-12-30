@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.19';
+const APP_VERSION = '0.6.20';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -240,6 +240,40 @@ function saveRecovery(kind, {requestId,version}, digest, scope, signal) {
 }
 
 let lifetime;
+let openingHarbor;
+
+function harborButton(slot, signal, world = null, chat) {
+  const trigger = button('海港漫游', launch);
+  trigger.dataset.harbor = slot;
+  trigger.setAttribute('aria-haspopup','dialog');
+  trigger.prepend(icon('harbor'));
+  const ready = () => !signal.aborted && trigger.getClientRects().length &&
+    !$('app').inert && !document.querySelector('dialog[open]');
+  async function launch() {
+    if (openingHarbor === signal || !ready()) return;
+    openingHarbor = signal;
+    trigger.setAttribute('aria-busy','true');
+    $('harbor-error')?.remove();
+    try {
+      const {openHarbor} = await import('./town-harbor.js');
+      if (!ready()) return;
+      await openHarbor({
+        signal, world:world && {...world, headers:{...worldHeaders.get(signal)}}, chat,
+        returnTo() { if (!signal.aborted) trigger.focus({preventScroll:true}); },
+      });
+    } catch {
+      if (signal.aborted) return;
+      const error = node('p','warning','海港漫游加载失败，请刷新后重试。仍可继续使用工坊。');
+      error.id = 'harbor-error';
+      error.role = 'alert';
+      (trigger.closest('.landscape') || trigger).after(error);
+    } finally {
+      trigger.removeAttribute('aria-busy');
+      if (openingHarbor === signal) openingHarbor = undefined;
+    }
+  }
+  return trigger;
+}
 
 function leave() {
   lifetime?.abort();
@@ -601,7 +635,8 @@ function worldLibrary(list, signal, openBudget) {
   guide.setAttribute('aria-haspopup','dialog');
   const tools = node('div','library-tools row',node('small','eyebrow','EMA · 世界管理'),guide);
   const header = node('div','library-cover',node('small','eyebrow','异世界朋友收集'),
-    node('h1','',list.worlds.length ? '我的世界' : '第一个世界，从这里开始'));
+    node('h1','',list.worlds.length ? '我的世界' : '第一个世界，从这里开始'),
+    node('div','inline harbor-trial',harborButton('library',signal),node('small','','独立试玩 · 不改动存档')));
   const {section:budget,refreshBudget} = budgetPanel(signal,list.budget);
   if (openBudget) budget.open = true;
   page.append(content);
@@ -1458,6 +1493,8 @@ async function enter(target) {
       return;
     }
     worldHeaders.set(signal,list.legacy ? {} : {'x-ema-world':w.worldInstanceId,'x-ema-scope':w.scope,'x-ema-generation':String(w.runGeneration)});
+    const world = {worldInstanceId:w.worldInstanceId, name:list.legacy ? '星渡小镇' : w.name,
+      runGeneration:list.legacy ? 1 : w.runGeneration};
     const initial = await request(signal,'state');
     if (signal.aborted) return;
     if (!hex64(initial.recoveryScope)) removeRecovery(signal);
@@ -1477,11 +1514,12 @@ async function enter(target) {
         const notice = node('div','row paused-banner',node('strong','',w.name+' · 已暂停'),button('返回世界管理',manage,'outline'));
         $('app').replaceChildren(notice,notices,node('main','panel inset stack',node('h1','',w.name),
           node('p','',`只读查看 · 世界时间停在 ${stamp(initial.world.tick)}`),
+          harborButton('paused',signal,world),
           node('p','',list.worlds.length > 1 ? '要让朋友穿越，请先恢复两个世界的运行。' : ''),
           node('p','',initial.people.map(p => p.name).join('、') || '暂无居民'),...initial.world.places.map(p => node('p','paper',p.name))));
         return;
       }
-      const brand = document.querySelector('.brand');
+      const brand = $('app').querySelector('.brand');
       const title = `${w.name} · ${modeName[w.mode]}`;
       brand.replaceChildren(node('strong','world-title',title));
       brand.title = title;
@@ -1497,7 +1535,7 @@ async function enter(target) {
       $('cost-observer').querySelector('h2').textContent = '本世界费用明细';
       $('cost-observer').querySelector('.warning').textContent = '此处仅统计本世界。可在「世界管理与应用预算」查看全应用的剩余额度。';
     }
-    mount(initial,signal,w.worldInstanceId,list.legacy ? [] : list.worlds.filter(other => other !== w));
+    mount(initial,signal,world,list.legacy ? [] : list.worlds.filter(other => other !== w));
   } catch (error) {
     if (!signal.aborted) showAccessError(failure(error));
   }
@@ -1508,7 +1546,8 @@ window.addEventListener('pagehide', leave);
 window.addEventListener('pageshow', event => { if (event.persisted) enter(); });
 enter();
 
-function mount(state, signal, worldInstanceId, otherWorlds) {
+function mount(state, signal, world, otherWorlds) {
+  const {worldInstanceId} = world;
   const api = (path, body) => request(signal, path, body);
   const person = id => state.people.find(p => p.id === id);
   const place = id => state.world.places.find(p => p.id === id);
@@ -1617,7 +1656,7 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
     if (next !== 'chat') hideMentionPicker();
     if (next !== 'world' && next !== 'chat') returnFocus = undefined;
     view = next;
-    for (const b of document.querySelectorAll('nav button')) {
+    for (const b of $('app').querySelectorAll('nav button[data-view]')) {
       b.setAttribute('aria-current', b.dataset.view === view ? 'page' : 'false');
       show(b.dataset.view, b.dataset.view === view);
     }
@@ -1628,7 +1667,17 @@ function mount(state, signal, worldInstanceId, otherWorlds) {
       returnFocus = undefined;
     }
   }
-  for (const b of document.querySelectorAll('nav button')) b.onclick = () => navigate(b.dataset.view);
+  function harborChat(ref) {
+    if (signal.aborted || offline || writing || !hex64(ref)) return;
+    const friend = person(state.sceneRefs?.[ref]);
+    if (!friend?.session) return;
+    choose(friend.id, false, true);
+    navigate('chat');
+  }
+  document.querySelector('.contacts .landscape').append(harborButton('home',signal,world,harborChat));
+  $('first').before(harborButton('welcome',signal,world,harborChat));
+  $('connect-places').before(harborButton('world',signal,world,harborChat));
+  for (const b of $('app').querySelectorAll('nav button[data-view]')) b.onclick = () => navigate(b.dataset.view);
   on('world-person', 'change', () => choose($('world-person').value));
   mobileChatQuery.addEventListener('change', () => { if (!signal.aborted && view === 'chat') renderChat(); }, {signal});
   for (const id of ['to-world','mobile-world']) {

@@ -8,6 +8,7 @@ import {perceptionCatalogVersion} from './engine/tool-catalog.mjs';
 import {modelReservation} from './engine/gate.mjs';
 import {waitForUpdate,confirmUpdate,checkHandover} from './engine/hot-update.mjs';
 import {checkMemoryStartup} from './engine/town-archive.mjs';
+import {createHarborHost} from './engine/harbor-host.mjs';
 import {openUniverse} from './engine/universe.mjs';
 import {openTown} from './engine/town.mjs';
 import {companionBilibili} from './engine/town-bilibili.mjs';
@@ -44,11 +45,15 @@ export async function service(host,{qqAccess,signal}={}) {
         if (!healthy) throw Error('HANDOVER_UNHEALTHY');
       } catch(error) {await api.close();throw error;}
     }
+    // WorkbenchMain 0.2.23 authorizes a project, not a resident. This port
+    // only owns explicitly created, bounded, unmetered, isolated game worlds.
+    const harbor=createHarborHost({signal});
+    const handle=req=>req.path?.startsWith('/harbor/')?harbor.handle(req):api.handle(req);
     let closing;
     async function close() {
-      try {retire?.();} finally {try {await api.close();} finally {release();}}
+      try {retire?.();} finally {try {await harbor.close();} finally {try {await api.close();} finally {release();}}}
     }
-    return {...api,close:()=>closing??=close()};
+    return {...api,handle,close:()=>closing??=close()};
   } catch(error) {release();throw error;}
 }
 
