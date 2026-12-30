@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-30",
+  "updatedAt": "2026-12-31",
   "canonicalPlan": "docs/design/设计哲学与架构原则.md",
   "entries": [
     {
@@ -163,7 +163,7 @@
       "path": "docs/stages/rebuild/开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "阶段顺序与移交：18 插件契约、官方选型与高清样板，19 官方像素插件，20 独立玩家入口及储备"
+      "purpose": "阶段顺序与移交，含 18 插件契约、19 工坊公开观察、20 海港独立玩家和后续正式验收"
     },
     {
       "path": "docs/stages/rebuild/旧版正式版EMA交互功能对照与新版验收清单.md",
@@ -193,7 +193,7 @@
       "path": "docs/stages/STATUS.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "正式版入口或归档操作，无独立产品原则"
+      "purpose": "项目状态、隔离验收、候选与正式发布记录"
     },
     {
       "path": "docs/stages/GOVERNANCE.md",
@@ -247,7 +247,7 @@
       "path": "README.md",
       "status": "reference",
       "owner": "ema_leader",
-      "purpose": "项目开发入口与协作规范"
+      "purpose": "项目开发入口、海港漫游的试玩与本机模型授权"
     },
     {
       "path": "docs/stages/coordination/EMA_CODEX_TEAM.md",
@@ -295,7 +295,7 @@
       "path": "docs/stages/rebuild/08-数据保护与切换.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "数据保护、受管切换、回退限制与历版上线记录，含 0.6.14 在线记忆迁移、0.6.17 切换、17-M7 只读核对、0.6.18 受管发布及 0.6.19 称呼热修"
+      "purpose": "数据保护、受管切换、回退限制与历版上线记录，含 0.6.19 称呼热修及 0.6.20 海港候选的隔离演练、文件摘要和现场核对"
     },
     {
       "path": "docs/stages/rebuild/08-A-架构差距清单与完善计划.md",
@@ -379,7 +379,7 @@
       "path": "docs/stages/rebuild/额外优化记录.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "跨阶段通用专项优化台账（EO-01 Prompt Prefix Caching 优化等）"
+      "purpose": "跨阶段通用专项优化台账与各阶段优化索引，含海港首屏、卸载与触屏"
     },
     {
       "path": "docs/stages/rebuild/13-动态世界生态与工坊体验开发计划.md",
@@ -523,25 +523,25 @@
       "path": "docs/stages/rebuild/19-官方像素世界可视化插件开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十九阶段 · 官方像素世界可视化插件：M1 集成与只读 Demo B、M2 扩至六处和移交条件"
+      "purpose": "第十九阶段 · 官方像素世界可视化插件的整合和移交条件，含海港工坊观察与画面复核"
     },
     {
       "path": "docs/stages/rebuild/19-官方像素世界可视化插件开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十九阶段 · 官方像素世界可视化插件：海港版工坊观察、同源图集与预设核对、官方核心复用、预算复验、同权授权、建筑显隐、视觉寻路与多包只读显示、卸载与文字回退"
+      "purpose": "第十九阶段 · 海港工坊的公开场景、PixiJS 实景与释放实测、预设同源图集、同权授权、多包只读显示和文字回退"
     },
     {
       "path": "docs/stages/rebuild/20-玩家具身化与生活玩法开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第二十阶段 · 可选居民身份、当面交谈、手作陈设、双向赠受与共建，R20-01～10"
+      "purpose": "第二十阶段 · R20-01～10 可选居民身份、交谈、手作、赠受与共建，以及单人海港的隔离交付边界"
     },
     {
       "path": "docs/stages/rebuild/20-玩家具身化与生活玩法开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第二十阶段 · 海港版工坊与本机直达、个人手册、六地点独立居民演练、双视口、听闻决策、触及与交接、Mod 外观、临时槽与首版八批复验"
+      "purpose": "第二十阶段 · 海港试玩路线、工坊与本机档、模型授权、独立居民的工具与听闻、赠受共建、手册、Mod 外观和验证记录"
     },
     {
       "path": "docs/stages/rebuild/待开发功能-Bilibili只读接口修复开发计划.md",
@@ -559,7 +559,7 @@
       "path": "docs/README.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "文档总索引：统一汇总设计文档（docs/design/）与阶段开发文档（docs/stages/）入口"
+      "purpose": "文档总索引，含设计文档、各阶段计划与指南、海港漫游入口和候选包记录"
     }
   ]
 }

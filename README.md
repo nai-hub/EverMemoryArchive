@@ -21,13 +21,38 @@
 
 ## 这是什么项目
 
-**《EMA ~ 异世界朋友收集》**（重建分支 `ema/next`）是一个以 Penguin 工作台插件（`plugin/workbenches/ema-friends/` + `src/*.mjs`）形式运行的多角色 AI 伴侣社交世界。
+**《EMA ~ 异世界朋友收集》**是一个以 Penguin 工作台插件（`plugin/workbenches/ema-friends/` + `src/*.mjs`）形式运行的多角色 AI 伴侣社交世界。
 
 与传统“一问一答工具型助手”不同，EMA 中的每位角色都是**独立生活在海边小镇里的居民**：拥有不可变的人格基线与动态成长认知、物理空间约束、昼夜与天气节律、独立日程和私密视角。你可以通过私聊、公开聊天室、朋友圈和外部渠道与她们交流，也可以作为“上帝观察者”扩建小镇环境，而角色永远基于自己的所见、所思与意愿自主行动。
 
 > 唯一产品与架构基准：[设计哲学与架构原则（L0）](docs/design/设计哲学与架构原则.md) · 开发前请阅读 [AGENTS.md](AGENTS.md) · 文档总览见 [文档总索引](docs/README.md)
 
 ---
+
+## 海港漫游 · 夏日篇
+
+在红瓦小屋门前和缪缪打个招呼，沿着石阶去潮池找小潮，再去灯塔下认识星渡。可以把拾来的两枚贝壳做成风铃，挂在自己窗边，或当面问一位朋友愿不愿意收下。开启 AI 自主生活后，朋友听见你的话，可以回答，也可以离开。按 `J` 能翻到你们初见那天的明信片。
+
+**现在试玩。** 在有本地 Penguin SDK 的 Linux 开发机上使用 Node.js 24 及以上、pnpm 12。仓库已构建过本版时，直接运行 `pnpm play:harbor`。首次从源码开始时先准备依赖并构建。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build:friends
+pnpm play:harbor
+```
+
+打开终端显示的本机地址，点「入住试玩」。点地面或用方向键 / WASD 移动，Shift 跑步，触屏用左下摇杆。点人物或按 T 说话，E 互动，B 背包，M 地图，J 朋友手册，Esc 返回，F 全屏。**试玩不调用模型**，朋友不会自动回复。暂时离场可以回来，结束试玩或刷新会失去这段临时进度。
+
+| 想做什么 | 在项目目录中运行 |
+| --- | --- |
+| 保留本机离线档 | `pnpm play:harbor -- --save` |
+| 查看自己在 Penguin 项目中可用的模型 ID | `pnpm harbor:access -- --list` |
+| 开启独立 AI 档，把最后一项换成选中的 ID | `pnpm play:harbor -- --model 模型ID` |
+| 撤销本机海港许可 | `pnpm harbor:access -- --revoke` |
+
+持久档在标题页点「本机存档」，于两分钟内输入终端显示的一次码。新码会撤销此前许可。离线档和 AI 档各自保存，均与已有工坊世界分开。AI 档入场后还需在朋友手册里选「开启 AI 自主生活」，确认模型和本轮费用。会将角色各自的见闻、记忆和听到的对话发给所选模型。每轮最多 3 分钟、12 次请求、0.10 美元，同档每个 UTC 日最多 36 次、0.30 美元。已发出的请求仍可能计费。
+
+**Penguin 0.6.20 候选**在原工坊提供「海港漫游」。进入已有世界可选「看望朋友」查看获准的公开场景。玩家操作限独立海港。详见[路线和 AI 启动说明](docs/stages/rebuild/20-玩家具身化与生活玩法开发指南.md#harbor-result)及[候选包与验证边界](docs/stages/rebuild/08-数据保护与切换.md#harbor-result)。
 
 ## 主要特点
 
@@ -82,6 +107,7 @@ pnpm test
 # 伴侣工坊打包与双视口（1366px / 390px）浏览器回归
 pnpm build:friends
 pnpm test:town:browser
+pnpm test:harbor:browser
 
 # Penguin 隔离探针与 SDK 门禁（需本地 Penguin SDK，不连接生产服务）
 pnpm probe:host
