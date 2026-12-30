@@ -1,5 +1,6 @@
 // A drawing surface only. No world reader, account, writable command, text or
 // storage. The caller supplies individual visible poses in stage coordinates.
+import {summerAir,responseArt} from './town-breeze.js';
 import {Container, Sprite, Texture, ImageSource, WebGLRenderer, Rectangle} from './town-pixi.js';
 
 const W=1360,H=765,TAU=2*Math.PI;
@@ -52,7 +53,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
   const renderer=new WebGLRenderer();
   const stage=new Container(),textures=new Map(),loading=new Map();
   let dead=false,frameId,prev=0,sprites=0,now=0,origin=0,elapsed=0,wind=0;
-  let scene,shown,viewport,frameTime=0,zoom=1,pan=null,focus=null,advance=0,lastPlayer;
+  let effect,scene,shown,viewport,frameTime=0,zoom=1,lens=1,pan=null,focus=null,advance=0,lastPlayer;
   const motion=matchMedia('(prefers-reduced-motion: reduce)');
   const ctrl=new AbortController();
   const stopped=()=>dead||signal.aborted;
@@ -187,7 +188,9 @@ export async function makePier(canvas,{signal,fail,painted}) {
     const rect=canvas.parentElement.getBoundingClientRect();
     const w=rect.width,h=rect.height;
     if(!w||!h)return;
-    const scale=Math.max(w/W,h/H)*(scene.cover?1:zoom);
+    const wish=scene.cover?1:zoom;
+    lens=motion.matches||shown!==name||Math.abs(wish-lens)<.001?wish:lens+(wish-lens)*(1-Math.exp(-delta*.013));
+    const scale=Math.max(w/W,h/H)*lens;
     const dpr=Math.min(devicePixelRatio||1,2,2580/w,1900/h);
     const width=Math.round(w*dpr),height=Math.round(h*dpr);
     if(canvas.width!==width||canvas.height!==height)renderer.resize(width,height);
@@ -249,6 +252,12 @@ export async function makePier(canvas,{signal,fail,painted}) {
         }
       }
     }
+    if(!scene.dark&&scene.weather!=='rain'&&scene.phase!=='night')summerAir(prop,t,name);
+    if(effect&&player){
+      const f=(stamp-effect.at)/1080;
+      if(f>=1||player.moving||scene.paused)effect=null;
+      else if(f>=0)responseArt(prop,effect,f,player,sizes[name]);
+    }
     if(scene.phase==='dusk')prop(58,680,382.5,W,H,.19);
     if(scene.phase==='night'&&name!=='room')prop(57,680,382.5,W,H,.48);
     if(scene.weather==='rain'||scene.weather==='cloudy')prop(59,680,382.5,W,H,.24);
@@ -292,7 +301,7 @@ export async function makePier(canvas,{signal,fail,painted}) {
   return {
     async set(next){
       if(stopped())return;
-      if(shown!==next.plate){canvas.hidden=true;pan=null;focus=null;shown=null;viewport=null;lastPlayer=null;}
+      if(shown!==next.plate){canvas.hidden=true;pan=null;effect=null;focus=null;shown=null;viewport=null;lastPlayer=null;}
       scene=next;origin=performance.now()+advance;
       await load(next.plate);
       if(stopped()||next!==scene)return;
@@ -304,7 +313,8 @@ export async function makePier(canvas,{signal,fail,painted}) {
         }
       }
     },
-    clear(){scene=undefined;shown=null;lastPlayer=null;viewport=null;canvas.hidden=true;pan=null;focus=null;},
+    feedback({kind,icon}){if(!motion.matches&&scene?.resident)effect={kind,icon,at:performance.now()+advance};},
+    clear(){scene=undefined;effect=null;shown=null;lastPlayer=null;viewport=null;canvas.hidden=true;pan=null;focus=null;},
     point(x,y){
       if(!viewport)return;
       return {x:Math.round((x-viewport.x)/viewport.scale),y:Math.round((y-viewport.y)/viewport.scale)};

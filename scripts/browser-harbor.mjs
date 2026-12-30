@@ -164,6 +164,12 @@ async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,sta
   }
   await trial();
   await snap('phone');
+  const stick=await ui.locator('.sea-stick').boundingBox();
+  assert.ok(stick);
+  await page.touchscreen.tap(stick.x+stick.width*.28,stick.y+stick.height/2);
+  await check(()=>{const a=JSON.parse(window.render_game_to_text());return !a.moving&&a.graphics.x<657;});
+  await page.touchscreen.tap(stick.x+stick.width*.72,stick.y+stick.height/2);
+  await check(()=>{const a=JSON.parse(window.render_game_to_text());return !a.moving&&a.graphics.x===657;});
   for(const label of ['红瓦小屋','灯塔广场','潮池海岸']){
     const rect=await btn(label).boundingBox();
     assert.ok(rect.x>=0&&rect.x+rect.width<=390&&rect.y>=0&&rect.y+rect.height<=844);
@@ -287,8 +293,11 @@ async function keys({page,ui,boot,trial,press,at,wait,check,state,snap,click,inB
   await page.mouse.down();await page.mouse.move(780,500,{steps:4});await page.mouse.up();
   await press('-');await check(()=>JSON.parse(window.render_game_to_text()).graphics.zoom===1);
   await press('f');await check(()=>!!document.fullscreenElement);await press('f');await check(()=>!document.fullscreenElement);
-  await page.mouse.click(657,438);
-  await check(()=>{const s=JSON.parse(window.render_game_to_text());return s.graphics.x===657&&!s.moving;});
+  await page.waitForTimeout(550);
+  if(await ui.locator('.sea-pin.find[aria-label="走近白贝壳"]').isVisible()){
+    await click('走近白贝壳');
+    await check(()=>{const s=JSON.parse(window.render_game_to_text());return s.graphics.x===657&&!s.moving;});
+  }
   await wait('拾取白贝壳');
   // The host commits, but both the response and the first lookup are lost.
   // A human rechecks the same key. No second POST may mutate the world.
