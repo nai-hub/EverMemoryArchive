@@ -1,6 +1,6 @@
 // Harbor workbench shell. All world operations stay here. The art module never
 // sees sessions, model configuration, conversations, commands or receipts.
-import {thumbstick} from './town-breeze.js';
+import {thumbstick,labelPoint} from './town-breeze.js';
 import {title,names,locations,landmarks,site,tile,doing,sky,playing,seen,validate,beachcombing,portrait} from './town-tales.js';
 
 const node=(tag,cls,text)=>{
@@ -132,34 +132,32 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
   }
   function position(v){
     frame=v;
-    const occupied=[];
+    if(!labelsDrawn.length)return;
+    const {width:w,height:h,scale}=v;
+    const reserved=[lamp,where,tools,stick,bottom].map(e=>e.getBoundingClientRect()).filter(r=>r.height&&r.width);
+    const poses=[];
+    const room=look?.draw?.plate??locations[player?.area];
+    const height=({quay:143,hill:108,tide:122,room:187,day:187})[room]??168;
+    const people=player&&!player.transit?[player.walk,...player.listeners]:look?.draw?.actors??[];
+    for(const a of people){
+      const x=v.x+a.x*scale,y=v.y+a.y*scale,size=height*scale;
+      poses.push({left:x-size*.17,right:x+size*.17,top:y-size*.87,bottom:y-size*.28});
+    }
+    for(const {x,y,kind} of labelsDrawn)if(kind==='find'){
+      const px=v.x+x*scale,py=v.y+y*scale;
+      reserved.push({left:px-21,right:px+21,top:py-20,bottom:py+20});
+    }
     for(const {x,y,el,kind} of labelsDrawn){
-      const cx=v.x+x*v.scale,cy=v.y+y*v.scale;
-      const clamp=(n,a,b)=>Math.max(a,Math.min(n,b));
-      const w=v.width,h=v.height;
-      const pin=kind==='exit',tiny=w<540;
+      const cx=v.x+x*scale,cy=v.y+y*scale,pin=kind==='exit';
       el.hidden=textMode()||(!pin&&(cx<1||cx>w-1||cy<1||cy>h-1));
       if(!el.hidden){
-        const side=(el._half??=el.offsetWidth/2)+7;
-        const dx=Math.round(clamp(cx,side,w-side));
-        let dy=Math.round(cy);
-        if(kind!=='find'){
-          const top=dx<side+(tiny?137:185)?(tiny?126:167):dx>w-side-284?(w<370?134:90):26;
-          const foot=Math.abs(dx-w/2)<side+120?h-103:h-32;
-          dy=clamp(dy,top,foot);
-          const blocked=py=>occupied.some(p=>Math.abs(p.x-dx)<p.side+side&&Math.abs(p.y-py)<34);
-          for(let n=1;blocked(dy)&&n<=6;n++){
-            const best=dy+34*n,other=dy-34*n;
-            if(best<=foot&&!blocked(best))dy=best;
-            else if(other>=top&&!blocked(other))dy=other;
-          }
-          occupied.push({x:dx,y:dy,side});
-          if(pin){
-            const edge=cx<side||cx>w-side||cy<top||cy>foot;
-            el.classList.toggle('edge',edge);
-            const r=(edge?Math.atan2(cy-dy,cx-dx):Math.atan2(cy-h/2,cx-w/2))*180/Math.PI+45;
-            if(Math.abs(r-(el._r??999))>=1){el.style.setProperty('--dir',r+'deg');el._r=r;}
-          }
+        const side=(el._half??=el.offsetWidth/2)+6;
+        const {x:dx,y:dy}=kind==='find'?{x:Math.round(cx),y:Math.round(cy)}:labelPoint(cx,cy,side,v,reserved,poses);
+        if(pin){
+          const edge=Math.hypot(cx-dx,cy-dy)>22;
+          el.classList.toggle('edge',edge);
+          const r=(edge?Math.atan2(cy-dy,cx-dx):Math.atan2(cy-h/2,cx-w/2))*180/Math.PI+45;
+          if(Math.abs(r-(el._r??999))>=1){el.style.setProperty('--dir',r+'deg');el._r=r;}
         }
         if(el._x!==dx||el._y!==dy){
           el.style.transform='translate('+dx+'px,'+dy+'px) translate(-50%,-50%)';
@@ -462,7 +460,17 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
     ++gen;clear();busy=false;
     loading('上次操作的结果还未确认。');
     const retry=action('查询原单',()=>void sync(),'sea-primary');
-    blind.replaceChildren(node('p','','上次操作的结果还未确认。'),retry,action('离开海港',()=>close()));
+    const leaveUnknown=action('离开海港',()=>{
+      if(busy)return;
+      if(slot!=='memory')return void close();
+      activePage='receiptExit';
+      const stay=action('继续查询',uncertain,'sea-primary');
+      blind.replaceChildren(node('p','sea-fee-notice','上次操作的结果还没确认。结束试玩会清空临时背包、位置和记录。'),
+        stay,action(endTrial,()=>close()));
+      stay.focus();
+    });
+    blind.replaceChildren(node('p','','上次操作的结果还未确认。'),retry,leaveUnknown);
+    retry.focus();
   }
   async function act(ref,extra={},joining=false){
     if(!ref||busy||receiptPending||(!joining&&!available()))return false;
@@ -731,6 +739,12 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
     close();
   }
   function back(){
+    // Escape must never discard a pending operation, its save, or the chance
+    // to check a stop receipt. The recovery view has explicit choices.
+    if(mode==='play'&&!player){
+      if(activePage==='receiptExit'&&!busy)uncertain();
+      return;
+    }
     if(activePage==='text')return leave();
     if(activePage==='memory')return page('people');
     if(activePage)hideSheet();else leave();

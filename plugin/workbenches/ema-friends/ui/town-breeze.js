@@ -64,6 +64,34 @@ export function responseArt(prop,{kind,icon},t,player,size){
   signals(prop,x,py,t,47);
 }
 
+// Pick the nearest available label position. The original coordinates stay
+// on the sprite for picking and navigation. Controls take priority over art.
+export function labelPoint(cx,cy,side,{width,height},reserved,poses){
+  const x=Math.round(Math.max(side,Math.min(width-side,cx)));
+  const y=Math.round(Math.max(24,Math.min(height-26,cy)));
+  const overlaps=(r,a,b)=>a+side>r.left&&a-side<r.right&&b+19>r.top&&b-19<r.bottom;
+  let best={x,y},score=Infinity;
+  function column(a){
+    const rows=[y,24,height-26];
+    for(const r of [...reserved,...poses]){
+      if(r.left<a+side&&r.right>a-side)rows.push(Math.floor(r.top)-19,Math.ceil(r.bottom)+19);
+    }
+    for(const b of rows){
+      if(b<24||b>height-26||reserved.some(r=>overlaps(r,a,b)))continue;
+      const cost=(a-x)**2*1.35+(b-y)**2+(poses.some(r=>overlaps(r,a,b))?60000:0);
+      if(cost<score){best={x:a,y:b};score=cost;}
+    }
+  }
+  column(x);
+  if(score>54*54){
+    for(const a of [side,width-side,width/2,x-side*1.5,x+side*1.5]){
+      if(a>=side&&a<=width-side)column(Math.round(a));
+    }
+  }
+  reserved.push({left:best.x-side,right:best.x+side,top:best.y-17,bottom:best.y+17});
+  return best;
+}
+
 export function thumbstick(el,knob,on,change){
   let id=null;
   function move(e){

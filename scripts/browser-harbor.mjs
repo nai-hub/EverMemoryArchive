@@ -1,5 +1,6 @@
 // S-DET: packaged workbench with real EMA stores, native receipts and PixiJS.
-// Only the transport in the opt-in AI case is synthetic. Use no account data.
+// The transport in the opt-in AI cases and explicit fault fixtures are synthetic.
+// Use no account data.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {existsSync, mkdirSync, mkdtempDisposableSync, mkdtempSync, writeFileSync} from 'node:fs';
@@ -29,7 +30,9 @@ console.log(sourcePreview?'Source':'Packaged','harbor',out);
 const desktop={width:1360,height:765},mobile={width:390,height:844};
 const title='#harbor';
 async function run(name,scenario,options={},viewport=desktop){
-  const app=await preview({town:true,multiworld:true,...options});
+  const direct=name==='standalone';
+  const app=direct?await (await import('./play-harbor.mjs')).playHarbor():
+    await preview({town:true,multiworld:true,...options});
   const page=await browser.newPage({viewport,locale:'zh-CN',hasTouch:viewport.width<500,serviceWorkers:'block'});
   const errors=[],writes=[];
   page.setDefaultTimeout(8500);
@@ -58,7 +61,7 @@ async function run(name,scenario,options={},viewport=desktop){
     await page.screenshot({path:join(out,id+'.png')});
   };
   const boot=async()=>{
-    await page.goto(app.origin+'/ui/town.html'+title);
+    await page.goto(app.origin+(direct?'/':'/ui/town.html'+title));
     await wait('入住试玩');
     await check(()=>JSON.parse(window.render_game_to_text()).graphics?.plate==='lane');
     assert.equal((await state()).graphics.render,'PixiJS WebGL');
@@ -202,6 +205,36 @@ async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,sta
   await at('海景露台');await inBag(['白贝壳']);
 }
 
+async function coastTouch({page,ui,boot,trial,snap,sheet,at,inBag,btn}){
+  await boot();await trial();
+  const clear=async()=>{
+    const hits=await ui.locator('.sea-pin:not([hidden])').evaluateAll(els=>els.flatMap(el=>{
+      const r=el.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width*.5,r.y+r.height*.5);
+      return el.contains(hit)?[]:[el.ariaLabel+' under '+hit?.className];
+    }));
+    assert.deepEqual(hits,[]);
+  };
+  const walk=async(label,shot)=>{
+    await btn(label).tap();await at(label);
+    await page.waitForTimeout(490);await clear();
+    if(shot)await snap(shot);
+  };
+  await btn('拾取白贝壳').first().tap();await inBag(['白贝壳']);
+  await walk('潮池海岸','touch-pool');
+  await page.setViewportSize({width:680,height:380});await page.waitForTimeout(350);
+  await clear();await snap('touch-pool-before');
+  await page.setViewportSize(mobile);await page.waitForTimeout(350);
+  await btn('拾取粉贝壳').first().tap();await inBag(['白贝壳','粉贝壳']);
+  await clear();await walk('灯塔广场','touch-square');await walk('风铃工坊','touch-workshop');
+  await btn('手作台').first().tap();await sheet('life');await btn(/^制作贝壳风铃/).tap();
+  await inBag(['贝壳风铃']);await btn('收起').tap();await sheet(null);
+  await walk('灯塔广场');await walk('篱笆菜园','touch-garden');await walk('灯塔广场');
+  for(const [width,height] of [[320,568],[640,320]]){
+    await page.setViewportSize({width,height});await page.waitForTimeout(360);await clear();
+    await walk('潮池海岸','touch-pool-'+width);await walk('灯塔广场','touch-square-'+width);
+  }
+  await walk('海景露台');await walk('红瓦小屋');await walk('海景露台');
+}
 async function paired({page,ui,btn,boot,at,click,press,close,check,wait,snap,inBag,writes}){
   const redeem=async()=>{
     const {code}=await issueHarborAccess(previewAccess);
@@ -224,7 +257,36 @@ async function paired({page,ui,btn,boot,at,click,press,close,check,wait,snap,inB
   assert.ok(!writes.some(s=>s.includes('/ai/')));
 }
 
-async function modelRun(){
+async function standalone({page,ui,boot,press,snap,wait,click,at,trial,inBag,state,writes,close}){
+  await boot();await snap('direct-cover');
+  assert.equal(await ui.locator('.sea-quit').count(),0);
+  await click('本机存档');
+  await ui.locator('summary').click();
+  assert.ok((await ui.innerText()).includes('pnpm play:harbor -- --model'));
+  await snap('direct-access');await close();
+  assert.deepEqual(writes,[]);
+  await trial();await snap('direct-terrace');
+  await press('e');await inBag(['白贝壳']);
+  await press('Escape');await click('结束试玩，返回标题');
+  await wait('入住试玩');
+  const open=async()=>{
+    const {code}=await issueHarborAccess(previewAccess);
+    await click('本机存档');await ui.getByLabel('本机一次码').fill(code);
+    await click('打开存档');await at('海景露台');assert.ok(!page.url().includes(code));
+  };
+  await open();await inBag([]);
+  await press('e');await inBag(['白贝壳']);
+  await press('Escape');await click('关闭存档，返回标题');await wait('入住试玩');
+  await open();await inBag(['白贝壳']);
+  await page.setViewportSize(mobile);await press('j');await snap('direct-book');
+  await click('了解 AI 生活');await snap('direct-ai');await close();
+  assert.equal((await state()).modelActive,false);
+  assert.ok(writes.every(p=>p.startsWith('/api/harbor/')&&!p.includes('/ai/')));
+  revokeHarborAccess(previewAccess);
+  await wait('本机存档');
+}
+
+async function modelRun(autonomous=false){
   const requests=[];
   const model={id:'demo/harbor',provider:'demo',modelId:'harbor',thinking:['low'],contextWindow:131072,inputPrice:142857,outputPrice:285714};
   const file=sdk.projectConfigPath(previewAccess.root,previewAccess.projectId);
@@ -237,11 +299,41 @@ async function modelRun(){
       assert.ok(req.permit(Buffer.byteLength(req.wire)));
       const input=JSON.parse(req.wire);
       requests.push(input);
-      const event=requests.length===1?tool('say',{text:answer,targetRef:data(input).scene.residents[0].targetRef}):sdk.assistantText('');
+      let event=sdk.assistantText('');
+      if(autonomous){
+        if(requests.length===1)event=tool('move',{
+          destinationRef:data(input).scene.destinations.find(d=>d.name==='灯塔广场').destinationRef
+        });
+        if(requests.length===2)event=tool('rest',{duration:60});
+      }else if(requests.length===1)event=tool('say',{text:answer,targetRef:data(input).scene.residents[0].targetRef});
       return {inputUnits:1000,outputUnits:100,value:[event]};
     }
   };
   const {code}=await issueHarborAccess({...previewAccess,...harborFixture,sdk},model.id);
+  if(autonomous)return run('autonomy',async({ui,boot,at,click,press,close,snap,check,state,writes,route,speak})=>{
+    await boot();await click('本机存档');
+    await ui.getByLabel('本机一次码').fill(code);await click('打开存档');await at('海景露台');
+    assert.deepEqual((await state()).people,['缪缪']);
+    await press('j');await click('开启 AI 自主生活');await click('同意本次费用并开启');
+    await check(()=>JSON.parse(window.render_game_to_text()).modelActive===true);
+    const n=writes.filter(p=>p.endsWith('/act')).length;
+    await check(()=>JSON.parse(window.render_game_to_text()).people?.length===0,null,26000);
+    assert.equal(writes.filter(p=>p.endsWith('/act')).length,n); // No player input sparked the turn.
+    assert.equal(requests.length,2);
+    assert.equal(result(requests[1]).status,'committed');assert.equal(result(requests[1]).to,'灯塔广场');
+    assert.equal(await ui.locator('button.sea-pin.friend').count(),0);
+    await snap('after-native-move');
+    await press('j');await click('管理 AI 生活');await click('停止 AI 生活');
+    await check(()=>JSON.parse(window.render_game_to_text()).modelActive===false);
+    await route('灯塔广场');
+    assert.deepEqual((await state()).people.sort(),['缪缪','星渡'].sort());
+    await press('j');await ui.getByText('休息',{exact:true}).waitFor();await snap('after-native-rest');await close();
+    await speak('这里看得见灯塔。','缪缪');await close();
+    await press('j');await click('翻看与缪缪的相遇');
+    await ui.getByText('灯塔广场 · 初识',{exact:true}).waitFor();await snap('square-keepsake');
+    assert.equal(requests.length,2);
+    console.log('Two synthetic decisions, real native move receipt and rest seen from a second location');
+  },{harborFixture});
   await run('consent',async({page,ui,boot,at,click,press,close,speak,snap,check,state,writes,wait})=>{
     await boot();await click('本机存档');
     await ui.getByLabel('本机一次码').fill(code);await click('打开存档');await at('海景露台');
@@ -351,7 +443,12 @@ async function keys({page,ui,boot,trial,press,at,wait,check,state,snap,click,inB
     assert.equal(r.request().postDataJSON().requestId,id);
     const answer=await r.fetch();await r.fulfill({response:answer,json:{...await answer.json(),receipt:null}});
   },{times:1});
-  await press('e');await wait('查询原单');await click('查询原单');await at('海景露台');await inBag(['白贝壳']);
+  await press('e');await wait('查询原单');await snap('lookup');
+  await press('Escape');await wait('查询原单');
+  await click('离开海港');await wait('继续查询');await snap('confirm-recovery');
+  await press('Escape');await wait('查询原单');
+  assert.equal(writes.filter(p=>p.endsWith('/close')).length,0);
+  await click('查询原单');await at('海景露台');await inBag(['白贝壳']);
   assert.equal(writes.filter(p=>p.endsWith('/act')).length,n+1);
   await snap('recovered');
 }
@@ -429,14 +526,17 @@ async function reordered({page,boot,trial,route,press,click,ui,at,inBag,close,sh
   await inBag(['白贝壳','粉贝壳'].filter(label=>label!==selected));
   await close();await at('潮池海岸');await click('拾取'+selected);await inBag(['粉贝壳','白贝壳']);
 }
-const scenarios={summer,phone,paired,keys,observation,fallback,reordered,hearing,model:modelRun};
+const scenarios={summer,phone,coastTouch,paired,keys,observation,fallback,reordered,hearing,model:modelRun,autonomy:modelRun,
+  ...(!sourcePreview&&{standalone})};
 try{
   for(const name of process.argv.length>2?process.argv.slice(2):Object.keys(scenarios)){
-    if(name==='model')await modelRun();
+    assert.ok(Object.hasOwn(scenarios,name),'Unknown scenario for this build');
+    previewAccess.root=process.env.PENGUIN_HOME=join(temp.path,'project-'+name);
+    if(name==='model'||name==='autonomy')await modelRun(name==='autonomy');
     else {
       // Daylight in the isolated seaside preset, independent of the test host's time zone.
       const options=name==='observation'?{worldClock:()=>new Date(2026,5,1,11,30).getTime()}:{};
-      await run(name,scenarios[name],options,name==='phone'?mobile:desktop);
+      await run(name,scenarios[name],options,['phone','coastTouch'].includes(name)?mobile:desktop);
     }
   }
 }finally{
