@@ -14,6 +14,7 @@ const lib=join(folder,sourcePreview?'lib':'lib-v0620');
 const engine=sourcePreview?join(repo,'src'):join(lib,'engine');
 import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
+const {createHarborAccess}=await import(join(engine,'harbor-access.mjs'));
 const {createHarborHost}=await import(join(engine,'harbor-host.mjs'));
 const {openTown}=await import(join(engine,'town.mjs'));
 const {characterCards}=await import(join(lib,'cards.mjs'));
@@ -55,7 +56,11 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
   const api=multiworld ? await (await import(join(engine,'universe.mjs'))).openUniverse({folder:dir,projectId:'preview',options,draftRoute})
     : (town?openTown:openSolo)(options);
   const mime={'town-glyphs.png':'image/png','town-scene.png':'image/png','town-overworld.webp':'image/webp','town.js':'text/javascript','town.html':'text/html','town.css':'text/css','town-sea.svg':'image/svg+xml','town-garden.svg':'image/svg+xml','index.html':'text/html','app.js':'text/javascript','style.css':'text/css','avatar.png':'image/png','window.svg':'image/svg+xml','icon.svg':'image/svg+xml','icon.webp':'image/webp'};
-  const harbor=town && createHarborHost(harborOptions);
+  // No credentials or live SDK route in the preview. Integration tests may
+  // pass a synthetic provider explicitly, never through a browser parameter.
+  const harbor=town && (harborOptions?createHarborHost(harborOptions):createHarborAccess({
+    root:process.env.PENGUIN_HOME??join(homedir(),'.penguin/data'),projectId:'default_project'
+  }));
   const generated=new Map();
   if(town){
     for(const path of harborAssets){

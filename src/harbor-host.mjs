@@ -30,6 +30,14 @@ function headersAdmitted(headers, query) {
   return !Object.keys(headers).some(k => /^x-ema-/i.test(k) && !['x-ema-harbor', 'x-ema-session'].includes(k));
 }
 
+// The local pairing port strips the one-use code before forwarding a start.
+// Apply the same request boundary before it may touch any private file.
+const jsonPost = headers => /^application\/json(?:\s*;|$)/i.test(headers['content-type']);
+export function isHarborPairRequest({ path, method, headers = {}, query = {}, body } = {}) {
+  return path === '/harbor/start' && method === 'POST' && headersAdmitted(headers, query) &&
+    headers['x-ema-session'] === undefined && jsonPost(headers) && exact(body, 'code');
+}
+
 // Pass trusted only for a single user whose identity the enclosing service
 // independently rechecks. A project-wide role or a browser header cannot do so.
 // The optional life adapter is the only path to a metered provider.
@@ -135,7 +143,7 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
     if (!authorized()) throw Error('FORBIDDEN');
     const time = now();
     const life = s.lab.life;
-    const status = life && modelAllowed() ? { ...life.status(), available: true } :
+    const status = life && modelAllowed() ? { ...life.status(), available: true, modelId: provider.model.id } :
       { available: false, active: false, reason: 'unavailable' };
     if (life && (!view.present || !status.available)) life.stop();
     if (view.present && status.available && !status.active) {
@@ -157,7 +165,7 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
       if (!headersAdmitted(headers, query)) return fail(403, 'FORBIDDEN');
       const op = typeof path === 'string' && path.startsWith('/harbor/') && path.slice(8);
       if (!methods.has(op) || method !== methods.get(op)) return fail(404, 'NOT_FOUND');
-      if (method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(headers['content-type'])) return fail(403, 'FORBIDDEN');
+      if (method === 'POST' && !jsonPost(headers)) return fail(403, 'FORBIDDEN');
       if (method === 'GET' ? body != null : !plain(body)) return fail(400, 'INVALID_ARGUMENT');
       if (fault) return fail(503, 'NEEDS_ATTENTION');
       const key = headers['x-ema-session'];

@@ -6,5 +6,5 @@ export const harborAssets=Object.freeze([
 ]);
 export const harborEngines=Object.freeze([
   'town-scene','player','player-world','player-social','player-coast','player-exchange','coast-path',
-  'harbor-path','harbor-host','harbor-world','harbor-life','harbor-slot'
+  'harbor-path','harbor-access','harbor-host','harbor-world','harbor-life','harbor-slot'
 ]);
