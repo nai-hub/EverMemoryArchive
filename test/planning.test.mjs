@@ -342,3 +342,32 @@ test('G04 I08 schedule consumer rebuilds from authority without personal text or
   assert.equal(f.query('SELECT count(*) n FROM world_effects').n,0);
   assert.equal(f.query('SELECT count(*) n FROM experiences').n,2);
 });
+
+for (const decision of ['none','cancel','proceed']) test(`R17-22 D · V-W10 习惯不是散步授权：${decision}`,t=>{
+  const f=fixture(t),topic='饭后散步';
+  const evidence=[['河边',true,[]],['公园',true,[]],['催促',false,['pressure']],['不适',true,['fatigue']]];
+  f.tx(()=>evidence.forEach(([context,voluntary,constraints],i)=>{
+    const cancelled=i===3;
+    f.memory.ingest({personaId:'a',permissionVersion:1,eventId:`walk-${i}`,commitRef:`end-${i}`,source:'activity.ended',occurredAt:i,
+      description:{status:cancelled?'cancelled':'completed',action:'move',...(cancelled && {reasonCode:'REQUESTED'}),
+        choice:{topic,context,voluntary,constraints,alternatives:2}}});
+  }));
+  f.tick(5);
+  const [habit]=f.memory.habits(f.c);
+  assert.equal(habit.automatic,false);
+  assert.deepEqual(habit.evidence.support.map(e=>e.context).sort(),['公园','河边']);
+  assert.deepEqual(habit.evidence.boundary.map(e=>e.context).sort(),['不适','催促']);
+  assert.deepEqual(f.plans.due(),[]);
+  if (decision!=='none') assert.equal(f.add(40,100).status,'scheduled');
+  if (decision==='cancel') {
+    const {items,planRef}=f.view();
+    assert.equal(f.act('changePlan',{operation:'cancel',planRef,itemRef:items[0].itemRef}).status,'cancelled');
+  }
+  f.tick(40);
+  const due=f.plans.due();
+  assert.equal(due.length,Number(decision==='proceed'));
+  for (const item of due) assert.equal(f.world.executePlan(f.plans.acquire(item)),'completed');
+  assert.equal(f.query('SELECT count(*) n FROM world_effects').n,Number(decision==='proceed'));
+  assert.equal(f.query('SELECT place FROM world_actors').place,decision==='proceed'?'g':'r');
+  assert.equal(f.query('SELECT count(*) n FROM cognition_history').n,4);
+});

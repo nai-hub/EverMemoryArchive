@@ -606,17 +606,17 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     }
     if (name === 'say') {
       const meta = placeMeta(s.actor.place);
-      if (meta.acoustic === 'silent') return null;
+      if (meta.acoustic === 'silent') return {rejected:'NOT_AVAILABLE',reasonHint:'这里无法传声。'};
       let target = null;
       if (args.targetRef !== undefined) {
         target = (s.actors ?? visibleActors(c, s)).find(a => a.actorRef === args.targetRef) ?? null;
-        if (!target) return null;
+        if (!target) return {rejected:'NOT_AVAILABLE',reasonHint:'当前现场无法向这个对象传话。'};
       }
       return { kind: 'say', target, meta };
     }
     if (name === 'invite') {
       const peer = (s.actors ?? visibleActors(c, s)).find(a => a.actorRef === args.targetRef);
-      if (!peer) return null;
+      if (!peer) return {rejected:'NOT_AVAILABLE',reasonHint:'当前现场无法向这个对象发出邀请。'};
       const goal = resolveGoal(c, s, args.goalRef);
       if (!goal) return null;
       if (args.invitationRef !== undefined) {
@@ -746,7 +746,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
   function apply(c, call, target, receiptId, s) {
     writing();
     if (target?.rejected) {
-      return { visible: { status: 'rejected', reasonCode: target.rejected }, eventIds: [], evidenceIds: [] };
+      return { visible: { status: 'rejected', reasonCode: target.rejected, ...(target.reasonHint && {reasonHint:target.reasonHint}) }, eventIds: [], evidenceIds: [] };
     }
     const { name, args } = call;
     if (name === 'listen') return applyListen(c, target, s);

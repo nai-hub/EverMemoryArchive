@@ -1460,7 +1460,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   // intention. Never upgrade the rest of the turn (or copy its sources).
   function choose(c,prior,operation,receiptId) {
     const {body}=prior;
-    if (!db.isTransaction || !c.lifeV3 || c.sessionId || isPublicContext(c) || prior.session ||
+    if (!db.isTransaction || !c.lifeV3 || prior.session ||
         !prior.independent || body.category!=='intention' || !['open','suspended'].includes(body.status) ||
         !['withdraw',body.status==='open'?'suspend':'resume'].includes(operation)) throw Error('STALE_VERSION');
     const status=operation==='withdraw'?'withdrawn':operation==='suspend'?'suspended':'open';
@@ -1475,22 +1475,21 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     const tick=clock(),ctx=personalContext(c);
     const status=!active?'withdrawn':active===2?'suspended':expiresAt!=null && expiresAt<=tick?'expired':'open';
     const prior=previousScope==='personal' && personal.list(ctx,'goal',{localGoal:intentId,limit:1})[0];
-    const stateOnly=prior?.independent && !prior.session && !c.sessionId && !isPublicContext(c) &&
+    const stateOnly=prior?.independent && !prior.session &&
       ['suspend','resume','withdraw'].includes(operation) && prior.body.text===text && prior.body.revision===revision-1;
-    const sources=stateOnly?[]:turnSources(db,c.turnId).filter(r=>r.category!=='goal' || r.sourceId!==intentId || r.origin!==worldInstanceId).map(sourceOf);
-    const independent=stateOnly || row.scope==='personal' && !c.sessionId && !isPublicContext(c) &&
-      portableSource(c.turnId,c.personaId,c.permissionVersion,c.triggerRef);
+    // Personal intent is the actor's own text. Only its state travels, never
+    // a local deadline, target or execution grant. Do not upgrade old scopes.
+    const personalChoice=row.scope==='personal' && c.lifeV3 && c.subjectKind==='persona' && c.subjectId===c.personaId && c.callId;
+    const independent=stateOnly || row.scope==='personal' && (previousScope!=='personal' || prior?.independent && !prior.session) &&
+      expiresAt==null && (personalChoice || !c.sessionId && !isPublicContext(c) && portableSource(c.turnId,c.personaId,c.permissionVersion,c.triggerRef));
     const body=stateOnly ? {...prior.body,status,revision,choice:{operation,receiptId}} :
       {category:'intention',text,revision,expiresAt,status,sourceEventId:row.sourceEventId,choice:{operation,receiptId}};
     const receipt=personal.put(ctx,{category:'goal',sourceId:intentId,tick,independent,owner:false,
-      session:c.sessionId ?? '',sources,body,...(stateOnly && {goalChoice:true,expectedRevision:prior.revision})});
+      session:independent || personalChoice?'':c.sessionId ?? '',body,...(stateOnly && {goalChoice:true,expectedRevision:prior.revision})});
     // create/revise also return the private text, even without viewPlan.
     if (c.callId && ['create','revise'].includes(operation)) {
       turnSources(db,c.turnId,[{...receipt,category:'goal',sourceId:intentId,origin:worldInstanceId}]);
     }
-    if (independent && !stateOnly) provisional(c,receipt,'goal');
-    if (stateOnly) db.prepare('UPDATE soul_turn_grants SET revision=? WHERE turnId=? AND memoryId=?')
-      .run(receipt.revision,c.turnId,receipt.memoryId);
   }
   if (personal) intentionWriters.set(db,{saveIntent,choose});
   if (!text(worldInstanceId) || ![tx,person,now].every(fn => typeof fn === 'function')) throw Error('INVALID_SCOPE');
@@ -4104,24 +4103,6 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     turnSources(db,c.turnId,selected);
   }
 
-  function provisional(c,{memoryId,revision},category) {
-    db.prepare(`INSERT OR REPLACE INTO soul_turn_grants VALUES(?,?,?,?)`).run(c.turnId,memoryId,revision,category);
-  }
-  function restrictTurn(c) {
-    if (!personal || portableTurn(db,c.turnId)) return;
-    // Narrow later descendants before their provisional source. This is
-    // an audience restriction, not a retraction of the original choice.
-    const grants=db.prepare('SELECT * FROM soul_turn_grants WHERE turnId=? ORDER BY rowid DESC').all(c.turnId);
-    for (const grant of grants) {
-      const ctx=personalContext(c);
-      const row=personal.list(ctx,grant.category,{ids:[grant.memoryId],limit:1}).find(r=>r.memoryId===grant.memoryId);
-      if (row?.revision===grant.revision && row.independent) {
-        personal.put(ctx,{...revisionOf(row),independent:false,body:row.body,tick:clock(),administrative:true,narrowOnly:true,ownerProof:!!row.owner});
-      }
-    }
-    if (grants.length) db.prepare('DELETE FROM soul_turn_grants WHERE turnId=?').run(c.turnId);
-  }
-
   function pendingNative(c,name,args) {
     if (!db.isTransaction || !id(c.turnId) || !id(c.callId) || !id(c.attemptId) || !c.leaseId || !hasTable('native_calls')) return false;
     return !!db.prepare(`SELECT 1 FROM native_calls n JOIN turns t USING(turnId)
@@ -4188,26 +4169,18 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
       if (checked.status==='rejected') return checked;
     }
     if (personal.compatible?.(ctx,[...targets])===false) return reject('CONFLICT');
-    const refs=turnSources(db,c.turnId);
-    const inputs=rememberInputs(ctx,refs);
-    // Never drop an unavailable input or treat it as merely self-only.
-    // Pure forgetting can still narrow rights without deriving new content.
-    if (commands.some(x=>x.record.body)) {
-      if (inputs.some(r=>!r)) return reject('STALE_VERSION');
-      if (commands.some(x=>!x.record.body && refs.some(r=>r.memoryId===x.record.memoryId))) return reject('CONFLICT');
-    }
-    const owner=inputs.every(ownerInput);
-    const sources=refs.filter(r=>!targets.has(r.memoryId)).map(sourceOf);
+    // Seeing an input constrains system projections, not the actor's choice.
+    // Missing or forgotten inputs grant neither audience. A revision inherits
+    // its actual parent's dependencies in the personal registry.
+    const inputs=rememberInputs(ctx,turnSources(db,c.turnId));
+    const owner=inputs.every(ownerInput),shared=inputs.every(r=>r?.public);
     const results=commands.map(({record,status,old})=>{
       const dedup=status==='deduplicated';
       const allowOwner=record.owner && (dedup || owner);
-      const {memoryId,revision}=personal.put(ctx,{...record,owner:allowOwner,
-        ownerProof:allowOwner && digest([c.turnId,c.callId,status,'owner-profile']),sources:dedup || !record.body ? [] : sources});
+      const {memoryId,revision}=personal.put(ctx,{...record,owner:allowOwner,public:record.public && (dedup || shared),
+        ownerProof:allowOwner && digest([c.turnId,c.callId,status,'owner-profile'])});
       if (!record.body) return {status,kind:old.kind};
-      if (dedup) {
-        db.prepare('UPDATE soul_turn_grants SET revision=? WHERE turnId=? AND memoryId=?').run(revision,c.turnId,memoryId);
-        turnSources(db,c.turnId,[old.record]);
-      } else if (record.independent) provisional(c,{memoryId,revision},'cognition');
+      if (dedup) turnSources(db,c.turnId,[old.record]);
       const {kind,subject,value,visibility,salience,evidenceCount,targetHint}=record.body;
       return {status,kind,subject,value,visibility,salience,evidenceCount,
         ...(targetHint && {targetHint}),cognitionRef:cognitionRefFor(c,digest([memoryId,revision]))};
@@ -4377,6 +4350,8 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     }
 
     const cleanSpeaker = text(speaker) ? speaker.trim() : '来信人';
+    // A local owner's address is a reader-specific label, not an alias subject.
+    const extractionSpeaker = sender === null ? 'owner' : cleanSpeaker;
     const source = selfSpoken === true ? 'speech.self' : 'message.received';
     const description = selfSpoken === true ? { text: cleanText } : { speaker: cleanSpeaker, text: cleanText };
     const ts = time(occurredAt) ? occurredAt : Math.floor(now() / 1000);
@@ -4434,14 +4409,21 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
     }
 
     return write(() => {
-      const old = db.prepare(`SELECT fingerprint FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND eventId=?`)
+      const old = db.prepare(`SELECT fingerprint, projection FROM cognition_history WHERE worldInstanceId=? AND personaId=? AND eventId=?`)
         .get(worldInstanceId, personaId, eventId) ??
-        db.prepare(`SELECT fingerprint FROM cognition_history WHERE worldInstanceId=? AND commitRef=?`)
+        db.prepare(`SELECT fingerprint, projection FROM cognition_history WHERE worldInstanceId=? AND commitRef=?`)
           .get(worldInstanceId, commitRef);
       if (old) {
-        if (old.fingerprint !== fingerprint) throw Error('CONFLICT');
+        if (old.fingerprint !== fingerprint) {
+          // Rereads keep the first address (including legacy 来信人). Only the
+          // display label may differ; recheck the entire original fingerprint.
+          if (sender !== null || selfSpoken || !time(seq)) throw Error('CONFLICT');
+          const original = JSON.parse(old.projection).description?.speaker;
+          if (!text(original) || old.fingerprint !== digest([...params, eventId, commitRef, source, ts,
+            { speaker: original, text: cleanText }])) throw Error('CONFLICT');
+        }
         const extracted = !shouldExtract ? [] : extractAndRecord({
-          personaId, speaker: cleanSpeaker, text: cleanText, selfSpoken: false,
+          personaId, speaker: extractionSpeaker, text: cleanText, selfSpoken: false,
           sourceEventId: eventId, sourceSessionId, at: now(),
         });
         return { status: 'deduplicated', eventId, session: historySessionKey, extracted };
@@ -4455,7 +4437,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
             .get(worldInstanceId, priorCommitRef);
         if (priorOld) {
           const extracted = !shouldExtract ? [] : extractAndRecord({
-            personaId, speaker: cleanSpeaker, text: cleanText, selfSpoken: false,
+            personaId, speaker: extractionSpeaker, text: cleanText, selfSpoken: false,
             sourceEventId: priorEventId, sourceSessionId, at: now(),
           });
           return { status: 'deduplicated', eventId: priorEventId, session: priorKey, extracted };
@@ -4472,7 +4454,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
           JSON.stringify(projection), null, null, null, null, null, null);
       indexHistoryEntry({ personaId, permissionVersion: pv, session: historySessionKey, version, eventId, source, occurredAt: ts, projection });
       const extracted = !shouldExtract ? [] : extractAndRecord({
-        personaId, speaker: cleanSpeaker, text: cleanText, selfSpoken: false,
+        personaId, speaker: extractionSpeaker, text: cleanText, selfSpoken: false,
         sourceEventId: eventId, sourceSessionId, at: learnedAt,
       });
       return { status: 'remembered', eventId, session: historySessionKey, version, extracted };
@@ -4914,12 +4896,9 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
         recallCount:(r.body.recallCount ?? 0)+1,lastRecalledAt:now(),elapsedSeconds:0},mode);
     }
   }
-  function adopt(c,view,onMaterial) {
+  function adopt(c,view) {
     if (!personal) return;
     const hits=[...(selections.get(view.memoryCues) ?? []),...(selections.get(view.memories) ?? [])];
-    // Inspect selected originals before prompt compaction drops source/scope.
-    // A stable assertion's old session is provenance, not a chat fragment.
-    if (onMaterial) for (const {fragment} of hits) if (fragment) onMaterial(fragment);
     const sources=hits.flatMap(h=>[h.record,h.association?.source]);
     turnSources(db,c.turnId,sources);
     adoptPlan(c,view.plan);
@@ -7242,7 +7221,7 @@ export function cognition({db,tx,person,worldInstanceId,now,clock,relationPeer,n
   }
 
   const microDream = () => ({status:'disabled'});
-  return Object.freeze({adopt,adoptPlan,notebookInputs,restrictTurn,growthProjection,soulSnapshot,stageSoul,activateSoul,permitsSoul,soulRelations,ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,editCognition,editSummary,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,reindexSummary,syncEditedChatEvent,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob,canShortContinue,markIntentionContinuation});
+  return Object.freeze({adopt,adoptPlan,notebookInputs,growthProjection,soulSnapshot,stageSoul,activateSoul,permitsSoul,soulRelations,ingest,context,recall,remember,habits,stopHabit,microDream,recordRelation,clarifyRelation,relationView,recordCognition,editCognition,editSummary,extractAndRecord,cognitions,rememberChat,emerge,rebuildIndex,reindexSummary,syncEditedChatEvent,pendingSleepConsolidation,sleepConsolidationPlan,commitSleepConsolidation,finishSleepJob,canShortContinue,markIntentionContinuation});
 }
 
 // I05/I06: only a v2 create in solitude may cross this specific host grant.

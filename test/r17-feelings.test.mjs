@@ -120,9 +120,10 @@ test('R17-11 · native forget fences the current version; replay cannot re-grant
   assert.equal(remember({items:[request,request]}).status,'rejected');
   tx(()=>memory.adopt(c,{plan:{relations:[{cognitionRef:r.cognitionRef}]}}));
   assert.equal(remember({operation:'store',kind:'relationship_note',subject:'合作',value:'我有些担心'}).status,'remembered');
-  assert.equal(port.ownCognitions(c)[0].owner,false);
+  const notes=port.ownCognitions(c);
+  assert.equal(notes[0].owner,false);assert.equal(notes[0].public,false);
   assert.equal(remember(request).status,'forgotten');
-  assert.deepEqual(port.ownCognitions(c),[]);
+  assert.deepEqual(port.ownCognitions(c),notes);
   assert.equal(remember(request).status,'rejected');
   assert.equal(registry.db.prepare("SELECT status FROM memory_entries WHERE category='relation'").get().status,'forgotten');
   assert.equal(db.prepare('SELECT count(*) n FROM relationship_evidence').get().n,1);
@@ -197,7 +198,7 @@ test('R17-11 · native joint interpretations, selective forgetting and restart i
   assert.deepEqual(f.read(null,"SELECT status FROM memory_entries WHERE category='relation' ORDER BY status").map(r=>r.status),['active','forgotten']);
 });
 
-test('R17-11 · a same-turn viewPlan impression protects the derived note and follows forgetting',async t=>{
+test('R17-11 · a same-turn viewPlan impression caps visibility without making a separate assertion dependent',async t=>{
   const {f,w,act,interpret}=await joint(t);
   const {input,statuses}=await act('aa',interpret(doubt),
     ({plan})=>tool('viewPlan',{timeWindow:{startAt:plan.observedAt,endAt:plan.observedAt+600,timeZone:'UTC'}}),
@@ -226,16 +227,19 @@ test('R17-11 · a same-turn viewPlan impression protects the derived note and fo
   const after=await visible();
   const [derived]=f.read(null,'SELECT status FROM memory_entries WHERE memoryId=?',note.memoryId);
   assert.deepEqual({owner:note.owner,public:note.public,linked:note.linked,before,after,status:derived.status},
-    {owner:0,public:0,linked:1,before:false,after:false,status:'revoked'});
+    {owner:0,public:0,linked:0,before:false,after:false,status:'active'});
+  assert.equal(f.read(w,'SELECT 1 FROM soul_turn_sources WHERE turnId=? AND memoryId=?',calls[0].turnId,source.memoryId).length,1);
+  assert.equal(f.read(null,'SELECT status FROM memory_entries WHERE memoryId=?',source.memoryId)[0].status,'forgotten');
 });
 
 test('R17-11 · a native interpretation stays private in the same SDK turn without rereading the plan',async t=>{
-  const {f,act,interpret}=await joint(t);
+  const {f,w,act,interpret}=await joint(t);
   const {statuses}=await act('aa',interpret(doubt),()=>tool('remember',{operation:'store',kind:'relationship_note',
     subject:'合作',value:doubt.interpretation}));
   assert.deepEqual(statuses,['committed','remembered']);
-  const [note]=f.read(null,`SELECT g.owner,g.public FROM memory_entries e JOIN memory_grants g USING(soulId,memoryId,revision)
-    JOIN memory_sources d USING(soulId,memoryId,revision) JOIN memory_entries parent ON parent.memoryId=d.dependsOn
-    WHERE e.category='cognition' AND parent.category='relation'`);
+  const [note]=f.read(null,`SELECT e.memoryId,g.owner,g.public FROM memory_entries e JOIN memory_grants g USING(soulId,memoryId,revision)
+    JOIN memory_revisions r USING(soulId,memoryId,revision) WHERE e.category='cognition' AND json_extract(r.body,'$.kind')='relationship_note'`);
   assert.ok(note);assert.equal(note.owner+note.public,0);
+  assert.equal(f.read(w,"SELECT 1 FROM soul_turn_sources WHERE category='relation'").length,1);
+  assert.equal(f.read(null,'SELECT 1 FROM memory_sources WHERE memoryId=?',note.memoryId).length,0);
 });

@@ -126,11 +126,12 @@ for (const bits of [0,1,3]) test(`C07 independent responses combination ${bits}`
   assert.deepEqual(actual,['aa','bb'].filter((_,i)=>bits&1<<i));
   assert.equal(f.requests.length,turns);await f.pulse();assert.equal(f.requests.length,turns);
 });
-test('F01–04 native compose and separate share receipt, no plain text or private posts, no cron',async t=>{
+test('F01–04 native compose and separate share receipt, private prose cannot publish, no cron',async t=>{
   const f=setup(t);const {session}=(await f.add('sea')).people[0];
   await f.send('settings',settings('sea',{sharing:true}));
   await f.say(session,'发动态');f.reply.push(()=>sdk.assistantText('{"name":"share"}'));await f.pulse();
-  assert.ok(!f.requests[0].tools.some(x=>x.name==='compose'));
+  for (const name of ['compose','share']) assert.ok(f.requests[0].tools.some(x=>x.name===name));
+  assert.equal(f.one('SELECT count(*) n FROM town_drafts').n,0);
   assert.equal((await f.state()).moments.length,0);
   f.reply.push(()=>tool('compose',{text:'潮水正退。',illustration:'sea'}),i=>{
     const r=result(i);return tool('share',{contentRef:r.contentRef,purpose:'moments',audienceRef:r.targets[0].audienceRef});
@@ -341,7 +342,8 @@ test('H01–05 official QQ through town: groups disabled, private reply, immutab
   assert.equal(await f.pulse(),'completed');
   const request=f.requests.at(-1);
   assert.doesNotMatch(JSON.stringify(request),/小镇内的信息/);
-  assert.equal(request.tools.some(t=>['readRoom','readMoments','compose','share','browseFeed'].includes(t.name)),false);
+  assert.equal(request.tools.some(t=>['readRoom','readChat','sendChat','readMoments','notebook','browseFeed'].includes(t.name)),false);
+  for (const name of ['compose','share']) assert.ok(request.tools.some(t=>t.name===name));
   await f.pulse();assert.equal(posts.length,1);assert.equal(posts[0].msg_id,'source');
   const external={id:'aa',sessionId:accepted.sessionId};
   assert.deepEqual((await f.call('external',external)).messages.map(m=>m.direction),['in','out']);
@@ -354,7 +356,20 @@ test('H01–05 official QQ through town: groups disabled, private reply, immutab
   await f.pulse();await f.pulse();assert.equal(posts.length,2);assert.equal(posts[1].content,'小镇风和日丽');
   assert.equal(posts[1].msg_id,undefined);
   assert.equal(f.one("SELECT count(*) n FROM town_channel_outbox WHERE status='CONFIRMED'").n,2);
-  await change('disconnect');await f.call('external',external,403);await f.pulse();assert.equal(posts.length,2);
+  // A separate incoming DM may trigger an independent I09b decision. No
+  // passive reply, automatic forwarding or extra local record access.
+  const next={...inbound,data:{...inbound.data,id:'second',content:'另一封外部来信'}};
+  assert.equal(f.gateway(host,next).status,'ACCEPTED');
+  f.reply.push(()=>tool('compose',{text:'另写的新动态'}),i=>{
+    const {contentRef,targets}=result(i);
+    return tool('share',{contentRef,purpose:'qq',audienceRef:targets[0].audienceRef});
+  },()=>sdk.assistantText(''));
+  assert.equal(await f.pulse(),'silent');assert.equal(result(f.requests.at(-1)).status,'ACCEPTED');
+  assert.equal(f.gateway(host,next).status,'DUPLICATE');
+  await f.pulse();await f.pulse();
+  assert.equal(posts.length,3);assert.equal(posts[2].content,'另写的新动态');assert.equal(posts[2].msg_id,undefined);
+  assert.equal(f.one("SELECT count(*) n FROM town_channel_outbox WHERE status='CONFIRMED' AND operation='share'").n,2);
+  await change('disconnect');await f.call('external',external,403);await f.pulse();assert.equal(posts.length,3);
 });
 test('C03/T1 guest world isolation and member cursors do not disclose gaps in private traffic',async t=>{
   const f=setup(t);const {session}=(await f.add('aa')).people[0];await f.say('public','群里');await f.say(session,'私下');await f.say('public','第二条');

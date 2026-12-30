@@ -1052,135 +1052,24 @@ test('EO-02 · move returning visible.scene indexes new location itemRef into sh
   assert.equal(reqs[3].messages.filter(m => m.payload?.text?.includes?.('【本轮收尾提示】')).length, 1);
 });
 
-test('R13-04 Unit: buildStimuliText 闲暇朋友圈自然分享线索（非强迫、12h 门限与非闲暇隔离）', () => {
-  const nowSec = 1_700_100_000;
-
-  // 1) isInitiative=true && sharing=true && 从未发帖(lastMomentAt:null) && hasRecentHighlight=true -> 注入温和线索
-  const firstNeverPosted = buildStimuliText(
-    { place: { name: '客厅' }, actors: [], observedAt: nowSec },
-    [],
-    { text: '一段空闲时间。' },
-    {
-      isInitiative: true,
-      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: true },
-    },
-  );
-  assert.match(firstNeverPosted, /生活随想/);
-  assert.match(firstNeverPosted, /compose/);
-  assert.match(firstNeverPosted, /share/);
-  assert.match(firstNeverPosted, /保持沉默/);
-
-  // 2) 距上次发帖超过 12h (>43200s)，且有 wishes / scene.facilities / scene.sights 其一 -> 注入线索
-  const withWish = buildStimuliText(
-    { place: { name: '书房' }, actors: [], observedAt: nowSec },
-    [],
-    null,
-    {
-      isInitiative: true,
-      wishes: [{ kind: 'wish', value: '想在海边喝热茶' }],
-      momentContext: { sharing: true, lastMomentAt: nowSec - 43201 },
-    },
-  );
-  assert.match(withWish, /生活随想/);
-
-  const withExtraFacility = buildStimuliText(
-    { place: { name: '露台' }, actors: [], observedAt: nowSec },
-    [],
-    null,
-    {
-      isInitiative: true,
-      scene: { facilities: [{ name: '松木长椅' }] },
-      momentContext: { sharing: true, lastMomentAt: nowSec - 50000 },
-    },
-  );
-  assert.match(withExtraFacility, /生活随想/);
-
-  const withSceneSight = buildStimuliText(
-    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
-    [],
-    null,
-    {
-      isInitiative: true,
-      momentContext: { sharing: true, lastMomentAt: null },
-    },
-  );
-  assert.match(withSceneSight, /生活随想/);
-
-  // 3) 无近期亮点/愿望/设施/风景时，即使超过 12h 也不强行注入
-  const noHighlight = buildStimuliText(
-    { place: { name: '走廊' }, actors: [], observedAt: nowSec },
-    [],
-    null,
-    {
-      isInitiative: true,
-      wishes: [],
-      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: false },
-    },
-  );
-  assert.doesNotMatch(noHighlight, /生活随想|compose|share/);
-
-  // 4) lastMomentAt 在 12h 内（含恰好 43200s 边界）-> 不注入
-  const within12h = buildStimuliText(
-    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
-    [],
-    null,
-    {
-      isInitiative: true,
-      momentContext: { sharing: true, lastMomentAt: nowSec - 3600, hasRecentHighlight: true },
-    },
-  );
-  assert.doesNotMatch(within12h, /生活随想/);
-
-  const exact12h = buildStimuliText(
-    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
-    [],
-    null,
-    {
-      isInitiative: true,
-      momentContext: { sharing: true, lastMomentAt: nowSec - 43200, hasRecentHighlight: true },
-    },
-  );
-  assert.doesNotMatch(exact12h, /生活随想/);
-
-  // 5) sharing === false -> 不注入
-  const sharingOff = buildStimuliText(
-    { place: { name: '海岸' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
-    [],
-    null,
-    {
-      isInitiative: true,
-      momentContext: { sharing: false, lastMomentAt: null, hasRecentHighlight: true },
-    },
-  );
-  assert.doesNotMatch(sharingOff, /生活随想/);
-
-  // 6) 非 isInitiative（如私聊/群聊）-> 不注入
-  const chatTurn = buildStimuliText(
-    { place: { name: '客厅' }, actors: [{ name: '主人' }], observedAt: nowSec, sights: [{ name: '灯塔' }] },
-    [],
-    { text: '今晚吃什么' },
-    {
-      isInitiative: false,
-      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: true },
-    },
-  );
-  assert.doesNotMatch(chatTurn, /生活随想/);
-
-  // 7) 定时提醒轮（contentRef: plan-due）-> 不注入
-  const reminderTurn = buildStimuliText(
-    { place: { name: '书房' }, actors: [], observedAt: nowSec, sights: [{ name: '灯塔' }] },
-    [],
-    { text: '你曾安排的提醒到期了' },
-    {
-      isInitiative: true,
-      contentRef: 'plan-due',
-      momentContext: { sharing: true, lastMomentAt: null, hasRecentHighlight: true },
-    },
-  );
-  assert.doesNotMatch(reminderTurn, /生活随想/);
+test('R17-22 D · 闲暇、经历与发帖间隔不插入预设发帖线索', () => {
+  const observedAt=1_700_100_000;
+  const scene={place:{name:'客厅'},actors:[],observedAt,sights:[{name:'灯塔'}],facilities:[{name:'窗台'}]};
+  for (const contentRef of ['initiative','letter:1','plan-due']) {
+    const extra={contentRef,isInitiative:contentRef==='initiative',wishes:[{value:'想看海'}]};
+    const expected=buildStimuliText(scene,[],null,extra);
+    if (extra.isInitiative) assert.match(expected,/想看海/);
+    assert.doesNotMatch(expected,/生活随想|compose|share/);
+    for (const sharing of [true,false]) for (const hasRecentHighlight of [true,false]) {
+      for (const lastMomentAt of [null,observedAt-3600,observedAt-43200,observedAt-43201]) {
+        const momentContext={sharing,lastMomentAt,hasRecentHighlight};
+        assert.equal(buildStimuliText(scene,[],null,{...extra,momentContext}),expected);
+      }
+    }
+  }
 });
 
-test('R13-04 Integration: openCore momentContext 仅在 initiative 轮触发，支持自主沉默且保持 EO-01 前缀缓存与 EO-02 收尾门禁', async t => {
+test('R17-22 D · openCore 不按发帖间隔干预记忆检索，支持自主沉默且保持 EO-01 前缀缓存与 EO-02 收尾门禁', async t => {
   const sdk = await import(join(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib'), 'node_modules/@prismshadow/penguin-core/dist/index.js'));
   const root = mkdtempSync(join(tmpdir(), 'ema-core-r13-moment-'));
   let ms = 1_700_200_000_000;
@@ -1208,11 +1097,11 @@ test('R13-04 Integration: openCore momentContext 仅在 initiative 轮触发，�
     sights: [{ id: 'sea', name: '远处海岸灯塔', placeId: 'r1', focusable: true }],
   });
 
-  // 写入一条公开 fact，确认 "生活随想 · ... 近况" 线索可自然触发相关记忆浮现
+  // 本人已有灯塔相关认知，现场存在灯塔。
   core.cognition.record({
     personaId: 'a',
     kind: 'fact',
-    subject: '生活随想',
+    subject: '远处海岸灯塔',
     value: '最近傍晚在露台看灯塔的近况很想记下来',
     at: Math.floor(ms / 1000) - 50000,
   });
@@ -1237,7 +1126,7 @@ test('R13-04 Integration: openCore momentContext 仅在 initiative 轮触发，�
   };
 
   const initResolve = () => ({
-    text: '一段空闲时间。',
+    text: '远处海岸灯塔',
     scope: 'public',
     background: false,
     thinking: 'low',
@@ -1247,7 +1136,7 @@ test('R13-04 Integration: openCore momentContext 仅在 initiative 轮触发，�
     bionicMemory: true,
   });
 
-  // 1) 闲暇 initiative 轮：调用 momentContext，自然浮现近况记忆，支持仅调用 2 个工具并在 finalOnly 时自主选择沉默
+  // 1) 闲暇 initiative 轮：不采集发帖间隔，保留本人真实记忆，支持仅调用 2 个工具并在 finalOnly 时自主选择沉默
   const { res: resSilent, reqs: reqsSilent } = await runLive('a', 'init-silent', 'initiative', initResolve, (req, idx) => {
     if (idx === 0) {
       return {
@@ -1264,7 +1153,7 @@ test('R13-04 Integration: openCore momentContext 仅在 initiative 轮触发，�
   });
   assert.equal(resSilent.outcome, 'silent');
   assert.equal(reqsSilent.length, 2);
-  assert.ok(seenMomentCtxCalls.some(x => x.personaId === 'a' && x.contentRef === 'initiative' && x.sessionId === null));
+  assert.deepEqual(seenMomentCtxCalls, []);
 
   // 验证 EO-01 多轮前缀与 EO-02 finalOnly 收尾提示
   const marker = ',"turnNotice":';
@@ -1275,9 +1164,9 @@ test('R13-04 Integration: openCore momentContext 仅在 initiative 轮触发，�
   assert.deepEqual(reqsSilent[1].tools, []);
   assert.match(reqsSilent[1].messages.at(-1).payload.text, /^【本轮收尾提示】本轮无可用工具/);
 
-  // 验证生活随想语义线索成功在 memoryCues.personaCognitions.facts 中浮现对应近况认知
+  // 不人工加入分享提示，也不抹去本人相关认知。
   const snapA = JSON.parse(reqsSilent[0].systemPrompt.split('\n').at(-1));
-  assert.ok(snapA.memoryCues.personaCognitions.facts.some(f => f.subject === '生活随想'));
+  assert.ok(snapA.memoryCues.personaCognitions.facts.some(f => f.subject === '远处海岸灯塔'));
 
   // 2) 对照角色 b 的 initiative 轮：验证 static rules prefix before profile 与 a 完全一致
   const { res: resB, reqs: reqsB } = await runLive('b', 'init-b', 'initiative', initResolve, () => ({

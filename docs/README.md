@@ -14,9 +14,12 @@
 
 ## 2. 阶段开发文档（`docs/stages/`）
 
-- [项目状态与发布记录](stages/STATUS.md) · [总开发计划（01–18 阶段总览）](stages/rebuild/开发计划.md) · [文档维护规范](stages/GOVERNANCE.md)
+- [项目状态与发布记录](stages/STATUS.md) · [总开发计划（01–20 阶段总览）](stages/rebuild/开发计划.md) · [文档维护规范](stages/GOVERNANCE.md)
 - 第十七阶段 · 角色真人感与自主生活：[计划](stages/rebuild/17-角色真人感与自主生活开发计划.md) · [指南](stages/rebuild/17-角色真人感与自主生活开发指南.md)
-- 第十八阶段 · Bilibili 接口修复与开源 Mod 生态：[计划](stages/rebuild/18-Bilibili接口修复与开源Mod生态开发计划.md) · [指南](stages/rebuild/18-Bilibili接口修复与开源Mod生态开发指南.md)
+- 第十八阶段 · 开放接口与开源 Mod 生态：[计划](stages/rebuild/18-开放接口与开源Mod生态开发计划.md) · [指南](stages/rebuild/18-开放接口与开源Mod生态开发指南.md) · [UI 设计指南（必读）](stages/rebuild/18-大地图与聊天抽屉UI设计指南.md)
+- 第十九阶段 · 像素世界与可视化客户端：[计划](stages/rebuild/19-像素世界与可视化客户端开发计划.md) · [指南](stages/rebuild/19-像素世界与可视化客户端开发指南.md)
+- 第二十阶段 · 玩家具身化与生活玩法：[计划](stages/rebuild/20-玩家具身化与生活玩法开发计划.md) · [指南](stages/rebuild/20-玩家具身化与生活玩法开发指南.md)
+- 待开发功能 · Bilibili 只读接口修复：[计划](stages/rebuild/待开发功能-Bilibili只读接口修复开发计划.md) · [指南](stages/rebuild/待开发功能-Bilibili只读接口修复开发指南.md)
 - [团队协作契约（EMA_CODEX_TEAM）](stages/coordination/EMA_CODEX_TEAM.md) · [文档登记表](stages/document-registry.json)
 - `stages/rebuild/`：各阶段开发计划、开发指南、审计记录、数据保护与切换台账（`08`）、额外优化记录与问题修补记录
 

@@ -309,7 +309,7 @@ test('14-M4-A: openCore wires ema-tools/7 validV7 (0..5 valid, 6 rejected), inhe
 
   const v7CallsA = db.prepare(`SELECT n.state FROM native_calls n JOIN turns t USING(turnId)
     WHERE t.turnId=? ORDER BY n.rowid`).all(resV7a.turnId);
-  assert.deepEqual(v7CallsA.map(r => r.state), ['returned', 'NOT_AVAILABLE', 'NOT_AVAILABLE']);
+  assert.deepEqual(v7CallsA.map(r => r.state), ['returned', 'INVALID_ARGUMENT', 'INVALID_ARGUMENT']);
 
   // v7 actor turn 2: valid v7 use with 5 inputRefs passes core.handle validV7 gate into dispatch
   const wakeV7b = core.signal({ personaId: 'actor_v7', sourceId: 'turn-v7-b', contentRef: 'initiative', deadline: ms + 600_000 });
@@ -320,7 +320,7 @@ test('14-M4-A: openCore wires ema-tools/7 validV7 (0..5 valid, 6 rejected), inhe
   const v7CallsB = db.prepare(`SELECT n.state FROM native_calls n JOIN turns t USING(turnId)
     WHERE t.turnId=? ORDER BY n.rowid`).all(resV7b.turnId);
   assert.equal(v7CallsB.length, 1);
-  assert.notEqual(v7CallsB[0].state, 'NOT_AVAILABLE');
+  assert.equal(v7CallsB[0].state, 'returned');
 
   // v6 actor: still receives maxItems: 3 and rejects 4 inputRefs
   const reqCountBeforeV6 = requests.length;
@@ -338,8 +338,8 @@ test('14-M4-A: openCore wires ema-tools/7 validV7 (0..5 valid, 6 rejected), inhe
   const v6Calls = db.prepare(`SELECT n.state FROM native_calls n JOIN turns t USING(turnId)
     WHERE t.turnId=? ORDER BY n.rowid`).all(resV6.turnId);
   assert.equal(v6Calls.length, 2);
-  assert.notEqual(v6Calls[0].state, 'NOT_AVAILABLE');
-  assert.equal(v6Calls[1].state, 'NOT_AVAILABLE');
+  assert.equal(v6Calls[0].state, 'returned');
+  assert.equal(v6Calls[1].state, 'INVALID_ARGUMENT');
 });
 
 test('15-M1: runtime forward migration ema-tools/7 -> ema-tools/8 succeeds and downgrade 8 -> 7/6/5/1 is rejected', t => {
@@ -539,7 +539,7 @@ test('15-M1: townIdentity, townRoom, and openCore wire ema-tools/8 validV8, base
   assert.equal(staticPrefix0, staticPrefix1);
 
   const v8CallsA = db.prepare(`SELECT n.state FROM native_calls n WHERE n.turnId=? ORDER BY n.rowid`).all(resV8a.turnId);
-  assert.deepEqual(v8CallsA.map(r => r.state), ['returned', 'NOT_AVAILABLE', 'NOT_AVAILABLE']);
+  assert.deepEqual(v8CallsA.map(r => r.state), ['returned', 'INVALID_ARGUMENT', 'INVALID_ARGUMENT']);
 
   // Turn 2: valid v8 observe(focus) & inspect(category) pass core.handle validV8 gate into dispatch
   const wakeV8b = core.signal({ personaId: 'actor_v8', sourceId: 'turn-v8-b', contentRef: 'initiative', deadline: ms + 600_000 });
@@ -550,7 +550,7 @@ test('15-M1: townIdentity, townRoom, and openCore wire ema-tools/8 validV8, base
   ]));
   const v8CallsB = db.prepare(`SELECT n.state FROM native_calls n WHERE n.turnId=? ORDER BY n.rowid`).all(resV8b.turnId);
   assert.ok(v8CallsB.length >= 1);
-  assert.notEqual(v8CallsB[0].state, 'NOT_AVAILABLE');
+  assert.equal(v8CallsB[0].state, 'returned');
 
   // v7 actor still rejects observe({ focus: 'ingredients' })
   const reqIdxV7 = requests.length;
@@ -560,5 +560,5 @@ test('15-M1: townIdentity, townRoom, and openCore wire ema-tools/8 validV8, base
   assert.equal(resV7.outcome, 'completed');
   assert.equal(requests[reqIdxV7].tools.find(t => t.name === 'observe').parameters.properties.focus, undefined);
   const v7Calls = db.prepare(`SELECT n.state FROM native_calls n WHERE n.turnId=? ORDER BY n.rowid`).all(resV7.turnId);
-  assert.deepEqual(v7Calls.map(r => r.state), ['NOT_AVAILABLE']);
+  assert.deepEqual(v7Calls.map(r => r.state), ['INVALID_ARGUMENT']);
 });

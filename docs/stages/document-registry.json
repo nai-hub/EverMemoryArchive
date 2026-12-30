@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-27",
+  "updatedAt": "2026-12-30",
   "canonicalPlan": "docs/design/设计哲学与架构原则.md",
   "entries": [
     {
@@ -157,7 +157,7 @@
       "path": "docs/stages/rebuild/开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "十阶段顺序、移交条件与阶段记录索引"
+      "purpose": "阶段顺序与移交条件，含 18 开放接口与 Mod、19 只读像素客户端、20 居民玩家及独立储备"
     },
     {
       "path": "docs/stages/rebuild/旧版正式版EMA交互功能对照与新版验收清单.md",
@@ -289,7 +289,7 @@
       "path": "docs/stages/rebuild/08-数据保护与切换.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "数据保护、受管切换、回退限制与历版上线记录，含 0.6.14 在线记忆迁移切换与实库复核"
+      "purpose": "数据保护、受管切换、回退限制与历版上线记录，含 0.6.14 在线记忆迁移、0.6.17 切换、17-M7 只读核对、0.6.18 受管发布及 0.6.19 称呼热修"
     },
     {
       "path": "docs/stages/rebuild/08-A-架构差距清单与完善计划.md",
@@ -493,19 +493,61 @@
       "path": "docs/stages/rebuild/17-角色真人感与自主生活开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十七阶段实施与验证：个人记忆去权限化与认知连续性、睡眠整合、全历史检索与回想去重、关系与体验、归来视角与醒后节律、长期目标、穿越选择、私聊回顾与安全交接；M7 四批：同轮表达、意愿、来源依赖及系统代选复查"
+      "purpose": "第十七阶段实施与验证：个人记忆去权限化与认知连续性、睡眠整合、全历史检索与回想去重、关系与体验、归来视角与醒后节律、长期目标、穿越选择、私聊回顾与安全交接；M7 四批：同轮表达、意愿、来源依赖、系统代选与旧档兼容复验"
     },
     {
-      "path": "docs/stages/rebuild/18-Bilibili接口修复与开源Mod生态开发计划.md",
+      "path": "docs/stages/rebuild/18-开放接口与开源Mod生态开发计划.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十八阶段开发计划（四层扩展与视觉资源方案已确认，未编码）。保留 Bilibili 只读修复，规划 L1/L2、VisualPack v1、CCv2/CCv3、L3 玩法契约、L4 宿主注册校验、创作者工具及 R18-01～12 与视觉子项"
+      "purpose": "第十八阶段 · 开放接口与开源 Mod 生态开发计划：最小 L1、离线 Demo A、授权视觉接口、L2 与作者工具，R18-04～15 和视觉子项"
     },
     {
-      "path": "docs/stages/rebuild/18-Bilibili接口修复与开源Mod生态开发指南.md",
+      "path": "docs/stages/rebuild/18-开放接口与开源Mod生态开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十八阶段开发指南。Bilibili 只读修复、按世界启停、L1 内容与 VisualPack v1 绑定和回退、I11 只读场景、L2 规则与具身回执、角色卡导入、L3 静态契约、L4 宿主授权、CLI 与隔离验收路径"
+      "purpose": "第十八阶段 · 开放接口与开源 Mod 生态开发指南：清单和按世界启停、VisualPack、帧表与地图样例、I11 快照与资源、规则、角色卡、L3 静态契约与 L4 授权、CLI 和隔离验证"
+    },
+    {
+      "path": "docs/stages/rebuild/18-大地图与聊天抽屉UI设计指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十八阶段 UI 设计与验收必读：连续大地图、原手机版聊天抽屉、响应式布局、授权隔离与两态对照"
+    },
+    {
+      "path": "docs/stages/rebuild/19-像素世界与可视化客户端开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十九阶段 · 像素世界与可视化客户端开发计划：只读 Demo B、海边室内外、活动与天气、文字回退及移交条件"
+    },
+    {
+      "path": "docs/stages/rebuild/19-像素世界与可视化客户端开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第十九阶段 · 像素世界与可视化客户端开发指南：引擎选型、场景适配、图层和动画、双视口与权限恢复验收"
+    },
+    {
+      "path": "docs/stages/rebuild/20-玩家具身化与生活玩法开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第二十阶段 · 玩家具身化与生活玩法开发计划：居民玩家身份、住所、交流、采集手作、陈设、赠送和共同建设"
+    },
+    {
+      "path": "docs/stages/rebuild/20-玩家具身化与生活玩法开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "第二十阶段 · 玩家具身化与生活玩法开发指南：主体审批、内核裁决、物权和回执、角色独立选择、故障恢复及隔离验收"
+    },
+    {
+      "path": "docs/stages/rebuild/待开发功能-Bilibili只读接口修复开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "待开发功能 · Bilibili 只读接口修复开发计划：暂缓实施，承接旧 18-M1、R18-01～03，不阻塞阶段 18～20"
+    },
+    {
+      "path": "docs/stages/rebuild/待开发功能-Bilibili只读接口修复开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "待开发功能 · Bilibili 只读接口修复开发指南：暂缓实施，浏览期限、异常恢复、授权状态、候选与原生调用复验"
     },
     {
       "path": "docs/README.md",

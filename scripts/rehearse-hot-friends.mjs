@@ -12,7 +12,7 @@ Socket.prototype.connect=globalThis.fetch=()=>{outbound++;throw Error('Network d
 // The SDK installs both packages in a disposable home. The compile status
 // and historical inputs are synthetic. Workers inherit the network block.
 if (!process.argv[2]) {
-  for(const mode of ['manual','online','genesis','hot-0614','hot-0615','hot-0616']) {
+  for(const mode of ['manual','online','genesis','hot-0614','hot-0615','hot-0616','hot-0617','hot-0618']) {
     const home=mkdtempSync(join(tmpdir(),'ema-hot-'));
     const offline='data:text/javascript,'+encodeURIComponent(`import {Socket} from 'node:net';
       Socket.prototype.connect=globalThis.fetch=()=>{process.exitCode=1;throw Error('Network disabled');};`);
@@ -27,7 +27,9 @@ if (!process.argv[2]) {
   const predecessor={
     'hot-0614':{version:'0.6.14',lib:'lib-v0614',bundle:'ema-friends-LmgycI'},
     'hot-0615':{version:'0.6.15',lib:'lib-v0615',bundle:'ema-friends-D2anZT'},
-    'hot-0616':{version:'0.6.16',lib:'lib-v0616',bundle:'ema-friends-Txkcb4'}
+    'hot-0616':{version:'0.6.16',lib:'lib-v0616',bundle:'ema-friends-Txkcb4'},
+    'hot-0617':{version:'0.6.17',lib:'lib-v0617',bundle:'ema-friends-x4xNxU'},
+    'hot-0618':{version:'0.6.18',lib:'lib-v0618',bundle:'ema-friends-zKZsE6'}
   }[process.argv[3]];
   const genesis=process.argv[3]==='genesis',online=genesis || process.argv[3]==='online';
   assert.equal(process.argv[2],'isolated');
@@ -71,7 +73,9 @@ if (!process.argv[2]) {
     await req('create',wA,{...create('alice'),version:(await req('state',wA)).version});
     const prev=await req('world/transfer/preview',wB);
     const cand=prev.candidates.find(x=>x.name==='alice');
-    assert.equal((await req('world/transfer',wB,{generation:cand.generation,ref:cand.ref,source:cand.source,target:prev.target})).stage,'DONE');
+    const transfer={generation:cand.generation,ref:cand.ref,source:cand.source,target:prev.target};
+    if (['0.6.17','0.6.18'].includes(predecessor.version)) transfer.confirmation='administrative';
+    assert.equal((await req('world/transfer',wB,transfer)).stage,'DONE');
     const registryFile=join(folder,'universe.sqlite');
     const soulId=new DatabaseSync(registryFile,{readOnly:true}).prepare("SELECT soulId FROM soul_world_bindings WHERE personaId='alice' LIMIT 1").get().soulId;
     await api.close();
@@ -107,20 +111,22 @@ if (!process.argv[2]) {
     const host={dataPaths:()=>({dataDir:sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')})};
     const {service:oldService}=await import(join(target,predecessor.lib,'service.mjs'));
     api=await oldService(host);
-    if (predecessor.version==='0.6.16') {
+    const mixedModes=['0.6.16','0.6.17','0.6.18'].includes(predecessor.version);
+    if (mixedModes) {
       const {worldInstanceId,scope,revision,runGeneration}=(await req('worlds')).worlds[0];
       await req('world/mode',null,{worldInstanceId,scope,revision,runGeneration,mode:'paused'});
     }
     const worldsBefore=(await req('worlds')).worlds;
+    if (mixedModes) assert.deepEqual(worldsBefore.map(x=>x.mode),['paused','normal']);
     mkdirSync(join(target,'.build'));
     writeFileSync(join(target,'.build/status.json'),JSON.stringify({ok:true,revision:'aaaaaaaaaaaa'}),{flag:'wx'});
     const preview=await run(false);
-    assert.deepEqual([preview.action,preview.from,preview.to,preview.phase],['upgrade',predecessor.version,'0.6.17','preview']);
+    assert.deepEqual([preview.action,preview.from,preview.to,preview.phase],['upgrade',predecessor.version,'0.6.19','preview']);
     await assert.rejects(run(true,100),/HOT_BUILD_TIMEOUT/);
     assert.equal(pendingUpdate(folder)?.phase,'hold');
     mkdirSync(join(target,'.build'),{recursive:true});
     writeFileSync(join(target,'.build/status.json'),JSON.stringify({ok:true,revision:'bbbbbbbbbbbb'}));
-    const {service:newService}=await import(join(target,'lib-v0617/service.mjs'));
+    const {service:newService}=await import(join(target,'lib-v0619/service.mjs'));
     const replacement=newService(host,{signal:new AbortController().signal});
     await assert.rejects(run(true,200),/HOT_DRAIN_TIMEOUT/);
     const [report,next]=await Promise.all([run(true),replacement,delay(100).then(()=>api.close())]);
@@ -135,7 +141,7 @@ if (!process.argv[2]) {
     const worldsAfter=(await req('worlds')).worlds;
     assert.equal(report.backups.length,2);
     assert.deepEqual(worldsAfter.map(x=>[x.worldInstanceId,x.mode,x.runGeneration]),worldsBefore.map(x=>[x.worldInstanceId,x.mode,x.runGeneration+1]));
-    if (predecessor.version==='0.6.16') assert.deepEqual(worldsAfter.map(x=>x.mode),['paused','normal']);
+    if (mixedModes) assert.deepEqual(worldsAfter.map(x=>x.mode),['paused','normal']);
     const dst=worldsAfter.find(x=>x.worldInstanceId===wB.worldInstanceId);
     const prof=await req('growth',dst,{schemaVersion:2,id:'alice',tab:'profile',cursor:null});
     const idItem=prof.items.find(x=>x.title==='小镇角色档案');
@@ -151,7 +157,7 @@ if (!process.argv[2]) {
     await api.close();
     checkMemoryStartup({folder,projectId});
     assert.equal(calls,0);assert.equal(outbound,0);
-    console.log(predecessor.version,'→ 0.6.17 hot-update ready, generation +1, migrated ticks/formedTick/identity backfilled, self control untouched');
+    console.log(predecessor.version,'→ 0.6.19 hot-update ready, generation +1, migrated ticks/formedTick/identity backfilled, self control untouched');
   } else {
   // The legacy seaside light cycle uses local civil time. At night only Alice
   // sees her departure; daylight adds two independent witness histories.
@@ -267,7 +273,7 @@ if (!process.argv[2]) {
   const host={dataPaths:()=>({dataDir:sdk.workbenchDataDir(root,projectId,agentId,'ema-friends')})};
   if(!online) {
     await api.close();assert.equal(calls,0);
-    const {service}=await import(join(bundle,'workbenches/ema-friends/lib-v0617/service.mjs'));
+    const {service}=await import(join(bundle,'workbenches/ema-friends/lib-v0619/service.mjs'));
     await assert.rejects(service(host),/MEMORY_MIGRATION_REQUIRED/);
   }
   function accounts() {
@@ -350,7 +356,7 @@ if (!process.argv[2]) {
     const migrate=(apply,memoryApproval,timeout=10000)=>hotRelease({sdk,root,projectId,agentId,folder,bundle,
       apply,migrateMemory:true,memoryApproval},{timeout});
     const preview=await migrate(),{approval,memory}=preview;
-    assert.deepEqual([preview.from,preview.to,preview.phase],['0.6.13','0.6.17','preview']);
+    assert.deepEqual([preview.from,preview.to,preview.phase],['0.6.13','0.6.19','preview']);
     assert.ok(typeof approval==='string' && approval.length>0);
     assert.equal(memory.status,'PREVIEW');assert.equal(memory.ready,true);
     assert.deepEqual(memory.counts,plan.counts);
@@ -374,7 +380,7 @@ if (!process.argv[2]) {
     };
     await checkHold();
     compile('bbbbbbbbbbbb');
-    const {service}=await import(join(target,'lib-v0617/service.mjs'));
+    const {service}=await import(join(target,'lib-v0619/service.mjs'));
     let started=false;
     const replacement=service(host,{signal:new AbortController().signal}).then(next=>{started=true;return next;});
     await assert.rejects(migrate(true,approval,200),/HOT_DRAIN_TIMEOUT/);
@@ -472,9 +478,9 @@ if (!process.argv[2]) {
   let report=hot;
   if(!online) {
     report=await release({sdk,root,projectId,agentId,folder,bundle,apply:true,stopped:true,withMaintenance});
-    assert.deepEqual([report.action,report.from,report.to,report.dryRun],['upgrade','0.6.13','0.6.17',false]);
+    assert.deepEqual([report.action,report.from,report.to,report.dryRun],['upgrade','0.6.13','0.6.19',false]);
     assert.equal(pendingUpdate(folder),null);
-    await boot('0617');
+    await boot('0619');
   }
   const after=await list(),current=after.find(x=>x.worldInstanceId===dst.worldInstanceId);
   assert.equal(after.find(x=>x.worldInstanceId===wSource).mode,'paused');
@@ -493,7 +499,7 @@ if (!process.argv[2]) {
   assert.ok((await page('growth')).items.some(x=>x.text==='sample sleep'));
   await api.close();assert.equal(calls,0);
   // Only the destination and registry are available to the installed personal reader.
-  const {personalMemory}=await import(join(target,'lib-v0617/engine/soul-memory.mjs'));
+  const {personalMemory}=await import(join(target,'lib-v0619/engine/soul-memory.mjs'));
   inspect(registryFile,db=>inspect(townFile(current.worldInstanceId),local=>{
     const databaseId=db.prepare('SELECT database_id FROM ema_store').get().database_id;
     const memory=personalMemory({store:{db,databaseId},folder});
@@ -513,7 +519,7 @@ if (!process.argv[2]) {
   }));
   assert.deepEqual(legacy(),before);
   assert.deepEqual(accounts(),budget);assert.equal(outbound,0);
-  console.log('0.6.13 → 0.6.17',report.action,online?'online approval, build + drain timeout resumes, generation +1, stale request refused':
+  console.log('0.6.13 → 0.6.19',report.action,online?'online approval, build + drain timeout resumes, generation +1, stale request refused':
     'startup refused before migration and at STAGING, checkpoints',checkpoints??'',
     'ACTIVE, verified backups',backups.size,online?'current':'rerun +0','legacy retained, source paused, owner 78+2+identity and mixed summary, self 254, budget unchanged, attempts/outbound 0');
   }

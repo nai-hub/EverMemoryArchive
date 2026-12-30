@@ -639,7 +639,7 @@ async function exercise(page,{origin},width) {
     assert.equal(page.url(),origin+'/ui/town.html');
     assert.ok(await page.locator('link[data-workbench-base]').count() > 0);
     const sync = await page.textContent('#sync');
-    assert.match(sync, /版本 0\.6\.17(?!\.\d)/);
+    assert.match(sync, /版本 0\.6\.19(?!\.\d)/);
     assert.doesNotMatch(sync, /版本 \d+(?:\s|·|$)/);
   }
   async function checkHostDefense() {

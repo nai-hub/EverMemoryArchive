@@ -489,6 +489,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
   }
   // Display a historical author, not a current audience candidate.
   const display=persona=>persona?(one('SELECT name FROM town_people WHERE id=?',persona)?.name??persona):'来信人';
+  const chatSpeaker=(sender,reader)=>sender===null?reader.address:display(sender);
   const feed=(before=0)=>{
     const moments=all(`SELECT m.seq,m.at,m.sender,d.body text,d.art FROM town_moments m JOIN town_drafts d USING(content)
       WHERE NOT town_protocol(d.body) AND (?=0 OR m.seq<?) ORDER BY m.seq DESC LIMIT 41`,before,before);
@@ -669,7 +670,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     const focused=inFocusWindow(c.personaId,r.room,t);
     if (!isChatV4(c.personaId) || focused) {
       run('INSERT OR IGNORE INTO town_readings VALUES(?,?,?)',c.turnId,r.seq,t);
-      core.received(c,r.text,display(r.sender));
+      core.received(c,r.text,chatSpeaker(r.sender,identity.must(c.personaId)));
       if (focused) {
         const mentionsList=parseMentions(r);
         onChatCommitted?.({kind:'seen',room:r.room,seq:r.seq,sender:r.sender??null,text:r.text,mention:mentionsList[0]??null,mentions:mentionsList,personaId:c.personaId,turnId:c.turnId,at:t});
@@ -706,25 +707,26 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     const blocked=containsToolProtocol(result.reply);
     const t=now();
     const v4=isChatV4(c.personaId);
-    const sentViaTool=v4 && !!one(`SELECT 1 FROM town_tools d JOIN native_calls n USING(turnId,callId)
-      WHERE d.turnId=? AND d.receipt=n.receiptId AND n.state='returned' AND json_extract(d.result,'$.status')='sent'`,c.turnId);
+    const sends=v4 ? all(`SELECT json_extract(d.result,'$.room') room FROM town_tools d JOIN native_calls n USING(turnId,callId)
+      WHERE d.turnId=? AND d.receipt=n.receiptId AND n.state='returned' AND json_extract(d.result,'$.status')='sent'`,c.turnId) : [];
     const declinedViaTool=v4 && !!one(`SELECT 1 FROM town_tools d JOIN native_calls n USING(turnId,callId)
       WHERE d.turnId=? AND d.receipt=n.receiptId AND n.state='returned' AND json_extract(d.result,'$.status')='silent'`,c.turnId);
-    const readInTurn=v4 && !!one(`SELECT 1 FROM town_tools d WHERE d.turnId=? AND json_extract(d.result,'$.status')='history'`,c.turnId);
-    const readTargetRoomInTurn=v4 && !!one(`SELECT 1 FROM town_tools d WHERE d.turnId=? AND json_extract(d.result,'$.status')='history' AND json_extract(d.result,'$.room')=?`,c.turnId,r.room);
-    const readPublicInTurn=r.room==='public' && readTargetRoomInTurn;
+    // Only the input room authorizes a direct reply. Reading a different
+    // thread neither grants nor cancels that room's existing focus.
     const focus=v4 ? one('SELECT focusUntilMs,focusTurnId FROM chat_thread_state WHERE personaId=? AND room=?',c.personaId,r.room) : null;
-    const hardBusy=isHardBusy(c.personaId);
-    const priorFocus=!!focus && focus.focusUntilMs>t && focus.focusTurnId!==c.turnId && !hardBusy;
-    const isFinalOnlyFallback=v4 && (result?.finalOnly===true || one('SELECT count(*) n FROM native_calls WHERE turnId=?',c.turnId).n>=callLimits.toolCalls);
-    const authorizedReplyTarget=r.room!=='public'
-      ? (priorFocus || readTargetRoomInTurn)
-      : (readPublicInTurn || (priorFocus && parseMentions(r).includes(c.personaId)));
-    const allowFinalOnlyImplicit=isFinalOnlyFallback && !sentViaTool && !declinedViaTool && !hardBusy && r.seenAt!==null && authorizedReplyTarget;
-    const allowImplicit=!v4 || (!sentViaTool && !declinedViaTool && ((!readInTurn && priorFocus) || allowFinalOnlyImplicit));
-    const finalStatus=blocked?'TOOL_PROTOCOL_TEXT':(sentViaTool && result.outcome==='silent')?'completed':(v4 && !sentViaTool && !allowImplicit && result.outcome==='completed')?'silent':(result.endReason??result.outcome);
+    const focused=!!focus && focus.focusUntilMs>t && !isHardBusy(c.personaId);
+    const priorFocus=focused && focus.focusTurnId!==c.turnId;
+    const finalRead=focused && (result.finalOnly===true || one('SELECT count(*) n FROM native_calls WHERE turnId=?',c.turnId).n>=callLimits.toolCalls) &&
+      !!one(`SELECT 1 FROM town_tools WHERE turnId=? AND json_extract(result,'$.status')='history' AND json_extract(result,'$.room')=?`,c.turnId,r.room);
+    const allowImplicit=!v4 || (!sends.length && !declinedViaTool && (priorFocus || finalRead));
+    // A successful send elsewhere is neither a reply nor a failure here.
+    let finalStatus=result.endReason??result.outcome;
+    if (blocked) finalStatus='TOOL_PROTOCOL_TEXT';
+    else if (v4 && !allowImplicit && ['completed','silent'].includes(finalStatus)) {
+      finalStatus=sends.some(s=>s.room===r.room)?'completed':'silent';
+    }
     requireThat(run('UPDATE town_inputs SET status=? WHERE turnId=?',finalStatus,c.turnId).changes===1,'NEEDS_ATTENTION');
-    if (allowImplicit && !blocked && result.outcome==='completed' && text(result.reply,8192) && r.seenAt!==null && (!v4 || !hardBusy)) {
+    if (allowImplicit && !blocked && result.outcome==='completed' && text(result.reply,8192) && r.seenAt!==null) {
       const seq=commitOutgoing(r.room,c.personaId,result.reply,null,c.turnId,r.seq,t);
       if (v4) touchFocus(c.personaId,r.room,c.turnId,t);
       onChatCommitted?.({kind:'send',room:r.room,seq,sender:c.personaId,text:result.reply,mention:null,mentions:[],turnId:c.turnId,at:t});
@@ -733,8 +735,8 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
   function messageView(entry,room,reader) {
     const {seq,sender,text,at}=entry;
     const mentionsList=parseMentions(entry);
-    return {...(seq!==undefined && {seq}),source:room==='public'?'publicRoom':'privateLetter',speaker:display(sender),at,
-      assertion:sender===reader?'ownWords':'reportedOnly',text:text.slice(0,1000),
+    return {...(seq!==undefined && {seq}),source:room==='public'?'publicRoom':'privateLetter',speaker:chatSpeaker(sender,reader),at,
+      assertion:sender===reader.id?'ownWords':'reportedOnly',text:text.slice(0,1000),
       ...(mentionsList.length && {to:mentionsList.map(display).join('、'),mentions:mentionsList})};
   }
   function resolve(c) {
@@ -745,7 +747,7 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
       AND (m.sender IS NULL OR NOT town_protocol(m.text))
       AND seq>(SELECT joinedAfterSeq FROM chat_thread_state WHERE personaId=? AND room=m.room)
       ORDER BY seq DESC LIMIT 8`,m.room,m.seq,p.id)
-      .reverse().map(entry=>messageView(entry,m.room,p.id)):[];
+      .reverse().map(entry=>messageView(entry,m.room,p)):[];
     const mMentions=parseMentions(m);
     const text=focused?m.text:(m.room==='public'?'你在公开聊天室收到了新的@提醒，请根据当前感知与忙碌程度决定是否使用 readRoom 查看。':'你的聊天软件收到了新的私聊提醒，请根据当前状态决定是否使用 readChat 查看。');
     return {text,prior,background:false,thinking:p.thinking,scope:m.room==='public'?'public':'private',
@@ -765,11 +767,11 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
       let mentionPreview;
       if (row.hasPendingMention && row.lastMentionSeq>0) {
         const mm=one('SELECT sender FROM town_messages WHERE seq=? AND (sender IS NULL OR NOT town_protocol(text))',row.lastMentionSeq);
-        if (mm) mentionPreview=row.room==='public'?`${display(mm.sender)}在公开聊天室@了你`:`${display(mm.sender)}发来一条私聊消息`;
+        if (mm) mentionPreview=chatSpeaker(mm.sender,p)+(row.room==='public'?'在公开聊天室@了你':'发来一条私聊消息');
       }
       const recentMessages=inFocus?all(`SELECT seq,at,text,sender,mention,mentions FROM town_messages
         WHERE room=? AND seq>? AND (sender IS NULL OR NOT town_protocol(text)) ORDER BY seq DESC LIMIT 8`,row.room,row.joinedAfterSeq)
-        .reverse().map(entry=>messageView(entry,row.room,c.personaId)):undefined;
+        .reverse().map(entry=>messageView(entry,row.room,p)):undefined;
       return {
         room:row.room,
         title,
@@ -785,7 +787,8 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     return active() && isResident(db,c.personaId) && !!identity.person(c.personaId) && !!one('SELECT 1 FROM people WHERE personaId=? AND enabled=1 AND permissionVersion=? AND runtimeGeneration=?',c.personaId,c.permissionVersion,c.runtimeGeneration);
   }
   function destinations(c) {
-    if (c.sessionId && source(c.turnId)?.room!=='public' || c.contentRef==='plan-due') return [];
+    // I09b uses the actor's current grants, never the route that triggered I05.
+    if (c.subjectKind!=='persona' || c.subjectId!==c.personaId || c.worldInstanceId!==worldInstanceId) return [];
     const p=identity.person(c.personaId),targets=[];
     if (p.sharing) targets.push({purpose:'moments',label:'本世界当前朋友圈成员'});
     if (channels.view(p.id).some(v=>v.channel==='qq' && v.connected && v.sharing)) targets.push({purpose:'qq',label:'已授权的 QQ 受众'});
@@ -797,8 +800,11 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     return sourceOk(c,r) && r.room!=='public' && r.room===identity.person(c.personaId).session;
   }
   function definitions(c) {
-    if (!permitted(c) || c.contentRef?.startsWith('life-change:')) return [];
-    if (channels.owns(c.turnId)) return [tools.declineReply];
+    if (!permitted(c)) return [];
+    const publishing=destinations(c).length?[tools.compose,tools.share]:[];
+    // An independent publishing grant does not open any local conversation or record.
+    if (c.contentRef?.startsWith('life-change:')) return publishing;
+    if (channels.owns(c.turnId)) return [tools.declineReply,...publishing];
     const browse=!c.sessionId && c.contentRef!=='plan-due' && channels.view(c.personaId).some(v=>v.channel==='bilibili' && v.connected && v.browse!==false);
     if (isChatV4(c.personaId)) {
       return [
@@ -809,11 +815,11 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
         tools.readMoments,
         ...(browse?[tools.browseFeed]:[]),
         ...(c.sessionId?[tools.declineReply]:[]),
-        ...(destinations(c).length?[tools.compose,tools.share]:[]),
+        ...publishing,
       ];
     }
     return [tools.readRoom,tools.readMoments,...(browse?[tools.browseFeed]:[]),...(c.sessionId?[tools.declineReply]:[]),
-      ...(privateLetter(c)?[tools.notebook]:!c.sessionId && c.contentRef==='initiative'?[idleNotebook]:[]),...(destinations(c).length?[tools.compose,tools.share]:[])];
+      ...(privateLetter(c)?[tools.notebook]:!c.sessionId && c.contentRef==='initiative'?[idleNotebook]:[]),...publishing];
   }
   function readThread(c,targetRoom,args) {
     const v4=isChatV4(c.personaId);
@@ -839,11 +845,17 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
     const unread=one(`SELECT count(*) n FROM town_messages WHERE room=? AND seq>? AND (sender IS NULL OR NOT town_protocol(text)) AND coalesce(sender,'')!=?`,targetRoom,Math.max(cur.joinedAfterSeq,nextReadSeq),c.personaId).n;
     const keepMention=cur.hasPendingMention && cur.lastMentionSeq>nextReadSeq?1:0;
     const focusUntilMs=isHardBusy(c.personaId)?0:readAt+focusWindowMs;
-    run(`UPDATE chat_thread_state SET lastReadSeq=?,unreadCount=?,hasPendingMention=?,focusUntilMs=?,focusTurnId=?,updatedAt=? WHERE personaId=? AND room=?`,
-      nextReadSeq,unread,keepMention,focusUntilMs,focusUntilMs?c.turnId:null,readAt,c.personaId,targetRoom);
+    // Refresh an unbroken window without replacing the turn that opened it.
+    // A first read or a read after expiry cannot create a prior focus.
+    run(`UPDATE chat_thread_state SET lastReadSeq=?,unreadCount=?,hasPendingMention=?,focusUntilMs=?,
+      focusTurnId=CASE WHEN ?=0 THEN NULL WHEN focusUntilMs>? THEN coalesce(focusTurnId,?) ELSE ? END,
+      updatedAt=? WHERE personaId=? AND room=?`,
+      nextReadSeq,unread,keepMention,focusUntilMs,focusUntilMs,readAt,c.turnId,c.turnId,readAt,c.personaId,targetRoom);
+    const reader=identity.must(c.personaId);
+    const entries=ordered.map(entry=>messageView(entry,targetRoom,reader));
     onChatCommitted?.({kind:'read',room:targetRoom,personaId:c.personaId,turnId:c.turnId,
-      entries:ordered.map(entry=>({...entry,mentions:parseMentions(entry),...(ingestedSeqs.has(entry.seq) && {ingestedBySeen:true})})),at:readAt});
-    return {status:'history',room:targetRoom,readAt:seconds(readAt),entries:ordered.map(entry=>messageView(entry,targetRoom,c.personaId))};
+      entries:ordered.map((entry,i)=>({...entry,speaker:entries[i].speaker,mentions:parseMentions(entry),...(ingestedSeqs.has(entry.seq) && {ingestedBySeen:true})})),at:readAt});
+    return {status:'history',room:targetRoom,readAt:seconds(readAt),entries};
   }
   function execute(c,{name,args,callId},external) {
     const receiptId=randomUUID();
@@ -988,11 +1000,18 @@ export function townRoom({db,now,clock,worldInstanceId,core,turns,geography,iden
   }
   function lookup(c,k) {
     if (!permitted(c)) return null;
-    if (c.sessionId && !channels.owns(c.turnId) && source(c.turnId)?.room!=='public' && !privateLetter(c)) return null;
     const r=one(`SELECT r.result FROM town_tools r JOIN turns t USING(turnId) JOIN native_calls n USING(turnId,callId)
       WHERE r.turnId=? AND r.callId=? AND t.personaId=? AND t.leaseId=? AND t.state='running'
         AND n.state='returned' AND n.receiptId=r.receipt`,c.turnId,k,c.personaId,c.leaseId);
-    return r?JSON.parse(r.result):null;
+    if (!r) return null;
+    const value=JSON.parse(r.result);
+    // A child may inherit a session without owning the original letter. Only
+    // replay its own I09b receipts here, never chat history or notebook data.
+    if (c.sessionId && !channels.owns(c.turnId) && source(c.turnId)?.room!=='public' && !privateLetter(c)) {
+      if (c.contentRef!=='plan-due' && !c.contentRef?.startsWith('life-change:')) return null;
+      if (!['draft','confirmed','ACCEPTED'].includes(value.status)) return null;
+    }
+    return value;
   }
   function editExchange({userSeq,replySeq,userText,replyText}) {
     requireThat(db.isTransaction && active(),'FORBIDDEN');

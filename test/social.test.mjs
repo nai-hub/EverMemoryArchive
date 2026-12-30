@@ -185,13 +185,13 @@ test('V-W12 / V-B18: encounter, missed connection, silence, and zero private lea
   const missedSay = f.act(a, 'say', { text: '早安', targetRef: stalePeerRef }, () => {
     assert.equal(f.act(b, 'move', { destinationRef: gardenExit.destinationRef }).visible.status, 'committed');
   });
-  assert.deepEqual(missedSay.visible, { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
+  assert.deepEqual(missedSay.visible, { status: 'rejected', reasonCode: 'NOT_AVAILABLE', reasonHint: '当前现场无法向这个对象传话。' });
   assert.deepEqual(f.act(a, 'inspect', { targetRef: stalePeerRef }).visible, { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
   assert.deepEqual(f.act(a, 'invite', {
     targetRef: stalePeerRef,
     goalRef: viewA.place.destinationRef,
     timeWindow: win(2000, 2600),
-  }).visible, { status: 'rejected', reasonCode: 'NOT_AVAILABLE' });
+  }).visible, { status: 'rejected', reasonCode: 'NOT_AVAILABLE', reasonHint: '当前现场无法向这个对象发出邀请。' });
 
   // Only B's move event was published; zero social.spoken events
   assert.equal(f.published.filter(p => p.e.type === 'social.spoken').length, 0);

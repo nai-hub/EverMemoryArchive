@@ -585,7 +585,7 @@ test('V-W15 / V-W16: disabled worldAgent, privacy allowlist, no_proposal across 
     }],
   ]);
   assert.equal(personaBad.toolOutputs[0].status, 'rejected');
-  assert.equal(personaBad.toolOutputs[0].reasonCode, 'NOT_AVAILABLE');
+  assert.equal(personaBad.toolOutputs[0].reasonCode, 'CAPABILITY_UNAVAILABLE');
 
   const oppBad = s.core.worldAgent.createOpportunity({
     opportunityId: 'opp-bad',

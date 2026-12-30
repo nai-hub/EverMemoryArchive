@@ -233,7 +233,7 @@ test('R17-17 · a full intent batch leaves only communication, not another goal'
   assert.deepEqual(offered[1],['declineReply','sendChat']);
   assert.equal(outputs.length,14);
   assert.ok(outputs.slice(0,12).every(([,v])=>v.status==='committed'));
-  assert.deepEqual(outputs[12],['goal-12',{status:'rejected',reasonCode:'TOOL_LIMIT'}]);
+  assert.deepEqual(outputs[12],['goal-12',{status:'rejected',reasonCode:'TOOL_LIMIT',reasonHint:'本轮工具次数已用完。'}]);
   assert.deepEqual([outputs[13][0],outputs[13][1].status],['silent','silent']);
   assert.equal(f.read(w,"SELECT 1 FROM native_calls WHERE state='returned'").length,13);
   assert.equal(f.read(null,"SELECT 1 FROM memory_entries WHERE category='goal'").length,12);

@@ -196,18 +196,8 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
           .concat(growth.carried(pid,p.permissionVersion,kind)).slice(0,limit)
           .filter(r=>!containsToolProtocol(r.title) && !containsToolProtocol(r.text));
       };
-      const momentContext=c=>{
-        const pid=typeof c==='string'?c:c?.personaId;
-        if (!pid) return null;
-        const tp=one('SELECT sharing FROM town_people WHERE id=?',pid);
-        const lastMoment=one('SELECT max(at) AS lastAt FROM town_moments WHERE sender=?',pid);
-        const cutoff=Math.max(0,tick()-43200);
-        const hasRecentHighlight=!!one(`SELECT 1 FROM mat_activities WHERE personaId=? AND since>=? AND status IN ('completed','active','paused') LIMIT 1`,pid,cutoff) ||
-          !!one(`SELECT 1 FROM cognition_history WHERE personaId=? AND occurredAt>=? AND source IN ('activity.ended','object.changed','social.spoken') LIMIT 1`,pid,cutoff);
-        return {sharing:tp?.sharing===1,lastMomentAt:lastMoment?.lastAt??null,hasRecentHighlight};
-      };
       core=openCore({soulAccess:universe?.soulAccess,appGate:universe?.gate,store:{...store,tx},projectId,worldInstanceId,policy,bodyRule,authority,onFinish:finish,onCognitionChanged:()=>bumpVersion(),selectModel:c=>models.select(c),
-        rootIntact:root=>room.rootIntact(root),conversation,personalInChat:true,notesLookup,momentContext,chatInbox:c=>room.inboxSnapshot(c),
+        rootIntact:root=>room.rootIntact(root),conversation,personalInChat:true,notesLookup,chatInbox:c=>room.inboxSnapshot(c),
         onActivityCommitted:(c,name,visible)=>{
           if (['move','sleep','startJoint'].includes(name) && visible?.status!=='rejected') room.clearFocus(c.personaId);
         },
@@ -266,7 +256,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
             const mentioned=Array.isArray(entry.mentions)?entry.mentions.includes(event.personaId):entry.mention===event.personaId;
             const extract=isBionic?false:(event.room==='public'?(entry.sender==null && mentioned):true);
             core.cognition.rememberChat({personaId:event.personaId,permissionVersion:p.permissionVersion,room:event.room,seq:entry.seq,
-              speaker:entry.sender?(identity.person(entry.sender)?.name??entry.sender):'来信人',text:entry.text,selfSpoken:self,
+              speaker:entry.speaker,text:entry.text,selfSpoken:self,
               occurredAt:entry.at,mention:entry.mention,mentions:entry.mentions,sender:entry.sender,extract});
           }
         } else if (event.kind==='seen') {
@@ -277,7 +267,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
           const allowExtract=event.room!=='public' || (event.sender==null && mentioned);
           if (!allowExtract) return;
           core.cognition.extract({personaId:event.personaId,
-            speaker:event.sender?(identity.person(event.sender)?.name??event.sender):'来信人',
+            speaker:event.sender?(identity.person(event.sender)?.name??event.sender):'owner',
             text:event.text,selfSpoken:event.sender===event.personaId,
             sourceEventId:event.seq!==undefined?`msg:${event.seq}`:null,
             sourceSessionId:event.room,at:event.at});

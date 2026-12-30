@@ -12,7 +12,7 @@ import {checkMemoryStartup,inspectInstallation,protectUniverse,previewUniverseBa
 import {pendingUpdate,saveUpdate,readyUpdate,finishUpdate,topology,persistentHealth} from '../src/hot-update.mjs';
 
 const requireThat=(valid,code)=>{if (!valid) throw Error(code);};
-const compatible=new Set(['0.6.14','0.6.15','0.6.16']); // Certified forward predecessors only.
+const compatible=new Set(['0.6.14','0.6.15','0.6.16','0.6.17','0.6.18']); // Certified forward predecessors only.
 // SQLite BEGIN IMMEDIATE owns the POSIX RESERVED byte. A persisted ready
 // message alone is insufficient if the service has exited in the meantime.
 function writerOwner(folder) {

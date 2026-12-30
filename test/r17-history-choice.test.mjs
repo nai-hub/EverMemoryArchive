@@ -169,3 +169,31 @@ test('R17-14 · pre-revocation batch is not a current choice even without a new 
   assert.throws(()=>verifyUniverse({...spec,name,current:true}),/STALE_BATCH/);
   assert.throws(()=>recoverUniverse({...spec,name,target:folder+'/isolated'}),/STALE_BATCH/);
 });
+
+for (const roomType of ['public','private']) test(`R17-22 B · ${roomType} can choose on an actual invitation without moving`,async t=>{
+  const f=await setup(t),{req,a,read}=f;
+  await f.proposal();
+  const state=await f.state(a),room=roomType==='public'?'public':state.people.find(p=>p.id==='alice').session;
+  const reply=async decision=>{
+    const start=f.outputs.length;
+    if (decision) f.steps.push(v=>decision==='propose'?
+      tool('rememberIntent',{operation:decision,destinationRef:v.destinations[0].destinationRef}):
+      tool('respond',{decision,proposalRef:v.proposals[0].proposalRef}));
+    await req('message',a,{room,text:'下午好',mention:room==='public'?'alice':null,version:(await f.state(a)).version});
+    await f.pulse(16);
+    assert.equal(f.outputs.length-start,decision?1:0);
+    if (decision) assert.equal(f.outputs.at(-1).choice,decision);
+    return (await f.view()).status;
+  };
+  assert.equal(await reply(),'invited');
+  assert.equal(await reply('defer'),'deferred');
+  assert.equal(await reply('accept'),'accepted');
+  assert.equal(await reply('withdraw'),'withdrawn');
+  await f.proposal();
+  assert.equal(await reply('decline'),'declined');
+  await f.proposal('introduce');
+  assert.equal(await reply('propose'),'proposed');
+  assert.equal(read(null,'SELECT * FROM soul_transfers').length,0);
+  assert.equal(read(a,"SELECT * FROM town_messages WHERE sender='alice'").length,0);
+  assert.equal(f.history().length,8);
+});

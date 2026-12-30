@@ -720,7 +720,7 @@ test('R12-12 E2E: 原生 remember(items) 工具原子批量/回滚与 openTown �
   assert.equal(badOuts.length, 3);
   for (const o of badOuts) {
     assert.equal(o.status, 'rejected');
-    assert.equal(o.reasonCode, 'NOT_AVAILABLE');
+    assert.equal(o.reasonCode, 'INVALID_ARGUMENT');
   }
 
   // 原生工具路径下原子回滚：第 1 条合法 + 第 2 条伪造 cognitionRef -> 第 1 条不落库

@@ -408,7 +408,7 @@ test('R13-03 · town-world plans() retains cross-permissionVersion history, proj
   assert.doesNotMatch(JSON.stringify(afterUpgrade.world.plans), /绝密私房心愿|私聊秘密安排/);
 });
 
-test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integrity, non-overwrite & openTown livingApproval + momentContext', async t => {
+test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integrity, non-overwrite & openTown livingApproval + voluntary silence', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ema-r13-upgrade-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'town.sqlite');
@@ -529,8 +529,7 @@ test('R13-M1 · seaside-r13-living incremental migration idempotency, FK integri
   assert.ok(builtShelf.body.world.facilities.some(x => x.name === '落地灯' && x.capacity === 1));
   assert.ok(builtShelf.body.world.facilities.some(x => x.name === '杂物架' && x.capacity === 6));
 
-  // Verify momentContext triggers voluntary sharing cue on idle initiative when sharing=1 and recent highlight exists
-  // Move clock +100s first so there is a recent highlight or active wish, then advance past idle cooldown
+  // Sharing enabled is a capability, not a reason to require a post.
   const st2 = (await api.handle({ method: 'GET', path: '/town/state' })).body;
   await api.handle({
     method: 'POST', path: '/town/settings', headers,

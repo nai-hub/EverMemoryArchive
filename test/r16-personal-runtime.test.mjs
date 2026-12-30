@@ -190,13 +190,14 @@ test('ACTIVE directional impressions require a locally perceived peer and the sa
 });
 
 test('ACTIVE self-only notebook sources cap owner visibility through recall, review and sleep',t=>{
-  const {seed,call,c,tx,memory,writes}=fixture(t);
+  const {seed,call,c,tx,memory,writes,db}=fixture(t);
   const note=seed('note','',{category:'note',owner:false,body:{noteRef:'n',audience:'self',kind:'diary',title:'心事',text:'紫藤记号'}});
   const result=call('recall',{query:'紫藤记号',scope:'notes'});
   assert.equal(result.memories[0].shareable,false);
   assert.equal(call('remember',{operation:'store',kind:'preference',subject:'花',value:'紫藤记号'}).status,'remembered');
   assert.equal(writes[0].owner,false);assert.equal(writes[0].ownerProof,false);
-  assert.equal(writes[0].sources[0].sourceId,note.sourceId);
+  assert.equal(writes[0].sources?.length??0,0);
+  assert.equal(db.prepare('SELECT sourceId FROM soul_turn_sources WHERE turnId=?').get(c.turnId).sourceId,note.sourceId);
   const event=seed('event','散步');
   const [scope]=memory.sleepConsolidationPlan(c.personaId,'sleep').scopes;
   memory.commitSleepConsolidation({...scope,summaryText:'紫藤记号',semanticTags:[],sourceEventIds:[event.memoryId],
@@ -220,7 +221,7 @@ async function active(t) {
   }});
   await f.req('world/create',null,{presetId:'preset.seaside',version:'1.0.0'});
   const [w]=await f.list();await f.add(w,'alice');
-  const profile=()=>f.req('growth',w,{id:'alice',schemaVersion:2,tab:'profile',cursor:null});
+  const profile=async()=>f.req('growth',(await f.list())[0],{id:'alice',schemaVersion:2,tab:'profile',cursor:null});
   const store=(subject,value)=>tool('remember',{operation:'store',kind:'preference',subject,value});
   const rows=()=>f.read(null,`SELECT e.memoryId,e.tick,e.causal,e.revision,g.owner,r.body FROM memory_entries e
     JOIN memory_revisions r USING(soulId,memoryId,revision) JOIN memory_grants g USING(soulId,memoryId,revision)
@@ -228,10 +229,19 @@ async function active(t) {
   return {...f,steps,outputs,w,profile,store,rows,tool};
 }
 
-test('ACTIVE dependent revisions reject before any command, barrier or partial change',async t=>{
-  const {steps,outputs,w,read,pulse,store,rows,tool}=await active(t);
+// A pre-upgrade edge is authoritative even when its meaning cannot be reconstructed.
+async function withInheritedDependency(t) {
+  const f=await active(t),{steps,pulse,store}=f;
   steps.push(store('茶杯','白瓷杯'));await pulse(1801);
   steps.push(store('杯垫','青木垫'));await pulse(1801);
+  await f.edit(null,`INSERT INTO memory_sources SELECT b.soulId,b.memoryId,b.revision,a.memoryId
+    FROM memory_entries a JOIN memory_entries b USING(soulId)
+    WHERE a.category='cognition' AND b.category='cognition' AND a.rowid<b.rowid`);
+  return f;
+}
+
+test('ACTIVE dependent revisions reject before any command, barrier or partial change',async t=>{
+  const {steps,outputs,w,read,pulse,rows,tool}=await withInheritedDependency(t);
   const before=rows();assert.equal(before.length,2);
   assert.equal(read(null,'SELECT count(*) n FROM memory_sources WHERE memoryId IN (?,?) AND dependsOn IN (?,?)',
     ...before.map(r=>r.memoryId),...before.map(r=>r.memoryId))[0].n,1);
@@ -248,9 +258,7 @@ test('ACTIVE dependent revisions reject before any command, barrier or partial c
 });
 
 test('ACTIVE pure reinforcement preserves the dependent assertion and owner snapshot',async t=>{
-  const {steps,outputs,read,pulse,store,rows,profile,boot,close}=await active(t);
-  steps.push(store('茶杯','白瓷杯'));await pulse(1801);
-  steps.push(store('杯垫','青木垫'));await pulse(1801);
+  const {steps,outputs,read,pulse,store,rows,profile,boot,close}=await withInheritedDependency(t);
   const before=await profile();
   steps.push(store('茶杯','白瓷杯'));await pulse(1801);
   assert.equal(outputs.at(-1).status,'deduplicated');
@@ -258,6 +266,8 @@ test('ACTIVE pure reinforcement preserves the dependent assertion and owner snap
   assert.equal((await profile()).viewVersion,before.viewVersion);
   assert.equal(read(null,'SELECT count(*) n FROM memory_changes')[0].n,0);
   await close();await boot();assert.equal(rows().length,2);
+  assert.equal(read(null,`SELECT 1 FROM memory_sources JOIN memory_entries USING(soulId,memoryId,revision)
+    WHERE category='cognition'`).length,1);
 });
 
 test('ACTIVE duplicate keeps timeline key, real correction retains formation time and can continue',async t=>{
@@ -300,7 +310,7 @@ test('ACTIVE a second-round result cannot send after an owner edit changes the i
 });
 
 for (const via of ['recall','review']) test(`ACTIVE notebook self → ${via} → remember stays off owner profile`,async t=>{
-  const {steps,outputs,pulse,store,rows,tool,profile,read}=await active(t);
+  const {steps,outputs,pulse,store,rows,tool,profile,read,w}=await active(t);
   steps.push(tool('notebook',{operation:'create',kind:'diary',title:'夜记',text:'紫藤记号',audience:'self'}),
     via==='recall'?tool('recall',{query:'紫藤记号',scope:'notes'}):tool('notebook',{operation:'review',kind:'diary',page:0}),
     store('花园','紫藤记号'));
@@ -309,11 +319,12 @@ for (const via of ['recall','review']) test(`ACTIVE notebook self → ${via} →
   assert.equal(outputs[2].status,'remembered');
   const [derived]=rows();assert.equal(derived.owner,0);
   assert.equal(read(null,`SELECT count(*) n FROM memory_sources s JOIN memory_entries e ON e.memoryId=s.dependsOn
-    WHERE s.memoryId=? AND e.category='note'`,derived.memoryId)[0].n,1);
+    WHERE s.memoryId=? AND e.category='note'`,derived.memoryId)[0].n,0);
+  assert.equal(read(w,"SELECT 1 FROM soul_turn_sources WHERE category='note'").length,1);
   assert.doesNotMatch(JSON.stringify(await profile()),/紫藤记号/);
 });
 
-test('ACTIVE forgotten turn input rejects a later remember without a pending command or second barrier',async t=>{
+test('ACTIVE forgotten turn input cannot authorize a projection or block an unrelated remember',async t=>{
   const {steps,outputs,w,read,pulse,store,rows,tool}=await active(t);
   const item=(subject,value)=>({operation:'store',kind:'preference',subject,value});
   steps.push(tool('remember',{items:[item('茶杯','白瓷杯'),item('杯垫','旧杯垫')]}));await pulse(1801);
@@ -322,9 +333,11 @@ test('ACTIVE forgotten turn input rejects a later remember without a pending com
     tool('remember',{operation:'forget',cognitionRef:r.memories[0].cognitionRef}),store('杯垫','青木垫'));
   await pulse(1801);
   assert.equal(outputs.at(-2).status,'forgotten');
-  assert.deepEqual(outputs.at(-1),{status:'rejected',reasonCode:'STALE_VERSION'});
-  assert.equal(rows().length,1);
-  assert.equal(JSON.parse(rows()[0].body).value,'旧杯垫');
+  assert.equal(outputs.at(-1).status,'remembered');
+  const remaining=rows();assert.equal(remaining.length,2);
+  assert.deepEqual(remaining.map(r=>JSON.parse(r.body).value).sort(),['旧杯垫','青木垫'].sort());
+  assert.equal(remaining.find(r=>JSON.parse(r.body).value==='青木垫').owner,0);
+  assert.equal(read(null,"SELECT 1 FROM memory_entries WHERE category='cognition' AND status='forgotten'").length,1);
   assert.deepEqual(read(null,'SELECT status FROM memory_changes').map(r=>r.status),['APPLIED']);
   assert.equal(read(w,"SELECT count(*) n FROM memory_commands WHERE state!='committed'")[0].n,0);
 });

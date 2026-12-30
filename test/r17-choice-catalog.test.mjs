@@ -84,7 +84,7 @@ function fixture(t,{tools=perceptionTownTools,catalogVersion=perceptionCatalogVe
       view(c) {seen.views++;assert.equal(person(c.personaId).toolCatalogVersion,perceptionCatalogVersion);return view;},
       resolve(c,{args}) {
         seen.resolves++;
-        assert.equal(c.sessionId,undefined);
+        assert.equal(c.subjectId,c.personaId);
         return args.destinationRef==='dest-1' || args.proposalRef==='proposal-1' ? {decision:args.operation??args.decision} : null;
       },
       apply(c,call,target,receiptId) {
@@ -123,8 +123,16 @@ test('R17-14 I03→I05→I06 SDK passes exact refs, idempotent choice receipts a
   assert.equal(result.outcome,'completed');
   assert.equal(seen.builds,1);assert.equal(seen.views,1);
   assert.deepEqual(plan(seen.requests[0]).choices,view);
-  for (const name of pair) assert.deepEqual(seen.requests[0].tools.find(x=>x.name===name),normalizeOutboundTools([lifeV10Definition(name)])[0]);
-  assert.deepEqual(seen.outputs.map(x=>x.choice??x.reasonCode),['propose','propose',...decisions,'NOT_AVAILABLE','NOT_AVAILABLE']);
+  for (const name of pair) {
+    const actual=seen.requests[0].tools.find(x=>x.name===name);
+    const [installed]=normalizeOutboundTools([lifeV10Definition(name)]);
+    if (name==='rememberIntent') {
+      assert.match(actual.description,/stateOnly.*propose/);assert.doesNotMatch(actual.description,/not other conversations/);
+      installed.description=actual.description;
+    }
+    assert.deepEqual(actual,installed);
+  }
+  assert.deepEqual(seen.outputs.map(x=>x.choice??x.reasonCode),['propose','propose',...decisions,'NOT_AVAILABLE','INVALID_ARGUMENT']);
   const rows=db.prepare(`SELECT n.callId,n.state,w.origin,w.response,s.decision FROM native_calls n
     JOIN world_calls w ON n.receiptId=w.receipt_id AND n.digest=w.payload_digest
     LEFT JOIN selected s ON n.receiptId=s.receiptId ORDER BY n.rowid`).all();
@@ -140,9 +148,9 @@ test('R17-14 I03→I05→I06 SDK passes exact refs, idempotent choice receipts a
   assert.deepEqual(db.prepare('SELECT * FROM people').get(),before);
 });
 
-test('R17-14 no grant, incomplete pair, older catalog or non-solitude: no projection or choice dispatch',async t=>{
+test('R17-14 no grant, incomplete pair or older catalog: no projection or choice dispatch',async t=>{
   for (const opts of [{installed:false},{tools:['rememberIntent']},{tools:['respond']},{catalogVersion:culinaryCatalogVersion},
-    {route},{route:{...route,scope:'public'}},{channel:{background:true,scope:'group'}}]) {
+    {route,installed:false},{route:{...route,scope:'public'},tools:['respond']}]) {
     const {db,run,seen}=fixture(t,opts);
     const [name,args]=opts.tools?.[0]==='rememberIntent'?['rememberIntent',proposed]:['respond',deferred];
     const result=await run([tool(name,args,'no')],opts.route,opts.channel);
@@ -163,4 +171,15 @@ test('R17-14 rollback if the world receipt cannot be recorded; no automatic retr
   assert.equal(db.prepare('SELECT count(*) n FROM selected').get().n,0);
   assert.equal(db.prepare('SELECT count(*) n FROM world_calls').get().n,0);
   assert.equal(seen.requests.length,1);
+});
+
+for (const kind of ['private','public','group']) test(`R17-22 B · ${kind} uses the installed choice pair without publishing a decision`, async t=>{
+  const {db,run,seen}=fixture(t);
+  const result=await run([tool('respond',deferred,'answer'),tool('respond',deferred,'answer')],
+    {...route,scope:kind},{scope:kind,inFocusWindow:true});
+  assert.equal(result.outcome,'completed');
+  assert.deepEqual(plan(seen.requests[0]).choices,view);
+  assert.deepEqual(seen.outputs.map(x=>x.choice),['defer','defer']);
+  assert.equal(db.prepare('SELECT count(*) n FROM selected').get().n,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM world_effects').get().n,0);
 });

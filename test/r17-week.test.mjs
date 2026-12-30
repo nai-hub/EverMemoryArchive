@@ -15,7 +15,7 @@ import {card,create,data,result,sdk,tool,world} from './ab-fixture.mjs';
 const hour=3600,day=24*hour,start=new Date(2026,5,1).getTime()/1000;
 const [first,peer,second]=['first','peer','second'].map(modelId=>({...originalModel,provider:'test',modelId,id:`test/${modelId}`}));
 const noon=start-12*hour,returnAt=start+7*day;
-const wish='想辨认海边的鸟类',temporary='琥珀标本编号',derived='整理橙色藏品卡',hope='我期待再合作',doubt='我也担心进度';
+const wish='想辨认海边的鸟类',temporary='琥珀标本编号',separateWish='整理橙色藏品卡',hope='我期待再合作',doubt='我也担心进度';
 const recall=(query,scope='cognitions')=>tool('recall',{query,scope,depth:'deep'});
 const change=operation=>({plan})=>tool('rememberIntent',{operation,intentRef:plan.intentions.find(i=>i.text===wish).intentRef});
 
@@ -44,7 +44,7 @@ async function installation(folder,now,initial=[]) {
           assert.equal(outputs.at(-1).tool_call_id,previous.callId);
         }
         if (actor==='bb') assert.ok(!wire.includes(hope) && !wire.includes(doubt));
-        else assert.ok(!wire.includes(temporary) && !wire.includes(derived));
+        else assert.ok(!wire.includes(temporary) && !wire.includes(separateWish));
         const step=request.tools.length && steps[actor].shift();
         const value=!request.tools.length?sdk.assistantText(JSON.stringify({coveredRefs:['E01']})):
           typeof step==='function'?step(data(request),request):step||sdk.assistantText('');
@@ -130,7 +130,7 @@ async function seed(f) {
   const [goal]=await f.pulse(start-4*hour,'aa',tool('rememberIntent',{operation:'create',scope:'personal',text:wish}));
   assert.equal(goal.status,'committed');
   const notes=await f.pulse(start-2*hour,'bb',tool('remember',{operation:'store',kind:'fact',subject:'自己',value:temporary}),
-    recall(temporary),tool('remember',{operation:'store',kind:'wish',subject:'自己',value:derived}));
+    recall(temporary),tool('remember',{operation:'store',kind:'wish',subject:'自己',value:separateWish}));
   assert.deepEqual(notes.map(r=>r.status),['remembered','recalled','remembered']);
   await f.pulse(start-6);
   const [chat,sleep]=await act('bb',start,tool('readChat'),tool('sleep',{duration:hour}));
@@ -239,7 +239,7 @@ function snapshot(f) {
     assert.equal(activity.length,1);assert.equal(activity[0].action,'sleep');assert.equal(activity[0].personaId,'bb');
     const notes=reg(`SELECT e.status,e.soulId,e.memoryId FROM memory_entries e WHERE e.category='cognition' ORDER BY e.rowid`);
     assert.equal(notes.length,2);assert.ok(notes.every(n=>n.soulId===b.soulId));
-    assert.equal(reg(`SELECT 1 FROM memory_sources WHERE memoryId=? AND dependsOn=?`,notes[1].memoryId,notes[0].memoryId).length,1);
+    assert.equal(reg(`SELECT 1 FROM memory_sources WHERE memoryId=? AND dependsOn=?`,notes[1].memoryId,notes[0].memoryId).length,0);
     const merges=reg(`SELECT json_extract(commitRef,'$.result.mergedCount') n FROM memory_receipts WHERE json_valid(commitRef)`);
     // Environment buckets can vary with the generated world ID; never count
     // public weather/spawn records as a resident making a choice.
@@ -265,7 +265,7 @@ async function runningDay(f,d) {
     3:['aa',change('suspend')],
     5:['bb',recall(temporary),(_,r)=>tool('remember',{operation:'forget',cognitionRef:result(r).memories[0].cognitionRef})],
     6:['aa',change('resume')],
-    7:['bb',recall(temporary),recall(derived),recall('aa','personal')],
+    7:['bb',recall(temporary),recall(separateWish),recall('aa','personal')],
   };
   const [a,b,heard]=await f.pulse(end-12*hour,...(choices[d]??[]));
   if (d===2) assert.equal(a.status,'committed');
@@ -273,7 +273,7 @@ async function runningDay(f,d) {
   if (d===5) assert.deepEqual([a.memories[0].value,b.status],[temporary,'forgotten']);
   if (d===7) {
     assert.deepEqual(a.memories,[]);
-    assert.deepEqual(b.memories,[]);
+    assert.deepEqual(b.memories.map(m=>m.value),[separateWish]);
     assert.ok(heard.memories.some(m=>m.source==='social.spoken' && m.description.status==='heard'));
   }
   await f.pulse(end-12*hour+6);
@@ -288,7 +288,7 @@ function verifyDay(s,base,branch,d) {
   const expected=(awake?2:0)+Number(running && d>=2)+s.revision-1;
   assert.equal(s.stats.events-s.stats.env,base.stats.events-base.stats.env+expected);
   assert.equal(s.stats.history,base.stats.history+expected+Number(running && d>=2));
-  assert.deepEqual(s.sources,running && d>=5?['forgotten','revoked']:['active','active']);
+  assert.deepEqual(s.sources,running && d>=5?['forgotten','active']:['active','active']);
   assert.equal(s.stats.jobs,Number(running));assert.equal(s.stats.merges,0);
   assert.equal(s.stats.messages,base.stats.messages+Number(d===8));
   assert.equal(s.stats.inputs,base.stats.inputs+Number(d===8));

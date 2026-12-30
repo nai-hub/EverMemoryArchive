@@ -1,4 +1,4 @@
-import {portableTurn,turnSources} from './soul-provenance.mjs';
+import {portableTurn} from './soul-provenance.mjs';
 import {isResident} from './residents.mjs';
 import {randomUUID} from 'node:crypto';
 import {digest,sessionKey,containsToolProtocol,id as validId} from './runtime.mjs';
@@ -63,12 +63,12 @@ export function townGrowth({db,now,active,worldInstanceId,soulAccess,changed,onN
     const noteRef=randomUUID(),at=Math.floor(ms/1000);
     const body=withdraw?{...old.body,noteRef,audience:'self'}:{noteRef,at,kind:a.kind,audience:a.audience,
       title:a.title,text:a.text,progress:a.progress??null,dueAt:a.dueAt??null};
-    const independent=withdraw?old.independent:portableTurn(db,c.turnId);
-    const sources=turnSources(db,c.turnId).filter(r=>r.memoryId!==old?.memoryId);
+    // This tool writes an authored note, not a copy of the reading list.
+    // The note's own session and prior revision still fence its grants.
+    const independent=withdraw?old.independent:!c.sessionId && !c.bindingVersion;
     personal.put({...c,callId},{category:'note',sourceId:old?.sourceId??randomUUID(),memoryId:old?.memoryId,
       expectedRevision:old?.revision??0,body,independent,owner:body.audience==='owner',ownerProof:receipt,
-      session:withdraw?old.session:c.sessionId??'',proof:digest([receipt,c.turnId,callId,body]),administrative:withdraw,
-      sources:withdraw?[]:sources});
+      session:withdraw?old.session:c.sessionId??'',proof:digest([receipt,c.turnId,callId,body]),administrative:withdraw});
     if (old?.owner || body.audience==='owner') changed();
     if (!withdraw) onNoteSaved?.(c,body);
     return {status:withdraw?'withdrawn':'saved',noteRef,at,kind:body.kind,audience:body.audience};

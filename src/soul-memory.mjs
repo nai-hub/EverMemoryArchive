@@ -255,6 +255,11 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
     // Sleep parent links already inherit prior protections (see revoke).
     // Do not copy an ever-growing list of historical inputs into every batch.
     if (old && !sleep) for (const r of all('SELECT dependsOn FROM memory_sources WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision)) sources.push(r.dependsOn);
+    const prior=old && one('SELECT * FROM memory_grants WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision);
+    // A local edit does not rebind a legacy goal. Check its inherited sources
+    // against the original grant, before computing the new self projection.
+    let grantVersion=pv,scopeWorld=x.scopeWorld??origin,session=x.session??'';
+    if (category==='goal' && prior?.session) session=prior.session;
     let self=!!x.self,owner=!!x.owner,publicUse=!!x.public,independent=!!x.independent;
     for (const dependency of sources) {
       const [source,pin]=dependency.split('@');
@@ -263,7 +268,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       if (pin || sleep) check(g && (!pin || Number(pin)<=g.revision),'STALE_VERSION');
       // A stable personal assertion may inform another private decision.
       // This exception never confers an owner/public/transfer grant.
-      if (!g || ((!g.assertion || migrating) && (!g.self || g.session && g.session!==x.session))) self=false;
+      if (!g || ((!g.assertion || migrating) && (!g.self || g.session && g.session!==session))) self=false;
       if (!g?.public) publicUse=false;
       if (!g?.independent) independent=false;
       // Owner grants for old, independently viewable records cannot be minted
@@ -273,7 +278,6 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       const safeEvidence=x.ownerProof && g?.category==='history' && g.independent && !g.session;
       if (!g?.owner && !legacyView && !safeEvidence) owner=false;
     }
-    let grantVersion=pv,scopeWorld=x.scopeWorld??origin,session=x.session??'';
     if (old) {
       if (active && category==='cognition' && !admin) {
         const before=JSON.parse(one('SELECT body FROM memory_revisions WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision).body);
@@ -287,7 +291,6 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         invalidate(s,id);
         run("UPDATE memory_revisions SET status='superseded',body=NULL WHERE soulId=? AND memoryId=? AND revision=?",s,id,old.revision);
       } else revoke(s,id,active?'superseded':status);
-      const prior=one('SELECT * FROM memory_grants WHERE soulId=? AND memoryId=? AND revision=?',s,id,old.revision);
       self&&=!!prior.self;publicUse&&=!!prior.public;independent&&=!!prior.independent;
       if (sleep) {
         // Refine in place, do not rebind a migrated record to this town.
@@ -413,7 +416,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
         world,p.permissionVersion,i.revision,i.active===2?'suspended':'open');
       if (!row) return;
       const {session,...source}=row;
-      return {...source,independent:!!row.independent && !session};
+      return {...source,independent:!!row.independent && !session,localChoice:!session};
     }
     function compatible(c,ids) {
       if (ids.length<2) return true;
@@ -811,6 +814,13 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
       const ownTrip=personalVisit ? ` OR (g.independent=1 AND g.session='' AND
         json_extract(r.body,'$.source') IN ('resident.arrived','resident.departed') AND
         json_extract(r.body,'$.description.self')=1)` : '';
+      // An actor's state-choice lookup is not an owner or public projection.
+      // Keep ordinary goal history, recall and explicit public searches scoped.
+      const ownGoal=category==='goal' && publicUse && !scope && c.lifeV3 && c.subjectKind==='persona' &&
+        c.subjectId===c.personaId && c.turnId && c.leaseId &&
+        (purpose==='context' && options.continuing===true || purpose==='memory' && options.localGoal && c.callId)
+        ? ` OR (g.independent=1 AND g.session='' AND json_extract(r.body,'$.category')='intention'
+          AND json_extract(r.body,'$.status') IN ('open','suspended'))` : '';
       if (scope==='personal' || purpose==='sleep') filter+=" AND g.session=''";
       if (scope==='session') filter+=" AND g.session<>''";
       if (ids) {filter+=' AND e.memoryId IN (SELECT value FROM json_each(?))';args.push(JSON.stringify(ids));}
@@ -839,7 +849,7 @@ export function personalMemory({store,folder,create=false,migrating=false,waterm
           (SELECT anchor FROM memory_reinforcement a WHERE a.soulId=e.soulId AND a.memoryId=e.memoryId ORDER BY rowid DESC LIMIT 1) anchor
         FROM memory_entries e ${joined} WHERE e.soulId=? AND e.category=? AND e.status='active' AND g.self=1
         AND (g.independent=1 OR (g.scopeWorld=? AND g.permissionVersion=?)) AND (g.session='' OR (g.scopeWorld=? AND g.session=?))
-        AND (?=0 OR g.public=1 ${ownTrip}) ${filter}
+        AND (?=0 OR g.public=1 ${ownTrip} ${ownGoal}) ${filter}
         ORDER BY ${oldest?order.replaceAll('DESC','ASC'):order} LIMIT ? OFFSET ?`,...args,Math.min(512,Math.max(1,limit)),offset);
       return rows.flatMap(r=>{
         const body=JSON.parse(r.body);

@@ -156,7 +156,7 @@ test('I05 禁止正文、公开任务、冒名和跨角色写读。重复原生�
   await f.say(room);f.actions.push(()=>[tool('declineReply',{}),tool('notebook',create())]);
   const attempts=f.requests.length;
   assert.equal(await f.pulse(),'silent');assert.equal(f.requests.length,attempts+1);zero();
-  assert.equal((await f.note(room,{...create(),personaId:'bb'})).reasonCode,'NOT_AVAILABLE');zero();
+  assert.equal((await f.note(room,{...create(),personaId:'bb'})).reasonCode,'INVALID_ARGUMENT');zero();
   const callId=randomUUID(),action=()=>tool('notebook',create(),callId);
   await f.say(room);f.actions.push(action,action);await f.pulse();
   const saved=output(f.requests.at(-1));

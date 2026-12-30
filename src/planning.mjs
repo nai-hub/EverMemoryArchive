@@ -40,40 +40,50 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     const source=scopeOf(turnId);
     return !!source && source.sessionId===(c.sessionId??null) && source.bindingVersion===(c.bindingVersion??null);
   }
-  function scopedIntentions(c,states=[1]) {
+  const canChoose=c=>personal && c.lifeV3 && c.subjectKind==='persona' && c.subjectId===c.personaId;
+  function scopedIntentions(c,states,choices=false) {
+    const localChoice=choices && canChoose(c) && !!c.sessionId;
     const marks=states.map(()=>'?').join(',');
     const nowTick=clock();
-    return rows(`SELECT i.*,s.sessionId AS scopeSessionId,w.origin FROM intentions i JOIN intent_scope s USING(intentId)
+    const visible=rows(`SELECT i.*,s.sessionId AS scopeSessionId,w.origin FROM intentions i JOIN intent_scope s USING(intentId)
       JOIN world_calls w ON w.receipt_id=i.receiptId WHERE i.personaId=? AND i.permissionVersion=?
       AND active IN (${marks}) AND (i.expiresAt IS NULL OR i.expiresAt>?)
-      AND (s.sessionId=? OR (? AND i.scope='personal'))
-      ORDER BY i.rowid DESC LIMIT 64`,c.personaId,c.permissionVersion,...states,nowTick,c.sessionId??'',+!c.sessionId)
+      AND (s.sessionId=? OR (i.scope='personal' AND ?))
+      ORDER BY (? AND s.sessionId=?) DESC,i.rowid DESC LIMIT 64`,c.personaId,c.permissionVersion,...states,nowTick,
+      c.sessionId??'',+(!c.sessionId || localChoice),+localChoice,c.sessionId??'')
       .filter(i=>{
         if (i.expiresAt!=null && i.expiresAt<=nowTick) return false;
         const origin=JSON.parse(i.origin);
         if (personal && origin.runtimeGeneration!==c.runtimeGeneration) return false;
         if (i.scope==='personal') {
-          // Explicit opt-in extends the original scope to solitary life only.
-          // A subsequent edit during solitude must not publish it in a new room.
           if (!scopeOf?.(origin.turnId) || origin.personaId!==c.personaId || origin.permissionVersion!==c.permissionVersion) return false;
           if (personal && !(i.source=personal.localIntent(i))) return false;
           if (!c.sessionId) return true;
           const source=i.sourceEventId && scopeOf(i.sourceEventId);
+          // A personal intention may change state outside its original window. Never
+          // import its target, reminder authority or the original session.
+          if (localChoice && i.source.localChoice && i.scopeSessionId!==c.sessionId && source &&
+              (source.sessionId??'')===i.scopeSessionId) {
+            i.stateOnly=true;
+            return true;
+          }
           return i.scopeSessionId===c.sessionId && source?.sessionId===c.sessionId && source.bindingVersion===(c.bindingVersion??null);
         }
         return i.scopeSessionId===(c.sessionId??'') && sameSession(c,origin.turnId);
-      }).slice(0,32);
+      });
+    // The 32-entry local window and its creation cap predate cross-window
+    // choices. Page the additional refs separately, never displace a local one.
+    return localChoice ? visible : visible.slice(0,32);
   }
   const active=c=>scopedIntentions(c,[1]);
-  const retained=c=>scopedIntentions(c,[1,2]);
+  const retained=c=>scopedIntentions(c,[1,2],true);
   const planRef=c=>ref(c,'plan',c.personaId,calendar(c)?.revision??0);
   const intentRef=(c,i)=>ref(c,'intent',i.intentId,i.revision);
   // This new, lease-bound handle permits only a state choice. It is not a
   // goalRef: no location, reminder, old clock or execution grant travels.
   const choiceRef=(c,r)=>ref(c,'personal-choice',r.memoryId,r.revision);
   function continuing(c) {
-    if (!personal || !c.lifeV3 || c.sessionId || c.bindingVersion || c.route || c.isPublicRoom ||
-        c.room==='public' || ['public','group'].includes(c.scope) || c.subjectId && c.subjectId!==c.personaId) return [];
+    if (!canChoose(c)) return [];
     return personal.list(c,'goal',{purpose:'context',continuing:true,limit:16});
   }
   const itemRef=(c,i)=>ref(c,'appointment',i.itemId,i.revision);
@@ -112,9 +122,15 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     }
     return merged;
   }
+  function stateChoice(intentRef,text,revision,suspended,source) {
+    return planInput({intentRef,text,revision,state:suspended?'suspended':'active',scope:'personal',
+      stateOnly:true,operations:[suspended?'resume':'suspend','withdraw']},source);
+  }
   function view(c,w,s,permits) {
     const nowTick=clock();
-    const intents=(c.lifeV2===true?retained(c):active(c)).map(i=>{
+    const local=c.lifeV2===true?retained(c):active(c);
+    const intents=(w?local:local.slice(0,32)).map(i=>{
+      if (i.stateOnly) return stateChoice(intentRef(c,i),i.text,i.revision,i.active===2,i.source);
       const row={intentRef:intentRef(c,i),goalRef:intentRef(c,i),text:i.text,
         ...(c.lifeV2===true && {state:i.active===2?'suspended':'active'})};
       if (c.lifeV3===true) {
@@ -126,10 +142,9 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       }
       return planInput(row,i.source);
     });
-    for (const r of continuing(c)) intents.push(planInput({intentRef:choiceRef(c,r),text:r.body.text,
-      state:r.body.status==='open'?'active':'suspended',scope:'personal',revision:r.body.revision,
-      stateOnly:true,operations:[r.body.status==='open'?'suspend':'resume','withdraw']},r));
+    for (const r of continuing(c)) intents.push(stateChoice(choiceRef(c,r),r.body.text,r.body.revision,r.body.status==='suspended',r));
     const result={status:'plan',observedAt:nowTick,planRef:planRef(c),intentions:intents,
+      ...(!w && local.length>32 && {partial:true}),
       items:entries(c).filter(i=>!w || (i.startAt<w.endAt && i.endAt>w.startAt)).map(i=>{
         const goal=JSON.parse(i.goal),completed=c.lifeV2===true && goal.kind==='route'?routes.completed(i.itemId):0;
         return planInput({itemRef:itemRef(c,i),goal:goal.label,timeWindow:{startAt:i.startAt,endAt:i.endAt,timeZone:'UTC'},state:i.state,
@@ -184,7 +199,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
     if (call.name==='rememberIntent') {
       const nowTick=clock();
       if (a.operation==='create') {
-        if (retained(c).length>=32) return null;
+        if (scopedIntentions(c,[1,2]).length>=32) return null;
         if (a.expiresAt!==undefined && a.expiresAt<=nowTick) return null;
         if (a.reconsiderAt!==undefined && a.expiresAt!==undefined && a.expiresAt<=a.reconsiderAt) return null;
         let resolvedTarget=null;
@@ -202,7 +217,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       }
       if (a.operation==='suspend' && intention.active!==1 || a.operation==='resume' && intention.active!==2) return null;
       if (a.operation==='revise') {
-        if (a.scope==='session' && intention.scopeSessionId!==(c.sessionId??'')) return null;
+        if (intention.stateOnly || a.scope==='session' && intention.scopeSessionId!==(c.sessionId??'')) return null;
         const effReconsider=a.reconsiderAt!==undefined?a.reconsiderAt:(intention.reconsiderAt??null);
         const effExpires=a.expiresAt!==undefined?a.expiresAt:(intention.expiresAt??null);
         if (effExpires!=null && effExpires<=nowTick) return null;
@@ -291,7 +306,7 @@ export function planning({db,tx,clock,now,person,publish,worldInstanceId,scopeOf
       return emit(c,receiptId,'intent.changed',{status:'committed',operation:a.operation,
         ...(keep?{...(a.text!==undefined && {text:a.text}),intentRef:intentRef(c,{intentId,revision}),
           ...(c.lifeV2===true && {state:a.operation==='suspend'||a.operation==='revise' && target.active===2?'suspended':'active'}),
-          ...(c.lifeV3===true && {scope:scope??'session',
+          ...(target.stateOnly?{scope:'personal',stateOnly:true}:c.lifeV3===true && {scope:scope??'session',
             ...(reconsiderAt!=null && {reconsiderAt}),
             ...(expiresAt!=null && {expiresAt}),
             ...(resolvedTarget && {target:{kind:resolvedTarget.targetKind,id:resolvedTarget.targetId,label:resolvedTarget.targetLabel}})})}:{})},intentId,revision);

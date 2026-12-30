@@ -136,6 +136,21 @@ function createDedupeFixture(t, { catalogVersion = bionicCatalogVersion, tools =
   return { dir, file, db, core, store, rt, worldInstanceId, requests, actions, runTurn, setAccepted: fn => { onAccepted = fn; }, advance: sec => { ms = sec * 1000; }, nowMs: () => ms };
 }
 
+test('owner address replay keeps the original chat experience and still rejects changed content', t => {
+  const { db, core } = createDedupeFixture(t);
+  const entry = { personaId: 'atori', room: 'public', seq: 42, sender: null, speaker: '来信人',
+    text: '今天海风好凉', occurredAt: 200, extract: false };
+  const { eventId } = core.cognition.rememberChat(entry);
+  const get = () => db.prepare('SELECT eventId, fingerprint, projection FROM cognition_history WHERE personaId=?').all('atori');
+  const before = get();
+  const replay = { ...entry, speaker: '船长' };
+  assert.equal(core.cognition.rememberChat(replay).eventId, eventId);
+  assert.throws(() => core.cognition.rememberChat({ ...replay, text: '另一句' }), /CONFLICT/);
+  assert.throws(() => core.cognition.rememberChat({ ...replay, occurredAt: 201 }), /CONFLICT/);
+  assert.throws(() => core.cognition.rememberChat({ ...replay, sender: 'sakana' }), /CONFLICT/);
+  assert.deepEqual(get(), before);
+});
+
 test('HF-08: core.received speaker 透传、跨 6 跳 pv 不重放、recall/emerge 全链回溯与 48h L1 跨 1 跳兼容', async t => {
   const f = createDedupeFixture(t);
   const { db, core } = f;
@@ -751,7 +766,7 @@ test('HF-08 E2E: openTown 下 seen()（含 focusWindow）+ readChat()/readRoom()
   const send = async (op, data) => call(op, { ...data, version: (await call('state')).version, requestId: randomUUID() });
 
   const sAtori = (await send('create', { id: 'atori', name: '亚托莉', address: '主人', profile: '喜欢海边', training: '', avatar: '' })).people.find(p => p.id === 'atori').session;
-  await send('create', { id: 'sakana', name: '小鱼', address: '主人', profile: '喜欢贝壳', training: '', avatar: '' });
+  await send('create', { id: 'sakana', name: '小鱼', address: '船长', profile: '喜欢贝壳', training: '', avatar: '' });
 
   // 1) DM non-focused -> readChat() 写入 1 条
   await send('message', { room: sAtori, text: '私聊第一句：海风好凉', mention: null });
@@ -762,6 +777,12 @@ test('HF-08 E2E: openTown 下 seen()（含 focusWindow）+ readChat()/readRoom()
   );
   assert.equal(await api.pulse(false), 'completed');
   assert.equal(db.prepare("SELECT count(*) n FROM cognition_history WHERE personaId='atori' AND source='message.received' AND json_extract(projection,'$.description.text')='私聊第一句：海风好凉'").get().n, 1);
+
+  const received = text => db.prepare(`SELECT personaId, json_extract(projection,'$.description.speaker') AS speaker
+    FROM cognition_history WHERE source='message.received' AND json_extract(projection,'$.description.text')=? ORDER BY personaId`)
+    .all(text).map(row => [row.personaId, row.speaker]);
+  assert.deepEqual(received('私聊第一句：海风好凉'), [['atori', '主人']]);
+  await send('profile', { id: 'atori', name: '亚托莉', address: '老师', avatar: '' });
 
   // 2) DM inside focusWindow -> seen() 调用 core.received()，同轮再调 readChat() 绝不双写
   ms += 5000;
@@ -774,7 +795,8 @@ test('HF-08 E2E: openTown 下 seen()（含 focusWindow）+ readChat()/readRoom()
   assert.equal(await api.pulse(false), 'completed');
   const dm2Rows = db.prepare("SELECT eventId, projection FROM cognition_history WHERE personaId='atori' AND source='message.received' AND json_extract(projection,'$.description.text')='私聊第二句：带了热乌龙茶'").all();
   assert.equal(dm2Rows.length, 1);
-  assert.equal(JSON.parse(dm2Rows[0].projection).description.speaker, '来信人');
+  assert.equal(JSON.parse(dm2Rows[0].projection).description.speaker, '老师');
+  assert.deepEqual(received('私聊第一句：海风好凉'), [['atori', '主人']]);
 
   // 3) 公开聊天室：先让小鱼进入 public focusWindow 并 @atori，再让亚托莉回复 @sakana；小鱼在 focusWindow 下触发 seen() + 同轮 readRoom() + 跨轮 readRoom()
   ms += 16000;
@@ -794,6 +816,7 @@ test('HF-08 E2E: openTown 下 seen()（含 focusWindow）+ readChat()/readRoom()
     () => sdk.assistantText(''),
   );
   assert.equal(await api.pulse(false), 'completed');
+  assert.deepEqual(received('小鱼先来广场看看'), [['atori', '老师'], ['sakana', '船长']]);
   const atoriFromSakana = db.prepare("SELECT projection FROM cognition_history WHERE personaId='atori' AND source='message.received' AND json_extract(projection,'$.description.text')='我来啦，顺便@亚托莉 一起看灯塔吗'").all();
   assert.equal(atoriFromSakana.length, 1);
   assert.equal(JSON.parse(atoriFromSakana[0].projection).description.speaker, '小鱼');
@@ -810,6 +833,7 @@ test('HF-08 E2E: openTown 下 seen()（含 focusWindow）+ readChat()/readRoom()
   assert.equal(JSON.parse(sakanaFromAtori[0].projection).description.speaker, '亚托莉');
 
   // 4) 跨轮再次 readRoom() 仍不产生双写
+  await send('profile', { id: 'sakana', name: '小鱼', address: '岛主', avatar: '' });
   ms += 16000;
   await send('message', { room: 'public', text: '小鱼再确认一次记录', mention: 'sakana' });
   actions.push(
@@ -817,6 +841,8 @@ test('HF-08 E2E: openTown 下 seen()（含 focusWindow）+ readChat()/readRoom()
     () => sdk.assistantText(''),
   );
   assert.equal(await api.pulse(false), 'silent');
+  assert.deepEqual(received('小鱼先来广场看看'), [['atori', '老师'], ['sakana', '船长']]);
+  assert.deepEqual(received('小鱼再确认一次记录'), [['sakana', '岛主']]);
   assert.equal(db.prepare("SELECT count(*) n FROM cognition_history WHERE personaId='sakana' AND source='message.received' AND json_extract(projection,'$.description.text')='小鱼好呀，下午一起去灯塔'").get().n, 1);
 });
 

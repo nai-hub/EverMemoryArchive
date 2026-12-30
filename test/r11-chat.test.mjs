@@ -143,7 +143,7 @@ test('R11-09 · multi-role public chatroom exposes both user and other personas 
 
   const bbPrior = data(f.requests.at(-1)).prior.map(e => [e.speaker, e.text, e.assertion]);
   assert.deepEqual(bbPrior, [
-    ['来信人', '大家好，今天去哪玩？', 'reportedOnly'],
+    ['朋友', '大家好，今天去哪玩？', 'reportedOnly'],
     ['aa', '我想去灯塔看海。', 'reportedOnly'],
   ]);
 
@@ -153,9 +153,9 @@ test('R11-09 · multi-role public chatroom exposes both user and other personas 
   assert.equal(await f.pulse(false), 'completed');
   const entries = result(f.requests.at(-1)).entries.map(e => [e.speaker, e.text]);
   assert.deepEqual(entries, [
-    ['来信人', '大家好，今天去哪玩？'],
+    ['朋友', '大家好，今天去哪玩？'],
     ['aa', '我想去灯塔看海。'],
-    ['bb觉得呢？' ? '来信人' : '来信人', 'bb觉得呢？'],
+    ['朋友', 'bb觉得呢？'],
     ['bb', '我也想跟aa一起去灯塔！'],
   ]);
 });
@@ -268,6 +268,7 @@ test('R11-11 · ema-tools/4 readChat/sendChat/readRoom, focusWindow low-latency 
     const snap = room.inboxSnapshot(c).find(x => x.room === lily.session);
     assert.equal(snap.inFocusWindow, false);
     assert.equal(snap.recentMessages, undefined);
+    assert.equal(snap.mentionPreview, '朋友发来一条私聊消息');
     room.finish(c, {outcome: 'completed', reply: '只是内部思考，不该发出'});
   });
   assert.equal(db.prepare('SELECT count(*) n FROM town_messages WHERE sender IS NOT NULL').get().n, 0);
@@ -278,11 +279,11 @@ test('R11-11 · ema-tools/4 readChat/sendChat/readRoom, focusWindow low-latency 
   runTurn('lily', c => {
     const readRes = room.port.execute(c, {name: 'readChat', args: {}, callId: randomUUID()}).visible;
     assert.equal(readRes.status, 'history');
-    assert.equal(readRes.entries.length, 2);
+    assert.deepEqual(readRes.entries.map(e => e.speaker), ['朋友', '朋友']);
     assert.equal(room.inFocusWindow('lily', lily.session), true);
     const snap = room.inboxSnapshot(c).find(x => x.room === lily.session);
     assert.equal(snap.inFocusWindow, true);
-    assert.equal(snap.recentMessages.length, 2);
+    assert.deepEqual(snap.recentMessages.map(e => e.speaker), ['朋友', '朋友']);
     assert.equal(snap.unreadCount, 0);
 
     // Cross-room readChat / sendChat to bob's private session is rejected
@@ -442,6 +443,8 @@ test('R11-01~12 E2E · openTown(ema-tools/4) full decoupled chat + cross-scene L
   );
   assert.equal(await f.pulse(false), 'completed');
 
+  assert.equal(data(f.requests.at(-3)).chatInbox.find(x => x.room === 'public').mentionPreview, '朋友在公开聊天室@了你');
+
   // Advance idle for atori -> wakes with public unreadCount=3 -> reads room (sees user + bob), recalls '莉莉', writes notebook, sends public reply
   f.wait(1801);
   const outBase = f.outputs.length;
@@ -517,7 +520,7 @@ test('R11-01~12 E2E · openTown(ema-tools/4) full decoupled chat + cross-scene L
   assert.equal(legHist.messages.at(-2).feedback.reply, 'delivered');
 });
 
-test('P1-1 · same-turn readChat/readRoom without sendChat suppresses implicit prose reply, next-turn focusWindow direct reply works', async t => {
+test('P1-1 · first read never sends; direct reply in a pre-existing window survives rereading', async t => {
   const f = setup(t, {bodyRule: 2, catalogVersion: chatCatalogVersion});
   const sAtori = (await f.add('atori')).people[0].session;
 
@@ -542,17 +545,25 @@ test('P1-1 · same-turn readChat/readRoom without sendChat suppresses implicit p
   assert.equal(h2.messages.at(-2).feedback.reply, 'delivered');
   assert.equal(h2.messages.at(-1).text, '方便呀，现在直接回你！');
 
-  // Turn 3: Already in focusWindow, but calls readChat in this turn without sendChat => still suppressed!
+  // Turn 3: Rereading the original thread does not cancel an already open reply window.
   f.wait(5);
   await f.say(sAtori, '第三句：我又发了一条');
   f.reply.push(
     () => tool('readChat', {}),
-    () => sdk.assistantText('（重新翻完历史决定沉默）'),
+    () => sdk.assistantText('刚看了上一句。'),
   );
   assert.equal(await f.pulse(false), 'completed');
-  assert.equal(count(f, `town_messages WHERE room='${sAtori}' AND sender IS NOT NULL`), 1);
+  assert.equal(count(f, `town_messages WHERE room='${sAtori}' AND sender IS NOT NULL`), 2);
   const h3 = await f.call('history', {room: sAtori, before: 0});
-  assert.equal(h3.messages.at(-1).feedback.reply, 'silent');
+  assert.equal(h3.messages.at(-2).feedback.reply, 'delivered');
+  assert.equal(h3.messages.at(-1).text, '刚看了上一句。');
+
+  f.wait(5);
+  await f.say(sAtori, '第四句');
+  f.reply.push(() => tool('readChat', {}), () => sdk.assistantText(''));
+  assert.equal(await f.pulse(false), 'silent');
+  assert.equal(count(f, `town_messages WHERE room='${sAtori}' AND sender IS NOT NULL`), 2);
+  assert.equal((await f.call('history', {room: sAtori, before: 0})).messages.at(-1).feedback.reply, 'silent');
 });
 
 test('P1-2 · trimToolResult preserves 20-32 latest entries for readRoom({limit:20}) and readChat({limit:32})', async t => {
@@ -601,7 +612,7 @@ test('P2-1 & P2-2 · focusWindow seen triggers alias extraction without duplicat
   await f.add('bob');
 
   // 1) Enter DM focusWindow via Turn 1 readChat + sendChat
-  await f.say(sAtori, '你好呀');
+  await f.say(sAtori, '以后叫我海星');
   f.reply.push(
     () => tool('readChat', {}),
     () => tool('sendChat', {room: sAtori, text: '你好！'}),
@@ -609,16 +620,19 @@ test('P2-1 & P2-2 · focusWindow seen triggers alias extraction without duplicat
   );
   assert.equal(await f.pulse(false), 'completed');
 
+  assert.equal(f.one(`SELECT subject FROM persona_cognitions WHERE personaId='atori' AND kind='owner_alias' AND value='海星'`).subject, 'owner');
+
   // 2) P2-1: Next DM inside focusWindow arrives with alias -> seen() direct receive extracts '小星' without duplicate cognition_history
   f.wait(5);
   const beforeHistCount = count(f, `cognition_history WHERE personaId='atori'`);
-  await f.say(sAtori, '以后叫你小星');
+  await f.say(sAtori, '以后叫你小星，以后叫我船长');
   f.reply.push(() => sdk.assistantText('记住啦，叫我小星！'));
   assert.equal(await f.pulse(false), 'completed');
   const afterHistCount = count(f, `cognition_history WHERE personaId='atori'`);
   // Only 1 message.received + 1 speech.self (not duplicated by seen extract)
-  const receivedRows = f.db.prepare(`SELECT count(*) n FROM cognition_history WHERE personaId='atori' AND source='message.received' AND json_extract(projection,'$.description.text')='以后叫你小星'`).get().n;
+  const receivedRows = f.db.prepare(`SELECT count(*) n FROM cognition_history WHERE personaId='atori' AND source='message.received' AND json_extract(projection,'$.description.text')='以后叫你小星，以后叫我船长'`).get().n;
   assert.equal(receivedRows, 1);
+  assert.equal(f.one(`SELECT subject FROM persona_cognitions WHERE personaId='atori' AND kind='owner_alias' AND value='船长'`).subject, 'owner');
   assert.ok(afterHistCount >= beforeHistCount + 1);
   assert.equal(f.db.prepare(`SELECT count(*) n FROM persona_cognitions WHERE personaId='atori' AND kind='self_alias' AND value='小星'`).get().n, 1);
 

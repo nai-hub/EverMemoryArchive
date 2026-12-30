@@ -30,7 +30,7 @@ async function fixture(t) {
   async function req(op,w,body) {
     const headers={'content-type':'application/json'};
     if (w) Object.assign(headers,{'x-ema-world':w.worldInstanceId,'x-ema-scope':w.scope,'x-ema-generation':String(w.runGeneration)});
-    const res=await api.handle({method:body?'POST':'GET',path:'/town/'+op,headers,body:body && {requestId:randomUUID(),...body}});
+    const res=await api.handle({method:body?'POST':'GET',path:'/town/'+op,headers,body:body && (op==='growth'?body:{requestId:randomUUID(),...body})});
     assert.equal(res.status,200,`${op}: ${res.body.error}`);return res.body;
   }
   function read(w,fn) {
@@ -60,8 +60,8 @@ async function fixture(t) {
   return {a,b,req,read,pulse,message,transfer,steps,requests,outputs,grant};
 }
 
-test('R16-06 · R17-01 · readChat 原文与笔记留在原地，独立形成的偏好供本人跨地使用',async t=>{
-  const {a,b,read,grant,pulse,message:send,transfer,steps,requests,outputs}=await fixture(t);
+test('R16-06 · R17-01 · readChat 原文留在原地，独立形成的偏好和本人无会话笔记可跨地使用',async t=>{
+  const {a,b,read,req,grant,pulse,message:send,transfer,steps,requests,outputs}=await fixture(t);
   const message='私信样本紫藤花',preference='合成偏好紫色花束',diary='合成日记花架';
   const room=await send(message);
   await pulse(); // close the original notification without opening chat
@@ -87,13 +87,12 @@ test('R16-06 · R17-01 · readChat 原文与笔记留在原地，独立形成的
       WHERE r.turnId=? AND n.state='returned' AND n.receiptId=r.receipt AND json_extract(r.result,'$.status')='saved'`).get(turnId));
   });
   const note=grant('note',diary);
-  assert.equal(note.owner,1);assert.equal(note.independent,0);assert.equal(note.public,0);
+  assert.equal(note.owner,1);assert.equal(note.independent,1);assert.equal(note.public,0);
   const restricted=grant('cognition',preference);
   assert.equal(restricted.origin,a.worldInstanceId);
   assert.equal(restricted.self,1);assert.equal(restricted.owner,1);
   assert.equal(restricted.public,0);assert.equal(restricted.independent,0);
-  // Another independent wake has no focus or read tool, but the actual
-  // selected preference must not let it launder the first turn's data.
+  // A later wake admits the preference, not the original chat.
   const later=requests.length,derived='再加工的花园札记';
   steps.push(tool('notebook',{operation:'create',kind:'diary',title:'另一天',text:derived,audience:'self'}));
   await pulse(1801);
@@ -104,7 +103,7 @@ test('R16-06 · R17-01 · readChat 原文与笔记留在原地，独立形成的
   read(a,db=>{
     assert.equal(db.prepare('SELECT restrictedBy FROM soul_turn_inputs WHERE turnId=?').get(requests[later].sessionId).restrictedBy,'memory');
   });
-  assert.equal(grant('note',derived).independent,0);
+  assert.equal(grant('note',derived).independent,1);
   assert.equal(grant('note',derived).owner,0);
   await transfer(b,'alice');
   read(b,db=>{
@@ -116,11 +115,18 @@ test('R16-06 · R17-01 · readChat 原文与笔记留在原地，独立形成的
   for (const query of [message,preference,diary,derived]) steps.push(tool('recall',{query}));
   await pulse(1801);
   assert.equal(steps.length,0);
-  assert.deepEqual(outputs.slice(-4).map(r=>r.status),['unknown','recalled','unknown','unknown']);
+  assert.deepEqual(outputs.slice(-4).map(r=>r.status),['unknown','recalled','recalled','recalled']);
   const [item]=outputs.at(-3).memories;
   assert.equal(item.value,preference);assert.equal(item.shareable,false);assert.equal(item.pastWorld,true);
   assert.ok(data(requests[start]).memoryCues.personaCognitions.preferencesAndTraits.some(r=>r.value===preference));
-  for (const value of [message,diary,derived]) assert.ok(!JSON.stringify(requests.slice(start).map(data)).includes(value));
+  assert.ok(!JSON.stringify(requests.slice(start).map(data)).includes(message));
+  for (const [i,value] of [[-2,diary],[-1,derived]]) {
+    const note=outputs.at(i).memories.find(m=>m.category==='note' && m.text===value);
+    assert.equal(note.shareable,false);
+  }
+  const id=(await req('state',b)).people.find(p=>p.name==='alice').id;
+  const page=await req('growth',b,{schemaVersion:2,id,tab:'diary',cursor:null});
+  assert.ok(JSON.stringify(page).includes(diary));assert.ok(!JSON.stringify(page).includes(derived));
   assert.deepEqual(grant('cognition',preference),restricted);
 });
 
@@ -199,7 +205,7 @@ test('R16-06 · ambiguous public mention is rejected instead of selecting the fi
   read(a,db=>assert.deepEqual(db.prepare("SELECT mention FROM town_messages WHERE room='public'").all().map(m=>m.mention),['bob']));
 });
 
-test('R16-06 · a later read retracts an earlier provisional grant and blocks derived personal intentions',async t=>{
+test('R16-06 · later reading neither rewrites an earlier grant nor strands a self-only personal intention',async t=>{
   const {a,b,read,grant,pulse,message,transfer,steps,outputs,requests}=await fixture(t);
   await message('仅供本地的问候');await pulse();
   const index=requests.length,preference='预先记录的茶盏',intention='稍后擦拭茶盏';
@@ -214,16 +220,18 @@ test('R16-06 · a later read retracts an earlier provisional grant and blocks de
     assert.equal(portableTurn(db,turnId),false);
   });
   const restricted=grant('cognition',preference);
-  assert.equal(restricted.independent,0);assert.equal(restricted.owner,1);assert.ok(restricted.revision>1);
+  assert.equal(restricted.independent,1);assert.equal(restricted.owner,1);assert.equal(restricted.revision,1);
   const goal=grant('goal',intention);
-  assert.equal(goal.self,1);assert.equal(goal.owner,0);assert.equal(goal.independent,0);
+  assert.equal(goal.self,1);assert.equal(goal.owner,0);assert.equal(goal.public,0);assert.equal(goal.independent,1);
   await transfer(b,'alice');
   const start=requests.length;
   steps.push(tool('recall',{query:preference}));await pulse(1801);
   assert.equal(outputs.at(-1).status,'recalled');
   assert.equal(outputs.at(-1).memories[0].value,preference);
   assert.equal(outputs.at(-1).memories[0].shareable,false);
-  assert.ok(!JSON.stringify(data(requests[start])).includes(intention));
+  const [choice]=data(requests[start]).plan.intentions;
+  assert.equal(choice.text,intention);assert.equal(choice.stateOnly,true);assert.ok(!choice.goalRef);
+  assert.doesNotMatch(JSON.stringify(data(requests[start])),/仅供本地的问候/);
   read(b,db=>{
     const packet=JSON.stringify(db.prepare('SELECT body FROM cognition_soul UNION ALL SELECT body FROM goal_soul').all());
     assert.equal(packet.includes(preference),false);assert.equal(packet.includes(intention),false);

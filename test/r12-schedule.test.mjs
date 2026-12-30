@@ -41,9 +41,10 @@ test('R12-09 Unit: buildStimuliText 空闲刺激增强 + 普通对话不混入�
   );
 
   assert.match(initStim, /傍晚/);
-  assert.match(initStim, /饿 吃东西/);
-  assert.match(initStim, /困 休息 睡觉/);
-  assert.doesNotMatch(initStim, /渴 喝水/);
+  assert.match(initStim, /饥饿/);
+  assert.doesNotMatch(initStim, /吃东西|休息|睡觉/);
+  assert.match(initStim, /困倦/);
+  assert.doesNotMatch(initStim, /口渴/);
   assert.match(initStim, /整理贝壳标本/);
   assert.doesNotMatch(initStim, /已暂停事项不应出现/);
   assert.match(initStim, /晚上读完灯塔守夜人/);
@@ -58,7 +59,8 @@ test('R12-09 Unit: buildStimuliText 空闲刺激增强 + 普通对话不混入�
     { isInitiative: true, life: { body: { hunger: 'low', thirst: 'high', fatigue: 'low' } }, plan: {}, wishes: [] },
   );
   assert.match(morningStim, /清晨/);
-  assert.match(morningStim, /渴 喝水/);
+  assert.match(morningStim, /口渴/);
+  assert.doesNotMatch(morningStim, /喝水/);
 
   // 2) 普通对话回合（extra.isInitiative !== true）不将无关 wish/body/intentions 塞入刺激词
   const chatStim = buildStimuliText(
@@ -72,7 +74,7 @@ test('R12-09 Unit: buildStimuliText 空闲刺激增强 + 普通对话不混入�
       wishes: [{ kind: 'wish', subject: '灯塔', value: '无关愿望灯塔秘境' }],
     },
   );
-  assert.doesNotMatch(chatStim, /无关愿望灯塔秘境|秘密念头|秘密约定|饿 吃东西|傍晚/);
+  assert.doesNotMatch(chatStim, /无关愿望灯塔秘境|秘密念头|秘密约定|饥饿|傍晚/);
 
   // 3) emerge() 在 isInitiative=true 时输出 personalDrivers，普通会话不输出
   const dir = mkdtempSync(join(tmpdir(), 'ema-r12-sched-unit-'));

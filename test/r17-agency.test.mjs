@@ -7,7 +7,7 @@ import {openStore} from '../src/store.mjs';
 import {digest,runtime} from '../src/runtime.mjs';
 import {cognition} from '../src/cognition.mjs';
 import {perceptionCatalogVersion,perceptionTownTools} from '../src/tool-catalog.mjs';
-import {setup,tool,data,sdk} from './ab-fixture.mjs';
+import {setup,tool,data,sdk,result} from './ab-fixture.mjs';
 
 // P03/07/08: synthetic frozen I08 views; actual I07 delivery is covered in R15-06.
 function fixture(t) {
@@ -114,8 +114,27 @@ for (const choice of ['say','sendChat','remember','none']) test(`R17-06 · same 
   for (const request of f.requests) {
     const prompt=request.systemPrompt.split('\n').slice(0,-1).join('\n');
     assert.doesNotMatch(prompt,/请直接用 say|不要再去公开聊天室|先用 use 关灯|务必调用|请优先|先调用 controlActivity|先调 recall/);
+    assert.doesNotMatch(prompt+' '+request.tools.map(t=>t.description).join(' '),
+      /不得披露私聊|勿泄露隐私|勿记录私聊|勿直接抄录私聊|not other conversations|禁止复述|不得复述/);
     assert.match(prompt,/光照/);
     assert.match(prompt,/targetRef/);
     assert.match(prompt,/成功回执/);
   }
+});
+
+
+test('R17-22 D · 未开放、参数不符与本人沉默分开；正文里的工具名不是调用',async t=>{
+  const f=setup(t,{catalogVersion:perceptionCatalogVersion,bodyRule:2});
+  await f.add('aa');await f.say('public','在吗','aa');
+  const text='我看到了 say 和 sendChat，暂时不想发言。';
+  f.reply.push(()=>tool('compose',{text}),()=>tool('say',{text,extra:true}),
+    ()=>tool('sendChat',{room:'public',text}),()=>sdk.assistantText(''));
+  assert.equal(await f.pulse(false),'completed');
+  const [missing,bad,sent]=f.requests.slice(1).map(result);
+  assert.equal(missing.reasonCode,'CAPABILITY_UNAVAILABLE');assert.match(missing.reasonHint,/未开放/);
+  assert.equal(bad.reasonCode,'INVALID_ARGUMENT');assert.match(bad.reasonHint,/参数/);
+  assert.equal(sent.status,'sent');
+  assert.equal(f.one("SELECT count(*) n FROM facts WHERE kind='social.spoken'").n,0);
+  assert.equal(f.one("SELECT count(*) n FROM town_messages WHERE sender='aa' AND text=?",text).n,1);
+  assert.equal(f.one('SELECT count(*) n FROM gate_attempt').n,4);
 });

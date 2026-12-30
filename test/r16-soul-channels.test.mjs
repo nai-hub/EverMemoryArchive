@@ -24,14 +24,15 @@ function fixture(t) {
     assert.ok(actors.confirm(ack));
     return ack.turnId;
   };
-  db.exec(`CREATE TABLE town_people(id TEXT PRIMARY KEY,name TEXT,session TEXT,version INTEGER,sharing INTEGER);
+  db.exec(`CREATE TABLE town_people(id TEXT PRIMARY KEY,name TEXT,address TEXT,session TEXT,version INTEGER,sharing INTEGER);
     CREATE TABLE town_presence(personaId TEXT PRIMARY KEY,soulId TEXT,generation INTEGER,state TEXT);
     CREATE TABLE mat_activities(personaId TEXT,status TEXT,action TEXT);
-    INSERT INTO town_people VALUES('aa','甲','private-a',1,1),('bb','乙','private-b',1,1);
+    INSERT INTO town_people VALUES('aa','甲','老师','private-a',1,1),('bb','乙','船长','private-b',1,1);
     INSERT INTO town_presence VALUES('aa','s1',1,'PRESENT'),('bb','s2',1,'PRESENT')`);
   const registry=new Map([['s1',1],['s2',1]]);
   bindResidents(db,({soulId,generation})=>registry.get(soulId)===generation);
-  const identity={person:id=>one('SELECT * FROM town_people WHERE id=?',id)};
+  const person=id=>one('SELECT * FROM town_people WHERE id=?',id);
+  const identity={person,must(id){const p=person(id);assert.ok(p);return p;}};
   for (const personaId of ['aa','bb']) actors.register({personaId,profile:'fixture',tools:[],catalogVersion:chatCatalogVersion});
   const controls=[],sends=[],queries=[];
   const qq={worldId:'mock-qq',exclusiveSender:true,authorize:()=>true,verify:event=>event,
@@ -126,7 +127,9 @@ test('R16-06 · departure closes windows and reminders, not history; return fabr
   const c=f.actors.claim('aa',tx(()=>room.offer(f.now())));
   const old=tool(c,'sendChat',{room:'public',text:'before'});
   assert.equal(old.status,'sent');
-  assert.equal(tool(c,'readChat',{}).status,'history');
+  const read=tool(c,'readChat',{});
+  assert.equal(read.status,'history');
+  assert.equal(read.entries[0].speaker,'老师');
   f.message('public','aa');f.message('private-a');
   assert.equal(room.inFocusWindow('aa','public'),true);
   assert.throws(()=>room.depart('aa'),/TRANSACTION_REQUIRED/);

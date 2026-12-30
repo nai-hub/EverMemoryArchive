@@ -390,7 +390,7 @@ test('R13-13: openCore run/context/handle wire ema-tools/6 use validation and ke
 
   const v6CallsA = db.prepare(`SELECT n.state FROM native_calls n JOIN turns t USING(turnId)
     WHERE t.turnId=? ORDER BY n.rowid`).all(resV6a.turnId);
-  assert.deepEqual(v6CallsA.map(r => r.state), ['returned', 'NOT_AVAILABLE', 'NOT_AVAILABLE']);
+  assert.deepEqual(v6CallsA.map(r => r.state), ['returned', 'INVALID_ARGUMENT', 'INVALID_ARGUMENT']);
 
   // v6 actor turn 2: valid v6 use (2 inputRefs + text) passes core.handle validV6 gate into dispatch ('pending' before Step 2 world.mjs)
   const wakeV6b = core.signal({ personaId: 'actor_v6', sourceId: 'turn-v6-b', contentRef: 'initiative', deadline: ms + 600_000 });
@@ -401,7 +401,7 @@ test('R13-13: openCore run/context/handle wire ema-tools/6 use validation and ke
   const v6CallsB = db.prepare(`SELECT n.state FROM native_calls n JOIN turns t USING(turnId)
     WHERE t.turnId=? ORDER BY n.rowid`).all(resV6b.turnId);
   assert.equal(v6CallsB.length, 1);
-  assert.notEqual(v6CallsB[0].state, 'NOT_AVAILABLE');
+  assert.equal(v6CallsB[0].state, 'returned');
 
   // v5 actor: receives v5 use schema, rejects 2 inputRefs or text, preserves 1 inputRef + remember
   const reqCountBeforeV5 = requests.length;
@@ -422,5 +422,5 @@ test('R13-13: openCore run/context/handle wire ema-tools/6 use validation and ke
 
   const v5Calls = db.prepare(`SELECT n.state FROM native_calls n JOIN turns t USING(turnId)
     WHERE t.personaId='actor_v5' ORDER BY n.rowid`).all();
-  assert.deepEqual(v5Calls.map(r => r.state), ['returned', 'NOT_AVAILABLE', 'NOT_AVAILABLE', 'returned']);
+  assert.deepEqual(v5Calls.map(r => r.state), ['returned', 'INVALID_ARGUMENT', 'INVALID_ARGUMENT', 'returned']);
 });
