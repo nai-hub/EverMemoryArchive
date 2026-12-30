@@ -54,6 +54,7 @@ export function validate(data,world,prior){
   const ids=new Set(data.places.map(p=>p.id));
   verify(ids.size===data.places.length&&data.places.every(p=>word(p.id)&&word(p.label)));
   verify(data.edges.every(e=>ids.has(e.from)&&ids.has(e.to)));
+  verify(new Set(data.actors.map(a=>a.id)).size===data.actors.length);
   verify(data.actors.every(e=>/^[a-f0-9]{64}$/.test(e.id)&&word(e.label)&&
     (e.motion?e.place==null&&data.edges.some(r=>r.from===e.motion.from&&r.to===e.motion.to)&&
       ['moving','paused'].includes(e.motion.state)&&e.motion.progress>=0&&e.motion.progress<=1:ids.has(e.place))));
@@ -64,6 +65,9 @@ export function validate(data,world,prior){
       verify(['tick','seq','version','generatedAt'].every(k=>w[k]>=prior.watermark[k]));
     }
   }
+  const same=prior&&prior.worldInstanceId===data.worldInstanceId&&prior.runGeneration===data.runGeneration&&
+    prior.visualRevision===data.visualRevision&&prior.permissionVersion===data.permissionVersion;
+  assignLooks(data,same?portraits.get(prior):null);
   return data;
 }
 
@@ -90,13 +94,24 @@ const propTable={
     'cup-blue':[28,506,381,37,.87],rice:[46,679,367,48,.95],apple:[32,756,367,63,.99],water:[31,1000,504,82,.99]}
 };
 const portraits=new WeakMap();
-export function portrait(data,id){
-  // Use independent public silhouettes on the same screen. The host owns
-  // the association with a name, no actor identifier goes to the renderer.
-  if(!portraits.has(data)){
-    const looks=['sage','star','tide','guest'];
-    portraits.set(data,new Map(data.actors.map(p=>p.id).sort().map((key,i)=>[key,looks[i%looks.length]])));
+function assignLooks(data,previous){
+  // Keep a look only while this person remains visible under the same grant.
+  // The renderer receives silhouettes, never the public actor identifiers.
+  const looks=['sage','star','tide','guest'],counts=new Map(looks.map(look=>[look,0]));
+  const current=new Map(),unassigned=[];
+  for(const {id} of data.actors){
+    const look=previous?.get(id);
+    if(!look){unassigned.push(id);continue;}
+    current.set(id,look);counts.set(look,counts.get(look)+1);
   }
+  for(const id of unassigned.sort()){
+    const look=looks.reduce((a,b)=>counts.get(a)<=counts.get(b)?a:b);
+    current.set(id,look);counts.set(look,counts.get(look)+1);
+  }
+  portraits.set(data,current);
+}
+export function portrait(data,id){
+  if(!portraits.has(data))assignLooks(data);
   return portraits.get(data).get(id)??'guest';
 }
 export function seen(data,place){
