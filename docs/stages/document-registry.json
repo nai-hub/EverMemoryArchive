@@ -511,13 +511,13 @@
       "path": "docs/stages/rebuild/18-开放接口与开源Mod生态开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十八阶段 · M1 实施记录、多包组合、计时移动与可选空间字段、引擎无关接口、官方 PixiJS WebGL 选型、复测与预算、共用渲染核心、高清样板、授权场景与 L4 隔离、四层扩展及 CLI"
+      "purpose": "第十八阶段 · M1 实施记录、多包组合、计时移动与可选空间字段、引擎无关接口、官方 PixiJS WebGL 选型、复测与预算、共用渲染核心、晴潮来信高清样板、隔离投影与受信 L4 只读前置、四层扩展及 CLI"
     },
     {
       "path": "docs/stages/rebuild/18-大地图与聊天抽屉UI设计指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十八阶段工坊与官方样板 UI：双态基准、房屋显隐与授权选景、高清角色和场景亲验、独立聊天、居民交互与权限隔离"
+      "purpose": "第十八阶段工坊与官方样板 UI：双态基准、房屋显隐与授权选景、高清角色和场景视觉委托与验收、独立聊天、居民交互与权限隔离"
     },
     {
       "path": "docs/stages/rebuild/19-官方像素世界可视化插件开发计划.md",
@@ -541,7 +541,7 @@
       "path": "docs/stages/rebuild/20-玩家具身化与生活玩法开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第二十阶段 · 玩家入口独立审批、无图操作、精确空间样例、及时听闻、物权交接与故障恢复"
+      "purpose": "第二十阶段 · 六地点独立居民演练、双视口、听闻决策、触及与交接、Mod 外观、临时槽与首版八批复验"
     },
     {
       "path": "docs/stages/rebuild/待开发功能-Bilibili只读接口修复开发计划.md",
