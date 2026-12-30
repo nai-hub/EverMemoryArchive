@@ -157,3 +157,24 @@ test('R20 first · handoff views for both participants, no bystander, memory or 
   assert.equal(one(`SELECT count(*) n FROM outbox JOIN facts USING(eventId) WHERE kind IN ('resident.handoff','handoff.changed') AND (purpose<>'view' OR recipientRef<>'star')`).n,0);
   send(state().leave);send(state().join);assert.doesNotMatch(state().life.summary,/谢绝/);
 });
+
+test('R20-10 · garden: speech crosses the fence, gifts do not; walk to the gate for both directions',async t=>{
+  const {make,go,walk,land,state,player,one,core,life,native}=fixture(t);make();go('garden');
+  const personaId='star';let moved;
+  core.incoming(core.signal({personaId,sourceId:randomUUID(),contentRef:'initiative',deadline:61000}));
+  await core.run(personaId,{sdk,synthetic:async({wire})=>{
+    const {input,messages}=JSON.parse(wire),output=messages.find(m=>m.type==='tool_call_output');
+    if(output){moved=JSON.parse(output.output);return sdk.assistantText('');}
+    return tool('move',{destinationRef:input.scene.destinations.find(d=>d.name==='篱笆菜园').destinationRef},'enter');
+  }});
+  assert.equal(moved.status,'committed');walk(680,308);land();
+  const view=state(),star=view.listeners.find(x=>x.name==='星渡');
+  assert.ok(Math.hypot(star.x-680,star.y-308)<80);
+  assert.equal(view.life.actions.some(a=>a.label.includes('赠送')),false);
+  assert.equal(player.act({requestId:randomUUID(),ref:star.ref,text:'门边见。'}).status,'committed');
+  core.drain();assert.ok(core.memories('star').some(m=>m.description.text==='门边见。'));
+  walk(695,330,'blocked');walk(748,320);assert.ok(state().walk.motion.path.length>2);land();
+  const owner=one('SELECT actorId FROM player_binding').actorId;
+  life(/提议.*星渡/);await native(/接受/);await native(/提议/);life(/接受/);
+  assert.equal(one(`SELECT owner FROM world_entities WHERE state='{"coast":"chime"}'`).owner,owner);
+});
