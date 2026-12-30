@@ -4,3 +4,4 @@ Original prompt: 阅读引用的 EMA 对话，接续原工坊可视化工作。�
 - 只做离线样例。原工坊、实库和发布保持不动。后续先确认画质，20-M0 单独评审玩家身份与权限。
 - R18-17。首轮技术页图形对照完成。旧书房视觉被否决，按要求撤下 Canvas 2D / DOM 绘制。bench.html 仅限技术基准，PixiJS 8.24.0 WebGL 和同输入文字，缺图与上下文丢失退文字。已修独立 QA 发现的暂停恢复和 600px 抽屉问题。
 - 复验通过 pnpm build:scene-lab、pnpm build、专项 38/38、断网双视口、资源释放、Web Game 客户端截图与状态。主管实测 1366/390 首绘 83.9/75ms，帧间隔 p95 29.2/16.9ms。另三轮桌面中有一轮为 33.7ms。见开发指南 §6。下一步只交 R18-18 首版画质，复核 UI 指南 §1、§5、A2、H3、I、F/G。
+- 2026-12-30 · 负责人委托视觉判断。晴潮来信见 `index.html`，室内与外观分包；三档常服、红瓦书房五层、合成往返、聊天和降级，独立 QA 复验通过。离线图集依赖 `pnpm build:scene-lab`、`python3 scripts/scene-study/prepare.py` 及本机原料。`node scripts/browser-coast.mjs` 双视口，详见 18 指南 #coast-evidence。未签收正式宿主与玩家入口，未发布。

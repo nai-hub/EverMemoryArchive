@@ -24,7 +24,7 @@
           sw <= 0 || sh <= 0 || sx + sw > w || sy + sh > h) throw Error('Invalid sprite frame');
       let entry = images.get(image);
       if (!entry) {
-        const source = new ImageSource({resource: image, width: w, height: h, scaleMode: 'nearest'});
+        const source = new ImageSource({resource: image, width: w, height: h, scaleMode: 'nearest', minFilter: 'linear'});
         images.set(image, entry = {source, frames: new Map(), bytes: w * h * 4});
       }
       entry.used = true;

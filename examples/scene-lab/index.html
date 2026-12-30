@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>海边小镇 · 晴潮来信</title>
+  <link rel="stylesheet" href="../reading-room/ui.css">
+  <link rel="stylesheet" href="study.css">
+  <script defer src="pixi-view.js"></script>
+  <script defer src="renderer.js"></script>
+  <script defer src="porch.js"></script>
+  <script defer src="study.js"></script>
+  <script defer src="../reading-room/ui.js"></script>
+</head>
+<body>
+  <!-- 星渡邮局图标与聊天结构来自 plugin/workbenches/ema-friends/ui/town.html。 -->
+  <svg hidden aria-hidden="true"><defs>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11a9 8 0 0 1-10 8l-6 2 1-4a9 8 0 1 1 15-6Z"/><path d="M8 11h.1m3.9 0h.1m3.9 0h.1"/></symbol>
+      <symbol id="i-flower" viewBox="0 0 24 24"><path d="M8 7c-1-7 9-7 8 0 7-2 9 7 3 8 3 6-5 10-7 4-3 6-10 2-7-4-6-1-4-10 3-8Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
+      <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3-8zm8 3L21 3"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 22S4 15 4 10a8 8 0 1 1 16 0c0 5-8 12-8 12Z"/><circle cx="12" cy="10" r="3"/></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></symbol>
+  </defs></svg>
+  <main id="world" aria-label="海边小镇">
+    <canvas id="map" tabindex="0" aria-label="海岸地图" aria-describedby="map-help description">请打开文字视图。</canvas>
+    <div id="notice" role="status">正在加载离线地图…</div>
+    <!-- 固定的虚构天气、世界时间，和下面的样例信件属于同一天下午。 -->
+    <button id="world-card" aria-controls="preview" aria-expanded="false">
+      <span class="hud plate">
+        <svg aria-hidden="true"><use href="#i-pin"/></svg><b title="海边小镇">海边小镇</b>
+        <i class="divider"></i><i class="sun" role="img" title="晴" aria-label="晴"></i><time>17:42</time>
+      </span>
+      <span class="ribbon">离线样例 <span>小镇导览</span><svg aria-hidden="true"><use href="#i-back"/></svg></span>
+    </button>
+    <section id="preview" aria-labelledby="preview-title" hidden>
+      <header><h1 id="preview-title" tabindex="-1">海边小镇 · 晴潮来信</h1>
+        <button id="close-preview" aria-label="关闭角色试播"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <p id="description" role="status">正在读取场景…</p>
+      <fieldset id="playback" disabled>
+        <legend>人物与地点</legend>
+        <div class="tools"><button type="button" id="visit">去红瓦书房</button><button type="button" id="pier">看栈桥</button></div>
+        <label>朋友<select id="friend"><option value="star">亚托莉</option><option value="sage">缪缪</option><option value="tide">苍星怜</option><option value="whale">大肥鱼</option></select></label>
+        <label>源帧<select id="size"><option value="128">128</option><option value="192">192</option><option value="256" selected>256</option></select></label>
+        <div class="tools"><button id="stand" type="button">站立</button><button id="walk" type="button">向南走</button>
+          <button type="button" id="near">近看</button></div>
+        <div class="tools"><button id="prev" type="button" aria-label="上一帧">‹</button>
+          <output id="frame">站立</output>
+          <button id="next" type="button" aria-label="下一帧">›</button>
+          <button id="restart" type="button">重播</button></div>
+      </fieldset>
+      <div id="pan" role="group" aria-label="平移镜头">
+        <button data-pan="Left">向左</button><button data-pan="Right">向右</button><button data-pan="Up">向上</button><button data-pan="Down">向下</button>
+        <output id="scale" aria-label="当前倍率"></output>
+      </div>
+      <small id="map-help">点红瓦屋查看书房，点人物选中，再点一次试走。空格播放或暂停，[ ] 逐帧。拖动或方向键平移，滚轮、双指或 ＋ / − 缩放，Home 回中。</small>
+    </section>
+    <section id="house" aria-label="红瓦书房" hidden>
+      <div class="roof-options" role="group" aria-label="住宅视图">
+        <button data-view="auto">自动</button><button data-view="outside">外观</button><button data-view="inside">室内</button>
+        <button id="leave" aria-label="返回全景"><svg><use href="#i-close"/></svg></button>
+      </div>
+      <div><button id="tour">试播往返</button><button id="desk-light">关灯</button><button id="read">回到座位</button></div>
+      <output id="tour-label"></output>
+    </section>
+    <div class="hud zoom" role="group" aria-label="镜头">
+      <button id="zoom-in" aria-label="放大" title="放大 (+)"><svg><use href="#i-add"/></svg></button>
+      <i class="divider"></i>
+      <button id="zoom-out" aria-label="缩小" title="缩小 (−)"><svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg></button>
+      <i class="divider"></i>
+      <button id="reset" aria-label="回中" title="回中 (Home)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/><circle cx="12" cy="12" r="1"/></svg></button>
+    </div>
+  </main>
+  <button id="handle" class="hud" aria-label="展开聊天" aria-controls="drawer" aria-expanded="false">
+    <svg class="arrow"><use href="#i-back"/></svg><svg class="chat-icon"><use href="#i-chat"/></svg><span id="unread" class="count" hidden></span>
+  </button>
+  <aside id="drawer" aria-label="聊天" hidden>
+    <header class="sample-bar"><span>离线样例 · 虚构消息仅本页可见</span><button id="collapse">收起聊天</button></header>
+    <section id="list" aria-labelledby="list-title">
+      <div class="landscape"><h1 id="list-title" tabindex="-1">消息</h1></div>
+      <div id="contacts"></div>
+      <nav aria-label="工坊功能"><small>以下功能在离线样例中不可用</small>
+        <button disabled><svg><use href="#i-flower"/></svg>朋友圈</button><button disabled><svg><use href="#i-sliders"/></svg>设置</button>
+      </nav>
+    </section>
+    <section id="conversation" aria-labelledby="room-title" hidden>
+      <header class="thread-head">
+        <button id="chat-back" aria-label="返回消息列表"><svg><use href="#i-back"/></svg></button>
+        <h2 id="room-title" tabindex="-1"></h2>
+        <button id="thread-more" aria-label="聊天详情与更多操作" aria-controls="details"><svg><use href="#i-more"/></svg></button>
+      </header>
+      <div id="scroll" tabindex="0" aria-label="对话记录">
+        <button id="earlier">加载更早消息</button>
+        <div id="messages" role="log"></div>
+      </div>
+      <form id="composer" autocomplete="off">
+        <div id="mention-picker" role="listbox" aria-label="选择要 @ 的朋友" hidden></div>
+        <small id="public-tools" hidden>本世界成员可见 · 输入 @ 可点名多人，不会通知对方</small>
+        <textarea id="draft" rows="2" maxlength="500" aria-label="消息正文" aria-controls="mention-picker" aria-autocomplete="list" aria-describedby="public-tools length"></textarea>
+        <div class="row"><small id="length">0 / 500</small><button id="send" type="submit">发送<svg><use href="#i-send"/></svg></button></div>
+      </form>
+    </section>
+    <section id="details" aria-labelledby="detail-title" hidden>
+      <header class="thread-head"><button id="detail-back" aria-label="返回会话"><svg><use href="#i-back"/></svg></button><h2 id="detail-title" tabindex="-1">聊天详情</h2></header>
+      <div class="info">
+        <h3>会话受众</h3><p id="audience"></p>
+        <h3>成员阅读状态</h3><p>虚构会话不产生送达或阅读回执。</p>
+        <button id="to-map"><svg><use href="#i-pin"/></svg>前往世界地图</button>
+        <div id="personal"><h3>仅在工坊可用</h3><button disabled>成长与记忆</button><button disabled>历史会话与回顾</button></div>
+      </div>
+    </section>
+  </aside>
+</body>
+</html>

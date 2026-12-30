@@ -1,4 +1,4 @@
-// Demo A: no workbench bootstrap. Camera and chat share only the viewport.
+// Shared offline shell. No workbench bootstrap. Camera and chat share only the viewport.
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
@@ -17,8 +17,11 @@
   map.addEventListener('scenechange', ({detail}) => {
     $('notice').hidden = true;
     $('playback').disabled = false;
-    for (const key of ['action','direction','lamp','skin']) $(key).value = detail[key];
-    $('missing').checked = detail.missing;
+    for (const input of $('playback').querySelectorAll('select,input')) {
+      if (!Object.hasOwn(detail,input.id)) continue;
+      if (input.type === 'checkbox') input.checked = detail[input.id];
+      else input.value = detail[input.id];
+    }
     $('scale').value = `${detail.scale}×`;
     if ($('description').textContent !== detail.description) $('description').textContent = detail.description;
   });
@@ -95,7 +98,8 @@
   catch { unavailable(); }
 
   // Local fiction. Counts are the reader's, not the friends' reading states.
-  const rooms = [
+  const avatarUrl = new URL('avatar.png', document.currentScript.src).href;
+  const rooms = window.emaSampleRooms ?? [
     {name:'公开聊天室', unread:0, messages:[
       ['阿澄','16:30','谁的风筝挂在邮局门口了？'],
       ['小葵','16:32','我的！那条蓝鲸鱼的尾巴还在吗？'],
@@ -121,10 +125,11 @@
   function avatar(name) {
     const icon = node('span', '', 'avatar');
     icon.setAttribute('aria-hidden','true');
-    if (name === '阿澄') {
+    const portrait = rooms.find(r => r.name === name)?.portrait;
+    if (portrait || name === '阿澄') {
       const img = node('img');
       img.alt = '';
-      img.src = 'avatar.png';
+      img.src = portrait || avatarUrl;
       icon.append(img);
     } else if (name === rooms[0].name) {
       icon.classList.add('town');
@@ -139,8 +144,9 @@
     handle.setAttribute('aria-label', !drawer.hidden ? '收起聊天' : total ? `展开聊天，${total} 条未读` : '展开聊天');
     for (const r of rooms) {
       const copy = node('span',r.name);
-      const [author,,body] = r.messages.at(-1);
-      copy.append(node('small', r.draft ? `草稿：${r.draft}` : `${author}：${body}`));
+      const [author,,body] = r.messages.at(-1) ?? [];
+      const recent = author ? `${author}：${body}` : '暂无消息';
+      copy.append(node('small', r.draft ? `草稿：${r.draft}` : recent));
       r.contact.replaceChildren(avatar(r.name),copy);
       if (r.unread) {
         const badge = node('span', r.unread, 'count');

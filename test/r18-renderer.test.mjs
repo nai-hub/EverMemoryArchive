@@ -4,48 +4,52 @@ import '../examples/scene-lab/renderer.js';
 
 function fixture() {
   const draws = [], reads = [], shadows = [];
-  const ctx = {
-    setTransform(...matrix) { this.matrix = matrix; },
-    clearRect(...bounds) {
-      assert.deepEqual(this.matrix, [1, 0, 0, 1, 0, 0]);
-      assert.deepEqual(bounds, [0, 0, 300, 200]);
-      draws.length = reads.length = shadows.length = 0;
+  const surface = {
+    paint(camera,layers) {
+      this.camera = camera;
+      draws.length = shadows.length = 0;
+      for (const {image,alpha,x,y,width,height,sx,sy,sw,sh} of layers) {
+        if (image.name === 'contact') shadows.push([x,y,width,height]);
+        else draws.push([image.name,alpha,sx,sy,sw,sh,x,y,width,height]);
+      }
     },
-    beginPath() {}, ellipse(x, y) { shadows.push([x, y]); }, fill() {},
-    drawImage(image, ...args) { draws.push([image.name, this.globalAlpha, ...args]); }
+    destroy() { draws.length = shadows.length = 0; }
   };
-  const renderer = globalThis.emaPixelRenderer({width:300, height:200, getContext:() => ctx});
+  const renderer = globalThis.emaPixelRenderer(surface);
   const actor = {id:'a', place:'road', assetRef:'strip'};
   const scene = {
     schema:'ema.scene/v1', watermark:{complete:true}, actors:[actor],
-    places:[{id:'road'}, {id:'den'}], objects:[
+    places:[{id:'road'}, {id:'den'}], edges:[{from:'road',to:'den'},{from:'den',to:'road'}],
+    objects:[{id:'contact',place:'road',assetRef:'contact'},
       {id:'sun', place:'road', assetRef:'tiles'}, {id:'top', place:'road', assetRef:'roof'},
       {id:'room', place:'den', assetRef:'floor'}, {id:'tree', place:'road', assetRef:'leaves'}
     ]
   };
-  const assets = new Map(['strip','tiles','roof','floor','leaves','other'].map(name =>
+  const assets = new Map(['strip','tiles','roof','floor','leaves','other','contact'].map(name =>
     [name, {name, width:64, height:64}]));
   assets.get = ref => { reads.push(ref); return Map.prototype.get.call(assets, ref); };
   const box = {x:0, y:0, width:100, height:100};
   const sprite = {x:40, y:50, height:16, size:32, columns:2, frames:4, pivotX:16, pivotY:28,
-    route:[[0,0],[10,0],[10,0],[10,30]]};
+    contact:'contact',route:[[0,0],[10,0],[10,0],[10,30]]};
   const layout = {...box, sprites:{a:sprite}, layers:[
     {...box, id:'top', kind:'roof', room:'den'}, {...box, id:'sun'},
     {...box, id:'room', kind:'interior', room:'den'}, {...box, id:'tree', depth:40}
   ]};
-  const render = view => renderer.render(scene, assets, layout, view);
-  return {ctx, draws, reads, shadows, actor, scene, assets, layout, render, destroy:renderer.destroy};
+  const render = view => {
+    reads.length = 0;
+    return renderer.render(scene, assets, layout, {width:300,height:200,...view});
+  };
+  return {surface, draws, reads, shadows, actor, scene, assets, layout, render, destroy:renderer.destroy};
 }
 
 test('R18-18 · cover, camera offsets, contacts, stable depth and atlas sampling', () => {
-  const {ctx, draws, shadows, scene, layout, render} = fixture();
-  scene.actors.push({id:'b', assetRef:'other'});
+  const {surface, draws, shadows, scene, layout, render} = fixture();
+  scene.actors.push({id:'b', place:'road', assetRef:'other'});
   layout.sprites.b = {...layout.sprites.a, x:55};
   const result = render({x:5, y:7, zoom:2, frame:7});
-  assert.deepEqual(ctx.matrix, [6,0,0,6,-145,-193]);
-  assert.equal(ctx.imageSmoothingEnabled, false);
+  assert.deepEqual(surface.camera, {width:300,height:200,x:-145,y:-193,scale:6});
   assert.deepEqual(result.feet, [{id:'a',x:95,y:107,frame:3}, {id:'b',x:185,y:107,frame:3}]);
-  assert.deepEqual(shadows, [[40,50], [55,50]]);
+  assert.deepEqual(shadows, [40,55].map(x=>[x-16*.28,50-16*.097,16*.53,16*.15]));
   assert.deepEqual(draws.map(d => d[0]), ['tiles','leaves','strip','other','roof']);
   assert.deepEqual(draws[2], ['strip',1,32,32,32,32,32,36,16,16]);
 });
@@ -67,6 +71,8 @@ test('R18-18 · distance, pause, wait for arrival, reverse from confirmed side o
   assert(!draws.some(d => d[0] === 'roof'));
   actor.motion.state = 'cancelled';
   actor.place = 'road';
+  assert.equal(auto(), undefined);
+  delete actor.motion;
   assert.equal(auto().x, 120);
   assert(!reads.includes('floor'));
 });
@@ -118,4 +124,32 @@ test('R18-18 · missing art, clipped objects, invalidation and destroy leave no 
   render();
   destroy(); destroy(); render();
   assert.equal(draws.length, 0);
+});
+
+test('R18-18 · no silhouette, shadow or asset read for an actor without one authorized location', () => {
+  const {actor, reads, scene, render, layout} = fixture();
+  const hidden = () => {
+    assert.deepEqual(render().feet, []);
+    assert(!reads.includes('strip') && !reads.includes('contact'));
+  };
+  delete actor.place;
+  hidden();
+  actor.motion = {ref:'leg', from:'road', to:'den', state:'moving', version:1, remaining:2, progress:.4};
+  actor.place = 'road';
+  hidden();
+  delete actor.place;
+  scene.edges.shift();
+  hidden();
+  scene.edges.push({from:'road',to:'den'});
+  assert.equal(render().feet.length,1);
+  layout.sprites.a.route = [];
+  hidden();
+});
+
+test('R18-18 · device pixels only affect output resolution, not CSS foot anchors', () => {
+  const {surface,render} = fixture();
+  const before = render({frame:2});
+  assert.deepEqual(render({resolution:2,frames:{a:2}}),before);
+  assert.deepEqual(surface.camera,{width:600,height:400,x:0,y:-100,scale:6});
+  assert.deepEqual(render({zoom:0}).feet,[]);
 });
