@@ -1,27 +1,35 @@
 (() => {
   'use strict';
-  // Synthetic cutaway, in art pixels. Only the caller advances the approved segment.
-  const route = [[102,126],[76,126],[60,142],[60,177],[78,195],[163,195],[192,164],[226,164],[270,164],[296,190]];
-  const lengths = [0];
-  route.slice(1).forEach(([x,y], i) => lengths.push(lengths[i] + Math.hypot(x-route[i][0], y-route[i][1])));
-  function position(progress) {
-    const distance = progress * lengths.at(-1);
-    const i = lengths.findIndex((d, i) => i && d >= distance);
-    const t = (distance - lengths[i-1]) / (lengths[i] - lengths[i-1]);
-    return route[i-1].map((v, axis) => v + t * (route[i][axis] - v));
-  }
-
-  const canvas = (width, height) => Object.assign(document.createElement('canvas'), {width, height});
-  function textures(sheet) {
-    let ctx, seed = 1817;
+  // Generate the small synthetic scene once. Only PixiJS composites and displays its layers.
+  async function textures() {
+    let current, seed = 1817;
     const rand = n => Math.floor((seed = seed * 16807 % 2147483647) / 2147483647 * n);
-    function layer(x, y, w, h) {
-      const image = canvas(w, h);
-      ctx = image.getContext('2d');
-      ctx.translate(-x, -y);
-      return {image, x, y};
+    function layer(x, y, width, height) {
+      const pixels = new ImageData(width, height);
+      current = {x, y, pixels};
+      return current;
     }
-    function box(x,y,w,h,c) { ctx.fillStyle = c; ctx.fillRect(x,y,w,h); }
+    function box(x,y,w,h,color) {
+      const {pixels, x:left, y:top} = current;
+      const {width,height,data}=pixels;
+      const r=parseInt(color.slice(1,3),16), g=parseInt(color.slice(3,5),16), b=parseInt(color.slice(5,7),16);
+      const alpha=color.length===9 ? parseInt(color.slice(7),16)/255 : 1;
+      const right=Math.min(x+w-left,width), bottom=Math.min(y+h-top,height);
+      for (let row=Math.max(0,y-top); row<bottom; row++) {
+        const end=(row*width+right)*4;
+        for (let i=(row*width+Math.max(0,x-left))*4; i<end; i+=4) {
+          if (alpha===1) {
+            data[i]=r; data[i+1]=g; data[i+2]=b; data[i+3]=255;
+          } else {
+            const back=(1-alpha)*data[i+3]/255, a=alpha+back;
+            data[i]=(r*alpha+data[i]*back)/a;
+            data[i+1]=(g*alpha+data[i+1]*back)/a;
+            data[i+2]=(b*alpha+data[i+2]*back)/a;
+            data[i+3]=a*255;
+          }
+        }
+      }
+    }
     function oval(x,y,w,h,c) {
       for (let i = -h; i <= h; i++) {
         const r = Math.round(w * Math.sqrt(1 - (i/(h+.4))**2));
@@ -127,69 +135,53 @@
     leaves(383,151,28);
     rail(197);
     for (const x of [18,49,74,252,362,390,420]) leaves(x,224+rand(10),31);
-    // Bake the contact shadow and normalize the local strip's lower boot edge to row 116.
-    const actor = layer(0,0,1024,128);
-    for (let i=0; i<8; i++) {
-      oval(i*128+64,115,19,5,shade);
-      if(sheet.naturalWidth===512) ctx.drawImage(sheet,i*64,0,64,64,i*128,-4,128,128);
-      else ctx.drawImage(sheet,i*128,0,128,124,i*128,[0,1,3,2][i%4],128,124);
+    const shadow = layer(-19,-5,39,11);
+    oval(0,0,19,5,shade);
+    const sources = [coast, furniture, glow, front, shadow];
+    const result = [];
+    try {
+      for (const {pixels,x,y} of sources) result.push({image:await createImageBitmap(pixels),x,y});
+      return result;
+    } catch (error) {
+      for (const {image} of result) image.close();
+      throw error;
+    } finally {
+      // The bitmaps have independent storage. Don't wait for GC to free these scratch pixels.
+      for (const {pixels} of sources) pixels.data.buffer.transfer?.(0);
     }
-    return {coast, furniture, glow, front, actor};
   }
 
-  window.createLayer = function (mode, root, sheet) {
-    if (mode !== 'canvas' && mode !== 'dom') throw new TypeError('Unknown layer mode');
-    let {coast, furniture, glow, front, actor} = textures(sheet);
-    const dom = mode === 'dom';
-    let stage = dom ? document.createElement('div') : canvas(1,1);
-    let ctx = dom ? null : stage.getContext('2d');
-    let clip = dom ? document.createElement('div') : null;
-    const style = 'position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;image-rendering:pixelated;';
-    stage.style.cssText = style;
-    if (dom) {
-      for (const {image,x,y} of [coast,furniture,glow,front]) {
-        image.style.cssText = style + `left:${x}px;top:${y}px;`;
-        stage.append(image);
-      }
-      furniture.image.style.zIndex = glow.image.style.zIndex = '2';
-      front.image.style.zIndex = '4';
-      clip.style.cssText = style + 'overflow:hidden;width:64px;height:64px;';
-      actor.image.style.cssText = style + 'width:512px;height:64px;';
-      clip.append(actor.image); stage.append(clip);
+  window.createLayer = async function (root, sheet) {
+    const stage = document.createElement('canvas');
+    stage.width=root.clientWidth;
+    stage.height=root.clientHeight;
+    const pixi = await window.emaPixiView(stage);
+    let images;
+    try { images = await textures(); }
+    catch (error) { pixi.destroy(); throw error; }
+    const [coast, furniture, glow, front, shadow] = images;
+    const classic=sheet.naturalWidth===512, size=classic?64:128;
+
+    function draw({width,height,x,y,scale,u,v,frame,lit}) {
+      // The original HD frames have four different foot rows. Keep the soles on the path.
+      const lift=classic ? -2 : [0,1,3,2][frame%4]/2;
+      const walk={image:sheet,sx:frame*size,sy:0,sw:size,sh:classic?64:124,
+        x:u-32,y:v-58+lift,width:64,height:classic?64:62};
+      const contact={image:shadow.image,x:u-9.5,y:v-3,width:19.5,height:5.5};
+      const layers=[coast];
+      if (v<183) layers.push(contact,walk);
+      layers.push(furniture);
+      if (lit) layers.push(glow);
+      if (v>=183) layers.push(contact,walk);
+      layers.push(front);
+      pixi.paint({width,height,x,y,scale},layers);
     }
-    sheet = null;
-    root.append(stage);
-    function draw({x,y,zoom,progress,lit}) {
-      if (!root) return;
-      const w=root.clientWidth, h=root.clientHeight, narrow=w<=760;
-      const [u,v]=position(progress), frame=Math.floor(progress*40)%8;
-      const s=zoom*Math.min(w/(narrow ? 146 : 456),h/255);
-      const dx=w/2+x-(narrow ? u+6 : 228)*s, dy=h/2+y-128*s;
-      if (dom) {
-        stage.style.transform=`translate(${dx}px,${dy}px) scale(${s})`;
-        clip.style.transform=`translate(${u-32}px,${v-58}px)`;
-        actor.image.style.transform=`translateX(${-frame*64}px)`;
-        clip.style.zIndex=v<183 ? '1' : '3';
-        glow.image.style.visibility=lit ? 'visible' : 'hidden';
-      } else {
-        if (stage.width!==w || stage.height!==h) { stage.width=w; stage.height=h; ctx.imageSmoothingEnabled=false; }
-        ctx.resetTransform(); ctx.clearRect(0,0,w,h); ctx.setTransform(s,0,0,s,dx,dy);
-        const paint = ({image,x,y}) => ctx.drawImage(image,x,y);
-        const walk = () => ctx.drawImage(actor.image,frame*128,0,128,128,u-32,v-58,64,64);
-        paint(coast); if (v<183) walk();
-        paint(furniture); if (lit) paint(glow);
-        if (v>=183) walk(); paint(front);
-      }
-      return {footX:dx+u*s, footY:dy+v*s, frame};
-    }
+
     function destroy() {
-      if (!root) return;
-      stage.remove(); stage.replaceChildren(); clip?.replaceChildren();
-      for (const {image} of [coast,furniture,glow,front,actor]) image.width=image.height=0;
-      if (!dom) stage.width=stage.height=0;
-      coast = furniture = glow = front = actor = null;
-      root = stage = ctx = clip = null;
+      pixi.destroy();
+      for (const {image} of images) image.close();
+      stage.remove();
     }
-    return {draw,destroy};
+    return {stage,draw,destroy,stats:pixi.stats};
   };
 })();

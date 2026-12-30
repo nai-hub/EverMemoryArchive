@@ -3,13 +3,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>海边书房 · 离线行走试验</title>
+<title>性能测试 · PixiJS 离线书房</title>
 <link rel="stylesheet" href="lab.css">
 <main id="stage" tabindex="0" aria-label="书房至露台，方向键移动镜头，空格暂停"></main>
-<header>海边小镇　<span>离线试验</span> <output id="percent"></output></header>
+<header>性能测试　<span>离线试验</span> <output id="percent"></output></header>
 <nav aria-label="镜头和试播">
 <button id="play">暂停</button><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button><button id="center">回中</button><button id="light">关灯</button>
-<select aria-label="显示方式" id="mode"><option value="canvas">Canvas 2D</option><option value="dom">DOM</option><option value="text">文字</option></select>
+<select aria-label="显示方式" id="mode"><option value="pixi">PixiJS</option><option value="text">文字</option></select>
 </nav>
 <div id="status" role="status">正在打开书房…</div>
 <button id="handle" aria-expanded="false" aria-controls="chat">来信</button>

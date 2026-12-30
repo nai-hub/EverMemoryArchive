@@ -14,6 +14,7 @@
     "test:core": "node --test test/*.test.mjs",
     "test:sdk": "node test/sdk.mjs",
     "build": "node scripts/check-core.mjs",
+    "build:scene-lab": "node scripts/build-pixi-lab.mjs",
     "build:friends": "node scripts/build-friends.mjs",
     "preview:friends": "node scripts/preview-friends.mjs",
     "test:town:browser": "node scripts/browser-town.mjs",
@@ -23,5 +24,9 @@
   },
   "engines": {
     "node": ">=24"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "pixi.js": "8.24.0"
   }
 }

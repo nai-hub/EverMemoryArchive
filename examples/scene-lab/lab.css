@@ -1,4 +1,4 @@
-/* 海风校样台 · 沿用 Demo A 的深靛 HUD 与暖金焦点。Figma 式就地调整，Things 式单主任务。
+/* 离线性能测试 · 沿用 Demo A 的深靛 HUD 与暖金焦点。Figma 式就地调整，Things 式单主任务。
    4px 网格、系统黑体、框线。只有人物运动；抽屉不挤压镜头。 */
 :root{--bg:#141930;--pane:#1e2546;--ink:#fff8e6;--muted:#d0d9ef;--gold:#ffc774;--line:#97a8ce;
   font:15px/1.6 system-ui,'Noto Sans CJK SC',sans-serif;background:var(--bg);color:var(--ink);color-scheme:dark}
@@ -14,4 +14,6 @@ button:disabled{color:var(--line);cursor:default}
 #status{bottom:84px;padding:8px 12px;max-width:80vw}#status:empty{display:none}
 aside{left:auto;background:var(--pane);width:min(390px,100vw);padding:16px;box-sizing:border-box;border-left:2px solid var(--gold)}
 aside p{width:fit-content;background:#303960;padding:12px;border-radius:12px}aside p+p{margin-left:auto;background:#185050}
+main canvas{position:absolute;inset:0;pointer-events:none;image-rendering:pixelated}
+@media(max-width:760px){aside{width:100vw;border-left:0}}
 @media(max-width:440px){header,nav,#status{left:8px}nav{bottom:8px;font-size:13px}button,select{padding:0 4px}}
