@@ -1,0 +1,11 @@
+{
+  "schema":"ema.visual/v1",
+  "bindings":[
+    {"id":"maple.idle","kind":"character","slot":"idle","appearanceId":"traveler","default":"assets/characters/maple.png"},
+    {"id":"maple.walk","kind":"character","slot":"walk","appearanceId":"traveler","default":{
+      "sheet":"assets/characters/maple-walk.png", "frameWidth":192, "frameHeight":192,
+      "frames":[12,13,14,15], "frameDurationMs":112, "loop":true, "pivot":{"x":96,"y":180},
+      "directions":{"E":[0,1,2,3],"N":[4,5,6,7],"W":[8,9,10,11],"S":[12,13,14,15]}
+    }}
+  ]
+}

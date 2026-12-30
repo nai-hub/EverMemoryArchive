@@ -1,0 +1,4 @@
+{
+  "schema":"ema.mod/v1", "id":"example.autumn", "version":"1.0.0",
+  "emaApi":"^1.0.0", "layers":["L1"], "requires":[]
+}
