@@ -55,7 +55,7 @@ def extract():
             img.thumbnail((limit,limit),R.LANCZOS)
             parts[name]=img
     # Sample equal-area swatches, not an area-weighted average dominated by water.
-    swatches=Image.new('RGB',(64*8,64*8),'#483243')
+    swatches=Image.new('RGB',(64*8,64*((len(parts)+7)//8)),'#483243')
     for i,img in enumerate(parts.values()):
         a=img.convert('RGBA').resize((64,64),R.BOX)
         swatches.paste(a,(64*(i%8),64*(i//8)),a)
@@ -72,7 +72,7 @@ def artbook():
     art={name:Image.open(ART/(name+'.png')).convert('RGBA') for _,keys in SHEETS.values() for name in keys.split()}
     art.update(beach=art['sand'],square=art['paving'])
     data=json.loads((LAB/'seaside-art.json').read_text())
-    for key in ('assets','labAssets','craft'):
+    for key in ('assets','labAssets','craft','templateFallbacks'):
         for name in data[key].values():
             if name not in art:raise ValueError(f'{key}: missing {name}')
     return art,data

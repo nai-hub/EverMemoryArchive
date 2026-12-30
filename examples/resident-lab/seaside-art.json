@@ -39,6 +39,7 @@
     "wind": "journal"
   },
   "craft": {"cookbook":"cookbook", "dried-fish":"dried-fish", "seaweed":"seaweed"},
+  "templateFallbacks": {"seat":"chair", "lamp":"lamp", "desk":"desk", "cookware_pot":"kettle", "shelf":"shelf"},
   "labAssets": {"box":"chest", "coast-bench":"workbench", "coast-hook":"hook", "coast-pool":"tidepool", "coast-rack":"rack", "shell2":"white-shell", "shell":"seashell"},
   "labOnly": ["home", "market", "garden"]
 }

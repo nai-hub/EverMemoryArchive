@@ -70,3 +70,11 @@ test('R19-05 · no extra, missing, swapped, or aliased IDs; validate system fixt
   pack.catalog.systemFixtures[0].placeId = 'study';
   assert.throws(() => checkSeasideArt(art, seed, pack), /system fixture/);
 });
+
+test('R19-05 · bounded PNG files, distinct lab art and generic template fallback, not real-world IDs', () => {
+  assert.equal(checkSeasideArt().pngCount, 67);
+  const swap = {...art.labAssets, box:'box'}; // mailbox, not the indoor chest
+  assert.throws(() => checkSeasideArt({...art, labAssets:swap}), /lab bindings/);
+  const bad = {...art.templateFallbacks, seat:'../bed'};
+  assert.throws(() => checkSeasideArt({...art, templateFallbacks:bad}), /template bindings/);
+});

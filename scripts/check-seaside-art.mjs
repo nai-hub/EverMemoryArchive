@@ -1,13 +1,14 @@
 // R19-05: offline authoring check only. Neither graph is a viewer's access list.
 import assert from 'node:assert/strict';
-import {mkdtempSync} from 'node:fs';
+import {mkdtempSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import manifest from '../examples/resident-lab/seaside-art.json' with {type:'json'};
 import seed from '../plugin/workbenches/ema-friends/lib/seaside.json' with {type:'json'};
 import descriptor from '../plugin/workbenches/ema-friends/lib/presets/seaside.pack.json' with {type:'json'};
 import {SEASIDE_PACK} from '../src/world-pack.mjs';
-import {ENTITY_DEFAULTS} from '../src/item-catalog.mjs';
+import {maxTexture, validatePng} from '../src/world-pack-archive.mjs';
+import {createCatalogRegistry, ENTITY_DEFAULTS} from '../src/item-catalog.mjs';
 import {labWorld} from './resident-lab.mjs';
 
 // The independent sprite brief is indexed in reverse. Only beds share a drawing.
@@ -19,6 +20,25 @@ const sprites = {
   book:['pool'], carafe:['glass'], bread:['bread'], rice:['rice'], apples:['apple'], bucket:['water'],
   mint:['plant'], seashell:['shell'], journal:['wind']
 };
+
+// Only directory entries with local sprite names can be opened. A binding is
+// never interpreted as a path and template art carries no location or rights.
+function checkFiles(art) {
+  const base = new URL('../examples/resident-lab/art/', import.meta.url);
+  const names = new Set();
+  for (const file of readdirSync(base, {withFileTypes:true})) {
+    assert(file.isFile() && /^[a-z][a-z0-9-]*\.png$/.test(file.name), 'local PNG expected');
+    const url = new URL(file.name, base);
+    assert(statSync(url).size <= maxTexture, `oversize: ${file.name}`);
+    validatePng(readFileSync(url));
+    names.add(file.name.slice(0, -4));
+  }
+  const location = {beach:'sand',square:'paving'};
+  const places = Object.values(art.places).map(p => location[p.art] ?? p.art);
+  const bindings = [art.assets, art.craft, art.labAssets, art.templateFallbacks].flatMap(Object.values);
+  for (const name of [...places, ...bindings]) assert(names.has(name), `missing sprite: ${name}`);
+  return names.size;
+}
 
 function graph(rows, links) {
   const nodes = new Map();
@@ -87,11 +107,17 @@ export function checkSeasideArt(art = manifest, world = seed, pack = descriptor)
   assert.deepEqual(art.craft,Object.fromEntries(SEASIDE_PACK.seed.craftItems.map(({id})=>[id,id])), 'craft bindings');
   const lab = readLab();
   assert.deepEqual(Object.keys(art.labAssets).sort(),lab.entities.map(e=>e.id), 'lab sprite IDs');
+  assert.deepEqual(art.labAssets, {box:'chest', 'coast-bench':'workbench', 'coast-hook':'hook',
+    'coast-pool':'tidepool', 'coast-rack':'rack', shell2:'white-shell', shell:'seashell'}, 'lab bindings');
+  assert.deepEqual(art.templateFallbacks, {seat:'chair',lamp:'lamp',desk:'desk',cookware_pot:'kettle',shelf:'shelf'}, 'template bindings');
+  const templates = createCatalogRegistry(SEASIDE_PACK).fixtureTemplatesList();
+  for (const key of Object.keys(art.templateFallbacks)) assert(templates.some(t => t.id === key), `unknown template: ${key}`);
+  const pngCount = checkFiles(art);
   const actual = graph(lab.places, 'neighbors');
   const places = diff([...preset.nodes.keys()], [...actual.nodes.keys()]);
   assert.deepEqual(art.labOnly.toSorted(), places.labOnly, 'lab-only places');
   return {
-    pack:art.packId, version:art.version, places,
+    pack:art.packId, version:art.version, places, pngCount,
     renamed:places.shared.filter(id => preset.nodes.get(id).name !== actual.nodes.get(id).name),
     connections:diff(preset.edges, actual.edges),
     seedCounts:Object.fromEntries(groups.map(key => [key, world[key].length])),

@@ -96,13 +96,14 @@ def _plate(place, art, manifest):
         scene = _ground(base)
         if place == 'square':
             _shore(scene, art['sea'], 540, .48)
-            put('tower', .75, .60, .24, .57)
+            put('tower', .756, .56, .235, .54)
             put('elm', .10, .50, .33, .56)
             put('square-board', .27, .62, .24, .33)
-            put('town-bulletin', .54, .64, .23, .32)
+            put('town-bulletin', .508, .62, .207, .32)
             put('square-lamp', .86, .81, .14, .34)
             put('rose', .08, .94, .23, .28)
-            put('wind', .42, .81, .065, .08)
+            put('bench', .44, .93, .275, .24)
+            put('wind', .44, .85, .067, .088, False)
         else:
             _shore(scene, art['sea'], 310, .45)
             put('stone', .10, .26, .25, .23)
@@ -123,7 +124,7 @@ def _plate(place, art, manifest):
         put('study-desk', .64, .70, .39, .31)
         put('pool', .57, .54, .08, .085, False)
         put('glass', .73, .52, .066, .11, False)
-        put('bread', .66, .56, .072, .065, False)
+        put('bread', .655, .56, .083, .075, False)
     elif place == 'bedroom':
         for i, x in enumerate((.22, .50, .78), 1):
             put(f'attic-bed-{i}', x, .79, .23, .46)
@@ -133,13 +134,15 @@ def _plate(place, art, manifest):
         put('cupboard', .21, .62, .23, .45)
         put('kitchen-stove', .74, .65, .27, .30)
         put('tea-kettle', .73, .44, .10, .135, False)
-        put('water', .17, .84, .12, .18)
-        put('apple', .31, .84, .126, .135)
-        put('jug', .81, .84, .08, .14)
-        put('cup-white', .72, .84, .05, .075)
+        put('water', .14, .85, .11, .17)
+        put('apple', .30, .84, .126, .135)
+        put('desk', .60, .89, .375, .26)
+        put('jug', .49, .72, .08, .14, False)
+        put('cup-white', .59, .72, .05, .075, False)
+        put('rice', .695, .72, .082, .09, False)
     else:
         put('terrace-bench', .46, .67, .42, .32)
-        put('plant', .78, .74, .17, .26)
+        put('plant', .80, .74, .17, .26)
     return scene
 
 
@@ -181,7 +184,7 @@ def board(art, manifest, out):
 
     draw.line((MARGIN, 1440, WIDTH-MARGIN, 1440), TEAL, 3)
     text(MARGIN, 1497, '物件索引', 38, TEAL, True)
-    text(MARGIN+202, 1500, '按稳定 ID 核对   /   缩略图不等比', 24, MUTED)
+    text(MARGIN+202, 1500, '按稳定 ID 核对   /   柜内与手作另列，缩略图不等比', 24, MUTED)
     text(WIDTH-MARGIN, 1497, f'预设 {len(LABELS)} 项     ＋     手作补充 {len(CRAFT)} 项', 27, TEAL, True, 'rm')
     for i, (key, label, sprite) in enumerate(items):
         x, y = MARGIN+(i%cols)*cell, index_top+(i//cols)*row_height
