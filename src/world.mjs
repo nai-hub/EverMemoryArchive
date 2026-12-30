@@ -1,12 +1,12 @@
 import { publicationOrder } from './material.mjs';
-import { isResident } from './residents.mjs';
+import { isResident, roleExitSQL } from './residents.mjs';
 import {customPack, bindWorldPack, modRevision} from './world-pack-context.mjs';
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
 import {resolveDefId, salienceTierOf, getDef, visualCategoryOf, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
 import {ensureEnvironmentTables, isEnvironmentEnabled, evaluatePlaceEnvironment} from './environment-rules.mjs';
 import {createRegionRegistry, isCoastalRegionHint, isHillsideRegionHint} from './world-regions.mjs';
 import {toolHandler,toolPolicy,currentPolicy,allowsChoices,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion} from './tool-catalog.mjs';
-import {toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,validArgs,validV2,validV3,validV5,validV6,validV7,validV8,validV10,isChoiceCall} from './life-tools.mjs';
+import {validHandoff,toolDefinition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,validArgs,validV2,validV3,validV5,validV6,validV7,validV8,validV10,isChoiceCall} from './life-tools.mjs';
 import {digest as canonicalDigest} from './runtime.mjs';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
@@ -173,10 +173,10 @@ function exact(obj, keys) {
   });
 }
 
-function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false, v7 = false, v8 = false, v10 = false) {
+function parseCall(call, subjectKind = 'persona', v2 = false, v3 = false, v5 = false, v6 = false, v7 = false, v8 = false, v10 = false, handoff = false) {
   if (!exact(call, ['callId', 'name', 'args']) || !text(call.callId) || !text(call.name)) return null;
   const { callId, name, args } = call;
-  const ok = v10 ? validV10(name,args) : v8 ? validV8(name, args) : v7 ? validV7(name, args) : v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
+  const ok = handoff && name==='handoff' ? validHandoff(args) : v10 ? validV10(name,args) : v8 ? validV8(name, args) : v7 ? validV7(name, args) : v6 ? validV6(name, args) : v5 ? validV5(name, args) : v3 ? validV3(name, args) : v2 ? validV2(name, args) : validArgs(name, args, subjectKind);
   return ok ? structuredClone({callId,name,args}) : null;
 }
 
@@ -193,7 +193,7 @@ const businessKey = (c, callId) => c.subjectKind === 'world_agent'
   ? digest([c.worldInstanceId, 'world_agent', c.turnId, callId])
   : digest([c.worldInstanceId, c.personaId, c.turnId, callId]);
 
-export function createWorld({ db, tx, now, authorize, publish, clock=now, person, privateLetter, plans, body, memory, goals, choices, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
+export function createWorld({ db, tx, now, authorize, publish, clock=now, person, privateLetter, plans, body, memory, goals, choices, handoff, social, worldAgent, worldInstanceId, pageSize=LIMIT }) {
   if (![tx, now, authorize, publish].every(fn => typeof fn === 'function')) throw new TypeError('world dependencies');
   function write(fn) {
     return tx(() => {
@@ -333,7 +333,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (revision) binding.push(revision);
     const ref = (...parts) => createHmac('sha256', actor.ref_key).update(JSON.stringify([binding, ...parts])).digest('base64url');
     const exits = db.prepare(`SELECT p.id,p.name FROM world_edges e JOIN world_places p ON p.id=e.dst
-      WHERE e.src=? ORDER BY e.dst LIMIT ?`).all(actor.place, LIMIT + 1);
+      WHERE e.src=? AND ${roleExitSQL(db)} ORDER BY e.dst LIMIT ?`).all(actor.place, LIMIT + 1);
     if (exits.length > LIMIT) throw new Error('world scene exceeds rules v1');
     const itemRef = (kind, id, revision) => ref('entity', [[id, revision]], body?.contentVersion(id) ?? null);
     const s = {
@@ -346,6 +346,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     };
     if (social) {
       s.actors = vision.lit ? social.visibleActors(c, s) : [];
+      if (vision.lit) s.resident = social.visibleResident?.(c, s);
       const names = new Set(), duplicates = new Set();
       for (const {name} of s.actors) {
         if (names.has(name)) duplicates.add(name);
@@ -435,6 +436,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const skeletonCount =
       (page.destinations?.length ?? 0) +
       (page.actors?.length ?? 0) +
+      (page.residents?.length ?? 0) +
       (page.inventory?.length ?? 0) +
       (page.facilities?.length ?? 0) +
       (page.sights?.length ?? 0) +
@@ -451,6 +453,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const parts = [];
     if (page.destinations?.length) parts.push(`${page.destinations.length}个出口`);
     if (page.actors?.length) parts.push(`${page.actors.length}位同伴`);
+    if (page.residents?.length) parts.push(`${page.residents.length}位居民`);
     if (page.inventory?.length) parts.push(`${page.inventory.length}件手持物`);
     if (page.facilities?.length) parts.push(`${page.facilities.length}项设施`);
     if (itemCount > 0) {
@@ -650,6 +653,10 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       lists.items = itemList;
     }
 
+    if (s.resident && (defaultFullMode || focus === 'people')) {
+      const {name,targetRef} = s.resident;
+      lists.residents = [{name,targetRef,tool:'say'}];
+    }
     const empty=()=>({items:[],inventory:[],destinations:[]});
     const pages=[empty()];
     let bytes=0;
@@ -889,6 +896,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       }
       return null;
     }
+    if (name==='handoff') return handoff?.resolve(c,args.ref,s.actor) ?? null;
     const handler=toolHandler(name);
     if(['take','put','use','eat','drink','open','close'].includes(name) &&
       s.sights?.some(x=>x.sightRef===(args.targetRef??args.itemRef))) return {rejected:'OUT_OF_REACH'};
@@ -1133,7 +1141,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     body?.beforeMove?.(c.personaId,clock());
     lastVisibleByPersona.delete(c.personaId);
     change = db.prepare(`UPDATE world_actors SET place=?,revision=revision+1
-      WHERE id=? AND place=? AND revision=? AND EXISTS(SELECT 1 FROM world_edges WHERE src=? AND dst=?)`)
+      WHERE id=? AND place=? AND revision=? AND EXISTS(SELECT 1 FROM world_edges e WHERE e.src=? AND e.dst=? AND ${roleExitSQL(db)})`)
       .run(target.id, c.personaId, actor.place, beforeRevision, actor.place, target.id);
     if (change.changes !== 1) throw new Error('world version fence');
     if (moving || taking) body?.reconcileFocus?.(actor.place, clock());
@@ -1177,6 +1185,22 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     else if (c.subjectKind === 'world_agent') {
       domain = worldAgent.apply(c, call, target, receiptId, key, payload);
       visible = domain.visible;
+    }
+    else if (name==='handoff') {
+      const eventId=randomUUID();
+      db.exec('SAVEPOINT native_handoff');
+      try {
+        const message=handoff.execute(personaId,target.token,{eventId,receiptId,tick:clock()});
+        if (!text(message)) throw Error('INVALID_HANDOFF_RESULT');
+        visible={status:'committed',action:name,message};
+        // An offer or refusal is a committed choice, not proof of transfer.
+        effect={type:'handoff.changed',eventId,visible};
+        db.exec('RELEASE native_handoff');
+      } catch (err) {
+        db.exec('ROLLBACK TO native_handoff; RELEASE native_handoff');
+        if (err.message!=='BLOCKED') throw err;
+        visible=rejected('NOT_AVAILABLE','交接条件已变化，未执行。').visible;
+      }
     }
     else if (target.proposalTarget) {
       // Only the choice receipt belongs here, never an I07 effect or social event.
@@ -1238,7 +1262,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     let event;
     if (effect) {
       const { type, beforeRevision, afterRevision, objectRef } = effect;
-      const eventId = randomUUID();
+      const eventId = name==='handoff' ? effect.eventId : randomUUID();
       const evidenceId = randomUUID();
       Object.assign(response, { beforeRevision, afterRevision, eventIds: [eventId], evidenceIds: [evidenceId] });
       if (name === 'move' && social) {
@@ -1247,7 +1271,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
           response.evidenceIds.push(...exit.evidenceIds);
         }
       }
-      const streamId = digest(type === 'object.changed' ? [worldInstanceId, type] : [worldInstanceId, type, objectRef]);
+      const streamId = digest(type === 'object.changed' ? [worldInstanceId, type] : [worldInstanceId, type, name==='handoff' ? personaId : objectRef]);
       event = { eventId, receiptId, worldInstanceId, personaId, turnId, rootEventId, type,
         sessionId: c.sessionId, bindingVersion: c.bindingVersion,
         occurredAt: clock(), visible: effect.visible, permissionVersion: c.permissionVersion,
@@ -1272,7 +1296,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
       const fact = { ...event, ...effect, effectKind: name, subjectRef: personaId, targetRef: effect.objectRef };
       if(db.prepare('INSERT INTO world_effects VALUES(?,?,?,?,?,?)').run(event.eventId, receiptId,
         event.evidenceId, event.streamId, event.seq, JSON.stringify(fact)).changes!==1) throw Error('MISSING_EFFECT');
-      const result = publish(event);
+      // I08: role-only view. Do not fabricate a take/put experience or a peer.
+      const result = name==='handoff' ? publish(event,[{recipientRef:personaId,purpose:'view',visible}]) : publish(event);
       if (typeof result?.then === 'function') Promise.resolve(result).catch(() => {});
       if (result === false || typeof result?.then === 'function') throw new Error('world requires synchronous publication');
     }
@@ -1305,7 +1330,8 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const v3=subjectKind==='persona' && c.lifeV3;
     const v2=subjectKind==='persona' && c.lifeV2;
     const v10=v8 && !!choices && allowsChoices(currentPolicy(person?.(c.personaId)),c,choices);
-    const call = parseCall(raw, subjectKind, v2, v3, v5, v6, v7, v8, v10);
+    const canHandoff=subjectKind==='persona' && !!handoff;
+    const call = parseCall(raw, subjectKind, v2, v3, v5, v6, v7, v8, v10, canHandoff);
     if (!call || (c.originalPlan && call.name==='viewPlan' && call.args.pageRef)) {
       const knownDef = v8 ? lifeV8Definition(raw?.name) : v7 ? lifeV7Definition(raw?.name) : v6 ? lifeV6Definition(raw?.name) : v5 ? lifeV5Definition(raw?.name) : toolDefinition(raw?.name, subjectKind);
       return rejected(text(raw?.name) && !knownDef
@@ -1336,7 +1362,7 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     if (first.result) return first.result;
     if (first.target && !first.target.rejected) beforeCommit?.();
     return write(() => {
-      if (!parseCall(call, subjectKind, v2, v3, v5, v6, v7, v8, v10)) return rejected('INVALID_ARGUMENT');
+      if (!parseCall(call, subjectKind, v2, v3, v5, v6, v7, v8, v10, canHandoff)) return rejected('INVALID_ARGUMENT');
       const second = check();
       if (second.result) return second.result;
       const at = now();

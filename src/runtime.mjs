@@ -3,7 +3,7 @@ import {turnJobs} from './cleanup.mjs';
 import {penguinCallLimits,resolveCallLimits} from './gate.mjs';
 import {turnControl,currentQueuedTurn} from './turn-control.mjs';
 import { createHash, randomUUID as uid } from 'node:crypto';
-import {configuredToolPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
+import {configuredToolPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion,coastCatalogVersion,toolCatalogVersion,validToolSet,currentPolicy} from './tool-catalog.mjs';
 
 export const id = s => typeof s === 'string' && /^[\w.:-]{1,128}$/u.test(s);
 
@@ -45,7 +45,7 @@ export function previewPolicy({projectId,worldInstanceId},current,expected,{enab
 }
 
 // Trusted ingress only. A source is not an authorization to act.
-export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,rootIntact=()=>true,policyChanged,choicePort,callLimits=penguinCallLimits}) {
+export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,authority,rootIntact=()=>true,policyChanged,choicePort,coastGrant,callLimits=penguinCallLimits}) {
   const limits=resolveCallLimits(callLimits);
   db.exec(`
     CREATE TABLE IF NOT EXISTS people(
@@ -251,7 +251,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
   }
   const confirm = ({wakeId,commitRef}) => write(() => !!run(`UPDATE stimuli SET confirmed=1 WHERE wakeId=? AND
     EXISTS(SELECT 1 FROM consumption WHERE wakeId=stimuli.wakeId AND commitRef=?)`,wakeId,commitRef).changes);
-  function claim(personaId,expectedTurn=null) {
+  function claim(personaId,expectedTurn=null,eligible=null) {
     return tx(() => {
       const time = now();
       // The town and solo schedulers already expired a bounded page before
@@ -271,7 +271,7 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
           AND (f.state='NEEDS_ATTENTION' OR f.retryAt>?))
         ORDER BY t.rowid LIMIT 32`).all(personaId,time,expectedTurn,expectedTurn,time);
       const t=queue.find(next=>{
-        if (!rootIntact(next.rootEventId)) {
+        if (!rootIntact(next.rootEventId) || (eligible && !eligible(next))) {
           control.reject([next.turnId],time);
           return false;
         }
@@ -306,10 +306,10 @@ export function runtime({db,tx,now,projectId,worldInstanceId,validReminder,autho
   // flag or a caller-provided argument to bindToolSet/toolSetAllows.
   function authorizedSet(c,snapshot) {
     return authorize(c) && validToolSet(person(c.personaId),snapshot,c,
-      snapshot.catalogVersion===choiceCatalogVersion && typeof choicePort==='function' ? choicePort() : null);
+      snapshot.catalogVersion===choiceCatalogVersion && typeof choicePort==='function' ? choicePort() : null,coastGrant);
   }
   function bindToolSet(c,snapshot) {
-    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
+    if (!snapshot || ![toolCatalogVersion,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion,coastCatalogVersion].includes(snapshot.catalogVersion) || typeof snapshot.setDigest!=='string' || !Array.isArray(snapshot.summary)) return false;
     return write(()=>{
       if (!authorizedSet(c,snapshot)) return false;
       const summary=JSON.stringify(snapshot.summary);

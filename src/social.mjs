@@ -1,4 +1,5 @@
-import {residentSQL} from './residents.mjs';
+import {residentSQL,nearbyResident,isolatedHearing,roleSpeechSQL} from './residents.mjs';
+import {beforeCommit} from './store.mjs';
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
 
@@ -458,6 +459,22 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     return undefined;
   }
 
+  // Separate from visibleActors: no NPC identity, invitation, focus or peer.
+  function visibleResident(c, s) {
+    const row = nearbyResident(db, s.actor.place);
+    if (!row) return null;
+    const local = get(`SELECT st.occluded,st.soundproofed,m.acoustic FROM world_actors a
+      JOIN social_actor_state st ON st.personaId=a.id JOIN world_place_meta m ON m.placeId=a.place
+      JOIN mat_lights l ON l.place=a.place AND l.lit=1
+      WHERE a.id=? AND a.place=? AND a.revision=? AND m.isPrivate=0
+        AND m.isolatedZone IS NULL AND st.isolatedZone IS NULL`, c.personaId, row.place, s.actor.revision);
+    if (!local) return null;
+    const {actorId, revision, generation, lease} = row;
+    // Seeing the resident does not imply that the resident can hear and identify us.
+    const addressable = local.acoustic === 'open' && !local.soundproofed && !local.occluded;
+    return {actorId, addressable, name:'居民', targetRef:s.ref('resident-say', actorId, revision, generation, lease)};
+  }
+
   function visibleActors(c, s) {
     const viewerState = actorState(c.personaId);
     const peers = all(`SELECT a.id personaId, a.revision, coalesce(st.occluded,0) occluded,
@@ -609,7 +626,11 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       if (meta.acoustic === 'silent') return {rejected:'NOT_AVAILABLE',reasonHint:'这里无法传声。'};
       let target = null;
       if (args.targetRef !== undefined) {
-        target = (s.actors ?? visibleActors(c, s)).find(a => a.actorRef === args.targetRef) ?? null;
+        if (s.resident?.targetRef === args.targetRef) {
+          if (s.resident.addressable) target = s.resident;
+        } else {
+          target = (s.actors ?? visibleActors(c, s)).find(a => a.actorRef === args.targetRef) ?? null;
+        }
         if (!target) return {rejected:'NOT_AVAILABLE',reasonHint:'当前现场无法向这个对象传话。'};
       }
       return { kind: 'say', target, meta };
@@ -710,7 +731,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     // Missing historical eligibility (including pre-upgrade speech) grants nothing.
     const speeches = audible ? all(`SELECT sp.text,sp.speakerId,sp.occurredAt,h.muffled
       FROM social_speeches sp JOIN social_hearing h USING(eventId)
-      WHERE sp.placeId=? AND sp.occurredAt BETWEEN ? AND ? AND sp.isolatedZone IS ?
+      WHERE ${roleSpeechSQL(db)} AND sp.placeId=? AND sp.occurredAt BETWEEN ? AND ? AND sp.isolatedZone IS ?
         AND h.listenerId=? AND h.permissionVersion=? AND h.listenerPlace=?
       ORDER BY sp.occurredAt DESC, sp.rowid DESC LIMIT 8`, target.placeId, Math.max(0, at - LISTEN_WINDOW), at,
       viewer.isolatedZone, c.personaId, c.permissionVersion, s.actor.place) : [];
@@ -755,6 +776,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     if (name === 'say') {
       const speakerState = actorState(c.personaId);
       const speakerName = displayNameOf(c.personaId);
+      const residentId = target.target?.actorId;
       const speakerVisible = {
         status: 'committed',
         action: 'say',
@@ -782,7 +804,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
           visibleHearingPeers.push(l.personaId);
         }
         views.push({
-          recipientRef: l.personaId, peerId: c.personaId,
+          recipientRef: l.personaId, peerId: residentId ? undefined : c.personaId,
           purpose: 'memory',
           visible: {
             status: 'heard',
@@ -794,14 +816,22 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
           },
         });
       }
-      if (!views[0].peerId && visibleHearingPeers.length === 1) {
+      if (!target.target && visibleHearingPeers.length === 1) {
         views[0].peerId = visibleHearingPeers[0];
       }
       const { eventId, evidenceId } = emit(c, receiptId, 'social.spoken', ['social.spoken', c.personaId], speakerVisible, views, at);
       run('INSERT INTO social_speeches VALUES(?,?,?,?,?,?,?,?,?)',
-        eventId, receiptId, s.actor.place, c.personaId, target.target?.personaId ?? null, args.text,
+        eventId, receiptId, s.actor.place, c.personaId, residentId ?? target.target?.personaId ?? null, args.text,
         speakerState.isolatedZone ?? null, speakerState.soundproofed, at);
       freezeHearing(eventId, speakerState, target, s, views);
+      isolatedHearing(db,eventId);
+      if (residentId) {
+        // Presence may expire or be revoked even after the second resolution.
+        beforeCommit(db, () => {
+          const current = visibleResident(c, s);
+          return current?.addressable && current.targetRef === args.targetRef;
+        });
+      }
       return { visible: speakerVisible, eventIds: [eventId], evidenceIds: [evidenceId] };
     }
 
@@ -1115,6 +1145,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     relationPeer: (eventId, personaId) => get('SELECT peerId FROM social_event_peers WHERE eventId=? AND personaId=?',
       eventId, personaId)?.peerId,
     visibleActors,
+    visibleResident,
     visibleInvitations,
     visibleJointActivities,
     resolve,

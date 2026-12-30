@@ -1,5 +1,7 @@
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
 import {digest,sessionKey} from './runtime.mjs';
+import {isResident} from './residents.mjs';
+import {worldLimit} from './world.mjs';
 import {scheduleIndex} from './plan-schedule.mjs';
 import { randomUUID as uid } from 'node:crypto';
 
@@ -251,7 +253,7 @@ export function reviewMaintenance(db,world,id,seq,transferId) {
 }
 
 // World and personal storage share a consistency domain, not an authority.
-export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,personal}) {
+export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,personal,residentLab}) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS facts(seq INTEGER PRIMARY KEY AUTOINCREMENT,eventId TEXT UNIQUE NOT NULL,
       receiptId TEXT NOT NULL,kind TEXT NOT NULL,occurredAt INTEGER NOT NULL,turnId TEXT NOT NULL,
@@ -328,6 +330,108 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,person
         VALUES(?,'schedule',?,'due',0,?)`).run(e.eventId,worldInstanceId,JSON.stringify({itemId:stream,revision:sequence}));
     }
   }
+  // R20-04: only the isolated command ledger can attest a turn-less speech.
+  // Bind the receipt and frozen audience to the fact, not to today's scene.
+  function residentSpeech(eventId) {
+    if (residentLab!==true || !eventId) return null;
+    const s=db.prepare(`SELECT s.*,r.subject,r.requestId,r.fingerprint,r.result,r.evidence
+      FROM social_speeches s JOIN player_receipts r USING(eventId,receiptId) JOIN ema_store w
+      WHERE s.eventId=? AND w.singleton=1 AND w.project_id='ema-resident-lab' AND w.world_instance_id=?
+        AND r.kind='say' AND r.tick=s.occurredAt AND s.isolatedZone IS NULL AND s.soundproofed=0`).get(eventId,worldInstanceId);
+    if (!s) return null;
+    let e;
+    try {
+      if (JSON.parse(s.result)?.status!=='committed') return null;
+      e=JSON.parse(s.evidence);
+    } catch {return null;}
+    const {speakerId,placeId,targetId,text,receiptId,occurredAt}=s;
+    if (!targetId || !text.trim() || e?.actorId!==speakerId || e.origin!==placeId || e.action?.kind!=='say' ||
+        e.action.id!==targetId || !e.action.revision || !e.placeName || !e.lease || !Number.isSafeInteger(e.atMs) || e.atMs<0 ||
+        ![e.generation,e.position].every(n=>Number.isSafeInteger(n) && n>0) ||
+        e.speechHash!==digest([speakerId,targetId,placeId,text,eventId,receiptId,occurredAt])) return null;
+    const listeners=db.prepare(`SELECT h.*,p.runtimeGeneration,p.listenerRevision FROM social_hearing h
+      LEFT JOIN player_hearing_pending p USING(eventId,listenerId) WHERE h.eventId=? ORDER BY listenerId LIMIT ?`)
+      .all(eventId,worldLimit+1);
+    if (listeners.length>worldLimit || !listeners.some(l=>l.listenerId===targetId) ||
+        listeners.some(l=>l.listenerPlace!==placeId || !l.runtimeGeneration || !l.listenerRevision)) return null;
+    return {...s,e,listeners,visibilityRef:'resident:'+digest([worldInstanceId,s,listeners])};
+  }
+  const heard=(s,l)=>JSON.stringify({status:'heard',speaker:'居民',place:s.e.placeName,
+    text:l.muffled?'（没听清）':s.text,muffled:!!l.muffled,directed:l.listenerId===s.targetId});
+  const eligible=(l,p)=>p?.enabled===1 && p.permissionVersion===l.permissionVersion &&
+    p.runtimeGeneration===l.runtimeGeneration && isResident(db,l.listenerId);
+  // A resident gift is not a role utterance or a memory. Publish the one
+  // recipient's view only from the joined command + transfer evidence.
+  function giftSource(eventId){
+    if(residentLab!==true)return null;
+    const row=db.prepare(`SELECT x.*,r.evidence,r.subject FROM coast_exchange x
+      JOIN player_receipts r USING(eventId,receiptId) JOIN player_binding b ON b.actorId=x.actorId AND b.subject=r.subject
+      JOIN ema_store w ON w.project_id='ema-resident-lab' AND w.world_instance_id=?
+      WHERE x.eventId=? AND x.peerId IS NOT NULL AND x.tick=r.tick AND r.kind='gift'
+      AND json_extract(r.result,'$.status')='committed' AND json_extract(r.evidence,'$.actorId')=x.actorId
+      AND json_extract(r.evidence,'$.origin')=x.place`).get(worldInstanceId,eventId);
+    if(!row)return null;
+    const message={offer:'居民向你提议赠送贝壳风铃。',accept:'居民已收下你的贝壳风铃。',
+      decline:'居民谢绝了你的贝壳风铃。',withdraw:'居民已撤回赠送贝壳风铃的提议。'}[row.kind];
+    if(!message)return null;
+    return {...row,payload:JSON.stringify({action:'handoff',message}),visibility:'gift:'+digest([worldInstanceId,row])};
+  }
+  function publishGift(eventId){
+    const gift=giftSource(eventId),p=gift && person(gift.peerId);
+    if(!gift || !p?.enabled || !isResident(db,gift.peerId))throw Error('INVALID_RESIDENT_SOURCE');
+    if(!db.prepare(`INSERT INTO facts VALUES(NULL,?,?,'resident.handoff',?,'',?,1,?,?,1)`)
+      .run(eventId,gift.receiptId,gift.tick,eventId,gift.visibility,eventId).changes)throw Error('MISSING_FACT');
+    if(!db.prepare("INSERT INTO fact_scope VALUES(?,'',0)").run(eventId).changes)throw Error('MISSING_SCOPE');
+    personal?.freeze(eventId,gift.peerId,'view');
+    if(!db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
+      VALUES(?,'personal',?,'view',?,?)`).run(eventId,gift.peerId,p.permissionVersion,gift.payload).changes)throw Error('MISSING_DELIVERY');
+  }
+  function publishResident(eventId,kind) {
+    if (!db.isTransaction) throw Error('TRANSACTION_REQUIRED');
+    if(kind==='gift')return publishGift(eventId);
+    const s=residentSpeech(eventId);
+    const at=now();
+    if (!s || s.e.atMs>at || !db.prepare(`SELECT 1 FROM player_binding b JOIN world_actors a ON a.id=b.actorId
+        JOIN world_places p ON p.id=a.place JOIN world_clock c
+        WHERE b.subject=? AND b.actorId=? AND b.generation=? AND b.lease=? AND b.expires>?
+          AND a.revision=? AND a.place=? AND p.name=? AND c.singleton=1 AND c.tick=?
+          AND NOT EXISTS(SELECT 1 FROM player_travel WHERE actorId=b.actorId)
+          AND NOT EXISTS(SELECT 1 FROM people WHERE personaId=b.actorId)`)
+      .get(s.subject,s.speakerId,s.e.generation,s.e.lease,at,s.e.position,s.placeId,s.e.placeName,s.occurredAt))
+      throw Error('INVALID_RESIDENT_SOURCE');
+    if (!db.prepare(`INSERT INTO facts VALUES(NULL,?,?,'social.spoken',?,'',?,1,?,?,1)`)
+      .run(eventId,s.receiptId,s.occurredAt,eventId,s.visibilityRef,eventId).changes) throw Error('MISSING_FACT');
+    if (!db.prepare("INSERT INTO fact_scope VALUES(?,'',0)").run(eventId).changes) throw Error('MISSING_SCOPE');
+    for (const l of s.listeners) {
+      if (!eligible(l,person(l.listenerId)) || !db.prepare(`SELECT 1 FROM world_actors a JOIN world_place_meta m ON m.placeId=a.place
+        WHERE a.id=? AND a.place=? AND a.revision=? AND m.acoustic=? AND m.isPrivate=0 AND m.isolatedZone IS NULL`)
+        .get(l.listenerId,l.listenerPlace,l.listenerRevision,l.muffled?'muffled':'open')) throw Error('INVALID_AUDIENCE');
+      personal?.freeze(eventId,l.listenerId,'memory');
+      if (!db.prepare(`INSERT INTO outbox(eventId,consumerId,recipientRef,purpose,permissionVersion,payload)
+        VALUES(?,'personal',?,'memory',?,?)`).run(eventId,l.listenerId,l.permissionVersion,heard(s,l)).changes) throw Error('MISSING_DELIVERY');
+    }
+  }
+  function residentView(row,binding) {
+    if (row.kind!=='social.spoken' || row.turnId!=='' || row.schemaVersion!==1 || row.rootEventId!==row.eventId ||
+        row.streamId!==row.eventId || row.streamSeq!==1 || row.consumerId!=='personal' || row.purpose!=='memory' ||
+        binding?.sessionId!=='' || binding.bindingVersion!==0) return null;
+    const s=residentSpeech(row.eventId),l=s?.listeners.find(l=>l.listenerId===row.recipientRef);
+    if (!l || s.visibilityRef!==row.visibilityRef || s.receiptId!==row.receiptId || s.occurredAt!==row.occurredAt ||
+        l.permissionVersion!==row.permissionVersion || heard(s,l)!==row.payload) return null;
+    return {s,l};
+  }
+  function confirmedResident(eventId,listenerId) {
+    if (residentLab!==true || typeof eventId!=='string' || typeof listenerId!=='string') return null;
+    const row=db.prepare(`SELECT o.*,f.*,b.sessionId,b.bindingVersion FROM outbox o JOIN facts f USING(eventId)
+      JOIN fact_scope b USING(eventId) JOIN inbox i USING(eventId,consumerId,recipientRef,purpose) JOIN experiences x USING(commitRef)
+      WHERE o.eventId=? AND o.recipientRef=? AND o.consumerId='personal' AND o.purpose='memory' AND o.state='confirmed'
+        AND i.filtered=0 AND i.cursor=f.seq AND x.personaId=o.recipientRef AND x.permissionVersion=o.permissionVersion
+        AND x.source=f.kind AND x.description=o.payload`).get(eventId,listenerId);
+    const view=row && residentView(row,row);
+    if (!view || !eligible(view.l,person(listenerId))) return null;
+    const {speakerId,placeId,targetId,e:{atMs,generation,position,lease}}=view.s;
+    return {speakerId,placeId,targetId,atMs,generation,position,listenerRevision:view.l.listenerRevision,lease};
+  }
   const failureKey=alias=>`json_array(${alias}.eventId,${alias}.consumerId,${alias}.recipientRef,${alias}.purpose)`;
   function batch(personaId=null,through=null) {
     // A gap is a durable wait for evidence. It consumes no attempt and
@@ -381,6 +485,19 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,person
       if (!row || !validLease(lease(d),d) || row.deliveryVersion !== d.deliveryVersion || row.state === 'NEEDS_ATTENTION') return null;
       const ack = {eventId:d.eventId,consumerId:d.consumerId,recipientRef:d.recipientRef,purpose:d.purpose,
         deliveryVersion:d.deliveryVersion,cursor:row.seq,...(d.token && {token:d.token})};
+      const binding=db.prepare('SELECT sessionId,bindingVersion FROM fact_scope WHERE eventId=?').get(d.eventId);
+      const resident=row.visibilityRef.startsWith('resident:') || (row.kind==='social.spoken' && row.turnId==='');
+      const gift=row.kind==='resident.handoff' && giftSource(row.eventId);
+      if((row.kind==='resident.handoff' || row.visibilityRef.startsWith('gift:')) && (!gift || row.turnId!=='' ||
+          row.purpose!=='view' || row.consumerId!=='personal' || row.schemaVersion!==1 || row.receiptId!==gift.receiptId ||
+          row.rootEventId!==gift.eventId || row.streamId!==gift.eventId || row.streamSeq!==1 || row.occurredAt!==gift.tick ||
+          binding?.sessionId!=='' || binding.bindingVersion!==0 || row.recipientRef!==gift.peerId ||
+          row.payload!==gift.payload || row.visibilityRef!==gift.visibility))throw Error('INVALID_RESIDENT_SOURCE');
+      const hearing=resident && residentView(row,binding);
+      if (resident && !hearing) {
+        db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
+        return null;
+      }
       const known = db.prepare(`SELECT commitRef FROM inbox WHERE ${where}`).get(...key(d));
       if (known) return {...ack,commitRef:known.commitRef};
       const prior = db.prepare(`SELECT count(*) n FROM facts WHERE streamId=? AND streamSeq<? AND schemaVersion=1`)
@@ -399,7 +516,6 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,person
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;
       }
-      const binding=db.prepare('SELECT sessionId,bindingVersion FROM fact_scope WHERE eventId=?').get(d.eventId);
       if (row.consumerId==='world-map') {
         const b=construction(db,worldInstanceId,row.eventId);
         if (row.kind!=='construction.created' || row.purpose!=='view' || row.recipientRef!==worldInstanceId ||
@@ -421,7 +537,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,person
       const worldShared = !!source && binding?.sessionId === '' && binding?.bindingVersion === 0 &&
         (['social.spoken', 'invitation.changed'].includes(row.kind) ||
           (['activity.started', 'activity.ended'].includes(row.kind) && JSON.parse(row.payload)?.action === 'joint'));
-      if (!binding || (scopeOf && !passage && !envPublic && !roomPublic && !worldShared && (!source || (source.sessionId??'')!==binding.sessionId ||
+      if (!binding || (scopeOf && !gift && !hearing && !passage && !envPublic && !roomPublic && !worldShared && (!source || (source.sessionId??'')!==binding.sessionId ||
           (source.bindingVersion??0)!==binding.bindingVersion))) {
         db.prepare(`UPDATE outbox SET state='NEEDS_ATTENTION' WHERE ${where}`).run(...key(d));
         return null;
@@ -437,7 +553,7 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,person
       }
       if (row.consumerId!=='personal' || !['view','memory'].includes(row.purpose)) throw Error('INVALID_AUDIENCE');
       const p = person(d.recipientRef);
-      const filtered = !p?.enabled || p.permissionVersion !== row.permissionVersion;
+      const filtered = hearing ? !eligible(hearing.l,p) : !p?.enabled || p.permissionVersion !== row.permissionVersion;
       const commitRef = uid();
       db.prepare('INSERT INTO inbox VALUES(?,?,?,?,?,?,?)').run(...key(d),commitRef,row.seq,+filtered);
       if (filtered) db.prepare('INSERT INTO delivery_filter VALUES(?,?)').run(commitRef,!p?.enabled?'DISABLED':'STALE_PERMISSION');
@@ -598,5 +714,5 @@ export function delivery({db,tx,now,person,worldInstanceId,ingest,scopeOf,person
     } else for (let n=0;n<4 && left.get(id,seq);n++) if (!drain(id,seq)) break;
     return !left.get(id,seq);
   }
-  return {residentFact,cutoff,review,preflight,publish,batch,claim,consume,confirm,renew,drain,memories,repairExperiences};
+  return {residentFact,publishResident,confirmedResident,cutoff,review,preflight,publish,batch,claim,consume,confirm,renew,drain,memories,repairExperiences};
 }

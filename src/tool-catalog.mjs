@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 
-import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,lifeV10Definition} from './life-tools.mjs';
+import {handoffDefinition,toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,lifeV10Definition} from './life-tools.mjs';
 import {tools as conversation,idleNotebook,chatTools} from './conversation-tools.mjs';
 
 export const choiceCatalogVersion = 'ema-tools/10';
@@ -204,6 +204,14 @@ const perceptionList = [
 const perceptionEntries = new Map(perceptionList.map(e => [e.name, e]));
 const perceptionDigest = hash([perceptionCatalogVersion, ...perceptionEntries.values()]);
 
+// A synthetic host can issue a turn-only set without extending any installed
+// catalog, registered identity, migration target or default handler lookup.
+export const coastCatalogVersion='ema-resident-lab/handoff-1';
+const handoffEntry=freeze({name:'handoff',version:'1',subjectKind:'persona',handler:'exchange',
+  definitions:[handoffDefinition()],permission:'rw',costCategory:'world-local',maxCostUnits:0,
+  timeoutMs:5000,maxResultBytes:2048,revocation:'permission-version-and-turn',affordance:null});
+const coastDigest=hash([coastCatalogVersion,catalogDigests.persona,handoffEntry]);
+
 // /10 is a turn-only overlay, never a stored policy or a migration target.
 const choiceTools=['rememberIntent','respond'];
 const choiceEntries=new Map(perceptionEntries);
@@ -225,12 +233,14 @@ export function toolHandler(name,subjectKind='persona') {
   const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name) ?? culinaryEntries.get(name) ?? perceptionEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry.handler:undefined;
 }
-export function toolPolicy(name,subjectKind='persona') {
+export function toolPolicy(name,subjectKind='persona',version) {
+  if (version===coastCatalogVersion && subjectKind==='persona' && name==='handoff') return handoffEntry;
   const entry=entries.get(name) ?? (subjectKind==='persona' ? (sceneEntries.get(name) ?? chatEntries.get(name) ?? bionicEntries.get(name) ?? ecologyEntries.get(name) ?? culinaryEntries.get(name) ?? perceptionEntries.get(name)) : undefined);
   return entry?.subjectKind===subjectKind?entry:undefined;
 }
 export function toolCatalogDigest(subjectKind='persona',version=toolCatalogVersion) {
   if (version===toolCatalogVersion) return catalogDigests[subjectKind];
+  if (subjectKind==='persona' && version===coastCatalogVersion) return coastDigest;
   if (subjectKind==='persona' && version===lifeCatalogVersion) return lifeDigest;
   if (subjectKind==='persona' && version===sceneCatalogVersion) return sceneDigest;
   if (subjectKind==='persona' && version===chatCatalogVersion) return chatDigest;
@@ -262,7 +272,8 @@ export function catalogSnapshot(definitions,subjectKind='persona',catalogVersion
   if (original && (subjectKind!=='persona' || catalogVersion!==lifeCatalogVersion)) throw Error('INVALID_TOOL_CATALOG');
   const catalogDigest=original?originalLifeDigest:toolCatalogDigest(subjectKind,catalogVersion);
   if (!catalogDigest) throw Error('INVALID_TOOL_CATALOG');
-  const policy=name=>catalogVersion===choiceCatalogVersion ? choiceEntries.get(name)
+  const policy=name=>catalogVersion===coastCatalogVersion && name==='handoff' ? handoffEntry
+    : catalogVersion===choiceCatalogVersion ? choiceEntries.get(name)
     : catalogVersion===perceptionCatalogVersion ? perceptionEntries.get(name)
     : catalogVersion===culinaryCatalogVersion ? culinaryEntries.get(name)
     : catalogVersion===ecologyCatalogVersion ? ecologyEntries.get(name)
@@ -314,9 +325,18 @@ export function currentPolicy(person) {
     return policy.catalogDigest===person.toolCatalogDigest ? policy : null;
   } catch {return null;}
 }
-export function validToolSet(person,snapshot,c,choices) {
+// Only the explicitly granted synthetic lab profile, never an arbitrary
+// legacy tool subset, can acquire the turn-only handoff extension.
+export function coastProfile(policy) {
+  return policy?.catalogVersion===null && ['observe','say','move','rest','listen'].every(n=>policy.tools.includes(n));
+}
+export function validToolSet(person,snapshot,c,choices,coastGrant) {
   if(!issued.has(snapshot) || snapshot.subjectKind!=='persona') return false;
   const policy=currentPolicy(person);
+  if (snapshot.catalogVersion===coastCatalogVersion) return coastProfile(policy) &&
+    person.permissionVersion===c.permissionVersion && person.runtimeGeneration===c.runtimeGeneration &&
+    snapshot.catalogDigest===coastDigest && snapshot.names.includes('handoff') &&
+    snapshot.names.every(n=>n==='handoff' || policy.tools.includes(n)) && coastGrant?.(c,snapshot)===true;
   if (!policy || !snapshot.names.every(n=>toolHandler(n)==='conversation' || policy.tools.includes(n))) return false;
   if (snapshot.catalogVersion===choiceCatalogVersion) return snapshot.catalogDigest===choiceDigest &&
     choiceTools.every(name=>snapshot.names.includes(name)) && allowsChoices(policy,c,choices);
@@ -382,8 +402,8 @@ export function objectGrants(db,personaId) {
 export function hasObjectGrant(db,personaId) {return !!objectGrants(db,personaId);}
 
 const forbiddenKeys=new Set(['personaId','turnId','rootEventId','leaseId','attemptId','receiptId','commandId','businessKey','payloadDigest','eventIds','evidenceIds']);
-export function trimToolResult(name,value,subjectKind='persona') {
-  const policy=toolPolicy(name,subjectKind);
+export function trimToolResult(name,value,subjectKind='persona',version) {
+  const policy=toolPolicy(name,subjectKind,version);
   if (!policy) return {status:'rejected',reasonCode:'CAPABILITY_UNAVAILABLE'};
   const maxResultBytes=subjectKind==='persona'
     ? Math.max(policy.maxResultBytes,chatEntries.get(name)?.maxResultBytes??0,bionicEntries.get(name)?.maxResultBytes??0,ecologyEntries.get(name)?.maxResultBytes??0,culinaryEntries.get(name)?.maxResultBytes??0,perceptionEntries.get(name)?.maxResultBytes??0)

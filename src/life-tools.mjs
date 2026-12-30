@@ -49,6 +49,13 @@ const explanations={
   use:'Use one visible declared affordance with exactly one authorized input reference; text cannot create affordances.',
   proposeEvent:'World agent only: propose a sourced environment change for an active opportunity.',
 };
+// Lab-only overlay; never register in the installed persona schemas.
+const handoffArgs=object({ref});
+export const validHandoff=args=>conforms(args,handoffArgs);
+export function handoffDefinition() {
+  return {name:'handoff',description:'实物交接：用 scene.handoffs 中所选操作的 ref。提议不交货，接受才转交；也可不处理。',
+    parameters:structuredClone(handoffArgs)};
+}
 function kindOf(subject) {
   return typeof subject==='string' ? subject : subject?.subjectKind ?? 'persona';
 }

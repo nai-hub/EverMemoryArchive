@@ -1,10 +1,11 @@
 import {soulProvenance,focusedInbox,townSession} from './soul-provenance.mjs';
-import {residentSQL} from './residents.mjs';
+import {residentSQL,roleWakeSQL} from './residents.mjs';
+import {currentQueuedTurn,turnControl} from './turn-control.mjs';
 import {personalGoals} from './personal-goals.mjs';
 import {lifeOpportunities} from './life-opportunities.mjs';
 import {cleanupLedger,guardedLocal} from './cleanup.mjs';
 import {randomUUID} from 'node:crypto';
-import {toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,lifeV10Definition,validV2,validV3,validV5,validV6,validV7,validV8,validV10,validArgs,argumentsOf} from './life-tools.mjs';
+import {handoffDefinition,validHandoff,toolDefinition,lifeV2Definition,lifeV3Definition,lifeV5Definition,lifeV6Definition,lifeV7Definition,lifeV8Definition,lifeV10Definition,validV2,validV3,validV5,validV6,validV7,validV8,validV10,validArgs,argumentsOf} from './life-tools.mjs';
 import {planning} from './planning.mjs';
 import {material} from './material.mjs';
 import {cognition} from './cognition.mjs';
@@ -17,7 +18,7 @@ import {delivery} from './delivery.mjs';
 import {createSocial} from './social.mjs';
 import {createWorldAgent} from './world-agent.mjs';
 import {isEnvironmentEnabled} from './environment-rules.mjs';
-import {currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion,allowsChoices,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
+import {coastProfile,coastCatalogVersion,currentPolicy,lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion,choiceCatalogVersion,allowsChoices,catalogSnapshot,toolHandler,toolPolicy,trimToolResult} from './tool-catalog.mjs';
 const activityCommitTools = new Set(['move','sleep','rest','read','eat','drink','focus','startJoint','take','put','open','close','use','controlActivity','leaveJoint']);
 
 // One trusted project/world per consistency domain. No public SQL or tool dispatch API.
@@ -238,11 +239,30 @@ export function openCore(options) {
   try {
     const {db,tx,now} = store;
     const {projectId,worldInstanceId,policy} = options;
+    const residentLab=projectId==='ema-resident-lab' && options.residentLab===true;
+    if (residentLab && (projectId!==store.projectId || worldInstanceId!==store.worldInstanceId)) throw Error('FORBIDDEN');
     const limits = callLimitsOf(policy);
     const live = isPenguinPolicy(policy);
     const cleanup=cleanupLedger(db);
     const authority = options.authority && (c => options.authority(c)===true);
-    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,rootIntact:options.rootIntact,choicePort:()=>choices,policyChanged:options.soulAccess?.personal?.policyChanged,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
+    // Port installation alone never grants a persona access. Raw exchange
+    // tokens stay behind independently issued per-turn model references.
+    const exchange=residentLab && !live && policy?.route==='synthetic' && options.coastExchange;
+    const coastTurns=new Map();
+    const coastScope=c=>db.isTransaction && !c.sessionId && c.subjectKind==='persona' &&
+      c.subjectId===c.personaId && c.worldInstanceId===worldInstanceId &&
+      exchange?.grants && typeof exchange.grants==='object' && !Array.isArray(exchange.grants) &&
+      Object.hasOwn(exchange.grants,c.personaId) &&
+      exchange.grants[c.personaId]===c.permissionVersion &&
+      typeof exchange.choices==='function' && typeof exchange.execute==='function' &&
+      db.prepare(`SELECT count(*) FROM world_places HAVING count(*)=6 AND
+        count(*) FILTER (WHERE id IN ('home','terrace','beach','square','market','garden'))=6`).get();
+    const coastGrant=(c,set)=>{
+      const turn=coastTurns.get(c.turnId);
+      return !!turn && turn.set===set && turn.personaId===c.personaId && turn.generation===c.runtimeGeneration &&
+        turn.permission===c.permissionVersion && !!coastScope(c);
+    };
+    const actors = runtime({db,tx,now,projectId,worldInstanceId,authority,coastGrant,rootIntact:options.rootIntact,choicePort:()=>choices,policyChanged:options.soulAccess?.personal?.policyChanged,callLimits:limits,validReminder:(...args)=>plans.validReminder(...args)});
     db.exec(`CREATE TABLE IF NOT EXISTS world_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),tick INTEGER NOT NULL);
       INSERT OR IGNORE INTO world_clock VALUES(1,0);
       CREATE TABLE IF NOT EXISTS world_agent_turns(
@@ -293,7 +313,10 @@ export function openCore(options) {
     const choices=typeof shared.choices==='function'
       ? shared.choices({db,tx,person:actors.person,worldInstanceId,now}) : null;
     const memory=cognition({...shared,notesLookup:options.notesLookup,onCognitionChanged:options.onCognitionChanged,relationPeer:(eventId,owner)=>social.relationPeer(eventId,owner)});
-    const events=delivery({...shared,ingest:memory.ingest});
+    const events=delivery({...shared,ingest:memory.ingest,residentLab});
+    const residentTurns=residentLab && turnControl(db,cleanup);
+    if (residentLab) db.exec(`CREATE TABLE IF NOT EXISTS resident_inputs(
+      commitRef TEXT PRIMARY KEY REFERENCES inbox(commitRef),turnId TEXT NOT NULL REFERENCES turns(turnId)) STRICT`);
     // Read the I04 root counter without creating a reservation. This mirrors
     // the gate's hash(rootEventId) and excludes only confirmed non-submissions.
     const rootAvailable=rootEventId=>db.prepare(`SELECT count(*) n FROM gate_attempt
@@ -325,7 +348,17 @@ export function openCore(options) {
       admit:options.admit,accepted:options.accepted,selectModel:options.selectModel,
       spendingLimits:options.spendingLimits,recordQuote:options.recordQuote});
     const write=fn=>db.isTransaction?fn():tx(fn);
-    const world = createWorld({db,pageSize:16,person:actors.person,privateLetter:options.conversation?.privateLetter,tx:write,now,clock,plans,body,memory,goals,choices,social,worldAgent,worldInstanceId,publish:events.publish,
+    const handoff=exchange && {
+      resolve(c,ref,actor) {
+        const turn=coastTurns.get(c.turnId);
+        if (!turn || turn.place!==actor.place || turn.revision!==actor.revision ||
+            !actors.toolSetAllows(c,turn.set,'handoff')) return null;
+        const token=turn.refs.get(ref);
+        return token ? {token} : null;
+      },
+      execute:(personaId,token,proof)=>exchange.execute(personaId,token,proof),
+    };
+    const world = createWorld({db,handoff,pageSize:16,person:actors.person,privateLetter:options.conversation?.privateLetter,tx:write,now,clock,plans,body,memory,goals,choices,social,worldAgent,worldInstanceId,publish:events.publish,
       authorize:c => authorizeSubject(c) && (c.attemptId == null || gate.valid(gateCtx(c)))});
     db.exec(`CREATE TABLE IF NOT EXISTS native_calls(
       turnId TEXT REFERENCES turns,callId TEXT,digest TEXT NOT NULL,attemptId TEXT NOT NULL,
@@ -349,7 +382,8 @@ export function openCore(options) {
       db.exec('SAVEPOINT native_dispatch');
       try {
         const response=world.dispatch(shared.personal && c.subjectKind!=='world_agent' ? {...c,callId:call.callId} : c,call);
-        if (shared.personal && c.subjectKind!=='world_agent' &&
+        if (call.name==='handoff' && !actors.toolSetAllows(c,coastTurns.get(c.turnId)?.set,'handoff')) throw Error('FORBIDDEN');
+        if ((shared.personal || call.name==='handoff') && c.subjectKind!=='world_agent' &&
             (!actors.authorize(c) || !gate.valid(c) || getCall(c,call.callId)?.state!=='pending')) throw Error('FORBIDDEN');
         if (c.sessionId) options.conversation?.freezeAction?.(c,call,response);
         if(!withinToolDeadline(c)) throw Error('TOOL_TIMEOUT');
@@ -437,7 +471,7 @@ export function openCore(options) {
         if (old && old.state==='returned' && !actors.toolSetAllows(c,toolSet,name)) return 'FORBIDDEN';
         if (old) return old.digest === fingerprint ? old.state : 'CONFLICT';
         const port=options.conversation;
-        const handler=toolHandler(name,'persona');
+        const handler=toolPolicy(name,'persona',toolSet.catalogVersion)?.handler;
         const communication=handler==='conversation' && port?.supports(name);
         const commBypass=communication && (name==='sendChat' || name==='declineReply') && c.chatV4 && Boolean(c.sessionId) &&
           db.prepare('SELECT count(*) n FROM native_calls WHERE turnId=?').get(c.turnId).n<=limits.toolCalls;
@@ -447,6 +481,7 @@ export function openCore(options) {
         const state = !listed || !communication && !internal ? 'CAPABILITY_UNAVAILABLE'
           : !actors.toolSetAllows(c,toolSet,name) ? 'FORBIDDEN'
           : (communication ? port.valid(name,args)
+            : name==='handoff' ? validHandoff(args)
             : toolSet.catalogVersion===choiceCatalogVersion ? validV10(name,args)
             : c.perceptionV8 ? validV8(name,args) : c.culinaryV7 ? validV7(name,args)
             : c.ecologyV6 ? validV6(name,args) : c.bionicMemory ? validV5(name,args)
@@ -595,7 +630,25 @@ export function openCore(options) {
           throw Error('CAPABILITY_UNAVAILABLE');
         const withChoices=allowsChoices(policy,ctx,choices);
         const definition=name=>withChoices?lifeV10Definition(name):isPerceptionV8?lifeV8Definition(name):isCulinaryV7?lifeV7Definition(name):isEcologyV6?lifeV6Definition(name):isBionicMemory?lifeV5Definition(name):isLifeV3?lifeV3Definition(name):isLifeV2 && !(policy.original && name==='viewPlan')?lifeV2Definition(name):toolDefinition(name);
-        const toolSet=catalogSnapshot([...configured.map(definition),...extra],'persona',withChoices?choiceCatalogVersion:policy.catalogVersion??undefined,policy.original);
+        const definitions=[...configured.map(definition),...extra];
+        const offers=exchange && coastProfile(policy) && coastScope(ctx) ? exchange.choices(ctx.personaId) : [];
+        if (!Array.isArray(offers) || offers.length>16) throw Error('CAPABILITY_UNAVAILABLE');
+        const withHandoff=offers.length>0;
+        if (withHandoff) definitions.push(handoffDefinition());
+        const toolSet=catalogSnapshot(definitions,'persona',withHandoff?coastCatalogVersion:withChoices?choiceCatalogVersion:policy.catalogVersion??undefined,policy.original);
+        if (withHandoff) {
+          const refs=new Map();
+          scene.handoffs=offers.map(({label,ref:token})=>{
+            if (typeof label!=='string' || !label.trim() || label.length>256 || typeof token!=='string' || !token) throw Error('INVALID_OFFER');
+            const ref=randomUUID();
+            refs.set(ref,token);
+            return {label,ref};
+          });
+          scene.version=digest([scene.version,scene.handoffs]);
+          const position=db.prepare('SELECT place,revision FROM world_actors WHERE id=?').get(ctx.personaId);
+          coastTurns.set(ctx.turnId,{...position,refs,set:toolSet,personaId:ctx.personaId,
+            permission:ctx.permissionVersion,generation:ctx.runtimeGeneration});
+        }
         if (!actors.bindToolSet(ctx,toolSet)) throw Error('FORBIDDEN');
         if (withChoices) plan.choices=choices.view(ctx);
         const life=body.snapshot(ctx);
@@ -645,7 +698,7 @@ export function openCore(options) {
     // Only the trusted assembly can supply a model or resolve a private channel reference.
     async function run(personaId,host) {
       if (worldAgent.backlogged()) return {outcome:'idle',pending:true};
-      const claimed = actors.claim(personaId,host?.expectedTurn);
+      const claimed = actors.claim(personaId,host?.expectedTurn,projectId==='ema-resident-lab' && validResidentTurn);
       if (!claimed) {
         const failed=host?.expectedTurn && db.prepare("SELECT 1 FROM cleanup_failures WHERE job='turn' AND source=?").get(host.expectedTurn);
         return {outcome:failed?'NEEDS_ATTENTION':'idle'};
@@ -678,6 +731,7 @@ export function openCore(options) {
             if (isPublicRoomCtx(c,channel)) c=Object.freeze({...c,isPublicRoom:true});
           }
           const view=context(c,canChoose ? channel : undefined);
+          if (residentLab) rememberResidentInputs(c,view.memories);
           offered=view.life.opportunities??[];
           if (!resolveFirst) channel=host.resolve?.(c);
           let restrictedMemory=true;
@@ -759,6 +813,7 @@ export function openCore(options) {
           if (current && !current()) result={outcome:'NEEDS_ATTENTION'};
         }
       } catch (e) { result = {outcome:e.message==='CAPABILITY_UNAVAILABLE'?'CAPABILITY_UNAVAILABLE':'NEEDS_ATTENTION'}; }
+      finally { coastTurns.delete(c.turnId); }
       if (!actors.finish(c,result.outcome,()=>{
         if (current && result.outcome==='completed' && !current()) result={outcome:'NEEDS_ATTENTION'};
         options.onFinish?.(c, { ...result, exhaustedCalls: remainingCalls(c.turnId) <= 0 });
@@ -856,6 +911,149 @@ export function openCore(options) {
       const reminders=plans.remind(actors);
       return {activities,appointments,reminders,environment,jointCompleted};
     }
+    // R20-04. The speaker has no persona, turn, or session. I08 proves the
+    // original hearing; the host's current lease and the same I07 audience
+    // rules can only remove a decision opportunity, never add a listener.
+    const residentTTL=Math.min(60000,limits.rootMs);
+    function residentHere(proof,recipientId) {
+      if (!proof || proof.targetId!==recipientId || typeof options.residentPresent!=='function') return false;
+      const {speakerId,placeId,position,generation,lease,listenerRevision}=proof;
+      // Mirror player-social's local target rules without adding the lab
+      // adapter to the production engine. confirmedResident checks the frozen
+      // permission, runtime generation and residency against the current role.
+      return options.residentPresent({speakerId,placeId,position,generation,lease})===true &&
+        !!db.prepare(`SELECT 1 FROM world_actors a JOIN world_place_meta m ON m.placeId=a.place
+          JOIN mat_lights l ON l.place=a.place AND l.lit=1 JOIN social_actor_state s ON s.personaId=a.id
+          WHERE a.id=? AND a.place=? AND a.revision=? AND m.isPrivate=0 AND m.isolatedZone IS NULL
+            AND m.acoustic IN ('open','muffled') AND s.soundproofed=0 AND s.isolatedZone IS NULL
+            AND s.asleep=0 AND s.occluded=0 AND NOT EXISTS(SELECT 1 FROM mat_activities
+              WHERE personaId=a.id AND status='active' AND action='sleep')`).get(recipientId,placeId,listenerRevision);
+    }
+    // Check again on claim (not on every tool). A restart or departure must
+    // not revive a queued conversation, nor invalidate a choice already made.
+    function validResidentTurn(t) {
+      if (!t.contentRef.startsWith('social:resident:')) return true;
+      if (!residentLab || live) return false;
+      const proof=events.confirmedResident(t.rootEventId,t.personaId);
+      return !t.parentTaskRef && t.depth===0 && t.confirmed && proof &&
+        t.contentRef===`social:resident:${t.rootEventId}` && t.rootDeadline<=proof.atMs+residentTTL &&
+        !!db.prepare(`SELECT 1 FROM social_wakes WHERE recipientId=? AND eventId=? AND wakeId=?
+          AND outcome='queued' AND purpose='memory' AND parentTurnId=''`).get(t.personaId,t.rootEventId,t.wakeId) &&
+        residentHere(proof,t.personaId);
+    }
+    // A personal commit can be visible in I03 before its ACK is recovered.
+    // Record the actual selected versions independently of dispatch retries.
+    // These links can suppress an opportunity, never authorize one.
+    function rememberResidentInputs(c,memories) {
+      const versions=memories.filter(m=>m.source==='social.spoken' && m.scope==='personal' && m.description.directed)
+        .map(m=>m.version);
+      if (!versions.length) return;
+      tx(()=>db.prepare(`INSERT INTO resident_inputs(commitRef,turnId)
+        SELECT h.commitRef,? FROM cognition_history h JOIN facts f USING(eventId)
+        JOIN social_speeches s ON s.eventId=f.eventId AND s.targetId=h.personaId
+        WHERE h.worldInstanceId=? AND h.personaId=? AND h.permissionVersion=? AND h.session=''
+          AND f.turnId='' AND f.kind='social.spoken' AND h.version IN (SELECT value FROM json_each(?))
+        ON CONFLICT(commitRef) DO NOTHING`).run(c.turnId,worldInstanceId,c.personaId,c.permissionVersion,JSON.stringify(versions)));
+    }
+    function processResidentWakes() {
+      if (db.isTransaction) throw Error('OUTSIDE_TRANSACTION_REQUIRED');
+      tx(()=>{
+        const time=now();
+        residentTurns.expire(time);
+        // A dead lease must not absorb a new hearing after re-entry.
+        const pending=db.prepare(`SELECT t.*,s.contentRef,s.confirmed FROM turns t JOIN stimuli s USING(wakeId)
+          WHERE t.state='queued' AND t.expiresAt>? AND s.contentRef LIKE 'social:resident:%'
+          ORDER BY t.expiresAt LIMIT 32`).all(time);
+        const stale=pending.filter(t=>!validResidentTurn(t)).map(t=>t.turnId);
+        if (stale.length) residentTurns.reject(stale,time);
+      });
+      const rows=db.prepare(`SELECT i.commitRef,i.recipientRef recipientId,i.eventId,s.speakerId
+        FROM facts f JOIN inbox i USING(eventId) JOIN outbox o USING(eventId,consumerId,recipientRef,purpose)
+        JOIN social_speeches s ON s.eventId=f.eventId AND s.targetId=i.recipientRef
+        WHERE f.kind='social.spoken' AND f.turnId='' AND i.consumerId='personal' AND i.purpose='memory'
+          AND i.filtered=0 AND o.state='confirmed'
+          AND NOT EXISTS(SELECT 1 FROM social_wakes w WHERE w.recipientId=i.recipientRef
+            AND w.eventId=i.eventId AND w.purpose=i.purpose)
+          AND NOT EXISTS(SELECT 1 FROM cleanup_failures x WHERE x.job='social-wake'
+            AND x.source=i.commitRef AND (x.state='NEEDS_ATTENTION' OR x.retryAt>?))
+        ORDER BY f.seq LIMIT 32`).all(now());
+      const wakes=[];
+      for (const row of rows) {
+        const wake=tx(()=>guardedLocal(db,'social-wake',row.commitRef,now(),()=>residentWake(row)));
+        if (wake) wakes.push(wake);
+      }
+      const signaled=wakes.filter(w=>w.outcome==='queued').length;
+      return {checked:rows.length,signaled,skipped:rows.length-signaled,wakes};
+    }
+    function residentWake({recipientId,eventId,speakerId,commitRef}) {
+      const proof=events.confirmedResident(eventId,recipientId);
+      const time=now(),pair=`${recipientId}:${speakerId}`,sourceId=`resident:${eventId}`;
+      function record(outcome,root=eventId,wakeId=null,turnId=null) {
+        if (!db.prepare(`INSERT INTO social_wakes VALUES(?,?,'memory',?,?,'',?,?,?,?)`)
+          .run(recipientId,eventId,speakerId,root,sourceId,wakeId,outcome,time).changes) throw Error('WAKE_NOT_RECORDED');
+        if (outcome==='queued') db.prepare(`INSERT INTO social_cooldown VALUES(?,?)
+          ON CONFLICT(pairKey) DO UPDATE SET lastWakeAtMs=excluded.lastWakeAtMs`).run(pair,time);
+        return {recipientId,eventId,purpose:'memory',outcome,wakeId,turnId};
+      }
+      if (!proof || proof.speakerId!==speakerId || proof.targetId!==recipientId) return record('FORBIDDEN');
+      // The authenticated receipt fixes the first command before delivery.
+      // A reordered ACK may suppress a signal but cannot start a later root.
+      const {root,start}=db.prepare(`SELECT json_extract(evidence,'$.windowId') root,
+        json_extract(evidence,'$.windowAt') start FROM player_receipts WHERE eventId=?`).get(eventId);
+      if (!root || !Number.isSafeInteger(start) || start>proof.atMs || proof.atMs-start>=5000) return record('FORBIDDEN');
+      const deadline=start+residentTTL;
+      if (!Number.isSafeInteger(deadline) || proof.atMs>time || deadline<=time) return record('EXPIRED',root);
+      const p=actors.person(recipientId),contentRef=`social:resident:${eventId}`;
+      if (!residentHere(proof,recipientId) || !currentPolicy(p) || (authority && !authority({schemaVersion:1,
+        projectId,worldInstanceId,subjectKind:'persona',subjectId:recipientId,personaId:recipientId,contentRef,
+        permissionVersion:p.permissionVersion,runtimeGeneration:p.runtimeGeneration,rootEventId:root}))) return record('FORBIDDEN',root);
+      const seen=db.prepare(`SELECT t.wakeId,t.turnId FROM resident_inputs r JOIN turns t USING(turnId)
+        WHERE r.commitRef=? AND t.personaId=?`).get(commitRef,recipientId);
+      if (seen) return record('merged',root,seen.wakeId,seen.turnId);
+      const existing=db.prepare(`SELECT t.state,t.turnId,t.wakeId FROM turns t JOIN stimuli s USING(wakeId)
+        WHERE ${currentQueuedTurn} AND t.personaId=? AND t.state IN ('queued','running') AND t.expiresAt>?
+        ORDER BY t.state='running' DESC,t.rowid LIMIT 1`).get(recipientId,time);
+      if (existing?.state==='running') return record('INPUT_CLOSED',root);
+      if (root!==eventId) {
+        const first=db.prepare(`SELECT w.wakeId,c.turnId FROM social_wakes w LEFT JOIN consumption c USING(wakeId)
+          WHERE w.recipientId=? AND w.eventId=? AND w.purpose='memory'`).get(recipientId,root);
+        return record('merged',root,first?.wakeId,first?.turnId);
+      }
+      // Keep the other decision's own root, deadline and scope untouched.
+      // The link is evidence of coalescing, never a grant to read a session.
+      if (existing) return record('merged',root,existing.wakeId,existing.turnId);
+      const cd=db.prepare('SELECT lastWakeAtMs FROM social_cooldown WHERE pairKey=?').get(pair);
+      if (cd && time-cd.lastWakeAtMs<(options.socialCooldownMs??5000)) return record('COOLDOWN');
+      if ((options.socialMaxTurnsPerRoot??5)<1 || db.prepare('SELECT 1 FROM turns WHERE rootEventId=?').get(root) ||
+          (options.rootIntact && !options.rootIntact(root))) return record('ROOT_LIMIT');
+      if (!residentBudget(recipientId,root,time)) return record('BUDGET_DENIED');
+      const wakeId=actors.signal({personaId:recipientId,sourceId,contentRef,deadline});
+      const ack=actors.consume(wakeId);
+      if (ack.outcome==='queued') {
+        residentTurns.bindSource(ack.turnId,root,deadline);
+        if (!actors.confirm(ack)) throw Error('UNCONFIRMED_WAKE');
+      }
+      return record(ack.outcome,root,wakeId,ack.turnId);
+    }
+    // I02 only reads the synthetic fixture's ceilings. No reservation or
+    // provider work here; I04 still prices and admits every actual attempt.
+    function residentBudget(personaId,rootEventId,time) {
+      if (live || policy?.route!=='synthetic' || ![policy.concurrency,policy.rootConcurrency,policy.personaConcurrency,
+          policy.worldConcurrency,policy.textBytes].every(x=>x>0) || !rootAvailable(rootEventId) ||
+          db.prepare('SELECT quarantined FROM gate_control').get().quarantined ||
+          !(gate.remainingText({personaId,rootEventId},0)>0)) return false;
+      const min=policy.fixedFee+policy.inputPrice+policy.outputUnits*policy.outputPrice;
+      const rootCost=db.prepare(`SELECT coalesce(sum(CASE WHEN state='settled' THEN actual ELSE worst END),0) n
+        FROM gate_attempt WHERE root=? AND state!='released'`).get(digest([rootEventId])).n;
+      if (!(min<=policy.taskBudget && rootCost+min<=policy.rootBudget)) return false;
+      const used=db.prepare(`SELECT coalesce(sum(cost),0) shared,
+        coalesce(sum(cost) FILTER(WHERE world=?),0) world,coalesce(sum(cost) FILTER(WHERE persona=?),0) persona
+        FROM (SELECT world,persona,CASE WHEN state='settled' THEN actual ELSE worst END cost
+          FROM gate_attempt WHERE bucket=? AND state!='released')`)
+        .get(digest([worldInstanceId]),digest([personaId]),Math.floor(time/policy.windowMs));
+      return used.shared+min<=policy.sharedBudget && used.world+min<=policy.worldBudget && used.persona+min<=policy.personaBudget;
+    }
+
     function dispatchSocialWakes(opts = {}) {
       if (db.isTransaction) throw Error('OUTSIDE_TRANSACTION_REQUIRED');
       const limit = Number.isSafeInteger(opts.limit) && opts.limit > 0 ? Math.min(opts.limit, 64) : 32;
@@ -881,7 +1079,7 @@ export function openCore(options) {
         LEFT JOIN social_wakes sw ON sw.recipientId=i.recipientRef AND sw.eventId=i.eventId AND sw.purpose=i.purpose
         WHERE i.consumerId='personal' AND ${residentSQL(db,'i.recipientRef')} AND i.purpose='memory' AND i.filtered=0
           AND o.state='confirmed' AND fs.sessionId='' AND fs.bindingVersion=0
-          AND f.kind IN ('social.spoken','invitation.changed') ${departure}
+          AND f.turnId<>'' AND f.kind IN ('social.spoken','invitation.changed') ${departure} AND ${roleWakeSQL(db)}
           AND sw.eventId IS NULL AND NOT EXISTS(SELECT 1 FROM cleanup_failures x WHERE x.job='social-wake'
             AND x.source=i.commitRef AND (x.state='NEEDS_ATTENTION' OR x.retryAt>?))
         ORDER BY f.seq ASC LIMIT ?
@@ -935,6 +1133,14 @@ export function openCore(options) {
                 AND o.permissionVersion=? AND e.permissionVersion=o.permissionVersion AND e.description=o.payload AND o.payload=?`)
                 .get(row.eventId,parentTurn.turnId,effectiveRoot,senderId,row.kind,row.commitRef,row.recipientId,p.permissionVersion,row.description)) {
             recordWake(null,'FORBIDDEN');
+            return {signaled:0,skipped:1};
+          }
+          // A role's own say is a new I07 event, but its replies are still
+          // descendants of the first hearing under the original I04 ceiling.
+          if (residentLab && db.prepare(`SELECT 1 FROM social_wakes WHERE eventId=? AND parentTurnId=''
+              AND rootEventId=eventId AND outcome='queued'`).get(effectiveRoot) &&
+              !residentBudget(row.recipientId,effectiveRoot,tNow)) {
+            recordWake(null,'BUDGET_DENIED');
             return {signaled:0,skipped:1};
           }
           const rootCount = db.prepare('SELECT count(*) n FROM turns WHERE rootEventId=?').get(effectiveRoot).n;
@@ -1554,6 +1760,7 @@ export function openCore(options) {
         return n;
       },
       dispatchSocialWakes,
+      ...(residentLab && {publishResident:events.publishResident,dispatchResidentWakes:()=>processResidentWakes()}),
       validLifeWake:opportunities.authorized,
       dispatchLifeWake:eligible=>opportunities.dispatch(actors,(p,o)=>
         [lifeCatalogVersion,sceneCatalogVersion,chatCatalogVersion,bionicCatalogVersion,ecologyCatalogVersion,culinaryCatalogVersion,perceptionCatalogVersion].includes(currentPolicy(p)?.catalogVersion) && eligible(o),rootAvailable,p=>body.sleeping(p)),
@@ -1602,6 +1809,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
         trackRefName(f?.destinationRef,f?.name);
       }
       for (const a of page.actors??[]) trackRefName(a?.actorRef,a?.name);
+      for (const r of page.residents??[]) trackRefName(r.targetRef,r.name);
       for (const s of page.sights??[]) trackRefName(s?.sightRef,s?.name);
       if (page.container) {
         trackRefName(page.container.targetRef,page.container.name);
@@ -1780,7 +1988,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
   ].join('\n')) : '';
   const environment = {
     async listTools() {return structuredClone(offered);},
-    toolPermission(name) {return offered.some(t => t.name===name) ? toolPolicy(name,c.subjectKind)?.permission : undefined;},
+    toolPermission(name) {return offered.some(t => t.name===name) ? toolPolicy(name,c.subjectKind,toolSet?.catalogVersion)?.permission : undefined;},
     async *executeTool({toolCall,signal}) {
       const p = toolCall.payload;
       if (stop) return;
@@ -1790,7 +1998,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
       const args = argumentsOf(p.arguments);
       let visible;
       try {
-        const policy=toolPolicy(p.name,c.subjectKind);
+        const policy=toolPolicy(p.name,c.subjectKind,toolSet?.catalogVersion);
         const timeoutMs=policy?.timeoutMs??5000;
         const execution={...attempt,shownItems:new Set(shownItems),toolDeadline:performance.now()+timeoutMs};
         let timer;
@@ -1799,7 +2007,7 @@ export async function session({sdk,synthetic,generate},c,view,gate,handle,now,li
           visible=await Promise.race([handle(execution,{name:p.name,callId:p.tool_call_id,args},toolSet),timeout]);
         } finally {clearTimeout(timer);}
         if (current && !current()) throw Error('FORBIDDEN');
-        if (policy) visible=trimToolResult(p.name,visible,c.subjectKind);
+        if (policy) visible=trimToolResult(p.name,visible,c.subjectKind,toolSet?.catalogVersion);
         if (p.name==='move' && visible?.scene) rememberPage(visible.scene);
         else if (['observe','inspect','put','take','open','close'].includes(p.name)) rememberPage(visible);
       }
