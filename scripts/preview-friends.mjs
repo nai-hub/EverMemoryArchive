@@ -117,7 +117,11 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
   return {origin,...(!town && access),close:async()=>{server.close();if(harbor)await harbor.close();await api.close();if(host) host.close();rmSync(dir,{recursive:true,force:true});}};
 }
 if (import.meta.main) {
-  const app=await preview({town:true});
-  console.log('浏览器回归专用 · 合成响应 · 临时存档',app.origin);
-  process.once('SIGINT',()=>app.close());
+  const game=process.argv.includes('--harbor');
+  const app=await preview({town:true,multiworld:game});
+  console.log(game?'EMA~异世界朋友收集 · 本机离线试玩':'浏览器回归专用 · 合成响应 · 临时存档',
+    app.origin+(game?'/ui/town.html#harbor':''));
+  const close=()=>void app.close();
+  process.once('SIGINT',close);
+  process.once('SIGTERM',close);
 }

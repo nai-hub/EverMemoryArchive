@@ -642,6 +642,18 @@ function worldLibrary(list, signal, openBudget) {
   page.append(content);
   $('app').append(tools,page);
   content.append(header,shelf,editor);
+  // A bookmark opens only the title screen. No resident session, storage or
+  // model is started until its owner makes an explicit choice there.
+  if(location.hash==='#harbor'&&!openBudget){
+    requestAnimationFrame(()=>{
+      if(signal.aborted||!header.isConnected)return;
+      const button=header.querySelector('[data-harbor]');
+      if(button&&!document.querySelector('dialog[open]')){
+        history.replaceState(history.state,'',location.pathname+location.search);
+        button.click();
+      }
+    });
+  }
   shelf.append(budget);
   if (list.attention) shelf.append(node('p','warning','有存档需要核对，请保留原文件并从备份核对归属。其他可用世界仍能进入。'));
   let loading;

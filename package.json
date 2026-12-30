@@ -20,6 +20,7 @@
     "build:scene-lab": "node scripts/build-pixi-lab.mjs",
     "build:friends": "node scripts/build-friends.mjs",
     "preview:friends": "node scripts/preview-friends.mjs",
+    "preview:harbor": "node scripts/preview-friends.mjs --harbor",
     "test:town:browser": "node scripts/browser-town.mjs",
     "test:friends:browser": "node scripts/browser-friends.mjs",
     "friends:archive": "node scripts/archive-friends.mjs",
