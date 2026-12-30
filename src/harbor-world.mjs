@@ -1,10 +1,9 @@
 // Isolated six-place harbor and the legacy four/six-place lab. No HTTP or timers.
 import {randomUUID} from 'node:crypto';
-import {createHarborLife} from './harbor-life.mjs';
+import {harborCoast} from './harbor-life.mjs';
 import {openStore} from './store.mjs';
 import {openCore} from './core.mjs';
 import {fixturePolicy} from './gate.mjs';
-import {coastExchange} from './player-exchange.mjs';
 import {isolatedPlayer} from './player.mjs';
 
 export const home={homeId:'home',boxId:'box'};
@@ -23,11 +22,10 @@ export function labWorld({file=':memory:',clock=Date.now,coast=false,harbor=fals
   // scene and personal context to fit when tests supply a synthetic SDK event.
   const policy={...fixturePolicy,textBytes:16384,outputUnits:1024,taskBudget:120000,rootBudget:120000,
     personaBudget:120000,worldBudget:120000,sharedBudget:120000};
-  let player,exchange,life,core;
-  const bridge=coast?{grants:{sage:1,star:1,tide:1},notice:row=>exchange.notice(row),choices:id=>exchange.choices(id).slice(0,16),execute:(...args)=>exchange.execute(...args)}:undefined;
+  let player;
   try {
-    if(host) life=createHarborLife({...host,store});
-    core=openCore({...options,store,policy,residentLab:true,coastExchange:bridge,
+    const {bridge,life,attach}=coast?harborCoast(store,host):{};
+    const core=openCore({...options,store,policy,residentLab:true,coastExchange:bridge,
       residentPresent:source=>player?.presentAt(source)===true,...life?.options});
     const authority={purpose:'resident',projectId:store.projectId,worldInstanceId:store.worldInstanceId,
       runGeneration:1,permissionVersion:1,subject,session:randomUUID(),mode:'running',writable:true,
@@ -52,7 +50,7 @@ export function labWorld({file=':memory:',clock=Date.now,coast=false,harbor=fals
     if(coast!==!!store.db.prepare("SELECT 1 FROM world_places WHERE id='market'").get())throw Error('LAYOUT_MISMATCH');
     player=isolatedPlayer(store,{...home,coast,harbor,exchange:bridge,allowLife:life?.active,
       authorize:()=>authorized()===true?authority:null,publishResident:core.publishResident});
-    if(coast)exchange=store.tx(()=>coastExchange(store,id=>player.reachable(id)));
+    attach?.(player);
     return {player,authority,core,store,...(life && {life})};
   } catch(e) {if(store.db.isOpen)store.close();throw e;}
 }

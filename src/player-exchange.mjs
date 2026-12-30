@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { handCount } from './object-rules.mjs';
 import { disposeChimes, freeRack, installChime } from './player-coast.mjs';
-import { chimeState } from './player-world.mjs';
+import { chimeState, playerFree } from './player-world.mjs';
 import { residentSQL } from './residents.mjs';
 import { digest } from './runtime.mjs';
 import { beforeCommit } from './store.mjs';
@@ -112,22 +112,25 @@ export function coastExchange(store, nearby) {
     return result;
   }
 
-  function choices(actorId) {
+  function choices(actorId, includePeer = false) {
     check(db.isTransaction && worldText(actorId));
     const time = now(), tick = clock();
     return options(actorId, time, tick).map(choice => {
       const ref = randomUUID();
       refs.set(ref, { actorId, choice: digest(choice), until: time + seconds * 1000, untilTick: tick + seconds });
       while (refs.size > 2048) refs.delete(refs.keys().next().value);
-      return { label: choice.label, ref };
+      // A player can target only a visible resident. Never pass a player id
+      // or any other private choice data into the model's native tool menu.
+      const peer=includePeer && ['sage','star','tide'].includes(choice.peerId);
+      return { label: choice.label, ref, ...(peer && { look:choice.peerId, kind:choice.kind }) };
     });
   }
 
-  // The item and the latest ledger event have changed by COMMIT, so recheck
-  // the participants and deadlines, not the pre-transfer inventory choices.
+  // At COMMIT recheck the participants and deadlines. A live native choice
+  // also needs the original call and the resulting item, not the old menu.
   const running = id => one(`SELECT turnId,leaseId,revision,expiresAt FROM turns
     WHERE personaId=? AND state='running'`, id);
-  function execute(actorId, ref, { eventId, receiptId, tick, fence } = {}) {
+  function execute(actorId, ref, { eventId, receiptId, tick, fence, checkRole } = {}) {
     const grant = refs.get(ref);
     check(db.isTransaction && grant && grant.actorId === actorId && [actorId, eventId, receiptId].every(worldText) && tick === clock());
     const time = now();
@@ -139,7 +142,19 @@ export function coastExchange(store, nearby) {
     check(fence === undefined || (human && typeof fence === 'function'));
     const roleId = human ? peerId : actorId;
     const turn = !human && running(roleId);
+    check(checkRole === undefined || (turn && typeof checkRole === 'function' && checkRole() === true));
     const proposal = kind !== 'offer' && kind !== 'install' && latest.get(unit.id);
+    function itemIntact() {
+      if (kind === 'install') return !!one(`SELECT 1 FROM world_entities e
+        JOIN world_entities rack ON rack.id=e.parentId AND rack.id='coast-rack'
+        WHERE e.id=? AND e.revision=? AND e.state=? AND e.owner IS NULL AND e.holderId IS NULL
+        AND rack.revision=? AND ${playerFree}`, unit.id, unit.revision + 1,
+        JSON.stringify({ installation: receiptId }), choice.rack + 1);
+      const holder = kind === 'decline' ? peerId : actorId;
+      const revision = unit.revision + Number(kind === 'accept');
+      return handCount(db, holder) <= worldLimit &&
+        disposeChimes(db, holder).some(e => e.id === unit.id && e.revision === revision);
+    }
     function finalCheck() {
       if (clock() !== tick || latest.get(unit.id)?.eventId !== eventId) return false;
       const { player, roles } = scene(roleId, now(), tick);
@@ -149,6 +164,7 @@ export function coastExchange(store, nearby) {
         if (digest([role, choice.rack]) !== scope) return false;
       } else if (digest([player, role]) !== scope || !inContact(player, role)) return false;
       if (turn && digest(running(roleId) ?? null) !== digest(turn)) return false;
+      if (checkRole && (!itemIntact() || checkRole() !== true)) return false;
       const at = now();
       return at < grant.until && tick < grant.untilTick && (!turn || at < turn.expiresAt) &&
         (kind === 'install' || at < player.expires) &&

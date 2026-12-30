@@ -252,8 +252,10 @@ export function openCore(options) {
     const authority = options.authority && (c => options.authority(c)===true);
     // Port installation alone never grants a persona access. Raw exchange
     // tokens stay behind independently issued per-turn model references.
-    const exchange=residentLab && !live && policy?.route==='synthetic' && options.coastExchange;
+    const exchange=harbor?harbor.exchange:residentLab && !live && policy?.route==='synthetic' && options.coastExchange;
     const coastTurns=new Map();
+    const canHandleItem=c=>!harbor ||
+      !db.prepare("SELECT 1 FROM mat_activities WHERE personaId=? AND status='active'").get(c.personaId);
     const coastScope=c=>db.isTransaction && !c.sessionId && c.subjectKind==='persona' &&
       c.subjectId===c.personaId && c.worldInstanceId===worldInstanceId &&
       exchange?.grants && typeof exchange.grants==='object' && !Array.isArray(exchange.grants) &&
@@ -357,11 +359,20 @@ export function openCore(options) {
       resolve(c,ref,actor) {
         const turn=coastTurns.get(c.turnId);
         if (!turn || turn.place!==actor.place || turn.revision!==actor.revision ||
-            !actors.toolSetAllows(c,turn.set,'handoff')) return null;
+            !canHandleItem(c) || !actors.toolSetAllows(c,turn.set,'handoff')) return null;
         const token=turn.refs.get(ref);
-        return token ? {token} : null;
+        if (!token) return null;
+        // The role never sees the domain token, call binding or commit guard.
+        // Reuse I07's single transaction fence even for an unobserved install.
+        const checkRole=harbor && (()=>{
+          const call=getCall(c,c.callId);
+          return call?.state==='pending' && call.attemptId===c.attemptId &&
+            call.digest===digest(['handoff',{ref}]) && canHandleItem(c) &&
+            actors.toolSetAllows(c,turn.set,'handoff') && gate.valid(c) && withinToolDeadline(c);
+        });
+        return {token:{token,checkRole}};
       },
-      execute:(personaId,token,proof)=>exchange.execute(personaId,token,proof),
+      execute:(personaId,{token,checkRole},proof)=>exchange.execute(personaId,token,checkRole?{...proof,checkRole}:proof),
     };
     const world = createWorld({db,handoff,pageSize:16,person:actors.person,privateLetter:options.conversation?.privateLetter,tx:write,now,clock,plans,body,memory,goals,choices,social,worldAgent,worldInstanceId,publish:events.publish,
       authorize:c => authorizeSubject(c) && (c.attemptId == null || gate.valid(gateCtx(c)))});
@@ -386,7 +397,8 @@ export function openCore(options) {
     function dispatch(c,call) {
       db.exec('SAVEPOINT native_dispatch');
       try {
-        const response=world.dispatch(shared.personal && c.subjectKind!=='world_agent' ? {...c,callId:call.callId} : c,call);
+        const withCall=(shared.personal || (harbor && call.name==='handoff')) && c.subjectKind!=='world_agent';
+        const response=world.dispatch(withCall ? {...c,callId:call.callId} : c,call);
         if (call.name==='handoff' && !actors.toolSetAllows(c,coastTurns.get(c.turnId)?.set,'handoff')) throw Error('FORBIDDEN');
         if ((shared.personal || harbor || call.name==='handoff') && c.subjectKind!=='world_agent' &&
             (!actors.authorize(c) || !gate.valid(c) || getCall(c,call.callId)?.state!=='pending')) throw Error('FORBIDDEN');
@@ -636,7 +648,7 @@ export function openCore(options) {
         const withChoices=allowsChoices(policy,ctx,choices);
         const definition=name=>withChoices?lifeV10Definition(name):isPerceptionV8?lifeV8Definition(name):isCulinaryV7?lifeV7Definition(name):isEcologyV6?lifeV6Definition(name):isBionicMemory?lifeV5Definition(name):isLifeV3?lifeV3Definition(name):isLifeV2 && !(policy.original && name==='viewPlan')?lifeV2Definition(name):toolDefinition(name);
         const definitions=[...configured.map(definition),...extra];
-        const offers=exchange && coastProfile(policy) && coastScope(ctx) ? exchange.choices(ctx.personaId) : [];
+        const offers=exchange && coastProfile(policy) && coastScope(ctx) && canHandleItem(ctx) ? exchange.choices(ctx.personaId) : [];
         if (!Array.isArray(offers) || offers.length>16) throw Error('CAPABILITY_UNAVAILABLE');
         const withHandoff=offers.length>0;
         if (withHandoff) definitions.push(handoffDefinition());

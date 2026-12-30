@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {legacyPenguinPolicy as policy,modelReservation} from './gate.mjs';
 import {turnControl} from './turn-control.mjs';
 import {coastProfile,currentPolicy} from './tool-catalog.mjs';
+import {coastExchange} from './player-exchange.mjs';
 
 const roles=['sage','star','tide'];
 const limit=12, budget=100000, durationMs=180000, interval=15000;
@@ -15,14 +16,34 @@ const deny=()=>{throw Error('FORBIDDEN');};
 // writer with the original gate callbacks. A JSON payload cannot mint it.
 export function harborGrant(store,options) {
   const entry=installs.get(options.authority);
-  if (!entry || entry.store!==store || options.store!==store || options.appGate || options.conversation ||
+  if (!entry || entry.store!==store || options.store!==store || options.coastExchange!==entry.port.exchange ||
+      options.appGate || options.conversation ||
       options.soulAccess || options.worldAgentEnabled || options.chatInbox ||
       Object.entries(entry.options).some(([k,v])=>options[k]!==v)) deny();
   installs.delete(options.authority);
   return entry.port;
 }
 
-export function createHarborLife({store,sdk,model,generate,authorized}) {
+// A plain life adapter has no transfer rights. Only this assembly creates the
+// real exchange, using its own writer and its own resident's reach check.
+// Neither the provider nor the caller of openCore can substitute a bridge.
+export function createHarborLife(options) { return lifeAdapter(options); }
+export function harborCoast(store,host) {
+  let exchange;
+  const bridge=Object.freeze({
+    grants:Object.freeze({sage:1,star:1,tide:1}),
+    notice:row=>exchange.notice(row),
+    choices:(id,withPeer)=>exchange.choices(id,withPeer).slice(0,16),
+    execute:(...args)=>exchange.execute(...args),
+  });
+  function attach(player) {
+    if (exchange || typeof player?.reachable!=='function') deny();
+    exchange=store.tx(()=>coastExchange(store,id=>player.reachable(id)));
+  }
+  return host ? {bridge,life:lifeAdapter({...host,store},bridge,attach)} : {bridge,attach};
+}
+
+function lifeAdapter({store,sdk,model,generate,authorized},bridge,attach) {
   if (store?.projectId!=='ema-resident-lab' || store.worldInstanceId!=='coast-fixture' ||
       !store.db.location() || typeof authorized!=='function' || typeof generate!=='function' ||
       sdk?.buildInfo?.().commit!=='548102bc9f69bc0e6e525324a0e2e3f0f932c905' ||
@@ -56,6 +77,7 @@ export function createHarborLife({store,sdk,model,generate,authorized}) {
   active.attach=(adapter,writer,current)=>{
     if (player || store!==writer || typeof current!=='function') deny();
     player=adapter;present=current;
+    attach?.(player);
   };
   Object.freeze(active);
 
@@ -102,7 +124,7 @@ export function createHarborLife({store,sdk,model,generate,authorized}) {
       remaining(worst,resize?attemptId:''),
   });
   const port=Object.freeze({
-    fresh,available,permits:candidate=>!!host && candidate===host,
+    fresh,available,exchange:bridge,permits:candidate=>!!host && candidate===host,
     bind(value){if (core) deny();core=value;},
   });
   installs.set(authority,{store,options,port});
