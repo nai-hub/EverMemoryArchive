@@ -18,6 +18,7 @@ import {budgetFields} from './town-budget.mjs';
 import {channelAdmin} from './town-admin.mjs';
 import {isChat} from './town-models.mjs';
 import {townWorld} from './town-world.mjs';
+import {workshopScene} from './town-scene.mjs';
 import {personalWakeHour,wakePoint} from './life-opportunities.mjs';
 import {BODY_HIGH} from './body-dimensions.mjs';
 import {activeRouteOf} from './planning.mjs';
@@ -45,7 +46,7 @@ const emptyWorld=tick=>({tick,places:[],items:[],actors:[],plans:[],events:[]});
 
 // Only the host supplies scope, model and channel ports. One handle
 // owns one world. HTTP fields are never authority, clocks or leases.
-export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,cards=[],world,worldPack,sdk,generate,models:entries,refreshModels,
+export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,cards=[],world,worldPack,sdk,generate,models:entries,refreshModels,sceneAuthority,
   upgradeApproval,m2m3Approval,m2m3Cutover,chatApproval,memoryApproval,livingApproval,entitiesApproval,ecologyApproval,craftApproval,culinaryApproval,memoryDedupeApproval,perceptionApproval,sleepConsolidation,bodyRule,catalogVersion=lifeCatalogVersion,idleRhythm,clock=Date.now,worldClock,universe,automatic=true,budgetMode='observe',callLimits,adapters,companion,connections,authorized,viewer='owner'}) {
   // Installation policy only. HTTP requests cannot switch modes. The capped
   // policy stays available for compatibility tests and an explicit rollback.
@@ -316,6 +317,14 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     }
     connections?.bind?.(db);
   } catch (e) {store.close();throw e;}
+  const scene=workshopScene({worldInstanceId,databaseId:store.databaseId,clock,authority:sceneAuthority,
+    basis:()=>viewer!=='owner' || !active() ? null : universe ? universe.sceneBasis?.() :
+      {scopeRef:recoveryScope,runGeneration:1,paused:false},
+    capture:()=>{
+      const view=geography.scene();
+      if (worldPackOf(db)===SEASIDE_PACK) view.preset=SEASIDE_PACK.id;
+      return view;
+    }});
   const bumpVersion=()=>run('UPDATE town_revision SET version=version+1');
   const version=()=>one('SELECT version FROM town_revision').version;
   // Replies and moments can arrive without an owner command. Invalidate
@@ -350,6 +359,9 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
           deliveries:v.deliveries.map(d=>({...d,at:seconds(d.at)}))};
       })}));
     const map=people.length?geography.view(people[0].id,true):presence && !one(`SELECT 1 FROM town_people WHERE ${residentSQL(db,'id')}`)?geography.emptyMap():emptyWorld(time);
+    // Only the workshop can resolve a visible map reference to a chat target.
+    // The renderer receives neither the person record nor the session ID.
+    base.sceneRefs=Object.fromEntries(map.actors.map(a=>[scene.actorRef(a.id),a.id]));
     const histories=[pub,...people.map(p=>room.history(p.session))];
     const shared=identity.budgets.shared(ms);
     if (admin) base.channelAdmin=admin.status();
@@ -500,6 +512,13 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
       requireThat(typeof path==='string' && path.startsWith('/town/'),'NOT_FOUND');
       const op=path.slice(6);
       if (observeOnly && op==='budget') return reply(404,{error:'NOT_FOUND'});
+      if (op==='world/scene' && method==='GET') {
+        requireThat(b==null && (universe || !['x-ema-world','x-ema-scope','x-ema-generation']
+          .some(key=>headers[key]!=null)),'FORBIDDEN');
+        // Keep the map read out of the personal-memory coordinator. Do not
+        // advance either clock, refresh models or generate a management state.
+        return reply(200,store.tx(()=>scene.read()));
+      }
       if (op==='state' && method==='GET') {
         if (viewer==='owner' && refreshModels) {
           const records=await refreshModels();
@@ -831,6 +850,7 @@ export function openTown({file,projectId,worldInstanceId=SEASIDE_INSTANCE,card,c
     });
   }
   return {handle,close,pulse,...(universe && {
+    sceneCurrent:snapshot=>store.tx(()=>scene.current(snapshot)),
     healthy:()=>active() && !fault,mods,passage,initialDesign:()=>worldPackOf(db),databaseId:store.databaseId, tick, idle:()=>working, pause:at=>tx(()=>presence.pause(at)),
     residents:()=>one(`SELECT count(*) n FROM town_presence WHERE ${residentSQL(db,'personaId')}`).n,
     physical:advanceLife,

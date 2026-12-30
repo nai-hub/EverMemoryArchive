@@ -198,6 +198,9 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
         return {...target,subject,permissionVersion,canManage,canRead};
       };
       const universe={...binding,now,gate,wake,running:live,modAuthority:authority,enforced:old && legacyEnforced,
+        sceneBasis:()=>ready && !closing && !h.busy && handles.get(id)===h && !issues.has(id) &&
+          (running(h.row.mode) || h.row.mode==='paused') && !exists(join(folder,'hot-update.json')) ?
+          {scopeRef:scope(id),runGeneration:h.row.runGeneration,paused:h.row.mode==='paused'} : null,
         pausedAt:()=>running(h.row.mode)?null:h.row.anchorMs,resumedAt:()=>h.row.anchorMs};
       const worldClock=()=>Math.max(api?.tick()??0,h.row.anchorTick+(running(h.row.mode)?Math.floor(Math.max(0,now()-h.row.anchorMs)/1000):0));
       api=await createTown({...options,projectId,worldInstanceId:id,file:path,clock,worldClock,universe,automatic:false,
@@ -422,7 +425,8 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
         const task=management.then(()=>applyMods(h,b,target));management=task.catch(()=>{});
         return reply(await task);
       }
-      requireThat(running(h.row.mode) || (method==='GET' && op==='state'),'PAUSED');
+      const scene=method==='GET' && op==='world/scene';
+      requireThat(running(h.row.mode) || (method==='GET' && op==='state') || (scene && h.row.mode==='paused'),'PAUSED');
       if (method==='POST' && op==='world/history') return reply(history(h,b));
       if (method==='POST' && op==='world/growth') return reply({error:'CLIENT_UPDATE_REQUIRED'},409);
       if (method==='GET' && op==='world/transfer/preview') return reply(transfers.preview(h));
@@ -434,6 +438,11 @@ export async function openUniverse({folder,projectId,clock=Date.now,automatic=tr
       const request=h.api.handle(req);h.requests.add(request);
       try {
         const response=await request;
+        if (scene && response.status===200) {
+          requireThat(!closing && !h.busy && handles.get(id)===h && authorized()===true &&
+            h.row.runGeneration===response.body.runGeneration && h.api.sceneCurrent(response.body),'STALE_VERSION');
+          return response;
+        }
         if (response.status===200 && method==='POST' && op==='growth') {
           requireThat(!closing && !h.busy && handles.get(id)===h && authorized()===true &&
             h.api.passage.growthValid(b.id,response.body),'STALE_VERSION');

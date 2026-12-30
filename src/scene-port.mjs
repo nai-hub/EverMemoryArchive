@@ -37,9 +37,9 @@ function projection(s, scope, previous) {
     return value;
   }
   const snapshot = {
-    ...fields(s, ['schema', 'worldInstanceId', ...revisions, 'weather']),
+    ...fields(s, ['schema', 'worldInstanceId', ...revisions, 'weather', 'phase', 'preset']),
     watermark: fields(s.watermark, [...watermark, 'complete']), clock: fields(s.clock, ['rate', 'paused']),
-    places: s.places.map(p => fields(p, ['id', 'label'])), edges: s.edges.map(e => fields(e, ['from', 'to'])),
+    places: s.places.map(p => fields(p, ['id', 'label', 'light', 'sheltered'])), edges: s.edges.map(e => fields(e, ['from', 'to'])),
     objects: s.objects.map(o => ({ ...item(o, ['lit']),
       ...(o.position && { position: fields(o.position, ['region', 'floor', 'x', 'y', 'scale']) }) })),
     actors: s.actors.map(a => ({ ...item(a, ['activity', 'usingFacilityId']),

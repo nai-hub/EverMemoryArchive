@@ -181,7 +181,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     return null;
   }
 
-  function publicActors(at) {
+  function publicActors(at, scene = false) {
     // A carried revision must pass its own proof, even if its old outbox
     // was relabelled. Only a new real phase returns to the ordinary query.
     const carries = JSON.stringify(activityCarries(db, at));
@@ -190,13 +190,13 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       !!get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='world_entities'");
     const facOccMap = new Map();
     if (hasFacOcc) {
-      for (const r of all(`SELECT o.personaId,e.id AS facilityId,e.name AS facilityName FROM entity_occupancy o
+      for (const r of all(`SELECT o.personaId,o.activityId,o.since,e.id AS facilityId,e.name AS facilityName FROM entity_occupancy o
         JOIN world_entities e ON e.id=o.entityId JOIN world_actors a ON a.id=o.personaId AND a.place=e.placeId
         WHERE ${residentSQL(db, 'a.id')}`)) {
-        facOccMap.set(r.personaId, { facilityId: r.facilityId, facilityName: r.facilityName });
+        facOccMap.set(r.personaId, r);
       }
     }
-    return all(`SELECT a.id,a.place AS placeId,m.activityId,m.progress,m.total,m.stage,m.since,m.due,CASE
+    return all(`SELECT a.id,a.place AS placeId,d.displayName,m.activityId,m.progress,m.total,m.stage,m.since,m.due,CASE
       WHEN m.action='read' AND m.stage='reading' AND m.lightRevision=l.revision AND EXISTS (
         SELECT 1 FROM world_entities w JOIN entity_readables b ON b.entityId=w.id
         LEFT JOIN mat_cursors c ON c.itemId=b.entityId AND c.personaId=a.id
@@ -217,6 +217,7 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
       FROM world_actors a JOIN town_public_places p ON p.id=a.place
       JOIN mat_lights l ON l.place=a.place JOIN people u ON u.personaId=a.id AND u.enabled=1
       JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.isolatedZone IS NULL
+      LEFT JOIN social_actors d ON d.personaId=a.id
       LEFT JOIN mat_activities m ON m.personaId=a.id AND m.status='active' AND m.place=a.place
         AND m.actorRevision=a.revision AND m.permissionVersion=u.permissionVersion
         AND m.runtimeGeneration=u.runtimeGeneration AND m.rule IN (1,2) AND m.since<=? AND m.due>?
@@ -229,10 +230,18 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
           WHERE g.activityId=m.activityId AND g.generation=m.generation
             AND (m.stage<>'asleep' OR f.kind='activity.progressed')
             AND f.schemaVersion=1 AND f.kind IN ('activity.started','activity.progressed')))
-      WHERE ${residentSQL(db, 'a.id')} ORDER BY a.id`, at, at, carries).map(({ id, placeId, activity, jointId, activityId, progress, total, stage, since, due }) => {
+      WHERE ${residentSQL(db, 'a.id')} ORDER BY a.id`, at, at, carries).map(({ id, placeId, displayName, activity, jointId, activityId, progress, total, stage, since, due }) => {
       const occ = facOccMap.get(id);
-      const actor = { id, placeId, ...(occ && { using: occ.facilityName, usingFacilityId: occ.facilityId }) };
       if (jointId && currentJoint(id, placeId, jointId, at)) activity = 'joint_activity';
+      if (scene) {
+        // Reading preserves an independent sit reservation (activityId NULL).
+        // Rest, sleep and focus instead bind the reservation to that activity.
+        const seated = activity === 'read' && occ?.activityId === null;
+        const usingFacilityId = occ && occ.since <= at && (seated || activityId === occ.activityId)
+          ? occ.facilityId : undefined;
+        return { id, name: displayName, placeId, activity, usingFacilityId };
+      }
+      const actor = { id, placeId, ...(occ && { using: occ.facilityName, usingFacilityId: occ.facilityId }) };
       if (activity === 'focus') {
         const factRow = get(`SELECT f.eventId FROM mat_activities m JOIN mat_grants g ON g.activityId=m.activityId AND g.generation=m.generation
           JOIN facts f ON f.turnId=g.turnId AND f.streamId=m.activityId AND f.occurredAt=m.since
@@ -321,6 +330,33 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
   function emptyMap() {
     if (get(`SELECT 1 FROM world_actors a WHERE ${residentSQL(db, 'a.id')}`)) throw Error('FORBIDDEN');
     return project(null,false);
+  }
+  // Current committed map only. No history, plans, book pages, occupants,
+  // container contents or management-only counters enter the scene source.
+  function scene() {
+    const at = tick(), enabled = isEnvironmentEnabled(db);
+    const sites = new Map();
+    for (const { id, name, lit } of all('SELECT id,name,lit FROM town_public_places ORDER BY id')) {
+      const light = enabled ? evaluatePlaceEnvironment(db, id, at).lit : !!lit;
+      sites.set(id, { id, name, neighbors: [], light, sheltered: isPlaceSheltered(db, id) });
+    }
+    for (const { src, dst } of all('SELECT src,dst FROM world_edges ORDER BY src,dst')) {
+      if (sites.has(dst)) sites.get(src)?.neighbors.push(dst);
+    }
+    // Preserve the kernel's object evidence checks. Only the top-level public
+    // floor row survives. Query fixture identity and lamp state separately so a
+    // map read need not open a bulletin, a craft job or a resident's notes.
+    const items = publicFloorEntities(db).map(({ id, name, placeId }) => ({ id, name, placeId }));
+    for (const { id, name, placeId, lit } of all(`SELECT e.id,e.name,e.placeId,
+        CASE WHEN f.template='lamp' THEN json_type(e.state,'$.lit') END AS lit
+      FROM world_entities e JOIN entity_fixtures f ON f.entityId=e.id
+      JOIN town_public_places p ON p.id=e.placeId AND p.lit=1
+      WHERE e.rule=1 AND e.owner IS NULL AND e.users='[]' AND e.holderId IS NULL AND e.parentId IS NULL
+      ORDER BY e.placeId,e.id`)) {
+      items.push({ id, name, placeId, ...(['true', 'false'].includes(lit) && { lit: lit === 'true' }) });
+    }
+    return { tick: at, places: [...sites.values()], items, actors: publicActors(at, true),
+      ...(enabled && { environment: { phase: solarCycle(at, pack?.environment).phase, weather: weatherAt(db, at) } }) };
   }
   function project(personaId,allPlans) {
     const at=tick();
@@ -469,5 +505,5 @@ export function townWorld({ db, worldInstanceId, bodyRule }) {
     }
     return out;
   }
-  return { join, landings, depart, arrive, relocate, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, view, emptyMap, currentJoint, witnesses };
+  return { join, landings, depart, arrive, relocate, build, connectPlaces, configurePlaceSight, reviseBook, bookPages, restock, bulletin, removeEntity, displayName, view, emptyMap, scene, currentJoint, witnesses };
 }
