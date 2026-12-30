@@ -261,3 +261,34 @@ dialog.sea {
   .sea .sea-toast{bottom:134px}
   .sea .sea-bottom .sea-context{gap:5px;font-size:14px;padding-inline:10px}
 }
+
+/* Keep the two speakers on stage on larger screens. */
+@media (min-width:960px){
+  .sea .sea-paper[data-page=talk]{width:min(420px,32vw);align-self:center;margin:0}
+  .sea .sea-curtain:has([data-page=talk][data-edge=left]){justify-content:flex-start;
+    background:linear-gradient(-90deg,#0b273703,#0b273748)}
+}
+.sea button.sea-card{min-height:147px;gap:4px;padding:7px 2px}
+.sea button.sea-card:hover:enabled{color:#833d28;filter:brightness(1);border-color:#ce793c;background:#fff7dc}
+.sea .sea-print{
+  background:#fffdf2;border:1px solid #dcb985;border-radius:3px;box-shadow:0 2px 1px #5d412319,0 6px 14px #5d41231a;
+  padding:9px;margin:5px 2px 9px;position:relative;rotate:-1.6deg;isolation:isolate}
+.sea .sea-print:before{
+  content:'';position:absolute;top:-5px;left:32%;width:34%;height:20px;z-index:1;rotate:3deg;
+  background:repeating-linear-gradient(55deg,#efcc83e0 0 7px,#fcdfa7dc 7px 12px);box-shadow:0 2px 1px #654c2019}
+.sea .sea-photo{aspect-ratio:16/9;position:relative;overflow:hidden;border-radius:2px;
+  background:linear-gradient(0deg,#203f402b,transparent 44%),var(--place,url('town-hill.webp')) center 47%/cover}
+.sea .sea-photo .sea-face{position:absolute;bottom:-3%;left:17%;height:91%;width:48%;border-radius:0;background:none;
+  filter:drop-shadow(0 3px 2px #2e211c73)}
+.sea .sea-photo .sea-face:before{inset:0}
+.sea .sea-print[data-place=terrace]{--place:url('town-quay.webp')}
+.sea .sea-print[data-place=beach]{--place:url('town-tide.webp')}
+.sea .sea-print[data-place=market] .sea-photo{background-position:0 100%;background-size:145%}
+.sea .sea-print[data-place=garden] .sea-photo{background-position:67% 20%;background-size:150%}
+.sea .sea-seal{position:absolute;top:10%;right:5%;height:39%;aspect-ratio:1;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;rotate:12deg;color:#fff9d1;border:3px double currentColor;border-radius:50%;
+  background:#943a2ca8;box-shadow:0 0 0 3px #923123b0}
+.sea .sea-seal .sea-sail{width:40%;height:40%}
+.sea .sea-seal small{color:inherit;font:800 clamp(10px,2vw,12px)/1.7 sans-serif}
+.sea .sea-caption-row{display:flex;align-items:baseline;justify-content:space-between;padding:7px 5px 0}
+.sea .sea-caption-row strong{font:800 22px/1.5 "Noto Serif CJK SC",serif;color:#823f26;letter-spacing:.1em}

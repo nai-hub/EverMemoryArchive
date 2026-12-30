@@ -120,7 +120,11 @@ async function summer({page,ui,click,btn,press,boot,snap,wait,check,trial,state,
   await route('灯塔广场');await snap('square');
   await speak('我带来了两枚贝壳。','星渡');await close();
   await press('j');await sheet('people');
-  assert.equal(await ui.locator('.sea-card b').count(),3);await snap('journal');await close();
+  assert.equal(await ui.locator('.sea-card b').count(),3);await snap('journal');
+  await click('翻看与缪缪的相遇');await sheet('memory');await snap('keepsake');
+  assert.ok((await ui.locator('.sea-paper').innerText()).includes('海景露台'));
+  assert.equal(await btn('和缪缪说话').count(),0);
+  await press('Escape');await sheet('people');await close();
   await route('篱笆菜园');
   await act('海风花圃');await click('种下海风花');await wait('给海风花浇水');
   await click('给海风花浇水');await ui.locator('progress').waitFor();await snap('seed');await close();
@@ -183,7 +187,9 @@ async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,sta
   assert.ok(await input.evaluate(e=>document.activeElement===e));
   await btn('说出来').tap();
   await ui.locator('.sea-mywords').waitFor();await snap('phone-say');await close();
-  await press('j');await sheet('people');await snap('phone-people');await close();
+  await press('j');await sheet('people');await snap('phone-people');
+  await btn('翻看与缪缪的相遇').tap();await sheet('memory');await snap('phone-keepsake');
+  await btn('和缪缪说话').tap();await sheet('talk');await close();
   await route('红瓦小屋');await snap('phone-home');
   await click('设置和操作说明');await click('使用文字视图');await sheet('text');
   assert.equal((await state()).graphics,'文字');

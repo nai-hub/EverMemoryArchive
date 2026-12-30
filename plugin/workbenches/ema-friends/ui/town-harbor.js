@@ -703,7 +703,13 @@ export async function openHarbor({world,signal,chat,returnTo}){
     front.inert=labels.inert=hud.inert=canvas.inert=true;
     fillSheet(true);
     (paper.querySelector('input')??paper.querySelector('button'))?.focus({preventScroll:true});
-    if(name==='talk'&&!textMode())void show(playing(player,selected));
+    if(name==='talk'&&!textMode()){
+      const peer=player.listeners.find(a=>a.look===selected);
+      const x=peer&&frame?frame.x+Math.max(peer.x,player.walk.x)*frame.scale:0;
+      paper.dataset.edge=x>innerWidth*.62?'left':'right';
+      pier?.follow();
+      void show(playing(player,selected));
+    }
     sound.play('open');
   }
   function hideSheet(){
@@ -721,6 +727,7 @@ export async function openHarbor({world,signal,chat,returnTo}){
   }
   function back(){
     if(activePage==='text')return leave();
+    if(activePage==='memory')return page('people');
     if(activePage)hideSheet();else leave();
   }
   function goSee(id){
@@ -762,10 +769,10 @@ export async function openHarbor({world,signal,chat,returnTo}){
     const titleMap={help:'旅行设置',life:site[v?.area]?.[4]??'生活',bag:'随身背包',
       map:live?'海港地图':'世界地图',people:'朋友手册',talk:'当面交谈',friend:'朋友近况',
       text:'眼前的风景',leave:'离开海港',model:'AI 自主生活',notes:'海边手记',
-      pair:'本机存档',discard:'结束试玩',confirm:'挂在广场'};
+      pair:'本机存档',discard:'结束试玩',confirm:'挂在广场',memory:'相遇纪念'};
     const head=node('header','sea-head'),body=node('div','sea-content');
     const icon=({bag:3,map:20,life:({garden:39,home:40,market:5,beach:0})[v?.area]??2,
-      people:13,friend:13,model:24,notes:2,pair:40,confirm:2})[p];
+      people:13,friend:13,model:24,notes:2,pair:40,confirm:2,memory:13})[p];
     if(icon!=null)head.append(item(icon));
     head.append(node('h2','',titleMap[p]),tool('cross',p==='text'?'返回':'收起',back));
     paper.replaceChildren(head,body);
@@ -920,19 +927,41 @@ export async function openHarbor({world,signal,chat,returnTo}){
           line('初识纪念　'+album.length+' / 3','sea-intro');
           const grid=node('div','sea-album');
           for(let n=0;n<3;n++){
-            const a=album[n],stamp=node('article','sea-card');
+            const a=album[n],stamp=a?action('',()=>page('memory',a.look),'sea-card','翻看与'+a.name+'的相遇'):node('article','sea-card');
             if(a)stamp.append(face(a.look),node('b','',a.name),node('small','',a.place),node('small','','第 '+a.day+' 天'));
             else stamp.append(glyph('sail'),node('small','','待相遇'));
             grid.append(stamp);
           }
           body.append(grid);
-          hint('当面向朋友打过招呼，手册就会记下初识的那一天。');
+          hint(album.length?'点开一张纪念卡，翻看你们在哪里相遇。':'向身边的朋友打个招呼，收藏你们第一次相遇的风景。');
           line('在你身边','sea-divider');friendList();
         }
         link(life.active?'管理 AI 生活':life.available?'开启 AI 自主生活':'了解 AI 生活',()=>page('model'));
       }else{
         hint('点开朋友，看看此刻在哪里、在做什么。');friendList();
       }
+    }
+    if(p==='memory'){
+      const a=v.album?.find(card=>card.look===selected);
+      if(!a)return page('people');
+      const label='第 '+a.day+' 天';
+      const print=node('article','sea-print');
+      print.dataset.place=Object.keys(names).find(id=>names[id]===a.place)??'';
+      const photo=node('div','sea-photo'),caption=node('div','sea-caption-row');
+      const image=face(a.look);
+      const seal=node('div','sea-seal');
+      seal.append(glyph('sail'),node('small','',label));
+      photo.append(image,seal);
+      caption.append(node('strong','',a.name),node('small','',a.place+' · 初识'));
+      print.append(photo,caption);body.append(print);
+      if(a.greetings===1)line('第 '+a.day+' 天，你在'+a.place+'第一次向'+a.name+'打了招呼。');
+      else {
+        line('你在 '+a.days+' 天里，一共向'+a.name+'说了 '+a.greetings+' 次话。');
+        hint('最近一次打招呼　'+a.lastPlace+' · 第 '+a.lastDay+' 天');
+      }
+      const here=v.listeners.find(x=>x.look===a.look);
+      if(here)link('和'+a.name+'说话',()=>meet(here),'sea-primary');
+      link('回到朋友手册',()=>page('people'));
     }
     if(p==='friend'){
       const a=snapshot.actors.find(x=>x.id===selected);
