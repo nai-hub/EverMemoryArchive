@@ -274,7 +274,9 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
     if(session)void dismiss(session);
     session=receiptPending=journey=null;
     if(ownsFullscreen&&document.fullscreenElement===document.documentElement)void document.exitFullscreen().catch(()=>{});
-    root.close();root.remove();mounted=null;
+    // Detach the hover targets as well. A pointer-triggered close can keep
+    // the hidden curtain, its ancestors and their listeners alive in Blink.
+    root.close();root.replaceChildren();root.remove();mounted=null;
     if(!signal.aborted){returnTo?.();if(sendTo)chat?.(sendTo);}
   }
   async function dismiss(id){

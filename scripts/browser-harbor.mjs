@@ -158,6 +158,35 @@ async function summer({page,ui,click,btn,press,boot,snap,wait,check,trial,state,
   assert.equal((await api('worlds')).worlds.length,0);
   assert.ok(writes.every(s=>s.startsWith('/api/harbor/')&&!s.includes('/ai/')));
 }
+// Use real pointer clicks. Scripted element.click() skips browser hover
+// bookkeeping and cannot detect retained sheets after closing the dialog.
+async function reopen({page,app,ui,check,trial,press,click,wait,writes}){
+  const cdp=await page.context().newCDPSession(page);
+  await cdp.send('Performance.enable');
+  await page.goto(app.origin+'/ui/town.html');
+  await page.evaluate(()=>{window.closedHarbors=[];});
+  const launcher=page.locator('[data-harbor=library]');
+  const listeners=[];
+  for(let i=0;i<5;i++){
+    await launcher.click();await wait('入住试玩');
+    await check(()=>JSON.parse(window.render_game_to_text()).graphics?.plate==='lane');
+    await trial();
+    await ui.evaluate(el=>{window.closedHarbors.push(new WeakRef(el));});
+    await press('Escape');await click('结束试玩并回工坊');await ui.waitFor({state:'detached'});
+    await check(()=>document.activeElement?.dataset.harbor==='library'&&typeof window.render_game_to_text==='undefined');
+    await page.waitForTimeout(240);
+    await cdp.send('HeapProfiler.collectGarbage');
+    const {metrics}=await cdp.send('Performance.getMetrics');
+    listeners.push(metrics.find(m=>m.name==='JSEventListeners').value);
+  }
+  await cdp.send('HeapProfiler.collectGarbage');
+  const held=await page.evaluate(()=>window.closedHarbors.filter(ref=>ref.deref()).length);
+  console.log('Five harbor exits, retained dialogs:',held,'page listeners:',listeners);
+  assert.equal(held,0);
+  assert.equal(await page.locator('canvas.sea-canvas').count(),0);
+  assert.equal(writes.filter(p=>p.endsWith('/close')).length,5);
+}
+
 async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,state,snap,sheet,route,inBag}){
   await boot();
   for(const [width,height] of [[320,640],[680,380],[390,844]]){
@@ -541,7 +570,7 @@ async function reordered({page,boot,trial,route,press,click,ui,at,inBag,close,sh
   await inBag(['白贝壳','粉贝壳'].filter(label=>label!==selected));
   await close();await at('潮池海岸');await click('拾取'+selected);await inBag(['粉贝壳','白贝壳']);
 }
-const scenarios={summer,phone,coastTouch,paired,keys,observation,fallback,reordered,hearing,model:modelRun,autonomy:modelRun,
+const scenarios={summer,phone,coastTouch,reopen,paired,keys,observation,fallback,reordered,hearing,model:modelRun,autonomy:modelRun,
   ...(!sourcePreview&&{standalone})};
 try{
   for(const name of process.argv.length>2?process.argv.slice(2):Object.keys(scenarios)){
