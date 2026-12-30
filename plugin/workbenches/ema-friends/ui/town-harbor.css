@@ -228,7 +228,8 @@ dialog.sea {
   .sea .sea-content .sea-talk input{font-size:16px}
   .sea[data-art=off] .sea-curtain{align-items:center}
 }
-@media(max-aspect-ratio:1/1) and (min-height:480px){
+/* Keep both characters in frame when a split window is almost square. */
+@media(max-aspect-ratio:9/8) and (min-height:480px){
   .sea[data-mode=front] .sea-viewport{bottom:auto;height:60%;background:#143e51}
   .sea .sea-front{align-items:flex-end;justify-content:center;background:linear-gradient(0deg,#0d3846 3%,#144453 40%,#164552bb 47%,transparent 59%)}
   .sea .sea-cover{width:min(86vw,515px);margin-inline:0}
@@ -248,7 +249,7 @@ dialog.sea {
   .sea .sea-brand{font-size:14px}
   .sea .sea-tagline{font-size:13px}
 }
-@media(aspect-ratio > 1/1) and (max-width:720px) and (min-width:470px){
+@media(aspect-ratio > 9/8) and (max-width:720px) and (min-width:470px){
   .sea .sea-front{align-items:center;justify-content:flex-end;background:linear-gradient(-90deg,#0e303ff7,#133c46df 28%,#12333d33 41%,transparent 48%)}
   .sea .sea-cover{width:max(180px,36vw);margin:0 3vw}
   .sea h1.sea-title{font-size:clamp(32px,6vw,42px);margin:10px 0 6px}
@@ -269,7 +270,7 @@ dialog.sea {
   .sea .sea-tagline{display:none}
   .sea h1.sea-title{font-size:32px}
 }
-@media(max-aspect-ratio:1/1) and (min-height:480px) and (max-height:630px){
+@media(max-aspect-ratio:9/8) and (min-height:480px) and (max-height:630px){
   .sea .sea-front{align-items:flex-end}
   .sea h1.sea-title{font-size:clamp(30px,10vw,42px);letter-spacing:.02em;margin-block:10px}
   .sea h1.sea-title br{display:none}
@@ -278,7 +279,7 @@ dialog.sea {
   .sea .sea-tagline{font-size:14px}
   .sea .sea-caption{margin-top:15px}
 }
-@media(max-aspect-ratio:1/1) and (min-height:915px){
+@media(max-aspect-ratio:9/8) and (min-height:915px){
   .sea .sea-front{align-items:safe center;padding-top:54dvh}
 }
 @media(prefers-reduced-motion:reduce){.sea button{transition:none}}

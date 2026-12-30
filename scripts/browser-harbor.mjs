@@ -189,7 +189,7 @@ async function reopen({page,app,ui,check,trial,press,click,wait,writes}){
 
 async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,state,snap,sheet,route,inBag}){
   await boot();
-  for(const [width,height] of [[320,480],[640,320],[680,380],[720,720],[390,844]]){
+  for(const [width,height] of [[320,480],[640,320],[680,380],[720,720],[721,720],[390,844]]){
     await page.setViewportSize({width,height});
     await page.waitForTimeout(160);
     assert.ok(await ui.locator('.sea-start').evaluate(d=>[...d.children].every(e=>{
@@ -197,6 +197,7 @@ async function phone({page,ui,btn,boot,wait,trial,at,click,press,close,check,sta
       return r.left>=0&&r.top>0&&r.bottom<=innerHeight&&r.right<=innerWidth&&
         e.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
     })));
+    if(width===721)assert.ok((await ui.locator('.sea-viewport').boundingBox()).height<height*.7);
     await snap('cover-'+width);
   }
   await trial();
