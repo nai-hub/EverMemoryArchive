@@ -1,5 +1,6 @@
 import {soulProvenance,focusedInbox,townSession} from './soul-provenance.mjs';
 import {residentSQL,roleWakeSQL} from './residents.mjs';
+import {harborGrant} from './harbor-life.mjs';
 import {currentQueuedTurn,turnControl} from './turn-control.mjs';
 import {personalGoals} from './personal-goals.mjs';
 import {lifeOpportunities} from './life-opportunities.mjs';
@@ -243,6 +244,10 @@ export function openCore(options) {
     if (residentLab && (projectId!==store.projectId || worldInstanceId!==store.worldInstanceId)) throw Error('FORBIDDEN');
     const limits = callLimitsOf(policy);
     const live = isPenguinPolicy(policy);
+    // A live policy is not a resident capability. The offline fixture and a
+    // normal town must never acquire this route by setting a boolean option.
+    const harbor=live && residentLab && harborGrant(store,options);
+    if (live && (projectId==='ema-resident-lab' || store.projectId==='ema-resident-lab') && !harbor) throw Error('FORBIDDEN');
     const cleanup=cleanupLedger(db);
     const authority = options.authority && (c => options.authority(c)===true);
     // Port installation alone never grants a persona access. Raw exchange
@@ -383,7 +388,7 @@ export function openCore(options) {
       try {
         const response=world.dispatch(shared.personal && c.subjectKind!=='world_agent' ? {...c,callId:call.callId} : c,call);
         if (call.name==='handoff' && !actors.toolSetAllows(c,coastTurns.get(c.turnId)?.set,'handoff')) throw Error('FORBIDDEN');
-        if ((shared.personal || call.name==='handoff') && c.subjectKind!=='world_agent' &&
+        if ((shared.personal || harbor || call.name==='handoff') && c.subjectKind!=='world_agent' &&
             (!actors.authorize(c) || !gate.valid(c) || getCall(c,call.callId)?.state!=='pending')) throw Error('FORBIDDEN');
         if (c.sessionId) options.conversation?.freezeAction?.(c,call,response);
         if(!withinToolDeadline(c)) throw Error('TOOL_TIMEOUT');
@@ -697,6 +702,7 @@ export function openCore(options) {
     let worldOverview; // Cached per store, never shared by world ID or supplied by a channel.
     // Only the trusted assembly can supply a model or resolve a private channel reference.
     async function run(personaId,host) {
+      if (harbor && !harbor.permits(host)) return {outcome:'CAPABILITY_UNAVAILABLE'};
       if (worldAgent.backlogged()) return {outcome:'idle',pending:true};
       const claimed = actors.claim(personaId,host?.expectedTurn,projectId==='ema-resident-lab' && validResidentTurn);
       if (!claimed) {
@@ -933,7 +939,7 @@ export function openCore(options) {
     // not revive a queued conversation, nor invalidate a choice already made.
     function validResidentTurn(t) {
       if (!t.contentRef.startsWith('social:resident:')) return true;
-      if (!residentLab || live) return false;
+      if (!residentLab || (live && !harbor.fresh(t.rootEventId))) return false;
       const proof=events.confirmedResident(t.rootEventId,t.personaId);
       return !t.parentTaskRef && t.depth===0 && t.confirmed && proof &&
         t.contentRef===`social:resident:${t.rootEventId}` && t.rootDeadline<=proof.atMs+residentTTL &&
@@ -995,7 +1001,8 @@ export function openCore(options) {
           ON CONFLICT(pairKey) DO UPDATE SET lastWakeAtMs=excluded.lastWakeAtMs`).run(pair,time);
         return {recipientId,eventId,purpose:'memory',outcome,wakeId,turnId};
       }
-      if (!proof || proof.speakerId!==speakerId || proof.targetId!==recipientId) return record('FORBIDDEN');
+      if (!proof || proof.speakerId!==speakerId || proof.targetId!==recipientId ||
+          (harbor && !harbor.fresh(eventId))) return record('FORBIDDEN');
       // The authenticated receipt fixes the first command before delivery.
       // A reordered ACK may suppress a signal but cannot start a later root.
       const {root,start}=db.prepare(`SELECT json_extract(evidence,'$.windowId') root,
@@ -1035,9 +1042,11 @@ export function openCore(options) {
       }
       return record(ack.outcome,root,wakeId,ack.turnId);
     }
-    // I02 only reads the synthetic fixture's ceilings. No reservation or
-    // provider work here; I04 still prices and admits every actual attempt.
+    // I02 reads only the applicable ceilings. I04 prices and admits each
+    // actual attempt, including the worker's final request body.
     function residentBudget(personaId,rootEventId,time) {
+      if (harbor) return harbor.available() && rootAvailable(rootEventId) &&
+        gate.remainingText({personaId,rootEventId},0)>0;
       if (live || policy?.route!=='synthetic' || ![policy.concurrency,policy.rootConcurrency,policy.personaConcurrency,
           policy.worldConcurrency,policy.textBytes].every(x=>x>0) || !rootAvailable(rootEventId) ||
           db.prepare('SELECT quarantined FROM gate_control').get().quarantined ||
@@ -1109,6 +1118,10 @@ export function openCore(options) {
                 .run(`${row.recipientId}:${senderId}`, tNow);
             }
           };
+          if (harbor && !harbor.fresh(row.eventId)) {
+            recordWake(null,'FORBIDDEN');
+            return {signaled:0,skipped:1};
+          }
           if (!eligible) {
             recordWake(null, 'SELF_SKIP');
             return { signaled: 0, skipped: 1 };
@@ -1692,7 +1705,7 @@ export function openCore(options) {
       };
     }
 
-    return Object.freeze({
+    const core=Object.freeze({
       scopeOf: subjectScopeOf,
       context: c => context(c),
       cognition: Object.freeze({
@@ -1773,6 +1786,8 @@ export function openCore(options) {
       stats: gate.stats,
       close: store.close,
     });
+    if (harbor) harbor.bind(core);
+    return core;
   } catch (error) {if (!store.db.isTransaction) store.close(); throw error;}
 }
 

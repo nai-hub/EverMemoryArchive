@@ -19,7 +19,7 @@ const messages = {join:'已入住，欢迎回家。', leave:'已离场，位置�
 const receipt = kind => ({status:kind==='blocked'?'blocked':kind==='move'?'moving':'committed',message:messages[kind]});
 
 // A fresh adapter is a fresh host generation. Neither a saved binding nor a URL grants presence.
-export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coast=false,exchange}) {
+export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coast=false,exchange,allowLife}) {
   const {db,projectId,worldInstanceId,tx}=store;
   if (projectId!=='ema-resident-lab' || !nonempty(homeId) || !nonempty(boxId) || typeof authorize!=='function') deny();
   const boot=randomUUID(), refs=new Map();
@@ -298,6 +298,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       const evidence={actorId,position:row?.revision,origin:row?.place,action};
       const spoken=kind==='say' && result.status==='committed';
       if(spoken){
+        if (allowLife?.()===true) result.message='已当面说出。对方可以回应，也可以保持沉默。';
         // Anchor at command commit, before independent I08 acknowledgements can
         // arrive out of order. Later sentences never extend the first window.
         const atMs=store.now();
@@ -325,5 +326,10 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       return result;
     });
   }
-  return Object.freeze({state,act,query,settle,presentAt,reachable});
+  const adapter=Object.freeze({state,act,query,settle,presentAt,reachable});
+  if (coast) allowLife?.attach?.(adapter,store,()=>{
+    const a=identity();
+    return active(a,context(a));
+  });
+  return adapter;
 }
