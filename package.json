@@ -14,6 +14,8 @@
     "test:core": "node --test test/*.test.mjs",
     "test:sdk": "node test/sdk.mjs",
     "build": "node scripts/check-core.mjs",
+    "resident:lab": "node scripts/resident-lab.mjs",
+    "mod": "node scripts/ema-mod.mjs",
     "build:scene-lab": "node scripts/build-pixi-lab.mjs",
     "build:friends": "node scripts/build-friends.mjs",
     "preview:friends": "node scripts/preview-friends.mjs",
