@@ -1,7 +1,8 @@
-// R20-01..04. Isolated host adapter. Not mounted by the workbench, map or role tools.
+// R20-01..04. Isolated host adapter. Only the separate, bounded resident host can issue its credentials.
 import {randomUUID, createHash} from 'node:crypto';
 import {isolateResidentActor} from './residents.mjs';
-import {coastTravel,validWalk,landing,course,inReach} from './coast-path.mjs';
+import {coastTravel,validWalk,landing as coastLanding,course,inReach} from './coast-path.mjs';
+import {harborMap,harborLanding,harborFriend} from './harbor-path.mjs';
 import {setupCoast,coastView,coastEffect} from './player-coast.mjs';
 import {digest} from './runtime.mjs';
 import {beforeCommit} from './store.mjs';
@@ -19,9 +20,13 @@ const messages = {join:'已入住，欢迎回家。', leave:'已离场，位置�
 const receipt = kind => ({status:kind==='blocked'?'blocked':kind==='move'?'moving':'committed',message:messages[kind]});
 
 // A fresh adapter is a fresh host generation. Neither a saved binding nor a URL grants presence.
-export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coast=false,exchange,allowLife}) {
+export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coast=false,exchange,allowLife,harbor=false}) {
   const {db,projectId,worldInstanceId,tx}=store;
   if (projectId!=='ema-resident-lab' || !nonempty(homeId) || !nonempty(boxId) || typeof authorize!=='function') deny();
+  if(harbor && (!coast || homeId!=='home' || worldInstanceId!=='coast-fixture'))deny();
+  const landing=harbor?harborLanding:coastLanding;
+  const maps=harbor?harborMap:undefined;
+  const atAnchor=row=>inReach(travel.position(row),landing(row.place),maps?.(row.place));
   const boot=randomUUID(), refs=new Map();
   const one=(sql,...args)=>db.prepare(sql).get(...args);
   const run=(sql,...args)=>db.prepare(sql).run(...args);
@@ -44,7 +49,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       actorId TEXT PRIMARY KEY REFERENCES world_actors, receiptId TEXT UNIQUE NOT NULL REFERENCES player_receipts(receiptId),
       origin TEXT NOT NULL, revision INTEGER NOT NULL, destination TEXT NOT NULL, due INTEGER NOT NULL) STRICT;`);
     setupHearing(db);
-    if(coast){setupCoast(db);return coastTravel(store);}
+    if(coast){setupCoast(db);return coastTravel(store,maps,landing);}
   });
   isolateResidentActor(db,hear,coast?localPresence:undefined);
   function identity(){
@@ -109,6 +114,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
     // Stable offsets even when another resident is hidden or leaves the room.
     const slot=({terrace:'sage',square:'star',beach:'tide'})[row.place]??'sage';
     const index=[slot,...['sage','star','tide'].filter(id=>id!==slot)].indexOf(e.id);
+    if(harbor)return {look:index===-1?'guest':e.id,activity,...harborFriend(row.place,Math.max(index,0))};
     const [dx,dy]=(row.place==='garden'?[[15,-4],[-24,-11],[0,39]]:
       row.place==='market'?[[61,-3],[-61,5],[15,31]]:[[62,-4],[-62,-3],[12,29]])[Math.max(index,0)];
     return {look:index===-1?'guest':e.id,activity,x:origin.x+dx,y:origin.y+dy};
@@ -116,7 +122,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
   function reachable(personaId){
     const row=coast && localPresence();
     if(!row || !one('SELECT 1 FROM world_actors WHERE id=? AND place=?',personaId,row.place))return null;
-    return inReach(travel.position(row),nearby(row,{id:personaId}))?row:null;
+    return inReach(travel.position(row),nearby(row,{id:personaId}),maps?.(row.place))?row:null;
   }
   function state(){
     return tx(()=>{
@@ -140,11 +146,12 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
         const seconds=(tick()+28800)%86400,hr=Math.floor(seconds/3600);
         view.sky={time:[hr,Math.floor(seconds/60)%60].map(n=>String(n).padStart(2,'0')).join(':'),weather:'晴',night:hr<6 || hr>=19};
         view.walk=travel.position(row);
+        if(harbor)view.area=row.place;
         if(trip){
           if(one('SELECT 1 FROM coast_course WHERE receiptId=?',trip.receiptId)){
             view.walk.motion=travel.motion(trip.receiptId);
             view.walk.stop=issue('stop',{id:trip.receiptId});
-          }else{
+          }else if(!harbor){
             const route=course(view.walk,{...landing(trip.destination),run:false},new Set([row.place,...local.exits.map(e=>e.id)]));
             if(route)view.walk.motion={...route,remainingMs:Math.max(0,(trip.due-tick())*1000),durationMs:2000};
           }
@@ -152,7 +159,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
           view.walk.ref=issue('walk');
           const life=coastView(db,row,tick());
           view.life={...life,actions:life.actions.map(e=>({label:e.label,ref:issue(e.kind,e)}))};
-          if(!inReach(view.walk,landing(row.place)) && view.life.actions.length){
+          if(!atAnchor(row) && view.life.actions.length){
             view.life.actions=[];view.life.summary+=' 请走近再操作。';
           }
           const notice=exchange?.notice(row);
@@ -171,7 +178,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
         const point=coast?travel.ground(row,e):{};
         return point?[{name:e.name,ref:issue('take',e),...point}]:[];
       });
-      const atBox=!coast || inReach(view.walk,landing(row.place));
+      const atBox=!coast || atAnchor(row);
       view.box=(atBox?local.box:[]).map(e=>({name:e.name,ref:issue('retrieve',e,local.boxVersion)}));
       view.bag=local.bag.map(e=>({name:e.name,ref:issue('drop',e),
         ...(atBox && local.atHome && local.boxVersion!=null && {storeRef:issue('store',e,local.boxVersion)})}));
@@ -195,7 +202,9 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       AND EXISTS(SELECT 1 FROM world_edges e JOIN world_place_meta d ON d.placeId=e.dst
                  WHERE e.src=m.placeId AND d.isPrivate=0 AND d.isolatedZone IS NULL)`,homeId,boxId));
     const id='resident-'+randomUUID();
-    run('INSERT INTO world_actors(id,place) VALUES(?,?)',id,homeId);
+    if(harbor)check(one(`SELECT 1 FROM world_edges e JOIN world_place_meta m ON m.placeId=e.dst
+      WHERE e.src=? AND e.dst='terrace' AND m.isPrivate=0 AND m.isolatedZone IS NULL`,homeId));
+    run('INSERT INTO world_actors(id,place) VALUES(?,?)',id,harbor?'terrace':homeId);
     run('UPDATE world_entities SET owner=?,revision=revision+1 WHERE id=?',id,boxId);
     run('INSERT INTO player_binding VALUES(1,?,?,?,?,?,1,?)',a.subject,id,homeId,boxId,a.lease,expiry);
     return id;
@@ -279,13 +288,13 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
           }else if(exchange && kind==='gift'){
             result={status:'committed',message:exchange.execute(row.actorId,id,{tick:at,eventId,receiptId,fence:fn=>{finalCheck=fn;}})};
           }else if(coast && kind.startsWith('coast.')){
-            check(inReach(travel.position(row),landing(row.place)));
+            check(atAnchor(row));
             result={status:'committed',message:coastEffect(db,row,action,{tick:at,eventId,receiptId})};
           }
           else if(kind==='say') check(playerSpeak(db,{actorId,targetId:id,revision,text,eventId,receiptId,tick:at})?.heard===true);
           else {
             if(coast && kind==='take')check(travel.ground(row,action));
-            if(coast && (kind==='retrieve' || kind==='store'))check(inReach(travel.position(row),landing(row.place)));
+            if(coast && (kind==='retrieve' || kind==='store'))check(atAnchor(row));
             playerEffect(db,row,action);
             if(coast && kind==='drop')travel.drop(row,action);
           }

@@ -1,53 +1,10 @@
 // Isolated single-operator loopback fixture. No installed path, service, model or account.
 import {createServer} from 'node:http';
 import {readFileSync} from 'node:fs';
-import {randomUUID} from 'node:crypto';
 import {acquireSlot} from './resident-slot.mjs';
 import {residentSkin} from './resident-skin.mjs';
-import {openStore} from '../src/store.mjs';
-import {openCore} from '../src/core.mjs';
-import {fixturePolicy} from '../src/gate.mjs';
-import {coastExchange} from '../src/player-exchange.mjs';
-import {isolatedPlayer} from '../src/player.mjs';
-
-export const home={homeId:'home',boxId:'box'};
-export function labWorld({file=':memory:',clock=Date.now,coast=false}={}) {
-  const options={file,projectId:'ema-resident-lab',worldInstanceId:'coast-fixture',clock};
-  const store=openStore(options);
-  // Same synthetic-only route, attempt ceilings and no retries. Allow the real
-  // scene and personal context to fit when tests supply a synthetic SDK event.
-  const policy={...fixturePolicy,textBytes:16384,outputUnits:1024,taskBudget:120000,rootBudget:120000,
-    personaBudget:120000,worldBudget:120000,sharedBudget:120000};
-  let player,exchange;
-  const bridge=coast?{grants:{sage:1,star:1,tide:1},notice:row=>exchange.notice(row),choices:id=>exchange.choices(id).slice(0,16),execute:(...args)=>exchange.execute(...args)}:undefined;
-  const core=openCore({...options,store,policy,residentLab:true,coastExchange:bridge,residentPresent:source=>player?.presentAt(source)===true});
-  const authority={purpose:'resident',projectId:store.projectId,worldInstanceId:store.worldInstanceId,
-    runGeneration:1,permissionVersion:1,subject:'local-player',session:randomUUID(),mode:'running',writable:true,
-    expires:clock()+3600000};
-  try {
-    if (!store.db.prepare('SELECT 1 FROM world_seed').get()) {
-      core.advance(100);
-      const actors=[{personaId:'sage',placeId:'terrace',name:'缪缪'}];
-      if(coast) actors.push({personaId:'star',placeId:'square',name:'星渡'},{personaId:'tide',placeId:'beach',name:'小潮'});
-      for(const {personaId,name} of actors)core.register({personaId,profile:name+'，海边小镇演练角色',
-        tools:coast?['observe','say','move','rest','listen']:['observe','say']});
-      core.seed({places:[
-        {id:'home',name:'红瓦小屋',neighbors:['terrace']},
-        {id:'terrace',name:'海景露台',neighbors:['home','beach','square']},
-        {id:'beach',name:'潮池海岸',neighbors:['terrace','square']},
-        {id:'square',name:'灯塔广场',neighbors:['terrace','beach',...(coast?['garden','market']:[])]},
-        ...(coast?[{id:'market',name:'风铃工坊',neighbors:['square']},{id:'garden',name:'篱笆菜园',neighbors:['square']}]:[])
-      ],actors,
-      items:[{id:'shell',placeId:'beach',name:'粉贝壳'},{id:'shell2',placeId:'terrace',name:'白贝壳'}],
-      objects:[{id:'box',name:'松木箱',placeId:'home',rule:1,shape:'storage',capacity:2,opened:true}]});
-      core.setPlaceMeta('home',{isPrivate:true});
-    }
-    if(coast!==!!store.db.prepare("SELECT 1 FROM world_places WHERE id='market'").get())throw Error('LAYOUT_MISMATCH');
-    player=isolatedPlayer(store,{...home,coast,exchange:bridge,authorize:()=>authority,publishResident:core.publishResident});
-    if(coast)exchange=store.tx(()=>coastExchange(store,id=>player.reachable(id)));
-    return {player,authority,core,store};
-  } catch(e) {core.close();throw e;}
-}
+import {labWorld,settleLab} from '../src/harbor-world.mjs';
+export {home,labWorld,settleLab} from '../src/harbor-world.mjs';
 
 const pages=new Map(['index.html','player.css','player.js','scene.js','traveler.png'].map(name=>
   [name==='index.html'?'/':'/'+name,new URL('../examples/resident-lab/'+name,import.meta.url)]));
@@ -59,16 +16,6 @@ for(const name of ['renderer.js','pixi-view.js','dist/pixi.js','dist/study-garde
   pages.set('/'+name,new URL('../examples/scene-lab/'+name,import.meta.url));
 }
 const media={html:'text/html',css:'text/css',js:'text/javascript',png:'image/png'};
-// Only a confirmed rollback at the presence deadline can take this path. One
-// cleanup pass, no command resubmission, no new clock tick or destination.
-export function settleLab({store,player}){
-  try { player.settle(); }
-  catch(e) {
-    if(e.message!=='Transaction fence failed' || !store.db.prepare(`SELECT 1 FROM player_binding b
-      JOIN player_travel t ON t.actorId=b.actorId WHERE b.expires<=?`).get(store.now())) throw e;
-    player.settle();
-  }
-}
 export async function serveLab({slot,backup}={}){
   if(backup!==undefined && slot===undefined)throw Error('需要先指定演练槽');
   const disk=slot===undefined?null:acquireSlot(slot);

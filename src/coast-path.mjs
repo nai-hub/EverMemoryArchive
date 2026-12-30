@@ -20,12 +20,15 @@ export function region(p){
   return areas.find(([,a,b,c,d])=>inside(p,a,b,c,d))?.[0]??null;
 }
 const lerp=(a,b,t)=>({x:Math.round(a.x+(b.x-a.x)*t),y:Math.round(a.y+(b.y-a.y)*t)});
-function clear(a,b,allowed){
+function clear(a,b,allowed,locate=region){
   const n=Math.ceil(distance(a,b));
-  for(let i=0;i<=n;i++) if(!allowed.has(region(lerp(a,b,i/(n||1)))))return false;
+  for(let i=0;i<=n;i++) if(!allowed.has(locate(lerp(a,b,i/(n||1)))))return false;
   return true;
 }
-export function inReach(a,b){return distance(a,b)<=80 && clear(a,b,new Set([region(a),region(b)].filter(Boolean)));}
+export function inReach(a,b,layout){
+  const locate=layout?.region??region;
+  return distance(a,b)<=80 && clear(a,b,new Set([locate(a),locate(b)].filter(Boolean)),locate);
+}
 const bends=[[336,326],[336,391],[378,431],[442,476],[502,468],[527,520],[457,543],[452,615],
   [421,698],[347,698],[602,480],[704,480],[729,418],[748,376],[748,320],[748,295],
   [834,510],[920,524],[350,277],[298,257],[321,271]].map(([x,y])=>({x,y}));
@@ -35,20 +38,21 @@ export function validWalk(w){
   if(Object.hasOwn(w,'direction'))return Object.keys(w).length===2 && typeof w.direction==='string' && Object.hasOwn(delta,w.direction);
   return Object.keys(w).length===3 && Number.isSafeInteger(w.x) && Number.isSafeInteger(w.y) && w.x>=0 && w.x<=1360 && w.y>=0 && w.y<=765;
 }
-export function course(from,command,allowed){
-  if(!validWalk(command) || !allowed.has(region(from)))return null;
+export function course(from,command,allowed,layout){
+  const locate=layout?.region??region;
+  if(!validWalk(command) || !allowed.has(locate(from)))return null;
   const start={x:from.x,y:from.y};
   let end={x:command.x,y:command.y};
   if(command.direction){
     const [dx,dy]=delta[command.direction];end=start;
     for(let n=1;n<=(command.run?44:26);n++){
-      const p={x:start.x+dx*n,y:start.y+dy*n};if(!allowed.has(region(p)))break;end=p;
+      const p={x:start.x+dx*n,y:start.y+dy*n};if(!allowed.has(locate(p)))break;end=p;
     }
   }
-  if(!allowed.has(region(end)) || distance(start,end)<1)return null;
+  if(!allowed.has(locate(end)) || distance(start,end)<1)return null;
   // Bounded visibility graph. Clicks may turn at a gate; direction keys never
   // auto-steer around a blocked step. Each tested line stays on admitted land.
-  const points=[start,end,...bends.filter(p=>allowed.has(region(p)))];
+  const points=[start,end,...(layout?.bends??bends).filter(p=>allowed.has(locate(p)))];
   const costs=points.map(()=>Infinity),via=[],visited=new Set();costs[0]=0;
   while(visited.size<points.length){
     let u=-1;
@@ -58,7 +62,7 @@ export function course(from,command,allowed){
     visited.add(u);
     for(let v=1;v<points.length;v++){
       const next=costs[u]+distance(points[u],points[v]);
-      if(!visited.has(v) && next<costs[v] && clear(points[u],points[v],allowed)){
+      if(!visited.has(v) && next<costs[v] && clear(points[u],points[v],allowed,locate)){
         costs[v]=next;via[v]=u;
       }
     }
@@ -67,7 +71,7 @@ export function course(from,command,allowed){
   const path=[];
   for(let index=1;index!=null;index=via[index])path.unshift(points[index]);
   if(!Number.isFinite(costs[1]))return null;
-  return {path,durationMs:Math.ceil(costs[1]*1000/(command.run?232:138)),run:command.run};
+  return {path,durationMs:Math.ceil(costs[1]*1000/(command.run?(layout?.runSpeed??232):(layout?.speed??138))),run:command.run};
 }
 export function sample(path,ratio){
   let length=0;
@@ -86,7 +90,7 @@ export function sample(path,ratio){
 const check=ok=>{if(!ok) throw Error('BLOCKED');};
 // player_travel fences presence for both types of motion. This table carries
 // the additional geometry, never a second actor or an independent clock.
-export function coastTravel({db,now}){
+export function coastTravel({db,now}, maps, anchor=landing){
   const get=(sql,...args)=>db.prepare(sql).get(...args);
   const write=(sql,...args)=>check(db.prepare(sql).run(...args).changes===1);
   db.exec(`CREATE TABLE IF NOT EXISTS coast_position(actorId TEXT PRIMARY KEY REFERENCES world_actors,
@@ -96,12 +100,12 @@ export function coastTravel({db,now}){
     CREATE TABLE IF NOT EXISTS coast_course(receiptId TEXT PRIMARY KEY REFERENCES player_receipts(receiptId),
     started INTEGER NOT NULL, duration INTEGER NOT NULL, running INTEGER NOT NULL, path TEXT NOT NULL) STRICT;`);
   function position(row){
-    const p=get('SELECT x,y,facing FROM coast_position WHERE actorId=?',row.actorId)??{...landing(row.place),facing:'S'};
-    check(region(p)===row.place);return {...p};
+    const p=get('SELECT x,y,facing FROM coast_position WHERE actorId=?',row.actorId)??{...anchor(row.place),facing:'S'};
+    check((maps?.(row.place)?.region??region)(p)===row.place);return {...p};
   }
   function ground(row,item){
-    const p=get('SELECT x,y FROM coast_ground WHERE id=? AND place=? AND revision=?',item.id,row.place,item.revision)??landing(row.place);
-    return inReach(position(row),p)?{...p}:null;
+    const p=get('SELECT x,y FROM coast_ground WHERE id=? AND place=? AND revision=?',item.id,row.place,item.revision)??anchor(row.place);
+    return inReach(position(row),p,maps?.(row.place))?{...p}:null;
   }
   function drop(row,item){
     const {x,y}=position(row);
@@ -116,8 +120,9 @@ export function coastTravel({db,now}){
       .all(row.place,row.homeId,row.homeId).map(x=>x.dst)]);
   }
   function plan(row,walk){
-    const route=course(position(row),walk,authorized(row));
-    check(route);return {...route,destination:region(route.path.at(-1))};
+    const layout=maps?.(row.place);
+    const route=course(position(row),walk,authorized(row),layout);
+    check(route);return {...route,destination:(layout?.region??region)(route.path.at(-1))};
   }
   function start(receiptId,route){
     write('INSERT INTO coast_course VALUES(?,?,?,?,?)',receiptId,now(),route.durationMs,+route.run,JSON.stringify(route.path));
@@ -128,9 +133,10 @@ export function coastTravel({db,now}){
   }
   function land(row,trip,stop=false){
     const m=motion(trip.receiptId),allowed=authorized(row);
-    const p=sample(m.path,stop?1-m.remainingMs/m.durationMs:1),place=region(p);
-    check(allowed.has(place) && allowed.has(trip.destination) && region(m.path.at(-1))===trip.destination);
-    check(distance(m.path[0],position(row))===0 && m.path.slice(1).every((v,i)=>clear(m.path[i],v,allowed)));
+    const locate=maps?.(row.place)?.region??region;
+    const p=sample(m.path,stop?1-m.remainingMs/m.durationMs:1),place=locate(p);
+    check(allowed.has(place) && allowed.has(trip.destination) && locate(m.path.at(-1))===trip.destination);
+    check(distance(m.path[0],position(row))===0 && m.path.slice(1).every((v,i)=>clear(m.path[i],v,allowed,locate)));
     write(`UPDATE world_actors SET place=?,revision=revision+1 WHERE id=? AND place=? AND revision=?`,place,row.actorId,trip.origin,trip.revision);
     write(`INSERT INTO coast_position VALUES(?,?,?,?) ON CONFLICT(actorId) DO UPDATE SET
       x=excluded.x,y=excluded.y,facing=excluded.facing`,row.actorId,p.x,p.y,p.facing);
