@@ -7,7 +7,7 @@
     try {
       await renderer.init({
         canvas, width: canvas.width || 1, height: canvas.height || 1, resolution: 1,
-        backgroundAlpha: 0, antialias: false, skipExtensionImports: true, roundPixels: false
+        backgroundAlpha: 0, antialias: false, skipExtensionImports: true, roundPixels: true
       });
     } catch (error) {
       // WebGL may be unavailable before all renderer systems have initialized.
@@ -24,7 +24,7 @@
           sw <= 0 || sh <= 0 || sx + sw > w || sy + sh > h) throw Error('Invalid sprite frame');
       let entry = images.get(image);
       if (!entry) {
-        const source = new ImageSource({resource: image, width: w, height: h, scaleMode: 'nearest', minFilter: 'linear'});
+        const source = new ImageSource({resource: image, width: w, height: h, scaleMode: 'nearest'});
         images.set(image, entry = {source, frames: new Map(), bytes: w * h * 4});
       }
       entry.used = true;
@@ -44,11 +44,16 @@
     function paint({width, height, x, y, scale}, layers) {
       if (destroyed) return;
       if (canvas.width !== width || canvas.height !== height) renderer.resize(width, height);
-      stage.position.set(x, y);
+      // One physical-pixel camera origin keeps neighboring ground patches registered.
+      stage.position.set(Math.round(x), Math.round(y));
       stage.scale.set(scale);
       for (const entry of images.values()) entry.used = false;
       let index = 0;
       for (const layer of layers) {
+        // Cull in screen space after the authorization and layer checks. Do not
+        // create textures for distant props, and release them once out of view.
+        if (x + layer.x*scale > width+1 || y + layer.y*scale > height+1 ||
+            x + (layer.x+layer.width)*scale < -1 || y + (layer.y+layer.height)*scale < -1) continue;
         const frame = texture(layer);
         const sprite = stage.children[index++] ?? stage.addChild(new Sprite());
         sprite.texture = frame;
@@ -58,7 +63,12 @@
         sprite.alpha = layer.alpha ?? 1;
       }
       while (stage.children.length > index) stage.removeChildAt(index).destroy();
-      for (const [image, entry] of images) if (!entry.used) free(image, entry);
+      for (const [image, entry] of images) if (!entry.used) {
+        // A batch can still reference an evicted source even if the number of
+        // sprites stayed constant. Rebuild its texture slots before drawing.
+        if (stage.renderGroup) stage.renderGroup.structureDidChange = true;
+        free(image, entry);
+      }
       renderer.render(stage);
     }
 

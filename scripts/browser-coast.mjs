@@ -30,7 +30,12 @@ try {
     };
     await p.goto(entry.href);
     await p.waitForSelector('#map[data-ready=pixi]');
-    assert.equal((await state()).feet.length,4);
+    const {feet,textures:{sprites,textures}}=await state();
+    assert.equal(feet.length,4);
+    // Each actor contributes a sprite and a contact shadow to the outdoor queue.
+    const total=await p.evaluate(()=>emaStudyFiles.garden.layers.length)+2*feet.length;
+    assert(sprites > 0 && sprites < total && textures <= sprites);
+    console.log(width, 'visible sprites incl. actors:',sprites,'of',total,'submitted layers;',textures,'active textures');
     await shot('map');
     if (!mobile) {
       await p.mouse.click(313,186);

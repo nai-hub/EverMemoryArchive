@@ -27,7 +27,13 @@ try {
         await p.screenshot({path:join(out,`resident-${width}-${label}.png`)});
       };
       const response=await p.goto(lab.origin);assert.equal(response.status(),200);await p.waitForSelector('#join:visible');await shot('start');
+      const resources=()=>p.evaluate(()=>performance.getEntriesByType('resource').map(r=>new URL(r.name).pathname));
+      const exterior=await resources();
+      for(const name of ['/bedplot.png','/rack.png','/workbench.png'])assert(exterior.includes(name));
+      for(const name of ['/dist/study-room.js','/hook.png','/chest.png'])assert(!exterior.includes(name));
       await click('#join');await wait('#place','红瓦小屋');await shot('home');
+      const interior=await resources();
+      for(const name of ['/dist/study-room.js','/hook.png','/chest.png'])assert(interior.includes(name));
       await click('[data-exit=terrace]');await wait('#place','海景露台');await shot('terrace');
       await click('#talk');await click('#people button');await p.fill('#words','午后一起去海边吗？');
       await click('#send');await p.waitForFunction(()=>document.querySelector('#notice').textContent.includes('已当面说出'));

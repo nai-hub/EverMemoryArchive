@@ -5,9 +5,9 @@ from base64 import b64encode
 from hashlib import sha256
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
-from characters import ROOT, RAW, PEOPLE, sheets
-from garden import garden
-from porch import actions, furnishings
+from characters import ROOT, PEOPLE, sheets
+from seaside_scene import scene
+from porch import actions
 from terrain import W,H,OX,OY
 
 OUT=ROOT/'examples/scene-lab/dist'
@@ -43,15 +43,14 @@ def bundle(name,data):
 
 
 def main():
-    required=[RAW/'ground.jpg',ROOT/'tmp/pixel_chars/chestnut_girl/hd/raw/ref1.jpg']
-    for f,digest in zip(required,['b02657d386df123e','88d347847edf6c6a']):
+    required=[ROOT/'tmp/pixel_chars/chestnut_girl/hd/raw/ref1.jpg']
+    for f,digest in zip(required,['88d347847edf6c6a']):
         if not sha256(f.read_bytes()).hexdigest().startswith(digest):
             raise ValueError('Check the original for '+f.name)
     OUT.mkdir(exist_ok=True,parents=True)
     EXPORT.mkdir(exist_ok=True,parents=True)
-    images,layers=garden()
+    images,layers,room,inside=scene()
     images['contact']=contact()
-    room,inside=furnishings()
     room.update(actions())
     private={k:encode(k,v) for k,v in room.items()}
     ground={k:encode(k,v) for k,v in images.items()}

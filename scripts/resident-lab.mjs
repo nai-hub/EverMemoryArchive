@@ -51,7 +51,10 @@ export function labWorld({file=':memory:',clock=Date.now,coast=false}={}) {
 
 const pages=new Map(['index.html','player.css','player.js','scene.js','traveler.png'].map(name=>
   [name==='index.html'?'/':'/'+name,new URL('../examples/resident-lab/'+name,import.meta.url)]));
-for(const name of ['traveler-directions','windchime','beacon-tower','herb-bed','workbench','chime-rack'])pages.set('/'+name+'.png',new URL(`../examples/resident-lab/dist/${name}.png`,import.meta.url));
+pages.set('/traveler-directions.png',new URL('../examples/resident-lab/dist/traveler-directions.png',import.meta.url));
+for(const name of ['windchime','bedplot','rack','workbench','white-shell','hook','chest']){
+  pages.set('/'+name+'.png',new URL(`../examples/resident-lab/art/${name}.png`,import.meta.url));
+}
 for(const name of ['renderer.js','pixi-view.js','dist/pixi.js','dist/study-garden.js','dist/study-room.js','dist/study-192.js']) {
   pages.set('/'+name,new URL('../examples/scene-lab/'+name,import.meta.url));
 }

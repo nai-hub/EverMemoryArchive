@@ -1,5 +1,5 @@
 """Build local 4-way walking cards from the approved standing art and NB3 turnaround."""
-from PIL import Image, ImageOps, ImageDraw
+from PIL import Image, ImageOps
 from characters import ROOT, R, np
 from math import sin, pi
 
@@ -80,15 +80,6 @@ def main():
         atlas.save(OUT/(name+'-directions.png'),optimize=True)
     maple(Image.open(OUT.parent/'traveler.png'),'maple.png')
     maple(Image.open(OUT/'traveler-directions.png'),'maple-walk.png')
-    chime=Image.new('RGBA',(64,104));d=ImageDraw.Draw(chime)
-    ink='#623c48';gold='#f7c66a'
-    d.line([(6,27),(32,2),(57,27)],ink,4);d.rounded_rectangle((2,23,61,30),3,gold,ink,2)
-    for i in range(3):
-        x,y=12+20*i,62+(i%2)*17
-        d.line((x,30,x,y),ink,2);d.ellipse((x-4,39,x+4,47),'#68e3ce',ink,2)
-        d.pieslice((x-10,y-7,x+10,y+22),195,345,'#fff0c8',ink,2)
-        d.line((x,y-5,x,y+6),'#ca8c73',2);d.ellipse((x-4,y+8,x+4,y+15),gold,ink,2)
-    chime.save(OUT/'windchime.png')
 
 
 if __name__=='__main__':main()

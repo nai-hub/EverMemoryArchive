@@ -66,9 +66,13 @@
       }
       // Permanent landmarks belong to the public layout, not to the runtime
       // contents of the workbench, the plants or the installation ledger.
-      for(const [asset,x,y,width,height] of [['beacon-tower',493,259,92,133],['chime-rack',569,330,102,82],
-        ['herb-bed',608,318,93,68],['workbench',271,570,112,106]]){
+      for(const [asset,x,y,width,height] of [['rack',585,316,78,80],
+        ['bedplot',669,331,57,60],['workbench',274,581,104,91]]){
         layer(asset,'/'+asset+'.png',{x,y,width,height,depth:y+height-4});
+      }
+      if(walk && view.place?.id==='home'){
+        layer('chest','/chest.png',{x:188,y:249,width:60,height:45,depth:294},place);
+        layer('hook','/hook.png',{x:373,y:88,width:19,height:25,depth:230},place);
       }
       if(walk){
         urls.set('contact',garden.images.contact.src);objects.push({id:'shadow',assetRef:'contact',place});
@@ -86,13 +90,16 @@
         actor('self',costume,walk.x,walk.y,sheet);
         for(const p of people)actor(p.look,emaStudyFiles[192][p.look+'-192-idle'].src,p.x,p.y);
         const chime=(x,y)=>layer('chime','/windchime.png',{x,y,width:30,height:48,depth:y+80},place);
-        if(view.life?.hanging)chime(382,164);
-        for(let i=0;i<view.life?.rack;i++)chime(588+i*30,344);
+        if(view.life?.hanging)chime(368,106);
+        for(let i=0;i<view.life?.rack;i++)chime(595+i*29,322);
         for(const [i,f] of view.floor.slice(0,5).entries()){
           const x=f.x-28-i*13,y=f.y+5;
           layer('contact',garden.images.contact.src,{x:x-6,y:y-6,width:33,height:11,depth:y-2},place);
           if(f.name.includes('风铃'))chime(x,y-35);
-          else if(f.name.includes('贝壳'))layer('shell',garden.images.seashell.src,{x,y:y-16,width:20,height:16,depth:y+1},place);
+          else if(f.name.includes('贝壳')){
+            const white=f.name==='白贝壳';
+            layer(white?'white-shell':'shell',white?'/white-shell.png':garden.images.seashell.src,{x,y:y-17,width:20,height:18,depth:y+1},place);
+          }
         }
       }
       const images=new Map(await Promise.all([...urls].map(async ([name,url])=>[name,await decode(url)])));
@@ -110,7 +117,9 @@
         const dx=pos && camera.follow?(680-pos.x)*scale+(width>780?width*.12:0):camera.x;
         const dy=pos && camera.follow?(432-pos.y)*scale-height*.09:camera.y;
         const x=clamp(dx,790*scale-width/2),y=clamp(dy,475*scale-height/2);
-        transform={left:(width-1360*scale)/2+x,top:(height-765*scale)/2+y,scale,x,y};
+        const resolution=Math.min(devicePixelRatio,2);
+        const snap=n=>Math.round(n*resolution)/resolution;
+        transform={left:snap((width-1360*scale)/2+x),top:snap((height-765*scale)/2+y),scale,x,y};
         let frame=0;
         if(pos){
           sprites.self.x=pos.x;sprites.self.y=pos.y;
@@ -118,7 +127,7 @@
           frame=row*4+(motion && !reduced.matches?Math.floor(elapsed/(motion.run?76:112))%4:0);
         }
         const {missing}=stage.render(scene,images,layout,{width,height,zoom,x,y,frames:{self:frame},
-          resolution:Math.min(devicePixelRatio,2),mode:indoor?'inside':'outside',room:'home'});
+          resolution,mode:indoor?'inside':'outside',room:'home'});
         if(missing.length)return fail();
         map.style.filter=[camera.skin==='autumn'?'sepia(.12) hue-rotate(-8deg) saturate(1.1)':'',
           view.sky?.night?'brightness(.7) hue-rotate(16deg)':''].join(' ').trim()||'none';
