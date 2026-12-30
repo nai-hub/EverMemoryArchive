@@ -511,7 +511,7 @@
       "path": "docs/stages/rebuild/18-开放接口与开源Mod生态开发指南.md",
       "status": "active",
       "owner": "ema_leader",
-      "purpose": "第十八阶段 · M1 实施记录、多包组合、计时移动与可选空间字段、引擎无关接口、官方选型与共用渲染核心、高清样板、授权场景与 L4 隔离、四层扩展及 CLI"
+      "purpose": "第十八阶段 · M1 实施记录、多包组合、计时移动与可选空间字段、引擎无关接口、官方选型与 PixiJS 复测、共用渲染核心、高清样板、授权场景与 L4 隔离、四层扩展及 CLI"
     },
     {
       "path": "docs/stages/rebuild/18-大地图与聊天抽屉UI设计指南.md",
