@@ -2,7 +2,7 @@
 import {randomUUID, createHash} from 'node:crypto';
 import {isolateResidentActor} from './residents.mjs';
 import {coastTravel,validWalk,landing as coastLanding,course,inReach} from './coast-path.mjs';
-import {harborMap,harborLanding,harborFriend} from './harbor-path.mjs';
+import {harborMap,harborLanding,harborFriend,harborMeeting} from './harbor-path.mjs';
 import {setupCoast,coastView,coastEffect} from './player-coast.mjs';
 import {digest} from './runtime.mjs';
 import {beforeCommit} from './store.mjs';
@@ -49,7 +49,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       actorId TEXT PRIMARY KEY REFERENCES world_actors, receiptId TEXT UNIQUE NOT NULL REFERENCES player_receipts(receiptId),
       origin TEXT NOT NULL, revision INTEGER NOT NULL, destination TEXT NOT NULL, due INTEGER NOT NULL) STRICT;`);
     setupHearing(db);
-    if(coast){setupCoast(db);return coastTravel(store,maps,landing);}
+    if(coast){setupCoast(db,harbor);return coastTravel(store,maps,landing);}
   });
   isolateResidentActor(db,hear,coast?localPresence:undefined);
   function identity(){
@@ -114,7 +114,8 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
     // Stable offsets even when another resident is hidden or leaves the room.
     const slot=({terrace:'sage',square:'star',beach:'tide'})[row.place]??'sage';
     const index=[slot,...['sage','star','tide'].filter(id=>id!==slot)].indexOf(e.id);
-    if(harbor)return {look:index===-1?'guest':e.id,activity,...harborFriend(row.place,Math.max(index,0))};
+    if(harbor)return {look:index===-1?'guest':e.id,activity,...harborFriend(row.place,Math.max(index,0)),
+      approach:harborMeeting(row.place,Math.max(index,0))};
     const [dx,dy]=(row.place==='garden'?[[15,-4],[-24,-11],[0,39]]:
       row.place==='market'?[[61,-3],[-61,5],[15,31]]:[[62,-4],[-62,-3],[12,29]])[Math.max(index,0)];
     return {look:index===-1?'guest':e.id,activity,x:origin.x+dx,y:origin.y+dy};
@@ -123,6 +124,26 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
     const row=coast && localPresence();
     if(!row || !one('SELECT 1 FROM world_actors WHERE id=? AND place=?',personaId,row.place))return null;
     return inReach(travel.position(row),nearby(row,{id:personaId}),maps?.(row.place))?row:null;
+  }
+  // A personal travel album is a projection of this player's own first
+  // successful greetings. No inbox, text, current whereabouts, mental state
+  // or inferred friendship score. The original audience must still match.
+  function album(row){
+    return db.prepare(`SELECT s.targetId AS look, json_extract(r.evidence,'$.met') AS name,
+      json_extract(r.evidence,'$.placeName') AS place, min(r.tick) AS tick
+      FROM player_receipts r JOIN social_speeches s USING(eventId,receiptId)
+      JOIN facts f USING(eventId,receiptId)
+      JOIN social_hearing h ON h.eventId=s.eventId AND h.listenerId=s.targetId
+      JOIN player_hearing_pending q ON q.eventId=h.eventId AND q.listenerId=h.listenerId
+      JOIN people p ON p.personaId=s.targetId AND p.enabled=1
+        AND p.permissionVersion=h.permissionVersion AND p.runtimeGeneration=q.runtimeGeneration
+      JOIN social_actors d ON d.personaId=p.personaId AND d.displayName=json_extract(r.evidence,'$.met')
+      WHERE r.subject=? AND s.speakerId=? AND r.kind='say' AND s.targetId IN ('sage','star','tide')
+        AND json_extract(r.result,'$.status')='committed' AND f.kind='social.spoken'
+        AND h.listenerPlace=s.placeId AND r.tick=s.occurredAt AND f.occurredAt=r.tick
+        AND json_extract(r.evidence,'$.origin')=s.placeId AND json_extract(r.evidence,'$.action.id')=s.targetId
+      GROUP BY s.targetId ORDER BY min(r.tick),look`).all(row.subject,row.actorId)
+      .map(({look,name,place,tick})=>({look,name,place,day:1+Math.floor((tick+28800)/86400)}));
   }
   function state(){
     return tx(()=>{
@@ -146,7 +167,25 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
         const seconds=(tick()+28800)%86400,hr=Math.floor(seconds/3600);
         view.sky={time:[hr,Math.floor(seconds/60)%60].map(n=>String(n).padStart(2,'0')).join(':'),weather:'晴',night:hr<6 || hr>=19};
         view.walk=travel.position(row);
-        if(harbor)view.area=row.place;
+        if(harbor){
+          view.area=row.place;
+          if(!trip)view.album=album(row);
+          // Same-room movement can still *see* the ground and companions at
+          // its authorized origin. It cannot speak, trade, or pick something
+          // up until the host has committed the landing.
+          if(!trip||trip.destination===row.place){
+            const lit=one('SELECT lit FROM mat_lights WHERE place=?',row.place)?.lit===1;
+            if(lit)view.visibleFloor=local.floor.flatMap(e=>{
+              const point=travel.spot(row,e);
+              return point?[{name:e.name,...point}]:[];
+            });
+            if(trip){
+              view.sights=playerListeners(db,row.actorId).map(e=>nearby(row,e));
+              const {hanging,rack,garden,vase}=coastView(db,row,tick(),harbor);
+              view.life={hanging,rack,garden,vase,actions:[],summary:''};
+            }
+          }
+        }
         if(trip){
           if(one('SELECT 1 FROM coast_course WHERE receiptId=?',trip.receiptId)){
             view.walk.motion=travel.motion(trip.receiptId);
@@ -157,15 +196,20 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
           }
         }else{
           view.walk.ref=issue('walk');
-          const life=coastView(db,row,tick());
-          view.life={...life,actions:life.actions.map(e=>({label:e.label,ref:issue(e.kind,e)}))};
+          const life=coastView(db,row,tick(),harbor);
+          view.life={...life,actions:life.actions.map(e=>({label:e.label,ref:issue(e.kind,e),
+            ...(harbor&&{kind:e.kind.slice('coast.'.length)})}))};
           if(!atAnchor(row) && view.life.actions.length){
             view.life.actions=[];view.life.summary+=' 请走近再操作。';
           }
           const notice=exchange?.notice(row);
-          if(notice)view.life.summary+=' · '+notice;
-          if(exchange)for(const gift of exchange.choices(row.actorId)){
-            view.life.actions.push({label:gift.label,ref:issue('gift',{id:gift.ref})});
+          if(notice){
+            view.life.summary+=' · '+notice;
+            if(harbor)view.life.notice=notice;
+          }
+          if(exchange)for(const gift of exchange.choices(row.actorId,harbor)){
+            view.life.actions.push({label:gift.label,ref:issue('gift',{id:gift.ref}),
+              ...(harbor&&{exchange:true,look:gift.look,kind:gift.kind})});
           }
         }
       }
@@ -182,7 +226,8 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       view.box=(atBox?local.box:[]).map(e=>({name:e.name,ref:issue('retrieve',e,local.boxVersion)}));
       view.bag=local.bag.map(e=>({name:e.name,ref:issue('drop',e),
         ...(atBox && local.atHome && local.boxVersion!=null && {storeRef:issue('store',e,local.boxVersion)})}));
-      view.listeners=playerListeners(db,row.actorId).map(e=>({name:e.name,ref:issue('say',e),...(coast && nearby(row,e))}));
+      view.listeners=playerListeners(db,row.actorId).map(e=>({name:e.name,ref:issue('say',e),...(coast && nearby(row,e)),
+        ...(harbor&&{near:!!reachable(e.id)})}));
       return view;
     });
   }
@@ -289,7 +334,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
             result={status:'committed',message:exchange.execute(row.actorId,id,{tick:at,eventId,receiptId,fence:fn=>{finalCheck=fn;}})};
           }else if(coast && kind.startsWith('coast.')){
             check(atAnchor(row));
-            result={status:'committed',message:coastEffect(db,row,action,{tick:at,eventId,receiptId})};
+            result={status:'committed',message:coastEffect(db,row,action,{tick:at,eventId,receiptId,harbor})};
           }
           else if(kind==='say') check(playerSpeak(db,{actorId,targetId:id,revision,text,eventId,receiptId,tick:at})?.heard===true);
           else {
@@ -307,6 +352,10 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       const evidence={actorId,position:row?.revision,origin:row?.place,action};
       const spoken=kind==='say' && result.status==='committed';
       if(spoken){
+        if(harbor){
+          evidence.met=one('SELECT displayName FROM social_actors WHERE personaId=?',id)?.displayName;
+          result.message='已当面说出。AI 关闭时，对方不会自动回复。';
+        }
         if (allowLife?.()===true) result.message='已当面说出。对方可以回应，也可以保持沉默。';
         // Anchor at command commit, before independent I08 acknowledgements can
         // arrive out of order. Later sentences never extend the first window.

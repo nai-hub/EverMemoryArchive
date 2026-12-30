@@ -103,9 +103,13 @@ export function coastTravel({db,now}, maps, anchor=landing){
     const p=get('SELECT x,y,facing FROM coast_position WHERE actorId=?',row.actorId)??{...anchor(row.place),facing:'S'};
     check((maps?.(row.place)?.region??region)(p)===row.place);return {...p};
   }
-  function ground(row,item){
+  function spot(row,item){
     const p=get('SELECT x,y FROM coast_ground WHERE id=? AND place=? AND revision=?',item.id,row.place,item.revision)??anchor(row.place);
-    return inReach(position(row),p,maps?.(row.place))?{...p}:null;
+    return (maps?.(row.place)?.region??region)(p)===row.place?{...p}:null;
+  }
+  function ground(row,item){
+    const p=spot(row,item);
+    return p&&inReach(position(row),p,maps?.(row.place))?p:null;
   }
   function drop(row,item){
     const {x,y}=position(row);
@@ -142,5 +146,5 @@ export function coastTravel({db,now}, maps, anchor=landing){
       x=excluded.x,y=excluded.y,facing=excluded.facing`,row.actorId,p.x,p.y,p.facing);
   }
   const reset=row=>db.prepare('DELETE FROM coast_position WHERE actorId=?').run(row.actorId);
-  return {plan,start,position,motion,land,reset,ground,drop};
+  return {plan,start,position,motion,land,reset,ground,spot,drop};
 }

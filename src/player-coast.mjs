@@ -3,7 +3,8 @@
 import { randomUUID } from 'node:crypto';
 import { evaluatePlaceEnvironment } from './environment-rules.mjs';
 import { floorCount, handCount } from './object-rules.mjs';
-import { playerFree, playerUnits, shellState, chimeState } from './player-world.mjs';
+import { playerFree, playerUnits, shellState, chimeState, flowerState } from './player-world.mjs';
+import { emptyBed, gardenAt } from './harbor-garden.mjs';
 import { digest } from './runtime.mjs';
 import { worldLimit, worldText } from './world.mjs';
 
@@ -13,24 +14,39 @@ const sites = new Map([
   ['beach', ['coast-pool', '潮池', 0]], ['market', ['coast-bench', '手作台', 0]],
   ['home', ['coast-hook', '窗边挂钩', 1]], ['square', ['coast-rack', '公共风铃架', 2]],
 ]);
+const harborSites = new Map([
+  ['garden', ['harbor-bed', '海风花圃', 0]], ['home', ['harbor-vase', '花瓶', 1]],
+]);
 const interval = 1800;
 
-// Only on the new six-place seed. Never refill or reclaim objects on reopen.
-export function setupCoast(db) {
-  check(db.isTransaction && db.prepare(`SELECT 1 FROM ema_store WHERE project_id='ema-resident-lab'
-    AND (SELECT count(*) FROM world_places)=6 AND (SELECT count(*) FROM world_places
-      WHERE id IN ('home','beach','market','square','terrace','garden'))=6`).get());
-  if (db.prepare("SELECT 1 FROM world_entities WHERE id='coast-pool'").get()) return;
+function seedSites(db, group) {
   const { tick } = db.prepare('SELECT tick FROM world_clock').get();
-  for (const [place, [id, name, slots]] of sites) {
+  for (const [place, [id, name, slots]] of group) {
     check(floorCount(db, place) < worldLimit);
-    const state = place === 'beach' ? JSON.stringify({ stock: 2, at: tick }) : '{}';
+    const state = place === 'beach' ? JSON.stringify({ stock: 2, at: tick }) : id === 'harbor-bed' ? emptyBed : '{}';
     db.prepare(`INSERT INTO world_entities(id,defId,name,fixed,placeId,state) VALUES(?,?,?,1,?,?)`)
       .run(id, slots ? 'object.storage' : 'object.solid', name, place, state);
     // Dedicated mounting slots, not general-purpose public storage.
     if (slots) db.prepare(`INSERT INTO entity_containers(entityId,capacity,opened,transparent,acceptTags)
       VALUES(?,?,1,1,'[]')`).run(id, slots);
   }
+}
+
+// A pre-garden harbor gains the two fixtures together. Never refill, reset
+// or reclaim anything on reopen, or repair a partially missing pair.
+export function setupCoast(db, harbor = false) {
+  check(db.isTransaction && db.prepare(`SELECT 1 FROM ema_store WHERE project_id='ema-resident-lab'
+    AND (SELECT count(*) FROM world_places)=6 AND (SELECT count(*) FROM world_places
+      WHERE id IN ('home','beach','market','square','terrace','garden'))=6`).get());
+  if (harbor === true) {
+    const { n } = db.prepare("SELECT count(*) n FROM world_entities WHERE id IN ('harbor-bed','harbor-vase')").get();
+    check(n !== 1);
+    // A full old floor must still open so the resident can clear space.
+    // Defer both additions until a later open rather than evict an item.
+    if (!n && [...harborSites.keys()].every(place => floorCount(db, place) < worldLimit)) seedSites(db, harborSites);
+  }
+  if (db.prepare("SELECT 1 FROM world_entities WHERE id='coast-pool'").get()) return;
+  seedSites(db, sites);
   db.prepare(`UPDATE world_entities SET state=?,revision=revision+1 WHERE state='{}' AND owner IS NULL AND fixed=0
     AND ((id='shell' AND placeId='beach' AND defId='loot.pink_shell') OR
          (id='shell2' AND placeId='terrace' AND defId='item.custom'))`).run(shellState);
@@ -79,36 +95,58 @@ function poolAt(state, tick) {
 // Reconstruct the same bounded choices at commit. Never parse client input into
 // an item list. The site revision fences contention; the signed id pins every
 // distinct input and version, including the original unit on the home hook.
-export function coastView(db, row, tick) {
-  const view = { summary: '', actions: [], hanging: false, rack: 0 };
+export function coastView(db, row, tick, harbor = false) {
   check(db.isTransaction && row && Number.isSafeInteger(tick) && row.homeId === 'home');
-  const site = sites.get(row.place);
+  const view = siteView(db, row, tick, sites.get(row.place), harbor);
+  if (harbor !== true || !harborSites.has(row.place)) return view;
+  const extra = siteView(db, row, tick, harborSites.get(row.place), true);
+  if (row.place === 'garden') return extra;
+  if (extra.vase !== undefined) {
+    view.vase = extra.vase;
+    view.summary = [view.summary, extra.summary].filter(Boolean).join(' · ');
+    view.actions.push(...extra.actions);
+  }
+  return view;
+}
+
+function siteView(db, row, tick, site, harbor) {
+  const view = { summary: '', actions: [], hanging: false, rack: 0 };
   if (!site) return view;
   const [id, name, slots] = site;
-  const station = db.prepare(`SELECT e.revision,e.state,l.lit FROM world_entities e
+  const station = db.prepare(`SELECT e.revision,e.state,l.lit,t.destination FROM world_entities e
     JOIN world_actors a ON a.place=e.placeId JOIN world_place_meta m ON m.placeId=a.place
     JOIN player_binding b ON b.actorId=a.id AND b.homeId='home' AND b.generation=? AND b.lease=?
     JOIN mat_lights l ON l.place=a.place LEFT JOIN entity_containers c ON c.entityId=e.id
+    LEFT JOIN player_travel t ON t.actorId=a.id
     WHERE a.id=? AND a.revision=? AND e.placeId=? AND e.id=? AND e.fixed=1 AND e.owner IS NULL
     AND e.defId=? AND ${playerFree} AND m.isolatedZone IS NULL AND m.isPrivate=(a.place='home')
     AND NOT EXISTS(SELECT 1 FROM people WHERE personaId=a.id)
-    AND NOT EXISTS(SELECT 1 FROM player_travel WHERE actorId=a.id)
+    AND (t.actorId IS NULL OR (?=1 AND t.origin=a.place AND t.destination=a.place))
     AND EXISTS(SELECT 1 FROM world_clock WHERE tick=?) AND NOT EXISTS(SELECT 1 FROM environment_advance)
     AND NOT EXISTS(SELECT 1 FROM environment_effects WHERE (state='scheduled' AND startAt<=?) OR (state='active' AND endAt<=?))
     AND ((c.entityId IS NULL AND ?=0) OR (c.capacity=? AND c.opened=1 AND c.acceptTags='[]'))`)
     .get(row.generation, row.lease, row.actorId, row.revision, row.place, id,
-      slots ? 'object.storage' : 'object.solid', tick, tick, tick, slots, slots);
+      slots ? 'object.storage' : 'object.solid', Number(harbor === true), tick, tick, tick, slots, slots);
   if (!station || !Number.isSafeInteger(station.revision + 1)) return view;
   if (!station.lit || !evaluatePlaceEnvironment(db, row.place, tick).lit) {
     view.summary = '光线太暗，看不清这里。';
     return view;
   }
   function offer(kind, label, units = []) {
+    if (station.destination != null) return;
     if (!units.every(u => Number.isSafeInteger(u.revision + 1))) return;
     view.actions.push({ kind: `coast.${kind}`, label, revision: station.revision,
       id: JSON.stringify([id, ...units.map(u => [u.id, u.revision])]) });
   }
-  if (row.place === 'beach') {
+  if (id === 'harbor-bed') {
+    const plot = gardenAt(station.state, tick);
+    if (!plot) return view;
+    view.garden = plot.garden;
+    view.summary = plot.summary;
+    if (plot.kind === 'harvest' && handCount(db, row.actorId) >= worldLimit) {
+      view.summary = '海风花开了。背包已满，腾出一格再来摘吧。';
+    } else if (plot.kind) offer(plot.kind, plot.label);
+  } else if (row.place === 'beach') {
     const level = 500 - 500 * Math.cos(2 * Math.PI * (tick % 43200) / 43200);
     if (level > 680) view.summary = '正在涨潮，海水漫过了潮池。';
     else {
@@ -125,7 +163,22 @@ export function coastView(db, row, tick) {
     }
   } else {
     const children = db.prepare('SELECT id FROM world_entities WHERE parentId=?').all(id);
-    if (row.place === 'home') {
+    if (id === 'harbor-vase') {
+      if (station.state !== '{}' || children.length > 1) return view;
+      const flowers = playerUnits(db, row.actorId, null, id).filter(e => e.state === flowerState);
+      if (children.length) {
+        const flower = flowers.find(e => e.id === children[0].id);
+        if (!flower) return view;
+        view.vase = true;
+        view.summary = '花瓶里插着海风花';
+        if (handCount(db, row.actorId) < worldLimit) offer('unvase', '取回海风花', [flower]);
+      } else {
+        view.vase = false;
+        view.summary = '空花瓶';
+        if (flowers.length) offer('vase', '把海风花插进花瓶', [flowers[0]]);
+      }
+      return view;
+    } else if (row.place === 'home') {
       view.summary = `${name} · 空着`;
       if (children.length) {
         const hanging = playerUnits(db, row.actorId, null, id).find(e => e.id === children[0].id && e.state === chimeState);
@@ -165,29 +218,38 @@ export function coastView(db, row, tick) {
   return view;
 }
 
-function createUnit(db, id, owner, eventId, tick) {
+function createUnit(db, id, owner, eventId, tick, state) {
   const defId = owner ? 'item.custom' : 'loot.pink_shell';
-  const name = owner ? '贝壳风铃' : '粉贝壳';
+  const name = state === flowerState ? '海风花' : owner ? '贝壳风铃' : '粉贝壳';
   db.prepare(`INSERT INTO world_entities(id,defId,name,state,owner,holderId,placeId) VALUES(?,?,?,?,?,?,?)`)
-    .run(id, defId, name, owner ? chimeState : shellState, owner, owner, owner ? null : 'beach');
+    .run(id, defId, name, state, owner, owner, owner ? null : 'beach');
   db.prepare(`INSERT INTO entity_origins(entityId,sourceEvent,rule,at,definitionDigest,initialPortions) VALUES(?,?,1,?,?,0)`)
     .run(id, eventId, tick, digest({ id, defId, name, owner, eventId, tick }));
 }
 
-export function coastEffect(db, row, action, { tick, eventId, receiptId }) {
+export function coastEffect(db, row, action, { tick, eventId, receiptId, harbor = false }) {
   check(db.isTransaction && worldText(eventId) && worldText(receiptId));
-  const choice = coastView(db, row, tick).actions.find(a =>
+  const choice = coastView(db, row, tick, harbor).actions.find(a =>
     a.kind === action?.kind && a.id === action.id && a.revision === action.revision);
   check(choice);
   const [site, ...units] = JSON.parse(choice.id);
   const { actorId } = row;
+  if (site === 'harbor-bed') {
+    const state = db.prepare('SELECT state FROM world_entities WHERE id=?').get(site).state;
+    const plot = gardenAt(state, tick);
+    check(plot?.kind && choice.kind === 'coast.' + plot.kind);
+    changed(db.prepare('UPDATE world_entities SET state=?,revision=revision+1 WHERE id=? AND revision=?')
+      .run(plot.next, site, choice.revision));
+    if (plot.kind === 'harvest') createUnit(db, randomUUID(), actorId, eventId, tick, flowerState);
+    return plot.message;
+  }
   if (choice.kind === 'coast.forage') {
     const state = db.prepare('SELECT state FROM world_entities WHERE id=?').get(site).state;
     const pool = poolAt(state, tick);
     pool.stock--;
     changed(db.prepare(`UPDATE world_entities SET state=?,revision=revision+1 WHERE id=? AND revision=?`)
       .run(JSON.stringify(pool), site, choice.revision));
-    createUnit(db, randomUUID(), null, eventId, tick);
+    createUnit(db, randomUUID(), null, eventId, tick, shellState);
     return '找到一枚粉贝壳，落在岸边，可以拾取。';
   }
   if (choice.kind === 'coast.install') {
@@ -202,14 +264,16 @@ export function coastEffect(db, row, action, { tick, eventId, receiptId }) {
         WHERE id=? AND revision=? AND holderId=? AND owner=? AND state=?`)
         .run(JSON.stringify({ spentIn: output }), id, revision, actorId, actorId, shellState));
     }
-    createUnit(db, output, actorId, eventId, tick);
+    createUnit(db, output, actorId, eventId, tick, chimeState);
     return '用两枚贝壳做成一串风铃，已放入背包。';
   }
   const [[id, revision]] = units;
-  const take = choice.kind === 'coast.unhang';
+  const vase = site === 'harbor-vase';
+  const take = choice.kind === (vase ? 'coast.unvase' : 'coast.unhang');
   changed(db.prepare(`UPDATE world_entities SET holderId=?,parentId=?,revision=revision+1
     WHERE id=? AND revision=? AND owner=? AND holderId IS ? AND parentId IS ? AND state=?`)
     .run(take ? actorId : null, take ? null : site,
-      id, revision, actorId, take ? null : actorId, take ? site : null, chimeState));
+      id, revision, actorId, take ? null : actorId, take ? site : null, vase ? flowerState : chimeState));
+  if (vase) return take ? '海风花已取回背包。' : '海风花已插进家里的花瓶。';
   return take ? '风铃已取回背包。' : '风铃已挂在家中窗边。';
 }

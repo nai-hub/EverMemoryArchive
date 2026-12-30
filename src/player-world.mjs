@@ -48,7 +48,9 @@ function storage(db, { actorId, homeId, boxId }) {
 // Only these exact lab units may be owned. Other items retain the old
 // unowned, stateless semantics; a name or a general item tag grants nothing.
 export const shellState = '{"coast":"shell"}', chimeState = '{"coast":"chime"}';
+export const flowerState = '{"coast":"flower"}';
 export function playerUnits(db, actorId, origin = null, boxId = null) {
+  let harvest;
   return db.prepare(`SELECT e.id,e.defId,e.name,e.revision,e.placeId,e.holderId,e.owner,e.state
     FROM world_entities e WHERE (e.placeId=? OR e.holderId=? OR e.parentId=?) AND e.fixed=0
     AND NOT EXISTS(SELECT 1 FROM entity_containers WHERE entityId=e.id)
@@ -58,6 +60,16 @@ export function playerUnits(db, actorId, origin = null, boxId = null) {
     if (!def || !['item', 'solid'].includes(def.category) || def.fixed || def.traits.length || isProtectedEntity(db, e.id)) return false;
     if (e.state === '{}') return e.owner === null;
     if (e.state === chimeState) return e.defId === 'item.custom' && e.owner === actorId;
+    if (e.state === flowerState) {
+      // A custom item in a legacy lab cannot become a flower by its state
+      // alone. Only harvests of this resident's plot produced these units.
+      if (e.defId !== 'item.custom' || e.owner !== actorId) return false;
+      if (!harvest && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='player_receipts'").get()) return false;
+      harvest ??= db.prepare(`SELECT 1 FROM entity_origins o JOIN player_receipts r ON r.eventId=o.sourceEvent
+        WHERE o.entityId=? AND o.at=r.tick AND r.kind='coast.harvest' AND json_extract(r.result,'$.status')='committed'
+          AND json_extract(r.evidence,'$.actorId')=? AND json_extract(r.evidence,'$.origin')='garden'`);
+      return !!harvest.get(e.id, actorId);
+    }
     return e.state === shellState && (e.defId === 'loot.pink_shell' || (e.id === 'shell2' && e.defId === 'item.custom')) &&
       (e.owner === actorId || (e.owner === null && e.placeId !== null));
   });

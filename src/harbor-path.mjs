@@ -17,6 +17,17 @@ export function harborFriend(place,slot) {
   const [x,y]=friends[place][slot];
   return {x,y};
 }
+// An adjacent standing spot for an intentional approach. This is just a map
+// coordinate. The resident host still validates the path and reach on arrival.
+const meetingSpots = {
+  terrace:[[489,337],[746,363],[610,467]], square:[[624,474],[564,476],[788,413]],
+  garden:[[748,300],[687,321],[691,304]], market:[[344,689],[358,715],[388,657]],
+  beach:[[863,524],[947,562],[656,489]]
+};
+export function harborMeeting(place,slot) {
+  const [x,y]=meetingSpots[place][slot];
+  return {x,y};
+}
 
 // Rasterize once per visited survey. Integer membership and the exact path
 // check share this grid, including the transition across the open garden gate.
