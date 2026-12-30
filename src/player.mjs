@@ -125,12 +125,13 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
     if(!row || !one('SELECT 1 FROM world_actors WHERE id=? AND place=?',personaId,row.place))return null;
     return inReach(travel.position(row),nearby(row,{id:personaId}),maps?.(row.place))?row:null;
   }
-  // A personal travel album is a projection of this player's own first
-  // successful greetings. No inbox, text, current whereabouts, mental state
-  // or inferred friendship score. The original audience must still match.
+  // One row per committed greeting, restricted to the original target.
+  // The kernel publishes each fact in the same transaction as the receipt,
+  // so its sequence orders even two greetings within one world second.
   function album(row){
-    return db.prepare(`SELECT s.targetId AS look, json_extract(r.evidence,'$.met') AS name,
-      json_extract(r.evidence,'$.placeName') AS place, min(r.tick) AS tick
+    return db.prepare(`WITH greetings AS (
+      SELECT f.seq,s.targetId AS look,d.displayName AS name,
+        json_extract(r.evidence,'$.placeName') AS place,1+(r.tick+28800)/86400 AS day
       FROM player_receipts r JOIN social_speeches s USING(eventId,receiptId)
       JOIN facts f USING(eventId,receiptId)
       JOIN social_hearing h ON h.eventId=s.eventId AND h.listenerId=s.targetId
@@ -141,9 +142,15 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       WHERE r.subject=? AND s.speakerId=? AND r.kind='say' AND s.targetId IN ('sage','star','tide')
         AND json_extract(r.result,'$.status')='committed' AND f.kind='social.spoken'
         AND h.listenerPlace=s.placeId AND r.tick=s.occurredAt AND f.occurredAt=r.tick
+        AND json_extract(r.evidence,'$.actorId')=s.speakerId AND json_extract(r.evidence,'$.action.kind')='say'
         AND json_extract(r.evidence,'$.origin')=s.placeId AND json_extract(r.evidence,'$.action.id')=s.targetId
-      GROUP BY s.targetId ORDER BY min(r.tick),look`).all(row.subject,row.actorId)
-      .map(({look,name,place,tick})=>({look,name,place,day:1+Math.floor((tick+28800)/86400)}));
+    ), totals AS (
+      SELECT min(seq) AS firstSeq,max(seq) AS lastSeq,count(*) AS greetings,count(DISTINCT day) AS days
+      FROM greetings GROUP BY look
+    )
+    SELECT a.look,a.name,a.place,a.day,t.greetings,t.days,b.place AS lastPlace,b.day AS lastDay
+    FROM totals t JOIN greetings a ON a.seq=t.firstSeq JOIN greetings b ON b.seq=t.lastSeq
+    ORDER BY t.firstSeq`).all(row.subject,row.actorId).map(entry=>({...entry}));
   }
   function state(){
     return tx(()=>{
