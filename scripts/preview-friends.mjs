@@ -10,7 +10,7 @@ export const sourcePreview=process.env.EMA_TOWN_SOURCE==='1';
 const repo=join(import.meta.dirname,'..');
 const folder=sourcePreview ? join(repo,'plugin/workbenches/ema-friends') :
   join(readFileSync(join(repo,'dist/friends-build.txt'),'utf8').trim(),'package/workbenches/ema-friends');
-const lib=join(folder,sourcePreview?'lib':'lib-v0620');
+const lib=join(folder,sourcePreview?'lib':'lib-v0621');
 const engine=sourcePreview?join(repo,'src'):join(lib,'engine');
 import {openSolo} from '../src/solo.mjs';
 const sdk=await import(join(process.env.PENGUIN_LIB??join(homedir(),'.penguin/lib'),'node_modules/@prismshadow/penguin-core/dist/index.js'));
@@ -89,6 +89,11 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
       if (req.url.startsWith('/ui/') && req.method==='GET') {
         const file=req.url.slice(4);
         if (Object.hasOwn(mime,file) && ((file==='icon.svg' || file==='icon.webp') || file.startsWith('town')===town)) {
+          if(sourcePreview && town && (file==='town-isle.js' || file==='town-isle.LICENSE.txt')){
+            const {isleBundle}=await import('./isle-bundle.mjs');
+            const {bundle,license}=await isleBundle({development:true});
+            return finish(200,file.endsWith('.js')?bundle:license,mime[file]);
+          }
           const bytes=generated.get(file)??readFileSync(join(ui,'ui',file));
           return finish(200,file==='index.html'?bytes.toString().replace('真实单人生活','离线界面测试').replace('对话上下文会发送给 Penguin DeepSeek V4 Flash。','当前仅有离线测试响应，正式工坊使用 Penguin DeepSeek V4 Flash。'):bytes,mime[file]);
         }

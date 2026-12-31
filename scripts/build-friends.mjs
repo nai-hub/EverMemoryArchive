@@ -1,3 +1,4 @@
+import {isleBundle} from './isle-bundle.mjs';
 import {pixiBundle} from './pixi-bundle.mjs';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -110,19 +111,23 @@ try {
     hashes[name]=sha256(data);
   }
   include('package.json',read(repo,'plugin/package.json'));
-  const pixi=await pixiBundle({module:true});
-  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v0620/')}`,
-    name==='ui/town-pixi.js'?pixi.bundle:name==='ui/town-pixi.LICENSE.txt'?pixi.license:read(repo,`plugin/${workbench}/${name}`));
+  const [pixi,isle]=await Promise.all([pixiBundle({module:true}),isleBundle()]);
+  const generated=new Map([
+    ['ui/town-pixi.js',pixi.bundle],['ui/town-pixi.LICENSE.txt',pixi.license],
+    ['ui/town-isle.js',isle.bundle],['ui/town-isle.LICENSE.txt',isle.license]
+  ]);
+  for (const name of assets) include(`${workbench}/${name.replace(/^lib\//,'lib-v0621/')}`,
+    generated.get(name)??read(repo,`plugin/${workbench}/${name}`));
   include('icon.svg',read(bundle,`${workbench}/ui/icon.svg`));
   for (const name of engine) {
     const data=read(repo,`src/${name}.mjs`);
-    include(`${workbench}/lib-v0620/engine/${name}.mjs`,name==='world-pack'
+    include(`${workbench}/lib-v0621/engine/${name}.mjs`,name==='world-pack'
       ? Buffer.from(data.toString().replaceAll('../plugin/workbenches/ema-friends/lib/','../')) : data);
   }
   for (const [name,digest] of Object.entries(companion)) {
     const data=read(repo,`vendor/companion/${name}`);
     assert.equal(sha256(data),digest,`Companion fingerprint mismatch: ${name}`);
-    include(`${workbench}/lib-v0620/vendor/companion/${name}`,data);
+    include(`${workbench}/lib-v0621/vendor/companion/${name}`,data);
   }
 
   // Only the compiler sees node_modules. Only its interface manifest ships.
@@ -134,13 +139,13 @@ try {
   include('ifaces.json',read(compiler,'ifaces.json'));
   const wk=join(bundle,workbench);
   for (const name of ['ui/town.js',...harborAssets.filter(k=>k.endsWith('.js'))]) run(['--check',join(wk,name)]);
-  run(['--input-type=module','-e',"await import('./lib-v0620/engine/town-bilibili.mjs')"],wk);
+  run(['--input-type=module','-e',"await import('./lib-v0621/engine/town-bilibili.mjs')"],wk);
   write(tmp,'check-friends.mjs',read(repo,'scripts/check-friends.mjs'));
   // Permission-mode Node forbids fsync even for a sandbox-owned file.
   // Bootstrap only the empty registry with the real durable protection log;
   // plugin loading and all HTTP checks stay in the restricted process.
-  const init=`import {mkdirSync} from 'node:fs';import {folder,projectId} from './lib-v0620/local.mjs';
-    import {openUniverse} from './lib-v0620/engine/universe.mjs';
+  const init=`import {mkdirSync} from 'node:fs';import {folder,projectId} from './lib-v0621/local.mjs';
+    import {openUniverse} from './lib-v0621/engine/universe.mjs';
     if(!folder.startsWith(process.env.HOME+'/') || !process.env.HOME.includes('/ema-friends-build-'))throw Error('UNSAFE_FIXTURE');
     mkdirSync(folder,{recursive:true,mode:0o700});
     const api=await openUniverse({folder,projectId,automatic:false});await api.close();`;

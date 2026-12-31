@@ -1,5 +1,5 @@
 // The workshop owns only the current page's view and drafts. All facts come from I11.
-const APP_VERSION = '0.6.20';
+const APP_VERSION = '0.6.21';
 const $ = id => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -240,39 +240,60 @@ function saveRecovery(kind, {requestId,version}, digest, scope, signal) {
 }
 
 let lifetime;
-let openingHarbor;
+let openingGame, isleStyle;
 
-function harborButton(slot, signal, world = null, chat) {
-  const trigger = button('海港漫游', launch);
-  trigger.dataset.harbor = slot;
+function loadIsleStyle() {
+  return isleStyle ??= new Promise((resolve,reject) => {
+    const link = document.createElement('link');
+    link.id = 'isle-sheet';
+    link.rel = 'stylesheet';
+    link.href = new URL('./town-isle.css',import.meta.url).href;
+    link.onload = () => resolve();
+    link.onerror = () => { link.remove(); isleStyle = undefined; reject(Error('STYLE_UNAVAILABLE')); };
+    document.head.append(link);
+  });
+}
+
+function gameButton(game, slot, signal, world, chat) {
+  const isle = game === 'isle';
+  const title = isle ? '潮见岛 3D' : '海港漫游';
+  const trigger = button(title, launch);
+  trigger.dataset[game] = slot;
   trigger.setAttribute('aria-haspopup','dialog');
-  trigger.prepend(icon('harbor'));
+  trigger.prepend(icon(game));
   const ready = () => !signal.aborted && trigger.getClientRects().length &&
     !$('app').inert && !document.querySelector('dialog[open]');
+  function returnTo() { if (!signal.aborted) trigger.focus({preventScroll:true}); }
   async function launch() {
-    if (openingHarbor === signal || !ready()) return;
-    openingHarbor = signal;
+    if (openingGame === signal || !ready()) return;
+    openingGame = signal;
     trigger.setAttribute('aria-busy','true');
-    $('harbor-error')?.remove();
+    $('game-error')?.remove();
     try {
-      const {openHarbor} = await import('./town-harbor.js');
-      if (!ready()) return;
-      await openHarbor({
-        signal, world:world && {...world, headers:{...worldHeaders.get(signal)}}, chat,
-        returnTo() { if (!signal.aborted) trigger.focus({preventScroll:true}); },
-      });
+      if (isle) {
+        // Never forward a managed world, its headers or private chat into an island.
+        const [{openIsle}] = await Promise.all([import('./town-isle.js'), loadIsleStyle()]);
+        if (ready()) await openIsle({signal,returnTo,standalone:false,modelReady:true});
+      } else {
+        const {openHarbor} = await import('./town-harbor.js');
+        if (ready()) await openHarbor({signal,returnTo,world:world && {...world,headers:{...worldHeaders.get(signal)}},chat});
+      }
     } catch {
       if (signal.aborted) return;
-      const error = node('p','warning','海港漫游加载失败，请刷新后重试。仍可继续使用工坊。');
-      error.id = 'harbor-error';
+      const error = node('p','warning',`暂时无法打开「${title}」，请刷新后重试。仍可继续使用工坊。`);
+      error.id = 'game-error';
       error.role = 'alert';
-      (trigger.closest('.landscape') || trigger).after(error);
+      (trigger.closest('.landscape') || trigger.closest('.game-pair') || trigger).after(error);
     } finally {
       trigger.removeAttribute('aria-busy');
-      if (openingHarbor === signal) openingHarbor = undefined;
+      if (openingGame === signal) openingGame = undefined;
     }
   }
   return trigger;
+}
+
+function gameButtons(slot, signal, world = null, chat) {
+  return [gameButton('isle',slot,signal),gameButton('harbor',slot,signal,world,chat)];
 }
 
 function leave() {
@@ -636,21 +657,23 @@ function worldLibrary(list, signal, openBudget) {
   const tools = node('div','library-tools row',node('small','eyebrow','EMA · 世界管理'),guide);
   const header = node('div','library-cover',node('small','eyebrow','异世界朋友收集'),
     node('h1','',list.worlds.length ? '我的世界' : '第一个世界，从这里开始'),
-    node('div','inline harbor-trial',harborButton('library',signal),node('small','','独立试玩 · 不改动存档')));
+    node('div','inline harbor-trial',...gameButtons('library',signal),node('small','','独立试玩 · 不改动原世界')));
   const {section:budget,refreshBudget} = budgetPanel(signal,list.budget);
   if (openBudget) budget.open = true;
   page.append(content);
   $('app').append(tools,page);
   content.append(header,shelf,editor);
-  // A bookmark opens only the title screen. No resident session, storage or
-  // model is started until its owner makes an explicit choice there.
-  if(location.hash==='#harbor'&&!openBudget){
+  // The harbor has a title screen. An island bookmark only focuses the
+  // launcher, so navigation alone cannot start a resident session.
+  const bookmark = location.hash;
+  if((bookmark==='#harbor'||bookmark==='#isle')&&!openBudget){
     requestAnimationFrame(()=>{
       if(signal.aborted||!header.isConnected)return;
-      const button=header.querySelector('[data-harbor]');
+      const button=header.querySelector(bookmark==='#isle'?'[data-isle]':'[data-harbor]');
       if(button&&!document.querySelector('dialog[open]')){
         history.replaceState(history.state,'',location.pathname+location.search);
-        button.click();
+        if(bookmark==='#isle')button.focus();
+        else button.click();
       }
     });
   }
@@ -1526,7 +1549,7 @@ async function enter(target) {
         const notice = node('div','row paused-banner',node('strong','',w.name+' · 已暂停'),button('返回世界管理',manage,'outline'));
         $('app').replaceChildren(notice,notices,node('main','panel inset stack',node('h1','',w.name),
           node('p','',`只读查看 · 世界时间停在 ${stamp(initial.world.tick)}`),
-          harborButton('paused',signal,world),
+          node('div','inline game-pair',...gameButtons('paused',signal,world)),
           node('p','',list.worlds.length > 1 ? '要让朋友穿越，请先恢复两个世界的运行。' : ''),
           node('p','',initial.people.map(p => p.name).join('、') || '暂无居民'),...initial.world.places.map(p => node('p','paper',p.name))));
         return;
@@ -1686,9 +1709,9 @@ function mount(state, signal, world, otherWorlds) {
     choose(friend.id, false, true);
     navigate('chat');
   }
-  document.querySelector('.contacts .landscape').append(harborButton('home',signal,world,harborChat));
-  $('first').before(harborButton('welcome',signal,world,harborChat));
-  $('connect-places').before(harborButton('world',signal,world,harborChat));
+  document.querySelector('.contacts .landscape').append(node('div','game-pair',...gameButtons('home',signal,world,harborChat)));
+  $('first').before(node('div','game-pair',...gameButtons('welcome',signal,world,harborChat)));
+  $('connect-places').before(...gameButtons('world',signal,world,harborChat));
   for (const b of $('app').querySelectorAll('nav button[data-view]')) b.onclick = () => navigate(b.dataset.view);
   on('world-person', 'change', () => choose($('world-person').value));
   mobileChatQuery.addEventListener('change', () => { if (!signal.aborted && view === 'chat') renderChat(); }, {signal});

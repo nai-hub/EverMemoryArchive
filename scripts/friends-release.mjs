@@ -7,7 +7,7 @@ import {basename,dirname,join,resolve} from 'node:path';
 import {harborAssets,harborEngines} from './harbor-assets.mjs';
 
 const name='ema-friends', receipt='.plugin.json';
-const current='0.6.20', prior0619='0.6.19', prior0618='0.6.18', prior0617='0.6.17', prior0616='0.6.16', prior0615='0.6.15', prior0614='0.6.14', prior0613='0.6.13', prior0612='0.6.12', prior0611='0.6.11', prior0610='0.6.10', prior069='0.6.9', prior068='0.6.8', prior067='0.6.7', prior066='0.6.6', prior066hf='0.6.6-hf', direct='0.6.5', prior064='0.6.4', prior063='0.6.3', prior062='0.6.2', prior062r14='0.6.2-r14', prior061='0.6.1', prior060='0.6.0', prior0518='0.5.18', prior0517='0.5.17', prior0516='0.5.16', prior0515='0.5.15', prior0514='0.5.14', prior0513='0.5.13', prior0512='0.5.12', prior0511='0.5.11', prior0510='0.5.10', prior059='0.5.9', prior058='0.5.8', prior057='0.5.7', prior056='0.5.6', prior055='0.5.5', priorE='0.5.4', priorD='0.5.3', priorAB='0.5.2', models='0.5.1', budgets='0.5.0', cardsRelease='0.4.2', prior='0.4.1', paired='0.4.0', previous='0.3.1', solo='0.2.0';
+const current='0.6.21', prior0619='0.6.19', prior0618='0.6.18', prior0617='0.6.17', prior0616='0.6.16', prior0615='0.6.15', prior0614='0.6.14', prior0613='0.6.13', prior0612='0.6.12', prior0611='0.6.11', prior0610='0.6.10', prior069='0.6.9', prior068='0.6.8', prior067='0.6.7', prior066='0.6.6', prior066hf='0.6.6-hf', direct='0.6.5', prior064='0.6.4', prior063='0.6.3', prior062='0.6.2', prior062r14='0.6.2-r14', prior061='0.6.1', prior060='0.6.0', prior0518='0.5.18', prior0517='0.5.17', prior0516='0.5.16', prior0515='0.5.15', prior0514='0.5.14', prior0513='0.5.13', prior0512='0.5.12', prior0511='0.5.11', prior0510='0.5.10', prior059='0.5.9', prior058='0.5.8', prior057='0.5.7', prior056='0.5.6', prior055='0.5.5', priorE='0.5.4', priorD='0.5.3', priorAB='0.5.2', models='0.5.1', budgets='0.5.0', cardsRelease='0.4.2', prior='0.4.1', paired='0.4.0', previous='0.3.1', solo='0.2.0';
 // F83Wpx (live 0.6.4), Da75lV (0.6.3), f7v7OW (0.6.2), & 1q88B2 (0.6.2-r14) with SDK receipts. Only forward exchange from these builds can be live.
 const prior0619Digest='0d2db3c581106df74b2d69dfd1cb28fe522abb9133a8a54815bcdb7fdddb68ab'; // Bgitns with SDK receipt
 const prior0618Digest='46f6731d58d2fe37b40d2c726466682ba7023af3c55d2c37c48d60e8953dfd33'; // zKZsE6 with SDK receipt
@@ -66,7 +66,7 @@ function check(ok,reason) {if (!ok) throw Error(reason);}
 
 export function parseOptions(args) {
   if (args[0]==='--') args=args.slice(1);
-  check(!args.includes('--passage'),'--passage is disabled for 0.6.20');
+  check(!args.includes('--passage'),'--passage is disabled for 0.6.21');
   check(new Set(args).size===args.length && args.every(arg=>['--apply','--rollback','--host-stopped'].includes(arg)),
     'Usage: pnpm friends:install [--rollback] [--apply] [--host-stopped]');
   return {apply:args.includes('--apply'),rollback:args.includes('--rollback'),stopped:args.includes('--host-stopped')};
@@ -95,7 +95,7 @@ export function readBundle(dist) {
 
 // Never derive read paths from a receipt. Reject extra entries before opening files.
 const caches=['.build','.harness'];
-const cards=['lib-v0620/cards.mjs','lib-v0620/cards.json'];
+const cards=['lib-v0621/cards.mjs','lib-v0621/cards.json'];
 const presets=['seaside','cyber-loft','arcane-courtyard'].map(name=>`presets/${name}.pack.json`);
 const assets=new Set([...harborAssets,'index.ts','package.json','lib/local.mjs','lib/service.mjs','lib/atori.json','lib/seaside.json',
   ...presets.map(path=>`lib/${path}`),
@@ -118,9 +118,9 @@ function inventory(dir,installed=false,live=false) {
       if (live && caches.includes(rel) && entry.isDirectory()) continue;
       if (live && rel==='state.json' && entry.isFile()) continue;
       // Match the shared asset list without rewriting the actual digest paths.
-      const key=rel.replace(/^lib-v(?:04[012]|05[0-9]|051[0-8]|06[0-9]|061[0-9]|0620)(?=\/|$)/,'lib');
+      const key=rel.replace(/^lib-v(?:04[012]|05[0-9]|051[0-8]|06[0-9]|061[0-9]|062[01])(?=\/|$)/,'lib');
       if (key==='lib') {
-        check(installed || rel==='lib-v0620','Incompatible legacy lib in 0.6.20');
+        check(installed || rel==='lib-v0621','Incompatible legacy lib in 0.6.21');
         check(!library,'Mixed library directories');
         library=rel;
       }
@@ -148,16 +148,16 @@ function candidate(sdk,bundle,hot) {
   for (const file of ['package.json','ifaces.json','icon.svg']) read(join(bundle,file));
   const files=inventory(join(bundle,'workbenches',name));
   const pkg=JSON.parse(files['package.json']);
-  check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.30.1' &&
-    [...cards,...harborAssets,...presets.map(path=>`lib-v0620/${path}`),
+  check(pkg.name===name && pkg.version===current && pkg.penguin?.version==='2026.12.31.1' &&
+    [...cards,...harborAssets,...presets.map(path=>`lib-v0621/${path}`),
       ...[...harborEngines,'mod-archive','mod-loader','visual-pack','mod-state','mod-content',
-         'life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai','memory-protection','soul-memory','soul-migration'].map(k=>`lib-v0620/engine/${k}.mjs`),
-      ...['budget','growth','admin','connections','upgrade'].map(k=>`lib-v0620/engine/town-${k}.mjs`),'index.ts','lib-v0620/service.mjs','lib-v0620/local.mjs','lib-v0620/engine/town-maintenance.mjs','lib-v0620/engine/town-archive.mjs',
-      'lib-v0620/engine/town.mjs','lib-v0620/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
+         'life-opportunities','personal-goals','plan-routes','body-dimensions','environment-rules','object-rules','tool-catalog','conversation-tools','cleanup','turn-control','plan-schedule','social-directory','world-management','world-regions','item-catalog','craft-recipes','universe','world-pack','world-design','world-pack-archive','world-pack-ai','memory-protection','soul-memory','soul-migration'].map(k=>`lib-v0621/engine/${k}.mjs`),
+      ...['budget','growth','admin','connections','upgrade'].map(k=>`lib-v0621/engine/town-${k}.mjs`),'index.ts','lib-v0621/service.mjs','lib-v0621/local.mjs','lib-v0621/engine/town-maintenance.mjs','lib-v0621/engine/town-archive.mjs',
+      'lib-v0621/engine/town.mjs','lib-v0621/engine/store.mjs','ui/town.html','ui/town.js','ui/town.css'].every(k=>files[k]?.length),
     'Incompatible workbench package');
-  if (hot) check(files['lib-v0620/engine/hot-update.mjs']?.length &&
-    files['lib-v0620/service.mjs'].includes('await waitForUpdate(') && files['lib-v0620/service.mjs'].includes('confirmUpdate(') &&
-    files['index.ts'].includes('lib-v0620/service.mjs'),'Missing hot update support');
+  if (hot) check(files['lib-v0621/engine/hot-update.mjs']?.length &&
+    files['lib-v0621/service.mjs'].includes('await waitForUpdate(') && files['lib-v0621/service.mjs'].includes('confirmUpdate(') &&
+    files['index.ts'].includes('lib-v0621/service.mjs'),'Missing hot update support');
   const plugin=sdk.readLibraryPackage(bundle);
   const [wb]=plugin.workbenches;
   check(plugin.name===name && plugin.packageName==='@local/ema-friends' && plugin.version===current &&
@@ -240,7 +240,7 @@ export async function holdMemory({sdk,root,projectId,agentId,folder,bundle,backu
 export async function release({sdk,root,projectId,agentId,folder,bundle,withMaintenance,
   apply=false,hot=false,expectedPlan,onlineMemory=false,memoryApproval,repairChange,rollback=false,passage=false,stopped=false,legacyDigest=previousDigest,soloDigest=pinnedSolo}) {
   check(typeof passage==='boolean','Invalid passage option');
-  check(!passage,'--passage is disabled for 0.6.20');
+  check(!passage,'--passage is disabled for 0.6.21');
   const {plugin,id}=candidate(sdk,bundle,hot);
   const base=sdk.workbenchesDir(root,projectId,agentId), parent=dirname(base), target=join(base,name);
   const history=join(parent,'.ema-friends-releases'), archive=join(history,id);
