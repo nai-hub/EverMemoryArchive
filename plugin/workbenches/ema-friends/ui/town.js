@@ -273,7 +273,7 @@ function gameButton(game, slot, signal, world, chat) {
       if (isle) {
         // Never forward a managed world, its headers or private chat into an island.
         const [{openIsle}] = await Promise.all([import('./town-isle.js'), loadIsleStyle()]);
-        if (ready()) await openIsle({signal,returnTo,standalone:false,modelReady:true});
+        if (ready()) await openIsle({signal,returnTo});
       } else {
         const {openHarbor} = await import('./town-harbor.js');
         if (ready()) await openHarbor({signal,returnTo,world:world && {...world,headers:{...worldHeaders.get(signal)}},chat});

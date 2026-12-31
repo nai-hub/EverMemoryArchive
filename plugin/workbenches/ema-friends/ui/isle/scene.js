@@ -1,6 +1,9 @@
 import * as T from 'three';
 import {townActor,actorMaterial} from './actors.js';
-import {printPass} from './print.js';
+import {plateSize,printPass} from './print.js';
+import {grove} from './grove.js';
+import {doll,dollMaterial,cast} from './dolls.js';
+import {travellers} from './travellers.js';
 import {SIZE,newIsland,regionAt,protectedAt,canStand} from '../../../../../src/isle-map.mjs';
 import {groundMesh,colours,surface,level} from './terrain.js';
 import {architecture} from './buildings.js';
@@ -51,9 +54,44 @@ export async function createScene(canvas,signal){
   renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFSoftShadowMap;renderer.shadowMap.autoUpdate=false;
   let chart,build,objects=[],people={},leaves,actorAt,started=0,elapsed=0,clock,look='auto',view,angle=-.235,pitch=.552,
     zoom=10.7,center=vector(15,1,21),target=center.clone(),follow=true,houseOpen=false,width=0,height=0;
-  const porcelain=actorMaterial();
+  const atlas=travellers(),porcelain=actorMaterial(),enamel=dollMaterial();
+  const figures={};let chibi=true;
+  for(const look of Object.keys(cast)){
+    const figure=figures[look]=doll(look,enamel);scene.add(figure.rig);figure.rig.visible=false;
+    figure.rig.scale.setScalar(look==='hero'?.917:.884);
+  }
+  function showCast(){
+    for(const [key,f] of Object.entries(figures)){
+      const visible=!!view?.present&&(key==='hero'||view.isle.people.some(p=>p.look===key));
+      f.rig.visible=chibi&&visible;people[key]?.show(!chibi&&visible);
+    }
+  }
+  const spring=()=>print.style==='spring';
+  let groveLayer,editing=false,density=38,turn=0,rotateDelta=0;
+  const baseAngle=-Math.atan(.25),basePitch=Math.asin(.55);
+  function setStyle(mode){
+    const was=spring();print.setStyle(mode);if(was===spring())return;
+    width=0;rotateDelta=0;
+    if(spring()&&!editing){turn=0;angle=baseAngle;pitch=basePitch;}
+    if(chart)drawMap(chart);
+  }
+  function rotate(rad,elevation=0,step=false){
+    if(!spring()||editing){angle=(angle+rad)%TAU;pitch=clamp(pitch+elevation,.39,1.319);return;}
+    rotateDelta+=step?Math.sign(rad)*.73:rad;
+    if(Math.abs(rotateDelta)<.72)return;
+    turn=(turn+Math.sign(rotateDelta)+4)%4;rotateDelta=0;
+    angle=baseAngle+turn*Math.PI/2;pitch=basePitch;
+  }
+  function edit(value){
+    if(editing===value)return;
+    editing=value;rotateDelta=0;
+    if(!value&&spring()){
+      turn=(Math.round((angle-baseAngle)*2/Math.PI)+4)%4;
+      angle=baseAngle+turn*Math.PI/2;pitch=basePitch;
+    }
+  }
   for(const look of ['hero',...Object.keys(bases)]){
-    const a=people[look]=townActor(look,porcelain);scene.add(a.rig);a.show(false);
+    const a=people[look]=townActor(look,porcelain,atlas.figure(look));scene.add(a.rig);a.show(false);
   }
   const marker=new T.Mesh(new T.RingGeometry(.267,.337,32),new T.MeshBasicMaterial({color:0xfff9cc,side:T.DoubleSide,transparent:true,opacity:.96,depthWrite:false}));
   marker.rotation.x=-Math.PI/2;marker.visible=false;scene.add(marker);
@@ -70,15 +108,17 @@ export async function createScene(canvas,signal){
     renderer.shadowMap.needsUpdate=true;
   }
   function clearMap(){
+    if(groveLayer){scene.remove(...groveLayer.objects);groveLayer.dispose();groveLayer=null;}
     for(const o of objects){scene.remove(o);o.geometry.dispose();}
     if(leaves){scene.remove(leaves.falling);leaves.dispose();}
     objects=[];
   }
   function drawMap(map){
-    clearMap();chart=map;inks.setMap(map);
-    const land=groundMesh(map,inks),forest=landscape(map,inks.opaque);
-    build=architecture(map,inks.opaque);
-    objects=[...land,forest.low,...forest.wood,build.outside,build.shell,build.inside];
+    clearMap();chart=map;inks.spring.value=spring();inks.setMap(map);
+    const land=groundMesh(map,inks),forest=spring()?grove(map,inks):landscape(map,inks.opaque);
+    if(spring()){groveLayer=forest;scene.add(...forest.objects);}
+    build=architecture(map,inks.opaque,spring());
+    objects=[...land,...(groveLayer?[]:[forest.low,...forest.wood]),build.outside,build.shell,build.inside];
     leaves=movingLeaves(forest.petalSources);scene.add(...objects,leaves.falling);
     build.shell.visible=!houseOpen;build.inside.visible=houseOpen;renderer.shadowMap.needsUpdate=true;
   }
@@ -113,15 +153,15 @@ export async function createScene(canvas,signal){
   function clearView(){
     view=chart=actorAt=garden=null;
     clearMap();leaves=null;build=null;
-    for(const a of Object.values(people))a.show(false);
+    showCast();
     for(const m of groundItems){scene.remove(m);m.geometry.dispose();}
     groundItems=[];marker.visible=false;brush.count=0;
     renderer.clear();
   }
   function title(){
-    houseOpen=false;look='auto';view={isle:{people:[]},walk:{x:15,y:22}};
+    editing=false;turn=rotateDelta=0;houseOpen=false;look='auto';view={isle:{people:[]},walk:{x:15,y:22}};
     if(chart!==newIsland())drawMap(newIsland());
-    for(const a of Object.values(people))a.show(false);
+    showCast();
     follow=false;angle=-.41;pitch=.636;zoom=canvas.clientWidth<690?13:15.8;
     center.set(canvas.clientWidth<690?13.8:10.85,1.05,20.6);target.copy(center);light();
   }
@@ -129,17 +169,25 @@ export async function createScene(canvas,signal){
     view=v;if(chart!==v.isle.map){drawMap(v.isle.map);garden=null;}
     const motion=v.walk.motion;
     started=performance.now()-(motion?motion.durationMs-motion.remainingMs:0);
-    for(const a of Object.values(people))a.show(false);
-    for(const r of v.isle.people)people[r.look]?.show(true);
-    people.hero.show(true);light();trinkets();
+    showCast();
+    light();trinkets();
   }
   function framing(){
     const w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;
-    if(width!==w||height!==h){width=w;height=h;renderer.setPixelRatio(Math.min(1.5,devicePixelRatio,Math.sqrt(2300000/(w*h))));renderer.setSize(w,h,false);}
-    const ys=zoom*Math.max(1,.82*h/w),xs=ys*w/h;
+    if(width!==w||height!==h){width=w;height=h;renderer.setPixelRatio(spring()?1:Math.min(1.5,devicePixelRatio,Math.sqrt(2300000/(w*h))));renderer.setSize(w,h,false);}
+    const [sw,sh]=plateSize(w,h,print.style);
+    const ideal=zoom*Math.max(1,.82*h/w);
+    density=spring()?Math.max(2,Math.round(sh/ideal)):sh/ideal;
+    const ys=sh/density,xs=spring()?sw/density:ys*w/h;
     Object.assign(camera,{left:-xs/2,right:xs/2,top:ys/2,bottom:-ys/2});camera.updateProjectionMatrix();
     camera.position.set(Math.sin(angle)*Math.cos(pitch),Math.sin(pitch),Math.cos(angle)*Math.cos(pitch)).multiplyScalar(80).add(center);
     camera.lookAt(center);camera.updateMatrixWorld();
+    if(spring()){
+      const origin=vector(0,0,0).applyMatrix4(camera.matrixWorldInverse);
+      camera.translateX(origin.x-Math.round(origin.x*density)/density);
+      camera.translateY(origin.y-Math.round(origin.y*density)/density);
+      camera.updateMatrixWorld();
+    }
   }
   function frame(dt){
     if(!view||signal.aborted)return;
@@ -150,7 +198,10 @@ export async function createScene(canvas,signal){
     if(houseOpen!==room){
       houseOpen=room;build.shell.visible=!room;build.inside.visible=room;renderer.shadowMap.needsUpdate=true;
     }
-    if(follow)target.set(walk.x,ground+.73,walk.y-(room?.18:1.13));
+    if(follow){
+      const offset=room?.18:spring()?1.6:1.13;
+      target.set(walk.x-(spring()?Math.sin(turn*Math.PI/2)*offset:0),ground+(spring()&&!room?1.18:.73),walk.y-offset*(spring()?Math.cos(turn*Math.PI/2):1));
+    }
     center.lerp(target,1-Math.exp(-dt*8.4));framing();
     const heading=m?Math.atan2(walk.dx,walk.dy):null;
     const u=Math.floor(walk.x),v=Math.floor(walk.y),a=walk.x-u,b=walk.y-v;
@@ -159,11 +210,14 @@ export async function createScene(canvas,signal){
     // Keep both silhouettes visible during a pass or a simultaneous arrival.
     const close=view.isle.people.find(f=>range(f,walk)<.71);
     const sidestep=close ? .51*(1-range(close,walk)/.71):0;
-    people.hero.update(walk.x+sidestep*Math.cos(angle),Math.max(h,ground)+(room?.08:0),walk.y-sidestep*Math.sin(angle),heading,elapsed,dt,m?(m.run?2:1):0);
+    const plate=spring()&&!editing&&zoom<24?{angle,clock,density}:null;
+    groveLayer?.update({camera,time:elapsed,clock,player:view.present?walk:null,people:view.isle.people,pixelsPerUnit:density});
+    const actors=chibi?figures:people;
+    actors.hero.update(walk.x+sidestep*Math.cos(angle),Math.max(h,ground)+(room?.08:0),walk.y-sidestep*Math.sin(angle),heading,elapsed,dt,m?(m.run?2:1):0,false,plate);
     for(const r of view.isle.people){
       const n=bases[r.look];if(n===undefined)continue;
       const face=range(r,walk)<2.6?Math.atan2(walk.x-r.x,walk.y-r.y)*.22:null;
-      people[r.look].update(r.x,surface(chart,r.x,r.y),r.y,face,elapsed+n*2.16,dt,0,r.activity==='休息'||r.activity==='睡眠');
+      actors[r.look].update(r.x,surface(chart,r.x,r.y),r.y,face,elapsed+n*2.16,dt,0,r.activity==='休息'||r.activity==='睡眠',plate);
     }
     marker.visible=!!m;
     if(m){const to=m.path.at(-1);marker.position.set(to.x,surface(chart,to.x,to.y)+.076,to.y);marker.scale.setScalar(1+Math.sin(elapsed*6)*.11);}
@@ -198,8 +252,9 @@ export async function createScene(canvas,signal){
     brush.instanceMatrix.needsUpdate=true;if(brush.instanceColor)brush.instanceColor.needsUpdate=true;
   }
   function dispose(){
-    clearMap();print.dispose();inks.dispose();porcelain.dispose();sun.shadow.dispose();
+    clearMap();print.dispose();inks.dispose();porcelain.dispose();atlas.dispose();sun.shadow.dispose();
     for(const a of Object.values(people))a.dispose();
+    for(const f of Object.values(figures))f.dispose();enamel.dispose();
     for(const o of groundItems)o.geometry.dispose();
     for(const m of [marker,brush]){m.geometry.dispose();m.material.dispose();}brush.dispose();renderer.dispose();
   }
@@ -207,10 +262,10 @@ export async function createScene(canvas,signal){
     focus(x,y){follow=false;target.set(x,surface(chart,x,y),y);},
     track(){follow=true;},
     scale(ratio){zoom=clamp(zoom*ratio,6.4,50);},
-    rotate(rad,elevation=0){angle=(angle+rad)%TAU;pitch=clamp(pitch+elevation,.39,1.319);},
-    reset(){follow=true;zoom=10.7;angle=-.235;pitch=.552;},
+    rotate,edit,endTurn(){rotateDelta=0;},
+    reset(){follow=true;turn=rotateDelta=0;zoom=spring()?10.25:10.7;angle=spring()?baseAngle:-.235;pitch=spring()?basePitch:.552;},
     overview(){follow=false;target.set(19.5,.8,19.5);zoom=clamp(36/Math.min(1.15,Math.max(.82,width/height)),30,46);angle=0;pitch=1.04;},
-    setStyle:print.setStyle,tint(mode){look=mode;light();},
-    get info(){return {angle,pitch,zoom,center:[center.x,center.z],follow,clock,houseOpen,...counts,style:print.style};},
+    setStyle,figures(on){chibi=on;showCast();},tint(mode){look=mode;light();},
+    get info(){return {angle,pitch,zoom,center:[center.x,center.z],follow,clock,houseOpen,outfits:chibi?Object.fromEntries(Object.entries(figures).filter(([,f])=>f.rig.visible).map(([k,f])=>[k,f.source??k])):null,...counts,style:print.style,density,editing,chibi,pose:view?.present&&!chibi?people.hero.pose:null};},
     get actor(){return actorAt;}};
 }

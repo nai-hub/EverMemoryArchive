@@ -14,7 +14,7 @@ export function actorMaterial(){
       #include <opaque_fragment>`);
   };return ink;
 }
-export function townActor(who,material){
+export function townActor(who,material,sprite){
   const groups={},parts={},rig=new T.Group(),model=new T.Group(),height=proportions[who];
   character(who,(part,pivot,a,b,c,color)=>{
     const {paint}=groups[part]??={pivot,paint:new Paint()};paint.tri(a,b,c,color);
@@ -27,15 +27,17 @@ export function townActor(who,material){
   }
   parts.head.add(parts.eye);parts.eye.position.sub(parts.head.position);
   const eyeDepth=parts.eye.position.z;
-  model.scale.setScalar(height);rig.add(model);
+  model.scale.setScalar(height);rig.add(model,sprite.mesh);
   const shadow=new T.Mesh(new T.CircleGeometry(1,22),new T.MeshBasicMaterial({color:0x522f43,transparent:true,opacity:.26,depthWrite:false}));
   shadow.geometry.rotateX(-Math.PI/2);shadow.position.set(.051,.018,-.061);shadow.scale.set(.405,1,.281);rig.add(shadow);
   const feet=new T.Mesh(shadow.geometry,shadow.material);feet.position.set(0,.021,0);feet.scale.set(.229,1,.134);rig.add(feet);
   let yaw=who==='hero'?-.46:who==='sage'?.26:-.21;
   model.rotation.y=yaw;
-  function update(x,y,z,heading,t,dt,pace=0,rest=false){
+  function update(x,y,z,heading,t,dt,pace=0,rest=false,plate){
     rig.position.set(x,y,z);
+    sprite.mesh.visible=!!plate;model.visible=!plate;
     if(heading!=null)yaw=heading;
+    if(plate){sprite.update(heading,t,pace,rest,plate);return;}
     const arc=yaw-model.rotation.y;
     model.rotation.y+=Math.atan2(Math.sin(arc),Math.cos(arc))*(1-Math.exp(-dt*18));
     const cycle=t*(pace===2?15:10.5),stride=pace?Math.sin(cycle):0,sway=Math.sin(2.38*t);
@@ -50,6 +52,6 @@ export function townActor(who,material){
     const scale=rest?.07:Math.max(.073,Math.min(1,Math.abs(t%4.28-3.7)*13));
     parts.eye.scale.y=scale;parts.eye.position.z=eyeDepth+(1-scale)*.006;
   }
-  function dispose(){for(const o of Object.values(parts))o.geometry.dispose();shadow.geometry.dispose();shadow.material.dispose();}
-  return {rig,update,show(on){rig.visible=on;},dispose};
+  function dispose(){sprite.dispose();for(const o of Object.values(parts))o.geometry.dispose();shadow.geometry.dispose();shadow.material.dispose();}
+  return {rig,update,get pose(){return sprite.mesh.visible?sprite.pose:null;},show(on){rig.visible=on;},dispose};
 }

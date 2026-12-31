@@ -31,13 +31,10 @@ export function showPanel({current,page,selection,view:v,mode,life,scene,cover,m
     if(act.kind==='install')return panel('install',act.ref);
     void host.act(act.ref);
   }
-  if(page==='save'){
-    line('输入本机签发的一次码，继续独立岛屿。临时试玩不会写入这个档案。');
-    field('本机一次码','入住',code=>start(code),true);
-    hint('一次码 120 秒内有效。新码会撤销本项目此前的海港与潮见岛许可，请勿分享。');
-    body.append(el('code','','pnpm play:isle -- --save'));
-    hint('选择 Penguin 模型进入单独的 AI 档后，还要在岛上确认本次费用。');
-    body.append(el('code','','pnpm play:isle -- --model 模型ID'));
+  if(page==='save'&&standalone&&modelReady){
+    line('这是单独启动的 AI 存档，使用启动窗口中的一次码入住。');
+    field('本机一次码','入住',code=>start({code}),true);
+    hint('有效期两分钟。独立 AI 档与离线档分开保存。');
   }else if(page==='map'){
     const grid=el('div','ti-places');body.append(grid);
     for(const [id,[name,desc,icon]] of Object.entries(sites)){
@@ -103,9 +100,7 @@ export function showPanel({current,page,selection,view:v,mode,life,scene,cover,m
   }else if(page==='ai'){
     if(!life.available){
       line(mode==='memory'?'你正在临时试玩。':'你正在使用本机离线存档。');
-      hint('要让居民自主生活，请用指定 Penguin 模型的一次码进入独立 AI 存档。模型按自己的观察选择说话、行动、休息或保持安静。');
-      if(standalone&&!modelReady)body.append(el('code','','pnpm harbor:access -- --list'));
-      body.append(el('code','','pnpm play:isle -- --model 模型ID'));
+      hint('这座独立小岛可以造景、手作和记录相遇，居民不会自动回复。工坊小镇的居民沿用 EMA 原有设置和预算。');
       entry('知道了',hide,'ti-primary');
     }else if(life.active){
       line('自主生活中　'+life.modelId);line('剩余 '+Math.ceil(life.remainingMs/1000)+' 秒，已请求 '+life.attempts+' / '+life.limit+' 次。');
@@ -127,7 +122,7 @@ export function showPanel({current,page,selection,view:v,mode,life,scene,cover,m
     line('WASD 移动　Shift 跑步　E 互动　空格停下　Q / R 转向　H 跟随　F 全屏　C 取景');
     line('M 地图　B 背包　T 造景　Z / Y 撤销或重做　Esc 返回');
     hint('造景时按住划过地面，松开提交。桥建在水上，清除可拆桥。按住 Shift 拖动平移。房屋、落点与已有物品受到保护。');
-    hint('临时试玩关闭后清空，存档需凭一次码进入。一次在场最长 30 分钟。');
+    hint('本机存档自动保存进度，临时试玩关闭后清空。');
   }else if(page==='layout'){
     line('只交换地形和景物。朋友、物品、记忆、入住与模型授权都留在原档。');
     entry('导出布局',layoutFile,'ti-primary');
@@ -137,8 +132,9 @@ export function showPanel({current,page,selection,view:v,mode,life,scene,cover,m
   }else if(page==='import'){
     line('把当前庭院换成这份布局？本次替换可以撤销。');entry('确认导入',()=>edit('import',selection),'ti-primary');entry('取消',hide);
   }else if(page==='camera'){
-    line('画面颗粒');
-    for(const [key,label] of [['paper','水彩像素'],['pixel','粗颗粒'],['fine','细线稿']])entry((scene.info.style===key?'✓　':'')+label,()=>{scene.setStyle(key);hide();});
+    line('画面风格');hint('春日绘卷中可四向转动。开启造景后，拖动右键自由调整视角。');
+    for(const [key,label] of [['spring','春日绘卷'],['paper','水彩像素'],['pixel','粗颗粒'],['fine','细线稿']])entry((scene.info.style===key?'✓　':'')+label,()=>{scene.setStyle(key);hide();});
+    entry(scene.info.chibi?'对照原版人物':'换回 Q 版人物',()=>{scene.figures(!scene.info.chibi);hide();});
     line('取景光线');hint('仅改变镜头效果，岛上的时间与角色感知不受影响。');
     for(const [key,label] of [['auto','跟随时间'],['day','春晴'],['amber','日落'],['moon','月夜']])entry(label,()=>{scene.tint(key);hide();});
     entry('隐藏界面取景',()=>photo(true),'ti-primary');entry('重置镜头',()=>{focus();hide();});

@@ -51,7 +51,7 @@ export function controls(canvas,scene,signal,game){
     else if(drag.far){if(drag.mode==='orbit')scene.rotate(-dx*.008,dy*.004);else scene.adjust(dx,dy);}
   });
   bind(canvas,'pointerup',e=>{
-    touches.delete(e.pointerId);if(touches.size<2)pinch=null;
+    scene.endTurn();touches.delete(e.pointerId);if(touches.size<2)pinch=null;
     const d=drag;drag=null;if(!d||!game.ready())return;
     if(d.mode==='paint'){
       const points=[...stroke.values()];stroke.clear();scene.preview([]);
@@ -78,7 +78,7 @@ export function controls(canvas,scene,signal,game){
       e.preventDefault();keys.add(key);if(!e.repeat)move();return;
     }
     if(e.repeat)return;
-    if(key==='q'||key==='r')scene.rotate((key==='q'?-1:1)*Math.PI/6);
+    if(key==='q'||key==='r')scene.rotate((key==='q'?-1:1)*Math.PI/6,0,true);
     else if(key==='-'||key==='=')scene.scale(key==='-'?1.22:.82);
     else if(key===' '&&e.target.tagName==='BUTTON')return;
     else if(!game.shortcut(key))return;

@@ -1,3 +1,4 @@
+import {gallery} from './gallery.js';
 import {createScene} from './scene.js';
 import {visit} from './visit.js';
 import {controls} from './controls.js';
@@ -8,7 +9,7 @@ const distance=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
 const coords=({x,y})=>({x,y});
 const mapKey='ema.isle.layout.1';
 let mounted;
-export async function openIsle({signal,returnTo,standalone=false,modelReady=true}){
+export async function openIsle({signal,returnTo,standalone=false,modelReady=false}){
   if(signal.aborted||mounted)return;
   const ctrl=new AbortController(),local=ctrl.signal;
   const root=mounted=el('dialog','ti');root.id='isle';root.setAttribute('aria-label','潮见岛 · 异世界朋友收集');
@@ -16,11 +17,11 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
   const ui=el('div','ti-ui'),labels=el('div','ti-labels'),toast=el('div','ti-toast'),cover=el('div','ti-screen');
   const note=el('div','ti-loading','正在铺开潮见岛…');toast.role='status';toast.hidden=true;cover.hidden=true;
   root.append(canvas,labels,ui,cover,note,toast);document.body.append(root);root.showModal();
-  let scene,input,host,view,life,mode,tool,page,selection,goal,notice,frame,previous=0,fullscreen=false,starting=false,menuKey='',lastHeard='',shot=false;
+  let studio,scene,input,host,view,life,mode,tool,page,selection,goal,notice,frame,previous=0,fullscreen=false,starting=false,menuKey='',lastHeard='',shot=false;
   const markers=new Map();
   function cleanup(){
     if(local.aborted)return;
-    ctrl.abort();cancelAnimationFrame(frame);clearTimeout(notice);scene?.dispose();
+    ctrl.abort();studio?.dispose();cancelAnimationFrame(frame);clearTimeout(notice);scene?.dispose();
     if(fullscreen&&document.fullscreenElement===document.documentElement)void document.exitFullscreen().catch(()=>{});
     if(window.render_game_to_text===serialize){delete window.render_game_to_text;delete window.advanceTime;}
     root.close();root.remove();mounted=null;
@@ -89,17 +90,25 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
     if(page==='talk'||page==='ai'||page==='life'||page==='bag'||page==='friends')refreshPanel();
   }
   host=visit(local,{update,warning:message,fault});
-  async function start(code){
+  async function start(options={}){
     if(starting||view)return;starting=true;hide();note.hidden=false;note.textContent='正在办理入住…';
-    try{await host.start(code);}finally{starting=false;note.hidden=true;}
+    try{await host.start(options);}finally{starting=false;note.hidden=true;}
+  }
+  function closeGallery(){
+    studio?.dispose();studio=null;ui.hidden=canvas.hidden=false;title();
+  }
+  function openGallery(){
+    studio=gallery(root,local,closeGallery);ui.hidden=canvas.hidden=true;
   }
   function title(){
     scene.title();note.hidden=true;root.dataset.screen='title';
     const mast=el('section','ti-mast'),wordmark=el('div','ti-brand','EMA　异世界朋友收集');
     wordmark.prepend(glyph('flower'));
     const name=el('h1','','潮见岛');name.append(el('span','','春日篇'));
-    const begin=button('登岛试玩',()=>start(),'ti-primary ti-begin');begin.id='isle-start';begin.append(glyph('arrow'));
-    mast.append(wordmark,name,el('p','ti-sub','しおみじま　・　海风与朋友的日常'),begin,button('本机存档',()=>panel('save'),'ti-secondary'));
+    const begin=button('本机存档',()=>standalone&&modelReady?panel('save'):start({local:true}),'ti-primary ti-begin');
+    begin.id='isle-local';begin.append(glyph('arrow'));
+    const trial=button('登岛试玩',()=>start(),'ti-secondary');trial.id='isle-start';
+    mast.append(wordmark,name,el('p','ti-sub','しおみじま　・　海风与朋友的日常'),begin,trial,button('春日衣装',openGallery,'ti-secondary'));
     ui.replaceChildren(mast);
     if(!standalone)ui.append(round('close','返回工坊',exit,'ti-return'));
     begin.focus({preventScroll:true});
@@ -138,7 +147,7 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
     void host.act(view.walk.ref,{walk:{...coords(p),run}}).then(ok=>{if(!ok)goal=null;});
   }
   function go(place,after='life'){
-    hide();tool=null;hud();
+    hide();tool=null;scene.edit(false);hud();
     if(scene.info.zoom>18)scene.reset();
     walk(LANDINGS[place],true,after?{page:after}:null);
   }
@@ -150,7 +159,11 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
     if(scene.info.zoom>18)scene.reset();
     walk(friend.approach,true,{page:'talk',selection:look});
   }
-  function stop(){goal=null;if(view?.walk.stop)void host.act(view.walk.stop);}
+  function stop(){
+    goal=null;if(!view?.walk.stop||host.busy)return;
+    if(view.walk.motion?.remainingMs<330)return;
+    void host.act(view.walk.stop);
+  }
   function interact(){
     if(!view||tool||page)return;
     if(view.transit)return stop();
@@ -187,7 +200,7 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
   }
   function brush(toolName){
     if(view.transit)return message('停下后再造景。');
-    hide();input.reset();tool=toolName;hud();
+    hide();input.reset();tool=toolName;scene.edit(!!tool);hud();
   }
   async function edit(kind,value){
     if(!view.isle.edit||host.busy||view.transit)return;
@@ -230,8 +243,8 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
     on.classList.toggle('on',life.active);on.prepend(glyph('star'));
     right.append(on,round('map','岛屿地图',()=>panel('map')),round('menu','旅行菜单',()=>panel('menu')));
     const cam=el('div','ti-camera');
-    cam.append(round('rotate','左转镜头',()=>scene.rotate(-Math.PI/6),'ti-mirror'),round('follow','回到身边',focus),
-      round('rotate','右转镜头',()=>scene.rotate(Math.PI/6)),round('minus','拉远',()=>scene.scale(1.23)),round('plus','拉近',()=>scene.scale(.813)));
+    cam.append(round('rotate','左转镜头',()=>scene.rotate(-Math.PI/6,0,true),'ti-mirror'),round('follow','回到身边',focus),
+      round('rotate','右转镜头',()=>scene.rotate(Math.PI/6,0,true)),round('minus','拉远',()=>scene.scale(1.23)),round('plus','拉近',()=>scene.scale(.813)));
     const bottom=el('div','ti-bottom');
     right.role=bottom.role='navigation';right.ariaLabel='小岛';bottom.ariaLabel=tool?'庭院布置':'日常';
     ui.replaceChildren(here,right,cam,bottom);
@@ -280,6 +293,7 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
     input.reset();page=next;selection=who;cover.hidden=false;ui.inert=canvas.inert=labels.inert=true;refreshPanel(true);
   }
   function escape(){
+    if(studio)return closeGallery();
     if(shot)return photo(false);
     if(page==='fault')return;
     if(page)return hide();
@@ -298,6 +312,7 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
   input=controls(canvas,scene,local,{ready:()=>!!view&&!page,moving:()=>!!view?.transit||host.busy||shot,position:()=>view.walk,
     map:()=>view.isle.map,tool:()=>tool,walk,paint:points=>void edit(tool,points),click,shortcut});
   function serialize(){
+    if(studio)return JSON.stringify({state:'gallery',...studio.state});
     if(page==='fault')return JSON.stringify({state:'fault'});
     return JSON.stringify({state:page??root.dataset.screen,mode,tool,photo:shot,coordinateSystem:'x east, y south, integer cell centers',
       area:view?.area,time:view?.sky?.time,player:view&&coords(view.walk),walking:!!view?.transit,
@@ -313,7 +328,7 @@ export async function openIsle({signal,returnTo,standalone=false,modelReady=true
   function animate(now){
     if(local.aborted)return;
     frame=requestAnimationFrame(animate);if(document.hidden||now-previous<15)return;
-    if(page==='fault')return;
+    if(page==='fault'||studio)return;
     input.move();scene.frame(Math.min(.16,(now-previous)/1000));previous=now;placeLabels();
   }
   title();frame=requestAnimationFrame(animate);

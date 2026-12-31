@@ -1,4 +1,5 @@
 import * as T from 'three';
+import {meadow,channel} from './spring.js';
 import { SIZE,tileAt } from '../../../../../src/isle-map.mjs';
 import { Paint,random,TAU } from './forms.js';
 export const level=h=>.2+h*.44;
@@ -68,20 +69,21 @@ const seaShader=`
 `;
 export function colours(){
   const silhouettes={value:Array.from({length:4},()=>new T.Vector3(0,0,1))};
-  const granulation=paper(), time={value:0}, chart={value:null};
+  const spring={value:false},granulation=paper(), time={value:0}, chart={value:null};
   const opaque=new T.MeshLambertMaterial({vertexColors:true,side:T.DoubleSide});
   const ground=new T.MeshLambertMaterial({vertexColors:true,side:T.DoubleSide});
   const sea=new T.MeshLambertMaterial();
   function insert(material,body,key){
     material.customProgramCacheKey=()=>key;
     material.onBeforeCompile=s=>{
-      Object.assign(s.uniforms,{granulation:{value:granulation},time,chart,silhouettes});
+      Object.assign(s.uniforms,{granulation:{value:granulation},time,chart,silhouettes,spring});
       s.vertexShader='varying vec3 islandPos;\n'+s.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\n islandPos=position;');
-      s.fragmentShader='uniform vec3 silhouettes[4]; varying vec3 islandPos; uniform sampler2D granulation,chart; uniform float time;\n'+s.fragmentShader
+      s.fragmentShader='uniform bool spring; uniform vec3 silhouettes[4]; varying vec3 islandPos; uniform sampler2D granulation,chart; uniform float time;\n'+s.fragmentShader
         .replace('#include <color_fragment>','#include <color_fragment>\n'+body);
     };
   }
-  insert(ground,groundShader,'grass');insert(sea,seaShader,'sea');
+  insert(ground,`if(spring){${meadow}}else{${groundShader}}`,'grass');
+  insert(sea,`if(spring){${channel}}else{${seaShader}}`,'sea');
   insert(opaque,`
     // Clip only fragments nearer than a visible traveller, never the floor
     // below them. The halftone rim is expressed in the same print pixels.
@@ -94,7 +96,11 @@ export function colours(){
       }
     }
     vec4 n=texture2D(granulation, (islandPos.xy+islandPos.z*vec2(.4,.97))*.21);
-    diffuseColor.rgb *= .894 + n.b*.102 + n.a*.08 + n.g*.045;`,'ink');
+    if(spring){
+      vec2 grain=floor(vec2(islandPos.x+islandPos.z,islandPos.y)*vec2(30.,44.));
+      float line=texture2D(granulation,grain*vec2(.0013,.009)).a;
+      diffuseColor.rgb *= .95+.088*step(.6,line)-.116*step(line,.26);
+    }else diffuseColor.rgb *= .894 + n.b*.102 + n.a*.08 + n.g*.045;`,'ink');
   function cutaway(player,ground,people,camera,map,height,playing){
     const points=silhouettes.value;
     for(let i=0;i<points.length;i++){
@@ -103,7 +109,7 @@ export function colours(){
       points[i].set(p.x,(i?height(map,p.x,p.y):ground)+.94,p.y).applyMatrix4(camera.matrixWorldInverse);
     }
   }
-  return {opaque,ground,sea,time,cutaway,setMap(map){chart.value?.dispose();chart.value=field(map);},
+  return {opaque,ground,sea,time,spring,cutaway,setMap(map){chart.value?.dispose();chart.value=field(map);},
     dispose(){for(const item of [granulation,chart.value,opaque,ground,sea])item?.dispose();}};
 }
 const corners=[[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]];
@@ -139,7 +145,49 @@ export function groundMesh(map,inks){
       if(next<h)rim(b,c,next<0?-.2:level(next)-.018);
     }
   }
+  if(inks.spring.value)shoreline(map,cliff);
   const ocean=new T.PlaneGeometry(256,256);ocean.rotateX(-Math.PI/2);ocean.translate(20,0,20);
   const water=new T.Mesh(ocean,inks.sea);water.receiveShadow=true;
   return [tops.mesh(inks.ground,false),cliff.mesh(inks.opaque),water];
+}
+
+function shoreline(map,p){
+  const granite=['#938084','#b67a66','#d99067','#ac6c5b','#b88c76','#a67b6b'];
+  for(let z=1;z<SIZE-1;z++)for(let x=1;x<SIZE-1;x++){
+    const {kind,h}=tileAt(map,x,z);
+    if(['water','bridge','deck','building','floor'].includes(kind))continue;
+    const y=level(h),r=random(9113*(x+SIZE*z)+119);
+    if(kind==='path'||kind==='sand'){
+      for(let j=0;j<12;j++){
+        const a=x+.95*(r()-.5),b=z+.94*(r()-.5),w=.017+.06*r();
+        p.quad([a-w,y+.007,b],[a-w*.4,y+.007,b+w*.65],[a+w,y+.007,b+w*.4],[a+w*.8,y+.007,b-w*.39],j%3?'#ffe5a4':'#d59f71');
+      }
+    }
+    if(kind==='path'&&r()<.38){
+      for(let j=0;j<3;j++){
+        const a=x+(j-1)*.25,b=z+.48*(r()-.5),w=.094+r()*.116;
+        p.lump(a,y+.009,b,w,.017,w*.644,'#cf9564',r(),0);
+        p.lump(a-.008,y+.016,b-.042,w*.97,.019,w*.636,'#efd09c',r(),0);
+      }
+    }
+    for(const [u,v] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const other=tileAt(map,x+u,z+v);
+      if(other.kind!=='water'&&other.kind!=='bridge')continue;
+      if(h===0)continue;
+      const pt=(along,out,at)=>[x+u*out+v*along,at,z+v*out-u*along];
+      for(let j=0;j<4;j++){
+        const a=(j-1.5)*.235,w=r()*.055+.064;
+        const [px,py,pz]=pt(a,.504,.028);
+        p.lump(px,py,pz,w*1.37,w*1.12,w*1.33,granite[Math.floor(r()*6)],r(),0);
+        const height=.146+r()*.22;
+        p.quad(pt(a-.062,.514,height),pt(a-.121,.517,height+.025),pt(a+.061,.519,height+.025),pt(a+.13,.517,height),'#c48364');
+        const l=.11+r()*.15,shade=j%2?'#4d9458':'#70a343';
+        p.tri(pt(a-.101,.517,y-.01),pt(a,.537,y-l),pt(a+.09,.517,y-.025),shade);
+        if(r()<.37){
+          const q=pt(a,.45,y+.01);
+          for(let k=0;k<3;k++)p.tri(q,pt(a-.04,.453,y),pt(a+(k-1)*.135,.461,y+.175+r()*.123),k===1?'#428965':'#91be40');
+        }
+      }
+    }
+  }
 }

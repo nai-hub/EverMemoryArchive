@@ -103,9 +103,9 @@ export function visit(signal,{update,warning,fault}){
     else if(!result.view.walk?.motion)trip=null;
     accept(result,'act');return result.receipt.status!=='blocked';
   }
-  async function start(code){
+  async function start(options){
     return guarded(async()=>{
-      const r=await request('start',code?{isle:true,code}:{isle:true});
+      const r=await request('start',{isle:true,...options});
       if(signal.aborted||closing){drop(r.session);return false;}
       session=r.session;
       if(r.view.present){accept(r,'start');return true;}

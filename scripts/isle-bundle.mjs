@@ -9,7 +9,21 @@ const ui = join(root, 'plugin/workbenches/ema-friends/ui/isle');
 const three = realpathSync(join(root, 'node_modules/three'));
 
 export async function isleBundle({ development = false } = {}) {
+  const local=process.env.EMA_ISLE_ART==='local';
+  const wardrobe={};
+  if(local){
+    const path=join(root,'dist/isle-spring/cast.local.json');
+    const stat=lstatSync(path);
+    if(!stat.isFile()||stat.nlink!==1||realpathSync(path)!==path)throw Error('Invalid local outfit file');
+    const pack=JSON.parse(readFileSync(path,'utf8'));
+    const roles={sage:'dafeiyu-fit',star:'claude-chibi',tide:'chatgpt-chibi',guest:'gemini-chibi'};
+    for(const [role,source] of Object.entries(roles)){
+      if(pack[role]?.source!==source)throw Error('Rebuild the local outfits with scripts/isle-outfits.py');
+      wardrobe[role]=pack[role];
+    }
+  }
   const result = await build({
+    define:{__ISLE_WARDROBE__:JSON.stringify(wardrobe)},
     absWorkingDir:root, entryPoints:[join(ui, 'main.js')], bundle:true,
     target:'es2022', platform:'browser', format:'esm', minify:!development,
     legalComments:'inline', metafile:true, write:false,
@@ -29,6 +43,7 @@ export async function isleBundle({ development = false } = {}) {
     throw Error('Expected a self-contained island module exporting openIsle');
   }
   const {name, version} = JSON.parse(readFileSync(join(three, 'package.json')));
-  const license = Buffer.from(`${name}@${version}\n${readFileSync(join(three, 'LICENSE'), 'utf8')}`);
+  const credits=readFileSync(join(root,'examples/isle/CREDITS.md'),'utf8');
+  const license = Buffer.from(`${name}@${version}\n${readFileSync(join(three, 'LICENSE'), 'utf8')}\n${credits}`);
   return {bundle:Buffer.from(result.outputFiles[0].contents), license};
 }
