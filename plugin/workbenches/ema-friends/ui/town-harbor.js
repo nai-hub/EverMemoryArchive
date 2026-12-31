@@ -51,7 +51,7 @@ const keyOf=e=>e.key.length===1?e.key.toLowerCase():e.key;
 const failures={
   INVALID_CODE:'一次码无效或已经过期，请在本机重新签发。',
   MODEL_UNAVAILABLE:'这次选择的模型不可用。请核对本机项目，再签发新的许可。',
-  BUSY:'海港正忙，请先关闭占用同一存档的窗口。使用本机档时请重新签发一次码。',
+  BUSY:'海港正忙，请先关闭占用同一存档的窗口。',
   NEEDS_ATTENTION:'海港暂时无法继续，已停止本次操作。',
   STALE_VIEW:'眼前的东西变了，请重新选择。',
   EXPIRED:'这次停留已结束。',FORBIDDEN:'这次进入许可已失效。',
@@ -308,7 +308,7 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
     const options=node('div','sea-start');
     const begin=action(session?'回到海港':'入住试玩',()=>void join(),'sea-primary');
     begin.prepend(glyph('sail'));options.append(begin);
-    if(!session)options.append(action('本机存档',()=>page('pair')));
+    if(!session)options.append(action('本机存档',()=>standalone&&modelReady?page('pair'):void join({local:true})));
     if(world){
       const watch=action('看望朋友',observe);
       watch.prepend(glyph('map'));options.append(watch);
@@ -442,14 +442,14 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
     ++gen;clear();mode='watch';loading('沿着海风，去看朋友…');
     await sync();
   }
-  async function join(code){
+  async function join(options){
     if(busy)return;
     const epoch=++gen;
     clear();busy=true;mode='play';area=null;loading('把行李带到码头…');
     try{
-      if(!session&&!code&&!textMode())pier?.prepareTrial();
+      if(!session&&!options&&!textMode())pier?.prepareTrial();
       if(session&&receiptPending){busy=false;return sync();}
-      const t0=now(),start=await request(session?'state':'start',session?undefined:code?{code}:{});
+      const t0=now(),start=await request(session?'state':'start',session?undefined:options??{});
       if(epoch!==gen||local.aborted){
         if(start.session)void dismiss(start.session);
         return;
@@ -876,15 +876,9 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
       }
       for(const f of v.floor)link('拾取'+f.name,()=>void act(f.ref),'',tile(f.name));
     }
-    if(p==='pair'){
-      line('在这台电脑上继续你的旅程。','sea-intro');
-      if(standalone&&modelReady){
-        hint('填入启动游戏时终端显示的 24 位一次码。AI 档与离线档分开保存。进入后在朋友手册里确认本轮费用，才会启用模型。');
-      }else{
-        hint(standalone?'填入启动游戏时终端显示的 24 位一次码。也可以在 EMA 项目另开终端，运行下方命令取得离线码。':
-          '在 EMA 项目目录运行以下命令，把得到的 24 位一次码填在这里。离线档和 AI 档分开保存。');
-        body.append(node('code','sea-command','pnpm harbor:access'));
-      }
+    if(p==='pair'&&standalone&&modelReady){
+      line('独立 AI 存档','sea-intro');
+      hint('填入启动窗口显示的一次码。独立 AI 档与离线档分开保存。');
       const form=node('form','sea-talk'),code=node('input');
       code.type='password';code.placeholder='本机一次码';
       code.setAttribute('aria-label','本机一次码');code.autocomplete='off';code.spellcheck=false;
@@ -895,20 +889,10 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
         e.preventDefault();
         if(busy||session||!code.validity.valid)return;
         const value=code.value;code.value='';
-        void join(value);
+        void join({code:value});
       });
       form.append(code,submit);body.append(form);
       hint('一次码两分钟内有效。新码会撤销旧许可。本次绑定最多一小时，重新签发可继续同一存档。');
-      const detail=node('details','sea-more-info');
-      detail.append(node('summary','','使用 Penguin 模型'),
-        node('p','',standalone?
-          (modelReady?'如需换码，可在另一个终端查询可用模型并重新签发。':'请在 EMA 项目目录另开终端，先列出模型，再以所选模型启动游戏。请打开新终端显示的地址。'):
-          '在运行插件的本机列出项目可用模型，再用选中的模型 ID 签发一次码。离线预览不接入模型。'),
-        node('code','sea-command','pnpm harbor:access -- --list'),
-        node('code','sea-command',standalone&&!modelReady?'pnpm play:harbor -- --model 模型ID':'pnpm harbor:access -- --model 模型ID'),
-        node('p','','入场后在朋友手册确认本轮费用，才会启用。要撤销本项目的许可，可以运行'),
-        node('code','sea-command','pnpm harbor:access -- --revoke'));
-      body.append(detail);
     }
     if(p==='discard'){
       const chatRef=!live&&mode==='watch'?selected:null;
@@ -1063,12 +1047,7 @@ export async function openHarbor({world,signal,chat,returnTo,standalone=false,mo
       if(!life.available){
         line(slot==='saved'?'本机离线存档':'临时试玩','sea-intro');
         line('可以走动、说话、赶海、手作和种花，朋友不会自动作答。');
-        hint('想和会自己行动的朋友一起生活，请从标题页选择「本机存档」，使用指定 Penguin 模型的一次码进入独立 AI 档。');
-        if(standalone&&!modelReady){
-          hint('在项目目录另开终端，先列出可用模型，再启动新窗口。');
-          body.append(node('code','sea-command','pnpm harbor:access -- --list'),
-            node('code','sea-command','pnpm play:harbor -- --model 模型ID'));
-        }
+        hint('工坊里的小镇沿用 EMA 的居民和预算。独立海港的生活记录与小镇分开保存。');
       }else if(life.active){
         line('朋友们正在自主生活。剩余最多 '+Math.ceil(life.remainingMs/1000)+' 秒。');
         hint('已请求 '+life.attempts+' / '+life.limit+' 次。停止后，已经交给模型的请求仍可能计费。');

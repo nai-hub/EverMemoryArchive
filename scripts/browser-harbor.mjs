@@ -283,16 +283,11 @@ async function coastTouch({page,ui,boot,trial,snap,sheet,at,inBag,btn,close}){
 }
 async function paired({page,ui,btn,boot,at,click,press,close,check,wait,snap,inBag,writes}){
   const redeem=async()=>{
-    const {code}=await issueHarborAccess(previewAccess);
-    await click('本机存档');
-    await ui.getByLabel('本机一次码').fill(code);
-    await click('打开存档');await at('海景露台');
-    assert.ok(!(await page.url()).includes(code));
+    await click('本机存档');await at('海景露台');
+    assert.equal(await ui.getByLabel('本机一次码').count(),0);
     assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
   };
-  await boot();await click('本机存档');await snap('save');
-  await ui.getByLabel('本机一次码').fill('x'.repeat(24));await click('打开存档');
-  await ui.getByText(/一次码无效/).waitFor();
+  await boot();await snap('save');
   await redeem();await press('e');await inBag(['白贝壳']);
   await press('Escape');await click('离开并回工坊');await ui.waitFor({state:'detached'});
   await page.locator('[data-harbor=library]').click();
@@ -306,19 +301,15 @@ async function paired({page,ui,btn,boot,at,click,press,close,check,wait,snap,inB
 async function standalone({page,ui,boot,press,snap,wait,click,at,trial,inBag,state,writes,close}){
   await boot();await snap('direct-cover');
   assert.equal(await ui.locator('.sea-quit').count(),0);
-  await click('本机存档');
-  await ui.locator('summary').click();
-  assert.ok((await ui.innerText()).includes('pnpm play:harbor -- --model'));
-  await snap('direct-access');await close();
+  assert.doesNotMatch(await ui.innerText(),/一次码|pnpm/);
   assert.deepEqual(writes,[]);
   await trial();await snap('direct-terrace');
   await press('e');await inBag(['白贝壳']);
   await press('Escape');await click('结束试玩，返回标题');
   await wait('入住试玩');
   const open=async()=>{
-    const {code}=await issueHarborAccess(previewAccess);
-    await click('本机存档');await ui.getByLabel('本机一次码').fill(code);
-    await click('打开存档');await at('海景露台');assert.ok(!page.url().includes(code));
+    await click('本机存档');await at('海景露台');
+    assert.equal(await ui.getByLabel('本机一次码').count(),0);
   };
   await open();await inBag([]);
   await press('e');await inBag(['白贝壳']);
@@ -332,6 +323,15 @@ async function standalone({page,ui,boot,press,snap,wait,click,at,trial,inBag,sta
   await wait('本机存档');
 }
 
+// Exercise the legacy opt-in AI session with a synthetic transport. The
+// regular workbench no longer prompts for a pairing code.
+async function openModelFixture(page,click,at,code){
+  await page.route('**/api/harbor/start',route=>{
+    assert.deepEqual(route.request().postDataJSON(),{local:true});
+    return route.continue({postData:JSON.stringify({code})});
+  },{times:1});
+  await click('本机存档');await at('海景露台');
+}
 async function modelRun(autonomous=false){
   const requests=[];
   const model={id:'demo/harbor',provider:'demo',modelId:'harbor',thinking:['low'],contextWindow:131072,inputPrice:142857,outputPrice:285714};
@@ -356,9 +356,8 @@ async function modelRun(autonomous=false){
     }
   };
   const {code}=await issueHarborAccess({...previewAccess,...harborFixture,sdk},model.id);
-  if(autonomous)return run('autonomy',async({ui,boot,at,click,press,close,snap,check,state,writes,route,speak})=>{
-    await boot();await click('本机存档');
-    await ui.getByLabel('本机一次码').fill(code);await click('打开存档');await at('海景露台');
+  if(autonomous)return run('autonomy',async({page,ui,boot,at,click,press,close,snap,check,state,writes,route,speak})=>{
+    await boot();await openModelFixture(page,click,at,code);
     assert.deepEqual((await state()).people,['缪缪']);
     await press('j');await click('开启 AI 自主生活');await click('同意本次费用并开启');
     await check(()=>JSON.parse(window.render_game_to_text()).modelActive===true);
@@ -381,8 +380,7 @@ async function modelRun(autonomous=false){
     console.log('Two synthetic decisions, real native move receipt and rest seen from a second location');
   },{harborFixture});
   await run('consent',async({page,ui,boot,at,click,press,close,speak,snap,check,state,writes,wait})=>{
-    await boot();await click('本机存档');
-    await ui.getByLabel('本机一次码').fill(code);await click('打开存档');await at('海景露台');
+    await boot();await openModelFixture(page,click,at,code);
     assert.deepEqual((await state()).items,[]);
     await press('j');await click('开启 AI 自主生活');
     const consent=await ui.locator('.sea-paper').innerText();
@@ -421,8 +419,7 @@ async function modelRun(autonomous=false){
     assert.equal(requests.length,2);
     const next=await issueHarborAccess({...previewAccess,...harborFixture,sdk},model.id);
     await page.locator('[data-harbor=library]').click();
-    await click('本机存档');await ui.getByLabel('本机一次码').fill(next.code);
-    await click('打开存档');await at('海景露台');await start();
+    await openModelFixture(page,click,at,next.code);await start();
     revokeHarborAccess(previewAccess);
     await wait('停用并核验');await click('停用并核验');
     await wait('返回标题，不再核验');await snap('revoked');
