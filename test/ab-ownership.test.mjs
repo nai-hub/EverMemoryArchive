@@ -7,6 +7,7 @@ import {setup,settings,tool,sdk,data,result} from './ab-fixture.mjs';
 // An explicit file/table allowlist, including trigger bodies. Multiple kernel
 // files implement one consistency domain. An isolated restore never runs live.
 const writers={
+  'isle-world':'isle_landscape isle_role_steps',
   'player-exchange':'world_entities coast_exchange',
   'player-coast':'world_entities entity_containers entity_origins',
   'coast-path':'coast_position coast_ground coast_course world_actors',

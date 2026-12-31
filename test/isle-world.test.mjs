@@ -488,3 +488,12 @@ test('潮见岛 · 回执写入后架子被关闭，提交前复验回滚站位�
   assert.equal(f.one("SELECT count(*) n FROM world_calls WHERE json_extract(origin,'$.callId')='rack-interrupted'").n,0);
   assert.equal(f.one("SELECT opened FROM entity_containers WHERE entityId='coast-rack'").opened,1);
 });
+
+test('潮见岛 · 可见居民的站位不可作为玩家终点，邻格能当面交谈',t=>{
+  const f=fixture(t);
+  blocked(f.begin({x:13,y:22}));
+  f.go({x:14,y:22});
+  assert.equal(f.view().listeners[0].look,'sage');
+  f.say('早安。');
+  assert.equal(f.view().album[0].greetings,1);
+});

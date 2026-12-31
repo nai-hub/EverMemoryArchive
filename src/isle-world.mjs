@@ -26,7 +26,7 @@ function validEdit(edit) {
 
 // The finite grid is shared by players and native move. Check the exact
 // directed region transitions as well as each physical step, also on arrival.
-function survey(map,admitted,occupied = []) {
+function survey(map,admitted,occupied = [],seats = []) {
   let walking = map;
   for (const point of occupied) {
     const i = offset(point);
@@ -53,6 +53,7 @@ function survey(map,admitted,occupied = []) {
       to = { x:from.x+dx, y:from.y+dy };
       if (!canStep(walking,from,to)) return null;
     }
+    if(seats.some(p=>offset(p)===offset(to)))return null;
     const path = route(from,to,allowed);
     if (!path) return null;
     const length = path.slice(1).reduce((n,p,i) => n + distance(path[i],p),0);
@@ -143,7 +144,11 @@ export function islandWorld(db,fresh) {
     for (const {src,dst} of db.prepare('SELECT src,dst FROM world_edges').all()) allowed.get(src)?.add(dst);
     return allowed;
   }
-  const layout = () => survey(current.get().map,admitted,others.all(''));
+  const publicSeats=db.prepare(`SELECT a.place,a.id FROM world_actors a JOIN people p ON p.personaId=a.id AND p.enabled=1
+    JOIN social_actor_state s ON s.personaId=a.id AND s.occluded=0 AND s.isolatedZone IS NULL
+    JOIN world_place_meta m ON m.placeId=a.place AND m.isPrivate=0 AND m.isolatedZone IS NULL
+    JOIN mat_lights l ON l.place=a.place AND l.lit=1 WHERE a.id IN ('sage','star','tide')`);
+  const layout = () => survey(current.get().map,admitted,others.all(''),publicSeats.all().map(p=>position(p.place,p.id)));
   // A role only sees its own reachable public exits. The core reconstructs
   // this list inside the write transaction and fences move refs by version.
   function exits(personaId,place,candidates) {
