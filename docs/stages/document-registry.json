@@ -560,6 +560,18 @@
       "status": "active",
       "owner": "ema_leader",
       "purpose": "文档总索引，含设计文档、各阶段计划与指南、海港漫游入口和候选包记录"
+    },
+    {
+      "path": "docs/stages/rebuild/潮见岛-三维沙盒开发计划.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "三维小镇、连续空间、独立居民与工坊验证范围"
+    },
+    {
+      "path": "docs/stages/rebuild/潮见岛-三维沙盒开发指南.md",
+      "status": "active",
+      "owner": "ema_leader",
+      "purpose": "高程、路径、建造、原生角色行动与双视口复验方法"
     }
   ]
 }
