@@ -54,7 +54,11 @@ export function landscape(map,material){
   for(let z=0;z<SIZE;z++)for(let x=0;x<SIZE;x++){
     const {kind,h}=tileAt(map,x,z),r=random((x+z*SIZE)*13871+70),y=level(h),p=undergrowth;
     if(kind==='tree'||kind==='sakura'){
-      const sakura=kind==='sakura',height=(sakura?2.94:2.76)+r()*.96;
+      const sakura=kind==='sakura';
+      // Dwarf pines at the workshop and the kitchen garden leave a view
+      // between the front gate and the path, even at a low camera pitch.
+      const dwarf=(x===29&&z===31)||((x===24||x===28)&&z===15)||(x===33&&z===26)||(x===8&&z===20);
+      const height=dwarf?1.23:(sakura?2.94:2.76)+r()*.96;
       const key=Math.floor(x/4)+'/'+Math.floor(z/4);
       if(!chunks.has(key))chunks.set(key,new Paint());
       canopy(chunks.get(key),x,y,z,r,sakura,height);

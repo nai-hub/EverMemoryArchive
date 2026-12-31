@@ -2,9 +2,10 @@ import * as T from 'three';
 import { SIZE,tileAt } from '../../../../../src/isle-map.mjs';
 import { Paint,random,TAU } from './forms.js';
 export const level=h=>.2+h*.44;
+export const bridgeArch=(x,z)=>z===22?Math.max(0,.182-.111*Math.abs(x-20)):0;
 export function surface(map,x,z){
   const t=tileAt(map,Math.round(x),Math.round(z));
-  return t.kind==='water'?0:t.kind==='bridge'?level(1)+.08:t.kind==='deck'?.37:level(t.h);
+  return t.kind==='water'?0:t.kind==='bridge'?level(1)+.08+bridgeArch(Math.round(x),Math.round(z)):t.kind==='deck'?.37:level(t.h);
 }
 function data(pixels,w,wrap){
   const tex=new T.DataTexture(pixels,w,w,T.RGBAFormat);
@@ -66,6 +67,7 @@ const seaShader=`
   diffuseColor.rgb=mix(sea,vec3(.9,1.,.96),min(1.,edge*.85+wave*.51+shines));
 `;
 export function colours(){
+  const silhouettes={value:Array.from({length:4},()=>new T.Vector3(0,0,1))};
   const granulation=paper(), time={value:0}, chart={value:null};
   const opaque=new T.MeshLambertMaterial({vertexColors:true,side:T.DoubleSide});
   const ground=new T.MeshLambertMaterial({vertexColors:true,side:T.DoubleSide});
@@ -73,16 +75,35 @@ export function colours(){
   function insert(material,body,key){
     material.customProgramCacheKey=()=>key;
     material.onBeforeCompile=s=>{
-      Object.assign(s.uniforms,{granulation:{value:granulation},time,chart});
+      Object.assign(s.uniforms,{granulation:{value:granulation},time,chart,silhouettes});
       s.vertexShader='varying vec3 islandPos;\n'+s.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\n islandPos=position;');
-      s.fragmentShader='varying vec3 islandPos; uniform sampler2D granulation,chart; uniform float time;\n'+s.fragmentShader
+      s.fragmentShader='uniform vec3 silhouettes[4]; varying vec3 islandPos; uniform sampler2D granulation,chart; uniform float time;\n'+s.fragmentShader
         .replace('#include <color_fragment>','#include <color_fragment>\n'+body);
     };
   }
   insert(ground,groundShader,'grass');insert(sea,seaShader,'sea');
-  insert(opaque,`vec4 n=texture2D(granulation, (islandPos.xy+islandPos.z*vec2(.4,.97))*.21);
+  insert(opaque,`
+    // Clip only fragments nearer than a visible traveller, never the floor
+    // below them. The halftone rim is expressed in the same print pixels.
+    for(int i=0;i<4;i++){
+      vec3 s=silhouettes[i];
+      if(s.z<0. && -vViewPosition.z>s.z+.38){
+        vec2 offset=(-vViewPosition.xy-s.xy)*vec2(1.34,.817);
+        float d=dot(offset,offset);
+        if(d<1.0 || (d<1.28 && mod(gl_FragCoord.x+gl_FragCoord.y,2.)<1.))discard;
+      }
+    }
+    vec4 n=texture2D(granulation, (islandPos.xy+islandPos.z*vec2(.4,.97))*.21);
     diffuseColor.rgb *= .894 + n.b*.102 + n.a*.08 + n.g*.045;`,'ink');
-  return {opaque,ground,sea,time,setMap(map){chart.value?.dispose();chart.value=field(map);},
+  function cutaway(player,ground,people,camera,map,height,playing){
+    const points=silhouettes.value;
+    for(let i=0;i<points.length;i++){
+      const p=i?people[i-1]:player;
+      if(!playing||!p||Math.hypot(p.x-player.x,p.y-player.y)>5.25){points[i].z=1;continue;}
+      points[i].set(p.x,(i?height(map,p.x,p.y):ground)+.94,p.y).applyMatrix4(camera.matrixWorldInverse);
+    }
+  }
+  return {opaque,ground,sea,time,cutaway,setMap(map){chart.value?.dispose();chart.value=field(map);},
     dispose(){for(const item of [granulation,chart.value,opaque,ground,sea])item?.dispose();}};
 }
 const corners=[[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]];

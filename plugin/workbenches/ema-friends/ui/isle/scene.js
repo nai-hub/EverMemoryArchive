@@ -89,7 +89,12 @@ export async function createScene(canvas,signal){
     const p=new Paint();
     for(const {x,y:z,name} of view.visibleFloor??[]){
       const y=surface(chart,x,z)+.156;
-      for(let i=-3;i<=3;i++)p.lump(x-.31+i*.043,y,z+.225-Math.abs(i)*.023,.055,.089,.134,i%2?'#f3ab94':name==='粉贝壳'?'#ff8f9f':'#fffaf3',i*.228,0);
+      if(name.includes('风铃')){
+        p.lump(x-.28,y+.11,z+.18,.15,.145,.15,'#ffc277');p.box(x-.28,y,z+.18,.116,.18,.057,'#6fd2d3');
+      }else if(name.includes('花')){
+        for(let i=0;i<5;i++)p.lump(x-.28+Math.sin(i*TAU/5)*.113,y,z+.18+Math.cos(i*TAU/5)*.113,.091,.099,.096,'#ffefdc');
+        p.lump(x-.28,y+.04,z+.18,.088,.094,.096,'#ffac44');
+      }else for(let i=-3;i<=3;i++)p.lump(x-.31+i*.043,y,z+.225-Math.abs(i)*.023,.055,.089,.134,i%2?'#f3ab94':name==='粉贝壳'?'#ff8f9f':'#fffaf3',i*.228,0);
     }
     if(view.life?.hanging){p.rod([11.6,2.69,14.5],[11.6,2.21,14.5],.018,'#644043');p.lump(11.6,2.2,14.5,.2,.19,.2,'#fcb846');}
     if(view.life?.vase!==undefined){p.post(10.1,1.65,15,.145,.34,'#568b9f',.65);if(view.life.vase)p.lump(10.1,1.98,15,.24,.21,.22,'#ffaaba');}
@@ -105,8 +110,16 @@ export async function createScene(canvas,signal){
     }
     if(p.ids.length){const mesh=p.mesh(inks.opaque,false);scene.add(mesh);groundItems.push(mesh);}
   }
+  function clearView(){
+    view=chart=actorAt=garden=null;
+    clearMap();leaves=null;build=null;
+    for(const a of Object.values(people))a.show(false);
+    for(const m of groundItems){scene.remove(m);m.geometry.dispose();}
+    groundItems=[];marker.visible=false;brush.count=0;
+    renderer.clear();
+  }
   function title(){
-    view={isle:{people:[]},walk:{x:15,y:22}};
+    houseOpen=false;look='auto';view={isle:{people:[]},walk:{x:15,y:22}};
     if(chart!==newIsland())drawMap(newIsland());
     for(const a of Object.values(people))a.show(false);
     follow=false;angle=-.41;pitch=.636;zoom=canvas.clientWidth<690?13:15.8;
@@ -137,13 +150,16 @@ export async function createScene(canvas,signal){
     if(houseOpen!==room){
       houseOpen=room;build.shell.visible=!room;build.inside.visible=room;renderer.shadowMap.needsUpdate=true;
     }
-    if(follow)target.set(walk.x,ground+.73,walk.y-(room?.18:.86));
+    if(follow)target.set(walk.x,ground+.73,walk.y-(room?.18:1.13));
     center.lerp(target,1-Math.exp(-dt*8.4));framing();
     const heading=m?Math.atan2(walk.dx,walk.dy):null;
     const u=Math.floor(walk.x),v=Math.floor(walk.y),a=walk.x-u,b=walk.y-v;
     const h=m?((1-a)*surface(chart,u,v)+a*surface(chart,u+1,v))*(1-b)+
       ((1-a)*surface(chart,u,v+1)+a*surface(chart,u+1,v+1))*b:ground;
-    people.hero.update(walk.x,Math.max(h,ground)+(room?.08:0),walk.y,heading,elapsed,dt,m?(m.run?2:1):0);
+    // Keep both silhouettes visible during a pass or a simultaneous arrival.
+    const close=view.isle.people.find(f=>range(f,walk)<.71);
+    const sidestep=close ? .51*(1-range(close,walk)/.71):0;
+    people.hero.update(walk.x+sidestep*Math.cos(angle),Math.max(h,ground)+(room?.08:0),walk.y-sidestep*Math.sin(angle),heading,elapsed,dt,m?(m.run?2:1):0);
     for(const r of view.isle.people){
       const n=bases[r.look];if(n===undefined)continue;
       const face=range(r,walk)<2.6?Math.atan2(walk.x-r.x,walk.y-r.y)*.22:null;
@@ -151,6 +167,7 @@ export async function createScene(canvas,signal){
     }
     marker.visible=!!m;
     if(m){const to=m.path.at(-1);marker.position.set(to.x,surface(chart,to.x,to.y)+.076,to.y);marker.scale.setScalar(1+Math.sin(elapsed*6)*.11);}
+    inks.cutaway(walk,ground,view.isle.people,camera,chart,surface,!!view.present);
     leaves.update(elapsed,Math.min(630,height)/camera.top*.5);counts=print.draw(scene,camera,width,height);
   }
   function screen(x,y,offset=0){
@@ -160,7 +177,7 @@ export async function createScene(canvas,signal){
   function pick(px,py){
     picker.setFromCamera({x:px/width*2-1,y:1-py/height*2},camera);
     const {origin,direction}=picker.ray;
-    for(const h of [level(4),level(3),level(2),level(1)+.08,level(1),.37,level(0),0]){
+    for(const h of [level(4),level(3),level(2),level(1)+.262,level(1)+.151,level(1)+.08,level(1),.37,level(0),0]){
       const slope=(h-origin.y)/direction.y,x=Math.round(origin.x+slope*direction.x),y=Math.round(origin.z+slope*direction.z);
       if(x>=0&&y>=0&&x<SIZE&&y<SIZE&&Math.abs(surface(chart,x,y)-h)<.001)return {x,y};
     }
@@ -186,7 +203,7 @@ export async function createScene(canvas,signal){
     for(const o of groundItems)o.geometry.dispose();
     for(const m of [marker,brush]){m.geometry.dispose();m.material.dispose();}brush.dispose();renderer.dispose();
   }
-  return {title,accept,screen,pick,preview,adjust,frame,dispose,
+  return {title,clearView,accept,screen,pick,preview,adjust,frame,dispose,
     focus(x,y){follow=false;target.set(x,surface(chart,x,y),y);},
     track(){follow=true;},
     scale(ratio){zoom=clamp(zoom*ratio,6.4,50);},

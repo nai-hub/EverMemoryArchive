@@ -1,0 +1,159 @@
+/* Tidewatch is a top-layer dialog shared by Penguin and the local player. */
+body:has(>dialog#isle[open]){overflow:hidden}
+#isle{--charcoal:#373034;--leaf:#165655;--ivory:#fff6dc;--red:#bd4131;--border:#72462d;--gap:clamp(12px,2.15vw,30px);--bottom:max(var(--gap),env(safe-area-inset-bottom));--shadow:0 3px 0 #855433,0 5px 10px #45202540;color-scheme:light;position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;box-shadow:none;overflow:hidden;color:var(--charcoal);background:#74c9cd;font:600 15px/1.5 'Noto Sans CJK SC','PingFang SC','Microsoft YaHei',sans-serif;user-select:none;isolation:isolate;overscroll-behavior:none}
+#isle::backdrop{background:#164343}
+#isle *{box-sizing:border-box;min-width:0;letter-spacing:normal;-webkit-tap-highlight-color:transparent}
+#isle [hidden]{display:none!important}
+#isle :is(h1,h2,p,small,b){margin:0;color:inherit;font-size:inherit;line-height:inherit}
+#isle svg{height:21px;width:21px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#isle :is(button,input){display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:43px;min-width:0;padding:9px 15px;border:2px solid var(--border);background:var(--ivory);color:var(--charcoal);box-shadow:var(--shadow),inset 0 0 0 2px #fffdf1;font:inherit;font-size:14px;line-height:1.36;border-radius:14px;cursor:pointer;touch-action:manipulation;transition:filter .14s,translate .14s;pointer-events:auto;overflow-wrap:anywhere}
+#isle button:disabled{filter:saturate(.45);opacity:.64;cursor:default}
+@media(hover:hover){#isle button:not(:disabled):hover{filter:brightness(1.08);translate:0 -2px}}
+#isle button:not(:disabled):active{translate:0 2px}
+#isle button:focus-visible,#isle input:focus-visible{outline:3px solid #ffcd57;outline-offset:3px}
+#isle button.ti-primary{background:var(--leaf);border-color:#163f3f;color:#fffbe2;box-shadow:0 3px #173e3b,inset 0 0 0 2px #60a18b,0 5px 10px #4530223b}
+#isle .ti-round{border-radius:50%;padding:0;width:45px;height:45px;min-height:0;flex:none}
+#isle .ti-mirror svg{transform:scaleX(-1)}
+#isle .ti-world,#isle .ti-ui,#isle .ti-labels,#isle .ti-screen{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;outline:none;pointer-events:none}
+#isle .ti-world{display:block;pointer-events:auto;touch-action:none;cursor:crosshair}
+#isle .ti-world:active{cursor:grabbing}
+#isle .ti-item,#isle .ti-portrait{display:inline-block;flex:none;width:36px;height:36px;background:url('./town-props.webp') calc(var(--u)*100%/7) calc(var(--v)*100%/7)/800% 800% no-repeat}
+#isle .ti-portrait{width:54px;height:55px;background-image:url('./town-cast.webp');background-size:717% 1830%;background-position:calc(6.25% + var(--u)*29.05%) 54.08%;border-radius:50%;background-color:#ecdcb7;border:2px solid #986440}
+#isle[data-screen=title] .ti-ui{background:linear-gradient(90deg,#193b40a8,#20303335 35%,transparent 66%),linear-gradient(0deg,#10343741,transparent 18%)}
+#isle .ti-mast{position:absolute;left:9%;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;align-items:flex-start;color:#fff9df;text-shadow:0 3px 5px #142f39ab;gap:14px}
+#isle .ti-brand{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:800;letter-spacing:.15em}
+#isle .ti-brand svg{color:#ffdda6;width:28px;height:28px}
+#isle .ti-mast h1{position:relative;font:900 clamp(76px,8.6vw,139px)/1.23 'Noto Serif CJK SC','STSong',serif;letter-spacing:.035em;transform:rotate(-3deg);text-shadow:0 5px #185353,0 8px 12px #0a32367a;-webkit-text-stroke:1px #fff7d2}
+#isle .ti-mast h1 span{display:inline-block;writing-mode:vertical-rl;color:#fff2c3;background:#b3422a;font:800 .156em/1.27 'Noto Serif CJK SC',serif;letter-spacing:.09em;vertical-align:middle;padding:.45em .31em;margin-left:.58em;border:2px solid currentColor;border-radius:5px;transform:rotate(10deg);text-shadow:none;-webkit-text-stroke:0;box-shadow:0 0 0 2px #bc452c}
+#isle .ti-sub{letter-spacing:.19em;font-size:16px;font-family:'Noto Serif CJK SC',serif;margin-bottom:clamp(14px,5.2vh,72px)}
+#isle .ti-mast button{width:245px;font-size:18px;letter-spacing:.24em;text-indent:.24em;min-height:53px;border-radius:26px;position:relative}
+#isle .ti-mast .ti-begin{background:#ffe19a;color:#512e28;border-color:#643531;box-shadow:inset 0 0 0 3px #fff3cc,0 4px #8f4a2e}
+#isle .ti-mast .ti-begin svg{position:absolute;right:20px}
+#isle .ti-mast .ti-secondary{background:#153e3bc9;color:#fff6d8;border-color:#ffedb7;box-shadow:0 3px #47352f70}
+#isle .ti-return{position:absolute;top:var(--gap);right:var(--gap)}
+#isle .ti-here,#isle .ti-top,#isle .ti-bottom,#isle .ti-context,#isle .ti-camera,#isle .ti-tools{display:flex;align-items:center;position:absolute;gap:11px}
+#isle .ti-here{top:var(--gap);left:var(--gap);background:#fff5dcee;padding:6px 21px 6px 7px;gap:11px;border:2px solid #6e432e;border-radius:18px 9px 18px 9px;box-shadow:var(--shadow),inset 0 0 0 2px #fffce9}
+#isle .ti-here b{display:block;font:900 19px/1.35 'Noto Serif CJK SC',serif;letter-spacing:.055em}
+#isle .ti-here span{font-size:12px;color:#83573b;line-height:1.3;display:block;padding-top:3px}
+#isle .ti-sun{width:45px;height:45px;display:grid;place-items:center;background:#ffdb83;color:#a65324;border-radius:14px 8px;border:1.5px solid #c88b36}
+#isle .ti-sun svg{width:32px;height:32px}
+#isle .ti-top{right:var(--gap);top:var(--gap)}
+#isle .ti-ai{border-radius:24px;font-size:14px}
+#isle .ti-ai svg{color:#b16134;fill:#f7c55e;width:17px}
+#isle .ti-ai.on{color:#fff8d7;background:#1b725e;box-shadow:0 3px #124d45;border-color:#feffcb}
+#isle .ti-camera{right:var(--gap);top:50%;transform:translateY(-50%);flex-direction:column;gap:9px}
+#isle .ti-camera button{width:39px;height:39px;background:#fff8dce8;box-shadow:0 2px #835238;border-width:1.6px}
+#isle .ti-camera svg{width:18px}
+#isle .ti-context{left:var(--gap);bottom:var(--bottom);flex-wrap:wrap;max-width:calc(100% - 345px)}
+#isle .ti-context button{font-size:15px;min-height:52px;padding:5px 16px}
+#isle .ti-bottom{bottom:var(--bottom);right:var(--gap)}
+#isle[data-screen=play] .ti-bottom button{flex-direction:column;padding:4px 8px 6px;gap:0;width:68px;border-radius:15px;position:relative;font-size:13px}
+#isle .ti-bottom .ti-item{width:44px;height:44px}
+#isle .ti-bottom small{font-size:11px;position:absolute;right:-6px;top:-6px;min-width:21px;line-height:21px;text-align:center;border-radius:15px;background:#b1422a;color:white;border:1px solid white}
+#isle .ti-name{position:absolute;top:0;left:0;display:flex;align-items:center;gap:6px;min-height:0;padding:3px 11px 4px;background:#243b3bf0;color:#fff8dc;box-shadow:0 2px 5px #401c2738;border:1.5px solid #fff7d9;border-radius:12px;font-size:13px;line-height:1.35;white-space:nowrap}
+#isle .ti-name:after{content:'';position:absolute;top:100%;left:calc(50% - 4px);border:4px solid transparent;border-top:5px solid #fff7d9}
+#isle .ti-name small{font-size:11px;color:#ffda93}
+#isle .ti-screen{display:grid;z-index:4;place-items:center;pointer-events:auto;background:#152d3661;padding:20px}
+#isle .ti-card{display:flex;flex-direction:column;color:#442e28;width:min(407px,100%);max-height:min(720px,91dvh);background:#fff6de;border:3px solid #73472d;box-shadow:0 5px #572f25,inset 0 0 0 3px #fffdf0,0 10px 0 -3px #d29754,0 16px 38px #31231c38;border-radius:22px;overflow:hidden;pointer-events:auto}
+#isle .ti-card header{position:static;display:flex;align-items:center;min-height:64px;padding:11px 15px 10px 21px;background:none;border:0;border-bottom:2px dashed #e8cca1;gap:12px;justify-content:space-between;flex:none}
+#isle .ti-card h2{font:900 22px/1.36 'Noto Serif CJK SC',serif;letter-spacing:.067em;flex:1}
+#isle .ti-card header button{width:35px;height:35px;border:none;box-shadow:none;background:#f1e3c7}
+#isle .ti-card header button svg{width:17px}
+#isle .ti-content{display:flex;flex-direction:column;gap:12px;padding:18px 20px 24px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#997653 transparent;touch-action:pan-y}
+#isle .ti-content>*{flex-shrink:0}
+#isle .ti-content p{font-size:15px;line-height:1.76;overflow-wrap:anywhere;user-select:text}
+#isle .ti-content .ti-hint{font-size:13px;color:#795b45;font-weight:500}
+#isle .ti-content button{font-size:14px;box-shadow:0 2px #866142;background-color:#f8e6be;border:1.5px solid #ab7a48;padding:8px 12px}
+#isle .ti-content .ti-primary{background:var(--leaf);border-color:#163f3f;box-shadow:0 2px #173e3b}
+#isle .ti-content code{padding:8px 10px;border-radius:8px;background:#eddab8;color:#5a3929;user-select:text;overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.6}
+#isle .ti-row{display:flex;align-items:center;gap:10px}
+#isle .ti-row>b,#isle .ti-row>div{flex:1}
+#isle .ti-row small{display:block;color:#805739;font-size:12px;line-height:1.7}
+#isle .ti-form{display:flex;gap:8px;align-items:stretch;margin:0}
+#isle .ti-form input{flex:1;background:#fffef4;border:2px solid #bf9967;box-shadow:inset 0 1px 2px #86532918;cursor:text;user-select:text;font-weight:400;min-width:50px;font-size:16px;padding:8px 12px}
+#isle .ti-form input::placeholder{color:#936e50;-webkit-text-fill-color:currentColor}
+#isle .ti-content .ti-speech{color:#174442;background:#e5edcb;border-radius:13px;padding:9px 14px}
+#isle [data-page=map] .ti-card{width:min(542px,100%)}
+#isle .ti-places{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+#isle .ti-places button{display:grid;grid-template-columns:auto 1fr;gap:1px 8px;text-align:left;padding:9px 12px}
+#isle .ti-places small{font-size:11px;font-weight:500}
+#isle .ti-places i{grid-row:span 2;width:44px;height:44px}
+#isle [data-page=talk]{place-items:end center;background:linear-gradient(transparent 50%,#1930316b)}
+#isle [data-page=talk] .ti-card{width:min(645px,100%);max-height:57dvh}
+#isle [data-page=talk] .ti-content{padding:12px 18px 18px;gap:9px}
+#isle .ti-toast,#isle .ti-loading,#isle .ti-restore{position:absolute;z-index:6;left:50%;top:13%;transform:translateX(-50%);background:#1d3434ef;border:1.5px solid #fff3ce;color:#ffffdc;box-shadow:0 3px 14px #54352247;padding:10px 17px;border-radius:16px;max-width:85%;width:max-content;text-align:center;pointer-events:none;font-size:14px}
+#isle .ti-loading{top:45%;white-space:pre-wrap;pointer-events:auto}
+#isle .ti-loading button{margin:10px}
+#isle .ti-restore{top:auto;bottom:13px;pointer-events:auto;opacity:0}
+#isle .ti-restore:focus,#isle .ti-restore:hover{opacity:.9}
+#isle .ti-tools{bottom:calc(var(--bottom) + 61px);max-width:calc(100% - 24px);left:50%;transform:translateX(-50%);gap:5px;padding:7px 7px 10px;background:#704129b8;pointer-events:auto;overflow:auto;border-radius:17px;scrollbar-width:none}
+#isle .ti-tool{flex-direction:column;flex:none;width:60px;padding:6px 3px;gap:4px;font-size:12px;box-shadow:0 2px #4c2821}
+#isle .ti-tool[aria-pressed=true]{background:#ffca61;border-color:#fff1bc;box-shadow:inset 0 0 0 2px #cd7035,0 2px #672c23}
+#isle .ti-tool i{height:24px;width:29px;display:grid;place-items:center}
+#isle [data-tool=path] i,#isle [data-tool=grass] i,#isle [data-tool=water] i,#isle [data-tool=bridge] i{background:#efa758;transform:skew(-20deg) scale(.93);border-radius:6px;box-shadow:0 3px #966637}
+#isle [data-tool=grass] i{background:#a3ce54;box-shadow:0 3px #65954d}
+#isle [data-tool=water] i{background:#5cdcd5;box-shadow:0 3px #2980a4}
+#isle [data-tool=bridge] i{background:repeating-linear-gradient(90deg,#cb4527 0 6px,#7f3121 6px 8px)}
+#isle :is([data-tool=tree],[data-tool=sakura]) i{width:23px;height:22px;background:#77ad44;box-shadow:inset 1px -5px #477e43,0 7px 0 -6px #673727;border-radius:53% 47% 41% 56%}
+#isle [data-tool=sakura] i{background:#ffb1bf;box-shadow:inset 1px -5px #d27587,0 7px 0 -6px #673727}
+#isle [data-tool=flower] i{background:url('./town-props.webp') 100% 57.143%/800% 800%}
+#isle [data-tool=stone] i{border-radius:50% 65% 43% 30%;background:#a7a397;box-shadow:inset 0 -6px #706d72}
+@media(max-width:800px){
+ #isle .ti-context{max-width:calc(100% - 230px);gap:7px}
+ #isle .ti-context button{font-size:13px;min-height:45px;padding:5px 11px}
+ #isle .ti-mast{left:7%}
+ #isle .ti-bottom{gap:7px}
+ #isle[data-screen=play] .ti-bottom button{width:58px}
+ #isle .ti-bottom .ti-item{width:37px;height:37px}
+}
+@media(max-width:610px){
+ #isle .ti-mast{top:53%;left:50%;transform:translate(-50%,-50%);align-items:center;width:100%;gap:13px}
+ #isle[data-screen=title] .ti-ui{background:linear-gradient(#0a36362e,#1232346b 41%,#0c302583 78%,#0b242438)}
+ #isle .ti-sub{font-size:13px;letter-spacing:.078em;margin-bottom:40px}
+ #isle .ti-mast h1{font-size:min(21vw,84px)}
+ #isle .ti-brand{font-size:14px}
+ #isle .ti-here{padding:4px 9px 4px 4px;border-radius:13px;gap:6px}
+ #isle .ti-here b{font-size:15px}
+ #isle .ti-here span{font-size:10px;letter-spacing:0}
+ #isle .ti-sun{width:31px;height:36px;border-radius:10px}
+ #isle .ti-sun svg{width:23px}
+ #isle .ti-top{gap:5px}
+ #isle .ti-ai{font-size:12px;padding:5px 9px;min-height:38px;gap:4px}
+ #isle .ti-ai svg{width:14px}
+ #isle .ti-round{width:38px;height:38px}
+ #isle .ti-camera{gap:6px;right:9px;top:36%}
+ #isle .ti-camera button{width:34px;height:34px}
+ #isle .ti-bottom,#isle .ti-context{max-width:calc(100% - 12px);left:50%;transform:translateX(-50%);width:max-content;right:auto;flex-wrap:nowrap}
+ #isle .ti-context{bottom:calc(var(--bottom) + 78px);white-space:nowrap;gap:6px}
+ #isle .ti-context button{font-size:12px;min-height:40px;gap:5px;padding:5px 7px}
+ #isle .ti-context .ti-item{width:23px;height:23px}
+ #isle .ti-places button{display:flex;flex-direction:column;gap:3px;text-align:center;font-size:13px;padding:6px}
+ #isle .ti-places i{width:35px;height:35px}
+ #isle .ti-screen{padding:11px}
+ #isle .ti-card{max-height:90dvh}
+ #isle .ti-content{padding:14px 13px 18px}
+ #isle .ti-form input{width:0}
+ #isle [data-page=talk] .ti-card{max-height:70dvh}
+ #isle .ti-tools{flex-wrap:wrap;justify-content:center;gap:5px;width:340px}
+ #isle .ti-tool{width:calc((100% - 25px)/6);padding:4px 0;gap:3px}
+ #isle .ti-tool i{transform:scale(.8)}
+ #isle .ti-bottom>button{font-size:13px;padding:6px 11px}
+ #isle .ti-name{font-size:12px}
+}
+@media(max-height:550px){
+ #isle .ti-mast{top:50%;gap:7px}
+ #isle .ti-mast h1{font-size:56px}
+ #isle .ti-mast button{min-height:41px;font-size:14px;width:182px}
+ #isle .ti-sub{font-size:12px;margin-bottom:8px}
+ #isle .ti-camera{top:46%;flex-direction:row;gap:5px}
+ #isle .ti-camera button{width:33px;height:33px}
+ #isle .ti-camera button:nth-last-child(-n+2){display:none}
+ #isle .ti-bottom .ti-item{height:29px;width:29px}
+ #isle .ti-tools{flex-wrap:nowrap;justify-content:flex-start;width:max-content;bottom:calc(var(--bottom) + 47px)}
+ #isle .ti-tool{width:46px}
+ #isle .ti-places{grid-template-columns:repeat(3,minmax(0,1fr))}
+ #isle [data-page=talk] .ti-card{max-height:86dvh}
+}
+#isle [data-page=fault]{background:#19454a}
+#isle [data-page=fault] .ti-card{padding:26px;gap:14px}
+#isle .ti-card h2{color:#422e2a}

@@ -1,6 +1,6 @@
 import {Paint,TAU,random} from './forms.js';
 import {ornament} from './ornaments.js';
-import {level} from './terrain.js';
+import {level,bridgeArch} from './terrain.js';
 import {SIZE,tileAt} from '../../../../../src/isle-map.mjs';
 const oak='#794336',cedar='#a45637',gold='#eca952',dark='#533139',cream='#ffe8ac',red='#d84126';
 const y=level(1);
@@ -168,7 +168,7 @@ function farm(p){
 function bridge(p,map,x,z){
   const wet=(x,z)=>tileAt(map,x,z).kind==='water',along=tileAt(map,x-1,z).kind==='bridge'||tileAt(map,x+1,z).kind==='bridge'||(wet(x,z+1)&&wet(x,z-1));
   const draw=(u,h,v,w,b,d,c)=>p.box(x+(along?u:v),h,z+(along?v:u),along?w:d,b,along?d:w,c);
-  const arch=along&&z===22?Math.max(0,.182-.111*Math.abs(x-20)):0;
+  const arch=bridgeArch(x,z);
   for(let i=0;i<5;i++)draw(i*.2-.4,y+.012+arch,0,.195,.117,1.23,i%2?'#d88357':'#c67744');
   for(const s of [-1,1]){
     if(!wet(x+(along?0:s),z+(along?s:0)))continue;
@@ -185,7 +185,7 @@ export function architecture(map,material){
   const p=new Paint(),shell=new Paint(),inside=new Paint();
   house(shell,11,16.575,6.22,5.036,false);interior(inside);
   house(p,30,24.895,4.68,2.978,true);beacon(p);farm(p);
-  ornament(shell,'cat',13.66,y+.24,19.74,.963,-.31);
+  ornament(shell,'cat',12.63,y+.24,19.805,.84,-.31);
   ornament(p,'cat',28.2,y+.24,26.91,.845,.28);
   ornament(shell,'koi',14.1,y+.24,19.14,4.68,-.245);
   ornament(p,'koi',32.21,y+.22,26.41,4.144,.12);
