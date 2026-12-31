@@ -70,6 +70,72 @@ async function call(h, op, session, body, status = 200) {
 const pair = (h, code, status) => call(h, 'start', null, { code }, status);
 const joinWorld = (h, initial) => call(h, 'act', initial.session, { requestId: randomUUID(), ref: initial.view.join });
 
+test('Local saves · a bound host accepts only the two offline starts and never looks up a provider', async t => {
+  const f = fixture(t);
+  let catalogs = 0;
+  const h = f.host({ ...f.ai, localSaves: true, listModels: async () => { catalogs++; return [model]; } });
+  const local = { local: true };
+  await call(f.host(), 'start', null, local, 403);
+  for (const patch of [{ local: false }, { local: 1 }, { isle: false }, { isle: 'true' }, { code: 'x' },
+    { model: 'demo' }, { subject: 'x' }, { path: 'x' }, { slot: 'x' }, { life: {} }]) {
+    await call(h, 'start', null, { ...local, ...patch }, 400);
+  }
+  for (const patch of [{ 'x-ema-world': 'other' }, { 'sec-fetch-site': 'cross-site' },
+    { host: 'localhost', origin: 'https://other.invalid' }, { 'content-type': 'text/plain' }]) {
+    assert.equal((await h.handle({ path: '/harbor/start', method: 'POST', headers: { ...headers, ...patch },
+      body: local })).status, 403);
+  }
+  assert.equal(existsSync(f.saves), false);
+  const memory = await call(h, 'start', null, {});
+  await call(h, 'start', memory.session, local, 400);
+  const [first, busy, other] = await Promise.all([call(h, 'start', null, local), call(h, 'start', null, local, 409),
+    call(h, 'start', null, { ...local, isle: true })]);
+  assert.deepEqual(busy, { error: 'BUSY' });
+  assert.equal(first.mode, 'saved');
+  assert.equal(other.mode, 'saved');
+  assert.equal((await joinWorld(h, first)).life.available, false);
+  assert.ok((await joinWorld(h, other)).view.isle.map);
+  await call(h, 'ai/start', first.session, { confirmed: true, ticket: randomUUID() }, 403);
+  f.tick();
+  assert.equal(catalogs, 0);
+  assert.equal(existsSync(f.access), false);
+  assert.equal(existsSync(f.config.root), false);
+  assert.equal(readdirSync(f.saves).length, 2);
+  assert.equal((await call(h, 'state', memory.session)).mode, 'memory');
+  const second = f.host({ ...f.config, localSaves: true });
+  assert.deepEqual(await call(second, 'start', null, local, 409), { error: 'BUSY' });
+  assert.equal((await call(h, 'state', first.session)).view.present, true);
+  await call(h, 'close', first.session, {});
+  await call(second, 'start', null, local);
+  assert.equal((await call(h, 'state', other.session)).view.present, true);
+});
+
+test('Local saves · legacy offline receipts survive, pairing remains usable and revoke ends the active session', async t => {
+  const f = fixture(t), h = f.host({ ...f.config, localSaves: true });
+  const local = { local: true };
+  const { code } = await issueHarborAccess(f.config);
+  const initial = await call(h, 'start', null, local);
+  const joined = await joinWorld(h, initial);
+  const action = { requestId: randomUUID(), ref: joined.view.floor[0].ref };
+  const picked = await call(h, 'act', initial.session, action);
+  assert.equal(picked.receipt.status, 'committed');
+  await call(h, 'close', initial.session, {});
+  const paired = await pair(h, code);
+  assert.deepEqual((await call(h, 'receipt', paired.session, { requestId: action.requestId })).receipt, picked.receipt);
+  await call(h, 'start', null, local, 409);
+  assert.equal((await call(h, 'state', paired.session)).mode, 'saved');
+  await call(h, 'close', paired.session, {});
+  const resumed = await call(h, 'start', null, local);
+  assert.deepEqual((await joinWorld(h, resumed)).view.bag.map(i => i.name), ['白贝壳']);
+  revokeHarborAccess(f.config);
+  await call(h, 'state', resumed.session, undefined, 403);
+  const again = await call(h, 'start', null, local);
+  assert.notEqual(again.session, resumed.session);
+  await issueHarborAccess(f.config);
+  assert.equal((await call(h, 'state', again.session)).mode, 'saved');
+  assert.equal(readdirSync(f.saves).length, 1);
+});
+
 test('Harbor access · an unpaired request never consults a project, opens a slot or consumes a malformed start', async t => {
   const f = fixture(t), noCatalog = { ...f.config, listModels() { assert.fail('offline catalog access'); } };
   const h = f.host(noCatalog);

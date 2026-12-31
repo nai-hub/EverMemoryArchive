@@ -45,9 +45,9 @@ export async function service(host,{qqAccess,signal}={}) {
         if (!healthy) throw Error('HANDOVER_UNHEALTHY');
       } catch(error) {await api.close();throw error;}
     }
-    // Project membership alone only grants an unmetered trial. A local
-    // single-user save needs its own short-lived operator confirmation.
-    const harbor=createHarborAccess({signal,sdk,root,projectId,sdkPath});
+    // The bound workbench opens the OS user's offline save directly.
+    // Provider sessions keep their separate opt-in and independent slot.
+    const harbor=createHarborAccess({signal,sdk,root,projectId,sdkPath,localSaves:true});
     const handle=req=>req.path?.startsWith('/harbor/')?harbor.handle(req):api.handle(req);
     let closing;
     async function close() {

@@ -77,7 +77,7 @@ test('standalone harbor serves only game assets and same-origin bounded resident
   await Promise.all([close(), close()]);
 });
 
-test('standalone harbor reopens the same local slot only after renewed consent', async t => {
+test('standalone harbor still accepts legacy codes and resumes the same slot directly', async t => {
   const {start, config} = await fixture(t);
   const a = await start();
   const {code} = await issueHarborAccess(config);
@@ -91,15 +91,14 @@ test('standalone harbor reopens the same local slot only after renewed consent',
   await a.close();
   const b = await start();
   assert.equal((await b.post('start', {code})).status, 403);
-  const renewed = await issueHarborAccess(config);
-  const current = await (await b.post('start', {code:renewed.code})).json();
+  const current = await (await b.post('start', {local:true})).json();
   const again = await act(b, current.session, current.view.join);
   assert.deepEqual(again.view.bag.map(e => e.name), ['白贝壳']);
   revokeHarborAccess(config);
   assert.equal((await b.post('close', {}, current.session)).status, 403);
 });
 
-test('standalone harbor can start without artwork, prints a requested code only in the terminal and fails closed without SDK', async t => {
+test('standalone harbor can open local saves without artwork, pairing or SDK', async t => {
   const {start, base, home} = await fixture(t);
   unlinkSync(join(base, 'ui/town-cast.webp'));
   await assert.rejects(start({model:'demo/harbor'}), {code:'ERR_MODULE_NOT_FOUND'});
@@ -107,13 +106,10 @@ test('standalone harbor can start without artwork, prints a requested code only 
   const lines = [];
   t.mock.method(console, 'log', text => lines.push(text));
   const {origin, post} = await start({save:true});
-  const code = lines.at(-1);
-  assert.ok(/^[\w-]{24}$/.test(code));
-  for (const path of ['/', '/ui/play.js']) {
-    assert.ok(!(await (await fetch(origin + path)).text()).includes(code));
-  }
+  assert.deepEqual(lines, []);
   assert.equal((await fetch(origin + '/ui/town-cast.webp')).status, 404);
-  assert.equal((await post('start', {code})).status, 200);
+  assert.equal((await post('start', {local:true})).status, 200);
+  assert.equal(existsSync(join(home, '.ema-harbor-access')), false);
 });
 
 test('island serves only the 3D game, requires an explicit island start and keeps the trial offline', async t => {
@@ -140,24 +136,21 @@ test('island serves only the 3D game, requires an explicit island start and keep
   assert.ok(joined.view.isle.map && joined.view.isle.edit);
   assert.equal(existsSync(join(home, '.ema-harbor')), false);
   assert.equal(existsSync(join(home, '.ema-harbor-access')), false);
-  await assert.rejects(isle({source:true,save:true}), /SOURCE_TRIAL_ONLY/);
-  await assert.rejects(isle({source:true,model:'demo/isle'}), /SOURCE_TRIAL_ONLY/);
+  await assert.rejects(isle({source:true,model:'demo/isle'}), /SOURCE_OFFLINE_ONLY/);
 });
 
-test('local 3D saves use a distinct slot, one-time consent and no model by default', async t => {
+test('local 3D saves use a distinct slot, keep map edits and reject duplicate opens without displacing play', async t => {
   const {start, isle} = await fixture(t);
   const lines = [];
   t.mock.method(console, 'log', text => lines.push(text));
   async function enter(launch, island) {
     const app = await launch({save:true});
-    const code = lines.at(-1);
-    assert.match(code, /^[\w-]{24}$/);
-    for (const path of ['/', '/ui/play.js']) assert.ok(!(await (await fetch(app.origin + path)).text()).includes(code));
-    const options = island ? {isle:true,code} : {code};
+    assert.deepEqual(lines, []);
+    const options = island ? {isle:true,local:true} : {local:true};
     const opened = await (await app.post('start',options)).json();
     assert.equal(opened.mode, 'saved');
     assert.equal(opened.life.available, false);
-    assert.equal((await app.post('start', options)).status, 403);
+    assert.equal((await app.post('start', options)).status, 409);
     const act = async (ref, args={}) => (await app.post('act', {requestId:randomUUID(),ref,...args},opened.session)).json();
     const joined = await act(opened.view.join);
     assert.equal(joined.receipt.status,'committed');
@@ -175,4 +168,31 @@ test('local 3D saves use a distinct slot, one-time consent and no model by defau
   const resumed = await enter(isle, true);
   assert.equal(resumed.view.isle.map,changed.view.isle.map);
   await resumed.close();
+});
+
+test('both source games share the packaged offline slots and serve their generated renderer modules', async t => {
+  const {start, isle, home} = await fixture(t);
+  const {playHarbor} = await import('../scripts/play-harbor.mjs');
+  const {playIsle} = await import('../scripts/play-isle.mjs');
+  for (const [source, packaged, name, body] of [[playHarbor, start, 'pixi', {local:true}],
+    [playIsle, isle, 'isle', {local:true,isle:true}]]) {
+    const app = await start({source:true, save:true}, source);
+    const script = await fetch(`${app.origin}/ui/town-${name}.js`);
+    assert.equal(script.status, 200);
+    assert.match(script.headers.get('content-type'), /javascript/);
+    assert.ok((await script.text()).length > 1000);
+    const opened = await (await app.post('start', body)).json();
+    assert.equal(opened.mode, 'saved');
+    const requestId = randomUUID();
+    const joined = await (await app.post('act', {requestId, ref:opened.view.join}, opened.session)).json();
+    assert.equal(joined.receipt.status, 'committed');
+    await app.close();
+    const next = await packaged();
+    const resumed = await (await next.post('start', body)).json();
+    assert.equal(resumed.mode, 'saved');
+    const receipt = await (await next.post('receipt', {requestId}, resumed.session)).json();
+    assert.deepEqual(receipt.receipt, joined.receipt);
+    await next.close();
+  }
+  assert.equal(existsSync(join(home, '.ema-harbor-access')), false);
 });

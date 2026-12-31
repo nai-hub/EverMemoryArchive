@@ -60,7 +60,7 @@ export async function preview({town=false,choose,sceneTools=false,multiworld=fal
   // pass a synthetic provider explicitly, never through a browser parameter.
   if(harborFixture&&(!harborFixture.generate||!harborFixture.listModels))throw Error('Missing synthetic transport');
   const harbor=town && (harborOptions?createHarborHost(harborOptions):createHarborAccess({
-    root:process.env.PENGUIN_HOME??join(homedir(),'.penguin/data'),projectId:'default_project',
+    root:process.env.PENGUIN_HOME??join(homedir(),'.penguin/data'),projectId:'default_project',localSaves:true,
     ...(harborFixture&&{sdk,sdkPath:harborFixture.sdkPath,generate:harborFixture.generate,listModels:harborFixture.listModels})
   }));
   const generated=new Map();

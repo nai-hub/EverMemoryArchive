@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { modelReservation } from './gate.mjs';
-import { createHarborHost, isHarborPairRequest } from './harbor-host.mjs';
+import { createHarborHost, isHarborLocalRequest, isHarborPairRequest } from './harbor-host.mjs';
 import { generatePenguin, listPenguinModels } from './penguin.mjs';
 import { digest } from './runtime.mjs';
 import { acquireHandover, databaseExists, exists, privateDir, privateFile } from './town-maintenance.mjs';
@@ -56,8 +56,10 @@ function scope({ root, projectId, clock = Date.now, sdkPath, sdk, listModels = l
     check(databaseExists(lock) || create);
     const unlock = acquireHandover(folder);
     try {
-      const next = update(exists(file) ? read() : undefined);
+      const previous = exists(file) ? read() : undefined;
+      const next = update(previous);
       if (!next) return;
+      if (previous?.revocation && !next.revocation) next.revocation = previous.revocation;
       const temporary = join(folder, randomUUID() + '.tmp');
       writeFileSync(temporary, JSON.stringify(next), { mode: 0o600, flag: 'wx' });
       renameSync(temporary, file);
@@ -131,18 +133,39 @@ function scope({ root, projectId, clock = Date.now, sdkPath, sdk, listModels = l
     }
     return authorized() ? trusted : undefined;
   }
-  const revoke = () => change(false, () => ({ subject, state: 'revoked' }));
-  return { issue, consume, bind, revoke, catalog };
+  // Opening an offline save neither issues nor consumes a paired grant. Only
+  // explicit revocation interrupts an existing local session across processes.
+  function offline() {
+    const revision = () => exists(file) ? read().revocation : undefined;
+    const previous = revision();
+    return { subject, authorized: () => home === homedir() && uid === process.getuid() && previous === revision() };
+  }
+  const revoke = () => change(true, () => ({ subject, state: 'revoked', revocation: randomUUID() }));
+  return { issue, consume, bind, offline, revoke, catalog };
 }
 
 export const issueHarborAccess = (options, modelId) => scope(options).issue(modelId);
 export function revokeHarborAccess(options) { scope(options).revoke(); }
 
 export function createHarborAccess(options) {
-  const { clock = Date.now, signal } = options;
+  const { clock = Date.now, signal, localSaves = false } = options;
   const local = scope(options);
   const memory = createHarborHost({ clock });
+  const direct = new Map();
   let saved, pairing, stopping, closed = !!signal?.aborted;
+
+  async function openLocal(entry, request, isle) {
+    if (!entry.trusted?.authorized()) {
+      if (entry.host) await entry.host.close();
+      if (closed) return fail(403, 'FORBIDDEN');
+      entry.trusted = local.offline();
+      entry.host = createHarborHost({ clock, trusted: entry.trusted });
+    }
+    const response = await entry.host.handle({ ...request, body: isle ? { isle: true } : {} });
+    if (closed) return fail(403, 'FORBIDDEN');
+    if (response.status === 200) entry.session = response.body.session;
+    return response;
+  }
 
   async function pair(request) {
     const grant = local.consume(request.body.code);
@@ -164,6 +187,17 @@ export function createHarborAccess(options) {
   }
   async function handle(request) {
     if (closed) return fail(403, 'FORBIDDEN');
+    if (isHarborLocalRequest(request)) {
+      if (localSaves !== true) return fail(403, 'FORBIDDEN');
+      const isle = request.body.isle === true;
+      const entry = direct.get(isle) ?? {};
+      if (entry.opening) return fail(409, 'BUSY');
+      direct.set(isle, entry);
+      entry.opening = openLocal(entry, request, isle);
+      try { return await entry.opening; }
+      catch { return fail(503, 'NEEDS_ATTENTION'); }
+      finally { entry.opening = undefined; }
+    }
     if (isHarborPairRequest(request)) {
       if (pairing) return invalid();
       pairing = pair(request);
@@ -171,13 +205,18 @@ export function createHarborAccess(options) {
       catch { return fail(503, 'NEEDS_ATTENTION'); }
       finally { pairing = undefined; }
     }
-    if (saved && request?.headers?.['x-ema-session'] === saved.session) return saved.host.handle(request);
+    const session = request?.headers?.['x-ema-session'];
+    for (const entry of direct.values()) {
+      if (session && session === entry.session) return entry.host.handle(request);
+    }
+    if (saved && session === saved.session) return saved.host.handle(request);
     return memory.handle(request);
   }
   function close() {
     closed = true;
     signal?.removeEventListener('abort', abort);
-    return stopping ??= Promise.all([memory.close(), saved?.host.close(), pairing]).then(() => {});
+    return stopping ??= Promise.all([memory.close(), saved?.host.close(), pairing,
+      ...[...direct.values()].flatMap(entry => [entry.host?.close(), entry.opening])]).then(() => {});
   }
   const abort = () => { void close().catch(() => {}); };
   signal?.addEventListener('abort', abort, { once: true });

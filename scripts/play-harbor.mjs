@@ -55,6 +55,11 @@ function gameFiles({isle, source, model}) {
         const built = await isleBundle({development:true});
         return path.endsWith('.js') ? built.bundle : built.license;
       }
+      if (path === 'ui/town-pixi.js' || path === 'ui/town-pixi.LICENSE.txt') {
+        const {pixiBundle} = await import('./pixi-bundle.mjs');
+        const built = await pixiBundle({module:true});
+        return path.endsWith('.js') ? built.bundle : built.license;
+      }
       return readFileSync(file(path));
     }
     // The game shell has a text view. A missing graphic must not lock a player out.
@@ -67,19 +72,19 @@ function gameFiles({isle, source, model}) {
   return {pages, load};
 }
 
-export async function playHarbor({save = false, model} = {}) {
-  return playGame({save, model});
+export async function playHarbor({source = false, model} = {}) {
+  return playGame({source, model});
 }
 
-export async function playGame({isle = false, source = false, save = false, model} = {}) {
-  if (source && (!isle || save || model)) throw Error('SOURCE_TRIAL_ONLY');
+export async function playGame({isle = false, source = false, model} = {}) {
+  if (source && model) throw Error('SOURCE_OFFLINE_ONLY');
   const {pages, load} = gameFiles({isle, source, model});
   const {root, projectId, sdkPath} = await load('local.mjs');
   const {createHarborAccess, issueHarborAccess} = await load('engine/harbor-access.mjs');
   const options = {root, projectId};
   // Even a valid AI code cannot activate a model in an offline process.
   if (model) Object.assign(options, {sdkPath, sdk: await import(pathToFileURL(sdkPath).href)});
-  const harbor = source ? (await load('engine/harbor-host.mjs')).createHarborHost() : createHarborAccess(options);
+  const harbor = createHarborAccess({...options, localSaves:true});
   let origin, stopping;
   const server = createServer({requestTimeout:12000, headersTimeout:5000}, async (req, res) => {
     const send = (status, data, type = 'application/json') => {
@@ -127,10 +132,10 @@ export async function playGame({isle = false, source = false, save = false, mode
   try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    if (save || model) {
+    if (model) {
       console.log('即将签发新码，本项目此前的海港和潮见岛许可将失效。');
       const {code} = await issueHarborAccess(options, model);
-      console.log(model ? '独立 AI 存档，需在游戏中另行确认费用才会启用模型。' : '本机离线存档');
+      console.log('独立 AI 存档，需在游戏中另行确认费用才会启用模型。');
       console.log('请在 120 秒内将一次码填入「本机存档」，请勿分享。');
       console.log(code);
     }
@@ -147,8 +152,8 @@ export async function gameCLI(isle = false) {
   if (args[0] === '--') args.shift();
   const game = isle ? 'isle' : 'harbor';
   const title = isle ? '潮见岛 3D' : '海港';
-  const usage = `pnpm play:${game} [-- --save | -- --model 模型ID${isle ? ' | -- --source' : ''}]`;
-  const source = isle && args.length === 1 && args[0] === '--source';
+  const usage = `pnpm play:${game} [-- --source | -- --save | -- --model 模型ID]`;
+  const source = args[0] === '--source' && (args.length === 1 || (args.length === 2 && args[1] === '--save'));
   if (args.length === 1 && args[0] === '--help') return console.log(usage);
   if (args.length && !source && !(args.length === 1 && args[0] === '--save') &&
       !(args.length === 2 && args[0] === '--model' && args[1])) {
@@ -156,10 +161,10 @@ export async function gameCLI(isle = false) {
     return console.error(usage);
   }
   try {
-    const app = await playGame({isle, source, save:args[0] === '--save', model:args[1]});
+    const app = await playGame({isle, source, model:args[0] === '--model' ? args[1] : undefined});
     console.log(`EMA~异世界朋友收集 · ${title} · 仅本机可用 · Ctrl+C 结束`, app.origin);
-    if (source) console.log('源码开发模式仅临时试玩。刷新页面会重新生成界面。');
-    if (!args.length) console.log(`临时试玩无需一次码。要继续离线存档，请运行 pnpm play:${game} -- --save。`);
+    if (source) console.log('源码开发模式。刷新页面会重新生成界面。');
+    if (args[0] !== '--model') console.log('可以直接读取本机存档，也可以选择临时试玩。');
     const stop = () => app.close().catch(() => {
       console.error(`${title}未正常关闭，请先核对独立存档。`);
       process.exitCode = 1;

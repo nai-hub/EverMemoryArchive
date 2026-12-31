@@ -30,14 +30,15 @@ function headersAdmitted(headers, query) {
   return !Object.keys(headers).some(k => /^x-ema-/i.test(k) && !['x-ema-harbor', 'x-ema-session'].includes(k));
 }
 
-// The local pairing port strips the one-use code before forwarding a start.
-// Apply the same request boundary before it may touch any private file.
+// Apply the same request boundary before opening a local save or pairing.
 const jsonPost = headers => /^application\/json(?:\s*;|$)/i.test(headers['content-type']);
-export function isHarborPairRequest({ path, method, headers = {}, query = {}, body } = {}) {
+function saveRequest({ path, method, headers = {}, query = {}, body } = {}, key) {
   return path === '/harbor/start' && method === 'POST' && headersAdmitted(headers, query) &&
     headers['x-ema-session'] === undefined && jsonPost(headers) &&
-    (exact(body, 'code') || (exact(body, 'code', 'isle') && body.isle === true));
+    (exact(body, key) || (exact(body, key, 'isle') && body.isle === true));
 }
+export const isHarborPairRequest = request => saveRequest(request, 'code');
+export const isHarborLocalRequest = request => saveRequest(request, 'local') && request.body.local === true;
 
 // Pass trusted only for a single user whose identity the enclosing service
 // independently rechecks. A project-wide role or a browser header cannot do so.
