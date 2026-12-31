@@ -197,6 +197,9 @@ importers:
       pixi.js:
         specifier: 8.24.0
         version: 8.24.0
+      three:
+        specifier: 0.180.0
+        version: 0.180.0
 
 packages:
 
@@ -395,6 +398,9 @@ packages:
   pixi.js@8.24.0:
     resolution: {integrity: sha512-7RiwAqZAtePa9t52rQkeP/thD6uvfo+mN3/ysJAdTvfYmYhB9Oe7DtDrQ0CZrM03j4dVUC5UbI2VBtGFY1potw==}
 
+  three@0.180.0:
+    resolution: {integrity: sha512-o+qycAMZrh+TsE01GqWUxUIKR1AL0S8pq7zDkYOQw8GqfX8b8VoCKYUoHbhiX5j+7hr8XsuHDVU6+gkQJQKg9w==}
+
   tiny-lru@11.4.7:
     resolution: {integrity: sha512-w/Te7uMUVeH0CR8vZIjr+XiN41V+30lkDdK+NRIDCUYKKuL9VcmaUEmaPISuwGhLlrTGh5yu18lENtR9axSxYw==}
     engines: {node: '>=12'}
@@ -542,5 +548,7 @@ snapshots:
       ismobilejs: 1.1.1
       parse-svg-path: 0.2.0
       tiny-lru: 11.4.7
+
+  three@0.180.0: {}
 
   tiny-lru@11.4.7: {}
