@@ -186,7 +186,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
         view.walk=travel.position(row);
         if(harbor){
           if(isle){
-            view.isle=isle.view(nearby);
+            view.isle=isle.view(nearby,trip?undefined:row.place);
             if(!trip)view.isle.edit=issue('edit');
           }
           view.area=row.place;

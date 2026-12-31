@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { handCount } from './object-rules.mjs';
 import { disposeChimes, freeRack, installChime } from './player-coast.mjs';
 import { chimeState, playerFree } from './player-world.mjs';
-import { residentSQL } from './residents.mjs';
+import { residentSQL, residentSurvey } from './residents.mjs';
 import { digest } from './runtime.mjs';
 import { beforeCommit } from './store.mjs';
 import { worldLimit, worldText } from './world.mjs';
@@ -37,6 +37,10 @@ export function coastExchange(store, nearby) {
   const refs = new Map();
   const clock = () => one('SELECT tick FROM world_clock').tick;
   const latest = db.prepare('SELECT * FROM coast_exchange WHERE itemId=? ORDER BY rowid DESC LIMIT 1');
+  const survey = residentSurvey(db);
+  const contactScope = (player,role) => digest(survey
+    ? [player,role,survey.position(role.place,role.id)] : [player,role]);
+  const installScope = (role,rack,step) => digest(step ? [role,rack,step] : [role,rack]);
 
   function scene(actorId, time, tick) {
     if (one(`SELECT 1 FROM environment_advance UNION ALL SELECT 1 FROM environment_effects
@@ -70,12 +74,14 @@ export function coastExchange(store, nearby) {
     for (const role of roles) {
       if (!human && role.place === 'square' && own.length) {
         const rack = freeRack(db, tick);
-        if (rack) for (const unit of own) result.push({ kind: 'install', unit, rack, scope: digest([role, rack]),
-          place: 'square', previous: latest.get(unit.id)?.eventId ?? null, label: `贡献并安装${unit.name}（转为公共陈设）` });
+        const step = rack && survey?.rackPlan(role);
+        if (rack && (!survey || step)) for (const unit of own) result.push({
+          kind: 'install', unit, rack, step, scope: installScope(role,rack,step), place: 'square',
+          previous: latest.get(unit.id)?.eventId ?? null, label: `贡献并安装${unit.name}（转为公共陈设）` });
       }
       if (!inContact(player, role)) continue;
       const peerId = human ? role.id : player.actorId;
-      peers.set(peerId, { peerId, name: human ? role.name : '居民玩家', scope: digest([player, role]), place: role.place });
+      peers.set(peerId, { peerId, name: human ? role.name : '居民玩家', scope: contactScope(player,role), place: role.place });
     }
     // Both directions compute the same scope. Departure and return, permission
     // changes, a new presence or moving the object invalidate it permanently.
@@ -147,8 +153,9 @@ export function coastExchange(store, nearby) {
     function itemIntact() {
       if (kind === 'install') return !!one(`SELECT 1 FROM world_entities e
         JOIN world_entities rack ON rack.id=e.parentId AND rack.id='coast-rack'
+        JOIN entity_containers slot ON slot.entityId=rack.id AND slot.opened=1 AND slot.capacity=2
         WHERE e.id=? AND e.revision=? AND e.state=? AND e.owner IS NULL AND e.holderId IS NULL
-        AND rack.revision=? AND ${playerFree}`, unit.id, unit.revision + 1,
+        AND rack.placeId='square' AND rack.fixed=1 AND rack.revision=? AND ${playerFree}`, unit.id, unit.revision + 1,
         JSON.stringify({ installation: receiptId }), choice.rack + 1);
       const holder = kind === 'decline' ? peerId : actorId;
       const revision = unit.revision + Number(kind === 'accept');
@@ -161,8 +168,9 @@ export function coastExchange(store, nearby) {
       const role = roles[0];
       if (!role) return false;
       if (kind === 'install') {
-        if (digest([role, choice.rack]) !== scope) return false;
-      } else if (digest([player, role]) !== scope || !inContact(player, role)) return false;
+        if (installScope(role,choice.rack,choice.step) !== scope ||
+            (survey && !survey.arrived(actorId,choice.step,receiptId))) return false;
+      } else if (contactScope(player,role) !== scope || !inContact(player, role)) return false;
       if (turn && digest(running(roleId) ?? null) !== digest(turn)) return false;
       if (checkRole && (!itemIntact() || checkRole() !== true)) return false;
       const at = now();
@@ -185,6 +193,7 @@ export function coastExchange(store, nearby) {
       check(db.prepare(`INSERT INTO coast_exchange(eventId,receiptId,kind,actorId,peerId,itemId,itemRevision,previous,place,scope,tick,untilMs)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(eventId, receiptId, kind, actorId, peerId, unit.id, unit.revision,
         previous, place, scope, tick, time + seconds * 1000).changes === 1);
+      if (kind === 'install' && survey) survey.recordStep(actorId,choice.step,receiptId);
       if (fence) fence(finalCheck); // compose with the sole resident guard
       else beforeCommit(db, finalCheck);
       db.exec('RELEASE coast_choice');
@@ -204,7 +213,7 @@ export function coastExchange(store, nearby) {
       ORDER BY x.rowid DESC LIMIT 1`,row.actorId,row.place,time,tick-seconds);
     if(!entry || latest.get(entry.itemId)?.eventId!==entry.eventId)return;
     const {player,roles}=scene(entry.actorId,time,tick),role=roles[0];
-    if(!role || !inContact(player,role) || digest([player,role])!==entry.scope)return;
+    if(!role || !inContact(player,role) || contactScope(player,role)!==entry.scope)return;
     return role.name+{offer:'向你提议赠送贝壳风铃。',accept:'已收下贝壳风铃。',
       decline:'谢绝了贝壳风铃。',withdraw:'撤回了赠礼提议。'}[entry.kind];
   }

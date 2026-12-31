@@ -12,6 +12,7 @@ const exact = (value, ...keys) => value && typeof value === 'object' && !Array.i
 const landing = place => ({ ...LANDINGS[place] });
 const offset = ({x,y}) => y * SIZE + x;
 const direction = { N:[0,-1], S:[0,1], E:[1,0], W:[-1,0] };
+const rack = {x:26,y:20}, approach = {x:26,y:21};
 
 function validEdit(edit) {
   if (!Number.isSafeInteger(edit?.version) || edit.version < 1) return false;
@@ -25,7 +26,12 @@ function validEdit(edit) {
 
 // The finite grid is shared by players and native move. Check the exact
 // directed region transitions as well as each physical step, also on arrival.
-function survey(map,admitted) {
+function survey(map,admitted,occupied = []) {
+  let walking = map;
+  for (const point of occupied) {
+    const i = offset(point);
+    walking = walking.slice(0,i) + '#' + walking.slice(i+1);
+  }
   const region = p => canStand(map,p) ? regionAt(p) : null;
   function validPath(path,allowed) {
     return path.length > 1 && path.length <= SIZE * SIZE && path.every((p,i) => {
@@ -33,11 +39,11 @@ function survey(map,admitted) {
       if (!allowed.has(here)) return false;
       if (!i) return true;
       const previous = path[i-1], from = region(previous);
-      return (here === from || allowed.get(from).has(here)) && canStep(map,previous,p);
+      return (here === from || allowed.get(from).has(here)) && canStep(walking,previous,p);
     });
   }
   function route(from,to,allowed) {
-    const path = isleRoute(map,from,to);
+    const path = isleRoute(walking,from,to);
     return path && validPath(path,allowed) ? path : null;
   }
   function course(from,walk,allowed) {
@@ -45,7 +51,7 @@ function survey(map,admitted) {
     if (walk.direction) {
       const [dx,dy] = direction[walk.direction];
       to = { x:from.x+dx, y:from.y+dy };
-      if (!canStep(map,from,to)) return null;
+      if (!canStep(walking,from,to)) return null;
     }
     const path = route(from,to,allowed);
     if (!path) return null;
@@ -76,6 +82,58 @@ export function islandWorld(db,fresh) {
     return row;
   }
   history(); // Never reseed or discard a damaged save.
+  // Only the isolated island has local steps. The core's place revision
+  // changes on district exit, so coming back never restores an old footfall.
+  db.exec(`CREATE TABLE IF NOT EXISTS isle_role_steps(
+    receiptId TEXT PRIMARY KEY REFERENCES world_calls(receipt_id) DEFERRABLE INITIALLY DEFERRED,
+    actorId TEXT NOT NULL REFERENCES world_actors, place TEXT NOT NULL REFERENCES world_places,
+    actorRevision INTEGER NOT NULL, terrain INTEGER NOT NULL, x INTEGER NOT NULL, y INTEGER NOT NULL,
+    path TEXT NOT NULL) STRICT`);
+  const standing = `SELECT s.* FROM isle_role_steps s JOIN world_actors a
+    ON s.actorId=a.id AND s.place=a.place AND s.actorRevision=a.revision`;
+  const latest = db.prepare(`${standing} WHERE a.id=? AND a.place=? ORDER BY s.rowid DESC LIMIT 1`);
+  const others = db.prepare(`${standing} WHERE a.id<>?`);
+  function position(place,id) {
+    const step = latest.get(id,place);
+    return step ? {x:step.x,y:step.y} : friendAt(place,id);
+  }
+  const dropped = () => db.prepare(`SELECT g.x,g.y FROM coast_ground g JOIN world_entities e
+    ON e.id=g.id AND e.placeId=g.place AND e.revision=g.revision`).all();
+  function occupiedByOther(id) {
+    if ([...others.all(id),...dropped()].some(p => offset(p) === offset(approach))) return true;
+    if (db.prepare(`SELECT 1 FROM player_binding b JOIN coast_position p USING(actorId)
+      WHERE p.x=? AND p.y=?`).get(approach.x,approach.y)) return true;
+    // An accepted grid step reserves its endpoint and both diagonal corners.
+    const trip = db.prepare('SELECT path FROM player_travel JOIN coast_course USING(receiptId)').get();
+    if (!trip) return false;
+    const path = JSON.parse(trip.path);
+    return path.some((p,i) => i && (p.x === approach.x || path[i-1].x === approach.x) &&
+      (p.y === approach.y || path[i-1].y === approach.y));
+  }
+  function rackPlan(role) {
+    const {map,version} = current.get();
+    if (role.place !== 'square' || !canStep(map,approach,rack) || occupiedByOther(role.id)) return null;
+    const from = position(role.place,role.id);
+    const path = isleRoute(map,from,approach);
+    if (!path || path.some(p => regionAt(p) !== role.place)) return null;
+    return {version,actorRevision:role.revision,path};
+  }
+  // The existing exchange and native receipt share this transaction. A
+  // rejected choice leaves both the chime and the actor where they were.
+  function recordStep(actorId,plan,receiptId) {
+    check(db.isTransaction && db.prepare(`INSERT INTO isle_role_steps
+      SELECT e.receiptId,e.actorId,e.place,a.revision,?,?,?,? FROM coast_exchange e
+      JOIN world_actors a ON a.id=e.actorId AND a.place=e.place
+      WHERE e.actorId=? AND e.receiptId=? AND e.kind='install' AND e.place='square' AND a.revision=?`)
+      .run(plan.version,approach.x,approach.y,JSON.stringify(plan.path),actorId,receiptId,plan.actorRevision).changes === 1);
+  }
+  function arrived(id,plan,receiptId) {
+    const step = latest.get(id,'square'), {map,version} = current.get();
+    return step?.receiptId === receiptId && step.actorRevision === plan.actorRevision &&
+      step.terrain === version && version === plan.version && step.path === JSON.stringify(plan.path) &&
+      plan.path.every((p,i) => i === 0 || canStep(map,plan.path[i-1],p)) &&
+      step.x === approach.x && step.y === approach.y && canStep(map,approach,rack) && !occupiedByOther(id);
+  }
   function admitted(player) {
     const allowed = new Map();
     for (const {placeId} of db.prepare(`SELECT placeId FROM world_place_meta WHERE isolatedZone IS NULL
@@ -85,28 +143,28 @@ export function islandWorld(db,fresh) {
     for (const {src,dst} of db.prepare('SELECT src,dst FROM world_edges').all()) allowed.get(src)?.add(dst);
     return allowed;
   }
-  const layout = () => survey(current.get().map,admitted);
+  const layout = () => survey(current.get().map,admitted,others.all(''));
   // A role only sees its own reachable public exits. The core reconstructs
   // this list inside the write transaction and fences move refs by version.
   function exits(personaId,place,candidates) {
-    const {map,version} = current.get(), allowed = admitted(), from = friendAt(place,personaId);
-    const chart = survey(map,admitted);
-    return { version, exits:candidates.filter(({id}) => {
+    const {map,version} = current.get(), allowed = admitted(), from = position(place,personaId);
+    const chart = survey(map,admitted,others.all(personaId));
+    return { version:[version,from], exits:candidates.filter(({id}) => {
       const to = friendAt(id,personaId);
       return from && to && chart.route(from,to,allowed);
     }) };
   }
   function friend(place,id) {
-    const point = friendAt(place,id);
+    const point = position(place,id);
     check(point);
     return { ...point, approach:landing(place) };
   }
   // A low fence can prevent handing over an object without blocking speech.
   function audible(point,place,id) {
-    const other = friendAt(place,id);
+    const other = position(place,id);
     return !!other && regionAt(point) === place && distance(point,other) <= 2.3;
   }
-  function view(describe) {
+  function view(describe,place) {
     const {map,version,canUndo,canRedo} = db.prepare(`SELECT map,version,undo<>'[]' canUndo,redo<>'[]' canRedo
       FROM isle_landscape WHERE singleton=1`).get();
     const people = db.prepare(`SELECT a.id,a.place,d.displayName name FROM world_actors a
@@ -116,7 +174,14 @@ export function islandWorld(db,fresh) {
       JOIN mat_lights l ON l.place=a.place AND l.lit=1
       WHERE a.id IN ('sage','star','tide') ORDER BY a.id`).all()
       .map(person => ({name:person.name, ...describe(person)}));
-    return { map,version,canUndo:!!canUndo,canRedo:!!canRedo,people };
+    const fixtures = [];
+    if (place === 'square') {
+      const site = db.prepare(`SELECT e.name FROM world_entities e JOIN mat_lights l ON l.place=e.placeId AND l.lit=1
+        JOIN world_place_meta m ON m.placeId=e.placeId AND m.isPrivate=0 AND m.isolatedZone IS NULL
+        WHERE e.id='coast-rack' AND e.fixed=1 AND e.placeId='square'`).get();
+      if (site) fixtures.push({name:site.name,...rack,approach:{...approach}});
+    }
+    return { map,version,canUndo:!!canUndo,canRedo:!!canRedo,people,fixtures };
   }
   function edit(input,point) {
     const {map,version,undo,redo} = history();
@@ -138,12 +203,10 @@ export function islandWorld(db,fresh) {
     }
     check(validIsland(next));
     if (next === map) return blocked('这里没有可更改的地块。');
-    // All buildings, fixtures, spawn points and every possible resident seat
-    // are protected by validIsland. A dropped object uses its actual revision.
-    const occupied = db.prepare(`SELECT g.x,g.y FROM coast_ground g JOIN world_entities e
-      ON e.id=g.id AND e.placeId=g.place AND e.revision=g.revision`).all();
-    if ([point,...occupied].some(p => next[offset(p)] !== map[offset(p)])) {
-      return blocked('脚下或物品所在的地块不能改动。请先移开。');
+    // Only current placements are occupied. Arrival in another district or
+    // picking an item back up immediately releases its earlier cell.
+    if ([point,...others.all(''),...dropped()].some(p => next[offset(p)] !== map[offset(p)])) {
+      return blocked('人物或物品所在的地块不能改动。请先移开。');
     }
     check(db.prepare(`UPDATE isle_landscape SET version=version+1,map=?,undo=?,redo=?
       WHERE singleton=1 AND version=?`).run(next,JSON.stringify(undo),JSON.stringify(redo),version).changes === 1);
@@ -151,6 +214,6 @@ export function islandWorld(db,fresh) {
   }
   // Each public district is larger than the hearing radius. Directly
   // connected places can be a bridge apart, not merely across a door.
-  const roleSurvey = Object.freeze({exits, adjacentHearing:false});
+  const roleSurvey = Object.freeze({exits, adjacentHearing:false, position, rackPlan, recordStep, arrived});
   return Object.freeze({ landing, layout, version, roleSurvey, friend, audible, view, validEdit, edit });
 }

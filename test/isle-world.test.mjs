@@ -33,7 +33,7 @@ function fixture(t,withLife = false) {
   const dir = host && mkdtempDisposableSync(join(tmpdir(),'ema-isle-'));
   const lab = labWorld({coast:true,harbor:true,isle:true,clock:() => ms,host,file:dir && join(dir.path,'trial.sqlite')});
   const {core,store,player,life} = lab;
-  t.after(async () => { await life?.close(); core.close(); dir?.remove(); });
+  t.after(async () => { if (store.db.isOpen) { await life?.close(); core.close(); } dir?.remove(); });
   const one = (sql,...args) => store.db.prepare(sql).get(...args);
   const view = () => player.state();
   const act = (ref,body) => player.act(request(ref,body));
@@ -54,7 +54,7 @@ function fixture(t,withLife = false) {
   const say = text => committed(act(view().listeners[0].ref,{text}));
   async function pulse() { core.drain(); await life.pulse(core); core.drain(); }
   committed(act(view().join));
-  return {...lab,view,one,act,draw,go,begin,advance,use,say,pulse,requests,replies};
+  return {...lab,view,one,act,draw,go,begin,advance,use,say,pulse,requests,replies,host};
 }
 
 test('潮见岛 · 一次码只选独立档，重开保留本人的布局、撤销、位置、实物和原回执',async t => {
@@ -334,4 +334,157 @@ test('潮见岛 · 不将任一已有海港档隐式转为另一种地图',() =>
     assert.throws(() => labWorld({...opts,isle:!isle}),/LAYOUT_MISMATCH/);
     labWorld(opts).core.close();
   }
+});
+
+const rack = {x:26,y:20}, approach = {x:26,y:21}, starSeat = {x:27,y:22};
+const choice = (input,pattern,callId) => tool('handoff',{
+  ref:data(input).scene.handoffs.find(e => pattern.test(e.label)).ref
+},callId);
+async function chime(t) {
+  const f = fixture(t,true);
+  assert.deepEqual(f.view().isle.fixtures,[]);
+  committed(f.act(f.view().floor[0].ref));
+  f.go('beach'); committed(f.act(f.view().floor[0].ref));
+  f.go('market'); f.use('craft'); f.go('square');
+  assert.deepEqual(f.view().isle.fixtures,[{name:'公共风铃架',...rack,approach}]);
+  const item = () => ({...f.one("SELECT id,owner,holderId,parentId,revision FROM world_entities WHERE name='贝壳风铃'")});
+  const star = () => {
+    const {x,y} = f.view().isle.people.find(e => e.look==='star');
+    return {x,y};
+  };
+  async function turn(select) {
+    f.advance(6000);
+    f.say('今天海风好大。');
+    f.replies.push(select);
+    await f.pulse();
+  }
+  f.use('offer');
+  f.life.start({confirmed:true,player:f.player});
+  await turn(input => choice(input,/^接受/,'receive'));
+  const accepted = item();
+  assert.equal(accepted.owner,'star');
+  assert.deepEqual(star(),starSeat);
+  return {...f,item,accepted,star,turn};
+}
+
+test('潮见岛 · 原生安装风铃在同一回执落位，模型仅选择引用，离开再返回不复用旧站位',async t => {
+  const f = await chime(t);
+  await f.turn(input => choice(input,/^贡献并安装/,'rack-install'));
+  assert.equal(f.requests.length,4,JSON.stringify(f.life.status()));
+  assert.equal(result(f.requests[3]).status,'committed');
+  assert.match(result(f.requests[3]).message,/公共陈设/);
+  assert.ok(data(f.requests[2]).scene.handoffs.every(h => Object.keys(h).sort().join(',')==='label,ref'));
+  assert.doesNotMatch(JSON.stringify(f.requests),/"(?:x|y|path|approach|terrain|actorRevision)":|isle_role_steps|isle_landscape/);
+  const proof = f.one(`SELECT s.path,s.terrain,s.x,s.y,w.response,x.eventId,x.itemId FROM isle_role_steps s
+    JOIN coast_exchange x ON x.receiptId=s.receiptId AND x.actorId=s.actorId AND x.kind='install'
+    JOIN world_calls w ON w.receipt_id=x.receiptId JOIN world_effects e ON e.receipt_id=x.receiptId AND e.event_id=x.eventId
+    JOIN native_calls n ON n.receiptId=x.receiptId AND n.state='returned'
+    JOIN gate_attempt g ON g.id=n.attemptId AND g.state='settled' AND g.eligible=1
+    WHERE n.callId='rack-install' AND s.actorId='star'`);
+  assert.deepEqual(JSON.parse(proof.path),[starSeat,approach]);
+  assert.equal(proof.terrain,f.view().isle.version);
+  assert.equal(proof.itemId,f.accepted.id);
+  assert.deepEqual(JSON.parse(proof.response).eventIds,[proof.eventId]);
+  assert.equal(f.view().life.rack,1);
+  assert.deepEqual(f.item(),{...f.accepted,owner:null,holderId:null,parentId:'coast-rack',revision:f.accepted.revision+1});
+  assert.deepEqual(f.star(),approach);
+  blocked(f.draw('water',approach));
+  blocked(f.begin(approach));
+  f.go({x:29,y:22}); // Near the original seat, outside hearing range of the rack.
+  assert.deepEqual(f.view().listeners,[]);
+  f.go({x:24,y:21});
+  assert.equal(f.view().listeners[0].look,'star');
+  assert.equal(f.view().listeners[0].near,true);
+  await f.turn(input => tool('move',{
+    destinationRef:data(input).scene.destinations.find(d => d.name==='风铃工坊').destinationRef
+  },'to-workshop'));
+  assert.equal(f.one("SELECT place FROM world_actors WHERE id='star'").place,'market');
+  committed(f.draw('water',approach));
+  f.go('market');
+  await f.turn(input => tool('move',{
+    destinationRef:data(input).scene.destinations.find(d => d.name==='灯塔广场').destinationRef
+  },'back-to-square'));
+  assert.deepEqual(f.star(),starSeat);
+  assert.equal(f.one('SELECT count(*) n FROM isle_role_steps').n,1);
+});
+
+test('潮见岛 · 脚下被占、架前落差或目标沉水时不签发原生安装，口头声明不能替代安装',async t => {
+  const f = await chime(t);
+  const silent = () => sdk.assistantText('我已经把风铃挂上了。');
+  async function unavailable() {
+    const start = f.requests.length;
+    await f.turn(silent);
+    const options = data(f.requests[start]).scene.handoffs ?? [];
+    assert.equal(options.some(e => e.label.startsWith('贡献并安装')),false);
+    assert.deepEqual(f.star(),starSeat);
+    assert.deepEqual(f.item(),f.accepted);
+  }
+  f.go(approach); await unavailable(); f.go('square');
+  committed(f.draw('water',rack)); await unavailable(); committed(f.draw('undo'));
+  committed(f.draw('water',approach)); await unavailable(); committed(f.draw('undo'));
+  for (let i=0;i<2;i++) committed(f.draw('raise',approach,rack));
+  // Both cells are standable and within reach of each other. The route up
+  // to the two-cell plateau is still cut by a two-level drop on every side.
+  assert.ok(canStep(f.view().isle.map,approach,rack));
+  await unavailable();
+  assert.equal(f.one('SELECT count(*) n FROM isle_role_steps').n,0);
+});
+
+test('潮见岛 · 模型作出选择期间重画后撤销，旧安装引用不能移动角色或交付风铃',async t => {
+  const f = await chime(t);
+  await f.turn(input => {
+    const selected = choice(input,/^贡献并安装/,'stale-install');
+    committed(f.draw('water',approach)); committed(f.draw('undo'));
+    return selected;
+  });
+  assert.equal(result(f.requests[3]).reasonCode,'NOT_AVAILABLE');
+  assert.deepEqual(f.star(),starSeat);
+  assert.deepEqual(f.item(),f.accepted);
+  assert.equal(f.view().life.rack,0);
+  assert.equal(f.one('SELECT count(*) n FROM isle_role_steps').n,0);
+  assert.equal(f.one("SELECT count(*) n FROM coast_exchange WHERE kind='install'").n,0);
+});
+
+test('潮见岛 · 重开保留安装原件和已落位的角色，不续费或补走',async t => {
+  const f = await chime(t);
+  await f.turn(input => choice(input,/^贡献并安装/,'rack-save'));
+  const file = f.store.db.location(), ms = f.store.now(), item = f.item();
+  await f.life.close();
+  f.core.close();
+  const again = labWorld({file,host:f.host,coast:true,harbor:true,isle:true,clock:() => ms+1000});
+  try {
+    assert.equal(again.life.status().active,false);
+    committed(again.player.act(request(again.player.state().join)));
+    const view = again.player.state();
+    const {x,y} = view.isle.people.find(e => e.look==='star');
+    assert.deepEqual({x,y},approach);
+    assert.equal(view.life.rack,1);
+    assert.equal(again.store.db.prepare("SELECT id FROM world_entities WHERE parentId='coast-rack'").get().id,item.id);
+    assert.equal(again.store.db.prepare('SELECT count(*) n FROM isle_role_steps').get().n,1);
+    blocked(again.player.act(command(view.isle,'water',{points:[approach]})));
+    assert.equal(f.requests.length,4);
+  } finally {
+    await again.life.close();
+    again.core.close();
+  }
+});
+
+test('潮见岛 · 回执写入后架子被关闭，提交前复验回滚站位、原件、原生回执和安装事实',async t => {
+  const f = await chime(t);
+  let interrupted = 0;
+  f.store.db.function('close_rack',() => ++interrupted);
+  f.store.tx(db => db.exec(`CREATE TEMP TRIGGER island_interrupt AFTER INSERT ON world_calls
+    WHEN json_extract(NEW.origin,'$.callId')='rack-interrupted' AND EXISTS(
+      SELECT 1 FROM isle_role_steps WHERE receiptId=NEW.receipt_id)
+    BEGIN SELECT close_rack(); UPDATE entity_containers SET opened=0 WHERE entityId='coast-rack'; END`));
+  await f.turn(input => choice(input,/^贡献并安装/,'rack-interrupted'));
+  assert.equal(interrupted,1);
+  assert.equal(f.life.status().active,false);
+  assert.deepEqual(f.star(),starSeat);
+  assert.deepEqual(f.item(),f.accepted);
+  assert.equal(f.view().life.rack,0);
+  assert.equal(f.one('SELECT count(*) n FROM isle_role_steps').n,0);
+  assert.equal(f.one("SELECT count(*) n FROM coast_exchange WHERE kind='install'").n,0);
+  assert.equal(f.one("SELECT count(*) n FROM world_calls WHERE json_extract(origin,'$.callId')='rack-interrupted'").n,0);
+  assert.equal(f.one("SELECT opened FROM entity_containers WHERE entityId='coast-rack'").opened,1);
 });
