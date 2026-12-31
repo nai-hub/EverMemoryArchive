@@ -1,5 +1,5 @@
 import { publicationOrder } from './material.mjs';
-import { isResident, roleExitSQL } from './residents.mjs';
+import { isResident, roleExitSQL, residentSurvey } from './residents.mjs';
 import {customPack, bindWorldPack, modRevision} from './world-pack-context.mjs';
 import {objectRules, ensureEntityTables, OCCUPIABLE_TEMPLATES} from './object-rules.mjs';
 import {resolveDefId, salienceTierOf, getDef, visualCategoryOf, CONTAINER_CATEGORY_VALUES, VISUAL_CATEGORY_LABELS} from './item-catalog.mjs';
@@ -335,12 +335,16 @@ export function createWorld({ db, tx, now, authorize, publish, clock=now, person
     const exits = db.prepare(`SELECT p.id,p.name FROM world_edges e JOIN world_places p ON p.id=e.dst
       WHERE e.src=? AND ${roleExitSQL(db)} ORDER BY e.dst LIMIT ?`).all(actor.place, LIMIT + 1);
     if (exits.length > LIMIT) throw new Error('world scene exceeds rules v1');
+    const survey = residentSurvey(db);
+    const routes = survey?.exits(c.personaId, actor.place, exits);
     const itemRef = (kind, id, revision) => ref('entity', [[id, revision]], body?.contentVersion(id) ?? null);
     const s = {
       actor, ref, itemRef, viewer:c, lit:vision.lit, here: { name: actor.name, destinationRef: ref('floor') },
       items: [],
       inventory: [],
-      destinations: exits.map(row => ({ ...row, destinationRef: ref('exit', row.id) })),
+      destinations: routes
+        ? routes.exits.map(row => ({ ...row, destinationRef: ref('exit', row.id, routes.version) }))
+        : exits.map(row => ({ ...row, destinationRef: ref('exit', row.id) })),
       floorFull: false,
       handFull: false,
     };

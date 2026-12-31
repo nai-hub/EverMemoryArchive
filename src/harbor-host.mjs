@@ -35,7 +35,8 @@ function headersAdmitted(headers, query) {
 const jsonPost = headers => /^application\/json(?:\s*;|$)/i.test(headers['content-type']);
 export function isHarborPairRequest({ path, method, headers = {}, query = {}, body } = {}) {
   return path === '/harbor/start' && method === 'POST' && headersAdmitted(headers, query) &&
-    headers['x-ema-session'] === undefined && jsonPost(headers) && exact(body, 'code');
+    headers['x-ema-session'] === undefined && jsonPost(headers) &&
+    (exact(body, 'code') || (exact(body, 'code', 'isle') && body.isle === true));
 }
 
 // Pass trusted only for a single user whose identity the enclosing service
@@ -46,7 +47,6 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
   if (trusted !== undefined && (typeof principal !== 'string' || !principal.trim() || principal.length > 256 ||
       !principal.isWellFormed() || principal.includes('\0') || typeof trusted.authorized !== 'function' ||
       (provider !== undefined && typeof provider?.authorized !== 'function'))) throw Error('FORBIDDEN');
-  const savedSubject = trusted && digest(['ema-harbor-v1', principal]);
   const modelDigest = provider && digest(provider.model);
   const sessions = new Map(), closing = new Set();
   let closed = false, stopping, fault = false, latest = 0;
@@ -116,9 +116,10 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
     }
   }
 
-  function start() {
+  function start(isle) {
     if (sessions.size + closing.size >= (trusted ? 1 : memoryLimit)) return fail(409, 'BUSY');
-    const key = randomUUID(), subject = savedSubject || randomUUID();
+    // Separate namespace, including the disk slot, identity and receipt history.
+    const key = randomUUID(), subject = trusted ? digest([isle ? 'ema-isle-v1' : 'ema-harbor-v1', principal]) : randomUUID();
     const disk = trusted && acquireHarborSlot(subject, !!provider);
     let lab;
     try {
@@ -127,10 +128,10 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
       // and native dispatch, even while a pending worker outlives its window.
       const foreground = { until: 0 };
       const inFront = () => modelAllowed() && now() < foreground.until;
-      lab = labWorld({ coast: true, harbor: true, subject, file: disk?.file, clock: now,
+      lab = labWorld({ coast: true, harbor: true, isle, subject, file: disk?.file, clock: now,
         authorized, host: provider && { ...provider, authorized: inFront } });
       const { db } = lab.store;
-      const time = now(), s = { key, lab, disk, foreground, last: time, next: time + 1000,
+      const time = now(), s = { key, lab, disk, isle, foreground, last: time, next: time + 1000,
         tick: db.prepare('SELECT tick FROM world_clock WHERE singleton=1').get().tick,
         travelling: db.prepare('SELECT 1 FROM player_travel') };
       const body = snapshot(s);
@@ -176,8 +177,9 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
       if (fault) return fail(503, 'NEEDS_ATTENTION');
       const key = headers['x-ema-session'];
       if (op === 'start') {
-        if (key !== undefined || !exact(body)) return fail(400, 'INVALID_ARGUMENT');
-        return start();
+        const isle = exact(body, 'isle') && body.isle === true;
+        if (key !== undefined || (!isle && !exact(body))) return fail(400, 'INVALID_ARGUMENT');
+        return start(isle);
       }
       s = sessions.get(key);
       if (!s || expired(s, now())) {
@@ -193,7 +195,8 @@ export function createHarborHost({ signal, trusted, clock = Date.now } = {}) {
       }
       if (op === 'act') {
         if (!uuid(body.requestId) || !uuid(body.ref) || (body.walk !== undefined && !plain(body.walk)) ||
-            Object.keys(body).some(k => !['requestId','ref','text','walk'].includes(k))) return fail(400, 'INVALID_ARGUMENT');
+            Object.keys(body).some(k => !['requestId','ref','text','walk'].includes(k) &&
+              !(k === 'edit' && s.isle && plain(body.edit)))) return fail(400, 'INVALID_ARGUMENT');
         receipt = player.act(body);
       }
       if (op === 'receipt') {

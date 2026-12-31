@@ -1,4 +1,4 @@
-import {residentSQL,nearbyResident,isolatedHearing,roleSpeechSQL} from './residents.mjs';
+import {residentSQL,nearbyResident,isolatedHearing,roleSpeechSQL,residentSurvey} from './residents.mjs';
 import {beforeCommit} from './store.mjs';
 import { createHmac, randomUUID as uid } from 'node:crypto';
 import { digest } from './runtime.mjs';
@@ -461,7 +461,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
 
   // Separate from visibleActors: no NPC identity, invitation, focus or peer.
   function visibleResident(c, s) {
-    const row = nearbyResident(db, s.actor.place);
+    const row = nearbyResident(db, s.actor.place, c.personaId);
     if (!row) return null;
     const local = get(`SELECT st.occluded,st.soundproofed,m.acoustic FROM world_actors a
       JOIN social_actor_state st ON st.personaId=a.id JOIN world_place_meta m ON m.placeId=a.place
@@ -727,7 +727,7 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
     const here = placeMeta(s.actor.place);
     const audible = !isSleeping(c.personaId) && !viewer.soundproofed &&
       ![meta.acoustic, here.acoustic].some(a => a === 'soundproof' || a === 'silent') &&
-      (target.local || (!meta.isPrivate && !here.isPrivate && viewer.isolatedZone === null));
+      (target.local || (residentSurvey(db)?.adjacentHearing !== false && !meta.isPrivate && !here.isPrivate && viewer.isolatedZone === null));
     // Missing historical eligibility (including pre-upgrade speech) grants nothing.
     const speeches = audible ? all(`SELECT sp.text,sp.speakerId,sp.occurredAt,h.muffled
       FROM social_speeches sp JOIN social_hearing h USING(eventId)
@@ -754,7 +754,8 @@ export function createSocial({ db, tx, clock, now, person, publish, worldInstanc
       if (v.visible.status === 'heard') remember(v.recipientRef, s.actor.place, v.visible.muffled);
     }
     // Directional listening is optional. It never creates an automatic delivery or wake.
-    if (target.meta.isPrivate || speaker.isolatedZone !== null || speaker.soundproofed) return;
+    if (target.meta.isPrivate || speaker.isolatedZone !== null || speaker.soundproofed ||
+        residentSurvey(db)?.adjacentHearing === false) return;
     const adjacent = all(`SELECT a.id, a.place FROM world_edges e JOIN world_actors a ON a.place=e.src
       JOIN world_place_meta m ON m.placeId=a.place
       WHERE e.dst=? AND ${residentSQL(db,'a.id')} AND m.isPrivate=0 AND m.acoustic IN ('open','muffled') ORDER BY a.id LIMIT ?`, s.actor.place, LIMIT + 1);

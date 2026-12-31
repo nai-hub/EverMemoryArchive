@@ -26,6 +26,7 @@ function clear(a,b,allowed,locate=region){
   return true;
 }
 export function inReach(a,b,layout){
+  if(layout?.reach)return layout.reach(a,b);
   const locate=layout?.region??region;
   return distance(a,b)<=80 && clear(a,b,new Set([locate(a),locate(b)].filter(Boolean)),locate);
 }
@@ -116,16 +117,17 @@ export function coastTravel({db,now}, maps, anchor=landing){
     write(`INSERT INTO coast_ground VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
       place=excluded.place,revision=excluded.revision,x=excluded.x,y=excluded.y`,item.id,row.place,item.revision+1,x,y);
   }
-  function authorized(row){
+  function authorized(row,layout){
     check(get(`SELECT 1 FROM world_place_meta WHERE placeId=? AND isolatedZone IS NULL AND isPrivate=?`,
       row.place,Number(row.place===row.homeId)));
+    if(layout?.admitted)return layout.admitted(row);
     return new Set([row.place,...db.prepare(`SELECT e.dst FROM world_edges e JOIN world_place_meta m ON m.placeId=e.dst
       WHERE e.src=? AND m.isolatedZone IS NULL AND ((m.isPrivate=0 AND m.placeId<>?) OR (m.placeId=? AND m.isPrivate=1))`)
       .all(row.place,row.homeId,row.homeId).map(x=>x.dst)]);
   }
   function plan(row,walk){
     const layout=maps?.(row.place);
-    const route=course(position(row),walk,authorized(row),layout);
+    const route=(layout?.course??course)(position(row),walk,authorized(row,layout),layout);
     check(route);return {...route,destination:(layout?.region??region)(route.path.at(-1))};
   }
   function start(receiptId,route){
@@ -136,11 +138,14 @@ export function coastTravel({db,now}, maps, anchor=landing){
     return {path:JSON.parse(c.path),remainingMs:Math.max(0,c.started+c.duration-now()),durationMs:c.duration,run:!!c.running};
   }
   function land(row,trip,stop=false){
-    const m=motion(trip.receiptId),allowed=authorized(row);
-    const locate=maps?.(row.place)?.region??region;
+    const layout=maps?.(row.place);
+    const m=motion(trip.receiptId),allowed=authorized(row,layout);
+    const locate=layout?.region??region;
     const p=sample(m.path,stop?1-m.remainingMs/m.durationMs:1),place=locate(p);
     check(allowed.has(place) && allowed.has(trip.destination) && locate(m.path.at(-1))===trip.destination);
-    check(distance(m.path[0],position(row))===0 && m.path.slice(1).every((v,i)=>clear(m.path[i],v,allowed,locate)));
+    check(distance(m.path[0],position(row))===0 && (layout?.validPath
+      ? layout.validPath(m.path,allowed)
+      : m.path.slice(1).every((v,i)=>clear(m.path[i],v,allowed,locate))));
     write(`UPDATE world_actors SET place=?,revision=revision+1 WHERE id=? AND place=? AND revision=?`,place,row.actorId,trip.origin,trip.revision);
     write(`INSERT INTO coast_position VALUES(?,?,?,?) ON CONFLICT(actorId) DO UPDATE SET
       x=excluded.x,y=excluded.y,facing=excluded.facing`,row.actorId,p.x,p.y,p.facing);

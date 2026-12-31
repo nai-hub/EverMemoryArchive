@@ -4,9 +4,12 @@ const managed=new WeakMap();
 // A stored player anchor is not an NPC presence. Only the isolated host opts in,
 // after creating its binding table. Role observations and hearing share this filter.
 const isolated=new WeakMap();
-export function isolateResidentActor(db,hear,nearby) {
-  isolated.set(db,{binding:db.prepare('SELECT 1 FROM player_binding WHERE actorId=?'),hear,nearby});
+export function isolateResidentActor(db,hear,nearby,survey) {
+  isolated.set(db,{binding:db.prepare('SELECT 1 FROM player_binding WHERE actorId=?'),hear,nearby,survey});
 }
+// A physical survey can restrict the isolated lab's public edges. It cannot
+// add destinations or grant authority to ordinary worlds.
+export const residentSurvey = db => isolated.get(db)?.survey;
 // The player adapter registers the lab before the first join. Both role
 // observations and the final movement CAS use the destination edge alias e.
 export function roleExitSQL(db) {
@@ -15,9 +18,9 @@ export function roleExitSQL(db) {
 }
 // A player is never a persona. Only a live, local host grant can supply
 // the independent target; the saved position alone grants no visibility.
-export function nearbyResident(db,place) {
+export function nearbyResident(db,place,personaId) {
   const host=isolated.get(db);
-  const row=db.isTransaction && host?.nearby?.();
+  const row=db.isTransaction && host?.nearby?.(personaId);
   if (!row || row.place!==place || !row.lease || !row.actorId || !host.binding.get(row.actorId) ||
       ![row.revision,row.generation].every(n=>Number.isSafeInteger(n) && n>0)) return null;
   return row;

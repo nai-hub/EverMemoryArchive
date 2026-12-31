@@ -5,6 +5,7 @@ import {openStore} from './store.mjs';
 import {openCore} from './core.mjs';
 import {fixturePolicy} from './gate.mjs';
 import {isolatedPlayer} from './player.mjs';
+import {islandWorld} from './isle-world.mjs';
 
 export const home={homeId:'home',boxId:'box'};
 // Baselines describe tastes and relationships, not a route or a script.
@@ -13,9 +14,9 @@ const profiles={
   star:'我是星渡，喜欢研究绳结和船上会响的东西，对长篇解释没什么耐性。听见有意思的说法，我想弄清它到底准不准。小潮眼里的礁石像一座城，我更关心哪里能下脚。缪缪很会辨别光线。我想找到一种隔着雾也能听出方向的铃声。说话习惯短句，偶尔一本正经地开玩笑。独处也很自在。',
   tide:'我是小潮，最喜欢退潮留下的小水洼，看见蟹壳会忍不住想象它原来的主人。我好奇心重，也有不想被打听的时候。我欣赏缪缪能安静地看一片叶子，和星渡在一起容易为细枝末节争个不停。想给海岸上每块奇怪的石头取一个好记的名字。兴奋时话说得快，心里没底也会停下来改口。'
 };
-export function labWorld({file=':memory:',clock=Date.now,coast=false,harbor=false,host,
+export function labWorld({file=':memory:',clock=Date.now,coast=false,harbor=false,isle=false,host,
   subject='local-player',authorized=()=>true}={}) {
-  if ((harbor && !coast) || (host && (!harbor || file===':memory:'))) throw Error('FORBIDDEN');
+  if ((harbor && !coast) || (isle && !harbor) || (host && (!harbor || file===':memory:'))) throw Error('FORBIDDEN');
   const options={file,projectId:'ema-resident-lab',worldInstanceId:'coast-fixture',clock};
   const store=openStore(options);
   // Same synthetic-only route, attempt ceilings and no retries. Allow the real
@@ -24,13 +25,16 @@ export function labWorld({file=':memory:',clock=Date.now,coast=false,harbor=fals
     personaBudget:120000,worldBudget:120000,sharedBudget:120000};
   let player;
   try {
+    const table=name=>!!store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+    const fresh=!table('world_seed') || !store.db.prepare('SELECT 1 FROM world_seed').get();
+    if (table('isle_landscape')!==(!fresh && isle))throw Error('LAYOUT_MISMATCH');
     const {bridge,life,attach}=coast?harborCoast(store,host):{};
     const core=openCore({...options,store,policy,residentLab:true,coastExchange:bridge,
       residentPresent:source=>player?.presentAt(source)===true,...life?.options});
     const authority={purpose:'resident',projectId:store.projectId,worldInstanceId:store.worldInstanceId,
       runGeneration:1,permissionVersion:1,subject,session:randomUUID(),mode:'running',writable:true,
       expires:clock()+3600000};
-    if (!store.db.prepare('SELECT 1 FROM world_seed').get()) {
+    if (fresh) {
       core.advance(100);
       const actors=[{personaId:'sage',placeId:'terrace',name:'缪缪'}];
       if(coast) actors.push({personaId:'star',placeId:'square',name:'星渡'},{personaId:'tide',placeId:'beach',name:'小潮'});
@@ -38,17 +42,18 @@ export function labWorld({file=':memory:',clock=Date.now,coast=false,harbor=fals
         tools:coast?['observe','say','move','rest','listen']:['observe','say']});
       core.seed({places:[
         {id:'home',name:'红瓦小屋',neighbors:['terrace']},
-        {id:'terrace',name:'海景露台',neighbors:['home','beach','square']},
+        {id:'terrace',name:'海景露台',neighbors:['home','beach','square',...(isle?['garden']:[])]},
         {id:'beach',name:'潮池海岸',neighbors:['terrace','square']},
         {id:'square',name:'灯塔广场',neighbors:['terrace','beach',...(coast?['garden','market']:[])]},
-        ...(coast?[{id:'market',name:'风铃工坊',neighbors:['square']},{id:'garden',name:'篱笆菜园',neighbors:['square']}]:[])
+        ...(coast?[{id:'market',name:'风铃工坊',neighbors:['square']},{id:'garden',name:'篱笆菜园',neighbors:['square',...(isle?['terrace']:[])]}]:[])
       ],actors,
       items:[{id:'shell',placeId:'beach',name:'粉贝壳'},{id:'shell2',placeId:'terrace',name:'白贝壳'}],
       objects:[{id:'box',name:'松木箱',placeId:'home',rule:1,shape:'storage',capacity:2,opened:true}]});
       core.setPlaceMeta('home',{isPrivate:true});
     }
     if(coast!==!!store.db.prepare("SELECT 1 FROM world_places WHERE id='market'").get())throw Error('LAYOUT_MISMATCH');
-    player=isolatedPlayer(store,{...home,coast,harbor,exchange:bridge,allowLife:life?.active,
+    const survey=isle?store.tx(()=>islandWorld(store.db,fresh)):undefined;
+    player=isolatedPlayer(store,{...home,coast,harbor,isle:survey,exchange:bridge,allowLife:life?.active,
       authorize:()=>authorized()===true?authority:null,publishResident:core.publishResident});
     attach?.(player);
     return {player,authority,core,store,...(life && {life})};

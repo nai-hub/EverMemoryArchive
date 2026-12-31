@@ -20,12 +20,13 @@ const messages = {join:'已入住，欢迎回家。', leave:'已离场，位置�
 const receipt = kind => ({status:kind==='blocked'?'blocked':kind==='move'?'moving':'committed',message:messages[kind]});
 
 // A fresh adapter is a fresh host generation. Neither a saved binding nor a URL grants presence.
-export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coast=false,exchange,allowLife,harbor=false}) {
+export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coast=false,exchange,allowLife,harbor=false,isle}) {
   const {db,projectId,worldInstanceId,tx}=store;
   if (projectId!=='ema-resident-lab' || !nonempty(homeId) || !nonempty(boxId) || typeof authorize!=='function') deny();
   if(harbor && (!coast || homeId!=='home' || worldInstanceId!=='coast-fixture'))deny();
-  const landing=harbor?harborLanding:coastLanding;
-  const maps=harbor?harborMap:undefined;
+  if(isle && !harbor)deny();
+  const landing=isle?.landing??(harbor?harborLanding:coastLanding);
+  const maps=isle?.layout??(harbor?harborMap:undefined);
   const atAnchor=row=>inReach(travel.position(row),landing(row.place),maps?.(row.place));
   const boot=randomUUID(), refs=new Map();
   const one=(sql,...args)=>db.prepare(sql).get(...args);
@@ -51,7 +52,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
     setupHearing(db);
     if(coast){setupCoast(db,harbor);return coastTravel(store,maps,landing);}
   });
-  isolateResidentActor(db,hear,coast?localPresence:undefined);
+  isolateResidentActor(db,hear,coast?localPresence:undefined,isle?.roleSurvey);
   function identity(){
     const a=authorize();
     if (!a || a.purpose!=='resident' || a.projectId!==projectId || a.worldInstanceId!==worldInstanceId ||
@@ -67,11 +68,12 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
   }
   const active=(a,row)=>row?.lease===a.lease && row.expires>store.now();
   // An old binding, including one restored on a new boot, cannot renew a conversation.
-  function localPresence(){
+  function localPresence(personaId){
     if(!db.isTransaction) return;
     try {
       const a=identity(), row=context(a);
-      if(active(a,row) && !one('SELECT 1 FROM player_travel WHERE actorId=?',row.actorId)) return row;
+      if(active(a,row) && !one('SELECT 1 FROM player_travel WHERE actorId=?',row.actorId) &&
+        (!isle || !personaId || isle.audible(travel.position(row),row.place,personaId))) return row;
     } catch(e) {if(e.message!=='FORBIDDEN') throw e;}
   }
   function presentAt({speakerId,placeId,position,generation,lease}){
@@ -92,6 +94,8 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
   function hear(eventId){
     const row=localPresence();
     if(!row) return;
+    if(isle && !isle.audible(travel.position(row),row.place,
+      one('SELECT speakerId FROM social_speeches WHERE eventId=?',eventId)?.speakerId))return;
     run(`INSERT INTO player_heard SELECT s.eventId,?,?,p.permissionVersion,p.runtimeGeneration,d.displayName,?
       ${audible} AND s.eventId=? AND s.placeId=?`,row.generation,row.revision,Math.min(row.expires,store.now()+30000),eventId,row.place);
   }
@@ -107,9 +111,10 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
         AND json_extract(w.response,'$.visible.text')=a.text ORDER BY h.rowid DESC LIMIT 3`)
       .all(row.place,row.generation,row.revision,now).reverse().map(({name,text,untilMs})=>({name,text,validForMs:untilMs-now}));
   }
-  function nearby(row,e){
+  function nearby(row,e=row){
     const a=one(`SELECT action FROM mat_activities WHERE personaId=? AND status='active'`,e.id);
     const activity=new Map([['read','阅读'],['sleep','睡眠'],['rest','休息'],['focus','专注']]).get(a?.action);
+    if(isle)return {look:e.id,activity,...isle.friend(row.place,e.id)};
     const origin=landing(row.place);
     // Stable offsets even when another resident is hidden or leaves the room.
     const slot=({terrace:'sage',square:'star',beach:'tide'})[row.place]??'sage';
@@ -119,6 +124,11 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
     const [dx,dy]=(row.place==='garden'?[[15,-4],[-24,-11],[0,39]]:
       row.place==='market'?[[61,-3],[-61,5],[15,31]]:[[62,-4],[-62,-3],[12,29]])[Math.max(index,0)];
     return {look:index===-1?'guest':e.id,activity,x:origin.x+dx,y:origin.y+dy};
+  }
+  function listenersInRange(row){
+    if(!isle)return;
+    const point=travel.position(row);
+    return person=>isle.audible(point,row.place,person.id);
   }
   function reachable(personaId){
     const row=coast && localPresence();
@@ -160,7 +170,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       const issue=(kind,item={},boxVersion)=>{
         const ref=randomUUID();
         refs.set(ref,{lease:a.lease,until:Math.min(now+60000,present?row.expires:a.expires),
-          generation:row?.generation,origin:row?.place,position:row?.revision,
+          generation:row?.generation,origin:row?.place,position:row?.revision,terrain:view.isle?.version,
           action:{kind,id:item.id,revision:item.revision,boxVersion}});
         while(refs.size>256) refs.delete(refs.keys().next().value);
         return ref;
@@ -175,6 +185,10 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
         view.sky={time:[hr,Math.floor(seconds/60)%60].map(n=>String(n).padStart(2,'0')).join(':'),weather:'晴',night:hr<6 || hr>=19};
         view.walk=travel.position(row);
         if(harbor){
+          if(isle){
+            view.isle=isle.view(nearby);
+            if(!trip)view.isle.edit=issue('edit');
+          }
           view.area=row.place;
           if(!trip)view.album=album(row);
           // Same-room movement can still *see* the ground and companions at
@@ -187,7 +201,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
               return point?[{name:e.name,...point}]:[];
             });
             if(trip){
-              view.sights=playerListeners(db,row.actorId).map(e=>nearby(row,e));
+              view.sights=playerListeners(db,row.actorId,listenersInRange(row)).map(e=>nearby(row,e));
               const {hanging,rack,garden,vase}=coastView(db,row,tick(),harbor);
               view.life={hanging,rack,garden,vase,actions:[],summary:''};
             }
@@ -233,13 +247,13 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       view.box=(atBox?local.box:[]).map(e=>({name:e.name,ref:issue('retrieve',e,local.boxVersion)}));
       view.bag=local.bag.map(e=>({name:e.name,ref:issue('drop',e),
         ...(atBox && local.atHome && local.boxVersion!=null && {storeRef:issue('store',e,local.boxVersion)})}));
-      view.listeners=playerListeners(db,row.actorId).map(e=>({name:e.name,ref:issue('say',e),...(coast && nearby(row,e)),
+      view.listeners=playerListeners(db,row.actorId,listenersInRange(row)).map(e=>({name:e.name,ref:issue('say',e),...(coast && nearby(row,e)),
         ...(harbor&&{near:!!reachable(e.id)})}));
       return view;
     });
   }
   function join(a,row){
-    const expiry=Math.min(a.expires,store.now()+300000);
+    const expiry=Math.min(a.expires,store.now()+(isle?1800000:300000));
     if(row){
       check(!active(a,row));
       playerPlace(db,row); // validate original location rather than teleporting home
@@ -285,6 +299,7 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       try{
         if(precise) travel.land(row,trip);
         else {
+          check(!isle); // A missing grid route can never become an instant transfer.
           playerEffect(db,row,{kind:'move',id:trip.destination});
           if(coast)travel.reset(row);
         }
@@ -301,11 +316,13 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
     return tx(()=>{const a=identity();context(a);guard(a);const r=lookup(a.subject,requestId);return r?JSON.parse(r.result):null;});
   }
   function act(input){
-    if(!input || !uuid(input.requestId) || !uuid(input.ref) || Object.keys(input).some(k=>!['requestId','ref','text','walk'].includes(k))) deny();
-    const {requestId,ref,text,walk}=input;
+    if(!input || !uuid(input.requestId) || !uuid(input.ref) ||
+      Object.keys(input).some(k=>!['requestId','ref','text','walk'].includes(k) && !(isle && k==='edit'))) deny();
+    const {requestId,ref,text,walk,edit}=input;
+    if(edit!==undefined && (!isle?.validEdit(edit) || walk!==undefined || text!==undefined))deny();
     if(walk!==undefined && (!coast || !validWalk(walk)))deny();
     if(text!==undefined && (!nonempty(text) || text.includes('\0'))) deny();
-    const fingerprint=walk===undefined?hash([ref,text??null]):digest([ref,walk,text??null]);
+    const fingerprint=edit!==undefined?digest([ref,'edit',edit]):walk===undefined?hash([ref,text??null]):digest([ref,walk,text??null]);
     return tx(()=>{
       const a=identity(),row=context(a), previous=lookup(a.subject,requestId);
       if(previous){
@@ -315,7 +332,8 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       const token=refs.get(ref);
       if(!token || token.lease!==a.lease || token.generation!==row?.generation || token.until<=store.now()) deny();
       const {action}=token,{kind,id,revision}=action;
-      if((kind==='walk')!==(walk!==undefined) || (kind==='say')!==(text!==undefined) || kind!=='join' && !active(a,row)) deny();
+      if((kind==='walk')!==(walk!==undefined) || (kind==='say')!==(text!==undefined) ||
+        (kind==='edit')!==(edit!==undefined) || kind!=='join' && !active(a,row)) deny();
       let finalCheck=()=>true;
       guard(a,token.until,()=>finalCheck());
       const receiptId=randomUUID(),eventId=randomUUID(),at=tick();
@@ -334,7 +352,13 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
           run('UPDATE player_receipts SET result=? WHERE receiptId=?',JSON.stringify(result),id);
         } else {
           check(!one('SELECT 1 FROM player_travel WHERE actorId=?',actorId));
-          if(kind==='move') check(playerPlace(db,row).exits.some(e=>e.id===id));
+          if(isle)check(token.terrain===isle.version());
+          if(kind==='edit'){
+            result=isle.edit(edit,travel.position(row));
+          }else if(kind==='move'){
+            check(playerPlace(db,row).exits.some(e=>e.id===id));
+            if(isle)route=travel.plan(row,{...landing(id),run:false});
+          }
           else if(kind==='walk'){
             route=travel.plan(row,walk);result=receipt('move');
           }else if(exchange && kind==='gift'){
@@ -343,7 +367,8 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
             check(atAnchor(row));
             result={status:'committed',message:coastEffect(db,row,action,{tick:at,eventId,receiptId,harbor})};
           }
-          else if(kind==='say') check(playerSpeak(db,{actorId,targetId:id,revision,text,eventId,receiptId,tick:at})?.heard===true);
+          else if(kind==='say') check(playerSpeak(db,{actorId,targetId:id,revision,text,eventId,receiptId,tick:at},
+            listenersInRange(row))?.heard===true);
           else {
             if(coast && kind==='take')check(travel.ground(row,action));
             if(coast && (kind==='retrieve' || kind==='store'))check(atAnchor(row));
@@ -357,6 +382,9 @@ export function isolatedPlayer(store,{authorize,homeId,boxId,publishResident,coa
       }
       db.exec('RELEASE resident_effect');
       const evidence={actorId,position:row?.revision,origin:row?.place,action};
+      if(edit && result.status==='committed'){
+        evidence.terrain={tool:edit.tool,before:edit.version,after:result.version};
+      }
       const spoken=kind==='say' && result.status==='committed';
       if(spoken){
         if(harbor){

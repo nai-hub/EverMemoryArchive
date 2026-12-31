@@ -16,7 +16,7 @@ export function setupHearing(db) {
 
 // Same local canHear and vision gates as social.mjs, without wakeBySpeech.
 // Being hidden blocks targeting, not overhearing. No adjacent-room grants.
-function audience(db, actorId) {
+function audience(db, actorId, audible) {
   check(db.isTransaction && worldText(actorId));
   const rows = db.prepare(`SELECT a.id,a.revision,d.displayName name,s.occluded,
       p.permissionVersion,p.runtimeGeneration,m.placeId,m.acoustic,l.revision lightRevision
@@ -32,20 +32,20 @@ function audience(db, actorId) {
       AND NOT EXISTS(SELECT 1 FROM mat_activities WHERE personaId=a.id AND status='active' AND action='sleep')
       AND ${residentSQL(db, 'a.id')} ORDER BY a.id LIMIT ?`).all(actorId, worldLimit + 1);
   check(rows.length <= worldLimit);
-  return rows;
+  return audible ? rows.filter(audible) : rows;
 }
 
 // The host retains this opaque revision; a fresh grant or rename invalidates
 // the target even when the actor has not moved.
 const targetable = row => !row.occluded && worldText(row.name);
-export function playerListeners(db, actorId) {
-  return audience(db, actorId).filter(targetable).map(row => ({ id: row.id, name: row.name, revision: digest(row) }));
+export function playerListeners(db, actorId, audible) {
+  return audience(db, actorId, audible).filter(targetable).map(row => ({ id: row.id, name: row.name, revision: digest(row) }));
 }
 
-export function playerSpeak(db, request) {
+export function playerSpeak(db, request, audible) {
   const { actorId, targetId, revision, text, eventId, receiptId, tick } = request ?? {};
   check([targetId, text, eventId, receiptId].every(worldText) && Number.isSafeInteger(tick) && tick >= 0);
-  const listeners = audience(db, actorId);
+  const listeners = audience(db, actorId, audible);
   const target = listeners.find(row => row.id === targetId && targetable(row));
   check(target && digest(target) === revision);
   db.exec('SAVEPOINT resident_speech');

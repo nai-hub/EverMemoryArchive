@@ -1,5 +1,5 @@
-// One local OS user, one Penguin project, two fixed independent saves (with
-// or without a provider). Neither the browser nor a new code selects a slot.
+// One local OS user, one Penguin project, fixed independent saves per world
+// (with or without a provider). Neither a code nor the UI can name a file.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -154,7 +154,7 @@ export function createHarborAccess(options) {
     if (saved) await saved.host.close();
     if (closed || !trusted.authorized()) return fail(403, 'FORBIDDEN');
     const host = createHarborHost({ clock, trusted });
-    const response = await host.handle({ ...request, body: {} });
+    const response = await host.handle({ ...request, body: request.body.isle === true ? { isle: true } : {} });
     if (response.status !== 200 || closed || !trusted.authorized()) {
       await host.close();
       return response.status === 200 ? fail(403, 'FORBIDDEN') : response;
@@ -200,7 +200,7 @@ export async function harborAccessCLI(args) {
       projectId: 'default_project' };
     if (flag === '--revoke') {
       revokeHarborAccess(options);
-      return console.log('已撤销本项目的海港许可。');
+      return console.log('已撤销本项目的海港和潮见岛许可。');
     }
     if (flag) {
       options.sdkPath = join(resolve(process.env.PENGUIN_LIB ?? join(homedir(), '.penguin/lib')),
@@ -213,7 +213,7 @@ export async function harborAccessCLI(args) {
     }
     const { code } = await issueHarborAccess(options, id);
     console.log(id ? '独立 AI 存档 · ' + id + '。入场后需另行确认费用才会启用模型。' : '本机离线存档');
-    console.log('请在 120 秒内将一次码填入海港的「本机存档」。新码已撤销此前许可，请勿分享。');
+    console.log('请在 120 秒内将一次码填入海港或潮见岛的「本机存档」。新码已撤销此前许可，请勿分享。');
     console.log(code);
   } catch {
     process.exitCode = 1;
